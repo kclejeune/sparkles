@@ -7,12 +7,13 @@ use sparkles_core::store::{Store, StoreOptions};
 use sparkles_reasoner::diagnostics::{DiagnoseOptions, diagnose};
 use sparkles_reasoner::explain::{ExplainInput, ExplainOptions, explain};
 use sparkles_reasoner::{
-    Cache, Extras, INFERRED_GRAPH, Incremental, Profile, ReasonOptions, SameAsConflict, infer,
-    infer_compressed, materialize, materialize_incremental,
+    Cache, Extras, INFERRED_GRAPH, Incremental, InferredLimitExceeded, MemoryLimitExceeded,
+    Profile, ReasonOptions, SameAsConflict, infer, infer_compressed, materialize,
+    materialize_incremental,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const PREFIXES: &str = "@prefix ex: <http://ex.org/> .
@@ -588,6 +589,480 @@ fn cancellation_stops_compressed_and_streaming_expansion() {
         .err()
         .expect("pre-cancelled run must fail");
     assert!(err.to_string().contains("cancelled"), "{err:#}");
+}
+
+// ================================================== Sol review r1 regressions ===
+
+const FIVE_EQ_RULES: &str = "
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix ex: <http://ex.org/> .
+[eq-sym: (?x owl:sameAs ?y), notEqual(?x, ?y) -> (?y owl:sameAs ?x)]
+[eq-trans: (?x owl:sameAs ?y), (?y owl:sameAs ?z), notEqual(?x, ?z) -> (?x owl:sameAs ?z)]
+[eq-rep-s: (?s owl:sameAs ?s2), notEqual(?s, ?s2), (?s ?p ?o), notEqual(?p, owl:sameAs) -> (?s2 ?p ?o)]
+[eq-rep-p: (?p owl:sameAs ?p2), notEqual(?p, ?p2), (?s ?p ?o) -> (?s ?p2 ?o)]
+[eq-rep-o: (?o owl:sameAs ?o2), notEqual(?o, ?o2), (?s ?p ?o), notEqual(?p, owl:sameAs) -> (?s ?p ?o2)]
+";
+
+fn assert_custom_rules_parity(rules: &str, ttl: &str, label: &str) {
+    let s = store(ttl);
+    let snap = s.snapshot();
+    let profile = Profile::Rules(rules.to_string());
+
+    let (explicit, _) = infer(snap.clone(), &profile, &opts_explicit()).unwrap();
+    let (with_uf, _) = infer(snap.clone(), &profile, &opts_compressed()).unwrap();
+    let compressed = infer_compressed(snap, &profile, &opts_compressed()).unwrap();
+    let streamed = compressed.expand_derived().unwrap();
+
+    let set_explicit: BTreeSet<String> = explicit.iter().map(ToString::to_string).collect();
+    let set_with_uf: BTreeSet<String> = with_uf.iter().map(ToString::to_string).collect();
+    let set_streamed: BTreeSet<String> = streamed.iter().map(ToString::to_string).collect();
+    assert_eq!(set_with_uf, set_explicit, "{label}: infer(UF) != explicit");
+    assert_eq!(
+        set_streamed, set_explicit,
+        "{label}: expand_derived != explicit"
+    );
+}
+
+/// P1 #1: Canonicalizing a datatype IRI merged with a pinned XSD datatype must preserve
+/// `cls-svf1-dt` (`isDType(?v, ?y)`) membership inference, both statically and dynamically.
+#[test]
+fn datatype_sameas_cls_svf1_dt_parity() {
+    let static_ttl = r#"
+        ex:Code a rdfs:Datatype ; owl:sameAs xsd:string .
+        ex:R owl:onProperty ex:p ; owl:someValuesFrom ex:Code .
+        ex:u ex:p "hello"^^ex:Code .
+    "#;
+    assert_exact_closure_parity(static_ttl, "datatype-sameas-static");
+    let s = store(static_ttl);
+    let c = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
+    assert!(c.is_compressed(), "datatype sameAs stays compressed");
+    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    assert!(
+        c.entails(&Triple::new(ex_iri("u"), rdf_type.clone(), ex_term("R")))
+            .unwrap(),
+        "cls-svf1-dt must derive ex:u a ex:R"
+    );
+
+    // Also test a dynamic datatype merge derived mid-fixpoint via FunctionalProperty.
+    let dynamic_ttl = r#"
+        ex:dtLink a owl:FunctionalProperty .
+        ex:hub ex:dtLink xsd:string , ex:Code .
+        ex:R owl:onProperty ex:p ; owl:someValuesFrom xsd:string .
+        ex:u ex:p "hello"^^ex:Code .
+    "#;
+    assert_exact_closure_parity(dynamic_ttl, "datatype-sameas-dynamic");
+    let s2 = store(dynamic_ttl);
+    let c2 = infer_compressed(s2.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
+    assert!(c2.is_compressed());
+    assert!(
+        c2.entails(&Triple::new(ex_iri("u"), rdf_type, ex_term("R")))
+            .unwrap(),
+        "dynamic datatype merge must refresh cls-svf1-dt and derive ex:u a ex:R"
+    );
+}
+
+/// P1 #2: Custom rules with unconstrained variable-predicate atoms or overlapping multi-`notEqual`
+/// filters must fall back cleanly and match explicit evaluation identically.
+#[test]
+fn custom_rules_variable_predicate_and_multi_not_equal_parity() {
+    // 1. Unconstrained variable predicate reading asserted `owl:sameAs`.
+    let var_pred_rules = format!("{FIVE_EQ_RULES}\n[copy: (?s ?p ex:b) -> (?s ex:seen ex:b)]\n");
+    let var_pred_ttl = "ex:a owl:sameAs ex:b .";
+    assert_custom_rules_parity(&var_pred_rules, var_pred_ttl, "custom-var-pred");
+    let s1 = store(var_pred_ttl);
+    let c1 = infer_compressed(
+        s1.snapshot(),
+        &Profile::Rules(var_pred_rules),
+        &opts_compressed(),
+    )
+    .unwrap();
+    assert!(
+        !c1.is_compressed(),
+        "unconstrained variable-predicate rule must fall back"
+    );
+    assert!(
+        c1.entails(&Triple::new(ex_iri("a"), ex_iri("seen"), ex_term("b")))
+            .unwrap()
+    );
+
+    // 2. Pairwise 3-variable `notEqual` triangle on a 2-member equivalence class.
+    let tri_rules = format!(
+        "{FIVE_EQ_RULES}\n[tri: (?x ex:p ex:o), (?y ex:p ex:o), (?z ex:p ex:o), \
+         notEqual(?x, ?y), notEqual(?y, ?z), notEqual(?x, ?z) -> (ex:marker ex:hit ex:yes)]\n"
+    );
+    let tri_ttl = "
+        ex:a owl:sameAs ex:b .
+        ex:a ex:p ex:o .
+    ";
+    assert_custom_rules_parity(&tri_rules, tri_ttl, "custom-multi-not-equal");
+    let s2 = store(tri_ttl);
+    let c2 = infer_compressed(
+        s2.snapshot(),
+        &Profile::Rules(tri_rules),
+        &opts_compressed(),
+    )
+    .unwrap();
+    assert!(
+        !c2.is_compressed(),
+        "overlapping multi-notEqual rule must fall back"
+    );
+    assert!(
+        !c2.entails(&Triple::new(
+            ex_iri("marker"),
+            ex_iri("hit"),
+            ex_term("yes")
+        ))
+        .unwrap(),
+        "2-member class must not satisfy 3 pairwise notEqual filters"
+    );
+}
+
+/// P1 #3: Diagonal `owl:sameAs` self-pairs (`ex:a owl:sameAs ex:a`) must be consistent across
+/// `entails`, all `query_pattern` binding modes, and expanded derived output.
+#[test]
+fn sameas_self_pairs_match_explicit_across_all_binding_patterns() {
+    let same_as_iri = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+    let same_as_term = Term::NamedNode(same_as_iri.clone());
+
+    let check_all_patterns = |ttl: &str, profile: &Profile, label: &str| {
+        let s = store(ttl);
+        let snap = s.snapshot();
+        let c_comp = infer_compressed(snap.clone(), profile, &opts_compressed()).unwrap();
+        let c_exp = infer_compressed(snap.clone(), profile, &opts_explicit()).unwrap();
+
+        let terms = [ex_term("a"), ex_term("b"), ex_term("solo")];
+        let preds = [Some(&same_as_term), None];
+
+        // Check `entails` on every pair (x, owl:sameAs, y).
+        for x in &terms {
+            let Term::NamedNode(xn) = x else { continue };
+            for y in &terms {
+                let t = Triple::new(xn.clone(), same_as_iri.clone(), y.clone());
+                assert_eq!(
+                    c_comp.entails(&t).unwrap(),
+                    c_exp.entails(&t).unwrap(),
+                    "{label}: entails mismatch on {t}"
+                );
+            }
+        }
+
+        // Check all 4 subject/object binding combinations for both `Some(sameAs)` and `None`.
+        for p in preds {
+            let s_opts: Vec<Option<&Term>> = std::iter::once(None)
+                .chain(terms.iter().map(Some))
+                .collect();
+            let o_opts: Vec<Option<&Term>> = std::iter::once(None)
+                .chain(terms.iter().map(Some))
+                .collect();
+            for &so in &s_opts {
+                for &oo in &o_opts {
+                    let got: BTreeSet<String> = c_comp
+                        .query_pattern(so, p, oo)
+                        .unwrap()
+                        .into_iter()
+                        .map(|t| t.to_string())
+                        .collect();
+                    let want: BTreeSet<String> = c_exp
+                        .query_pattern(so, p, oo)
+                        .unwrap()
+                        .into_iter()
+                        .map(|t| t.to_string())
+                        .collect();
+                    assert_eq!(got, want, "{label}: query_pattern({so:?}, {p:?}, {oo:?})");
+                }
+            }
+        }
+
+        // Expanded derived output must also match identically.
+        let got_exp: BTreeSet<String> = c_comp
+            .expand_derived()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.to_string())
+            .collect();
+        let want_exp: BTreeSet<String> = c_exp
+            .expand_derived()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert_eq!(got_exp, want_exp, "{label}: expand_derived mismatch");
+    };
+
+    // Case 1: Bundled OWL RL without asserted self-pair (`same_as(a, a)` is true via eq-ref,
+    // while `entails(a, sameAs, a)` is false matching explicit RDF closure).
+    let ttl1 = "ex:a owl:sameAs ex:b .";
+    check_all_patterns(ttl1, &Profile::OwlRl, "owl-rl-no-self");
+    {
+        let s = store(ttl1);
+        let c = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
+        assert!(c.same_as(&ex_term("a"), &ex_term("a")));
+        assert!(
+            !c.entails(&Triple::new(ex_iri("a"), same_as_iri.clone(), ex_term("a")))
+                .unwrap()
+        );
+    }
+
+    // Case 2: Bundled OWL RL with asserted plural self-pair AND asserted singleton self-pair.
+    let ttl2 = "
+        ex:a owl:sameAs ex:b .
+        ex:a owl:sameAs ex:a .
+        ex:solo owl:sameAs ex:solo .
+    ";
+    check_all_patterns(ttl2, &Profile::OwlRl, "owl-rl-asserted-self");
+
+    // Case 3: Custom rule set with ground axiom `-> (ex:solo owl:sameAs ex:solo)` AND
+    // variable rule `(?x ex:flag ex:on) -> (?x owl:sameAs ?x)`.
+    let custom_rules = format!(
+        "{FIVE_EQ_RULES}
+         [ground-self: -> (ex:solo owl:sameAs ex:solo)]
+         [var-self: (?x ex:flag ex:on) -> (?x owl:sameAs ?x)]
+        "
+    );
+    let ttl3 = "
+        ex:a owl:sameAs ex:b .
+        ex:a ex:flag ex:on .
+    ";
+    let prof = Profile::Rules(custom_rules);
+    check_all_patterns(ttl3, &prof, "custom-derived-self");
+    let s3 = store(ttl3);
+    let c3 = infer_compressed(s3.snapshot(), &prof, &opts_compressed()).unwrap();
+    assert!(c3.is_compressed());
+    assert!(
+        c3.entails(&Triple::new(
+            ex_iri("solo"),
+            same_as_iri.clone(),
+            ex_term("solo")
+        ))
+        .unwrap()
+    );
+    assert!(
+        c3.entails(&Triple::new(ex_iri("b"), same_as_iri, ex_term("b")))
+            .unwrap()
+    );
+}
+
+/// P1 #4: Literal fallback and explicitly disabled compression must detect `owl:AllDifferent`
+/// conflicts for both `owl:members` (`eq-diff2`) and `owl:distinctMembers` (`eq-diff3`).
+#[test]
+fn literal_fallback_and_disabled_compression_detect_all_different_conflicts() {
+    let ttl = r#"
+        ex:a owl:sameAs ex:b .
+        ex:c owl:sameAs "literal" .
+        ex:ad1 a owl:AllDifferent ;
+               owl:members ( ex:a ex:other ex:b ) .
+        ex:ad2 a owl:AllDifferent ;
+               owl:distinctMembers ( ex:b ex:other2 ex:a ) .
+    "#;
+    let s = store(ttl);
+    for (label, opts) in [
+        ("literal-fallback", opts_compressed()),
+        ("compression-disabled", opts_operators_no_uf()),
+        ("explicit", opts_explicit()),
+    ] {
+        let c = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts).unwrap();
+        assert!(!c.is_compressed(), "{label} should be uncompressed");
+        let conflicts = c.check_sameas_inconsistencies().unwrap();
+        assert!(
+            conflicts.iter().any(|cf| matches!(
+                cf,
+                SameAsConflict::AllDifferent {
+                    rule: "eq-diff2",
+                    ..
+                }
+            )),
+            "{label}: missing eq-diff2 conflict, got {conflicts:#?}"
+        );
+        assert!(
+            conflicts.iter().any(|cf| matches!(
+                cf,
+                SameAsConflict::AllDifferent {
+                    rule: "eq-diff3",
+                    ..
+                }
+            )),
+            "{label}: missing eq-diff3 conflict, got {conflicts:#?}"
+        );
+    }
+}
+
+/// P2 #5: `expand_derived` enforces `max_inferred`, and the incremental cache does not build
+/// or retain an over-limit explicit closure when base-row expansion exceeds `Cache::limit()`.
+#[test]
+fn max_inferred_on_expand_derived_and_cache_cap_on_base_expansion() {
+    // 1. 100-member chain: canonical derived count is ~420, expanded count > 9,900.
+    let mut ttl = String::new();
+    for i in 0..99 {
+        ttl += &format!("ex:n{i} owl:sameAs ex:n{} .\n", i + 1);
+    }
+    let s = store(&ttl);
+    let opts = ReasonOptions {
+        max_inferred: 600,
+        ..opts_compressed()
+    };
+    let closed = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts).unwrap();
+    assert!(closed.is_compressed());
+    assert!(closed.canonical_derived_len() <= 600);
+    let err = closed
+        .expand_derived()
+        .expect_err("expand_derived must enforce max_inferred");
+    assert!(
+        err.downcast_ref::<InferredLimitExceeded>().is_some(),
+        "expected InferredLimitExceeded, got {err:#}"
+    );
+
+    // 2. Cache cap vs canonical base-row expansion:
+    // Assert 1 sameAs pair + 60 base triples on the representative so base expansion adds
+    // 60 derived triples beyond the live canonical derived tier.
+    let mut base_ttl = String::from("ex:a owl:sameAs ex:b .\n");
+    for i in 0..60 {
+        base_ttl += &format!("ex:a ex:prop ex:o{i} .\n");
+    }
+    let s2 = store(&base_ttl);
+    let rules_only = Profile::Rules(FIVE_EQ_RULES.to_string());
+    // With FIVE_EQ_RULES only, live canonical derived count is 0, equality pairs = 1
+    // (`ex:b sameAs ex:a`), while base expansion produces 60 derived triples (`ex:b ex:prop ex:oN`)
+    // -> total 61 derived triples. A cache limit of 10 must NOT cache the closure.
+    let cache = Cache::new(10);
+    let rep = materialize_incremental(
+        &s2,
+        &rules_only,
+        &Extras::default(),
+        Incremental {
+            since: None,
+            cache: Some(&cache),
+        },
+        &opts_compressed(),
+    )
+    .unwrap();
+    assert_eq!(rep.inferred, 61);
+    assert!(
+        cache.kept().is_none(),
+        "cache must not keep a closure whose base-expanded size (61) exceeds limit (10)"
+    );
+}
+
+/// P2 #6: Tight memory budgets charge old/new overlap sets during compressed rematerialization
+/// and large extracted equality edge batches before allocation.
+#[test]
+fn tight_memory_budget_charges_overlap_rematerialization_and_equality_batch() {
+    // 1. Repeated materialization with substantial overlap under a tight memory cap.
+    let mut ttl = String::from("ex:n0 ex:p ex:v .\n");
+    for i in 0..59 {
+        ttl += &format!("ex:n{i} owl:sameAs ex:n{} .\n", i + 1);
+    }
+    let s = store(&ttl);
+    // First materialize cleanly with generous memory so the inferred graph has ~3,600 triples.
+    materialize(&s, &Profile::OwlRl, &opts_compressed()).unwrap();
+    // Second materialization has ~100% old/new overlap; a tight budget that cannot hold both
+    // `new_set` and `old_set` must refuse cleanly with `MemoryLimitExceeded`.
+    let tight = ReasonOptions {
+        max_memory: Some(128 * 1024),
+        ..opts_compressed()
+    };
+    let err = materialize(&s, &Profile::OwlRl, &tight)
+        .expect_err("tight memory cap must refuse overlapping rematerialization");
+    assert!(
+        err.downcast_ref::<MemoryLimitExceeded>().is_some(),
+        "expected MemoryLimitExceeded, got {err:#}"
+    );
+
+    // 2. Large dynamically derived equality edge batch under a tight memory cap.
+    let mut fp_ttl = String::from("ex:fp a owl:FunctionalProperty .\n");
+    for i in 0..250 {
+        fp_ttl += &format!("ex:hub ex:fp ex:v{i} .\n");
+    }
+    let s2 = store(&fp_ttl);
+    let tiny = ReasonOptions {
+        max_memory: Some(64 * 1024),
+        ..opts_compressed()
+    };
+    let err2 = infer_compressed(s2.snapshot(), &Profile::OwlRl, &tiny)
+        .err()
+        .expect("tiny memory cap must refuse large equality edge batch");
+    assert!(
+        err2.downcast_ref::<MemoryLimitExceeded>().is_some(),
+        "expected MemoryLimitExceeded, got {err2:#}"
+    );
+}
+
+/// P2 #7: Cancellation flipped mid-run (not pre-set) promptly stops equality processing and
+/// streaming expansion.
+#[test]
+fn mid_run_cancellation_stops_compressed_reasoning_and_expansion() {
+    let mut ttl = String::from(
+        "ex:fp a owl:FunctionalProperty .\n
+         ex:Student rdfs:subClassOf ex:Person .\n
+         ex:n0 a ex:Student .\n",
+    );
+    for i in 0..400 {
+        ttl += &format!("ex:n{i} owl:sameAs ex:n{} .\n", i + 1);
+        ttl += &format!("ex:hub ex:fp ex:m{i} .\n");
+    }
+    let s = store(&ttl);
+
+    // 1. Mid-run cancellation triggered from the progress callback (NOT pre-set!).
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_cb = cancel.clone();
+    let opts = ReasonOptions {
+        cancel: Some(cancel.clone()),
+        progress: Some(Arc::new(move |frac, _msg| {
+            if frac >= 0.1 {
+                cancel_cb.store(true, Ordering::Relaxed);
+            }
+        })),
+        ..opts_compressed()
+    };
+    let err = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts)
+        .err()
+        .expect("mid-run cancellation must fail");
+    assert!(err.to_string().contains("cancelled"), "{err:#}");
+
+    // 2. Mid-scan cancellation during streaming expansion of a completed compressed closure.
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    let opts2 = ReasonOptions {
+        cancel: Some(cancel2.clone()),
+        ..opts_compressed()
+    };
+    let closed = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts2).unwrap();
+    assert!(closed.is_compressed());
+    let mut seen = 0usize;
+    let err2 = closed
+        .stream_derived(|_| {
+            seen += 1;
+            if seen == 50 {
+                cancel2.store(true, Ordering::Relaxed);
+            }
+            Ok(true)
+        })
+        .expect_err("mid-stream cancellation must fail");
+    assert!(err2.to_string().contains("cancelled"), "{err2:#}");
+    assert!(seen < 5_000, "stream should stop promptly, saw {seen}");
+}
+
+/// P2 #8: Many disjoint small `owl:sameAs` classes scale linearly (O(1) per-union budget
+/// reconciliation instead of O(N^2) walking all classes).
+#[test]
+fn many_disjoint_sameas_pairs_scale_linearly() {
+    let n = 2_000usize;
+    let mut ttl = String::new();
+    for i in 0..n {
+        ttl += &format!("ex:a{i} owl:sameAs ex:b{i} .\n");
+    }
+    let s = store(&ttl);
+    let t0 = Instant::now();
+    let closed = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
+    let elapsed = t0.elapsed();
+    assert!(closed.is_compressed());
+    assert_eq!(closed.equiv_class_count(), n);
+    assert_eq!(closed.equiv_member_count(), 2 * n);
+    assert!(
+        elapsed.as_secs() < 10,
+        "2,000 disjoint sameAs pairs took {elapsed:?}"
+    );
+    assert!(closed.same_as(&ex_term("a0"), &ex_term("b0")));
+    assert!(closed.same_as(&ex_term("a1999"), &ex_term("b1999")));
+    assert!(!closed.same_as(&ex_term("a0"), &ex_term("b1")));
 }
 
 #[test]

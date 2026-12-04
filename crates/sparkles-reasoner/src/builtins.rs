@@ -405,8 +405,28 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
         NotBNode => t.kind(a(0)) != Kind::BNode,
         IsFunctor => false,
         NotFunctor => true,
-        IsDType => is_dtype(t, a(0), a(1)),
-        NotDType => !is_dtype(t, a(0), a(1)),
+        IsDType => {
+            let (v, dt) = (a(0), a(1));
+            if matches!(bi.args[1], Slot::Var(_))
+                && let Some(eq) = ev.g.equiv()
+                && let Some(ms) = eq.members(dt)
+            {
+                ms.iter().any(|&d| is_dtype(t, v, d))
+            } else {
+                is_dtype(t, v, dt)
+            }
+        }
+        NotDType => {
+            let (v, dt) = (a(0), a(1));
+            if matches!(bi.args[1], Slot::Var(_))
+                && let Some(eq) = ev.g.equiv()
+                && let Some(ms) = eq.members(dt)
+            {
+                ms.iter().any(|&d| !is_dtype(t, v, d))
+            } else {
+                !is_dtype(t, v, dt)
+            }
+        }
         NoValue => {
             let opt = |i: usize| bi.args.get(i).map(|s| ev.val(*s, b)).filter(|&v| v != 0);
             let (s, p, o) = (opt(0), opt(1), opt(2));

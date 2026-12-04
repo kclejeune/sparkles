@@ -1007,7 +1007,31 @@ impl Derivation {
     /// geometries flagged explicit. When `owl:sameAs` compression is active and non-empty,
     /// the expanded derived facts are materialized into the explicit closure graph so
     /// backward/forward incremental maintenance and witness tracking work unchanged.
-    fn into_closure(self) -> anyhow::Result<incremental::Closure> {
+    fn into_closure(
+        self,
+        max_inferred: Option<usize>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> anyhow::Result<incremental::Closure> {
+        self.into_closure_inner(max_inferred, None, cancel)?
+            .ok_or_else(|| anyhow::anyhow!("closure exceeded cache limit"))
+    }
+
+    /// Like [`into_closure`](Self::into_closure), but stops immediately and returns
+    /// `Ok(None)` if the expanded derived fact count exceeds `cache_limit`.
+    fn into_closure_bounded(
+        self,
+        cache_limit: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> anyhow::Result<Option<incremental::Closure>> {
+        self.into_closure_inner(None, Some(cache_limit), cancel)
+    }
+
+    fn into_closure_inner(
+        self,
+        max_inferred: Option<usize>,
+        cache_limit: Option<usize>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> anyhow::Result<Option<incremental::Closure>> {
         let Derivation {
             mut graph,
             terms,
@@ -1021,7 +1045,24 @@ impl Derivation {
         if graph.equiv().is_some_and(|e| !e.is_empty()) {
             let mut expanded: Vec<[u64; 3]> = Vec::new();
             let mut exp_held = Held::new(&budget);
-            equiv::stream_derived_ids(&graph, None, |t| {
+            let mut over_cache = false;
+            equiv::stream_derived_ids(&graph, cancel, |t| {
+                let next_len = expanded.len() + 1;
+                if let Some(limit) = max_inferred
+                    && next_len > limit
+                {
+                    return Err(InferredLimitExceeded {
+                        limit,
+                        context: " (expanding owl:sameAs equivalence classes)".into(),
+                    }
+                    .into());
+                }
+                if let Some(cap) = cache_limit
+                    && next_len > cap
+                {
+                    over_cache = true;
+                    return Ok(false);
+                }
                 if expanded.len() == expanded.capacity() {
                     let old = expanded.capacity();
                     let next = (old * 2).max(64);
@@ -1032,6 +1073,12 @@ impl Derivation {
                 expanded.push(t);
                 Ok(true)
             })?;
+            if over_cache {
+                return Ok(None);
+            }
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                anyhow::bail!("reasoning cancelled");
+            }
             let relations = graph.is_hidden(ir::lower::key(ir::RelId(0)));
             drop(graph);
             let mut explicit = graph::Graph::try_with_base_capacity(base, expanded.len(), &budget)?;
@@ -1045,6 +1092,11 @@ impl Derivation {
             }
             graph = explicit;
         } else {
+            if let Some(cap) = cache_limit
+                && graph.derived_len() > cap
+            {
+                return Ok(None);
+            }
             graph.take_equiv();
         }
         let mut c = incremental::Closure::new(graph, terms)?;
@@ -1063,7 +1115,10 @@ impl Derivation {
             c.try_settle()?;
         }
         budget.check_peak()?;
-        Ok(c)
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            anyhow::bail!("reasoning cancelled");
+        }
+        Ok(Some(c))
     }
 }
 
@@ -1904,7 +1959,7 @@ fn materialize_admitted(
     let (closure, witnesses) = match wanted_witnesses(opts)? {
         Some(max) => {
             progress(opts, 0.9, "recording witnesses");
-            let mut c = d.into_closure()?;
+            let mut c = d.into_closure(Some(opts.max_inferred), opts.cancel.as_deref())?;
             let w =
                 exec.install(|| build_witnesses(&mut c, profile, extras, max, &budget, opts))?;
             // the witness pass reads the input graphs too
@@ -2077,13 +2132,20 @@ impl ClosureState {
     }
 
     /// The closure in memory, when a cache would keep it.
-    fn for_cache(self, cache: &Cache) -> Option<incremental::Closure> {
+    fn for_cache(
+        self,
+        cache: &Cache,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<incremental::Closure> {
+        let limit = cache.limit();
         match self {
-            ClosureState::Ready(c) => Some(c),
-            ClosureState::Derived(d) if d.closure_len() <= cache.limit() => d
-                .into_closure()
+            ClosureState::Ready(c) if c.graph.live() <= limit => Some(c),
+            ClosureState::Ready(_) => None,
+            ClosureState::Derived(d) if d.closure_len() <= limit => d
+                .into_closure_bounded(limit, cancel)
                 .map_err(|e| tracing::warn!("keeping the closure for incremental runs: {e:#}"))
-                .ok(),
+                .ok()
+                .flatten(),
             ClosureState::Derived(_) => None,
         }
     }
@@ -2548,7 +2610,12 @@ fn finish(
         // keeping the closure after the commit is charged strictly: a closure that does
         // not fit is not kept, and the run still succeeds
         if let Some(cache) = inc.cache
-            && let Some(closure) = state.for_cache(cache)
+            && done
+                .written
+                .inferred
+                .saturating_add(done.written.generalized)
+                <= cache.limit() as u64
+            && let Some(closure) = state.for_cache(cache, opts.cancel.as_deref())
         {
             match maintain::keep(
                 store,
@@ -2731,11 +2798,11 @@ fn write_full(
         Ok(true)
     })?;
     if compressed_non_empty {
-        held.try_grow(budget::table_bytes(
-            budget::table_capacity(new_triples.len()),
-            fact,
-        ))
-        .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+        let overlap_bound = old.len().min(new_triples.len());
+        let new_set_bytes = budget::table_bytes(budget::table_capacity(new_triples.len()), fact);
+        let old_set_bytes = budget::table_bytes(budget::table_capacity(overlap_bound), fact);
+        held.try_grow(new_set_bytes.saturating_add(old_set_bytes))
+            .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
     }
 
     let new_set: FxHashSet<[Id; 3]> = new_triples.iter().copied().collect();
@@ -3504,7 +3571,7 @@ pub fn dred_overdeletion(
         magic: None,
         sampled_planning: false,
     };
-    let mut c = d.into_closure()?;
+    let mut c = d.into_closure(None, None)?;
     incremental::dred_overdeletion(&mut c, &rules, &limits, &removed)
 }
 
@@ -3761,6 +3828,11 @@ pub fn bench_plan_probe(on: bool) {
 /// Run the rules over a snapshot's input graphs with Union-Find `owl:sameAs` canonical
 /// equivalence compression and return a [`CompressedClosure`] without materializing
 /// quadratic `owl:sameAs` cliques into memory.
+///
+/// [`ReasonOptions::max_inferred`] bounds the canonical derived tier during fixpoint
+/// evaluation (`CompressedClosure::report().inferred` reports the live canonical derived
+/// count), and is retained on the returned closure to bound full expansion in
+/// [`CompressedClosure::expand_derived`].
 pub fn infer_compressed(
     snap: Arc<Snapshot>,
     profile: &Profile,
@@ -3811,6 +3883,8 @@ pub fn infer_compressed_with(
             terms: d.terms,
             report,
             same_as_id,
+            max_inferred: opts.max_inferred,
+            cancel: opts.cancel.clone(),
             _budget: d.budget,
         })
     })

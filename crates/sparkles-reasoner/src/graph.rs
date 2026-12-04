@@ -198,8 +198,11 @@ impl Graph {
         &mut self,
         demoted: &[u64],
         list_ids: Option<[u64; 3]>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        stopped: &dyn Fn() -> bool,
     ) -> anyhow::Result<(Vec<Triple>, Held)> {
+        if stopped() {
+            anyhow::bail!("reasoning cancelled");
+        }
         let budget = self.held.budget().clone();
         let mut held = Held::new(&budget);
         if demoted.is_empty() || self.equiv.is_none() {
@@ -214,6 +217,13 @@ impl Graph {
         let mut to_kill: Vec<Triple> = Vec::new();
         let mut kill_held = Held::new(&budget);
         let mut ticks = 0usize;
+        let check_stop = |ticks: &mut usize| -> anyhow::Result<()> {
+            *ticks += 1;
+            if *ticks & 0x3FF == 0 && stopped() {
+                anyhow::bail!("reasoning cancelled");
+            }
+            Ok(())
+        };
 
         let push_triple =
             |v: &mut Vec<Triple>, h: &mut Held, t: Triple| -> Result<(), BudgetFailure> {
@@ -246,12 +256,7 @@ impl Graph {
         };
 
         for &d in demoted {
-            ticks += 1;
-            if ticks & 0x3FF == 0
-                && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-            {
-                anyhow::bail!("reasoning cancelled");
-            }
+            check_stop(&mut ticks)?;
             // 1. Scan base tier for any triple mentioning `d` in s, p, or o.
             if let Some(base) = self.base.clone() {
                 let eq = self.equiv.as_ref().expect("checked");
@@ -265,6 +270,11 @@ impl Graph {
                         break;
                     }
                     base.for_each(pat.0, pat.1, pat.2, |t| {
+                        ticks += 1;
+                        if ticks & 0x3FF == 0 && stopped() {
+                            err = Some(anyhow::anyhow!("reasoning cancelled"));
+                            return false;
+                        }
                         if t[1] == same_as {
                             return true;
                         }
@@ -300,6 +310,7 @@ impl Graph {
                 ] {
                     let cands = self.cands(pat.0, pat.1, pat.2, self.offset(), end);
                     for r in cands.iter() {
+                        check_stop(&mut ticks)?;
                         if !self.alive(r) {
                             continue;
                         }
@@ -328,10 +339,14 @@ impl Graph {
         // Kill all non-canonical derived rows (duplicates in `to_kill` are harmless:
         // `self.kill` returns `Ok(false)` for an already-killed triple).
         for t in &to_kill {
+            check_stop(&mut ticks)?;
             self.kill(t)?;
         }
         drop(to_kill);
         drop(kill_held);
+        if stopped() {
+            anyhow::bail!("reasoning cancelled");
+        }
         Ok((rewritten, held))
     }
 

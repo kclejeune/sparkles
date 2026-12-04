@@ -87,7 +87,17 @@ pub(crate) struct EquivTable {
     irreflexive: bool,
     parent: FxHashMap<u64, u64>,
     classes: FxHashMap<u64, Vec<u64>>,
+    /// Incremental byte capacity sum of all `Vec<u64>` values in `classes`, keeping
+    /// `heap_bytes()` strictly `O(1)` per union even with many disjoint small classes.
+    member_vec_bytes: usize,
     pinned: FxHashSet<u64>,
+    /// Terms `x` with an asserted base triple `(x, owl:sameAs, x)`.
+    base_self_same_as: FxHashSet<u64>,
+    /// Terms `x` with a rule-derived ground diagonal `(x, owl:sameAs, x)`.
+    derived_self_exact: FxHashSet<u64>,
+    /// Canonical roots `r` whose entire equivalence class derives `(m, owl:sameAs, m)`
+    /// via a non-ground rule head without `notEqual`.
+    derived_self_classes: FxHashSet<u64>,
     held: Held,
     merges: u64,
 }
@@ -106,22 +116,25 @@ impl EquivTable {
             irreflexive,
             parent: FxHashMap::default(),
             classes: FxHashMap::default(),
+            member_vec_bytes: 0,
             pinned,
+            base_self_same_as: FxHashSet::default(),
+            derived_self_exact: FxHashSet::default(),
+            derived_self_classes: FxHashSet::default(),
             held,
             merges: 0,
         })
     }
 
+    #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
-        let mut n = table_bytes(self.parent.capacity(), size_of::<(u64, u64)>());
-        n += table_bytes(self.classes.capacity(), size_of::<(u64, Vec<u64>)>());
-        n += self
-            .classes
-            .values()
-            .map(|v| v.capacity() * size_of::<u64>())
-            .sum::<usize>();
-        n += table_bytes(self.pinned.capacity(), size_of::<u64>());
-        n
+        table_bytes(self.parent.capacity(), size_of::<(u64, u64)>())
+            + table_bytes(self.classes.capacity(), size_of::<(u64, Vec<u64>)>())
+            + self.member_vec_bytes
+            + table_bytes(self.pinned.capacity(), size_of::<u64>())
+            + table_bytes(self.base_self_same_as.capacity(), size_of::<u64>())
+            + table_bytes(self.derived_self_exact.capacity(), size_of::<u64>())
+            + table_bytes(self.derived_self_classes.capacity(), size_of::<u64>())
     }
 
     #[inline]
@@ -134,9 +147,142 @@ impl EquivTable {
         self.irreflexive
     }
 
+    /// Whether there are no plural equivalence classes and no rule-derived diagonal
+    /// `owl:sameAs` self-pairs to expand at output boundaries.
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.classes.is_empty()
+            && self.derived_self_exact.is_empty()
+            && self.derived_self_classes.is_empty()
+    }
+
+    /// Record an asserted base triple `(x, owl:sameAs, x)`.
+    pub(crate) fn record_base_self(&mut self, x: u64) -> Result<(), BudgetFailure> {
+        if self.base_self_same_as.contains(&x) {
+            return Ok(());
+        }
+        let add = set_growth_bytes(&self.base_self_same_as, 1);
+        self.held.try_grow(add)?;
+        self.base_self_same_as.reserve(1);
+        self.base_self_same_as.insert(x);
+        self.held.set(self.heap_bytes())?;
+        Ok(())
+    }
+
+    /// Record a rule-derived ground diagonal `(x, owl:sameAs, x)`. Returns `true` if newly
+    /// recorded (not already present as a base or derived self-triple).
+    pub(crate) fn record_derived_self_exact(&mut self, x: u64) -> Result<bool, BudgetFailure> {
+        if self.derived_self_exact.contains(&x) || self.base_self_same_as.contains(&x) {
+            return Ok(false);
+        }
+        let add = set_growth_bytes(&self.derived_self_exact, 1);
+        self.held.try_grow(add)?;
+        self.derived_self_exact.reserve(1);
+        self.derived_self_exact.insert(x);
+        self.held.set(self.heap_bytes())?;
+        Ok(true)
+    }
+
+    /// Record a rule-derived class-wide diagonal `(m, owl:sameAs, m)` for every member `m`
+    /// of `x`'s equivalence class. Returns `true` if newly recorded.
+    pub(crate) fn record_derived_self_class(&mut self, x: u64) -> Result<bool, BudgetFailure> {
+        let r = self.rep(x);
+        if self.derived_self_classes.contains(&r) {
+            return Ok(false);
+        }
+        let add = set_growth_bytes(&self.derived_self_classes, 1);
+        self.held.try_grow(add)?;
+        self.derived_self_classes.reserve(1);
+        self.derived_self_classes.insert(r);
+        self.held.set(self.heap_bytes())?;
+        Ok(true)
+    }
+
+    /// Whether the exact RDF closure contains the diagonal triple `(x, owl:sameAs, x)`.
+    #[inline]
+    pub(crate) fn has_self_triple(&self, x: u64) -> bool {
+        if self.base_self_same_as.contains(&x) || self.derived_self_exact.contains(&x) {
+            return true;
+        }
+        let r = self.rep(x);
+        if self.derived_self_classes.contains(&r) {
+            return true;
+        }
+        !self.irreflexive && self.is_plural_root(r)
+    }
+
+    /// Whether the exact RDF closure contains the triple `(x, owl:sameAs, y)`.
+    #[inline]
+    pub(crate) fn has_same_as_triple(&self, x: u64, y: u64) -> bool {
+        if x == y {
+            self.has_self_triple(x)
+        } else {
+            self.same_as(x, y)
+        }
+    }
+
+    /// All terms `x` for which `(x, owl:sameAs, x)` is in the exact RDF closure (asserted
+    /// or derived), in ascending ID order with no duplicates.
+    pub(crate) fn all_self_triples(&self) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::new();
+        out.extend(self.base_self_same_as.iter().copied());
+        out.extend(self.derived_self_exact.iter().copied());
+        for &r in &self.derived_self_classes {
+            if let Some(ms) = self.classes.get(&r) {
+                out.extend(ms.iter().copied());
+            } else {
+                out.push(r);
+            }
+        }
+        if !self.irreflexive {
+            for ms in self.classes.values() {
+                out.extend(ms.iter().copied());
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Derived diagonal `owl:sameAs` terms (`(x, owl:sameAs, x)` not asserted in `base`
+    /// and not already emitted by a reflexive `!irreflexive` plural class), sorted and
+    /// deduplicated, charged to `budget`.
+    pub(crate) fn try_extra_derived_selfs(
+        &self,
+        budget: &Arc<Budget>,
+    ) -> Result<(Vec<u64>, Held), BudgetFailure> {
+        let cap = self.derived_self_exact.len()
+            + self
+                .derived_self_classes
+                .iter()
+                .map(|&r| self.classes.get(&r).map_or(1, Vec::len))
+                .sum::<usize>();
+        let held = Held::try_new(budget, cap * size_of::<u64>())?;
+        let mut out = Vec::with_capacity(cap);
+        for &x in &self.derived_self_exact {
+            let covered_by_plural = !self.irreflexive && self.is_plural(x);
+            if !covered_by_plural && !self.base_self_same_as.contains(&x) {
+                out.push(x);
+            }
+        }
+        for &r in &self.derived_self_classes {
+            let covered_by_plural = !self.irreflexive && self.is_plural_root(r);
+            if covered_by_plural {
+                continue;
+            }
+            if let Some(ms) = self.classes.get(&r) {
+                for &m in ms {
+                    if !self.base_self_same_as.contains(&m) {
+                        out.push(m);
+                    }
+                }
+            } else if !self.base_self_same_as.contains(&r) {
+                out.push(r);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok((out, held))
     }
 
     #[inline]
@@ -214,12 +360,34 @@ impl EquivTable {
         roots
     }
 
-    /// All terms currently mapped to a representative other than themselves.
-    pub(crate) fn non_rep_members(&self) -> Vec<u64> {
-        self.parent
-            .iter()
-            .filter_map(|(&m, &r)| (m != r).then_some(m))
-            .collect()
+    /// Budget-charged sorted list of all plural class roots.
+    pub(crate) fn try_sorted_roots(
+        &self,
+        budget: &Arc<Budget>,
+    ) -> Result<(Vec<u64>, Held), BudgetFailure> {
+        let n = self.classes.len();
+        let held = Held::try_new(budget, n * size_of::<u64>())?;
+        let mut roots = Vec::with_capacity(n);
+        roots.extend(self.classes.keys().copied());
+        roots.sort_unstable();
+        Ok((roots, held))
+    }
+
+    /// Budget-charged list of all terms currently mapped to a representative other than
+    /// themselves.
+    pub(crate) fn try_non_rep_members(
+        &self,
+        budget: &Arc<Budget>,
+    ) -> Result<(Vec<u64>, Held), BudgetFailure> {
+        let n = self.parent.len().saturating_sub(self.classes.len());
+        let held = Held::try_new(budget, n * size_of::<u64>())?;
+        let mut out = Vec::with_capacity(n);
+        out.extend(
+            self.parent
+                .iter()
+                .filter_map(|(&m, &r)| (m != r).then_some(m)),
+        );
+        Ok((out, held))
     }
 
     /// Sort each equivalence class member list in ascending ID order so expansion and
@@ -231,7 +399,8 @@ impl EquivTable {
     }
 
     /// Merge the equivalence classes of `a` and `b`, charging any allocation growth to
-    /// the budget before mutating.
+    /// the budget before mutating. Runs in `O(min(|class(a)|, |class(b)|))` with `O(1)`
+    /// budget reconciliation.
     pub(crate) fn union(&mut self, a: u64, b: u64) -> Result<UnionOutcome, BudgetFailure> {
         if a == b {
             return Ok(UnionOutcome::Unchanged);
@@ -261,6 +430,13 @@ impl EquivTable {
         let kept_in = self.classes.contains_key(&kept);
         let demoted_in = self.classes.contains_key(&demoted);
         let kept_was_singleton = !kept_in;
+        let migrate_self_class = self.derived_self_classes.contains(&demoted)
+            && !self.derived_self_classes.contains(&kept);
+        let self_class_add = if migrate_self_class {
+            set_growth_bytes(&self.derived_self_classes, 1)
+        } else {
+            0
+        };
 
         match (kept_in, demoted_in) {
             (false, false) => {
@@ -269,22 +445,29 @@ impl EquivTable {
                 let parent_add = map_growth_bytes(&self.parent, 2);
                 let classes_add = map_growth_bytes(&self.classes, 1);
                 let vec_bytes = 2 * size_of::<u64>();
-                self.held.try_grow(parent_add + classes_add + vec_bytes)?;
+                self.held
+                    .try_grow(parent_add + classes_add + vec_bytes + self_class_add)?;
                 self.parent.reserve(2);
                 self.classes.reserve(1);
                 self.parent.insert(kept, kept);
                 self.parent.insert(demoted, kept);
-                self.classes.insert(kept, vec![kept, demoted]);
+                let members = vec![kept, demoted];
+                self.member_vec_bytes += members.capacity() * size_of::<u64>();
+                self.classes.insert(kept, members);
             }
             (true, false) => {
                 // `kept` is plural, `demoted` is singleton: add 1 entry to `parent` and
                 // push `demoted` to `classes[kept]`.
                 let parent_add = map_growth_bytes(&self.parent, 1);
                 let vec_add = vec_growth_bytes(&self.classes[&kept], 1);
-                self.held.try_grow(parent_add + vec_add)?;
+                self.held.try_grow(parent_add + vec_add + self_class_add)?;
                 self.parent.reserve(1);
                 self.parent.insert(demoted, kept);
-                self.classes.get_mut(&kept).expect("present").push(demoted);
+                let v = self.classes.get_mut(&kept).expect("present");
+                let old_bytes = v.capacity() * size_of::<u64>();
+                v.push(demoted);
+                let new_bytes = v.capacity() * size_of::<u64>();
+                self.member_vec_bytes = self.member_vec_bytes - old_bytes + new_bytes;
             }
             (false, true) => {
                 // `kept` is singleton (pinned), `demoted` is plural: move `demoted`'s
@@ -292,9 +475,11 @@ impl EquivTable {
                 let parent_add = map_growth_bytes(&self.parent, 1);
                 let classes_add = map_growth_bytes(&self.classes, 1);
                 let vec_add = vec_growth_bytes(&self.classes[&demoted], 1);
-                self.held.try_grow(parent_add + classes_add + vec_add)?;
+                self.held
+                    .try_grow(parent_add + classes_add + vec_add + self_class_add)?;
                 self.parent.reserve(1);
                 let mut members = self.classes.remove(&demoted).expect("present");
+                let old_bytes = members.capacity() * size_of::<u64>();
                 for &m in &members {
                     if let Some(slot) = self.parent.get_mut(&m) {
                         *slot = kept;
@@ -302,25 +487,32 @@ impl EquivTable {
                 }
                 self.parent.insert(kept, kept);
                 members.push(kept);
+                let new_bytes = members.capacity() * size_of::<u64>();
+                self.member_vec_bytes = self.member_vec_bytes - old_bytes + new_bytes;
                 self.classes.insert(kept, members);
             }
             (true, true) => {
                 // Both are plural: charge growth of `classes[kept]` BEFORE removing `demoted`.
                 let add_len = self.classes[&demoted].len();
                 let vec_add = vec_growth_bytes(&self.classes[&kept], add_len);
-                self.held.try_grow(vec_add)?;
+                self.held.try_grow(vec_add + self_class_add)?;
                 let small = self.classes.remove(&demoted).expect("present");
+                let small_bytes = small.capacity() * size_of::<u64>();
                 for &m in &small {
                     if let Some(slot) = self.parent.get_mut(&m) {
                         *slot = kept;
                     }
                 }
-                self.classes
-                    .get_mut(&kept)
-                    .expect("present")
-                    .extend_from_slice(&small);
+                let kept_vec = self.classes.get_mut(&kept).expect("present");
+                let old_bytes = kept_vec.capacity() * size_of::<u64>();
+                kept_vec.extend_from_slice(&small);
+                let new_bytes = kept_vec.capacity() * size_of::<u64>();
                 drop(small);
+                self.member_vec_bytes = self.member_vec_bytes - small_bytes - old_bytes + new_bytes;
             }
+        }
+        if self.derived_self_classes.remove(&demoted) {
+            self.derived_self_classes.insert(kept);
         }
         self.merges += 1;
         let actual = self.heap_bytes();
@@ -352,6 +544,17 @@ fn map_growth_bytes<K, V>(map: &FxHashMap<K, V>, add: usize) -> usize {
     }
 }
 
+fn set_growth_bytes<T>(set: &FxHashSet<T>, add: usize) -> usize {
+    let cap = set.capacity();
+    let len = set.len();
+    let next = table_grown(cap, len, add);
+    if next == cap {
+        0
+    } else {
+        table_bytes(next, size_of::<T>())
+    }
+}
+
 fn vec_growth_bytes<T>(v: &Vec<T>, add: usize) -> usize {
     let need = v.len() + add;
     if need <= v.capacity() {
@@ -372,6 +575,20 @@ pub(crate) struct UnaryEqRule {
     pub head_p: u64,
 }
 
+/// How a non-replaced rule may emit diagonal `(x, owl:sameAs, x)` triples when its head
+/// endpoints share the same canonical representative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SameAsSelfMode {
+    /// Rule cannot derive diagonal `(x, owl:sameAs, x)` (e.g., guarded by `notEqual(s, o)`
+    /// or has no `owl:sameAs` head).
+    None,
+    /// Rule has ground constant head `(Const(c), owl:sameAs, Const(c))` without `notEqual`.
+    Exact,
+    /// Rule has non-ground `owl:sameAs` head without `notEqual` — applies to the entire
+    /// equivalence class of the emitted canonical representative.
+    Class,
+}
+
 /// Detected `owl:sameAs` compression plan for a compiled rule set.
 #[derive(Debug)]
 pub(crate) struct SameAsPlan {
@@ -381,9 +598,19 @@ pub(crate) struct SameAsPlan {
     pub replaced: FxHashSet<usize>,
     /// Rules like `eq-class` / `eq-prop` evaluated directly over plural class roots.
     pub unary_eq: Vec<UnaryEqRule>,
-    /// Remaining rules containing `notEqual(?a, ?b)` that can newly fire when a term
-    /// transitions from a singleton class to a plural class.
+    /// Remaining rules containing `notEqual` that can newly fire when a term transitions
+    /// from a singleton class to a plural class.
     pub plural_sensitive: Vec<usize>,
+    /// Remaining rules containing `isDType` / `notDType` with a variable datatype argument
+    /// that can newly fire whenever any class gains a new member.
+    pub dtype_sensitive: Vec<usize>,
+    /// Per non-replaced rule index: whether emitting `(x, owl:sameAs, x)` is exact,
+    /// class-wide, or impossible.
+    pub self_mode: Vec<SameAsSelfMode>,
+    /// If the rule set contains `rdf1` (`(?x ?p ?y) -> (?p rdf:type rdf:Property)`), the
+    /// triple `[owl:sameAs, rdf:type, rdf:Property]` to emit whenever any `owl:sameAs`
+    /// triple exists in the input or derivation.
+    pub rdf1_triple: Option<Triple>,
     /// Constant term IDs referenced by non-replaced rules; kept as canonical roots
     /// when merged with non-constants.
     pub pinned: FxHashSet<u64>,
@@ -397,7 +624,7 @@ impl SameAsPlan {
         rules: &[CRule],
         terms: &Terms,
         magic: Option<&FxHashSet<u64>>,
-    ) -> Result<Option<SameAsPlan>, BudgetFailure> {
+    ) -> Result<Option<(SameAsPlan, SameAsSchemaGuard)>, BudgetFailure> {
         if magic.is_some() {
             return Ok(None);
         }
@@ -426,12 +653,17 @@ impl SameAsPlan {
         let same_as = terms.id_for(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(
             OWL_SAME_AS,
         )))?;
+        let guard = SameAsSchemaGuard::new(same_as, terms)?;
+        let rdf_property = terms.id_for(&Term::NamedNode(rdf::PROPERTY.into_owned()))?;
+        let sym_prop = terms.id_for(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+            "http://www.w3.org/2002/07/owl#SymmetricProperty",
+        )))?;
 
         let mut eq_sym: Option<usize> = None;
         let mut eq_trans: Option<(usize, bool)> = None;
-        let mut eq_rep_s: Option<usize> = None;
+        let mut eq_rep_s: Option<(usize, bool)> = None;
         let mut eq_rep_p: Option<usize> = None;
-        let mut eq_rep_o: Option<usize> = None;
+        let mut eq_rep_o: Option<(usize, bool)> = None;
         let mut unary_eq: Vec<UnaryEqRule> = Vec::new();
         let mut replaced: FxHashSet<usize> = FxHashSet::default();
 
@@ -442,14 +674,14 @@ impl SameAsPlan {
             } else if let Some(irr) = match_eq_trans(r, same_as) {
                 eq_trans = Some((i, irr));
                 replaced.insert(i);
-            } else if is_eq_rep(r, same_as, 0) {
-                eq_rep_s = Some(i);
+            } else if let Some(skips) = match_eq_rep(r, same_as, 0) {
+                eq_rep_s = Some((i, skips));
                 replaced.insert(i);
-            } else if is_eq_rep(r, same_as, 1) {
+            } else if match_eq_rep(r, same_as, 1).is_some() {
                 eq_rep_p = Some(i);
                 replaced.insert(i);
-            } else if is_eq_rep(r, same_as, 2) {
-                eq_rep_o = Some(i);
+            } else if let Some(skips) = match_eq_rep(r, same_as, 2) {
+                eq_rep_o = Some((i, skips));
                 replaced.insert(i);
             } else if let Some(u) = match_unary_eq(r, same_as) {
                 unary_eq.push(u);
@@ -459,13 +691,35 @@ impl SameAsPlan {
 
         // All 5 congruence rules must be present so canonical rewriting is both sound
         // and complete for the rule set.
-        let (Some(_), Some((_, irreflexive)), Some(_), Some(_), Some(_)) =
-            (eq_sym, eq_trans, eq_rep_s, eq_rep_p, eq_rep_o)
+        let (
+            Some(_),
+            Some((_, trans_irr)),
+            Some((_, rep_s_skips)),
+            Some(_),
+            Some((_, rep_o_skips)),
+        ) = (eq_sym, eq_trans, eq_rep_s, eq_rep_p, eq_rep_o)
         else {
             return Ok(None);
         };
+        // Plural equivalence classes omit reflexive `(x, sameAs, x)` triples only when
+        // `eq-trans` has `notEqual(?x, ?z)` AND `eq-rep-s`/`eq-rep-o` skip `owl:sameAs`.
+        let irreflexive = trans_irr && rep_s_skips && rep_o_skips;
 
-        // Refuse if any non-replaced rule directly reads `owl:sameAs` in a body atom.
+        let mut pinned: FxHashSet<u64> = FxHashSet::default();
+        let mut plural_sensitive: Vec<usize> = Vec::new();
+        let mut dtype_sensitive: Vec<usize> = Vec::new();
+        let mut self_mode = vec![SameAsSelfMode::None; rules.len()];
+        let mut rdf1_triple: Option<Triple> = None;
+
+        // Validate every non-replaced rule for exact semantic equivalence under canonical
+        // compression:
+        // 1. No direct `owl:sameAs` body atom.
+        // 2. Every variable-predicate body atom must either be `rdf1`, `prp-symp`, or
+        //    have its predicate variable excluded from `owl:sameAs` by `SameAsSchemaGuard`.
+        // 3. No variable may appear in multiple `notEqual` builtins or overlap across
+        //    `notEqual` / `equal` / `isDType` / `notDType` builtins (preventing correlated
+        //    multi-variable inequalities like a 3-clique `notEqual` triangle from firing on
+        //    a 2-member equivalence class).
         for (i, r) in rules.iter().enumerate() {
             if replaced.contains(&i) {
                 continue;
@@ -473,15 +727,20 @@ impl SameAsPlan {
             if r.atoms.iter().any(|a| a.p == Slot::Const(same_as)) {
                 return Ok(None);
             }
-        }
-
-        // Collect pinned rule constants and plural-sensitive `notEqual` rules.
-        let mut pinned: FxHashSet<u64> = FxHashSet::default();
-        let mut plural_sensitive: Vec<usize> = Vec::new();
-        for (i, r) in rules.iter().enumerate() {
-            if replaced.contains(&i) {
-                continue;
+            if !rule_var_predicates_safe(r, same_as, &guard, rdf_property, sym_prop) {
+                return Ok(None);
             }
+            if is_rdf1(r, guard.rdf_type, rdf_property) {
+                rdf1_triple = Some([same_as, guard.rdf_type, rdf_property]);
+            }
+            if !rule_builtins_safe(r) {
+                return Ok(None);
+            }
+            let Some(mode) = rule_same_as_self_mode(r, same_as) else {
+                return Ok(None);
+            };
+            self_mode[i] = mode;
+
             for a in &r.atoms {
                 for s in [a.s, a.p, a.o] {
                     if let Slot::Const(c) = s
@@ -514,6 +773,9 @@ impl SameAsPlan {
             if is_plural_sensitive(r, same_as) {
                 plural_sensitive.push(i);
             }
+            if is_dtype_sensitive(r) {
+                dtype_sensitive.push(i);
+            }
         }
 
         let list_ids = if rules.iter().any(reads_lists) {
@@ -528,20 +790,34 @@ impl SameAsPlan {
             None
         };
 
-        Ok(Some(SameAsPlan {
-            same_as,
-            irreflexive,
-            replaced,
-            unary_eq,
-            plural_sensitive,
-            pinned,
-            list_ids,
-        }))
+        Ok(Some((
+            SameAsPlan {
+                same_as,
+                irreflexive,
+                replaced,
+                unary_eq,
+                plural_sensitive,
+                dtype_sensitive,
+                self_mode,
+                rdf1_triple,
+                pinned,
+                list_ids,
+            },
+            guard,
+        )))
     }
 
     #[inline]
     pub(crate) fn replaces(&self, ri: usize) -> bool {
         self.replaced.contains(&ri)
+    }
+
+    #[inline]
+    pub(crate) fn self_mode(&self, ri: usize) -> SameAsSelfMode {
+        self.self_mode
+            .get(ri)
+            .copied()
+            .unwrap_or(SameAsSelfMode::None)
     }
 }
 
@@ -558,6 +834,208 @@ fn is_not_equal_vars(b: &crate::engine::CBuiltin, x: usize, y: usize) -> bool {
         && b.args.len() == 2
         && ((b.args[0] == Slot::Var(x) && b.args[1] == Slot::Var(y))
             || (b.args[0] == Slot::Var(y) && b.args[1] == Slot::Var(x)))
+}
+
+fn has_not_equal_slots(r: &CRule, a: Slot, b: Slot) -> bool {
+    r.builtins.iter().any(|bi| {
+        bi.kind == BuiltinKind::NotEqual
+            && bi.args.len() == 2
+            && ((bi.args[0] == a && bi.args[1] == b) || (bi.args[0] == b && bi.args[1] == a))
+    })
+}
+
+/// `(?x ?p ?y) -> (?p rdf:type rdf:Property)`
+fn is_rdf1(r: &CRule, rdf_type: u64, rdf_property: u64) -> bool {
+    if !r.builtins.is_empty() || r.atoms.len() != 1 || r.head.len() != 1 {
+        return false;
+    }
+    let a = &r.atoms[0];
+    let (Some(xs), Some(xp), Some(xo)) = (var(a.s), var(a.p), var(a.o)) else {
+        return false;
+    };
+    if xs == xp || xp == xo || xs == xo {
+        return false;
+    }
+    matches!(
+        r.head[0],
+        CHead::Triple(Slot::Var(hp), Slot::Const(ht), Slot::Const(ho))
+            if hp == xp && ht == rdf_type && ho == rdf_property
+    )
+}
+
+/// `(?p rdf:type owl:SymmetricProperty), (?x ?p ?y) [, notLiteral(?y)] -> (?y ?p ?x)`
+fn is_prp_symp(r: &CRule, rdf_type: u64, sym_prop: u64) -> bool {
+    let [CHead::Triple(hs, hp, ho)] = r.head.as_slice() else {
+        return false;
+    };
+    if r.atoms.len() != 2 {
+        return false;
+    }
+    let (guard_a, fact_a) =
+        if r.atoms[0].p == Slot::Const(rdf_type) && r.atoms[0].o == Slot::Const(sym_prop) {
+            (&r.atoms[0], &r.atoms[1])
+        } else if r.atoms[1].p == Slot::Const(rdf_type) && r.atoms[1].o == Slot::Const(sym_prop) {
+            (&r.atoms[1], &r.atoms[0])
+        } else {
+            return false;
+        };
+    let (Some(p), Some(x), Some(y)) = (var(guard_a.s), var(fact_a.s), var(fact_a.o)) else {
+        return false;
+    };
+    if fact_a.p != Slot::Var(p) || *hs != Slot::Var(y) || *hp != Slot::Var(p) || *ho != Slot::Var(x)
+    {
+        return false;
+    }
+    r.builtins
+        .iter()
+        .all(|b| b.kind == BuiltinKind::NotLiteral && b.args.as_slice() == [Slot::Var(y)])
+}
+
+/// Verify that every variable-predicate body atom in `r` cannot silently miss `owl:sameAs`
+/// triples hidden from the base/derived scans.
+fn rule_var_predicates_safe(
+    r: &CRule,
+    same_as: u64,
+    guard: &SameAsSchemaGuard,
+    rdf_property: u64,
+    sym_prop: u64,
+) -> bool {
+    if is_rdf1(r, guard.rdf_type, rdf_property) || is_prp_symp(r, guard.rdf_type, sym_prop) {
+        return true;
+    }
+    for a in &r.atoms {
+        let pv = match a.p {
+            Slot::Const(_) => continue,
+            Slot::Any => return false,
+            Slot::Var(pv) => pv,
+        };
+        // Explicit `notEqual(?p, owl:sameAs)` excludes `owl:sameAs`.
+        if has_not_equal_slots(r, Slot::Var(pv), Slot::Const(same_as)) {
+            continue;
+        }
+        // Check whether another body atom or list builtin binds `pv` in a way that
+        // `SameAsSchemaGuard` forbids for `owl:sameAs`.
+        let atom_guards = r.atoms.iter().any(|g| {
+            let Slot::Const(gp) = g.p else {
+                return false;
+            };
+            if gp == same_as {
+                return false;
+            }
+            if g.s == Slot::Var(pv) {
+                if gp == guard.rdf_type {
+                    return matches!(g.o, Slot::Const(c) if !guard.allowed_types.contains(&c));
+                }
+                if gp == guard.sub_prop || gp == guard.eq_prop {
+                    return matches!(g.o, Slot::Const(c) if c != same_as)
+                        || has_not_equal_slots(r, Slot::Var(pv), g.o);
+                }
+                // `SameAsSchemaGuard::is_custom` rejects `(sameAs, gp, _)` for all other `gp`.
+                return true;
+            }
+            if g.o == Slot::Var(pv) {
+                if gp == guard.sub_prop || gp == guard.eq_prop {
+                    return matches!(g.s, Slot::Const(c) if c != same_as)
+                        || has_not_equal_slots(r, Slot::Var(pv), g.s);
+                }
+                // `SameAsSchemaGuard::is_custom` rejects `(_, gp, sameAs)` for all other `gp`.
+                return true;
+            }
+            false
+        });
+        let list_guards = r.builtins.iter().any(|b| {
+            b.kind == BuiltinKind::ListMember && b.args.len() >= 2 && b.args[1] == Slot::Var(pv)
+        });
+        if !atom_guards && !list_guards {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verify that `r`'s `NotEqual` / `Equal` / `IsDType` / `NotDType` builtins are mutually
+/// independent per equivalence class (no variable participates in >1 `NotEqual` builtin or
+/// overlaps across inequality / equality / datatype builtins).
+fn rule_builtins_safe(r: &CRule) -> bool {
+    let mut ne_vars: FxHashSet<usize> = FxHashSet::default();
+    let mut other_sensitive_vars: FxHashSet<usize> = FxHashSet::default();
+    for b in &r.builtins {
+        match b.kind {
+            BuiltinKind::NotEqual => {
+                if b.args.len() != 2 || b.args[0] == b.args[1] {
+                    return false;
+                }
+                for &s in &b.args {
+                    if let Slot::Var(v) = s
+                        && !ne_vars.insert(v)
+                    {
+                        return false;
+                    }
+                }
+            }
+            BuiltinKind::Equal => {
+                for &s in &b.args {
+                    if let Slot::Var(v) = s {
+                        other_sensitive_vars.insert(v);
+                    }
+                }
+            }
+            BuiltinKind::IsDType | BuiltinKind::NotDType => {
+                if b.args.len() >= 2
+                    && let Slot::Var(v) = b.args[1]
+                    && !other_sensitive_vars.insert(v)
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    for v in &ne_vars {
+        if other_sensitive_vars.contains(v) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Classify how `r` can emit diagonal `(x, owl:sameAs, x)` triples. Returns `None` if a
+/// single rule mixes incompatible ground and variable `owl:sameAs` heads (triggering
+/// fallback).
+fn rule_same_as_self_mode(r: &CRule, same_as: u64) -> Option<SameAsSelfMode> {
+    let mut mode = SameAsSelfMode::None;
+    for h in &r.head {
+        let CHead::Triple(hs, hp, ho) = *h else {
+            continue;
+        };
+        let can_be_same_as = match hp {
+            Slot::Const(p) => p == same_as,
+            Slot::Var(_) | Slot::Any => true,
+        };
+        if !can_be_same_as {
+            continue;
+        }
+        if has_not_equal_slots(r, hs, ho) {
+            continue;
+        }
+        let head_mode = match (hs, hp, ho) {
+            (Slot::Const(a), Slot::Const(p), Slot::Const(b)) if p == same_as && a == b => {
+                SameAsSelfMode::Exact
+            }
+            (Slot::Const(a), Slot::Const(p), Slot::Const(b)) if p == same_as && a != b => {
+                SameAsSelfMode::None
+            }
+            _ => SameAsSelfMode::Class,
+        };
+        if head_mode == SameAsSelfMode::None {
+            continue;
+        }
+        if mode != SameAsSelfMode::None && mode != head_mode {
+            return None;
+        }
+        mode = head_mode;
+    }
+    Some(mode)
 }
 
 /// `(?x sameAs ?y) [, notEqual(?x, ?y)] -> (?y sameAs ?x)`
@@ -621,54 +1099,57 @@ fn match_eq_trans(r: &CRule, same_as: u64) -> Option<bool> {
 
 /// `(?v sameAs ?v2), notEqual(?v, ?v2), (?s ?p ?o) [, notEqual(?p, sameAs)] -> head`
 /// where `pos` is 0 (`eq-rep-s`), 1 (`eq-rep-p`), or 2 (`eq-rep-o`).
-fn is_eq_rep(r: &CRule, same_as: u64, pos: usize) -> bool {
+/// Returns `Some(skips_same_as)` indicating whether `notEqual(?p, owl:sameAs)` is present.
+fn match_eq_rep(r: &CRule, same_as: u64, pos: usize) -> Option<bool> {
     let [CHead::Triple(hs, hp, ho)] = r.head.as_slice() else {
-        return false;
+        return None;
     };
     if r.atoms.len() != 2 || r.nvars != 4 {
-        return false;
+        return None;
     }
     let (eq_atom, fact_atom) = if r.atoms[0].p == Slot::Const(same_as) {
         (&r.atoms[0], &r.atoms[1])
     } else if r.atoms[1].p == Slot::Const(same_as) {
         (&r.atoms[1], &r.atoms[0])
     } else {
-        return false;
+        return None;
     };
     let (Some(v), Some(v2)) = (var(eq_atom.s), var(eq_atom.o)) else {
-        return false;
+        return None;
     };
     let (Some(fs), Some(fp), Some(fo)) = (var(fact_atom.s), var(fact_atom.p), var(fact_atom.o))
     else {
-        return false;
+        return None;
     };
     let fvars = [fs, fp, fo];
     if fvars[0] == fvars[1] || fvars[1] == fvars[2] || fvars[0] == fvars[2] {
-        return false;
+        return None;
     }
     if fvars[pos] != v || fvars.contains(&v2) {
-        return false;
+        return None;
     }
     let mut expected_head = [Slot::Var(fs), Slot::Var(fp), Slot::Var(fo)];
     expected_head[pos] = Slot::Var(v2);
     if [*hs, *hp, *ho] != expected_head {
-        return false;
+        return None;
     }
     // Builtins: must allow optional `notEqual(v, v2)` and optional `notEqual(fp, same_as)`.
+    let mut skips_same_as = false;
     for b in &r.builtins {
         if is_not_equal_vars(b, v, v2) {
             continue;
         }
-        let skips_same_as = b.kind == BuiltinKind::NotEqual
+        let skips = b.kind == BuiltinKind::NotEqual
             && b.args.len() == 2
             && ((b.args[0] == Slot::Var(fp) && b.args[1] == Slot::Const(same_as))
                 || (b.args[1] == Slot::Var(fp) && b.args[0] == Slot::Const(same_as)));
-        if skips_same_as {
+        if skips {
+            skips_same_as = true;
             continue;
         }
-        return false;
+        return None;
     }
-    true
+    Some(skips_same_as)
 }
 
 /// `(?x sameAs ?y), notEqual(?x, ?y), (?x P O) -> (?x H ?y)`
@@ -709,28 +1190,38 @@ fn match_unary_eq(r: &CRule, same_as: u64) -> Option<UnaryEqRule> {
     })
 }
 
-/// Whether `r` has a `notEqual(?a, ?b)` builtin whose firing when `?a == ?b` (for a
-/// plural equivalence class) could derive a non-trivial canonical triple.
+/// Whether `r` has a `notEqual` builtin whose firing when both sides share a canonical
+/// representative (for a plural equivalence class) could derive a non-trivial canonical
+/// triple.
 fn is_plural_sensitive(r: &CRule, same_as: u64) -> bool {
     let has_ne = r.builtins.iter().any(|b| {
         b.kind == BuiltinKind::NotEqual
             && b.args.len() == 2
             && b.args[0] != b.args[1]
-            && matches!(b.args[0], Slot::Var(_))
-            && matches!(b.args[1], Slot::Var(_))
+            && (matches!(b.args[0], Slot::Var(_)) || matches!(b.args[1], Slot::Var(_)))
     });
     if !has_ne {
         return false;
     }
-    // Rules whose only head is `owl:sameAs` are trivially no-ops when the two head
-    // terms already share the same canonical representative.
-    if r.head
-        .iter()
-        .all(|h| matches!(h, CHead::Triple(_, Slot::Const(p), _) if *p == same_as))
-    {
+    // Rules whose only head is `owl:sameAs` with `notEqual` on the head endpoints are
+    // trivially no-ops when the two head terms already share the same canonical root.
+    if r.head.iter().all(|h| {
+        matches!(h, CHead::Triple(hs, Slot::Const(p), ho) if *p == same_as && has_not_equal_slots(r, *hs, *ho))
+    }) {
         return false;
     }
     true
+}
+
+/// Whether `r` has an `isDType` or `notDType` builtin whose datatype argument is a
+/// variable (and can therefore match newly added members of an equivalence class after any
+/// merge).
+fn is_dtype_sensitive(r: &CRule) -> bool {
+    r.builtins.iter().any(|b| {
+        matches!(b.kind, BuiltinKind::IsDType | BuiltinKind::NotDType)
+            && b.args.len() >= 2
+            && matches!(b.args[1], Slot::Var(_))
+    })
 }
 
 /// Verify whether merging `x` and `y` is safe under canonical `sameAs` compression.
@@ -874,13 +1365,15 @@ pub(crate) fn stream_derived_ids(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mut sink: impl FnMut(Triple) -> anyhow::Result<bool>,
 ) -> anyhow::Result<u64> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if is_cancelled() {
+        anyhow::bail!("reasoning cancelled");
+    }
     let mut count = 0u64;
     let mut ticks = 0usize;
     let mut check_cancel = || -> anyhow::Result<()> {
         ticks += 1;
-        if ticks & 0xFFF == 0
-            && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-        {
+        if ticks & 0x3FF == 0 && is_cancelled() {
             anyhow::bail!("reasoning cancelled");
         }
         Ok(())
@@ -888,14 +1381,17 @@ pub(crate) fn stream_derived_ids(
 
     let Some(eq) = g.equiv().filter(|e| !e.is_empty()) else {
         for t in g.live_facts() {
+            check_cancel()?;
             if crate::ir::lower::is_key(t[1]) {
                 continue;
             }
-            check_cancel()?;
             count += 1;
             if !sink(t)? {
                 break;
             }
+        }
+        if is_cancelled() {
+            anyhow::bail!("reasoning cancelled");
         }
         return Ok(count);
     };
@@ -907,6 +1403,7 @@ pub(crate) fn stream_derived_ids(
 
     // Stream 1: live canonical derived triples in `g` (non-`sameAs`, non-relation).
     for t in g.live_facts() {
+        check_cancel()?;
         let [cs, cp, co] = t;
         if crate::ir::lower::is_key(cp) || cp == same_as {
             continue;
@@ -915,7 +1412,6 @@ pub(crate) fn stream_derived_ids(
         let ps = eq.members(cp).unwrap_or(std::slice::from_ref(&cp));
         let os = eq.members(co).unwrap_or(std::slice::from_ref(&co));
         if ss.len() == 1 && ps.len() == 1 && os.len() == 1 {
-            check_cancel()?;
             count += 1;
             if !sink(t)? {
                 stopped = true;
@@ -945,8 +1441,11 @@ pub(crate) fn stream_derived_ids(
     }
 
     // Stream 2: canonical base triples touching at least one plural root (not in `g`).
-    let roots = eq.sorted_roots();
-    if !stopped && let Some(b) = base {
+    let (roots, _roots_held) = eq.try_sorted_roots(g.budget())?;
+    if !stopped
+        && !roots.is_empty()
+        && let Some(b) = base
+    {
         let mut emit_base_canon = |t: Triple| -> anyhow::Result<bool> {
             let [cs, cp, co] = t;
             let ss = eq.members(cs).unwrap_or(std::slice::from_ref(&cs));
@@ -972,6 +1471,9 @@ pub(crate) fn stream_derived_ids(
 
         let mut scan_memo = crate::facts::Memo::default();
         'roots: for &r in &roots {
+            if is_cancelled() {
+                anyhow::bail!("reasoning cancelled");
+            }
             // Tie-break across (s, p, o) guarantees every canonical base triple with >= 1
             // plural root is visited exactly once without a deduplication set.
             let scans = [
@@ -981,7 +1483,13 @@ pub(crate) fn stream_derived_ids(
             ];
             for (s, p, o, pass) in scans {
                 let mut err: Option<anyhow::Error> = None;
+                let mut scan_ticks = 0usize;
                 b.for_each_with(&mut scan_memo, s, p, o, |t| {
+                    scan_ticks += 1;
+                    if scan_ticks & 0x3FF == 0 && is_cancelled() {
+                        err = Some(anyhow::anyhow!("reasoning cancelled"));
+                        return false;
+                    }
                     let [cs, cp, co] = t;
                     if cp == same_as {
                         return true;
@@ -1022,7 +1530,7 @@ pub(crate) fn stream_derived_ids(
         b.add_scans(scan_memo.scans);
     }
 
-    // Stream 3: `owl:sameAs` equivalence classes.
+    // Stream 3: `owl:sameAs` equivalence classes and rule-derived diagonal self-pairs.
     if !stopped {
         let irr = eq.irreflexive();
         'same: for &r in &roots {
@@ -1041,8 +1549,23 @@ pub(crate) fn stream_derived_ids(
                     }
                     count += 1;
                     if !sink(cand)? {
+                        stopped = true;
                         break 'same;
                     }
+                }
+            }
+        }
+        if !stopped {
+            let (extra_selfs, _selfs_held) = eq.try_extra_derived_selfs(g.budget())?;
+            for x in extra_selfs {
+                check_cancel()?;
+                let cand = [x, same_as, x];
+                if base_contains(base, &mut memo, &cand) {
+                    continue;
+                }
+                count += 1;
+                if !sink(cand)? {
+                    break;
                 }
             }
         }
@@ -1051,11 +1574,16 @@ pub(crate) fn stream_derived_ids(
     if let Some(b) = base {
         b.add_scans(memo.scans);
     }
+    if is_cancelled() {
+        anyhow::bail!("reasoning cancelled");
+    }
     Ok(count)
 }
 
-/// Exact number of derived triples that [`stream_derived_ids`] will emit (upper bound when
-/// `exact` is false, exact count when `exact` is true).
+/// Fast lower-cost estimate of expanded derived facts from live canonical rows and
+/// equivalence classes. Note that canonical base rows touching plural roots can expand
+/// additional derived facts beyond this bound; cache admission enforces the exact cap
+/// during streaming collection.
 pub(crate) fn derived_count_upper_bound(g: &crate::graph::Graph) -> usize {
     let Some(eq) = g.equiv().filter(|e| !e.is_empty()) else {
         return g.live();
@@ -1071,14 +1599,19 @@ pub(crate) fn derived_count_upper_bound(g: &crate::graph::Graph) -> usize {
             .saturating_mul(eq.class_size(t[2]));
         total = total.saturating_add(n);
     }
-    for r in eq.sorted_roots() {
-        let k = eq.class_size(r);
+    for (&r, members) in &eq.classes {
+        let k = members.len();
         let pairs = if eq.irreflexive() {
             k.saturating_mul(k.saturating_sub(1))
         } else {
             k.saturating_mul(k)
         };
         total = total.saturating_add(pairs);
+        let _ = r;
+    }
+    total = total.saturating_add(eq.derived_self_exact.len());
+    for &r in &eq.derived_self_classes {
+        total = total.saturating_add(eq.class_size(r));
     }
     total
 }
@@ -1112,6 +1645,9 @@ pub enum SameAsConflict {
 ///
 /// The derived tier stays in canonical form (`O(k)` per `k`-member `owl:sameAs` clique)
 /// instead of materializing `O(k^2)` `owl:sameAs` pairs and replacement copies.
+/// During [`crate::infer_compressed`], [`crate::ReasonOptions::max_inferred`] bounds the
+/// canonical derived tier (`report().inferred` reports the canonical derived count), and
+/// the same limit is retained to bound full expansion in [`expand_derived`](Self::expand_derived).
 /// Entailment checks, triple-pattern queries, `owl:differentFrom` / `owl:AllDifferent`
 /// inconsistency checks, and streaming expansion operate cleanly at this boundary.
 pub struct CompressedClosure {
@@ -1119,12 +1655,15 @@ pub struct CompressedClosure {
     pub(crate) terms: Terms,
     pub(crate) report: crate::ReasonReport,
     pub(crate) same_as_id: u64,
+    pub(crate) max_inferred: usize,
+    pub(crate) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Declared last so all graph/term allocations drop before budget credit returns.
     pub(crate) _budget: Arc<Budget>,
 }
 
 impl CompressedClosure {
     /// Summary report of the reasoning run (iterations, millis, peak bytes, etc.).
+    /// When compressed, `report.inferred` is the number of live canonical derived triples.
     pub fn report(&self) -> &crate::ReasonReport {
         &self.report
     }
@@ -1158,8 +1697,13 @@ impl CompressedClosure {
         self.terms.lookup_id(term)
     }
 
-    /// Whether `a` and `b` are equivalent under `owl:sameAs` (including `eq-ref`,
-    /// `eq-sym`, and `eq-trans`) in `O(1)` when compressed.
+    /// Whether `a` and `b` are equivalent under the mathematical `owl:sameAs` equivalence
+    /// relation (reflexive `eq-ref`, symmetric `eq-sym`, and transitive `eq-trans`) in
+    /// `O(1)` when compressed.
+    ///
+    /// Note that bundled OWL 2 RL profiles omit automatic `eq-ref` materialization; to
+    /// check whether the RDF triple `(a, owl:sameAs, b)` is in the materialized RDF
+    /// closure, use [`entails`](Self::entails).
     pub fn same_as(&self, a: &Term, b: &Term) -> bool {
         if a == b {
             return true;
@@ -1201,15 +1745,12 @@ impl CompressedClosure {
         }
     }
 
-    /// Whether `triple` is entailed (asserted or derived) by the closure, including
-    /// `eq-ref`, `eq-sym`, `eq-trans`, and `eq-rep-s/p/o`, in `O(1)` without expanding
-    /// equivalence classes.
+    /// Whether `triple` is present in the exact RDF closure (asserted or derived),
+    /// matching [`expand_derived`](Self::expand_derived) plus asserted base triples, in
+    /// `O(1)` without expanding equivalence classes.
     pub fn entails(&self, triple: &oxrdf::Triple) -> anyhow::Result<bool> {
         let s_term: Term = triple.subject.clone().into();
         let p_term: Term = triple.predicate.clone().into();
-        if triple.predicate.as_str() == OWL_SAME_AS {
-            return Ok(self.same_as(&s_term, &triple.object));
-        }
         let (Some(s), Some(p), Some(o)) = (
             self.lookup_existing_id(&s_term),
             self.lookup_existing_id(&p_term),
@@ -1217,6 +1758,13 @@ impl CompressedClosure {
         ) else {
             return Ok(false);
         };
+        if p == self.same_as_id {
+            return Ok(if let Some(eq) = self.graph.equiv() {
+                eq.has_same_as_triple(s, o)
+            } else {
+                self.graph.contains(&[s, self.same_as_id, o])
+            });
+        }
         let canon = self.graph.equiv_canonical([s, p, o]);
         Ok(self.graph.contains(&canon))
     }
@@ -1291,34 +1839,31 @@ impl CompressedClosure {
 
         // Special fast path when predicate is bound to `owl:sameAs`.
         if pid == Some(self.same_as_id) {
-            let irr = eq.irreflexive();
             match (sid, oid) {
                 (Some(x), Some(y)) => {
-                    if eq.same_as(x, y)
-                        && (!irr || x != y || self.graph.contains(&[x, self.same_as_id, y]))
-                    {
+                    if eq.has_same_as_triple(x, y) {
                         push_decoded(&mut out, [x, self.same_as_id, y]);
                     }
                 }
                 (Some(x), None) => {
                     if let Some(ms) = eq.members(x) {
                         for &y in ms {
-                            if !irr || y != x || self.graph.contains(&[x, self.same_as_id, y]) {
+                            if y != x || eq.has_self_triple(x) {
                                 push_decoded(&mut out, [x, self.same_as_id, y]);
                             }
                         }
-                    } else if self.graph.contains(&[x, self.same_as_id, x]) {
+                    } else if eq.has_self_triple(x) {
                         push_decoded(&mut out, [x, self.same_as_id, x]);
                     }
                 }
                 (None, Some(y)) => {
                     if let Some(ms) = eq.members(y) {
                         for &x in ms {
-                            if !irr || x != y || self.graph.contains(&[x, self.same_as_id, y]) {
+                            if x != y || eq.has_self_triple(y) {
                                 push_decoded(&mut out, [x, self.same_as_id, y]);
                             }
                         }
-                    } else if self.graph.contains(&[y, self.same_as_id, y]) {
+                    } else if eq.has_self_triple(y) {
                         push_decoded(&mut out, [y, self.same_as_id, y]);
                     }
                 }
@@ -1327,12 +1872,15 @@ impl CompressedClosure {
                         if let Some(ms) = eq.members(r) {
                             for &x in ms {
                                 for &y in ms {
-                                    if !irr || x != y {
+                                    if x != y {
                                         push_decoded(&mut out, [x, self.same_as_id, y]);
                                     }
                                 }
                             }
                         }
+                    }
+                    for x in eq.all_self_triples() {
+                        push_decoded(&mut out, [x, self.same_as_id, x]);
                     }
                 }
             }
@@ -1401,7 +1949,8 @@ impl CompressedClosure {
     }
 
     /// Detect `owl:sameAs` inconsistencies (`eq-diff1`, `eq-diff2`, `eq-diff3`) in `O(N)`
-    /// directly over the Union-Find equivalence table without expanding `owl:sameAs` cliques.
+    /// directly over the Union-Find equivalence table without expanding `owl:sameAs` cliques,
+    /// and with exact explicit-closure parity when compression is disabled or fell back.
     pub fn check_sameas_inconsistencies(&self) -> anyhow::Result<Vec<SameAsConflict>> {
         let mut conflicts = Vec::new();
         let diff_from = self.lookup_existing_id(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(
@@ -1423,7 +1972,9 @@ impl CompressedClosure {
             if let Some(eq) = self.graph.equiv() {
                 eq.same_as(a, b)
             } else {
-                a == b || self.graph.contains(&[a, self.same_as_id, b])
+                a == b
+                    || self.graph.contains(&[a, self.same_as_id, b])
+                    || self.graph.contains(&[b, self.same_as_id, a])
             }
         };
 
@@ -1492,6 +2043,7 @@ impl CompressedClosure {
             let mut memo = crate::facts::Memo::default();
             let mut seen_lists: FxHashSet<(&'static str, u64, u64)> = FxHashSet::default();
             let end = self.graph.len();
+            let compressed = self.graph.equiv().is_some();
             for ax in axioms {
                 for (rule, pred_opt) in [("eq-diff2", members_p), ("eq-diff3", distinct_p)] {
                     let Some(pred) = pred_opt else {
@@ -1533,24 +2085,105 @@ impl CompressedClosure {
                         ) else {
                             continue;
                         };
-                        let mut by_rep: FxHashMap<u64, u64> = FxHashMap::default();
-                        for m in items {
-                            let r = rep(m);
-                            if let Some(&prev) = by_rep.get(&r) {
-                                if let (Some(axiom), Some(x), Some(y)) = (
-                                    self.terms.term(ax),
-                                    self.terms.term(prev),
-                                    self.terms.term(m),
-                                ) {
-                                    conflicts.push(SameAsConflict::AllDifferent {
-                                        rule,
-                                        axiom,
-                                        x,
-                                        y,
-                                    });
+                        if compressed {
+                            let mut by_rep: FxHashMap<u64, u64> = FxHashMap::default();
+                            for m in items {
+                                let r = rep(m);
+                                if let Some(&prev) = by_rep.get(&r) {
+                                    if let (Some(axiom), Some(x), Some(y)) = (
+                                        self.terms.term(ax),
+                                        self.terms.term(prev),
+                                        self.terms.term(m),
+                                    ) {
+                                        conflicts.push(SameAsConflict::AllDifferent {
+                                            rule,
+                                            axiom,
+                                            x,
+                                            y,
+                                        });
+                                    }
+                                } else {
+                                    by_rep.insert(r, m);
                                 }
-                            } else {
-                                by_rep.insert(r, m);
+                            }
+                        } else {
+                            // Uncompressed / fallback path: resolve equivalence classes from
+                            // the explicit `owl:sameAs` relation in base + derived tiers.
+                            let item_set: FxHashSet<u64> = items.iter().copied().collect();
+                            let mut first_in_class: FxHashMap<u64, u64> = FxHashMap::default();
+                            for m in items {
+                                if let Some(&prev) = first_in_class.get(&m) {
+                                    if let (Some(axiom), Some(x), Some(y)) = (
+                                        self.terms.term(ax),
+                                        self.terms.term(prev),
+                                        self.terms.term(m),
+                                    ) {
+                                        conflicts.push(SameAsConflict::AllDifferent {
+                                            rule,
+                                            axiom,
+                                            x,
+                                            y,
+                                        });
+                                    }
+                                } else {
+                                    first_in_class.insert(m, m);
+                                    if let Some(base) = self.graph.base() {
+                                        base.for_each(Some(m), Some(self.same_as_id), None, |t| {
+                                            if item_set.contains(&t[2]) {
+                                                first_in_class.entry(t[2]).or_insert(m);
+                                            }
+                                            true
+                                        })?;
+                                        base.for_each(None, Some(self.same_as_id), Some(m), |t| {
+                                            if item_set.contains(&t[0]) {
+                                                first_in_class.entry(t[0]).or_insert(m);
+                                            }
+                                            true
+                                        })?;
+                                    }
+                                    for r in self
+                                        .graph
+                                        .cands(
+                                            Some(m),
+                                            Some(self.same_as_id),
+                                            None,
+                                            self.graph.offset(),
+                                            end,
+                                        )
+                                        .iter()
+                                    {
+                                        if self.graph.alive(r) {
+                                            let t = self.graph.triple(r);
+                                            if t[0] == m
+                                                && t[1] == self.same_as_id
+                                                && item_set.contains(&t[2])
+                                            {
+                                                first_in_class.entry(t[2]).or_insert(m);
+                                            }
+                                        }
+                                    }
+                                    for r in self
+                                        .graph
+                                        .cands(
+                                            None,
+                                            Some(self.same_as_id),
+                                            Some(m),
+                                            self.graph.offset(),
+                                            end,
+                                        )
+                                        .iter()
+                                    {
+                                        if self.graph.alive(r) {
+                                            let t = self.graph.triple(r);
+                                            if t[2] == m
+                                                && t[1] == self.same_as_id
+                                                && item_set.contains(&t[0])
+                                            {
+                                                first_in_class.entry(t[0]).or_insert(m);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1567,7 +2200,7 @@ impl CompressedClosure {
         F: FnMut(oxrdf::Triple) -> anyhow::Result<bool>,
     {
         let mut emitted = 0u64;
-        stream_derived_ids(&self.graph, None, |t| {
+        stream_derived_ids(&self.graph, self.cancel.as_deref(), |t| {
             if !self.terms.valid(&t) {
                 return Ok(true);
             }
@@ -1589,14 +2222,41 @@ impl CompressedClosure {
         Ok(emitted)
     }
 
-    /// Materialize all valid RDF derived triples into a `Vec<Triple>`.
+    /// Materialize all valid RDF derived triples into a `Vec<Triple>`, enforcing the
+    /// [`crate::ReasonOptions::max_inferred`] cap and cancellation flag captured at
+    /// [`crate::infer_compressed`] time.
+    ///
     /// For huge `owl:sameAs` cliques, prefer [`entails`](Self::entails),
     /// [`query_pattern`](Self::query_pattern), [`check_sameas_inconsistencies`](Self::check_sameas_inconsistencies),
     /// or [`stream_derived`](Self::stream_derived).
     pub fn expand_derived(&self) -> anyhow::Result<Vec<oxrdf::Triple>> {
         let mut out = Vec::new();
-        self.stream_derived(|t| {
-            out.push(t);
+        let mut raw_seen = 0usize;
+        stream_derived_ids(&self.graph, self.cancel.as_deref(), |t| {
+            raw_seen += 1;
+            if raw_seen > self.max_inferred {
+                return Err(crate::InferredLimitExceeded {
+                    limit: self.max_inferred,
+                    context: " (expanding owl:sameAs equivalence classes)".into(),
+                }
+                .into());
+            }
+            if !self.terms.valid(&t) {
+                return Ok(true);
+            }
+            let (Some(s), Some(Term::NamedNode(p)), Some(o)) = (
+                self.terms.term(t[0]),
+                self.terms.term(t[1]),
+                self.terms.term(t[2]),
+            ) else {
+                return Ok(true);
+            };
+            let s = match s {
+                Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
+                Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
+                Term::Literal(_) | Term::Triple(_) => return Ok(true),
+            };
+            out.push(oxrdf::Triple::new(s, p, o));
             Ok(true)
         })?;
         Ok(out)
@@ -1687,5 +2347,40 @@ mod tests {
             }
         }
         assert!(failed, "expected budget limit to refuse large union-find");
+    }
+
+    #[test]
+    fn many_disjoint_pairs_stay_linear_and_exact_accounting() {
+        let budget = Budget::unlimited();
+        let mut uf = EquivTable::new(1, true, FxHashSet::default(), &budget).unwrap();
+        let n = 10_000u64;
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            assert!(matches!(
+                uf.union(10_000 + 2 * i, 10_000 + 2 * i + 1).unwrap(),
+                UnionOutcome::Merged { .. }
+            ));
+        }
+        // Merge every adjacent pair of pairs (tests the `(true, true)` branch too).
+        for i in (0..n).step_by(2) {
+            assert!(matches!(
+                uf.union(10_000 + 2 * i, 10_000 + 2 * (i + 1)).unwrap(),
+                UnionOutcome::Merged { .. }
+            ));
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(uf.class_count(), (n / 2) as usize);
+        assert_eq!(uf.member_count(), (2 * n) as usize);
+        let exact_vec_bytes: usize = uf
+            .classes
+            .values()
+            .map(|v| v.capacity() * size_of::<u64>())
+            .sum();
+        assert_eq!(uf.member_vec_bytes, exact_vec_bytes);
+        assert_eq!(uf.held.bytes(), uf.heap_bytes());
+        assert!(
+            elapsed.as_secs() < 5,
+            "10k disjoint pairs took {elapsed:?} (should be linear)"
+        );
     }
 }

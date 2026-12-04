@@ -137,6 +137,9 @@ pub(crate) struct BinaryJoinSpec {
     head: [ValSrc; 3],
     /// Constant predicate of the head, if known (used to fast-path `owl:sameAs` checks).
     head_const_p: Option<u64>,
+    /// Whether an `owl:sameAs` head may legally derive a diagonal `(x, owl:sameAs, x)`
+    /// self-pair (i.e., the rule has no `notEqual(hs, ho)` filter).
+    head_allows_self_same_as: bool,
 }
 
 /// One parallelizable slice of a [`BinaryJoinSpec`]: a contiguous range of entries within
@@ -271,6 +274,8 @@ impl BinaryJoinSpec {
         };
 
         let mut filters = smallvec::SmallVec::new();
+        let mut ne_vars: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+        let mut head_has_ne = false;
         for b in &rule.builtins {
             match b.kind {
                 BuiltinKind::NotEqual if b.args.len() == 2 => {
@@ -279,6 +284,22 @@ impl BinaryJoinSpec {
                     // Preserve `bi.args[0] != bi.args[1]` semantics for `equiv_plural`.
                     if b.args[0] == b.args[1] {
                         return None;
+                    }
+                    // Reject overlapping `notEqual` variables under `owl:sameAs` compression.
+                    if g.has_equiv() {
+                        for &arg in &b.args {
+                            if let Slot::Var(v) = arg {
+                                if ne_vars.contains(&v) {
+                                    return None;
+                                }
+                                ne_vars.push(v);
+                            }
+                        }
+                    }
+                    if (b.args[0] == *hs && b.args[1] == *ho)
+                        || (b.args[0] == *ho && b.args[1] == *hs)
+                    {
+                        head_has_ne = true;
                     }
                     filters.push(Filter::NotEqual(s0, s1));
                 }
@@ -294,6 +315,8 @@ impl BinaryJoinSpec {
             Slot::Const(p) => Some(p),
             _ => None,
         };
+        let head_allows_self_same_as =
+            !head_has_ne && !matches!((*hs, *ho), (Slot::Const(a), Slot::Const(b)) if a != b);
 
         Some(BinaryJoinSpec {
             outer_p,
@@ -310,25 +333,32 @@ impl BinaryJoinSpec {
             filters,
             head,
             head_const_p,
+            head_allows_self_same_as,
         })
     }
 
     /// Partition the overlapping sorted runs of the outer relation into key-group-aligned
-    /// slices of roughly [`JOIN_CHUNK`] entries for parallel Rayon execution.
-    pub(crate) fn slices(&self, g: &Graph) -> Vec<JoinSlice> {
+    /// slices of roughly [`JOIN_CHUNK`] entries for parallel Rayon execution, charging the
+    /// slice buffer to `budget` before growth.
+    pub(crate) fn slices(
+        &self,
+        g: &Graph,
+        budget: &Arc<Budget>,
+    ) -> Result<(Vec<JoinSlice>, Held), BudgetFailure> {
+        let mut held = Held::new(budget);
         let tier = g.tier();
         let Some(outer_rel) = tier.rel(self.outer_p) else {
-            return Vec::new();
+            return Ok((Vec::new(), held));
         };
         let inner_has_base = g.reads_base(self.inner_lo, self.inner_hi);
         if !inner_has_base && tier.rel(self.inner_p).is_none() {
-            return Vec::new();
+            return Ok((Vec::new(), held));
         }
         let off = tier.offset();
         let rows = tier.rows();
         let col = self.outer_col;
         let runs = col.order(outer_rel).runs();
-        let mut out = Vec::new();
+        let mut out: Vec<JoinSlice> = Vec::new();
         for (run_idx, run) in runs.iter().enumerate() {
             if !run.overlaps(self.outer_lo, self.outer_hi) || run.len() == 0 {
                 continue;
@@ -345,6 +375,13 @@ impl BinaryJoinSpec {
                         end += 1;
                     }
                 }
+                if out.len() == out.capacity() {
+                    let old = out.capacity();
+                    let next = (old * 2).max(16);
+                    held.try_grow(next * size_of::<JoinSlice>())?;
+                    out.reserve_exact(next - out.len());
+                    held.shrink(old * size_of::<JoinSlice>());
+                }
                 out.push(JoinSlice {
                     run_idx,
                     start: pos,
@@ -353,7 +390,7 @@ impl BinaryJoinSpec {
                 pos = end;
             }
         }
-        out
+        Ok((out, held))
     }
 
     /// Execute one [`JoinSlice`] of this binary join, returning candidate output triples,
@@ -371,6 +408,9 @@ impl BinaryJoinSpec {
         budget: &Arc<Budget>,
     ) -> (Vec<Triple>, Held, Option<anyhow::Error>) {
         let mut ctx = JoinExec::new(g, terms, self, abort, cancel, deadline, max_out, budget);
+        if ctx.stopped_now() {
+            return ctx.finish();
+        }
         let tier = g.tier();
         let Some(outer_rel) = tier.rel(self.outer_p) else {
             return ctx.finish();
@@ -397,6 +437,7 @@ impl BinaryJoinSpec {
             // per distinct join key + monotone galloping cursors over derived inner runs.
             ctx.grouped_with_hybrid(outer_ids, outer_filter_range, inner_rel);
         }
+        ctx.stopped_now();
         ctx.finish()
     }
 }
@@ -519,6 +560,21 @@ impl<'a> JoinExec<'a> {
     }
 
     #[inline]
+    fn stopped_now(&mut self) -> bool {
+        if self.stop {
+            return true;
+        }
+        if self.abort.load(Ordering::Relaxed)
+            || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || self.deadline.is_some_and(|d| Instant::now() >= d)
+        {
+            self.stop = true;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
     fn aborted(&mut self) -> bool {
         if self.stop {
             return true;
@@ -572,6 +628,10 @@ impl<'a> JoinExec<'a> {
         if let Some(eq) = self.g.equiv() {
             if self.same_as_head_possible && h[1] == self.same_as_id {
                 if eq.same_as(h[0], h[2]) {
+                    if self.spec.head_allows_self_same_as {
+                        let edge = [eq.rep(h[0]), h[1], eq.rep(h[0])];
+                        self.emit_unchecked(edge);
+                    }
                     return;
                 }
                 let edge = [eq.rep(h[0]), h[1], eq.rep(h[2])];
@@ -782,11 +842,19 @@ impl<'a> JoinExec<'a> {
             let e0 = group_end(outer_ids, i0, k, rows, off, ocol);
 
             // Check whether at least one row in this outer group is live and passes outer filters.
-            let any_live = outer_ids[i0..e0].iter().any(|&r0| {
-                (!outer_filter_range || (r0 >= olo && r0 < ohi))
+            let mut any_live = false;
+            for &r0 in &outer_ids[i0..e0] {
+                if self.aborted() {
+                    return;
+                }
+                if (!outer_filter_range || (r0 >= olo && r0 < ohi))
                     && tier.alive(r0)
                     && oconst.is_none_or(|c| c == ocol.other_of_row(&rows[(r0 - off) as usize]))
-            });
+                {
+                    any_live = true;
+                    break;
+                }
+            }
             if !any_live {
                 i0 = e0;
                 continue;
@@ -812,8 +880,22 @@ impl<'a> JoinExec<'a> {
                     KeyCol::Subj => (Some(k), iconst),
                     KeyCol::Obj => (iconst, Some(k)),
                 };
+                let abort_flag = self.abort;
+                let cancel_flag = self.cancel;
+                let deadline_at = self.deadline;
+                let mut stopped_in_base = false;
+                let mut scan_ticks = 0usize;
                 let mut err: Option<anyhow::Error> = None;
                 let res = b.for_each_with(&mut self.memo, bs, Some(inner_p), bo, |t| {
+                    scan_ticks = scan_ticks.wrapping_add(1);
+                    if scan_ticks & 0x3FF == 0
+                        && (abort_flag.load(Ordering::Relaxed)
+                            || cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed))
+                            || deadline_at.is_some_and(|d| Instant::now() >= d))
+                    {
+                        stopped_in_base = true;
+                        return false;
+                    }
                     if !self.g.base_triple_visible(&t) {
                         return true;
                     }
@@ -825,6 +907,10 @@ impl<'a> JoinExec<'a> {
                     }
                     true
                 });
+                if stopped_in_base {
+                    self.stop = true;
+                    return;
+                }
                 if let Err(e) = res {
                     self.err.get_or_insert(e);
                     self.stop = true;
@@ -843,6 +929,9 @@ impl<'a> JoinExec<'a> {
 
             // Advance each monotone derived inner run cursor to `k`.
             for (ids1, pos1, filter1) in &mut inner_cursors {
+                if self.aborted() {
+                    return;
+                }
                 if *pos1 >= ids1.len() {
                     continue;
                 }
@@ -851,6 +940,9 @@ impl<'a> JoinExec<'a> {
                 if next < ids1.len() && icol.of_row(&rows[(ids1[next] - off) as usize]) == k {
                     let end1 = group_end(ids1, next, k, rows, off, icol);
                     for &r1 in &ids1[next..end1] {
+                        if self.aborted() {
+                            return;
+                        }
                         if (*filter1 && (r1 < ilo || r1 >= ihi)) || !tier.alive(r1) {
                             continue;
                         }
@@ -1022,7 +1114,8 @@ mod tests {
             let spec = BinaryJoinSpec::detect(&g, &rule, &steps, None).expect("eligible");
             let abort = AtomicBool::new(false);
             let mut got: Vec<Triple> = Vec::new();
-            for slice in spec.slices(&g) {
+            let (slices, _slices_held) = spec.slices(&g, &budget).unwrap();
+            for slice in slices {
                 let (out, _held, err) =
                     spec.execute_slice(&g, &terms, slice, &abort, None, None, usize::MAX, &budget);
                 assert!(err.is_none(), "{err:?}");
