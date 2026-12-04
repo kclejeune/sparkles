@@ -32,7 +32,7 @@ use crate::sparql::table::{Table, VarId};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use sparkles_budget::sizes::{table_bytes, table_grown, vec_grown};
+use sparkles_budget::sizes::{table_bytes_for, table_grown, vec_grown};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -181,13 +181,90 @@ impl PreparedCache {
     }
 
     #[inline]
+    fn map_bytes(&self) -> usize {
+        table_bytes_for::<(PrepKey, usize)>(self.map.capacity())
+    }
+
+    #[inline]
+    fn slots_bytes(&self) -> usize {
+        self.slots.capacity().saturating_mul(size_of::<PrepSlot>())
+    }
+
+    #[inline]
+    fn free_bytes(&self) -> usize {
+        self.free.capacity().saturating_mul(size_of::<usize>())
+    }
+
+    #[inline]
     fn seen_bytes(&self) -> usize {
-        table_bytes(self.seen.capacity(), size_of::<(PrepKey, u8)>())
+        table_bytes_for::<(PrepKey, u8)>(self.seen.capacity())
+    }
+
+    #[inline]
+    fn container_bytes(&self) -> usize {
+        self.map_bytes()
+            .saturating_add(self.slots_bytes())
+            .saturating_add(self.free_bytes())
+            .saturating_add(self.seen_bytes())
     }
 
     #[inline]
     fn live_total_bytes(&self) -> u64 {
-        self.bytes.saturating_add(self.seen_bytes()) as u64
+        self.bytes.saturating_add(self.container_bytes()) as u64
+    }
+
+    /// Peak extra bytes transiently allocated when inserting one new slot + key into
+    /// `slots` (when `free` is empty) and `map` (covering both doubling growth and
+    /// tombstone-triggered in-place rehashes where old and new bucket tables coexist).
+    #[inline]
+    fn insert_container_peak_add(&self) -> usize {
+        let slots_grow = if self.free.is_empty() && self.slots.len() == self.slots.capacity() {
+            vec_grown(
+                self.slots.capacity(),
+                self.slots.len(),
+                1,
+                size_of::<PrepSlot>(),
+            )
+            .saturating_mul(size_of::<PrepSlot>())
+        } else {
+            0
+        };
+        let next_mc = table_grown(self.map.capacity(), self.map.len(), 1);
+        let map_grow = if next_mc > self.map.capacity() {
+            table_bytes_for::<(PrepKey, usize)>(next_mc)
+        } else if !self.free.is_empty() && self.map.capacity() > 0 {
+            // Evictions leave tombstones in `hashbrown`; inserting into a map that had
+            // removals can rehash into a fresh same-sized table before freeing the old one.
+            table_bytes_for::<(PrepKey, usize)>(self.map.capacity())
+        } else {
+            0
+        };
+        slots_grow.saturating_add(map_grow)
+    }
+
+    /// Retained byte increase of `slots` + `map` after inserting one new entry (assuming
+    /// no spare slot in `free` or map capacity expansion).
+    #[inline]
+    fn insert_container_retained_delta(&self) -> usize {
+        let slots_delta = if self.free.is_empty() && self.slots.len() == self.slots.capacity() {
+            vec_grown(
+                self.slots.capacity(),
+                self.slots.len(),
+                1,
+                size_of::<PrepSlot>(),
+            )
+            .saturating_sub(self.slots.capacity())
+            .saturating_mul(size_of::<PrepSlot>())
+        } else {
+            0
+        };
+        let next_mc = table_grown(self.map.capacity(), self.map.len(), 1);
+        let map_delta = if next_mc > self.map.capacity() {
+            table_bytes_for::<(PrepKey, usize)>(next_mc).saturating_sub(self.map_bytes())
+        } else {
+            0
+        };
+        slots_delta.saturating_add(map_delta)
     }
 
     #[cfg(test)]
@@ -256,29 +333,47 @@ impl PreparedCache {
             *count = count.saturating_add(1);
             return *count >= PREPARE_ABOVE as u8;
         }
-        // Keep `seen` bounded and admitted before growing its hash table.
+        // Keep `seen` bounded and admit old + new bucket tables before growing it.
         if self.seen.len() >= self.max_seen {
             self.seen.clear();
         }
-        let next_cap = table_grown(self.seen.capacity(), self.seen.len(), 1);
-        if next_cap > self.seen.capacity() {
-            let next_seen_b = table_bytes(next_cap, size_of::<(PrepKey, u8)>());
-            if self.bytes.saturating_add(next_seen_b) > self.budget
-                || !admit(self.bytes.saturating_add(next_seen_b) as u64)
-            {
+        let prev_cap = self.seen.capacity();
+        let next_cap = table_grown(prev_cap, self.seen.len(), 1);
+        let growing = next_cap > prev_cap;
+        if growing {
+            let next_seen_b = table_bytes_for::<(PrepKey, u8)>(next_cap);
+            let retained_after = self
+                .bytes
+                .saturating_add(self.container_bytes())
+                .saturating_sub(self.seen_bytes())
+                .saturating_add(next_seen_b);
+            let peak_target = self.live_total_bytes().saturating_add(next_seen_b as u64);
+            if retained_after > self.budget || !admit(peak_target) {
                 return false;
             }
         }
         self.seen.insert(key, 1);
+        if growing {
+            let _ = admit(self.live_total_bytes());
+        }
         1 >= PREPARE_ABOVE as u8
     }
 
     /// Evict least-recently-used entries (never evicting `pin`) until
-    /// `self.bytes + self.seen_bytes() + need <= self.budget`, dropping each evicted
-    /// `Prepared` before reclaiming its accounted bytes.
-    fn evict_for(&mut self, need: usize, pin: Option<usize>) -> bool {
-        let seen_b = self.seen_bytes();
-        while self.bytes.saturating_add(seen_b).saturating_add(need) > self.budget {
+    /// `self.bytes + self.container_bytes() + need <= self.budget`, dropping each evicted
+    /// `Prepared` before reclaiming its accounted bytes and admitting any `free`-list growth.
+    fn evict_for(
+        &mut self,
+        need: usize,
+        pin: Option<usize>,
+        admit: &mut dyn FnMut(u64) -> bool,
+    ) -> bool {
+        while self
+            .bytes
+            .saturating_add(self.container_bytes())
+            .saturating_add(need)
+            > self.budget
+        {
             let mut victim = self.tail;
             if Some(victim) == pin {
                 if victim == PREP_NIL {
@@ -297,7 +392,22 @@ impl PreparedCache {
             let freed = self.slots[victim].bytes;
             self.slots[victim].bytes = 0;
             self.bytes = self.bytes.saturating_sub(freed);
+            let free_growing = self.free.len() == self.free.capacity();
+            if free_growing {
+                let next_free_b =
+                    vec_grown(self.free.capacity(), self.free.len(), 1, size_of::<usize>())
+                        .saturating_mul(size_of::<usize>());
+                let peak = self.live_total_bytes().saturating_add(next_free_b as u64);
+                if !admit(peak) {
+                    // Cannot admit even `free` list growth; clear all backing storage so
+                    // nothing outlives released credit.
+                    self.clear();
+                    let _ = admit(0);
+                    return false;
+                }
+            }
             self.free.push(victim);
+            let _ = admit(self.live_total_bytes());
         }
         true
     }
@@ -320,40 +430,66 @@ impl PreparedCache {
         if !force_prepare && !self.should_prepare(key, geom, admit) {
             return None;
         }
-        let est = Prepared::estimate_mem_size(geom);
-        if est.saturating_add(self.seen_bytes()) > self.budget {
+        let est_retained = Prepared::estimate_retained_mem_size(geom);
+        let est_peak = Prepared::estimate_mem_size(geom);
+        let cont_delta = self.insert_container_retained_delta();
+        let cont_peak = self.insert_container_peak_add();
+        if est_retained
+            .saturating_add(self.container_bytes())
+            .saturating_add(cont_delta)
+            > self.budget
+        {
             return None;
         }
-        if !self.evict_for(est, pin) {
+        if !self.evict_for(est_retained.saturating_add(cont_delta), pin, admit) {
             let _ = admit(self.live_total_bytes());
             return None;
         }
-        let est_target = self.live_total_bytes().saturating_add(est as u64);
+        // Recompute container growth after evictions (which may have populated `self.free`
+        // or left tombstones in `self.map`), and admit full construction peak before
+        // calling `Prepared::new`.
+        let cont_peak = cont_peak.max(self.insert_container_peak_add());
+        let est_target = self
+            .live_total_bytes()
+            .saturating_add(est_peak as u64)
+            .saturating_add(cont_peak as u64);
         if !admit(est_target) {
             let _ = admit(self.live_total_bytes());
             return None;
         }
         let prep = Prepared::new(geom.clone());
         let actual = prep.mem_size();
+        let cont_delta = self.insert_container_retained_delta();
+        let cont_peak = self.insert_container_peak_add();
         // Never clamp oversized entries to hide them; drop and fall back unprepared.
-        if actual.saturating_add(self.seen_bytes()) > self.budget {
+        if actual
+            .saturating_add(self.container_bytes())
+            .saturating_add(cont_delta)
+            > self.budget
+        {
             drop(prep);
             let _ = admit(self.live_total_bytes());
             return None;
         }
         if self
             .bytes
-            .saturating_add(self.seen_bytes())
+            .saturating_add(self.container_bytes())
             .saturating_add(actual)
+            .saturating_add(cont_delta)
             > self.budget
-            && !self.evict_for(actual, pin)
+            && !self.evict_for(actual.saturating_add(cont_delta), pin, admit)
         {
             drop(prep);
             let _ = admit(self.live_total_bytes());
             return None;
         }
-        let actual_target = self.live_total_bytes().saturating_add(actual as u64);
-        if !admit(actual_target) {
+        let cont_peak = cont_peak.max(self.insert_container_peak_add());
+        // Admit `actual` plus any simultaneous old+new container growth for `slots`/`map`.
+        let insert_peak = self
+            .live_total_bytes()
+            .saturating_add(actual as u64)
+            .saturating_add(cont_peak as u64);
+        if !admit(insert_peak) {
             drop(prep);
             let _ = admit(self.live_total_bytes());
             return None;
@@ -378,6 +514,8 @@ impl PreparedCache {
         self.map.insert(key, i);
         self.push_front(i);
         self.bytes = self.bytes.saturating_add(actual);
+        // Settle charge down from construction/rehash peak to exact retained bytes.
+        let _ = admit(self.live_total_bytes());
         Some(i)
     }
 
@@ -436,6 +574,52 @@ impl PreparedCache {
             ib.and_then(|i| self.slots[i].prep.as_ref()),
         )
     }
+}
+
+/// Internal harness for the process-wide counting-allocator audit test (`global_alloc_audit`)
+/// to verify `PreparedCache` physical peak and retained allocations against its admitted and
+/// settled charges across insertions, hits, multi-victim evictions, oversized refusals, and
+/// `clear()`.
+#[doc(hidden)]
+pub fn audit_prepared_cache_ops(
+    ctx: &Ctx,
+    budget: usize,
+    ops: &[(Id, GeomRef, bool)],
+    mut on_step: impl FnMut(usize, u64, u64),
+) {
+    let mut cache = PreparedCache::new_budget(budget);
+    let charge = ctx.charge(0).expect("initial zero charge");
+    let mut charged = 0u64;
+    let mut peak_admitted = 0u64;
+    let mut run_admit = |cache: &mut PreparedCache, id: Id, g: &GeomRef, force: bool| {
+        let key = PrepKey::of(id, g);
+        let mut step_peak = charged;
+        let mut admit = |target: u64| {
+            step_peak = step_peak.max(target);
+            peak_admitted = peak_admitted.max(target);
+            if target == charged {
+                return true;
+            }
+            if charge.resize(target).is_ok() {
+                charged = target;
+                true
+            } else {
+                false
+            }
+        };
+        let _ = cache.ensure(key, g, None, force, &mut admit);
+        (step_peak, charged)
+    };
+    for (idx, (id, g, force)) in ops.iter().enumerate() {
+        let (step_peak, settled) = run_admit(&mut cache, *id, g, *force);
+        on_step(idx, step_peak, settled);
+    }
+    cache.clear();
+    let _ = charge.resize(0);
+    charged = 0;
+    on_step(usize::MAX, peak_admitted, charged);
+    drop(cache);
+    drop(charge);
 }
 
 /// The exact test of a pair, `test(a, b)` with `a` from the left input, as the `geof:`
@@ -615,6 +799,9 @@ impl Candidates<'_> {
     }
 }
 
+#[cfg(test)]
+static PREP_CACHE_RELEASES: AtomicUsize = AtomicUsize::new(0);
+
 #[inline]
 fn resize_charge_releasing_prep(
     charge: &Charge<'_>,
@@ -626,6 +813,8 @@ fn resize_charge_releasing_prep(
     match charge.resize(target) {
         Ok(()) => Ok(()),
         Err(_) if *prep_charged > 0 => {
+            #[cfg(test)]
+            PREP_CACHE_RELEASES.fetch_add(1, Ordering::Relaxed);
             cache.clear();
             let _ = prep_charge.resize(0);
             *prep_charged = 0;
@@ -682,6 +871,7 @@ fn dual_tree_pairs(
     lb: &[usize],
     rb: &[usize],
     tree_charge: Charge<'_>,
+    caller_budget: &Candidates<'_>,
     st: &mut SearchStats,
     sink: &mut dyn FnMut(&[Pair]) -> Result<()>,
 ) -> Result<bool> {
@@ -872,6 +1062,12 @@ fn dual_tree_pairs(
     } else {
         add_stats(st, &local_st);
     }
+    // Commit the completed dual-tree attempt's candidate total to the caller's cumulative
+    // budget so subsequent unplaced pairs share the exact same row/candidate limit.
+    let used = budget.total.load(Ordering::Relaxed);
+    if used > 0 {
+        caller_budget.add(used)?;
+    }
     Ok(true)
 }
 
@@ -912,8 +1108,18 @@ pub fn pairs(
             .saturating_add(PackedTree::estimate_bytes(rb.len()));
         match ctx.charge(tree_est) {
             Ok(tree_charge) => {
-                ran_dual =
-                    dual_tree_pairs(ctx, &exact, left, right, &lb, &rb, tree_charge, st, sink)?;
+                ran_dual = dual_tree_pairs(
+                    ctx,
+                    &exact,
+                    left,
+                    right,
+                    &lb,
+                    &rb,
+                    tree_charge,
+                    &budget,
+                    st,
+                    sink,
+                )?;
             }
             Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory => {
                 // Optional second tree did not fit the memory budget: fall back cleanly
@@ -1656,34 +1862,51 @@ impl<'a> SharedLitMemo<'a> {
         if self.entries.load(Ordering::Relaxed) >= self.cap {
             return Ok(Claim::Fallback);
         }
-        // Admit Arc<OnceLock<bool>> allocation + any hash-table bucket growth before insert.
+        // Admit Arc<OnceLock<bool>> allocation plus the full replacement bucket table
+        // during hash-table growth (old and new bucket arrays coexist until rehash
+        // finishes, per `sparql/charged.rs`), then settle back to retained bytes after
+        // `map.insert` drops the old bucket array.
         let prev_cap = map.capacity();
         let next_cap = table_grown(prev_cap, map.len(), 1);
-        let prev_tb = table_bytes(prev_cap, size_of::<((u64, u64), Arc<OnceLock<bool>>)>()) as u64;
-        let next_tb = table_bytes(next_cap, size_of::<((u64, u64), Arc<OnceLock<bool>>)>()) as u64;
+        let growing = next_cap > prev_cap;
+        let prev_tb = table_bytes_for::<((u64, u64), Arc<OnceLock<bool>>)>(prev_cap) as u64;
+        let next_tb = table_bytes_for::<((u64, u64), Arc<OnceLock<bool>>)>(next_cap) as u64;
         let cell_overhead = (size_of::<OnceLock<bool>>() + 24) as u64;
-        let delta = next_tb
-            .saturating_sub(prev_tb)
-            .saturating_add(cell_overhead);
+        let peak_add = if growing {
+            next_tb.saturating_add(cell_overhead)
+        } else {
+            cell_overhead
+        };
         {
             let mut cg = self.charge.lock();
-            let target = cg.1.saturating_add(delta);
-            if resize_charge_releasing_prep(&cg.0, cache, prep_charge, prep_charged, target)
+            let peak_target = cg.1.saturating_add(peak_add);
+            if resize_charge_releasing_prep(&cg.0, cache, prep_charge, prep_charged, peak_target)
                 .is_err()
             {
                 return Ok(Claim::Fallback);
             }
-            cg.1 = target;
+            cg.1 = peak_target;
         }
         if let Err(e) = budget.add(1) {
             let mut cg = self.charge.lock();
-            cg.1 = cg.1.saturating_sub(delta);
+            cg.1 = cg.1.saturating_sub(peak_add);
             let _ = cg.0.resize(cg.1);
             return Err(e);
         }
         let cell = Arc::new(OnceLock::new());
         map.insert(key, cell.clone());
         self.entries.fetch_add(1, Ordering::Relaxed);
+        if growing {
+            let actual_tb =
+                table_bytes_for::<((u64, u64), Arc<OnceLock<bool>>)>(map.capacity()) as u64;
+            let actual_retained_add = actual_tb
+                .saturating_sub(prev_tb)
+                .saturating_add(cell_overhead);
+            let release = peak_add.saturating_sub(actual_retained_add);
+            let mut cg = self.charge.lock();
+            cg.1 = cg.1.saturating_sub(release);
+            let _ = cg.0.resize(cg.1);
+        }
         Ok(Claim::Evaluate(cell))
     }
 }
@@ -1773,14 +1996,21 @@ fn try_dual_tree_index_index_inner(
         if memo.len() >= LOCAL_MEMO_CAP || memo.contains_key(&key) {
             return;
         }
-        let next_cap = table_grown(memo.capacity(), memo.len(), 1);
-        if next_cap > memo.capacity() {
-            let bytes = table_bytes(next_cap, size_of::<((u64, u64), bool)>()) as u64;
-            if charge.resize(bytes).is_err() {
+        let prev_cap = memo.capacity();
+        let next_cap = table_grown(prev_cap, memo.len(), 1);
+        let growing = next_cap > prev_cap;
+        if growing {
+            let prev_tb = table_bytes_for::<((u64, u64), bool)>(prev_cap) as u64;
+            let next_tb = table_bytes_for::<((u64, u64), bool)>(next_cap) as u64;
+            if charge.resize(prev_tb.saturating_add(next_tb)).is_err() {
                 return;
             }
         }
         memo.insert(key, val);
+        if growing {
+            let settled = table_bytes_for::<((u64, u64), bool)>(memo.capacity()) as u64;
+            let _ = charge.resize(settled);
+        }
     };
 
     #[allow(clippy::too_many_arguments)]
@@ -2351,7 +2581,9 @@ mod tests {
         let charge = ctx.charge(0).unwrap();
         let mut charged = 0u64;
         let single_est = Prepared::new(polys[0].geom.clone()).mem_size();
-        let budget = single_est * 3;
+        // Leave headroom for `PreparedCache`'s accounted container capacities (`map`, `slots`,
+        // `free`, `seen`) alongside 3 retained prepared entries.
+        let budget = single_est * 3 + 2048;
         let mut cache = PreparedCache::new_budget(budget);
         for i in 0..10 {
             let (pa, pb) = cache.get_pair_scoped(
@@ -2436,8 +2668,8 @@ mod tests {
             "medium with RegionApprox ({med_actual}) should exceed 2x small ({small_actual})"
         );
 
-        // 1. Multi-victim eviction in one insertion: budget fits 3 small OR 1 medium.
-        let budget = med_actual.max(small_actual * 3) + 1024;
+        // 1. Multi-victim eviction in one insertion: budget fits 3 small (+ containers) OR 1 medium.
+        let budget = med_actual.max(small_actual * 3) + 2048;
         let mut cache = PreparedCache::new_budget(budget);
         let charge = ctx.charge(0).unwrap();
         let mut charged = 0u64;
@@ -2491,7 +2723,7 @@ mod tests {
 
         // 3. Refused `Charge` admission AFTER evicting victims leaves evicted slots dropped
         //    and shrinks the charge to remaining live bytes without poisoning `ctx`.
-        let mut ref_cache = PreparedCache::new_budget(med_actual + small_actual + 1024);
+        let mut ref_cache = PreparedCache::new_budget(med_actual + small_actual + 4096);
         let ref_charge = ctx.charge(0).unwrap();
         let mut ref_charged = 0u64;
         for (i, g) in small.iter().take(2).enumerate() {
@@ -2805,6 +3037,211 @@ mod tests {
         .expect("tight dual-tree join must release optional PreparedCache before failing");
         got.sort_unstable();
         assert_eq!(got, expected);
+
+        // Deterministic verification that `SubtreeEvent::StackBytes` releases a populated
+        // `PreparedCache` before refusing required worker DFS stack growth.
+        let mut ctx_dfs = Ctx::new(store.snapshot());
+        let prep_budget = Prepared::estimate_mem_size(&polys[0].geom) * 2;
+        let base_dfs = ctx_dfs.live_bytes_for_tests();
+        ctx_dfs.mem_limit = base_dfs + (prep_budget as u64) + 256;
+        let prep_charge = ctx_dfs.charge(0).unwrap();
+        let stack_charge = ctx_dfs.charge(0).unwrap();
+        let mut prep_charged = 0u64;
+        let mut cache = PreparedCache::new_budget(prep_budget);
+        let (p0, _) = cache.get_pair_scoped(
+            &prep_charge,
+            &mut prep_charged,
+            polys[0].id,
+            &polys[0].geom,
+            polys[0].id,
+            &polys[0].geom,
+        );
+        assert!(p0.is_some());
+        assert!(prep_charged > 0);
+        // Pin remaining query headroom so a 1,024-byte DFS stack growth MUST evict `cache`.
+        let rem = ctx_dfs
+            .mem_limit
+            .saturating_sub(ctx_dfs.live_bytes_for_tests());
+        let held = ctx_dfs.charge(rem.saturating_sub(64)).unwrap();
+        let before_releases = PREP_CACHE_RELEASES.load(Ordering::Relaxed);
+        resize_charge_releasing_prep(
+            &stack_charge,
+            &mut cache,
+            &prep_charge,
+            &mut prep_charged,
+            1024,
+        )
+        .expect("DFS stack growth must succeed after releasing optional PreparedCache");
+        assert!(
+            PREP_CACHE_RELEASES.load(Ordering::Relaxed) > before_releases,
+            "must have exercised PreparedCache release path"
+        );
+        assert_eq!(prep_charged, 0);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.backing_capacity(), (0, 0, 0, 0));
+        drop(held);
+    }
+
+    /// P1.2 (r3): Eager table `pairs()` must enforce one cumulative candidate budget across
+    /// placed dual-tree/one-tree pairs and subsequent unplaced pairs, while allowing an
+    /// abandoned pre-emission dual attempt to discard its provisional count.
+    /// Exact reproducer: 16 placed + 1 unplaced per side (`sfTouches`, `max_rows = 256`) at
+    /// both 1,123 bytes (one-tree fallback) and 1 MiB (dual-tree).
+    #[test]
+    fn eager_table_join_placed_and_unplaced_share_candidate_limit() {
+        let store = Store::in_memory(StoreOptions::default());
+        let geom = Arc::new(
+            super::super::parse("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))", WKT_LITERAL).unwrap(),
+        );
+        let placed_only: Vec<JoinItem> = (0..16u32)
+            .map(|row| JoinItem {
+                row,
+                id: Id::vocab(1),
+                bbox84: [0.0, 0.0, 1.0, 1.0],
+                geom: geom.clone(),
+            })
+            .collect();
+        let mut with_unplaced = placed_only.clone();
+        with_unplaced.push(JoinItem {
+            row: 16,
+            id: Id::vocab(1),
+            bbox84: [f64::NAN; 4],
+            geom: geom.clone(),
+        });
+
+        let test = JoinTest::Relation(Relation::SfTouches);
+        for memory in [1123u64, 1 << 20] {
+            // Placed-only (256 candidates <= limit 256): must succeed at both budgets.
+            let mut ctx = Ctx::new(store.snapshot());
+            let base = ctx.live_bytes_for_tests();
+            ctx.max_rows = 256;
+            ctx.mem_limit = base + memory;
+            let mut st = SearchStats::default();
+            let mut matches = 0usize;
+            pairs(&ctx, &placed_only, &placed_only, &test, &mut st, &mut |b| {
+                matches += b.len();
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("placed-only failed at +{memory} B: {e:?}"));
+            assert_eq!(st.candidates, 256);
+            assert_eq!(matches, 0);
+
+            // Placed (256) + unplaced (1) = 257 candidates > limit 256: must reject at BOTH
+            // 1,123 B (one-tree) and 1 MiB (dual-tree)!
+            let mut ctx = Ctx::new(store.snapshot());
+            let base = ctx.live_bytes_for_tests();
+            ctx.max_rows = 256;
+            ctx.mem_limit = base + memory;
+            let mut st = SearchStats::default();
+            let err = pairs(
+                &ctx,
+                &with_unplaced,
+                &with_unplaced,
+                &test,
+                &mut st,
+                &mut |_| Ok(()),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::BudgetExceeded(Budget {
+                        kind: BudgetKind::Rows,
+                        limit: 256,
+                        requested: 257,
+                    })
+                ),
+                "expected Rows(limit=256, requested=257) at +{memory} B, got {err:?}"
+            );
+        }
+    }
+
+    /// P2.2 (r3): `SharedLitMemo::claim` must admit the full replacement bucket array
+    /// (`old + new` coexisting during rehash) before growing a shard, then settle back to
+    /// retained bytes after `insert` drops the old table.
+    #[test]
+    fn shared_lit_memo_admits_rehash_overlap_before_growth() {
+        let store = Store::in_memory(StoreOptions::default());
+        // Pick keys that all hash to shard 0 so we force deterministic shard growth.
+        let mut keys = Vec::new();
+        for a in 1u64..10_000 {
+            if SharedLitMemo::shard_idx((a, 1)) == 0 {
+                keys.push((a, 1));
+                if keys.len() == 8 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(keys.len(), 8);
+
+        // Find the exact retained charge right before the 4th key triggers capacity 3 -> 7
+        // (4 -> 8 buckets) growth on shard 0.
+        let cell_overhead = (size_of::<OnceLock<bool>>() + 24) as u64;
+        let old_tb = table_bytes_for::<((u64, u64), Arc<OnceLock<bool>>)>(3) as u64;
+        let new_tb = table_bytes_for::<((u64, u64), Arc<OnceLock<bool>>)>(7) as u64;
+        assert!(new_tb > old_tb);
+
+        // Case A: Headroom fits `retained_after` (`new_tb + 4 * cell_overhead`) but NOT the
+        // simultaneous rehash overlap (`old_tb + new_tb + 4 * cell_overhead`) -> must return
+        // `Claim::Fallback` cleanly instead of growing past credit.
+        let mut ctx_short = Ctx::new(store.snapshot());
+        let base_s = ctx_short.live_bytes_for_tests();
+        let retained_4 = new_tb + 4 * cell_overhead;
+        let overlap_4 = old_tb + new_tb + 4 * cell_overhead;
+        ctx_short.mem_limit = base_s + overlap_4 - 1;
+        assert!(ctx_short.mem_limit >= base_s + retained_4);
+        let memo_s = SharedLitMemo::new(&ctx_short, usize::MAX).unwrap();
+        let budget_s = Candidates {
+            ctx: &ctx_short,
+            total: AtomicU64::new(0),
+        };
+        let mut cache_s = PreparedCache::disabled();
+        let prep_c = ctx_short.charge(0).unwrap();
+        let mut prep_b = 0u64;
+        for &k in &keys[..3] {
+            let Claim::Evaluate(cell) = memo_s
+                .claim(k, &budget_s, &mut cache_s, &prep_c, &mut prep_b)
+                .unwrap()
+            else {
+                panic!("first 3 keys must succeed");
+            };
+            let _ = cell.set(false);
+        }
+        let fourth = memo_s
+            .claim(keys[3], &budget_s, &mut cache_s, &prep_c, &mut prep_b)
+            .unwrap();
+        assert!(
+            matches!(fourth, Claim::Fallback),
+            "rehash without old+new overlap headroom must fall back cleanly"
+        );
+
+        // Case B: Headroom fits exact `overlap_4` -> 4th key succeeds AND charge settles
+        // back down from `overlap_4` to `retained_4` after `map.insert` drops old buckets!
+        let mut ctx_ok = Ctx::new(store.snapshot());
+        let base_ok = ctx_ok.live_bytes_for_tests();
+        ctx_ok.mem_limit = base_ok + overlap_4;
+        let memo_ok = SharedLitMemo::new(&ctx_ok, usize::MAX).unwrap();
+        let budget_ok = Candidates {
+            ctx: &ctx_ok,
+            total: AtomicU64::new(0),
+        };
+        let mut cache_ok = PreparedCache::disabled();
+        let prep_c_ok = ctx_ok.charge(0).unwrap();
+        let mut prep_b_ok = 0u64;
+        for &k in &keys[..4] {
+            let Claim::Evaluate(cell) = memo_ok
+                .claim(k, &budget_ok, &mut cache_ok, &prep_c_ok, &mut prep_b_ok)
+                .unwrap()
+            else {
+                panic!("key {k:?} must succeed when overlap headroom fits");
+            };
+            let _ = cell.set(false);
+        }
+        let settled = memo_ok.charge.lock().1;
+        assert_eq!(
+            settled, retained_4,
+            "charge must settle from overlap peak ({overlap_4}) back to retained ({retained_4})"
+        );
     }
 
     /// P2.1 (r2): 129 distinct non-intersecting overlapping-bbox lexical forms per side × 2

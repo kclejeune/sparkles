@@ -176,7 +176,8 @@ impl CellGrid {
     /// Classify the other cells: each group of cells connected without a boundary cell
     /// by one test of its first cell's centre.
     fn fill(&mut self, g: &Geometry<f64>) {
-        let mut stack = Vec::new();
+        // `nx <= MAX_SIDE (256)` and `ny <= MAX_SIDE (256)`, so every cell index fits in `u16`.
+        let mut stack: Vec<u16> = Vec::new();
         for start in 0..self.cells.len() {
             if self.cells[start] != UNSET {
                 continue;
@@ -192,13 +193,14 @@ impl CellGrid {
                 OUTSIDE
             };
             self.cells[start] = side;
-            stack.push(start);
-            while let Some(i) = stack.pop() {
+            stack.push(start as u16);
+            while let Some(i_u16) = stack.pop() {
+                let i = usize::from(i_u16);
                 let (c, r) = (i % self.nx, i / self.nx);
                 let mut visit = |j: usize| {
                     if self.cells[j] == UNSET {
                         self.cells[j] = side;
-                        stack.push(j);
+                        stack.push(j as u16);
                     }
                 };
                 if c > 0 {
@@ -259,9 +261,9 @@ impl CellGrid {
         (n(OUTSIDE), n(INSIDE), n(BOUNDARY))
     }
 
-    /// Estimated heap bytes of this grid.
+    /// Retained heap bytes of this grid (backing capacity plus struct size).
     pub fn mem_size(&self) -> usize {
-        self.cells.len() + std::mem::size_of::<CellGrid>()
+        self.cells.capacity() + std::mem::size_of::<CellGrid>()
     }
 
     /// Extract up to [`MAX_INTERIOR_RECTS`] large disjoint axis-aligned rectangles
@@ -417,9 +419,9 @@ impl RegionApprox {
         })
     }
 
-    /// Guaranteed upper bound on [`RegionApprox::mem_size`] for `g` and `vertices`,
-    /// covering `CellGrid::build`'s 16 cells/vertex grid (with axis clamps), outer rings,
-    /// and interior rectangles.
+    /// Guaranteed upper bound on [`RegionApprox::mem_size`] (retained heap bytes) for
+    /// `g` and `vertices`, covering `CellGrid::build`'s 16 cells/vertex grid (with axis
+    /// clamps), outer ring capacities, interior rectangle capacities, and `Arc` header.
     pub fn estimate_mem_size(g: &Geometry<f64>, vertices: u32) -> usize {
         let Some((nx, ny)) = CellGrid::dims(g, vertices) else {
             return 0;
@@ -434,23 +436,88 @@ impl RegionApprox {
             Geometry::MultiPolygon(_) => 1,
             _ => 0,
         };
+        let outer_vec_cap = max_polys.next_power_of_two().max(max_polys);
         let outer_bytes = MAX_OUTER_VERTICES
             .saturating_add(max_polys)
-            .saturating_mul(16)
-            .saturating_add(max_polys.saturating_mul(64));
-        let rects_bytes = MAX_INTERIOR_RECTS.saturating_mul(32);
+            .saturating_mul(2)
+            .saturating_mul(std::mem::size_of::<Coord<f64>>())
+            .saturating_add(outer_vec_cap.saturating_mul(std::mem::size_of::<Polygon<f64>>()));
+        let rects_bytes = MAX_INTERIOR_RECTS
+            .next_power_of_two()
+            .saturating_mul(std::mem::size_of::<[f64; 4]>());
         grid_bytes
             .saturating_add(outer_bytes)
             .saturating_add(rects_bytes)
+            .saturating_add(std::mem::size_of::<RegionApprox>())
+            .saturating_add(64)
     }
 
-    /// Estimated heap bytes of this approximation.
+    /// Guaranteed upper bound on peak heap allocation during [`RegionApprox::build`] for
+    /// `g` and `vertices`, including flood-fill stack, histogram scratch, and outer-ring
+    /// simplification/buffering scratch.
+    pub fn estimate_peak_mem_size(g: &Geometry<f64>, vertices: u32) -> usize {
+        let Some((nx, ny)) = CellGrid::dims(g, vertices) else {
+            return 0;
+        };
+        let retained = Self::estimate_mem_size(g, vertices);
+        let cells = nx.saturating_mul(ny);
+        // `CellGrid::fill` pushes `u16` cell indices (at most `cells` unique pushes);
+        // doubling `Vec<u16>` peak during growth is bounded by `3 * cells.next_power_of_two()`.
+        let fill_peak = cells
+            .saturating_add(cells.next_power_of_two().saturating_mul(3))
+            .saturating_add(256);
+        // `interior_rectangles` holds `avail` (`cells`), `heights` (`nx * 8`), and `stack` (`nx * 16`).
+        let hist_peak = cells
+            .saturating_mul(2)
+            .saturating_add(nx.saturating_mul(24))
+            .saturating_add(512);
+        // `build_outer` clones the exterior ring directly when `vertices <= MAX_OUTER_VERTICES`,
+        // and otherwise runs `convex_hull`, Douglas-Peucker `simplify`, and `buffer_with_style`
+        // on rings of at most `MAX_OUTER_VERTICES / 2` vertices.
+        let outer_peak = if (vertices as usize) <= MAX_OUTER_VERTICES {
+            retained
+                .saturating_add((vertices as usize).saturating_mul(32))
+                .saturating_add(1024)
+        } else {
+            retained
+                .saturating_add((vertices as usize).saturating_mul(96))
+                .saturating_add(24_576)
+        };
+        retained.max(fill_peak).max(hist_peak).max(outer_peak)
+    }
+
+    /// Retained heap bytes of this approximation (backing capacities plus struct size).
     pub fn mem_size(&self) -> usize {
-        let outer_pts: usize = self.outer.iter().map(|p| p.exterior().0.len()).sum();
-        self.grid.mem_size()
-            + outer_pts * 16
-            + self.outer.len() * 64
-            + self.interior_rects.len() * 32
+        let outer_pts: usize = self
+            .outer
+            .iter()
+            .map(|p| {
+                p.exterior()
+                    .0
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Coord<f64>>())
+                    .saturating_add(
+                        p.interiors()
+                            .len()
+                            .saturating_mul(std::mem::size_of::<LineString<f64>>()),
+                    )
+            })
+            .sum();
+        self.grid
+            .mem_size()
+            .saturating_add(
+                self.outer
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Polygon<f64>>()),
+            )
+            .saturating_add(outer_pts)
+            .saturating_add(
+                self.interior_rects
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<[f64; 4]>()),
+            )
+            .saturating_add(std::mem::size_of::<RegionApprox>())
+            .saturating_add(64)
     }
 
     /// Whether `self.outer` intersects `other.outer`. If false, the two regions are

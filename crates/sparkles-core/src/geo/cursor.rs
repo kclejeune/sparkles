@@ -4071,6 +4071,193 @@ impl ProbeSink<'_, '_> {
     }
 }
 
+/// Maximum inline `(subject, graph)` rows buffered per outer literal in [`PosOuterStream`]
+/// before switching that literal to on-demand `Perm::Pos` streaming when an inner hit matches.
+const POS_INLINE_ROWS: usize = 64;
+
+struct PosOuterGroup {
+    o: Id,
+    rows: Vec<(Id, Id)>,
+    overflow: bool,
+}
+
+/// Streams complete outer literal groups in strictly sorted `o` order (`Perm::Pos` for
+/// unbound subject, `Perm::Pso` for bound subject) so every distinct outer literal is
+/// probed once with O(1) cross-batch state, preventing cross-batch candidate overcounting.
+struct PosOuterStream {
+    scan: PrefixScan,
+    buf: Vec<[u64; 4]>,
+    at: usize,
+    done: bool,
+}
+
+impl PosOuterStream {
+    fn open(outer_ix: &OwnedIndexSide) -> Self {
+        let scan = match outer_ix.subj {
+            Some(s) => PrefixScan::new(Perm::Pso, &[outer_ix.pred.0, s.0]),
+            None => PrefixScan::new(Perm::Pos, &[outer_ix.pred.0]),
+        };
+        Self {
+            scan,
+            buf: Vec::new(),
+            at: 0,
+            done: false,
+        }
+    }
+
+    fn retained_bytes(&self) -> u64 {
+        self.buf.capacity() as u64 * size_of::<[u64; 4]>() as u64
+    }
+
+    #[inline]
+    fn decode_key(subj: Option<Id>, k: [u64; 4]) -> (Id, Id, Id) {
+        if subj.is_some() {
+            // Perm::Pso: [p, s, o, g]
+            (Id(k[2]), Id(k[1]), Id(k[3]))
+        } else {
+            // Perm::Pos: [p, o, s, g]
+            (Id(k[1]), Id(k[2]), Id(k[3]))
+        }
+    }
+
+    /// Pull the next complete outer literal group `(o, inline_rows, overflow)` in `o` order.
+    /// If the group has more than [`POS_INLINE_ROWS`] accepted rows, `inline_rows` is freed
+    /// and `overflow` is `true` so matching inner hits stream `o`'s rows on demand.
+    fn next_group(
+        &mut self,
+        ctx: &Ctx,
+        outer_ix: &OwnedIndexSide,
+        base_bytes: u64,
+        admit: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<Option<PosOuterGroup>> {
+        let mut group_o: Option<Id> = None;
+        let mut rows: Vec<(Id, Id)> = Vec::new();
+        let mut overflow = false;
+        let mut last_s: Option<Id> = None;
+        let mut ticks = 0usize;
+        loop {
+            while self.at < self.buf.len() {
+                ticks += 1;
+                if ticks.is_multiple_of(CHECK_EVERY) {
+                    ctx.check()?;
+                }
+                let k = self.buf[self.at];
+                let (o, s, g) = Self::decode_key(outer_ix.subj, k);
+                if let Some(cur_o) = group_o
+                    && o != cur_o
+                {
+                    return Ok(Some(PosOuterGroup {
+                        o: cur_o,
+                        rows,
+                        overflow,
+                    }));
+                }
+                self.at += 1;
+                if !outer_ix.graph.accepts(g.0) {
+                    continue;
+                }
+                if outer_ix.scan.dedup && last_s == Some(s) {
+                    continue;
+                }
+                last_s = Some(s);
+                if group_o.is_none() {
+                    group_o = Some(o);
+                }
+                if !overflow {
+                    if rows.len() >= POS_INLINE_ROWS {
+                        overflow = true;
+                        rows = Vec::new();
+                        admit(base_bytes.saturating_add(self.retained_bytes()))?;
+                    } else {
+                        if rows.len() == rows.capacity() {
+                            let elem = size_of::<(Id, Id)>();
+                            let cur_r = rows.capacity() as u64 * elem as u64;
+                            let next_r = vec_grown(rows.capacity(), rows.len(), 1, elem) as u64
+                                * elem as u64;
+                            admit(
+                                base_bytes
+                                    .saturating_add(self.retained_bytes())
+                                    .saturating_add(cur_r)
+                                    .saturating_add(next_r),
+                            )?;
+                        }
+                        rows.push((s, g));
+                    }
+                }
+            }
+            if self.done {
+                return Ok(group_o.map(|o| PosOuterGroup { o, rows, overflow }));
+            }
+            let rows_bytes = rows.capacity() as u64 * size_of::<(Id, Id)>() as u64;
+            let fixed = base_bytes.saturating_add(rows_bytes);
+            self.at = 0;
+            let ended = self.scan.next_chunk(ctx, &mut self.buf, 64, &mut |buf_b| {
+                admit(fixed.saturating_add(buf_b))
+            })?;
+            if ended {
+                self.done = true;
+                if self.buf.is_empty() {
+                    self.buf = Vec::new();
+                    return Ok(group_o.map(|o| PosOuterGroup { o, rows, overflow }));
+                }
+            }
+        }
+    }
+}
+
+enum PendingPosMatch {
+    Inline {
+        in_row: Vec<Id>,
+        row_at: usize,
+    },
+    Overflow {
+        in_row: Vec<Id>,
+        scan: PrefixScan,
+        buf: Vec<[u64; 4]>,
+        at: usize,
+        done: bool,
+        last_s: Option<Id>,
+    },
+}
+
+impl PendingPosMatch {
+    fn retained_bytes(&self) -> u64 {
+        match self {
+            Self::Inline { in_row, .. } => in_row.capacity() as u64 * size_of::<Id>() as u64,
+            Self::Overflow { in_row, buf, .. } => (in_row.capacity() as u64
+                * size_of::<Id>() as u64)
+                .saturating_add(buf.capacity() as u64 * size_of::<[u64; 4]>() as u64),
+        }
+    }
+}
+
+/// Active inner spatial-index probe for one complete outer literal group `o`.
+struct ActivePosProbe {
+    o: Id,
+    geom: GeomRef,
+    outer_rows: Vec<(Id, Id)>,
+    outer_overflow: bool,
+    iter: WindowIter,
+    hits: VecDeque<Hit>,
+    lit_pass: FxHashMap<Id, bool>,
+    pending_match: Option<PendingPosMatch>,
+}
+
+impl ActivePosProbe {
+    fn retained_bytes(&self) -> u64 {
+        self.iter
+            .retained_bytes()
+            .saturating_add(self.outer_rows.capacity() as u64 * size_of::<(Id, Id)>() as u64)
+            .saturating_add(self.hits.capacity() as u64 * size_of::<Hit>() as u64)
+            .saturating_add(lit_pass_bytes(&self.lit_pass))
+            .saturating_add(
+                self.pending_match
+                    .as_ref()
+                    .map_or(0, PendingPosMatch::retained_bytes),
+            )
+    }
+}
+
 enum JoinMode {
     /// Two index sides on a clean base snapshot: direct resumable dual-tree join over
     /// the persisted `base.tree` × `base.tree` without materializing either side.
@@ -4084,16 +4271,15 @@ enum JoinMode {
         #[cfg(test)]
         lit_memo_cap: usize,
     },
-    /// Two index sides, streaming outer via `WindowIter` and probing inner via `WindowIter`.
+    /// Two index sides, streaming complete outer literal groups via `Perm::Pos`/`Perm::Pso`
+    /// and probing inner once per distinct outer literal via `WindowIter`.
     IndexIndexProbe {
         outer_ix: OwnedIndexSide,
         inner_ix: OwnedIndexSide,
         outer_is_left: bool,
         map: OutputMap,
-        outer_iter: Option<Box<WindowIter>>,
-        wave: Option<JoinSideData>,
-        active: Option<Box<ActiveProbe>>,
-        next_item: usize,
+        outer_stream: Option<PosOuterStream>,
+        active: Option<Box<ActivePosProbe>>,
     },
     /// Two index sides where inner is not indexed: inner built into `JoinSideData`,
     /// outer streamed via `WindowIter`.
@@ -4210,24 +4396,15 @@ impl SpatialJoinEngine {
         };
         let inner_usable = search::indexed(&ctx.snap, &[inner_ix.pred]).is_some();
         let (mode, probes) = if inner_usable {
-            let outer_iter = WindowIter::open(
-                ctx,
-                vec![outer_ix.pred],
-                vec![JOIN_WORLD],
-                outer_ix.graph.clone(),
-                outer_ix.scan.dedup,
-                &mut |b| charge.resize(b),
-            )?;
+            let outer_stream = PosOuterStream::open(&outer_ix);
             (
                 JoinMode::IndexIndexProbe {
                     outer_ix,
                     inner_ix,
                     outer_is_left,
                     map,
-                    outer_iter: Some(Box::new(outer_iter)),
-                    wave: None,
+                    outer_stream: Some(outer_stream),
                     active: None,
-                    next_item: 0,
                 },
                 true,
             )
@@ -4437,15 +4614,13 @@ impl SpatialJoinEngine {
                     size_of::<((u64, u64), bool)>(),
                 ) as u64),
             JoinMode::IndexIndexProbe {
-                outer_iter,
-                wave,
+                outer_stream,
                 active,
                 ..
-            } => outer_iter
-                .as_deref()
-                .map_or(0, WindowIter::retained_bytes)
-                .saturating_add(wave.as_ref().map_or(0, JoinSideData::retained_bytes))
-                .saturating_add(active.as_deref().map_or(0, ActiveProbe::retained_bytes)),
+            } => outer_stream
+                .as_ref()
+                .map_or(0, PosOuterStream::retained_bytes)
+                .saturating_add(active.as_deref().map_or(0, ActivePosProbe::retained_bytes)),
             JoinMode::IndexIndexBuild {
                 inner,
                 outer_iter,
@@ -5121,6 +5296,333 @@ impl SpatialJoinEngine {
         }
     }
 
+    fn resolve_pos_outer_geom(
+        ctx: &Ctx,
+        outer_ix: &OwnedIndexSide,
+        o: Id,
+        st: &mut SearchStats,
+    ) -> Result<Option<(GeomRef, [f64; 4])>> {
+        if let Some((_, base)) = search::indexed(&ctx.snap, &[outer_ix.pred]) {
+            match base.column.get(o.0) {
+                Some(super::column::Slot::Geom(e)) => {
+                    let b = e.bbox().map(f64::from);
+                    if !placed(&b) {
+                        return Ok(None);
+                    }
+                    let Ok(g) = noted(ctx, e.geom(&ctx.snap)) else {
+                        ctx.check()?;
+                        return Ok(None);
+                    };
+                    return Ok(Some((g, b)));
+                }
+                Some(s) if s.rechecked() => {
+                    st.rechecked += 1;
+                }
+                Some(_) => return Ok(None),
+                None => {}
+            }
+        }
+        let Some(v) = ctx.value(o) else {
+            return Ok(None);
+        };
+        let Some(g) = parse_value(&v, max_vertices(ctx)) else {
+            return Ok(None);
+        };
+        if g.empty {
+            return Ok(None);
+        }
+        let Some(b) = g.bbox84() else {
+            return Ok(None);
+        };
+        if !placed(&b) {
+            return Ok(None);
+        }
+        Ok(Some((g, b)))
+    }
+
+    fn step_active_pos_probe(
+        sink: &mut ProbeSink<'_, '_>,
+        outer_ix: &OwnedIndexSide,
+        inner_ix: &OwnedIndexSide,
+        outer_is_left: bool,
+        active: &mut ActivePosProbe,
+        cap: usize,
+    ) -> Result<bool> {
+        let mut outer_row = vec![Id::UNDEF; outer_ix.cols.len()];
+        let mut inner_row = vec![Id::UNDEF; inner_ix.cols.len()];
+        let mut out_row = vec![Id::UNDEF; sink.vars_len];
+        let fill_outer = |s: Id, o: Id, g: Id, dst: &mut [Id]| {
+            for (slot, c) in dst.iter_mut().zip(&outer_ix.cols) {
+                *slot = match c {
+                    0 => s,
+                    1 => o,
+                    _ => g,
+                };
+            }
+        };
+        let mut ticks = 0usize;
+        loop {
+            sink.ctx.check()?;
+            // 1. Drain any active matched inner hit across all outer rows of `active.o`.
+            if let Some(pending) = active.pending_match.take() {
+                match pending {
+                    PendingPosMatch::Inline { in_row, mut row_at } => {
+                        while row_at < active.outer_rows.len() {
+                            ticks += 1;
+                            if ticks.is_multiple_of(CHECK_EVERY) {
+                                sink.ctx.check()?;
+                            }
+                            if sink.pending_out.len() >= cap {
+                                active.pending_match =
+                                    Some(PendingPosMatch::Inline { in_row, row_at });
+                                return Ok(false);
+                            }
+                            let (s, g) = active.outer_rows[row_at];
+                            row_at += 1;
+                            fill_outer(s, active.o, g, &mut outer_row);
+                            if outer_is_left {
+                                sink.map.write_row(&outer_row, &in_row, &mut out_row);
+                            } else {
+                                sink.map.write_row(&in_row, &outer_row, &mut out_row);
+                            }
+                            let active_bytes = active
+                                .retained_bytes()
+                                .saturating_add(in_row.capacity() as u64 * size_of::<Id>() as u64);
+                            sink.push_pending_row(out_row.clone(), active_bytes)?;
+                        }
+                        if sink.pending_out.len() >= cap {
+                            return Ok(false);
+                        }
+                    }
+                    PendingPosMatch::Overflow {
+                        in_row,
+                        mut scan,
+                        mut buf,
+                        mut at,
+                        mut done,
+                        mut last_s,
+                    } => {
+                        let in_row_bytes = in_row.capacity() as u64 * size_of::<Id>() as u64;
+                        loop {
+                            while at < buf.len() {
+                                ticks += 1;
+                                if ticks.is_multiple_of(CHECK_EVERY) {
+                                    sink.ctx.check()?;
+                                }
+                                if sink.pending_out.len() >= cap {
+                                    active.pending_match = Some(PendingPosMatch::Overflow {
+                                        in_row,
+                                        scan,
+                                        buf,
+                                        at,
+                                        done,
+                                        last_s,
+                                    });
+                                    return Ok(false);
+                                }
+                                let k = buf[at];
+                                at += 1;
+                                let (o, s, g) = PosOuterStream::decode_key(outer_ix.subj, k);
+                                if o != active.o || !outer_ix.graph.accepts(g.0) {
+                                    continue;
+                                }
+                                if outer_ix.scan.dedup && last_s == Some(s) {
+                                    continue;
+                                }
+                                last_s = Some(s);
+                                fill_outer(s, active.o, g, &mut outer_row);
+                                if outer_is_left {
+                                    sink.map.write_row(&outer_row, &in_row, &mut out_row);
+                                } else {
+                                    sink.map.write_row(&in_row, &outer_row, &mut out_row);
+                                }
+                                let active_bytes = active
+                                    .retained_bytes()
+                                    .saturating_add(in_row_bytes)
+                                    .saturating_add(
+                                        buf.capacity() as u64 * size_of::<[u64; 4]>() as u64,
+                                    );
+                                sink.push_pending_row(out_row.clone(), active_bytes)?;
+                            }
+                            if done {
+                                break;
+                            }
+                            let fixed = sink
+                                .other_bytes
+                                .saturating_add(sink.pending_out_bytes())
+                                .saturating_add(active.retained_bytes())
+                                .saturating_add(in_row_bytes);
+                            let charge = &mut *sink.charge;
+                            let prep_cache = &mut *sink.prep_cache;
+                            let prep_charge = &mut *sink.prep_charge;
+                            let prep_charged = &mut *sink.prep_charged;
+                            at = 0;
+                            let ended = scan.next_chunk(sink.ctx, &mut buf, 64, &mut |b| {
+                                resize_or_release_prep(
+                                    charge,
+                                    prep_cache,
+                                    prep_charge,
+                                    prep_charged,
+                                    fixed.saturating_add(b),
+                                )
+                            })?;
+                            if ended {
+                                done = true;
+                            }
+                        }
+                        if sink.pending_out.len() >= cap {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            if active.hits.is_empty() {
+                let mut buf = Vec::new();
+                let non_iter = sink
+                    .other_bytes
+                    .saturating_add(sink.pending_out_bytes())
+                    .saturating_add(
+                        active.outer_rows.capacity() as u64 * size_of::<(Id, Id)>() as u64,
+                    )
+                    .saturating_add(active.hits.capacity() as u64 * size_of::<Hit>() as u64)
+                    .saturating_add(lit_pass_bytes(&active.lit_pass));
+                let charge = &mut *sink.charge;
+                let prep_cache = &mut *sink.prep_cache;
+                let prep_charge = &mut *sink.prep_charge;
+                let prep_charged = &mut *sink.prep_charged;
+                let ended =
+                    active
+                        .iter
+                        .next_hits(sink.ctx, &mut buf, cap.clamp(64, 4096), &mut |b| {
+                            resize_or_release_prep(
+                                charge,
+                                prep_cache,
+                                prep_charge,
+                                prep_charged,
+                                non_iter.saturating_add(b),
+                            )
+                        })?;
+                let iter_bytes = active.iter.retained_bytes();
+                let buf_bytes = buf.capacity() as u64 * size_of::<Hit>() as u64;
+                for h in buf {
+                    if inner_ix.subj.is_none_or(|s| s == h.s) {
+                        if active.hits.len() == active.hits.capacity() {
+                            let cur_h = active.hits.capacity() as u64 * size_of::<Hit>() as u64;
+                            let next_h = next_cap(active.hits.len(), active.hits.capacity(), 1)
+                                as u64
+                                * size_of::<Hit>() as u64;
+                            let projected = sink
+                                .other_bytes
+                                .saturating_add(sink.pending_out_bytes())
+                                .saturating_add(
+                                    active.outer_rows.capacity() as u64
+                                        * size_of::<(Id, Id)>() as u64,
+                                )
+                                .saturating_add(iter_bytes)
+                                .saturating_add(buf_bytes)
+                                .saturating_add(cur_h)
+                                .saturating_add(next_h)
+                                .saturating_add(lit_pass_bytes(&active.lit_pass));
+                            sink.resize_charge(projected)?;
+                        }
+                        active.hits.push_back(h);
+                    }
+                }
+                if ended && active.hits.is_empty() {
+                    sink.st.nodes += active.iter.st.nodes;
+                    sink.st.rechecked += active.iter.st.rechecked;
+                    sink.st.fallback |= active.iter.st.fallback;
+                    return Ok(true);
+                }
+            }
+            while sink.pending_out.len() < cap {
+                let Some(h) = active.hits.pop_front() else {
+                    break;
+                };
+                let ok = if let Some(&v) = active.lit_pass.get(&h.o) {
+                    v
+                } else {
+                    sink.st.candidates += 1;
+                    if sink.st.candidates > sink.ctx.max_rows as u64 {
+                        return Err(Error::BudgetExceeded(Budget {
+                            kind: BudgetKind::Rows,
+                            limit: sink.ctx.max_rows as u64,
+                            requested: sink.st.candidates,
+                        }));
+                    }
+                    sink.st.refined += 1;
+                    if sink.st.refined.is_multiple_of(CHECK_EVERY as u64) {
+                        sink.ctx.check()?;
+                    }
+                    let add = hash_growth::<(Id, bool)>(
+                        active.lit_pass.capacity(),
+                        active.lit_pass.len(),
+                    );
+                    if add != 0 {
+                        let projected = sink
+                            .other_bytes
+                            .saturating_add(sink.pending_out_bytes())
+                            .saturating_add(active.retained_bytes())
+                            .saturating_add(add);
+                        sink.resize_charge(projected)?;
+                    }
+                    let pass = match noted(sink.ctx, h.entry.geom(&sink.ctx.snap)) {
+                        Ok(geom) => {
+                            let (ok, skipped) = if outer_is_left {
+                                sink.holds_pair(active.o, &active.geom, h.o, &geom)
+                            } else {
+                                sink.holds_pair(h.o, &geom, active.o, &active.geom)
+                            };
+                            sink.st.approx_skipped += u64::from(skipped);
+                            ok
+                        }
+                        Err(_) => false,
+                    };
+                    active.lit_pass.insert(h.o, pass);
+                    if add != 0 {
+                        let settled = sink
+                            .other_bytes
+                            .saturating_add(sink.pending_out_bytes())
+                            .saturating_add(active.retained_bytes());
+                        sink.resize_charge(settled)?;
+                    }
+                    pass
+                };
+                if !ok {
+                    continue;
+                }
+                *sink.npairs += 1;
+                inner_ix.hit_row(&h, &mut inner_row);
+                active.pending_match = Some(if active.outer_overflow {
+                    let scan = match outer_ix.subj {
+                        Some(s) => PrefixScan::new(Perm::Pso, &[outer_ix.pred.0, s.0, active.o.0]),
+                        None => PrefixScan::new(Perm::Pos, &[outer_ix.pred.0, active.o.0]),
+                    };
+                    PendingPosMatch::Overflow {
+                        in_row: inner_row.clone(),
+                        scan,
+                        buf: Vec::new(),
+                        at: 0,
+                        done: false,
+                        last_s: None,
+                    }
+                } else {
+                    PendingPosMatch::Inline {
+                        in_row: inner_row.clone(),
+                        row_at: 0,
+                    }
+                });
+                break;
+            }
+            if active.pending_match.is_some() {
+                continue;
+            }
+            if sink.pending_out.len() >= cap {
+                return Ok(false);
+            }
+        }
+    }
+
     /// Fill `out` with up to `cap` rows, pulling child batches on demand through `pull_child`.
     /// Returns `true` when the join is exhausted.
     pub(crate) fn next(
@@ -5426,11 +5928,21 @@ impl SpatialJoinEngine {
                     if fallback_to_probe {
                         let prev = std::mem::replace(&mut self.mode, JoinMode::Done);
                         if let JoinMode::IndexIndexDualTree {
-                            left_ix, right_ix, ..
+                            left_ix,
+                            right_ix,
+                            map: old_map,
+                            dual,
+                            pending_pairs,
+                            lit_pair_memo,
+                            ..
                         } = prev
                         {
-                            // Release dual-tree state and its charge before opening the
-                            // grouped-by-literal probe path.
+                            // Explicitly drop all dual-tree allocations BEFORE releasing
+                            // their memory credit and opening the grouped-by-literal probe.
+                            drop(lit_pair_memo);
+                            drop(pending_pairs);
+                            drop(dual);
+                            drop(old_map);
                             let _ = self.charge.resize(0);
                             self.st.candidates = 0;
                             self.st.refined = 0;
@@ -5448,31 +5960,14 @@ impl SpatialJoinEngine {
                             } else {
                                 OutputMap::new(&self.vars, &inner_ix.vars, &outer_ix.vars)
                             };
-                            let outer_iter = WindowIter::open(
-                                ctx,
-                                vec![outer_ix.pred],
-                                vec![JOIN_WORLD],
-                                outer_ix.graph.clone(),
-                                outer_ix.scan.dedup,
-                                &mut |b| {
-                                    resize_or_release_prep(
-                                        &mut self.charge,
-                                        &mut prep_cache,
-                                        &mut prep_charge,
-                                        &mut prep_charged,
-                                        b,
-                                    )
-                                },
-                            )?;
+                            let outer_stream = PosOuterStream::open(&outer_ix);
                             self.mode = JoinMode::IndexIndexProbe {
                                 outer_ix,
                                 inner_ix,
                                 outer_is_left,
                                 map,
-                                outer_iter: Some(Box::new(outer_iter)),
-                                wave: None,
+                                outer_stream: Some(outer_stream),
                                 active: None,
-                                next_item: 0,
                             };
                             self.probes = true;
                         }
@@ -5495,16 +5990,13 @@ impl SpatialJoinEngine {
                     inner_ix,
                     outer_is_left,
                     map,
-                    outer_iter,
-                    wave,
+                    outer_stream,
                     active,
-                    next_item,
                 } => {
-                    if let (Some(w), Some(act)) = (wave.as_ref(), active.as_deref_mut()) {
-                        let other_bytes = outer_iter
-                            .as_deref()
-                            .map_or(0, WindowIter::retained_bytes)
-                            .saturating_add(w.retained_bytes());
+                    if let Some(act) = active.as_deref_mut() {
+                        let other_bytes = outer_stream
+                            .as_ref()
+                            .map_or(0, PosOuterStream::retained_bytes);
                         let mut sink = ProbeSink {
                             ctx,
                             exact: &self.exact,
@@ -5519,9 +6011,9 @@ impl SpatialJoinEngine {
                             charge: &mut self.charge,
                             other_bytes,
                         };
-                        let done = Self::step_active_probe(
+                        let done = Self::step_active_pos_probe(
                             &mut sink,
-                            w,
+                            outer_ix,
                             inner_ix,
                             *outer_is_left,
                             act,
@@ -5537,102 +6029,74 @@ impl SpatialJoinEngine {
                         )?;
                         continue;
                     }
-                    if let Some(w) = wave.as_ref() {
-                        let mut opened = false;
-                        let base_open = pending_bytes
-                            .saturating_add(
-                                outer_iter.as_deref().map_or(0, WindowIter::retained_bytes),
-                            )
-                            .saturating_add(w.retained_bytes());
-                        while *next_item < w.items.len() {
-                            let idx = *next_item;
-                            *next_item += 1;
-                            if !placed(&w.items[idx].bbox84) {
-                                continue;
-                            }
-                            let ws = join_windows(&self.exact.test, w.items[idx].bbox84);
-                            let charge = &mut self.charge;
-                            let iter = WindowIter::open(
-                                ctx,
-                                vec![inner_ix.pred],
-                                ws,
-                                inner_ix.graph.clone(),
-                                inner_ix.scan.dedup,
-                                &mut |b| {
-                                    resize_or_release_prep(
-                                        charge,
-                                        &mut prep_cache,
-                                        &mut prep_charge,
-                                        &mut prep_charged,
-                                        base_open.saturating_add(b),
-                                    )
-                                },
-                            )?;
-                            *active = Some(Box::new(ActiveProbe {
-                                item_idx: idx,
-                                iter,
-                                hits: VecDeque::new(),
-                                lit_pass: FxHashMap::default(),
-                                pending_match: None,
-                            }));
-                            opened = true;
-                            break;
-                        }
-                        if opened {
-                            self.update_charge_releasing_prep(
-                                &mut prep_cache,
-                                &mut prep_charge,
-                                &mut prep_charged,
-                            )?;
-                            continue;
-                        }
-                        *wave = None;
-                        *next_item = 0;
-                    }
-                    let Some(iter) = outer_iter.as_mut() else {
+                    let Some(stream) = outer_stream.as_mut() else {
                         self.mode = JoinMode::Done;
                         continue;
                     };
-                    let mut buf = Vec::new();
-                    let charge = &mut self.charge;
-                    let ended = iter.next_hits(ctx, &mut buf, 256, &mut |b| {
-                        resize_or_release_prep(
-                            charge,
-                            &mut prep_cache,
-                            &mut prep_charge,
-                            &mut prep_charged,
-                            pending_bytes.saturating_add(b),
-                        )
-                    })?;
-                    if ended {
-                        self.st.nodes += iter.st.nodes;
-                        self.st.rechecked += iter.st.rechecked;
-                        self.st.fallback |= iter.st.fallback;
-                        *outer_iter = None;
-                    }
-                    if !buf.is_empty() {
-                        let outer_bytes = pending_bytes.saturating_add(
-                            outer_iter.as_deref().map_or(0, WindowIter::retained_bytes),
-                        );
-                        let mut w = JoinSideData::new(outer_ix.vars.clone());
+                    let mut opened = false;
+                    loop {
                         let charge = &mut self.charge;
-                        for h in &buf {
-                            if outer_ix.subj.is_none_or(|s| s == h.s) {
-                                w.add_hit_charged(ctx, outer_ix, h, &mut |b| {
-                                    resize_or_release_prep(
-                                        charge,
-                                        &mut prep_cache,
-                                        &mut prep_charge,
-                                        &mut prep_charged,
-                                        outer_bytes.saturating_add(b),
-                                    )
-                                })?;
-                            }
-                        }
-                        if !w.items.is_empty() {
-                            *wave = Some(w);
-                            *next_item = 0;
-                        }
+                        let group = stream.next_group(ctx, outer_ix, pending_bytes, &mut |b| {
+                            resize_or_release_prep(
+                                charge,
+                                &mut prep_cache,
+                                &mut prep_charge,
+                                &mut prep_charged,
+                                b,
+                            )
+                        })?;
+                        let Some(PosOuterGroup {
+                            o,
+                            rows: outer_rows,
+                            overflow: outer_overflow,
+                        }) = group
+                        else {
+                            *outer_stream = None;
+                            break;
+                        };
+                        let Some((geom, bbox84)) =
+                            Self::resolve_pos_outer_geom(ctx, outer_ix, o, &mut self.st)?
+                        else {
+                            continue;
+                        };
+                        let ws = join_windows(&self.exact.test, bbox84);
+                        let base_open = pending_bytes
+                            .saturating_add(stream.retained_bytes())
+                            .saturating_add(
+                                outer_rows.capacity() as u64 * size_of::<(Id, Id)>() as u64,
+                            );
+                        let charge = &mut self.charge;
+                        let iter = WindowIter::open(
+                            ctx,
+                            vec![inner_ix.pred],
+                            ws,
+                            inner_ix.graph.clone(),
+                            inner_ix.scan.dedup,
+                            &mut |b| {
+                                resize_or_release_prep(
+                                    charge,
+                                    &mut prep_cache,
+                                    &mut prep_charge,
+                                    &mut prep_charged,
+                                    base_open.saturating_add(b),
+                                )
+                            },
+                        )?;
+                        *active = Some(Box::new(ActivePosProbe {
+                            o,
+                            geom,
+                            outer_rows,
+                            outer_overflow,
+                            iter,
+                            hits: VecDeque::new(),
+                            lit_pass: FxHashMap::default(),
+                            pending_match: None,
+                        }));
+                        opened = true;
+                        break;
+                    }
+                    if !opened && outer_stream.is_none() {
+                        self.mode = JoinMode::Done;
                     }
                     self.update_charge_releasing_prep(
                         &mut prep_cache,
@@ -6915,5 +7379,165 @@ mod tests {
             eng.st.candidates, 25,
             "fallback probe must count exactly 25 distinct literal pairs"
         );
+    }
+
+    /// P2.1 + P2.2 (r3): 129 distinct lexical forms of the same polygon × 3 subjects per
+    /// side (387 outer rows spanning multiple 256-hit batches) under `sfTouches` has 16,641
+    /// distinct candidates and 0 matches. Under production memory limits from 64 KiB through
+    /// 2 MiB, streaming fallback via `PosOuterStream` must drop old dual-tree state before
+    /// releasing credit, group complete outer literal groups across batches, succeed with 0
+    /// rows at `max_rows = 16,641`, and still refuse at `max_rows = 16,640`.
+    /// Also covers `PendingPosMatch::Overflow` (> 64 subjects sharing one matching literal).
+    #[test]
+    fn streaming_129x3_across_batches_and_overflow_literal_group() {
+        use crate::io::{RdfFormat, Source};
+        use crate::sparql::{CursorOptions, FallbackPolicy, QueryOptions, select_cursor};
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut nq = String::new();
+        let n = 129usize;
+        for i in 0..n {
+            let wkt = format!("POLYGON({}(0 0,1 0,1 1,0 1,0 0))", " ".repeat(i));
+            for j in 0..3usize {
+                for p in ["urn:l", "urn:r"] {
+                    nq.push_str(&format!(
+                        "<urn:s:{i}:{j}> <{p}> \"{wkt}\"^^<{}> .\n",
+                        vocab::WKT_LITERAL
+                    ));
+                }
+            }
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store
+            .enable_geo(super::super::GeoConfig {
+                predicates: vec!["urn:l".into(), "urn:r".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        store.wait_geo();
+
+        let sparql = "SELECT ?a ?b WHERE { \
+            ?a <urn:l> ?x . ?b <urn:r> ?y . \
+            FILTER(<http://www.opengis.net/def/function/geosparql/sfTouches>(?x, ?y)) \
+        }";
+        let run_cursor = |kib: u64, rows: usize| {
+            let opts = QueryOptions {
+                max_rows: Some(rows),
+                max_memory_bytes: Some(kib * 1024),
+                no_cache: true,
+                ..Default::default()
+            };
+            select_cursor(
+                store.snapshot(),
+                sparql,
+                &opts,
+                &CursorOptions {
+                    batch_rows: 32,
+                    fallback: FallbackPolicy::RejectMaterialization,
+                    ..Default::default()
+                },
+            )
+            .and_then(|mut cur| {
+                let mut total = 0usize;
+                while let Some(batch) = cur.next_batch()? {
+                    total += batch.len();
+                }
+                Ok(total)
+            })
+        };
+
+        for kib in [64u64, 128, 256, 512, 1024, 2048] {
+            let got = run_cursor(kib, n * n).unwrap_or_else(|e| {
+                panic!("cursor failed at {kib} KiB with rows={}: {e:?}", n * n)
+            });
+            assert_eq!(got, 0, "expected 0 matches at {kib} KiB");
+        }
+        for kib in [128u64, 2048] {
+            let err = run_cursor(kib, n * n - 1).unwrap_err();
+            assert!(
+                matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Rows),
+                "expected Rows budget error at {kib} KiB with rows={}, got {err:?}",
+                n * n - 1
+            );
+        }
+
+        // Part 2: Overflow outer literal group (> POS_INLINE_ROWS = 64 subjects sharing one
+        // matching literal) streamed across small `batch_rows = 7` pulls.
+        let ds_ov = Store::in_memory(StoreOptions::default());
+        let mut nq_ov = String::new();
+        let pa = "POLYGON((0 0, 5 0, 5 5, 0 5, 0 0))";
+        let pb = "POLYGON((3 3, 8 3, 8 8, 3 8, 3 3))";
+        for i in 0..80usize {
+            nq_ov.push_str(&format!(
+                "<urn:ov:a:{i}> <urn:l> \"{pa}\"^^<{}> .\n",
+                vocab::WKT_LITERAL
+            ));
+        }
+        for j in 0..2usize {
+            nq_ov.push_str(&format!(
+                "<urn:ov:b:{j}> <urn:r> \"{pb}\"^^<{}> .\n",
+                vocab::WKT_LITERAL
+            ));
+        }
+        ds_ov
+            .load(&[Source::from_bytes(
+                nq_ov.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        ds_ov
+            .enable_geo(super::super::GeoConfig {
+                predicates: vec!["urn:l".into(), "urn:r".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        ds_ov.wait_geo();
+        let q_ov = "SELECT ?a ?b WHERE { \
+            ?a <urn:l> ?x . ?b <urn:r> ?y . \
+            FILTER(<http://www.opengis.net/def/function/geosparql/sfIntersects>(?x, ?y)) \
+        }";
+        // Ratio 80:2 = 40 > 32, so `open_no_children` directly enters `IndexIndexProbe`,
+        // hitting `POS_INLINE_ROWS` overflow when `outer_ix` is the 80-row side or inline
+        // when `outer_ix` is the 2-row side; also test `open_no_children` with forced
+        // fallback when both sides have 80 rows (ratio 1:1).
+        for j in 2..80usize {
+            let extra = format!(
+                "<urn:ov:b:{j}> <urn:r> \"{pb}\"^^<{}> .\n",
+                vocab::WKT_LITERAL
+            );
+            ds_ov
+                .load(&[Source::from_bytes(
+                    extra.into_bytes(),
+                    RdfFormat::NQuads,
+                    None,
+                )])
+                .unwrap();
+        }
+        ds_ov.wait_geo();
+        // Now 80 × 80 = 6,400 matches; `overlay` is non-empty after incremental load so
+        // `open_no_children` enters `IndexIndexProbe` directly with 80 (> 64) outer rows!
+        let mut cur = select_cursor(
+            ds_ov.snapshot(),
+            q_ov,
+            &QueryOptions {
+                max_rows: Some(10_000),
+                no_cache: true,
+                ..Default::default()
+            },
+            &CursorOptions {
+                batch_rows: 7,
+                fallback: FallbackPolicy::RejectMaterialization,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut total = 0usize;
+        while let Some(batch) = cur.next_batch().unwrap() {
+            total += batch.len();
+        }
+        assert_eq!(total, 80 * 80);
     }
 }

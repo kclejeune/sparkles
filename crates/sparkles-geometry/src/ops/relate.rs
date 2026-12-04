@@ -147,36 +147,96 @@ impl Prepared {
         }
     }
 
-    /// Guaranteed upper bound on [`Prepared::mem_size`] for memory admission before
-    /// constructing a [`Prepared`], covering both `PreparedGeometry` and any on-demand
-    /// [`RegionApprox`] (16 cells/vertex grid, outer rings, and interior rectangles).
-    pub fn estimate_mem_size(g: &Geom) -> usize {
+    fn part_and_ring_counts(g: &Geometry<f64>) -> (usize, usize) {
+        match g {
+            Geometry::Point(_) | Geometry::Line(_) | Geometry::Rect(_) | Geometry::Triangle(_) => {
+                (1, 1)
+            }
+            Geometry::LineString(_) => (1, 1),
+            Geometry::Polygon(p) => (1, 1 + p.interiors().len()),
+            Geometry::MultiPoint(mp) => (mp.0.len().max(1), mp.0.len().max(1)),
+            Geometry::MultiLineString(ml) => (ml.0.len().max(1), ml.0.len().max(1)),
+            Geometry::MultiPolygon(mp) => {
+                let rings: usize = mp.0.iter().map(|p| 1 + p.interiors().len()).sum();
+                (mp.0.len().max(1), rings.max(1))
+            }
+            Geometry::GeometryCollection(gc) => {
+                let mut parts = 1usize;
+                let mut rings = 0usize;
+                for item in &gc.0 {
+                    let (p, r) = Self::part_and_ring_counts(item);
+                    parts = parts.saturating_add(p);
+                    rings = rings.saturating_add(r);
+                }
+                (parts, rings.max(1))
+            }
+        }
+    }
+
+    /// Upper bound on physical heap bytes retained by `PreparedGeometry::from(g.g.clone())`:
+    /// two cloned `Geometry<f64>` coordinate arrays (`2 * 16 B/v`), `GeometryGraph` edge
+    /// coordinates (`16 B/v`), `rstar::RTree<Segment<f64>>` leaf + parent nodes (`~90-112 B/v`),
+    /// plus per-part `Edge`/`NodeMap` overhead.
+    fn retained_prep_bytes(g: &Geom) -> usize {
+        let v = g.vertices as usize;
+        let (parts, rings) = Self::part_and_ring_counts(&g.g);
+        v.saturating_mul(160)
+            .saturating_add(parts.saturating_add(rings).saturating_mul(512))
+            .saturating_add(2048)
+    }
+
+    /// Guaranteed upper bound on retained [`Prepared::mem_size`] for `g` (without
+    /// transient construction scratch), used to size retained cache eviction budgets.
+    pub fn estimate_retained_mem_size(g: &Geom) -> usize {
         if g.empty {
             return std::mem::size_of::<Prepared>();
         }
-        let geom_bytes = 16usize
-            .saturating_mul(g.vertices as usize)
-            .saturating_add(160);
-        let prep_bytes = geom_bytes.saturating_mul(4).saturating_add(256);
-        let approx_est = if g.approx.is_none() {
+        let approx_retained = if g.approx.is_none() {
             RegionApprox::estimate_mem_size(&g.g, g.vertices)
         } else {
             0
         };
         std::mem::size_of::<Prepared>()
-            .saturating_add(prep_bytes)
-            .saturating_add(approx_est)
+            .saturating_add(Self::retained_prep_bytes(g))
+            .saturating_add(approx_retained)
     }
 
-    /// Estimated heap bytes retained by this prepared acceleration structure (excluding
-    /// the shared [`GeomRef`] already held by the caller or index column).
+    /// Guaranteed upper bound on peak heap allocation during [`Prepared::new`] (and on
+    /// [`Prepared::mem_size`]) for pre-construction memory admission. Covers both
+    /// `PreparedGeometry` construction scratch (`segments` doubling + `rstar::bulk_load`)
+    /// and any on-demand [`RegionApprox::build`] peak scratch.
+    pub fn estimate_mem_size(g: &Geom) -> usize {
+        if g.empty {
+            return std::mem::size_of::<Prepared>();
+        }
+        let v = g.vertices as usize;
+        let (parts, rings) = Self::part_and_ring_counts(&g.g);
+        let retained_prep = Self::retained_prep_bytes(g);
+        let prep_scratch = v
+            .saturating_mul(144)
+            .saturating_add(parts.saturating_add(rings).saturating_mul(256))
+            .saturating_add(4096);
+        let approx_peak = if g.approx.is_none() {
+            RegionApprox::estimate_peak_mem_size(&g.g, g.vertices)
+        } else {
+            0
+        };
+        let approx_retained = if g.approx.is_none() {
+            RegionApprox::estimate_mem_size(&g.g, g.vertices)
+        } else {
+            0
+        };
+        let peak_extra = prep_scratch.max(approx_peak).max(approx_retained);
+        std::mem::size_of::<Prepared>()
+            .saturating_add(retained_prep)
+            .saturating_add(peak_extra)
+    }
+
+    /// Upper bound on physical heap bytes retained by this prepared acceleration structure
+    /// (excluding the shared [`GeomRef`] already held by the caller or index column).
     pub fn mem_size(&self) -> usize {
         let prep_bytes = if self.prep.is_some() {
-            // `PreparedGeometry` clones `g.g` (not `g.approx`) and builds a segment/ring R-tree.
-            let geom_bytes = 16usize
-                .saturating_mul(self.g.vertices as usize)
-                .saturating_add(160);
-            geom_bytes.saturating_mul(4).saturating_add(256)
+            Self::retained_prep_bytes(&self.g)
         } else {
             0
         };
