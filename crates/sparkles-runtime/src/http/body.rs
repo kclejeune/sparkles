@@ -1,0 +1,359 @@
+//! Request body limits, bounded buffering, disk budgets, and spooling.
+
+use super::*;
+
+/// Request bodies up to this size are kept in memory; larger ones go to a temp file.
+pub(super) const SPOOL_AFTER: usize = 16 << 20;
+
+/// A request body: in memory, or spooled to a temporary file that lives as long as this.
+pub(super) enum Spooled {
+    Memory(Vec<u8>),
+    File(tempfile::NamedTempFile),
+}
+
+impl Spooled {
+    /// The body as an RDF source, and the temporary file to keep until it is read.
+    pub(super) fn into_source(
+        self,
+        format: impl Into<sparkles::io::RdfSyntax>,
+        graph: Option<oxrdf::NamedNode>,
+        max_decompressed: Option<u64>,
+    ) -> (Source, Option<tempfile::NamedTempFile>) {
+        match self {
+            Spooled::Memory(b) => {
+                let mut s = Source::from_bytes(b, format, graph);
+                s.max_decompressed = max_decompressed;
+                (s, None)
+            }
+            Spooled::File(f) => {
+                let mut s = Source::from_bytes(Vec::new(), format, graph);
+                s.data = sparkles::io::SourceData::File(f.path().to_path_buf());
+                s.max_decompressed = max_decompressed;
+                (s, Some(f))
+            }
+        }
+    }
+}
+
+/// A request body that could not be read: 413 past the decompressed-size cap, else 400.
+fn body_error(e: axum::Error) -> ApiError {
+    if crate::compress::is_length_limit(&e) {
+        err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "decompressed request body exceeds --max-decompressed-mb",
+        )
+    } else {
+        err(StatusCode::BAD_REQUEST, e.to_string())
+    }
+}
+
+/// Read a whole request body of at most `limit` bytes (`flag` names the setting): `413`
+/// before more than that is held. This runs inside the decompression layer, so the
+/// limit counts decompressed bytes.
+pub(super) async fn read_body(
+    body: axum::body::Body,
+    limit: Option<u64>,
+    flag: &str,
+) -> ApiResult<Bytes> {
+    use futures_util::StreamExt;
+    use http_body::Body as _;
+    let max = limit.unwrap_or(u64::MAX);
+    let too_large = || {
+        let size = sparkles::error::human_bytes(max);
+        err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds {size} ({flag})"),
+        )
+    };
+    // a declared length is refused before anything is read
+    if body.size_hint().lower() > max {
+        return Err(too_large());
+    }
+    let mut stream = body.into_data_stream();
+    // A body that arrives in one frame, such as one the admission layer read ahead, is
+    // kept as it is rather than copied, so that it is not held twice.
+    let mut first: Option<Bytes> = None;
+    let mut buf = Vec::new();
+    let mut len = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(body_error)?;
+        len += chunk.len() as u64;
+        if len > max {
+            return Err(too_large());
+        }
+        if buf.is_empty() && first.is_none() {
+            first = Some(chunk);
+            continue;
+        }
+        if let Some(f) = first.take() {
+            buf.extend_from_slice(&f);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(first.unwrap_or_else(|| buf.into()))
+}
+
+/// Read an admin request body capped at the smaller of the route's own `cap` and the
+/// server's `--max-admin-body-mb` limit, enforcing the ceiling on both declared lengths
+/// and streamed chunks before buffering past it.
+pub async fn read_admin_body_capped(
+    body: axum::body::Body,
+    limits: &crate::state::Limits,
+    cap: u64,
+    what: &str,
+) -> ApiResult<Bytes> {
+    match limits.max_admin_body_bytes {
+        Some(admin) if admin <= cap => read_body(body, Some(admin), "--max-admin-body-mb").await,
+        _ => read_body(body, Some(cap), what).await,
+    }
+}
+
+/// Body extractors with the ceiling of their request class. Only the Graph Store and
+/// upload endpoints stream bodies of any size.
+macro_rules! limited_body {
+    ($(#[$doc:meta])* $name:ident, $field:ident, $flag:literal) => {
+        $(#[$doc])*
+        pub struct $name(pub Bytes);
+
+        impl axum::extract::FromRequest<Arc<AppState>> for $name {
+            type Rejection = ApiError;
+
+            async fn from_request(
+                req: axum::extract::Request,
+                st: &Arc<AppState>,
+            ) -> Result<Self, ApiError> {
+                read_body(req.into_body(), st.limits.$field, $flag)
+                    .await
+                    .map($name)
+            }
+        }
+    };
+}
+
+limited_body!(
+    /// A SPARQL query body (also `/{ds}/explain` and a `/{ds}/shacl` shapes graph).
+    QueryBody,
+    max_query_body_bytes,
+    "--max-query-body-mb"
+);
+limited_body!(
+    /// A SPARQL update body.
+    UpdateBody,
+    max_update_body_bytes,
+    "--max-update-body-mb"
+);
+limited_body!(
+    /// The body of an admin request (`/$/…`) or a prefix change.
+    AdminBody,
+    max_admin_body_bytes,
+    "--max-admin-body-mb"
+);
+
+/// How often, in bytes written, a spooled body re-checks the free disk space.
+pub(super) const DISK_CHECK_EVERY: u64 = 64 << 20;
+
+/// The ceilings of a streamed request body (Graph Store writes, uploads): its size
+/// after decoding (`--max-upload-mb`), and the free space its temporary files leave on
+/// disk (`--min-free-disk-mb`).
+pub struct BodyBudget {
+    max: Option<u64>,
+    pub(super) reserve: Option<u64>,
+    read: u64,
+    /// bytes written since the last free-space check (`None`: not checked yet)
+    unchecked: Option<u64>,
+}
+
+impl BodyBudget {
+    pub fn new(limits: &crate::state::Limits) -> BodyBudget {
+        BodyBudget {
+            max: limits.max_upload_bytes,
+            reserve: limits.min_free_disk_bytes,
+            read: 0,
+            unchecked: None,
+        }
+    }
+
+    /// Count `n` more bytes of the body: `413` past `--max-upload-mb`.
+    pub fn read(&mut self, n: usize) -> ApiResult<()> {
+        self.read += n as u64;
+        match self.max {
+            Some(max) if self.read > max => Err(err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "request body exceeds {} (--max-upload-mb)",
+                    sparkles::error::human_bytes(max)
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Before writing `n` bytes to a file in `dir`: `507` when the free space there
+    /// would come within [`DISK_CHECK_EVERY`] of the reserve. Checked on the first write
+    /// and then every [`DISK_CHECK_EVERY`] bytes.
+    pub fn disk(&mut self, dir: &std::path::Path, n: usize) -> ApiResult<()> {
+        let Some(reserve) = self.reserve else {
+            return Ok(());
+        };
+        let n = n as u64;
+        if let Some(u) = self.unchecked
+            && u + n < DISK_CHECK_EVERY
+        {
+            self.unchecked = Some(u + n);
+            return Ok(());
+        }
+        let free = free_disk_bytes(dir)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if free < reserve.saturating_add(n).saturating_add(DISK_CHECK_EVERY) {
+            let h = sparkles::error::human_bytes;
+            return Err(err(
+                StatusCode::INSUFFICIENT_STORAGE,
+                format!(
+                    "not enough free disk space to receive the request body ({} free, {} kept free by --min-free-disk-mb)",
+                    h(free),
+                    h(reserve)
+                ),
+            ));
+        }
+        self.unchecked = Some(n);
+        Ok(())
+    }
+}
+
+/// Free space for an unprivileged user on the file system of a directory.
+pub(super) use sparkles::disk::free_bytes as free_disk_bytes;
+
+/// Read a request body, spooling it to a temporary file once it passes
+/// [`SPOOL_AFTER`] bytes, so a large upload is never held in memory whole. Large
+/// sources then take the bulk path, which parses them as a stream.
+pub(super) async fn spool(body: axum::body::Body, budget: &mut BodyBudget) -> ApiResult<Spooled> {
+    spool_after(body, SPOOL_AFTER, budget).await
+}
+
+pub(super) async fn spool_after(
+    body: axum::body::Body,
+    limit: usize,
+    budget: &mut BodyBudget,
+) -> ApiResult<Spooled> {
+    use futures_util::StreamExt;
+    use std::io::Write;
+    let io = |e: std::io::Error| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let tmp = std::env::temp_dir();
+    let mut stream = body.into_data_stream();
+    let mut buf = Vec::new();
+    let mut file: Option<tempfile::NamedTempFile> = None;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(body_error)?;
+        budget.read(chunk.len())?;
+        match &mut file {
+            Some(f) => {
+                budget.disk(&tmp, chunk.len())?;
+                f.write_all(&chunk).map_err(io)?
+            }
+            None => {
+                buf.extend_from_slice(&chunk);
+                if buf.len() > limit {
+                    budget.disk(&tmp, buf.len())?;
+                    let mut f = tempfile::Builder::new()
+                        .prefix("sparkles-body-")
+                        .tempfile_in(&tmp)
+                        .map_err(io)?;
+                    f.write_all(&buf).map_err(io)?;
+                    buf = Vec::new();
+                    file = Some(f);
+                }
+            }
+        }
+    }
+    Ok(match file {
+        Some(mut f) => {
+            f.flush().map_err(io)?;
+            Spooled::File(f)
+        }
+        None => Spooled::Memory(buf),
+    })
+}
+
+#[cfg(test)]
+mod spool_tests {
+    use super::*;
+
+    /// A protobuf body with two copies of `literal`, which N-Quads escapes to twice its
+    /// size when it is newlines.
+    fn expanding_body(literal: &str) -> Vec<u8> {
+        let mut writer =
+            jena_formats::RdfWriter::new(jena_formats::JenaFormat::Protobuf, Vec::new());
+        for subject in ["urn:s", "urn:t"] {
+            writer
+                .quad(&oxrdf::Quad::new(
+                    oxrdf::NamedNode::new(subject).unwrap(),
+                    oxrdf::NamedNode::new("urn:p").unwrap(),
+                    oxrdf::Literal::new_simple_literal(literal),
+                    oxrdf::GraphName::DefaultGraph,
+                ))
+                .unwrap();
+        }
+        writer.finish().unwrap()
+    }
+
+    #[test]
+    fn wire_body_is_read_in_place_and_held_to_the_decompressed_cap() {
+        let literal = "\n".repeat(5 << 20);
+        let body = expanding_body(&literal);
+        for spooled in [false, true] {
+            let make = || {
+                if spooled {
+                    let mut f = tempfile::NamedTempFile::new().unwrap();
+                    std::io::Write::write_all(&mut f, &body).unwrap();
+                    Spooled::File(f)
+                } else {
+                    Spooled::Memory(body.clone())
+                }
+            };
+            // the body is read as it is, with no copy of its N-Quads rewritten
+            let (src, guard) = make().into_source(jena_formats::JenaFormat::Protobuf, None, None);
+            let (quads, _) = sparkles::io::parse_to_vec(&src).unwrap();
+            assert_eq!(quads.len(), 2, "{spooled}");
+            assert_eq!(
+                quads[0].object,
+                oxrdf::Literal::new_simple_literal(literal.clone()).into()
+            );
+            drop(guard);
+            // the cap counts the body's bytes
+            let (src, _guard) =
+                make().into_source(jena_formats::JenaFormat::Protobuf, None, Some(1 << 20));
+            assert!(
+                matches!(
+                    sparkles::io::parse_to_vec(&src),
+                    Err(Error::BudgetExceeded(_))
+                ),
+                "{spooled}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn large_bodies_are_spooled_to_a_file() {
+        let data: Vec<u8> = (0..1000u32).flat_map(|i| i.to_le_bytes()).collect();
+        let limits = crate::state::Limits::default();
+        let mut budget = BodyBudget::new(&limits);
+        let Ok(small) =
+            spool_after(axum::body::Body::from(data.clone()), 1 << 20, &mut budget).await
+        else {
+            panic!("spooling failed")
+        };
+        assert!(matches!(&small, Spooled::Memory(b) if *b == data));
+        let mut budget = BodyBudget::new(&limits);
+        let Ok(Spooled::File(f)) =
+            spool_after(axum::body::Body::from(data.clone()), 100, &mut budget).await
+        else {
+            panic!("expected a file")
+        };
+        assert_eq!(std::fs::read(f.path()).unwrap(), data);
+        let path = f.path().to_path_buf();
+        let (src, guard) = Spooled::File(f).into_source(RdfFormat::NTriples, None, None);
+        assert!(matches!(src.data, sparkles::io::SourceData::File(ref p) if *p == path));
+        drop(guard);
+        assert!(!path.exists(), "the temporary file goes with its guard");
+    }
+}

@@ -1,0 +1,872 @@
+//! Server status, dataset lifecycle, statistics, prefixes, cache, and compaction handlers.
+
+use super::*;
+
+pub(super) async fn ping() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/plain")], now())
+}
+
+/// `{state, docs}` of the dataset's full-text index, or null.
+fn text_summary(ds: &Dataset) -> J {
+    match ds.dataset.indexes().text().status() {
+        Some(s) => json!({ "state": s.state, "docs": s.docs }),
+        None => J::Null,
+    }
+}
+
+fn dataset_info(st: &AppState, ds: &Dataset) -> J {
+    let n = &ds.name;
+    #[cfg_attr(not(any(feature = "shacl", feature = "shex")), allow(unused_mut))]
+    let mut endpoints = json!({
+        "query": format!("/{n}/sparql"),
+        "update": format!("/{n}/update"),
+        "gsp": format!("/{n}/data"),
+        "upload": format!("/{n}/upload"),
+    });
+    #[cfg(feature = "shacl")]
+    {
+        endpoints["shacl"] = format!("/{n}/shacl").into();
+    }
+    #[cfg(feature = "shex")]
+    {
+        endpoints["shex"] = format!("/{n}/shex").into();
+    }
+    let head = ds.store.head_commit();
+    let mut info = json!({
+        "name": n,
+        "type": ds.kind,
+        "endpoints": endpoints,
+        "quads": ds.store.snapshot().len(),
+        "reasoning": crate::reasoning::info_json(ds),
+        "id": ds.store.dataset_id(),
+        "head": head.seq,
+        "modified": head.timestamp(),
+        "branches": ds.store.branch_count(),
+        "text": text_summary(ds),
+        "geo": crate::geo::summary(ds),
+        "rdfs": crate::rdfs::info_json(ds),
+        // attached by --loc or --mem: the operator removes it, not the API
+        "declared": ds.ephemeral,
+    });
+    // a clone: where it was forked from
+    if let Some(f) = ds.store.forked_from() {
+        info["forkedFrom"] = json!(f);
+    }
+    if let Some(o) = ds.dataset.origin() {
+        info["origin"] = o.clone();
+    }
+    // a restore: the backup it came from
+    #[cfg(feature = "backup")]
+    if let Some(r) = ds.store.root().and_then(crate::backup::restored_from) {
+        info["restoredFrom"] = r;
+    }
+    // Fuseki's description of the dataset and its services
+    if let Some(o) = info.as_object_mut() {
+        o.extend(fuseki::describe(st, ds));
+    }
+    info
+}
+
+/// The `DatasetInfo` of every dataset the caller may read, with its `access` level
+/// when auth is enabled.
+fn visible_datasets(st: &AppState, p: &Principal) -> Vec<J> {
+    let datasets: Vec<Arc<Dataset>> = st.datasets().values().cloned().collect();
+    datasets
+        .iter()
+        // a dataset is listed when some branch of it is readable
+        .filter(|d| {
+            p.level_any_branch(&d.name)
+                .is_some_and(|l| l >= Level::Read)
+        })
+        .map(|d| dataset_info_for(st, d, p))
+        .collect()
+}
+
+fn dataset_info_for(st: &AppState, d: &Dataset, p: &Principal) -> J {
+    let mut info = dataset_info(st, d);
+    if let Some(a) = p.access(&d.name) {
+        info["access"] = a.as_str().into();
+    }
+    if let Some(v) = p.view(&d.name, crate::auth::Endpoint::Info) {
+        redact_dataset_info(&mut info);
+        // the quads the caller can read, its guarded graphs decided at the snapshot
+        let snap = d.store.snapshot();
+        let v = v.bound(&snap);
+        if let Ok(n) = v.masked(&snap).and_then(|snap| v.visible_quads(&snap)) {
+            info["quads"] = n.into();
+        }
+    }
+    info
+}
+
+/// Leave out of a `DatasetInfo` the figures that count every graph (quads, index
+/// entries, inferences), for a caller whose grants cover only some graphs; `graphs:
+/// "limited"` says so. The caller fills in the quads it can read.
+pub fn redact_dataset_info(info: &mut J) {
+    if let Some(m) = info.as_object_mut() {
+        m.remove("quads");
+        for k in ["text", "geo", "reasoning"] {
+            if let Some(J::Object(o)) = m.get_mut(k) {
+                o.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "state" | "profile" | "stale" | "at" | "commit" | "commitsSince"
+                    )
+                });
+            }
+        }
+        m.insert("graphs".into(), "limited".into());
+    }
+}
+
+/// `GET /$/server`; anonymous callers (with auth) do not get the version and limits.
+pub(super) async fn server_info(State(st): St, Extension(p): Extension<Principal>) -> Json<J> {
+    let mut doc = json!({
+        "startedAt": st.started_at,
+        "uptimeSeconds": uptime_secs(&st),
+        // Fuseki's names
+        "startDateTime": st.started_at,
+        "uptime": uptime_secs(&st),
+        "readOnly": st.read_only,
+        "datasets": visible_datasets(&st, &p),
+        "auth": crate::auth::server_json(&st),
+        // the UI's pages name its origins in their CSP anyway
+        "mapStyleUrl": st.map_style_url,
+        // typed operations a client discovers before using them (spec C25 §5): a
+        // client of claims never falls back to an asserting endpoint without them
+        "capabilities": {
+            "claims": {
+                "profiles": [1],
+                "propose": "/{ds}/claims",
+                "resolve": "/{ds}/claims/resolve",
+                "review": "/{ds}/claims/review",
+                "withdraw": "/{ds}/claims/withdraw",
+                // identity proposals are reviewed through `review` under a matching
+                // policy, and their resolution maps are read here
+                "identities": "/{ds}/claims/identities",
+                // the assessments that depend on changed evidence records
+                "dependents": "/{ds}/claims/dependents",
+            },
+        },
+    });
+    if !p.is_anonymous() {
+        doc["version"] = env!("CARGO_PKG_VERSION").into();
+        doc["limits"] = st.limits.json(st.default_timeout);
+        // the file versions this build writes and reads, so an operator can see which
+        // databases it opens
+        doc["formats"] = sparkles::formats::report();
+        // A refused dataset is listed like a served one, to the callers that may read
+        // it. The reason names paths, so only a server administrator gets it whole. A
+        // server without auth answers as the local principal, which administers it.
+        let admin = p.has(ServerPerm::ServerAdmin);
+        let sees = |name: &str| admin || p.level_any_branch(name).is_some_and(|l| l >= Level::Read);
+        let refused: Vec<J> = st
+            .catalog
+            .refusals()
+            .into_iter()
+            .filter(|(name, _)| sees(name))
+            .map(|(name, r)| {
+                let reason = if admin {
+                    r.message
+                } else {
+                    crate::state::redacted_refusal(r.kind).to_string()
+                };
+                json!({ "name": name, "reason": reason, "kind": r.kind })
+            })
+            .collect();
+        if !refused.is_empty() {
+            doc["refusedDatasets"] = refused.into();
+        }
+        // the datasets that startup has not opened yet (spec C01 §4.1)
+        let opening: Vec<J> = st
+            .unavailable_datasets()
+            .into_iter()
+            .filter(|(name, _, u)| *u == crate::state::Unavailable::Opening && sees(name))
+            .map(|(name, _, _)| name.into())
+            .collect();
+        if !opening.is_empty() {
+            doc["openingDatasets"] = opening.into();
+        }
+    }
+    Json(doc)
+}
+
+/// `GET /$/server/memory`: the query memory pool, the shared caches and their bytes per
+/// dataset (permission `metrics`).
+pub(super) async fn server_memory(State(st): St) -> Json<J> {
+    Json(crate::server_memory::report(&st))
+}
+
+pub(super) async fn list_datasets(State(st): St, Extension(p): Extension<Principal>) -> Json<J> {
+    Json(json!({ "datasets": visible_datasets(&st, &p) }))
+}
+
+pub(super) async fn get_dataset(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Json<J>> {
+    let ds = dataset(&st, &name)?;
+    Ok(Json(dataset_info_for(&st, &ds, &p)))
+}
+
+pub(super) async fn create_dataset(
+    State(st): St,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+    headers: HeaderMap,
+    AdminBody(body): AdminBody,
+) -> ApiResult {
+    let actor = crate::audit::Actor::request(&p);
+    let mut attempted = None;
+    let mut dispatched = false;
+    let result = create_dataset_inner(
+        st,
+        uri,
+        headers,
+        body,
+        &actor,
+        &mut attempted,
+        &mut dispatched,
+    )
+    .await;
+    if !dispatched && let Err(error) = &result {
+        actor.failed("dataset_created", attempted.as_deref(), error.audit_code());
+    }
+    result
+}
+
+async fn create_dataset_inner(
+    st: Arc<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+    actor: &crate::audit::Actor,
+    attempted: &mut Option<String>,
+    dispatched: &mut bool,
+) -> ApiResult {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    let mut params = Params::from_query(&uri);
+    let ct = content_type(&headers);
+    // Fuseki: parameters first, then a service description (an assembler) in an RDF
+    // syntax; Sparkles also takes JSON
+    let assembler = match ct.as_str() {
+        _ if params.has("dbName") => None,
+        "" | "application/json" | "application/x-www-form-urlencoded" => None,
+        "multipart/form-data" => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "Service configuration from a multipart upload not supported",
+            ));
+        }
+        other => Some(sparkles::io::format_for_media_type(other).ok_or_else(|| {
+            err(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                format!("unsupported content type '{other}'"),
+            )
+        })?),
+    };
+    let (name, kind, geo, text) = if let Some(format) = assembler {
+        let server = fuseki::assembler::Server {
+            union_default_graph: st.store_opts.union_default_graph,
+            gsp_direct_naming: &st.gsp_direct_naming,
+        };
+        let spec = fuseki::assembler::parse(&body, format, &server)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+        let kind = match spec.kind {
+            DbType::Mem => "mem",
+            DbType::Persistent => "persistent",
+        };
+        (spec.name, kind.to_string(), None, None)
+    } else if ct == "application/json" {
+        let v: J = serde_json::from_slice(&body)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        (
+            v["dbName"].as_str().unwrap_or_default().to_string(),
+            v["dbType"].as_str().unwrap_or("persistent").to_string(),
+            crate::geo::create_option(&v["geo"])?,
+            text_create_option(&v["text"])?,
+        )
+    } else {
+        params.extend_form(&body);
+        // `geo` and `text` take true or false here; a configuration needs a JSON body
+        let flag = |k: &str| match params.get(k) {
+            None | Some("false") => Ok(J::Null),
+            Some("true") => Ok(J::Bool(true)),
+            Some(_) => Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("{k} must be true or false (a configuration needs a JSON body)"),
+            )),
+        };
+        let (geo, text) = (flag("geo")?, flag("text")?);
+        (
+            params.get("dbName").unwrap_or_default().to_string(),
+            params.get("dbType").unwrap_or("persistent").to_string(),
+            crate::geo::create_option(&geo)?,
+            text_create_option(&text)?,
+        )
+    };
+    let name = name.trim_start_matches('/').to_string();
+    let kind = match kind.as_str() {
+        "mem" => DbType::Mem,
+        "persistent" | "tdb" | "tdb2" => DbType::Persistent,
+        other => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("unknown dbType '{other}'"),
+            ));
+        }
+    };
+    if !crate::state::valid_name(&name) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "invalid dataset name '{name}': use letters, digits, '_', '-' or '.' (max 64 characters)"
+            ),
+        ));
+    }
+    *attempted = Some(name.clone());
+    if st.get(&name).is_some() {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!("dataset /{name} already exists"),
+        ));
+    }
+    if let Some(t) = st.reserved_by(&name) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!("dataset /{name} is being created by task {t}"),
+        ));
+    }
+    let st2 = st.clone();
+    let actor = actor.clone();
+    // The continuing worker owns its terminal record once dispatched.
+    *dispatched = true;
+    let ds = blocking(move || {
+        let result = (|| -> ApiResult<Arc<Dataset>> {
+            let ds = st2.create(&name, kind)?;
+            // a new dataset with its spatial and full-text indexes, or none at all
+            let enabled = (|| -> sparkles::Result<()> {
+                if let Some(cfg) = geo {
+                    ds.store.enable_geo(cfg)?;
+                }
+                #[cfg(feature = "text")]
+                if let Some(cfg) = text {
+                    ds.store.enable_text(cfg)?;
+                }
+                #[cfg(not(feature = "text"))]
+                let _ = text;
+                Ok(())
+            })();
+            if let Err(e) = enabled {
+                drop(ds);
+                st2.delete(&name)?;
+                return Err(e.into());
+            }
+            Ok(ds)
+        })();
+        match &result {
+            Ok(ds) => crate::audit::dataset(
+                "dataset_created",
+                Some(&ds.name),
+                Some(ds.store.dataset_id()),
+                &actor,
+                crate::audit::Fields {
+                    kind: Some(if kind == DbType::Mem {
+                        "mem"
+                    } else {
+                        "persistent"
+                    }),
+                    declared: Some(ds.ephemeral),
+                    ..Default::default()
+                },
+            ),
+            Err(error) => actor.failed("dataset_created", Some(&name), error.audit_code()),
+        }
+        result
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(dataset_info(&st, &ds))).into_response())
+}
+
+/// `POST /$/datasets/{ds}/clone?name=NEW[&inferences=copy|drop]` (query, form or JSON
+/// body): copy one snapshot of the dataset into a new persistent dataset, as a task.
+pub(super) async fn clone_dataset(
+    State(st): St,
+    Path(source): Path<String>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+    headers: HeaderMap,
+    AdminBody(body): AdminBody,
+) -> ApiResult {
+    let actor = crate::audit::Actor::request(&p);
+    let result = clone_dataset_inner(st, source.clone(), p, uri, headers, body, &actor).await;
+    if let Err(error) = &result {
+        actor.failed("dataset_cloned", Some(&source), error.audit_code());
+    }
+    result
+}
+
+async fn clone_dataset_inner(
+    st: Arc<AppState>,
+    source: String,
+    p: Principal,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+    actor: &crate::audit::Actor,
+) -> ApiResult {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    let src = dataset(&st, &source)?;
+    let mut params = Params::from_query(&uri);
+    let (name, inferences, kind, mode, graphs) =
+        if content_type(&headers) == "application/json" && !body.is_empty() {
+            let v: J = serde_json::from_slice(&body)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+            if let Some(a) = v["at"].as_str() {
+                params.0.push(("at".into(), a.to_string()));
+            }
+            let get = |k: &str| v[k].as_str().or_else(|| params.get(k)).map(str::to_string);
+            let graphs = match &v["graphs"] {
+                J::Null => params.all("graph"),
+                J::Array(a) => a
+                    .iter()
+                    .map(|g| {
+                        g.as_str().map(str::to_string).ok_or_else(|| {
+                            err(
+                                StatusCode::BAD_REQUEST,
+                                "graphs must be an array of strings",
+                            )
+                        })
+                    })
+                    .collect::<ApiResult<Vec<_>>>()?,
+                _ => {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        "graphs must be an array of strings",
+                    ));
+                }
+            };
+            (
+                get("name"),
+                get("inferences"),
+                get("type"),
+                get("mode"),
+                graphs,
+            )
+        } else {
+            params.extend_form(&body);
+            let get = |k: &str| params.get(k).map(str::to_string);
+            (
+                get("name"),
+                get("inferences"),
+                get("type"),
+                get("mode"),
+                params.all("graph"),
+            )
+        };
+    // a past state: checked (and materialized) before the task starts
+    let at = history::at_param(&params)?;
+    if let Some(a) = at.clone() {
+        let src = src.clone();
+        blocking(move || Ok(src.store.snapshot_at(&a, &Default::default()).map(|_| ())?)).await?;
+    }
+    let name = name.unwrap_or_default().trim_start_matches('/').to_string();
+    if !crate::state::valid_name(&name) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid dataset name '{name}'"),
+        ));
+    }
+    // a clone may only create a dataset its caller could then manage
+    if p.level(&name) != Some(Level::Admin) {
+        let msg = format!("no admin access to the target name /{name}");
+        return Ok(crate::auth::forbidden(&p, &msg));
+    }
+    let in_memory = match kind.as_deref() {
+        None | Some("persistent" | "tdb" | "tdb2") => false,
+        Some("mem") => true,
+        Some(k) => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("type must be persistent or mem, not '{k}'"),
+            ));
+        }
+    };
+    let inferences = match inferences.as_deref() {
+        None => crate::clone::Inferences::Copy,
+        Some(i) => crate::clone::Inferences::parse(i).ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                format!("inferences must be copy or drop, not '{i}'"),
+            )
+        })?,
+    };
+    let mode = match mode.as_deref() {
+        None => sparkles::store::CloneMode::Auto,
+        Some(m) => sparkles::store::CloneMode::parse(m).ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                format!("mode must be auto, link or rebuild, not '{m}'"),
+            )
+        })?,
+    };
+    if let Some(g) = graphs.iter().find(|g| !crate::clone::valid_graph_name(g)) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("graph '{g}' is not default, an absolute IRI or an IRI pattern with *"),
+        ));
+    }
+    let spec = crate::clone::Spec {
+        inferences,
+        graphs: (!graphs.is_empty()).then_some(graphs),
+        mode,
+        at,
+    };
+    task_start_check(&st, None, &source)?;
+    let id = st.next_task_id();
+    let reservation = st
+        .reserve(&name, &id)
+        .map_err(|m| err(StatusCode::CONFLICT, m))?;
+    let st2 = st.clone();
+    let target = name.clone();
+    let mut audit = crate::audit::PendingClone::new(actor.clone(), name.clone());
+    let task = st.start_task_opts(id, "clone", &source, Some(&name), true, move |h| {
+        let ctl = h.control();
+        let result = st2.catalog.clone_from_reserved(
+            &src.dataset,
+            reservation,
+            &sparkles::catalog::CloneRequest {
+                kind: Some(if in_memory {
+                    DbType::Mem
+                } else {
+                    DbType::Persistent
+                }),
+                spec,
+            },
+            &ctl,
+        );
+        let (created, rep) = match result {
+            Ok(created) => created,
+            Err(error) => {
+                audit.failed(error.code());
+                return Err(error.into());
+            }
+        };
+        audit.completed(created.dataset_id(), &src.name, &rep);
+        drop(created);
+        h.set_cancellable(false);
+        h.set_detail(json!({
+            "method": rep.method.name(),
+            "rebuildReason": rep.rebuild_reason,
+            "type": if in_memory { "mem" } else { "persistent" },
+            "quads": rep.quads,
+            "graphs": rep.graphs,
+            "bytes": rep.bytes,
+            "millis": rep.millis,
+        }));
+        Ok(format!(
+            "cloned /{} at commit {} ({} quads) into /{target}",
+            src.name, rep.forked_from.seq, rep.quads
+        ))
+    });
+    let location = format!("/$/datasets/{name}");
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::LOCATION, location)],
+        Json(task),
+    )
+        .into_response())
+}
+
+pub(super) async fn rename_dataset(
+    State(st): St,
+    Path(name): Path<String>,
+    AdminBody(body): AdminBody,
+) -> ApiResult {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    let value: J =
+        serde_json::from_slice(&body).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let target = value["name"]
+        .as_str()
+        .filter(|n| sparkles::catalog::valid_name(n))
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "name must be a valid dataset name"))?
+        .to_string();
+    #[cfg(feature = "auth")]
+    if let Some(auth) = &st.auth {
+        // A grant or token scope that covers both names, such as `*`, keeps applying
+        // after the rename. Only those that cover one name and not the other change
+        // who may reach the dataset.
+        let mut grants = auth.policy().dataset_grants_changing(&name, &target);
+        for token in auth.tokens.list(|t| t.expires_at() > auth.now()) {
+            for pattern in token.scope.datasets.keys() {
+                if crate::auth::glob(pattern, &name) != crate::auth::glob(pattern, &target) {
+                    grants.push(format!("token {}: dataset grant {pattern}", token.id));
+                }
+            }
+        }
+        grants.sort();
+        grants.dedup();
+        if !grants.is_empty() {
+            return Err(err(
+                StatusCode::CONFLICT,
+                format!("rename is blocked by grants: {}", grants.join("; ")),
+            ));
+        }
+    }
+    let old = name.clone();
+    let new = target.clone();
+    blocking(move || {
+        st.rename(&old, &new)?;
+        Ok(())
+    })
+    .await?;
+    Ok((
+        [(header::LOCATION, format!("/$/datasets/{target}"))],
+        Json(json!({"name": target, "renamedFrom": name})),
+    )
+        .into_response())
+}
+
+pub(super) async fn delete_dataset(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult {
+    let actor = crate::audit::Actor::request(&p);
+    let mut dispatched = false;
+    let result = delete_dataset_inner(st, &name, &actor, &mut dispatched).await;
+    if !dispatched && let Err(error) = &result {
+        actor.failed("dataset_deleted", Some(&name), error.audit_code());
+    }
+    result
+}
+
+async fn delete_dataset_inner(
+    st: Arc<AppState>,
+    name: &str,
+    actor: &crate::audit::Actor,
+    dispatched: &mut bool,
+) -> ApiResult {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    // the operator declared it on the command line, and the next start would attach it
+    // again (spec C19 §5.1)
+    if st.get(name).is_some_and(|ds| ds.ephemeral) {
+        return Err(err_code(
+            StatusCode::CONFLICT,
+            "declared-dataset",
+            format!(
+                "dataset /{name} is declared in the server's configuration (--loc or --mem); remove it there instead"
+            ),
+        ));
+    }
+    let st2 = st.clone();
+    let n = name.to_string();
+    let actor = actor.clone();
+    *dispatched = true;
+    blocking(move || {
+        let result = (|| -> ApiResult {
+            let (deleted, identity) = st2.delete_with_audit_identity(&n)?;
+            if !deleted {
+                return Err(err(StatusCode::NOT_FOUND, format!("no such dataset: /{n}")));
+            }
+            crate::audit::dataset(
+                "dataset_deleted",
+                Some(&n),
+                identity,
+                &actor,
+                Default::default(),
+            );
+            Ok(StatusCode::OK.into_response())
+        })();
+        if let Err(error) = &result {
+            actor.failed("dataset_deleted", Some(&n), error.audit_code());
+        }
+        result
+    })
+    .await
+}
+
+pub(super) async fn stats(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+) -> ApiResult {
+    let ds = dataset(&st, &name)?;
+    let reasoning = crate::reasoning::status_json(&st, &ds);
+    let derived_table_cache = if p.has(crate::auth::ServerPerm::Metrics) {
+        crate::server_memory::derived_table_cache_stats()
+    } else {
+        None
+    };
+    // Fuseki's form: `{datasets: {"/ds": counters}}`
+    let fuseki = json!({ format!("/{name}"): fuseki::fuseki_stats(&st, &ds) });
+    let params = Params::from_query(&uri);
+    let at = history::at_param(&params)?;
+    let opts = query_options(&st, &ds, &params);
+    blocking(move || {
+        let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
+        let stats = ds.dataset.stats_of(&snap, resolved.as_ref())?;
+        let mut body = serde_json::to_value(&stats).unwrap_or_default();
+        // what the server adds: the name it serves the dataset under, its quota, the
+        // reasoning, spatial index and compaction status, whether it groups commits, and
+        // Fuseki's counters
+        body["name"] = ds.name.clone().into();
+        body["quota"] = (ds.kind == DbType::Persistent)
+            .then(|| budgets::quota_json(&ds))
+            .into();
+        body["reasoning"] = reasoning;
+        if let Some(cache) = derived_table_cache {
+            body["derivedTableCache"] = cache;
+        }
+        body["datasets"] = fuseki;
+        body["geo"] = crate::geo::status_json(&ds);
+        body["compaction"] = crate::compaction::status_json(&st, &ds);
+        body["groupCommit"] = ds.store.groups_commits().into();
+        let resp = with_commit(Json(body).into_response(), &ds, snap.commit);
+        Ok(history::history_headers(resp, resolved.as_ref(), &uri))
+    })
+    .await
+}
+
+/// `POST /$/cache/clear/{ds}` (extension): drop the dataset's cached query results and
+/// its cached remote SERVICE results.
+pub(super) async fn clear_cache(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
+    let ds = dataset(&st, &name)?;
+    let c = ds.store.result_cache();
+    let (entries, bytes) = (c.entries(), c.bytes());
+    let (s_entries, s_bytes) = (c.service.entries(), c.service.bytes());
+    c.clear();
+    c.service.clear().map_err(Error::from)?;
+    Ok(Json(json!({
+        "cleared": entries,
+        "bytes": bytes,
+        "serviceCleared": s_entries,
+        "serviceBytes": s_bytes,
+    })))
+}
+
+pub(super) async fn prefixes(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
+    let ds = dataset(&st, &name)?;
+    // the effective prefixes: well-known, declared and runtime (spec C20 §5)
+    Ok(Json(
+        json!({ "prefixes": crate::settings::prefixes::effective(&st, &ds) }),
+    ))
+}
+
+/// `/{ds}/prefixes`, after Fuseki's prefixes service, on the runtime layer of the
+/// prefixes (spec C20 §5). GET: `?prefix=` → its stored IRI, `?uri=` → the stored
+/// prefixes bound to it, neither → all stored prefixes. POST / PUT with `prefix` and
+/// `uri` (query, form or JSON body) sets one; DELETE `?prefix=` removes one, and a
+/// prefix the settings file declares stays removed. A locked prefix is a `409`.
+pub(super) async fn dataset_prefixes(
+    State(st): St,
+    Path(name): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    AdminBody(body): AdminBody,
+) -> ApiResult {
+    let ds = dataset(&st, &name)?;
+    let mut params = Params::from_query(&uri);
+    match content_type(&headers).as_str() {
+        "application/x-www-form-urlencoded" => params.extend_form(&body),
+        "application/json" => {
+            let j: J = serde_json::from_slice(&body)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+            for k in ["prefix", "uri"] {
+                if let Some(v) = j.get(k).and_then(J::as_str) {
+                    params.0.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+    let prefixes = ds.store.prefixes();
+    let prefix = params.get("prefix").map(str::to_string);
+    let iri = params.get("uri").map(str::to_string);
+    if method != Method::GET && method != Method::HEAD && st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    let missing = |what: &str| {
+        err(
+            StatusCode::BAD_REQUEST,
+            format!("missing '{what}' parameter"),
+        )
+    };
+    match method {
+        Method::GET | Method::HEAD => Ok(match (prefix, iri) {
+            (Some(p), _) => match prefixes.get(&p) {
+                Some(u) => Json(json!({ "prefix": p, "uri": u })).into_response(),
+                None => return Err(err(StatusCode::NOT_FOUND, format!("no prefix '{p}'"))),
+            },
+            (None, Some(u)) => {
+                let bound: Vec<&String> = prefixes
+                    .iter()
+                    .filter(|(_, v)| **v == u)
+                    .map(|(k, _)| k)
+                    .collect();
+                Json(json!({ "uri": u, "prefixes": bound })).into_response()
+            }
+            (None, None) => Json(json!({ "prefixes": prefixes })).into_response(),
+        }),
+        Method::POST | Method::PUT => {
+            let p = prefix.ok_or_else(|| missing("prefix"))?;
+            let u = iri.ok_or_else(|| missing("uri"))?;
+            use crate::settings::prefixes::{FusekiWrite, fuseki_write};
+            fuseki_write(
+                st.clone(),
+                ds.clone(),
+                FusekiWrite::Set(p.clone(), u.clone()),
+            )
+            .await?;
+            Ok(Json(json!({ "prefix": p, "uri": u })).into_response())
+        }
+        Method::DELETE => {
+            let p = prefix.ok_or_else(|| missing("prefix"))?;
+            use crate::settings::prefixes::{FusekiWrite, fuseki_write};
+            if fuseki_write(st.clone(), ds.clone(), FusekiWrite::Remove(p.clone())).await? {
+                Ok(StatusCode::NO_CONTENT.into_response())
+            } else {
+                Err(err(StatusCode::NOT_FOUND, format!("no prefix '{p}'")))
+            }
+        }
+        _ => Err(err(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")),
+    }
+}
+
+/// `POST /$/compact/{ds}[?deleteOld=true]`. Fuseki keeps the old storage unless
+/// `deleteOld` is given. Sparkles always removes the old generation once neither a
+/// reader nor retained history needs it, which is what `deleteOld=true` asks for, so
+/// `deleteOld=false` is refused.
+pub(super) async fn compact(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiResult {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    let ds = dataset(&st, &name)?;
+    match Params::from_query(&uri).get("deleteOld") {
+        None => {}
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("true") => {}
+        Some(v) => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "deleteOld={v} is not supported: compaction always removes the old \
+                     generation once no reader or retained history needs it"
+                ),
+            ));
+        }
+    }
+    task_start_check(&st, Some("compact"), &name)?;
+    let task = crate::compaction::start_compaction(&st, ds, None);
+    Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+}
