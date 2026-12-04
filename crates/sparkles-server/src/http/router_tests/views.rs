@@ -6,16 +6,7 @@ use futures_util::StreamExt;
 const TEAM: &str = "PREFIX ex: <http://example.org/> SELECT ?who (COUNT(?x) AS ?n) WHERE { ?who a ?x } GROUP BY ?who";
 
 fn req(method: &str, uri: &str, body: &str) -> Request<Body> {
-    Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap()
-}
-
-fn enc(q: &str) -> String {
-    form_urlencoded::byte_serialize(q.as_bytes()).collect()
+    json_req(method, uri, body)
 }
 
 #[tokio::test]

@@ -20,7 +20,6 @@ ex:d ex:p "default fox" .
 /// * `gep` reads every graph, through the Graph Store reads only;
 /// * `gmix` reads every graph through `query` and only `http://ex/a/1` through `gsp-r`.
 pub(crate) fn users() -> String {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     format!(
         r#"
 [[users]]
@@ -77,56 +76,37 @@ level = "read"
 graphs = ["http://ex/a/1"]
 endpoints = ["gsp-r", "info"]
 "#,
-        gfull = h("gfull-pw"),
-        gra = h("gra-pw"),
-        grad = h("grad-pw"),
-        gep = h("gep-pw"),
-        gmix = h("gmix-pw"),
-        gupd = h("gupd-pw"),
+        gfull = user_pw("gfull"),
+        gra = user_pw("gra"),
+        grad = user_pw("grad"),
+        gep = user_pw("gep"),
+        gmix = user_pw("gmix"),
+        gupd = user_pw("gupd"),
     )
 }
 
 fn server() -> AuthServer {
-    let s = build(Fixture {
-        extra: users(),
-        ..Default::default()
-    });
     // persistent, so that diffs can read past commits
-    let ds = s.state.attach("graphs", DbType::Persistent, None).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
+    let s = build_with_dataset(
+        users(),
+        "graphs",
+        DbType::Persistent,
+        DATA,
+        oxrdfio::RdfFormat::TriG,
+    );
     #[cfg(feature = "text")]
-    ds.store
+    s.state
+        .get("graphs")
+        .unwrap()
+        .store
         .enable_text(sparkles::text::TextConfig::default())
         .unwrap();
     s
 }
 
-fn enc(s: &str) -> String {
-    form_urlencoded::byte_serialize(s.as_bytes()).collect()
-}
-
 /// The values of the first column of a SELECT, sorted (`-` for unbound).
 async fn column(app: &Router, user: &str, q: &str) -> Result<Vec<String>, (StatusCode, String)> {
-    let r = call(
-        app,
-        "GET",
-        &format!("/graphs/sparql?query={}", enc(q)),
-        &[("authorization", &b(user)), ("accept", "text/csv")],
-        "",
-    )
-    .await;
-    if r.status != StatusCode::OK {
-        return Err((r.status, r.text()));
-    }
-    let mut v: Vec<String> = r.text().lines().skip(1).map(|l| l.to_string()).collect();
-    v.sort();
-    Ok(v)
+    sparql_csv_rows(app, "graphs", user, q).await
 }
 
 const GRAPHS_Q: &str = "SELECT ?g { GRAPH ?g { } }";

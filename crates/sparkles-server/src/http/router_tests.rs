@@ -31,7 +31,9 @@ mod geo;
 #[cfg(feature = "geo")]
 mod geo_convert;
 mod group_commit;
+mod helpers;
 mod loads;
+use helpers::*;
 mod mappings;
 mod nesting_tests;
 mod open;
@@ -105,26 +107,17 @@ fn server() -> Server {
 }
 
 fn server_with_type(kind: DbType) -> Server {
-    let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         result_cache_min_ms: 0.0,
         ..Default::default()
     };
-    let state = Arc::new(AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap());
-    let ds = state.attach("ds", kind, None).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
-    let app = router(state.clone());
-    Server {
-        _dir: dir,
-        state,
-        app,
-    }
+    let s = server_with(opts, |_| {}, Some(("ds", kind)));
+    load_rdf(
+        &s.state.get("ds").unwrap().store,
+        DATA,
+        oxrdfio::RdfFormat::TriG,
+    );
+    s
 }
 
 struct Resp {
@@ -619,20 +612,14 @@ async fn graph_store_put_keeps_the_graph_on_invalid_input() {
 
 #[tokio::test]
 async fn read_only_server_rejects_compaction() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut state =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    state.read_only = true;
-    let state = Arc::new(state);
-    state.attach("ds", DbType::Mem, None).unwrap();
-    let app = router(state.clone());
-    let r = send(
-        &app,
-        Request::post("/$/compact/ds").body(Body::empty()).unwrap(),
-    )
-    .await;
+    let s = server_with(
+        StoreOptions::default(),
+        |st| st.read_only = true,
+        Some(("ds", DbType::Mem)),
+    );
+    let r = send(&s.app, empty_req("POST", "/$/compact/ds")).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    assert!(state.tasks.lock().is_empty(), "no task may be scheduled");
+    assert!(s.state.tasks.lock().is_empty(), "no task may be scheduled");
 }
 
 #[test]
@@ -1401,15 +1388,8 @@ async fn shacl_stored_shapes() {
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .
 @prefix ex: <http://example.org/> .
 ex:shapes { ex:NameShape a sh:NodeShape ; sh:targetClass ex:Person ;
-  sh:property [ sh:path foaf:name ; sh:minCount 1 ] . }"#
-        .to_string();
-    ds.store
-        .load(&[Source::from_bytes(
-            trig.into_bytes(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
+  sh:property [ sh:path foaf:name ; sh:minCount 1 ] . }"#;
+    load_rdf(&ds.store, trig, oxrdfio::RdfFormat::TriG);
     let r = shacl_form(
         &s.app,
         "?shapes=http%3A%2F%2Fexample.org%2Fshapes&graph=http%3A%2F%2Fexample.org%2Fg1",
@@ -1438,13 +1418,11 @@ ex:shapes { ex:NameShape a sh:NodeShape ; sh:targetClass ex:Person ;
 async fn shacl_targets_name_stored_blank_nodes() {
     let s = server();
     let ds = s.state.datasets().get("ds").cloned().unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            b"_:anon <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .".to_vec(),
-            oxrdfio::RdfFormat::NTriples,
-            None,
-        )])
-        .unwrap();
+    load_rdf(
+        &ds.store,
+        "_:anon <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .",
+        oxrdfio::RdfFormat::NTriples,
+    );
     let full = validate_json(&s.app, "", NAME_SHAPES).await;
     let blank: Vec<&J> = full["results"]
         .as_array()
@@ -1473,11 +1451,11 @@ async fn shacl_targets_name_stored_blank_nodes() {
 async fn shacl_inline_draft_preserves_stored_blank_constants() {
     let s = server_with_type(DbType::Persistent);
     let ds = s.state.datasets().get("ds").cloned().unwrap();
-    ds.store.load(&[Source::from_bytes(
-        b"@prefix ex: <http://example.org/> . _:anon a ex:Person . ex:alice ex:knows _:anon . ex:data { ex:alice ex:knows _:anon . }".to_vec(),
+    load_rdf(
+        &ds.store,
+        "@prefix ex: <http://example.org/> . _:anon a ex:Person . ex:alice ex:knows _:anon . ex:data { ex:alice ex:knows _:anon . }",
         oxrdfio::RdfFormat::TriG,
-        None,
-    )]).unwrap();
+    );
     let full = validate_json(&s.app, "", NAME_SHAPES).await;
     let label = full["results"]
         .as_array()
@@ -1536,11 +1514,11 @@ async fn shacl_inline_draft_preserves_stored_blank_constants() {
     .await;
     assert_eq!(fresh["conforms"], true, "{fresh}");
     // A later data value must not leak into a draft checked at its original head.
-    ds.store.load(&[Source::from_bytes(
-        b"@prefix ex: <http://example.org/> . ex:alice ex:knows _:new . ex:data { ex:alice ex:knows _:new . }".to_vec(),
+    load_rdf(
+        &ds.store,
+        "@prefix ex: <http://example.org/> . ex:alice ex:knows _:new . ex:data { ex:alice ex:knows _:new . }",
         oxrdfio::RdfFormat::TriG,
-        None,
-    )]).unwrap();
+    );
     for graph in ["default", "http://example.org/data"] {
         let pinned = validate_json(
             &s.app,

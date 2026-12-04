@@ -215,7 +215,6 @@ const DATA: &str = r#"@prefix : <http://ex/> .
 "#;
 
 fn users() -> String {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     format!(
         r#"
 [[users]]
@@ -237,9 +236,9 @@ name = "oread"
 password = "{oread}"
 datasets = {{ ont = "read" }}
 "#,
-        ofull = h("ofull-pw"),
-        oopen = h("oopen-pw"),
-        oread = h("oread-pw"),
+        ofull = user_pw("ofull"),
+        oopen = user_pw("oopen"),
+        oread = user_pw("oread"),
     )
 }
 
@@ -250,27 +249,13 @@ fn server() -> (tempfile::TempDir, Router) {
 }
 
 fn server_state() -> (tempfile::TempDir, Arc<AppState>, Router) {
-    let dir = tempfile::tempdir().unwrap();
-    let f = Fixture {
-        extra: users(),
-        ..Default::default()
-    };
-    let config = dir.path().join("auth.toml");
-    std::fs::write(&config, config_text(&f)).unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.auth = Some(Arc::new(Auth::open(&config, dir.path()).unwrap().0));
-    let st = Arc::new(st);
-    let ds = st.attach("ont", DbType::Mem, None).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
-    st.set_phase(crate::obs::Phase::Ready);
-    (dir, st.clone(), router(st))
+    build_custom_auth(
+        users(),
+        StoreOptions::default(),
+        "ont",
+        DATA,
+        oxrdfio::RdfFormat::TriG,
+    )
 }
 
 #[tokio::test]
@@ -326,17 +311,7 @@ async fn strict_materialized_browser_never_reveals_hidden_import_inputs() {
 const OPEN: &str = "graph=http%3A%2F%2Fex%2Fopen";
 
 async fn as_user(app: &Router, user: &str, method: &str, uri: &str, body: &J) -> R {
-    call(
-        app,
-        method,
-        uri,
-        &[
-            ("authorization", &b(user)),
-            ("content-type", "application/json"),
-        ],
-        &body.to_string(),
-    )
-    .await
+    call_json_user(app, method, uri, user, &body.to_string()).await
 }
 
 #[tokio::test]

@@ -1,29 +1,8 @@
 //! Item 62 observes actual authorized lifecycle operations through the router.
 use super::*;
 
-fn records(buf: &Buf) -> Vec<J> {
-    String::from_utf8(buf.0.lock().clone())
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<J>(line).ok())
-        .filter(|record| record["target"] == "sparkles::audit")
-        .collect()
-}
-
 fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<J>) {
-    let buf = Buf::default();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_current_span(true)
-        .with_span_list(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(buf.clone())
-        .finish();
-    let result = tracing::subscriber::with_default(subscriber, || {
-        tracing::callsite::rebuild_interest_cache();
-        run()
-    });
-    (result, records(&buf))
+    capture_audit(run)
 }
 
 fn runtime() -> tokio::runtime::Runtime {

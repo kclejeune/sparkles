@@ -11,7 +11,6 @@ const DATA: &str = r#"@prefix ex: <http://ex.org/> .
 "#;
 
 fn users() -> String {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     format!(
         r#"
 [[users]]
@@ -35,32 +34,21 @@ dataset = "ex"
 level = "read"
 graphs = ["http://ex.org/hr", "http://ex.org/ontology", "urn:x-sparkles:inferred"]
 "#,
-        efull = h("efull-pw"),
-        ehr = h("ehr-pw"),
-        eboth = h("eboth-pw"),
+        efull = user_pw("efull"),
+        ehr = user_pw("ehr"),
+        eboth = user_pw("eboth"),
     )
 }
 
 fn server() -> (tempfile::TempDir, Arc<AppState>, Router) {
-    let dir = tempfile::tempdir().unwrap();
-    let f = Fixture {
-        extra: users(),
-        ..Default::default()
-    };
-    let config = dir.path().join("auth.toml");
-    std::fs::write(&config, config_text(&f)).unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.auth = Some(Arc::new(Auth::open(&config, dir.path()).unwrap().0));
-    let st = Arc::new(st);
-    let ds = st.attach("ex", DbType::Mem, None).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
+    let (dir, st, app) = build_custom_auth(
+        users(),
+        StoreOptions::default(),
+        "ex",
+        DATA,
+        oxrdfio::RdfFormat::TriG,
+    );
+    let ds = st.get("ex").unwrap();
     let req = sparkles::reasoning::ReasonRequest {
         inputs: sparkles_reasoner::Inputs {
             data_graphs: vec![sparkles_reasoner::GraphRef::Named(
@@ -74,8 +62,6 @@ fn server() -> (tempfile::TempDir, Arc<AppState>, Router) {
         ..Default::default()
     };
     ds.dataset.reasoning().run(&req).unwrap();
-    st.set_phase(crate::obs::Phase::Ready);
-    let app = router(st.clone());
     (dir, st, app)
 }
 
@@ -88,17 +74,7 @@ async fn explain(app: &Router, user: &str, s: &str, o: &str) -> R {
         },
         "maxTrees": 5,
     });
-    call(
-        app,
-        "POST",
-        "/$/reason/ex/explain",
-        &[
-            ("authorization", &b(user)),
-            ("content-type", "application/json"),
-        ],
-        &body.to_string(),
-    )
-    .await
+    post_json_user(app, user, "/$/reason/ex/explain", &body.to_string()).await
 }
 
 #[tokio::test]

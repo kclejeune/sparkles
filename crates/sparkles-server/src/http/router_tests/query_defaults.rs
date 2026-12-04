@@ -8,17 +8,11 @@ use sparkles::reasoning::{INFERRED_GRAPH, ReasoningRecord};
 
 const ASK: &str = "ASK { <http://example.org/alice> a <http://example.org/Person> }";
 
-async fn ask(app: &Router, path: &str) -> bool {
-    let r = send(app, Request::get(path).body(Body::empty()).unwrap()).await;
-    assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
-    r.json()["boolean"].as_bool().unwrap()
-}
-
 /// The answer over HTTP (a query, and a stored query's run) and in the library.
 async fn answers(s: &Server, extra: &str) -> (bool, bool, bool) {
     let q = percent_encoding::utf8_percent_encode(ASK, percent_encoding::NON_ALPHANUMERIC);
-    let http = ask(&s.app, &format!("/ds/sparql?query={q}{extra}")).await;
-    let stored = ask(&s.app, &format!("/ds/queries/alice?{extra}")).await;
+    let http = ask_bool(&s.app, &format!("/ds/sparql?query={q}{extra}")).await;
+    let stored = ask_bool(&s.app, &format!("/ds/queries/alice?{extra}")).await;
     let lib = s.state.get("ds").unwrap().dataset.ask(ASK).unwrap();
     (http, stored, lib)
 }

@@ -8,22 +8,11 @@ use super::*;
 use crate::http::jena_formats::{JenaFormat, RdfWriter};
 
 async fn call(app: &Router, method: &str, uri: &str, ct: Option<&str>, body: Vec<u8>) -> Resp {
-    let mut req = Request::builder().method(method).uri(uri);
-    if let Some(ct) = ct {
-        req = req.header(header::CONTENT_TYPE, ct);
-    }
-    send(app, req.body(Body::from(body)).unwrap()).await
+    send_req(app, method, uri, ct, body).await
 }
 
 async fn get(app: &Router, uri: &str, accept: &str) -> Resp {
-    send(
-        app,
-        Request::get(uri)
-            .header(header::ACCEPT, accept)
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await
+    get_accept(app, uri, Some(accept)).await
 }
 
 #[tokio::test]
@@ -473,19 +462,12 @@ async fn a_targeted_upload_refuses_a_named_graph_in_jena_syntaxes() {
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    let b = "sparkles-test-boundary";
-    let form = format!(
-        "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"g.trix\"\r\n\r\n{doc}\r\n--{b}--\r\n"
-    );
     let r = send(
         &s.app,
-        Request::post("/ds/upload?graph=urn:t:target")
-            .header(
-                header::CONTENT_TYPE,
-                format!("multipart/form-data; boundary={b}"),
-            )
-            .body(Body::from(form.clone()))
-            .unwrap(),
+        multipart(
+            "/ds/upload?graph=urn:t:target",
+            &[("file", Some("g.trix"), doc)],
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
@@ -502,13 +484,7 @@ async fn a_targeted_upload_refuses_a_named_graph_in_jena_syntaxes() {
     // without a target the named graph stays
     let r = send(
         &s.app,
-        Request::post("/ds/upload")
-            .header(
-                header::CONTENT_TYPE,
-                format!("multipart/form-data; boundary={b}"),
-            )
-            .body(Body::from(form))
-            .unwrap(),
+        multipart("/ds/upload", &[("file", Some("g.trix"), doc)]),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());

@@ -6,7 +6,6 @@
 use super::*;
 
 fn users() -> String {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     format!(
         r#"
 [[users]]
@@ -30,30 +29,96 @@ dataset = "br"
 level = "write"
 graphs = ["http://ex/g"]
 "#,
-        owner = h("owner-pw"),
-        devs = h("devs-pw"),
-        graphy = h("graphy-pw"),
+        owner = user_pw("owner"),
+        devs = user_pw("devs"),
+        graphy = user_pw("graphy"),
     )
 }
 
-fn json_call(user: &str) -> [(&'static str, String); 2] {
-    [
-        ("authorization", b(user)),
-        ("content-type", "application/json".to_string()),
-    ]
+fn br_server(extra_users: &str) -> AuthServer {
+    let extra = if extra_users.is_empty() {
+        users()
+    } else {
+        format!("{}\n{extra_users}", users())
+    };
+    let s = build_extra(extra);
+    s.state.attach("br", DbType::Persistent, None).unwrap();
+    s
+}
+
+async fn create_branches(app: &Router, names: &[&str]) {
+    for name in names {
+        let r = post_json_user(
+            app,
+            "owner",
+            "/$/branches/br",
+            &format!(r#"{{"name":"{name}"}}"#),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
 }
 
 async fn post_json(app: &Router, user: &str, uri: &str, body: &str) -> R {
-    let h = json_call(user);
-    let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    call(app, "POST", uri, &h, body).await
+    post_json_user(app, user, uri, body).await
+}
+
+async fn patch_json(app: &Router, user: &str, uri: &str, body: &str) -> R {
+    patch_json_user(app, user, uri, body).await
+}
+
+async fn put_json(app: &Router, user: &str, uri: &str, body: &str) -> R {
+    put_json_user(app, user, uri, body).await
+}
+
+const GATE_SUITE: &str = "urn:example:release";
+const GATE_CHECK: &str = "urn:example:release#no-bad";
+
+async fn install_gate_suite(app: &Router) {
+    let r = update_as(
+        app,
+        "br",
+        &b("owner"),
+        &format!(
+            "PREFIX chk: <urn:x-sparkles:checks#>
+             INSERT DATA {{ <urn:a> <urn:p> <urn:o> .
+               GRAPH <{GATE_SUITE}> {{
+                 <{GATE_SUITE}> a chk:Suite ; chk:check <{GATE_CHECK}> .
+                 <{GATE_CHECK}> a chk:QueryCheck ; chk:query \"SELECT ?s WHERE {{ ?s a <urn:Bad> }}\" .
+               }} }}"
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+async fn gated_branch_server(extra_users: &str) -> AuthServer {
+    let s = br_server(extra_users);
+    install_gate_suite(&s.app).await;
+    let r = patch_json(
+        &s.app,
+        "owner",
+        "/$/branches/br/main",
+        r#"{"protected":true}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = put_json(
+        &s.app,
+        "owner",
+        "/$/gate/br/main",
+        &format!(r#"{{"suites":["{GATE_SUITE}"]}}"#),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    create_branches(&s.app, &["dev"]).await;
+    s
 }
 
 /// C18 A30: the agent template lets an agent write its own graphs on main, change a
 /// curated graph only on its proposal branches, and never merge.
 #[tokio::test]
 async fn c18_a30_agent_template() {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     let template = crate::auth::cli::agent_template(
         "agent-7",
         "org",
@@ -65,14 +130,11 @@ async fn c18_a30_agent_template() {
         Some("https://example.org/memory/import/"),
     )
     .unwrap();
-    let s = build(Fixture {
-        extra: format!(
-            "{template}\n[[users]]\nname = \"agent-7\"\npassword = \"{a}\"\nroles = [\"agent-7\"]\n\n[[users]]\nname = \"owner\"\npassword = \"{o}\"\ndatasets = {{ org = \"admin\" }}\n",
-            a = h("agent-7-pw"),
-            o = h("owner-pw"),
-        ),
-        ..Default::default()
-    });
+    let s = build_extra(format!(
+        "{template}\n[[users]]\nname = \"agent-7\"\npassword = \"{a}\"\nroles = [\"agent-7\"]\n\n[[users]]\nname = \"owner\"\npassword = \"{o}\"\ndatasets = {{ org = \"admin\" }}\n",
+        a = user_pw("agent-7"),
+        o = user_pw("owner"),
+    ));
     s.state.attach("org", DbType::Persistent, None).unwrap();
     let app = &s.app;
     let r = post_json(
@@ -199,28 +261,10 @@ async fn c18_a30_agent_template() {
 
 #[tokio::test]
 async fn a16_grants_limited_to_branches() {
-    let s = build(Fixture {
-        extra: users(),
-        ..Default::default()
-    });
-    s.state.attach("br", DbType::Persistent, None).unwrap();
+    let s = br_server("");
     let app = &s.app;
     // the owner makes dev and other
-    for name in ["dev", "other"] {
-        let r = post_json(
-            app,
-            "owner",
-            "/$/branches/br",
-            &format!(r#"{{"name":"{name}"}}"#),
-        )
-        .await;
-        assert_eq!(
-            r.status,
-            StatusCode::CREATED,
-            "{}",
-            String::from_utf8_lossy(&r.body)
-        );
-    }
+    create_branches(app, &["dev", "other"]).await;
     let devs = b("devs");
     // devs writes dev
     let r = update_as(app, "br@dev", &devs, INSERT).await;
@@ -423,9 +467,8 @@ async fn a16_grants_limited_to_branches() {
 /// some branches may relink those it covers but no other.
 #[tokio::test]
 async fn relinking_needs_admin_on_the_branch() {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let extra = format!(
-        r#"{}
+    let s = br_server(&format!(
+        r#"
 [[users]]
 name = "keeper"
 password = "{}"
@@ -434,25 +477,10 @@ dataset = "br"
 level = "admin"
 branches = ["dev*"]
 "#,
-        users(),
-        h("keeper-pw"),
-    );
-    let s = build(Fixture {
-        extra,
-        ..Default::default()
-    });
-    s.state.attach("br", DbType::Persistent, None).unwrap();
+        user_pw("keeper"),
+    ));
     let app = &s.app;
-    for name in ["dev", "other"] {
-        let r = post_json(
-            app,
-            "owner",
-            "/$/branches/br",
-            &format!(r#"{{"name":"{name}"}}"#),
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::CREATED);
-    }
+    create_branches(app, &["dev", "other"]).await;
     let r = post_json(app, "devs", "/$/branches/br/dev/relink", "").await;
     assert_eq!(
         r.status,
@@ -477,30 +505,11 @@ branches = ["dev*"]
     }
 }
 
-async fn patch_json(app: &Router, user: &str, uri: &str, body: &str) -> R {
-    let h = json_call(user);
-    let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    call(app, "PATCH", uri, &h, body).await
-}
-
 #[tokio::test]
 async fn a28_renames_reverts_and_cherry_picks_follow_branch_grants() {
-    let s = build(Fixture {
-        extra: users(),
-        ..Default::default()
-    });
-    s.state.attach("br", DbType::Persistent, None).unwrap();
+    let s = br_server("");
     let app = &s.app;
-    for name in ["dev", "dev2"] {
-        let r = post_json(
-            app,
-            "owner",
-            "/$/branches/br",
-            &format!(r#"{{"name":"{name}"}}"#),
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::CREATED);
-    }
+    create_branches(app, &["dev", "dev2"]).await;
     let devs = b("devs");
     let r = update_as(app, "br@dev", &devs, INSERT).await;
     assert_eq!(r.status, StatusCode::OK);
@@ -601,21 +610,8 @@ async fn branch_state(app: &Router, st: &AppState, auth: &str) -> (Vec<J>, u64) 
 /// asks, and changes no branch, head or setting.
 #[tokio::test]
 async fn read_only_servers_refuse_branch_mutations() {
-    let mut s = build(Fixture {
-        extra: users(),
-        ..Default::default()
-    });
-    s.state.attach("br", DbType::Persistent, None).unwrap();
-    for name in ["dev", "dev2"] {
-        let r = post_json(
-            &s.app,
-            "owner",
-            "/$/branches/br",
-            &format!(r#"{{"name":"{name}"}}"#),
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::CREATED);
-    }
+    let mut s = br_server("");
+    create_branches(&s.app, &["dev", "dev2"]).await;
     let r = update_as(&s.app, "br@dev", &b("owner"), INSERT).await;
     assert_eq!(r.status, StatusCode::OK);
     s.fixture.read_only = true;
@@ -755,26 +751,11 @@ async fn read_only_servers_refuse_branch_mutations() {
 
 #[tokio::test]
 async fn authoring_consult_hidden_branch_uuid_is_not_an_oracle() {
-    let extra = format!(
-        "{}\n[[users]]\nname = \"info-only\"\npassword = \"{}\"\n[[users.grants]]\ndataset = \"br\"\nlevel = \"read\"\nendpoints = [\"info\"]\n",
-        users(),
-        hash_password_with("info-only-pw", 8, 1, 1).unwrap()
-    );
-    let s = build(Fixture {
-        extra,
-        ..Default::default()
-    });
-    s.state.attach("br", DbType::Persistent, None).unwrap();
-    for name in ["dev", "hidden"] {
-        let r = post_json(
-            &s.app,
-            "owner",
-            "/$/branches/br",
-            &format!(r#"{{"name":"{name}"}}"#),
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    }
+    let s = br_server(&format!(
+        "[[users]]\nname = \"info-only\"\npassword = \"{}\"\n[[users.grants]]\ndataset = \"br\"\nlevel = \"read\"\nendpoints = [\"info\"]\n",
+        user_pw("info-only"),
+    ));
+    create_branches(&s.app, &["dev", "hidden"]).await;
     let mut failures = Vec::new();
     for method in ["GET", "POST"] {
         for path_form in [true, false] {
@@ -951,57 +932,25 @@ async fn index_settings_require_whole_dataset_admin() {
     assert_eq!(r.json()["effective"]["patterns"], false);
 }
 
-async fn put_json(app: &Router, user: &str, uri: &str, body: &str) -> R {
-    let h = json_call(user);
-    let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    call(app, "PUT", uri, &h, body).await
-}
-
 /// C31 (item 1136): a protected branch that requires a gate suite refuses a failing
 /// merge with each failed check, only an administrator requires suites or overrides the
 /// gate, the override is bound to both heads, and the run record keeps who overrode.
 #[tokio::test]
 async fn required_gate_suites_refuse_failing_merges_and_overrides_need_admin() {
-    const SUITE: &str = "urn:example:release";
-    const CHECK: &str = "urn:example:release#no-bad";
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let extra = format!(
-        r#"{}
+    const SUITE: &str = GATE_SUITE;
+    const CHECK: &str = GATE_CHECK;
+    let s = br_server(&format!(
+        r#"
 [[users]]
 name = "writer"
 password = "{}"
 datasets = {{ br = "write" }}
 "#,
-        users(),
-        h("writer-pw"),
-    );
-    let s = build(Fixture {
-        extra,
-        ..Default::default()
-    });
-    s.state.attach("br", DbType::Persistent, None).unwrap();
+        user_pw("writer"),
+    ));
     let app = &s.app;
     let owner = b("owner");
-    let r = update_as(
-        app,
-        "br",
-        &owner,
-        &format!(
-            "PREFIX chk: <urn:x-sparkles:checks#>
-             INSERT DATA {{ <urn:a> <urn:p> <urn:o> .
-               GRAPH <{SUITE}> {{
-                 <{SUITE}> a chk:Suite ; chk:check <{CHECK}> .
-                 <{CHECK}> a chk:QueryCheck ; chk:query \"SELECT ?s WHERE {{ ?s a <urn:Bad> }}\" .
-               }} }}"
-        ),
-    )
-    .await;
-    assert_eq!(
-        r.status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&r.body)
-    );
+    install_gate_suite(app).await;
     let suites = format!(r#"{{"suites":["{SUITE}"]}}"#);
     // requiring suites needs a protected branch, and admin
     let r = put_json(app, "owner", "/$/gate/br/main", &suites).await;
@@ -1138,11 +1087,8 @@ datasets = {{ br = "write" }}
 
 /// The `sparkles::audit` records written while the guard is held, as JSON.
 fn gate_audit(buf: &Buf) -> Vec<J> {
-    String::from_utf8(buf.0.lock().clone())
-        .unwrap()
-        .lines()
-        .filter_map(|l| serde_json::from_str::<J>(l).ok())
-        .filter(|j| j["target"] == "sparkles::audit")
+    audit_records(buf)
+        .into_iter()
         .map(|j| j["fields"].clone())
         .filter(|f| f["event"] == "gate_override" || f["event"] == "gate_override_refused")
         .collect()
@@ -1182,10 +1128,18 @@ async fn override_body(app: &Router, checks: &str) -> String {
 
 /// Merge `body` into `br` as the owner's task, and wait for the task to end.
 async fn merge_task(app: &Router, st: &AppState, body: &str) -> crate::state::Task {
-    let h = json_call("owner");
-    let mut h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    h.push(("prefer", "respond-async"));
-    let r = call(app, "POST", "/$/merge/br", &h, body).await;
+    let r = call(
+        app,
+        "POST",
+        "/$/merge/br",
+        &[
+            ("authorization", &b("owner")),
+            ("content-type", "application/json"),
+            ("prefer", "respond-async"),
+        ],
+        body,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     wait_task(st, r.json()["id"].as_str().unwrap()).await
 }
@@ -1196,53 +1150,18 @@ async fn merge_task(app: &Router, st: &AppState, body: &str) -> crate::state::Ta
 /// `admin`, an override that does not cover the verdict, on both paths.
 #[tokio::test]
 async fn gate_overrides_are_audited_on_both_merge_paths_and_when_refused() {
-    const SUITE: &str = "urn:example:release";
-    const CHECK: &str = "urn:example:release#no-bad";
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let extra = format!(
-        r#"{}
+    let s = gated_branch_server(&format!(
+        r#"
 [[users]]
 name = "writer"
 password = "{}"
 datasets = {{ br = "write" }}
 "#,
-        users(),
-        h("writer-pw"),
-    );
-    let s = build(Fixture {
-        extra,
-        ..Default::default()
-    });
-    s.state.attach("br", DbType::Persistent, None).unwrap();
+        user_pw("writer"),
+    ))
+    .await;
     let app = &s.app;
     let owner = b("owner");
-    let r = update_as(
-        app,
-        "br",
-        &owner,
-        &format!(
-            "PREFIX chk: <urn:x-sparkles:checks#>
-             INSERT DATA {{ <urn:a> <urn:p> <urn:o> .
-               GRAPH <{SUITE}> {{
-                 <{SUITE}> a chk:Suite ; chk:check <{CHECK}> .
-                 <{CHECK}> a chk:QueryCheck ; chk:query \"SELECT ?s WHERE {{ ?s a <urn:Bad> }}\" .
-               }} }}"
-        ),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = patch_json(app, "owner", "/$/branches/br/main", r#"{"protected":true}"#).await;
-    assert_eq!(r.status, StatusCode::OK);
-    let r = put_json(
-        app,
-        "owner",
-        "/$/gate/br/main",
-        &format!(r#"{{"suites":["{SUITE}"]}}"#),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = post_json(app, "owner", "/$/branches/br", r#"{"name":"dev"}"#).await;
-    assert_eq!(r.status, StatusCode::CREATED);
     let all = r#"["urn:example:release#no-bad"]"#;
     let wrong = r#"["urn:example:other"]"#;
     let st = &s.state;
@@ -1328,9 +1247,8 @@ datasets = {{ br = "write" }}
 /// branches, while a reader of both does.
 #[tokio::test]
 async fn merge_tasks_are_visible_only_to_readers_of_both_branches() {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let extra = format!(
-        r#"{}
+    let s = br_server(&format!(
+        r#"
 [[users]]
 name = "mainreader"
 password = "{}"
@@ -1339,28 +1257,13 @@ dataset = "br"
 level = "read"
 branches = ["main"]
 "#,
-        users(),
-        h("mainreader-pw"),
-    );
-    let s = build(Fixture {
-        extra,
-        ..Default::default()
-    });
-    s.state.attach("br", DbType::Persistent, None).unwrap();
+        user_pw("mainreader"),
+    ));
     let app = &s.app;
     let owner = b("owner");
     let r = update_as(app, "br", &owner, "INSERT DATA { <urn:a> <urn:p> <urn:o> }").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    for name in ["dev", "devtarget"] {
-        let r = post_json(
-            app,
-            "owner",
-            "/$/branches/br",
-            &format!(r#"{{"name":"{name}"}}"#),
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    }
+    create_branches(app, &["dev", "devtarget"]).await;
     let r = update_as(
         app,
         "br@dev",
@@ -1369,21 +1272,9 @@ branches = ["main"]
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let hs = json_call("owner");
-    let mut hs: Vec<(&str, &str)> = hs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    hs.push(("prefer", "respond-async"));
-    let r = call(
-        app,
-        "POST",
-        "/$/merge/br",
-        &hs,
-        r#"{"source":"dev","target":"devtarget"}"#,
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
-    let id = r.json()["id"].as_str().unwrap().to_string();
-    let task = wait_task(&s.state, &id).await;
+    let task = merge_task(app, &s.state, r#"{"source":"dev","target":"devtarget"}"#).await;
     assert_ne!(task.state, "failed", "{task:?}");
+    let id = task.id;
     let uri = format!("/$/tasks/{id}");
     let hidden = get_as(app, &uri, Some(&b("mainreader"))).await;
     assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{}", hidden.text());
@@ -1402,9 +1293,8 @@ branches = ["main"]
 /// shows the old task's verdict and conflicts.
 #[tokio::test]
 async fn merge_task_detail_does_not_follow_a_reused_branch_name() {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let extra = format!(
-        r#"{}
+    let s = br_server(&format!(
+        r#"
 [[users]]
 name = "devreader"
 password = "{}"
@@ -1413,28 +1303,13 @@ dataset = "br"
 level = "read"
 branches = ["dev", "devtarget"]
 "#,
-        users(),
-        h("devreader-pw"),
-    );
-    let s = build(Fixture {
-        extra,
-        ..Default::default()
-    });
-    s.state.attach("br", DbType::Persistent, None).unwrap();
+        user_pw("devreader"),
+    ));
     let app = &s.app;
     let owner = b("owner");
     let r = update_as(app, "br", &owner, "INSERT DATA { <urn:a> <urn:p> <urn:o> }").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    for name in ["dev", "devtarget"] {
-        let r = post_json(
-            app,
-            "owner",
-            "/$/branches/br",
-            &format!(r#"{{"name":"{name}"}}"#),
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    }
+    create_branches(app, &["dev", "devtarget"]).await;
     let r = update_as(
         app,
         "br@dev",
@@ -1443,21 +1318,9 @@ branches = ["dev", "devtarget"]
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let hs = json_call("owner");
-    let mut hs: Vec<(&str, &str)> = hs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    hs.push(("prefer", "respond-async"));
-    let r = call(
-        app,
-        "POST",
-        "/$/merge/br",
-        &hs,
-        r#"{"source":"dev","target":"devtarget"}"#,
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
-    let id = r.json()["id"].as_str().unwrap().to_string();
-    let task = wait_task(&s.state, &id).await;
+    let task = merge_task(app, &s.state, r#"{"source":"dev","target":"devtarget"}"#).await;
     assert_ne!(task.state, "failed", "{task:?}");
+    let id = task.id;
     let uri = format!("/$/tasks/{id}");
     let reader = b("devreader");
     let seen = get_as(app, &uri, Some(&reader)).await;
@@ -1491,42 +1354,9 @@ branches = ["dev", "devtarget"]
 /// nothing.
 #[tokio::test]
 async fn gated_dry_runs_return_their_verdict() {
-    const SUITE: &str = "urn:example:release";
-    const CHECK: &str = "urn:example:release#no-bad";
-    let s = build(Fixture {
-        extra: users(),
-        ..Default::default()
-    });
-    s.state.attach("br", DbType::Persistent, None).unwrap();
+    let s = gated_branch_server("").await;
     let app = &s.app;
     let owner = b("owner");
-    let r = update_as(
-        app,
-        "br",
-        &owner,
-        &format!(
-            "PREFIX chk: <urn:x-sparkles:checks#>
-             INSERT DATA {{ <urn:a> <urn:p> <urn:o> .
-               GRAPH <{SUITE}> {{
-                 <{SUITE}> a chk:Suite ; chk:check <{CHECK}> .
-                 <{CHECK}> a chk:QueryCheck ; chk:query \"SELECT ?s WHERE {{ ?s a <urn:Bad> }}\" .
-               }} }}"
-        ),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = patch_json(app, "owner", "/$/branches/br/main", r#"{"protected":true}"#).await;
-    assert_eq!(r.status, StatusCode::OK);
-    let r = put_json(
-        app,
-        "owner",
-        "/$/gate/br/main",
-        &format!(r#"{{"suites":["{SUITE}"]}}"#),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = post_json(app, "owner", "/$/branches/br", r#"{"name":"dev"}"#).await;
-    assert_eq!(r.status, StatusCode::CREATED);
     let r = update_as(
         app,
         "br@dev",

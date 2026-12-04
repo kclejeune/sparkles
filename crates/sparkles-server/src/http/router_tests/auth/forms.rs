@@ -34,7 +34,6 @@ const EX: &str = "http://example.org/";
 /// through the query endpoint and writes the default graph through the update endpoint.
 /// The protections of patients and of shape descriptions cover no field of Alice's.
 fn users() -> String {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     format!(
         r#"
 [[protections]]
@@ -106,62 +105,32 @@ level = "write"
 graphs = ["urn:x-arq:DefaultGraph"]
 endpoints = ["update"]
 "#,
-        fadmin = h("fadmin-pw"),
-        fwriter = h("fwriter-pw"),
-        fhalf = h("fhalf-pw"),
-        freader = h("freader-pw"),
-        fgraph = h("fgraph-pw"),
-        fdev = h("fdev-pw"),
-        fsplit = h("fsplit-pw"),
+        fadmin = user_pw("fadmin"),
+        fwriter = user_pw("fwriter"),
+        fhalf = user_pw("fhalf"),
+        freader = user_pw("freader"),
+        fgraph = user_pw("fgraph"),
+        fdev = user_pw("fdev"),
+        fsplit = user_pw("fsplit"),
     )
 }
 
 async fn server() -> AuthServer {
-    let s = build(Fixture {
-        extra: users(),
-        ..Default::default()
-    });
+    let s = build_extra(users());
     s.state.attach("ppl", DbType::Persistent, None).unwrap();
-    let admin = b("fadmin");
-    let r = call(
-        &s.app,
-        "POST",
-        "/ppl/update",
-        &[
-            ("authorization", &admin),
-            ("content-type", "application/sparql-update"),
-        ],
-        DATA,
-    )
-    .await;
+    let r = update_as(&s.app, "ppl", &b("fadmin"), DATA).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let cfg = json!({ "mode": "warn", "shapes": { "inline": SHAPES } }).to_string();
-    let r = call(
-        &s.app,
-        "PUT",
-        "/$/validation/ppl",
-        &[
-            ("authorization", &admin),
-            ("content-type", "application/json"),
-        ],
-        &cfg,
-    )
-    .await;
+    let r = put_json_user(&s.app, "fadmin", "/$/validation/ppl", &cfg).await;
     assert!(r.status.is_success(), "{}", r.text());
     s
 }
 
-fn enc(s: &str) -> String {
-    form_urlencoded::byte_serialize(s.as_bytes()).collect()
-}
-
 async fn model(app: &Router, user: &str) -> J {
-    let r = call(
+    let r = get_as(
         app,
-        "GET",
         &format!("/$/forms/ppl?focus={}", enc(&format!("{EX}alice"))),
-        &[("authorization", &b(user))],
-        "",
+        Some(&b(user)),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{user}: {}", r.text());
@@ -187,14 +156,10 @@ fn field<'a>(m: &'a J, label: &str) -> &'a J {
 }
 
 async fn post(app: &Router, user: &str, route: &str, body: &J) -> R {
-    call(
+    post_json_user(
         app,
-        "POST",
+        user,
         &format!("/$/forms/ppl/{route}"),
-        &[
-            ("authorization", &b(user)),
-            ("content-type", "application/json"),
-        ],
         &body.to_string(),
     )
     .await

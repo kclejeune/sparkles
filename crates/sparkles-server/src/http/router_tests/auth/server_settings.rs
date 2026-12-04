@@ -7,13 +7,6 @@ use crate::models::mock::{self, MockModel};
 
 const KEY: &str = "sk-test-a11-0123456789";
 
-fn json_call(auth: &str) -> [(&str, &str); 2] {
-    [
-        ("authorization", auth),
-        ("content-type", "application/json"),
-    ]
-}
-
 /// A mock that drafts one query for every request.
 fn drafter() -> MockModel {
     MockModel::start(|_, _| {
@@ -51,7 +44,7 @@ async fn a11_a12_server_admins_change_models_and_keys() {
         ("DELETE", "/$/server/secrets/gw-key", ""),
         ("GET", "/$/server/secrets", ""),
     ] {
-        let r = call(&s.app, method, uri, &json_call(&carol), body).await;
+        let r = call_json_auth(&s.app, method, uri, Some(&carol), body).await;
         assert_eq!(
             r.status,
             StatusCode::FORBIDDEN,
@@ -61,30 +54,30 @@ async fn a11_a12_server_admins_change_models_and_keys() {
     }
     assert!(s.state.models().is_none());
     // the server admin adds the provider, its role list and its key
-    let r = call(
+    let r = call_json_auth(
         &s.app,
         "PATCH",
         "/$/server/settings/models",
-        &json_call(&alice),
+        Some(&alice),
         &patch,
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = call(
+    let r = call_json_auth(
         &s.app,
         "PUT",
         "/$/server/secrets/gw-key",
-        &json_call(&alice),
+        Some(&alice),
         &secret,
     )
     .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
     // carol turns on the assistant of her dataset; the next ask uses the provider
-    let r = call(
+    let r = call_json_auth(
         &s.app,
         "PUT",
         "/$/assistant/wiki",
-        &json_call(&carol),
+        Some(&carol),
         r#"{"enabled": true}"#,
     )
     .await;
@@ -130,11 +123,11 @@ async fn a11_a12_server_admins_change_models_and_keys() {
     assert_eq!(list["secrets"][0]["source"], "runtime");
     assert_eq!(list["secrets"][0]["providers"], serde_json::json!(["gw"]));
     // a dataset admin still may not name endpoints in the dataset's settings
-    let r = call(
+    let r = call_json_auth(
         &s.app,
         "PATCH",
         "/$/settings/wiki/assistant",
-        &json_call(&carol),
+        Some(&carol),
         r#"{"roles": {"draft": [{"provider": "gw", "model": "m", "endpoint": "http://x"}]}}"#,
     )
     .await;

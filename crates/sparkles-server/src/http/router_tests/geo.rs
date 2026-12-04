@@ -26,33 +26,25 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
 fn geo_server() -> Server {
     let s = server();
     let store = &s.state.get("ds").unwrap().store;
-    store
-        .load(&[Source::from_bytes(
-            FIXTURE.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
+    load_rdf(store, FIXTURE, oxrdfio::RdfFormat::TriG);
     store.compact().unwrap();
     s
 }
 
 fn get(path: &str) -> Request<Body> {
-    Request::get(path).body(Body::empty()).unwrap()
+    empty_req("GET", path)
 }
 
 fn put(path: &str, body: &str) -> Request<Body> {
-    Request::put(path)
-        .body(Body::from(body.to_string()))
-        .unwrap()
+    req("PUT", path, None, body)
 }
 
 fn post(path: &str) -> Request<Body> {
-    Request::post(path).body(Body::empty()).unwrap()
+    empty_req("POST", path)
 }
 
 fn delete(path: &str) -> Request<Body> {
-    Request::delete(path).body(Body::empty()).unwrap()
+    empty_req("DELETE", path)
 }
 
 /// Start a task and wait for it to end; returns the task's JSON.

@@ -21,7 +21,6 @@ ex:d2 a ex:Doc ; ex:owner "dave" ; ex:title "dave's" ; rdfs:label "dave fox" .
 /// * `tdoc` also reads patients (role `doctor`);
 /// * `tcarol` reads the dataset and her own documents.
 pub(crate) fn users() -> String {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     format!(
         r#"
 [[protections]]
@@ -86,52 +85,37 @@ hash = "{token}"
 datasets = {{ hr = "read" }}
 "#,
         token = token_hash(&tok('W')),
-        tadmin = h("tadmin-pw"),
-        tstaff = h("tstaff-pw"),
-        thr = h("thr-pw"),
-        tdoc = h("tdoc-pw"),
-        tcarol = h("tcarol-pw"),
+        tadmin = user_pw("tadmin"),
+        tstaff = user_pw("tstaff"),
+        thr = user_pw("thr"),
+        tdoc = user_pw("tdoc"),
+        tcarol = user_pw("tcarol"),
     )
 }
 
 fn server() -> AuthServer {
-    let s = build(Fixture {
-        extra: users(),
-        ..Default::default()
-    });
-    let ds = s.state.attach("hr", DbType::Persistent, None).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::Turtle,
-            None,
-        )])
-        .unwrap();
+    let s = build_with_dataset(
+        users(),
+        "hr",
+        DbType::Persistent,
+        DATA,
+        oxrdfio::RdfFormat::Turtle,
+    );
     #[cfg(feature = "text")]
-    ds.store
+    s.state
+        .get("hr")
+        .unwrap()
+        .store
         .enable_text(sparkles::text::TextConfig::default())
         .unwrap();
     s
 }
 
-fn enc(s: &str) -> String {
-    form_urlencoded::byte_serialize(s.as_bytes()).collect()
-}
-
 /// The rows of a SELECT as CSV lines, sorted.
 async fn rows(app: &Router, user: &str, q: &str) -> Vec<String> {
-    let r = call(
-        app,
-        "GET",
-        &format!("/hr/sparql?query={}", enc(q)),
-        &[("authorization", &b(user)), ("accept", "text/csv")],
-        "",
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{user}: {}", r.text());
-    let mut v: Vec<String> = r.text().lines().skip(1).map(str::to_string).collect();
-    v.sort();
-    v
+    sparql_csv_rows(app, "hr", user, q)
+        .await
+        .unwrap_or_else(|(status, body)| panic!("{user}: {status}: {body}"))
 }
 
 const SUBJECTS: &str = "SELECT DISTINCT ?s { ?s ?p ?o }";

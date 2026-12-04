@@ -3,14 +3,10 @@
 use super::*;
 
 async fn resolve(s: &AuthServer, ds: &str, user: &str, references: serde_json::Value) -> R {
-    call(
+    post_json_user(
         &s.app,
-        "POST",
+        user,
         &format!("/{ds}/claims/resolve"),
-        &[
-            ("authorization", &b(user)),
-            ("content-type", "application/json"),
-        ],
         &serde_json::json!({ "references": references }).to_string(),
     )
     .await
@@ -92,18 +88,14 @@ async fn unreadable_references_answer_as_missing_ones() {
 
 #[tokio::test]
 async fn anchors_and_graph_grants_do_not_disclose_hidden_data() {
-    let s = build(Fixture {
-        extra: super::graphs::users(),
-        ..Default::default()
-    });
-    let ds = s.state.attach("graphs", DbType::Persistent, None).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            super::graphs::DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
+    let s = build_with_dataset(
+        super::graphs::users(),
+        "graphs",
+        DbType::Persistent,
+        super::graphs::DATA,
+        oxrdfio::RdfFormat::TriG,
+    );
+    let ds = s.state.get("graphs").unwrap();
     let commit = ds.store.head_commit().seq;
     let id = ds.store.dataset_id();
     let fact = |key: &str, graph: &str, triple: &str| {
@@ -181,10 +173,8 @@ async fn anchors_and_graph_grants_do_not_disclose_hidden_data() {
 /// A server with a persistent dataset `ev` whose evidence profile is configured, a
 /// writer of all of it (`evw`) and a writer of its claims graph alone (`evp`).
 fn proposal_server() -> AuthServer {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let s = build(Fixture {
-        extra: format!(
-            r#"
+    let s = build_extra(format!(
+        r#"
 [[users]]
 name = "evw"
 password = "{evw}"
@@ -198,11 +188,9 @@ dataset = "ev"
 level = "write"
 graphs = ["urn:ev:claims"]
 "#,
-            evw = h("evw-pw"),
-            evp = h("evp-pw"),
-        ),
-        ..Default::default()
-    });
+        evw = user_pw("evw"),
+        evp = user_pw("evp"),
+    ));
     let ds = s.state.attach("ev", DbType::Persistent, None).unwrap();
     let settings = sparkles::evidence::Settings {
         enabled: true,
@@ -216,17 +204,233 @@ graphs = ["urn:ev:claims"]
 }
 
 async fn propose(s: &AuthServer, creds: &str, body: &serde_json::Value) -> R {
-    call(
-        &s.app,
-        "POST",
-        "/ev/claims",
-        &[
-            ("authorization", creds),
-            ("content-type", "application/json"),
-        ],
-        &body.to_string(),
+    call_json_auth(&s.app, "POST", "/ev/claims", Some(creds), &body.to_string()).await
+}
+
+fn identity_policy_settings_json() -> String {
+    serde_json::json!({
+        "format": 1, "profile": 1, "enabled": true,
+        "sourceRecords": ["urn:ev:sources"], "proposals": ["urn:ev:claims"],
+        "decisions": ["urn:ev:decisions"],
+        "identity": ["urn:ev:identity", "urn:ev:maps"],
+        "projections": ["urn:ev:map"],
+        "matchingPolicies": {"people": {
+            "version": 1,
+            "boundary": ["urn:ev:identity", "urn:ev:claims"],
+            "decisions": "urn:ev:decisions",
+            "maps": "urn:ev:maps",
+            "output": "urn:ev:map"
+        }}
+    })
+    .to_string()
+}
+
+fn reconcile_policy_settings_json() -> serde_json::Value {
+    serde_json::json!({
+        "format": 1, "profile": 1, "enabled": true,
+        "sourceRecords": ["urn:ev:sources"],
+        "proposals": ["urn:ev:claims"],
+        "decisions": ["urn:ev:decisions"],
+        "supports": ["urn:ev:supports"],
+        "projections": ["urn:ev:accepted"],
+        "policies": {
+            "main": {
+                "version": 1,
+                "admittedKinds": ["reported"],
+                "conflicts": "refuse",
+                "boundary": ["urn:ev:sources", "urn:ev:claims"],
+                "decisions": "urn:ev:decisions",
+                "supports": "urn:ev:supports",
+                "output": "urn:ev:accepted"
+            }
+        }
+    })
+}
+
+fn devadmin_server() -> AuthServer {
+    let s = build_extra(format!(
+        r#"
+[[users]]
+name = "devadmin"
+password = "{devadmin}"
+[[users.grants]]
+dataset = "ev"
+level = "admin"
+branches = ["dev"]
+"#,
+        devadmin = user_pw("devadmin"),
+    ));
+    s.state.attach("ev", DbType::Persistent, None).unwrap();
+    s
+}
+
+fn ev_policy_settings(
+    sources: &[&str],
+    claims: &[&str],
+    decisions: &str,
+    supports: &str,
+    accepted: &str,
+) -> sparkles::evidence::Settings {
+    use sparkles::evidence::{ClaimKind, ConflictMode, Policy, Settings};
+    let boundary: Vec<String> = sources
+        .iter()
+        .chain(claims.iter())
+        .map(|s| (*s).to_string())
+        .collect();
+    Settings {
+        enabled: true,
+        source_records: sources.iter().map(|s| (*s).to_string()).collect(),
+        proposals: claims.iter().map(|s| (*s).to_string()).collect(),
+        decisions: vec![decisions.into()],
+        supports: vec![supports.into()],
+        projections: vec![accepted.into()],
+        policies: [(
+            "main".to_string(),
+            Policy {
+                version: 1,
+                admitted_kinds: vec![ClaimKind::Reported],
+                required_scope: Vec::new(),
+                conflicts: ConflictMode::AdmitLabelled,
+                boundary,
+                decisions: decisions.into(),
+                supports: supports.into(),
+                output: accepted.into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Settings::default()
+    }
+}
+
+fn propose_claims_in(
+    ds: &crate::state::Dataset,
+    graphs: (&str, &str),
+    revision: (&str, &str, &str),
+    claims: &[(&str, &str, oxrdf::Triple)],
+    actors: (&str, &str),
+) -> Vec<(oxrdf::NamedNode, sparkles::evidence::Sha256Digest)> {
+    let (source_graph, proposal_graph) = graphs;
+    let (rev_key, source_iri, source_key) = revision;
+    let (author, importer) = actors;
+    use sparkles::evidence::{
+        self as ev_api, ClaimInput, ClaimKind, EvidenceInput, Polarity, ProposeOptions, RecordKey,
+        RecordRef, RecordVersion, Sha256Digest, SourceContent, SourceRevisionInput,
+    };
+    use sparkles::task::Control;
+    let iri = |u: &str| oxrdf::NamedNode::new(u).unwrap();
+    let all = || Some(Arc::new(sparkles::access::GraphAccess::all()));
+    let input = EvidenceInput {
+        revisions: vec![SourceRevisionInput {
+            was_revision_of: None,
+            version: RecordVersion::V1,
+            key: RecordKey::new(rev_key).unwrap(),
+            source: iri(source_iri),
+            source_key: RecordKey::new(source_key).unwrap(),
+            upstream_version: None,
+            content: SourceContent::MetadataOnly {
+                digest: Sha256Digest::of_bytes(source_key.as_bytes(), &Control::none()).unwrap(),
+            },
+            metadata: Default::default(),
+            times: Default::default(),
+            lineage: Default::default(),
+        }],
+        claims: claims
+            .iter()
+            .map(|(claim_key, occ, prop)| ClaimInput {
+                version: RecordVersion::V1,
+                key: RecordKey::new(*claim_key).unwrap(),
+                occurrence_key: RecordKey::new(*occ).unwrap(),
+                revision: RecordRef::Local(RecordKey::new(rev_key).unwrap()),
+                proposition: prop.clone(),
+                kind: ClaimKind::Reported,
+                polarity: Polarity::Positive,
+                attributed_author: iri(author),
+                scope: Default::default(),
+                confidence: Default::default(),
+                validity: None,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut po = ProposeOptions::new(iri(importer));
+    po.source_graph = Some(iri(source_graph));
+    po.proposal_graph = Some(iri(proposal_graph));
+    let p = ev_api::propose(
+        None,
+        &ds.dataset,
+        &ds.dataset,
+        &input,
+        &po,
+        &mut |_, _| all(),
+        &Control::none(),
     )
-    .await
+    .unwrap();
+    claims
+        .iter()
+        .map(|(claim_key, _, _)| {
+            let rec = p.records.iter().find(|r| r.key == *claim_key).unwrap();
+            (rec.iri.clone(), rec.digest)
+        })
+        .collect()
+}
+
+fn accept_claims_in(
+    ds: &crate::state::Dataset,
+    claims: &[(oxrdf::NamedNode, sparkles::evidence::Sha256Digest)],
+    reviewer: &str,
+) {
+    use sparkles::evidence::{self as ev_api, DecisionInput, Disposition, ReviewOptions};
+    use sparkles::task::Control;
+    let iri = |u: &str| oxrdf::NamedNode::new(u).unwrap();
+    let all = || Some(Arc::new(sparkles::access::GraphAccess::all()));
+    let decisions: Vec<DecisionInput> = claims
+        .iter()
+        .enumerate()
+        .map(|(i, (target, digest))| DecisionInput {
+            key: format!("d{i}"),
+            target: target.clone(),
+            target_digest: *digest,
+            disposition: Disposition::Accepted,
+            supersedes: None,
+        })
+        .collect();
+    let mut ro = ReviewOptions::new(iri(reviewer));
+    ro.if_head = Some(ds.store.head_commit().seq);
+    ev_api::review(
+        None,
+        &ds.dataset,
+        &ds.dataset,
+        "main",
+        1,
+        &decisions,
+        &ro,
+        &mut |_, _| all(),
+        &Control::none(),
+    )
+    .unwrap();
+}
+
+async fn enable_assistant_rows(app: &Router, ds: &str) {
+    let r = put_json_user(
+        app,
+        "alice",
+        &format!("/$/assistant/{ds}"),
+        &serde_json::json!({ "enabled": true, "send": "rows" }).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+fn detach_and_clear_policy(
+    ds: &crate::state::Dataset,
+    accepted: &str,
+    cleared: &sparkles::evidence::Settings,
+) {
+    ds.store
+        .detach_managed(sparkles::managed::OwnerKind::Evidence, accepted)
+        .unwrap();
+    sparkles::evidence::configure(&ds.dataset, cleared, &sparkles::task::Control::none()).unwrap();
 }
 
 fn revision_and_claim(occurrence: &str) -> serde_json::Value {
@@ -588,10 +792,8 @@ async fn claim_validity_records_are_written_with_the_claim_over_http() {
 #[tokio::test]
 async fn a_claims_ingestion_needs_evidence_write_before_any_model_call() {
     use crate::models::mock::{self, MockModel};
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let s = build(Fixture {
-        extra: format!(
-            r#"
+    let s = build_extra(format!(
+        r#"
 [[users]]
 name = "gsrc"
 password = "{gsrc}"
@@ -600,38 +802,15 @@ dataset = "wiki"
 level = "write"
 graphs = ["http://ex.org/src/*"]
 "#,
-            gsrc = h("gsrc-pw")
-        ),
-        ..Default::default()
-    });
+        gsrc = user_pw("gsrc")
+    ));
     let m = MockModel::start(|_, _| (200, mock::openai(r#"{"mentions":[],"facts":[]}"#)));
-    let cfg = serde_json::json!({ "providers": { "cheap": {
-            "kind": "openai", "endpoint": m.url(), "requestTimeoutSecs": 5,
-            "allowedModels": ["m"], "structuredOutput": "json-schema" } },
-        "roles": { "extract": [{ "provider": "cheap", "model": "m" }] } });
     s.state
         .models
-        .store(Some(Arc::new(crate::models::Models::new(
-            crate::models::ModelsConfig::parse(&cfg.to_string()).unwrap(),
-            Default::default(),
-            sparkles::outbound::OutboundPolicy {
-                allow_private: true,
-                ..Default::default()
-            },
-        ))));
-    let json = |user: &str| {
-        [
-            ("authorization", b(user)),
-            ("content-type", "application/json".to_string()),
-        ]
-    };
+        .store(Some(mock_models(&m.url(), "cheap", &["extract"], true)));
     let put = |path: String, body: serde_json::Value| {
         let app = s.app.clone();
-        async move {
-            let headers = json("alice");
-            let hs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            call(&app, "PUT", &path, &hs, &body.to_string()).await
-        }
+        async move { put_json_user(&app, "alice", &path, &body.to_string()).await }
     };
     for ds in ["wiki", "team-a"] {
         let r = put(
@@ -651,27 +830,18 @@ graphs = ["http://ex.org/src/*"]
     let ingest = |user: &'static str, ds: &'static str, graph: &'static str| {
         let app = s.app.clone();
         async move {
-            let headers = json(user);
-            let hs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let body = serde_json::json!({ "text": "# Notes\n\nThe wiki has one page.\n",
                 "format": "text/markdown", "mode": "claims", "graph": graph });
-            let r = call(
-                &app,
-                "POST",
-                &format!("/$/ingest/{ds}"),
-                &hs,
-                &body.to_string(),
-            )
-            .await;
+            let r = post_json_user(&app, user, &format!("/$/ingest/{ds}"), &body.to_string()).await;
             if r.status != StatusCode::ACCEPTED {
                 return r.json();
             }
             let id = r.json()["id"].as_str().unwrap().to_string();
-            let w = call(
+            let w = call_json_user(
                 &app,
                 "GET",
                 &format!("/$/ingest/{ds}/{id}?wait=30"),
-                &hs,
+                user,
                 "",
             )
             .await;
@@ -711,11 +881,9 @@ async fn evidence_settings_require_admin_and_drift_does_not_disclose() {
     let s = proposal_server();
     // Replace declared settings on `s.state` with a settings file that drifts from
     // what `proposal_server()` recorded (adds a second source graph).
-    let dir = tempfile::tempdir().unwrap();
-    let f = dir.path().join("settings.json");
-    std::fs::write(
-        &f,
-        serde_json::json!({
+    let dir = replace_declared_settings(
+        &s.state,
+        &serde_json::json!({
             "datasets": {
                 "ev": {
                     "evidence": {
@@ -726,62 +894,28 @@ async fn evidence_settings_require_admin_and_drift_does_not_disclose() {
                     "locked": ["evidence.sourceRecords"]
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let settings = crate::settings::Settings::load(&f, None).unwrap();
-    let d = settings.declared();
-    // Swap the declared settings directly onto the existing server state.
-    s.state.settings.replace_declared_for_test(d);
+        }),
+    );
 
-    let evw = basic("evw", "evw-pw");
+    let evw = b("evw");
     let alice = b("alice");
 
     // Non-admin writer cannot read GET /$/settings/ev/evidence (C25 decision 7).
-    let r = call(
-        &s.app,
-        "GET",
-        "/$/settings/ev/evidence",
-        &[("authorization", &evw)],
-        "",
-    )
-    .await;
+    let r = get_as(&s.app, "/$/settings/ev/evidence", Some(&evw)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 
     // Non-admin GET /$/settings/ev omits the evidence kind.
-    let r = call(
-        &s.app,
-        "GET",
-        "/$/settings/ev",
-        &[("authorization", &evw)],
-        "",
-    )
-    .await;
+    let r = get_as(&s.app, "/$/settings/ev", Some(&evw)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.json()["kinds"].get("evidence").is_none(), "{}", r.text());
 
     // Admin alice reads GET /$/settings/ev/evidence and sees drift: true.
-    let r = call(
-        &s.app,
-        "GET",
-        "/$/settings/ev/evidence",
-        &[("authorization", &alice)],
-        "",
-    )
-    .await;
+    let r = get_as(&s.app, "/$/settings/ev/evidence", Some(&alice)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["recorded"]["drift"], true);
 
     // Admin GET /$/settings/ev includes evidence.
-    let r = call(
-        &s.app,
-        "GET",
-        "/$/settings/ev",
-        &[("authorization", &alice)],
-        "",
-    )
-    .await;
+    let r = get_as(&s.app, "/$/settings/ev", Some(&alice)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.json()["kinds"].get("evidence").is_some(), "{}", r.text());
 
@@ -844,72 +978,42 @@ async fn evidence_settings_reads_use_admin_middleware() {
 #[tokio::test]
 async fn identity_map_rebuild_requires_admin() {
     let s = proposal_server();
-    let alice = b("alice");
-    let evw = basic("evw", "evw-pw");
-    let bob = b("bob");
-    let body = serde_json::json!({
-        "format": 1, "profile": 1, "enabled": true,
-        "sourceRecords": ["urn:ev:sources"], "proposals": ["urn:ev:claims"],
-        "decisions": ["urn:ev:decisions"],
-        "identity": ["urn:ev:identity", "urn:ev:maps"],
-        "projections": ["urn:ev:map"],
-        "matchingPolicies": {"people": {
-            "version": 1,
-            "boundary": ["urn:ev:identity", "urn:ev:claims"],
-            "decisions": "urn:ev:decisions",
-            "maps": "urn:ev:maps",
-            "output": "urn:ev:map"
-        }}
-    })
-    .to_string();
-    let r = call(
+    let r = put_json_user(
         &s.app,
-        "PUT",
+        "alice",
         "/$/evidence/ev/settings",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
-        &body,
+        &identity_policy_settings_json(),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 
     let req_body = serde_json::json!({"policy": "people"}).to_string();
     // Anonymous -> 401
-    let r = call(
+    let r = call_json_auth(
         &s.app,
         "POST",
         "/$/evidence/ev/identities/rebuild",
-        &[("content-type", "application/json")],
+        None,
         &req_body,
     )
     .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text());
 
     // Writer (non-admin) -> 403
-    let r = call(
+    let r = post_json_user(
         &s.app,
-        "POST",
+        "evw",
         "/$/evidence/ev/identities/rebuild",
-        &[
-            ("authorization", &evw),
-            ("content-type", "application/json"),
-        ],
         &req_body,
     )
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 
     // Reader/unrelated user -> 403 or 404
-    let r = call(
+    let r = post_json_user(
         &s.app,
-        "POST",
+        "bob",
         "/$/evidence/ev/identities/rebuild",
-        &[
-            ("authorization", &bob),
-            ("content-type", "application/json"),
-        ],
         &req_body,
     )
     .await;
@@ -921,14 +1025,10 @@ async fn identity_map_rebuild_requires_admin() {
     );
 
     // Unrestricted admin -> 200
-    let r = call(
+    let r = post_json_user(
         &s.app,
-        "POST",
+        "alice",
         "/$/evidence/ev/identities/rebuild",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
         &req_body,
     )
     .await;
@@ -942,63 +1042,16 @@ async fn identity_map_rebuild_requires_admin() {
 /// branch, and refuses on a read-only server.
 #[tokio::test]
 async fn identity_map_rebuild_enforces_restricted_branch_and_read_only_admin() {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let s = build(Fixture {
-        extra: format!(
-            r#"
-[[users]]
-name = "devadmin"
-password = "{devadmin}"
-[[users.grants]]
-dataset = "ev"
-level = "admin"
-branches = ["dev"]
-"#,
-            devadmin = h("devadmin-pw"),
-        ),
-        ..Default::default()
-    });
-    let alice = b("alice");
-    let devadmin = basic("devadmin", "devadmin-pw");
-    s.state.attach("ev", DbType::Persistent, None).unwrap();
-    let settings_body = serde_json::json!({
-        "format": 1, "profile": 1, "enabled": true,
-        "sourceRecords": ["urn:ev:sources"], "proposals": ["urn:ev:claims"],
-        "decisions": ["urn:ev:decisions"],
-        "identity": ["urn:ev:identity", "urn:ev:maps"],
-        "projections": ["urn:ev:map"],
-        "matchingPolicies": {"people": {
-            "version": 1,
-            "boundary": ["urn:ev:identity", "urn:ev:claims"],
-            "decisions": "urn:ev:decisions",
-            "maps": "urn:ev:maps",
-            "output": "urn:ev:map"
-        }}
-    })
-    .to_string();
-    let r = call(
+    let s = devadmin_server();
+    let r = put_json_user(
         &s.app,
-        "PUT",
+        "alice",
         "/$/evidence/ev/settings",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
-        &settings_body,
+        &identity_policy_settings_json(),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = call(
-        &s.app,
-        "POST",
-        "/$/branches/ev",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
-        r#"{"name":"dev"}"#,
-    )
-    .await;
+    let r = post_json_user(&s.app, "alice", "/$/branches/ev", r#"{"name":"dev"}"#).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
 
     let req_body = serde_json::json!({"policy": "people"}).to_string();
@@ -1040,14 +1093,10 @@ branches = ["dev"]
     );
 
     // Branch-scoped unrestricted admin -> refused on main, succeeds on ?branch=dev.
-    let r = call(
+    let r = post_json_user(
         &s.app,
-        "POST",
+        "devadmin",
         "/$/evidence/ev/identities/rebuild",
-        &[
-            ("authorization", &devadmin),
-            ("content-type", "application/json"),
-        ],
         &req_body,
     )
     .await;
@@ -1057,14 +1106,10 @@ branches = ["dev"]
         r.status,
         r.text()
     );
-    let r = call(
+    let r = post_json_user(
         &s.app,
-        "POST",
+        "devadmin",
         "/$/evidence/ev/identities/rebuild?branch=dev",
-        &[
-            ("authorization", &devadmin),
-            ("content-type", "application/json"),
-        ],
         &req_body,
     )
     .await;
@@ -1110,11 +1155,11 @@ branches = ["dev"]
     .unwrap();
     ro_state.read_only = true;
     let ro_app = crate::http::router(Arc::new(ro_state));
-    let r = call(
+    let r = call_json_auth(
         &ro_app,
         "POST",
         "/$/evidence/ev/identities/rebuild",
-        &[("content-type", "application/json")],
+        None,
         &req_body,
     )
     .await;
@@ -1123,10 +1168,8 @@ branches = ["dev"]
 
 #[tokio::test]
 async fn evidence_reauthenticate_requires_admin_and_respects_drift() {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let s = build(Fixture {
-        extra: format!(
-            r#"
+    let s = build_extra(format!(
+        r#"
 [[users]]
 name = "evw"
 password = "{evw}"
@@ -1140,11 +1183,9 @@ dataset = "ev"
 branches = ["main"]
 level = "admin"
 "#,
-            evw = h("evw-pw"),
-            ma = h("ma-pw"),
-        ),
-        ..Default::default()
-    });
+        evw = user_pw("evw"),
+        ma = pw_hash("ma-pw"),
+    ));
     // Create persistent dataset `ev` and activate configuration history before attaching.
     let ev_path = s.dir.path().join("databases").join("ev");
     {
@@ -1166,10 +1207,8 @@ level = "admin"
     };
     sparkles::evidence::configure(&ds.dataset, &settings, &sparkles::task::Control::none())
         .unwrap();
-    let alice = b("alice");
-    let evw = basic("evw", "evw-pw");
+    let evw = b("evw");
     let main_admin = basic("main_admin", "ma-pw");
-    let bob = b("bob");
 
     // Propose a claim as writer `evw`, then fork branch `dev`.
     let r = propose(&s, &evw, &revision_and_claim("reauth-auth")).await;
@@ -1180,26 +1219,18 @@ level = "admin"
         .unwrap();
 
     // Admin detaches and re-protects `urn:ev:claims`.
-    let r = call(
+    let r = post_json_user(
         &s.app,
-        "POST",
+        "alice",
         "/$/evidence/ev/detach",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
         &serde_json::json!({ "graph": "urn:ev:claims" }).to_string(),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = call(
+    let r = put_json_user(
         &s.app,
-        "PUT",
+        "alice",
         "/$/evidence/ev/settings",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
         &serde_json::json!({
             "format": 1,
             "profile": 1,
@@ -1215,56 +1246,26 @@ level = "admin"
     let body = serde_json::json!({ "graph": "urn:ev:claims" }).to_string();
 
     // Anonymous caller -> 401.
-    let r = call(
-        &s.app,
-        "POST",
-        "/$/evidence/ev/reauthenticate",
-        &[("content-type", "application/json")],
-        &body,
-    )
-    .await;
+    let r = call_json_auth(&s.app, "POST", "/$/evidence/ev/reauthenticate", None, &body).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text());
 
     // Writer `evw` (non-admin) -> 403.
-    let r = call(
-        &s.app,
-        "POST",
-        "/$/evidence/ev/reauthenticate",
-        &[
-            ("authorization", &evw),
-            ("content-type", "application/json"),
-        ],
-        &body,
-    )
-    .await;
+    let r = post_json_user(&s.app, "evw", "/$/evidence/ev/reauthenticate", &body).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 
     // Branch-scoped admin (`main_admin` has admin on `main` only) -> 403 on `branch: "dev"`.
-    let r = call(
+    let r = call_json_auth(
         &s.app,
         "POST",
         "/$/evidence/ev/reauthenticate",
-        &[
-            ("authorization", &main_admin),
-            ("content-type", "application/json"),
-        ],
+        Some(&main_admin),
         &serde_json::json!({ "graph": "urn:ev:claims", "branch": "dev" }).to_string(),
     )
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 
     // Unrelated user `bob` -> 403/404.
-    let r = call(
-        &s.app,
-        "POST",
-        "/$/evidence/ev/reauthenticate",
-        &[
-            ("authorization", &bob),
-            ("content-type", "application/json"),
-        ],
-        &body,
-    )
-    .await;
+    let r = post_json_user(&s.app, "bob", "/$/evidence/ev/reauthenticate", &body).await;
     assert!(
         matches!(r.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
         "{}: {}",
@@ -1273,11 +1274,10 @@ level = "admin"
     );
 
     // While declared evidence settings drift, even admin gets 409 evidence-settings-drift.
-    let dir = tempfile::tempdir().unwrap();
-    let f = dir.path().join("settings.json");
-    std::fs::write(
-        &f,
-        serde_json::json!({
+    let orig_declared = s.state.settings.declared();
+    let dir = replace_declared_settings(
+        &s.state,
+        &serde_json::json!({
             "datasets": {
                 "ev": {
                     "evidence": {
@@ -1287,57 +1287,23 @@ level = "admin"
                     }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let drifted = crate::settings::Settings::load(&f, None).unwrap();
-    let orig_declared = s.state.settings.declared();
-    s.state
-        .settings
-        .replace_declared_for_test(drifted.declared());
-    let r = call(
-        &s.app,
-        "POST",
-        "/$/evidence/ev/reauthenticate",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
-        &body,
-    )
-    .await;
+        }),
+    );
+    let r = post_json_user(&s.app, "alice", "/$/evidence/ev/reauthenticate", &body).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     assert_eq!(r.json()["code"], "evidence-settings-drift");
     s.state.settings.replace_declared_for_test(orig_declared);
 
     // Admin `alice` succeeds once reconciled and restores resolution for `evw`.
-    let r = call(
-        &s.app,
-        "POST",
-        "/$/evidence/ev/reauthenticate",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
-        &body,
-    )
-    .await;
+    let r = post_json_user(&s.app, "alice", "/$/evidence/ev/reauthenticate", &body).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["committed"], true);
 
-    let r = call(
-        &s.app,
-        "POST",
-        "/ev/claims/resolve",
-        &[
-            ("authorization", &evw),
-            ("content-type", "application/json"),
-        ],
-        &serde_json::json!({
-            "references": [{ "key": "c", "record": { "iri": claim_iri } }]
-        })
-        .to_string(),
+    let r = resolve(
+        &s,
+        "ev",
+        "evw",
+        serde_json::json!([{ "key": "c", "record": { "iri": claim_iri } }]),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -1867,13 +1833,8 @@ async fn proposals_selecting_existing_records_verify_over_http() {
 #[tokio::test(flavor = "multi_thread")]
 async fn projected_triples_enforce_support_visibility_across_sparql_gsp_recall_and_ask() {
     use crate::models::mock::{self, MockModel};
-    use crate::models::{Models, ModelsConfig};
     use oxrdf::{NamedNode, Triple};
-    use sparkles::evidence::{
-        self, ClaimInput, ClaimKind, ConflictMode, DecisionInput, Disposition, EvidenceInput,
-        Polarity, Policy, ProposeOptions, RecordKey, RecordRef, RecordVersion, ReviewOptions,
-        Settings, Sha256Digest, SourceContent, SourceRevisionInput, WithdrawalInput,
-    };
+    use sparkles::evidence::{self, ReviewOptions, WithdrawalInput};
     use sparkles::task::Control;
 
     const SOURCES_A: &str = "urn:ev:sources-a";
@@ -1885,10 +1846,8 @@ async fn projected_triples_enforce_support_visibility_across_sparql_gsp_recall_a
     const ACCEPTED: &str = "urn:ev:accepted";
     const PUBLIC: &str = "urn:ev:public";
 
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let s = build(Fixture {
-        extra: format!(
-            r#"
+    let s = build_extra(format!(
+        r#"
 [[users]]
 name = "ra"
 password = "{ra}"
@@ -1926,14 +1885,12 @@ name = "rall"
 password = "{rall}"
 datasets = {{ ev = "read" }}
 "#,
-            ra = h("ra-pw"),
-            rb = h("rb-pw"),
-            rmeta = h("rmeta-pw"),
-            rout = h("rout-pw"),
-            rall = h("rall-pw"),
-        ),
-        ..Default::default()
-    });
+        ra = user_pw("ra"),
+        rb = user_pw("rb"),
+        rmeta = user_pw("rmeta"),
+        rout = user_pw("rout"),
+        rall = user_pw("rall"),
+    ));
 
     // Wire a mock model so we can verify POST /ev/ask as well.
     let mock_model = MockModel::start(|req, _| {
@@ -1963,27 +1920,12 @@ datasets = {{ ev = "read" }}
             ),
         )
     });
-    let pair = serde_json::json!({ "provider": "p", "model": "m" });
-    let cfg = serde_json::json!({
-        "providers": {
-            "p": {
-                "kind": "openai",
-                "endpoint": mock_model.url(),
-                "requestTimeoutSecs": 5,
-                "allowedModels": ["m"]
-            }
-        },
-        "roles": { "draft": [pair], "summarize": [pair] },
-    });
-    let models = Models::new(
-        ModelsConfig::parse(&cfg.to_string()).unwrap(),
-        Default::default(),
-        sparkles::outbound::OutboundPolicy {
-            allow_private: true,
-            ..Default::default()
-        },
-    );
-    s.state.models.store(Some(Arc::new(models)));
+    s.state.models.store(Some(mock_models(
+        &mock_model.url(),
+        "p",
+        &["draft", "summarize"],
+        false,
+    )));
 
     let ds = s.state.attach("ev", DbType::Memory, None).unwrap();
     ds.store
@@ -1997,35 +1939,13 @@ datasets = {{ ev = "read" }}
         .store()
         .activate_memory_configuration_history(&prep)
         .unwrap();
-    let settings = Settings {
-        enabled: true,
-        source_records: vec![SOURCES_A.into(), SOURCES_B.into()],
-        proposals: vec![CLAIMS_A.into(), CLAIMS_B.into()],
-        decisions: vec![DECISIONS.into()],
-        supports: vec![SUPPORTS.into()],
-        projections: vec![ACCEPTED.into()],
-        policies: [(
-            "main".into(),
-            Policy {
-                version: 1,
-                admitted_kinds: vec![ClaimKind::Reported],
-                required_scope: vec![],
-                conflicts: ConflictMode::AdmitLabelled,
-                boundary: vec![
-                    SOURCES_A.into(),
-                    SOURCES_B.into(),
-                    CLAIMS_A.into(),
-                    CLAIMS_B.into(),
-                ],
-                decisions: DECISIONS.into(),
-                supports: SUPPORTS.into(),
-                output: ACCEPTED.into(),
-            },
-        )]
-        .into_iter()
-        .collect(),
-        ..Default::default()
-    };
+    let settings = ev_policy_settings(
+        &[SOURCES_A, SOURCES_B],
+        &[CLAIMS_A, CLAIMS_B],
+        DECISIONS,
+        SUPPORTS,
+        ACCEPTED,
+    );
     evidence::configure(&ds.dataset, &settings, &Control::none()).unwrap();
     // Add an ordinary public triple and property declaration so Recall/Ask always have a
     // readable entity anchor and known predicate without disclosing hidden projections.
@@ -2035,98 +1955,33 @@ datasets = {{ ev = "read" }}
         ))
         .unwrap();
     // Enable assistant on `ev` as server admin `alice`.
-    let r = call(
-        &s.app,
-        "PUT",
-        "/$/assistant/ev",
-        &[
-            ("authorization", &b("alice")),
-            ("content-type", "application/json"),
-        ],
-        &serde_json::json!({ "enabled": true, "send": "rows" }).to_string(),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    enable_assistant_rows(&s.app, "ev").await;
 
     let iri = |u: &str| NamedNode::new(u).unwrap();
     let all = || Some(Arc::new(sparkles::access::GraphAccess::all()));
     let propose_claim = |src_g: &str, clm_g: &str, src_k: &str, occ: &str, cve: &str| {
-        let input = EvidenceInput {
-            revisions: vec![SourceRevisionInput {
-                was_revision_of: None,
-                version: RecordVersion::V1,
-                key: RecordKey::new("rev").unwrap(),
-                source: iri(&format!("urn:source:{src_k}")),
-                source_key: RecordKey::new(src_k).unwrap(),
-                upstream_version: None,
-                content: SourceContent::MetadataOnly {
-                    digest: Sha256Digest::of_bytes(src_k.as_bytes(), &Control::none()).unwrap(),
-                },
-                metadata: Default::default(),
-                times: Default::default(),
-                lineage: Default::default(),
-            }],
-            claims: vec![ClaimInput {
-                version: RecordVersion::V1,
-                key: RecordKey::new("claim").unwrap(),
-                occurrence_key: RecordKey::new(occ).unwrap(),
-                revision: RecordRef::Local(RecordKey::new("rev").unwrap()),
-                proposition: Triple::new(iri("urn:release"), iri("urn:affectedBy"), iri(cve)),
-                kind: ClaimKind::Reported,
-                polarity: Polarity::Positive,
-                attributed_author: iri("urn:publisher"),
-                scope: Default::default(),
-                confidence: Default::default(),
-                validity: None,
-            }],
-            ..Default::default()
-        };
-        let mut o = ProposeOptions::new(iri("urn:principal:importer"));
-        o.source_graph = Some(iri(src_g));
-        o.proposal_graph = Some(iri(clm_g));
-        let p = evidence::propose(
-            None,
-            &ds.dataset,
-            &ds.dataset,
-            &input,
-            &o,
-            &mut |_, _| all(),
-            &Control::none(),
+        propose_claims_in(
+            &ds,
+            (src_g, clm_g),
+            ("rev", &format!("urn:source:{src_k}"), src_k),
+            &[(
+                "claim",
+                occ,
+                Triple::new(iri("urn:release"), iri("urn:affectedBy"), iri(cve)),
+            )],
+            ("urn:publisher", "urn:principal:importer"),
         )
-        .unwrap();
-        let rec = p.records.iter().find(|r| r.key == "claim").unwrap();
-        (rec.iri.clone(), rec.digest)
-    };
-    let accept_claim = |c: &(NamedNode, Sha256Digest)| {
-        let mut ro = ReviewOptions::new(iri("urn:principal:reviewer"));
-        ro.if_head = Some(ds.store.head_commit().seq);
-        evidence::review(
-            None,
-            &ds.dataset,
-            &ds.dataset,
-            "main",
-            1,
-            &[DecisionInput {
-                key: "d".into(),
-                target: c.0.clone(),
-                target_digest: c.1,
-                disposition: Disposition::Accepted,
-                supersedes: None,
-            }],
-            &ro,
-            &mut |_, _| all(),
-            &Control::none(),
-        )
-        .unwrap();
+        .pop()
+        .unwrap()
     };
 
     // Both Claim A and Claim B support cve-1; only Claim B2 supports cve-2.
     let ca = propose_claim(SOURCES_A, CLAIMS_A, "src-a", "a1", "urn:cve-1");
     let cb = propose_claim(SOURCES_B, CLAIMS_B, "src-b", "b1", "urn:cve-1");
     let cb2 = propose_claim(SOURCES_B, CLAIMS_B, "src-b2", "b2", "urn:cve-2");
-    accept_claim(&ca);
-    accept_claim(&cb);
-    accept_claim(&cb2);
+    accept_claims_in(&ds, std::slice::from_ref(&ca), "urn:principal:reviewer");
+    accept_claims_in(&ds, std::slice::from_ref(&cb), "urn:principal:reviewer");
+    accept_claims_in(&ds, std::slice::from_ref(&cb2), "urn:principal:reviewer");
     let commit_before_withdraw = ds.store.head_commit().seq;
 
     let sparql_objects = |user: &'static str, at: Option<u64>| {
@@ -2139,18 +1994,7 @@ datasets = {{ ev = "read" }}
             let q = format!(
                 "SELECT ?o WHERE {{ GRAPH <{ACCEPTED}> {{ <urn:release> <urn:affectedBy> ?o }} }} ORDER BY ?o"
             );
-            let r = call(
-                &app,
-                "POST",
-                &path,
-                &[
-                    ("authorization", &b(user)),
-                    ("content-type", "application/sparql-query"),
-                    ("accept", "application/sparql-results+json"),
-                ],
-                &q,
-            )
-            .await;
+            let r = sparql_post_json(&app, &path, user, &q).await;
             assert_eq!(r.status, StatusCode::OK, "{}", r.text());
             r.json()["results"]["bindings"]
                 .as_array()
@@ -2381,11 +2225,7 @@ datasets = {{ ev = "read" }}
 #[cfg(feature = "mcp")]
 #[tokio::test]
 async fn graphrag_disclosure_mcp_pins_and_graph_cache_enforce_support_visibility() {
-    use sparkles::evidence::{
-        self as ev_api, ClaimInput, ClaimKind, ConflictMode, DecisionInput, Disposition,
-        EvidenceInput, Polarity, Policy, ProposeOptions, RecordKey, RecordRef, RecordVersion,
-        ReviewOptions, Settings, Sha256Digest, SourceContent, SourceRevisionInput,
-    };
+    use sparkles::evidence as ev_api;
     use sparkles::task::Control;
 
     const SOURCES_A: &str = "urn:ev:sources-a";
@@ -2394,10 +2234,8 @@ async fn graphrag_disclosure_mcp_pins_and_graph_cache_enforce_support_visibility
     const SUPPORTS: &str = "urn:ev:supports";
     const ACCEPTED: &str = "urn:ev:accepted";
 
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let s = build(Fixture {
-        extra: format!(
-            r#"
+    let s = build_extra(format!(
+        r#"
 [[users]]
 name = "rout"
 password = "{rout}"
@@ -2418,11 +2256,9 @@ dataset = "evlive"
 level = "read"
 graphs = ["{ACCEPTED}", "{DECISIONS}", "{SUPPORTS}", "{CLAIMS_A}", "{SOURCES_A}"]
 "#,
-            rout = h("rout-pw"),
-            ra = h("ra-pw"),
-        ),
-        ..Default::default()
-    });
+        rout = user_pw("rout"),
+        ra = user_pw("ra"),
+    ));
 
     let ds = s.state.attach("ev", DbType::Memory, None).unwrap();
     ds.store
@@ -2437,104 +2273,23 @@ graphs = ["{ACCEPTED}", "{DECISIONS}", "{SUPPORTS}", "{CLAIMS_A}", "{SOURCES_A}"
         )
         .unwrap();
 
-    let settings = Settings {
-        enabled: true,
-        source_records: vec![SOURCES_A.into()],
-        proposals: vec![CLAIMS_A.into()],
-        decisions: vec![DECISIONS.into()],
-        supports: vec![SUPPORTS.into()],
-        projections: vec![ACCEPTED.into()],
-        policies: [(
-            "main".to_string(),
-            Policy {
-                version: 1,
-                admitted_kinds: vec![ClaimKind::Reported],
-                required_scope: Vec::new(),
-                conflicts: ConflictMode::AdmitLabelled,
-                boundary: vec![SOURCES_A.into(), CLAIMS_A.into()],
-                decisions: DECISIONS.into(),
-                supports: SUPPORTS.into(),
-                output: ACCEPTED.into(),
-            },
-        )]
-        .into_iter()
-        .collect(),
-        ..Settings::default()
-    };
+    let settings = ev_policy_settings(&[SOURCES_A], &[CLAIMS_A], DECISIONS, SUPPORTS, ACCEPTED);
     ev_api::configure(&ds.dataset, &settings, &Control::none()).unwrap();
 
     let iri = |u: &str| oxrdf::NamedNode::new(u).unwrap();
-    let sha = |t: &str| Sha256Digest::of_bytes(t.as_bytes(), &Control::none()).unwrap();
-    let all = || Some(Arc::new(sparkles::access::GraphAccess::all()));
     let prop = oxrdf::Triple::new(
         iri("urn:release"),
         iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
         iri("urn:Release"),
     );
-    let input = EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            was_revision_of: None,
-            version: RecordVersion::V1,
-            key: RecordKey::new("rev-a").unwrap(),
-            source: iri("urn:source:a"),
-            source_key: RecordKey::new("src-a").unwrap(),
-            upstream_version: None,
-            content: SourceContent::MetadataOnly {
-                digest: sha("src-a"),
-            },
-            metadata: Default::default(),
-            times: Default::default(),
-            lineage: Default::default(),
-        }],
-        claims: vec![ClaimInput {
-            version: RecordVersion::V1,
-            key: RecordKey::new("claim-a").unwrap(),
-            occurrence_key: RecordKey::new("c1").unwrap(),
-            revision: RecordRef::Local(RecordKey::new("rev-a").unwrap()),
-            proposition: prop,
-            kind: ClaimKind::Reported,
-            polarity: Polarity::Positive,
-            attributed_author: iri("urn:author"),
-            scope: Default::default(),
-            confidence: Default::default(),
-            validity: None,
-        }],
-        ..Default::default()
-    };
-    let mut po = ProposeOptions::new(iri("urn:importer"));
-    po.source_graph = Some(iri(SOURCES_A));
-    po.proposal_graph = Some(iri(CLAIMS_A));
-    let p = ev_api::propose(
-        None,
-        &ds.dataset,
-        &ds.dataset,
-        &input,
-        &po,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
-    let rec = p.records.iter().find(|r| r.key == "claim-a").unwrap();
-    let mut ro = ReviewOptions::new(iri("urn:reviewer"));
-    ro.if_head = Some(ds.store.head_commit().seq);
-    ev_api::review(
-        None,
-        &ds.dataset,
-        &ds.dataset,
-        "main",
-        1,
-        &[DecisionInput {
-            key: "d1".into(),
-            target: rec.iri.clone(),
-            target_digest: rec.digest,
-            disposition: Disposition::Accepted,
-            supersedes: None,
-        }],
-        &ro,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let claims = propose_claims_in(
+        &ds,
+        (SOURCES_A, CLAIMS_A),
+        ("rev-a", "urn:source:a", "src-a"),
+        &[("claim-a", "c1", prop)],
+        ("urn:author", "urn:importer"),
+    );
+    accept_claims_in(&ds, &claims, "urn:reviewer");
 
     // 1. GraphRAG disclosure guard: write a persisted report & footprint covering ACCEPTED.
     const REPORTS: &str = "urn:x-sparkles:graphrag:reports";
@@ -2584,18 +2339,7 @@ graphs = ["{ACCEPTED}", "{DECISIONS}", "{SUPPORTS}", "{CLAIMS_A}", "{SOURCES_A}"
         "SELECT ?sum WHERE {{ GRAPH <{REPORTS}> {{ <urn:report:1> <{}> ?sum }} }}",
         crate::graphrag::guard::gr("summary")
     );
-    let admin_rep = call(
-        &s.app,
-        "POST",
-        "/ev/sparql",
-        &[
-            ("authorization", &b("alice")),
-            ("content-type", "application/sparql-query"),
-            ("accept", "application/sparql-results+json"),
-        ],
-        &report_q,
-    )
-    .await;
+    let admin_rep = sparql_post_json(&s.app, "/ev/sparql", "alice", &report_q).await;
     assert_eq!(admin_rep.status, StatusCode::OK, "{}", admin_rep.text());
     assert!(
         admin_rep
@@ -2895,12 +2639,7 @@ graphs = ["{ACCEPTED}", "{DECISIONS}", "{SUPPORTS}", "{CLAIMS_A}", "{SOURCES_A}"
 #[tokio::test(flavor = "multi_thread")]
 async fn production_graphrag_build_ask_history_and_live_sse_evidence_visibility() {
     use crate::models::mock::{self, MockModel};
-    use crate::models::{Models, ModelsConfig};
-    use sparkles::evidence::{
-        self as ev_api, ClaimInput, ClaimKind, ConflictMode, DecisionInput, Disposition,
-        EvidenceInput, Polarity, Policy, ProposeOptions, RecordKey, RecordRef, RecordVersion,
-        ReviewOptions, Settings, Sha256Digest, SourceContent, SourceRevisionInput,
-    };
+    use sparkles::evidence as ev_api;
     use sparkles::task::Control;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2911,10 +2650,9 @@ async fn production_graphrag_build_ask_history_and_live_sse_evidence_visibility(
     const ACCEPTED: &str = "urn:ev:accepted";
     const REPORTS: &str = "urn:x-sparkles:graphrag:reports";
 
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let rout_hash = h("rout-pw");
-    let ra_hash = h("ra-pw");
-    let evnarrow_hash = h("evnarrow-pw");
+    let rout_hash = user_pw("rout");
+    let ra_hash = user_pw("ra");
+    let evnarrow_hash = user_pw("evnarrow");
     let make_extra = |narrow_evnarrow: bool| -> String {
         let evnarrow_graphs = if narrow_evnarrow {
             format!(
@@ -2963,10 +2701,7 @@ level = "read"
 "#
         )
     };
-    let s = build(Fixture {
-        extra: make_extra(false),
-        ..Default::default()
-    });
+    let s = build_extra(make_extra(false));
     let ds = s.state.attach("ev", DbType::Memory, None).unwrap();
     ds.store
         .activate_memory_configuration_history(
@@ -2974,30 +2709,7 @@ level = "read"
         )
         .unwrap();
 
-    let settings = Settings {
-        enabled: true,
-        source_records: vec![SOURCES_A.into()],
-        proposals: vec![CLAIMS_A.into()],
-        decisions: vec![DECISIONS.into()],
-        supports: vec![SUPPORTS.into()],
-        projections: vec![ACCEPTED.into()],
-        policies: [(
-            "main".to_string(),
-            Policy {
-                version: 1,
-                admitted_kinds: vec![ClaimKind::Reported],
-                required_scope: Vec::new(),
-                conflicts: ConflictMode::AdmitLabelled,
-                boundary: vec![SOURCES_A.into(), CLAIMS_A.into()],
-                decisions: DECISIONS.into(),
-                supports: SUPPORTS.into(),
-                output: ACCEPTED.into(),
-            },
-        )]
-        .into_iter()
-        .collect(),
-        ..Settings::default()
-    };
+    let settings = ev_policy_settings(&[SOURCES_A], &[CLAIMS_A], DECISIONS, SUPPORTS, ACCEPTED);
     let mut cleared = settings.clone();
     cleared.policies.clear();
     cleared.projections.clear();
@@ -3005,12 +2717,11 @@ level = "read"
     ev_api::configure(&ds.dataset, &settings, &Control::none()).unwrap();
 
     let iri = |u: &str| oxrdf::NamedNode::new(u).unwrap();
-    let sha = |t: &str| Sha256Digest::of_bytes(t.as_bytes(), &Control::none()).unwrap();
-    let all = || Some(Arc::new(sparkles::access::GraphAccess::all()));
 
     // Propose & accept 3 connected facts in ACCEPTED so GraphRAG community detection forms a community.
     let triples = [
         (
+            "claim-c1",
             "c1",
             oxrdf::Triple::new(
                 iri("urn:release:a"),
@@ -3019,6 +2730,7 @@ level = "read"
             ),
         ),
         (
+            "claim-c2",
             "c2",
             oxrdf::Triple::new(
                 iri("urn:release:b"),
@@ -3027,6 +2739,7 @@ level = "read"
             ),
         ),
         (
+            "claim-c3",
             "c3",
             oxrdf::Triple::new(
                 iri("urn:release:c"),
@@ -3035,80 +2748,14 @@ level = "read"
             ),
         ),
     ];
-    let claims: Vec<ClaimInput> = triples
-        .iter()
-        .map(|(k, prop)| ClaimInput {
-            version: RecordVersion::V1,
-            key: RecordKey::new(format!("claim-{k}")).unwrap(),
-            occurrence_key: RecordKey::new(*k).unwrap(),
-            revision: RecordRef::Local(RecordKey::new("rev-a").unwrap()),
-            proposition: prop.clone(),
-            kind: ClaimKind::Reported,
-            polarity: Polarity::Positive,
-            attributed_author: iri("urn:author"),
-            scope: Default::default(),
-            confidence: Default::default(),
-            validity: None,
-        })
-        .collect();
-    let input = EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            was_revision_of: None,
-            version: RecordVersion::V1,
-            key: RecordKey::new("rev-a").unwrap(),
-            source: iri("urn:source:a"),
-            source_key: RecordKey::new("src-a").unwrap(),
-            upstream_version: None,
-            content: SourceContent::MetadataOnly {
-                digest: sha("src-a"),
-            },
-            metadata: Default::default(),
-            times: Default::default(),
-            lineage: Default::default(),
-        }],
-        claims,
-        ..Default::default()
-    };
-    let mut po = ProposeOptions::new(iri("urn:importer"));
-    po.source_graph = Some(iri(SOURCES_A));
-    po.proposal_graph = Some(iri(CLAIMS_A));
-    let p = ev_api::propose(
-        None,
-        &ds.dataset,
-        &ds.dataset,
-        &input,
-        &po,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
-    let decisions: Vec<DecisionInput> = p
-        .records
-        .iter()
-        .filter(|r| r.key.starts_with("claim-"))
-        .enumerate()
-        .map(|(i, rec)| DecisionInput {
-            key: format!("d{i}"),
-            target: rec.iri.clone(),
-            target_digest: rec.digest,
-            disposition: Disposition::Accepted,
-            supersedes: None,
-        })
-        .collect();
-    let mut ro = ReviewOptions::new(iri("urn:reviewer"));
-    ro.if_head = Some(ds.store.head_commit().seq);
-    ev_api::review(
-        None,
-        &ds.dataset,
-        &ds.dataset,
-        "main",
-        1,
-        &decisions,
-        &ro,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let claimed = propose_claims_in(
+        &ds,
+        (SOURCES_A, CLAIMS_A),
+        ("rev-a", "urn:source:a", "src-a"),
+        &triples,
+        ("urn:author", "urn:importer"),
+    );
+    accept_claims_in(&ds, &claimed, "urn:reviewer");
 
     // Shared toggle + target dataset so the mock model can remove the active evidence policy
     // mid-operation (same commit!) on whichever dataset is under test.
@@ -3125,11 +2772,7 @@ level = "read"
         if is_community {
             if remove_flag.swap(false, Ordering::AcqRel) {
                 let target = target_hook.lock().clone();
-                target
-                    .store
-                    .detach_managed(sparkles::managed::OwnerKind::Evidence, ACCEPTED)
-                    .unwrap();
-                ev_api::configure(&target.dataset, &cleared_hook, &Control::none()).unwrap();
+                detach_and_clear_policy(&target, ACCEPTED, &cleared_hook);
             }
             return (
                 200,
@@ -3147,11 +2790,7 @@ level = "read"
         if is_summary {
             if remove_flag.swap(false, Ordering::AcqRel) {
                 let target = target_hook.lock().clone();
-                target
-                    .store
-                    .detach_managed(sparkles::managed::OwnerKind::Evidence, ACCEPTED)
-                    .unwrap();
-                ev_api::configure(&target.dataset, &cleared_hook, &Control::none()).unwrap();
+                detach_and_clear_policy(&target, ACCEPTED, &cleared_hook);
             }
             return (
                 200,
@@ -3177,45 +2816,15 @@ level = "read"
         (200, mock::openai(&draft.to_string()))
     });
 
-    let cfg = serde_json::json!({
-        "providers": {
-            "p": {
-                "kind": "openai",
-                "endpoint": mock.url(),
-                "requestTimeoutSecs": 5,
-                "allowedModels": ["m"],
-                "structuredOutput": "json-schema"
-            }
-        },
-        "roles": {
-            "community": [{ "provider": "p", "model": "m" }],
-            "draft": [{ "provider": "p", "model": "m" }],
-            "summarize": [{ "provider": "p", "model": "m" }]
-        }
-    });
-    let models = Models::new(
-        ModelsConfig::parse(&cfg.to_string()).unwrap(),
-        Default::default(),
-        sparkles::outbound::OutboundPolicy {
-            allow_private: true,
-            ..Default::default()
-        },
-    );
-    s.state.models.store(Some(Arc::new(models)));
+    s.state.models.store(Some(mock_models(
+        &mock.url(),
+        "p",
+        &["community", "draft", "summarize"],
+        true,
+    )));
 
     // Enable assistant with send: "rows" so both GraphRAG builds and Ask summaries run.
-    let assist_put = call(
-        &s.app,
-        "PUT",
-        "/$/assistant/ev",
-        &[
-            ("authorization", &b("alice")),
-            ("content-type", "application/json"),
-        ],
-        &serde_json::json!({ "enabled": true, "send": "rows" }).to_string(),
-    )
-    .await;
-    assert_eq!(assist_put.status, StatusCode::OK, "{}", assist_put.text());
+    enable_assistant_rows(&s.app, "ev").await;
 
     // 1. Production GraphRAG build over ACCEPTED (ordinary build without explicit reviewPolicy).
     let gr_settings: crate::graphrag::settings::GraphragSettings =
@@ -3290,24 +2899,10 @@ level = "read"
     );
 
     // Remove the review policy AFTER the build, then query REPORTS as `alice` and `rout`.
-    ds.store
-        .detach_managed(sparkles::managed::OwnerKind::Evidence, ACCEPTED)
-        .unwrap();
-    ev_api::configure(&ds.dataset, &cleared, &Control::none()).unwrap();
+    detach_and_clear_policy(&ds, ACCEPTED, &cleared);
 
     let report_q = format!("SELECT ?s ?o WHERE {{ GRAPH <{REPORTS}> {{ ?s ?p ?o }} }}");
-    let alice_rep = call(
-        &s.app,
-        "POST",
-        "/ev/sparql",
-        &[
-            ("authorization", &b("alice")),
-            ("content-type", "application/sparql-query"),
-            ("accept", "application/sparql-results+json"),
-        ],
-        &report_q,
-    )
-    .await;
+    let alice_rep = sparql_post_json(&s.app, "/ev/sparql", "alice", &report_q).await;
     assert_eq!(alice_rep.status, StatusCode::OK, "{}", alice_rep.text());
     assert!(
         alice_rep
@@ -3316,18 +2911,7 @@ level = "read"
         "admin must see built GraphRAG report: {}",
         alice_rep.text()
     );
-    let rout_rep = call(
-        &s.app,
-        "POST",
-        "/ev/sparql",
-        &[
-            ("authorization", &b("rout")),
-            ("content-type", "application/sparql-query"),
-            ("accept", "application/sparql-results+json"),
-        ],
-        &report_q,
-    )
-    .await;
+    let rout_rep = sparql_post_json(&s.app, "/ev/sparql", "rout", &report_q).await;
     assert_eq!(rout_rep.status, StatusCode::OK, "{}", rout_rep.text());
     assert!(
         !rout_rep
@@ -3348,70 +2932,18 @@ level = "read"
             )
             .unwrap();
         ev_api::configure(&d.dataset, &settings, &Control::none()).unwrap();
-        let p = ev_api::propose(
-            None,
-            &d.dataset,
-            &d.dataset,
-            &EvidenceInput {
-                revisions: vec![SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: RecordKey::new("rev-ask").unwrap(),
-                    source: iri("urn:source:ask"),
-                    source_key: RecordKey::new("src-ask").unwrap(),
-                    upstream_version: None,
-                    content: SourceContent::MetadataOnly {
-                        digest: sha("src-ask"),
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                }],
-                claims: vec![ClaimInput {
-                    version: RecordVersion::V1,
-                    key: RecordKey::new("claim-ask").unwrap(),
-                    occurrence_key: RecordKey::new("cask").unwrap(),
-                    revision: RecordRef::Local(RecordKey::new("rev-ask").unwrap()),
-                    proposition: oxrdf::Triple::new(
-                        iri("urn:ask:a"),
-                        iri("http://ex/knows"),
-                        iri("urn:ask:b"),
-                    ),
-                    kind: ClaimKind::Reported,
-                    polarity: Polarity::Positive,
-                    attributed_author: iri("urn:author"),
-                    scope: Default::default(),
-                    confidence: Default::default(),
-                    validity: None,
-                }],
-                ..Default::default()
-            },
-            &po,
-            &mut |_, _| all(),
-            &Control::none(),
-        )
-        .unwrap();
-        let rec = p.records.iter().find(|r| r.key == "claim-ask").unwrap();
-        let mut ro_ask = ReviewOptions::new(iri("urn:reviewer"));
-        ro_ask.if_head = Some(d.store.head_commit().seq);
-        ev_api::review(
-            None,
-            &d.dataset,
-            &d.dataset,
-            "main",
-            1,
-            &[DecisionInput {
-                key: "dask".into(),
-                target: rec.iri.clone(),
-                target_digest: rec.digest,
-                disposition: Disposition::Accepted,
-                supersedes: None,
-            }],
-            &ro_ask,
-            &mut |_, _| all(),
-            &Control::none(),
-        )
-        .unwrap();
+        let claimed = propose_claims_in(
+            &d,
+            (SOURCES_A, CLAIMS_A),
+            ("rev-ask", "urn:source:ask", "src-ask"),
+            &[(
+                "claim-ask",
+                "cask",
+                oxrdf::Triple::new(iri("urn:ask:a"), iri("http://ex/knows"), iri("urn:ask:b")),
+            )],
+            ("urn:author", "urn:importer"),
+        );
+        accept_claims_in(&d, &claimed, "urn:reviewer");
         d
     };
 
@@ -3419,18 +2951,7 @@ level = "read"
     //     AFTER Ask completes -> `GET /$/asks/evask1` for restricted `ra` must return
     //     `answerWithheld: true` with no answer text, while `alice` sees her stored answer.
     let ds_ask1 = setup_ask_ds("evask1");
-    let assist_put1 = call(
-        &s.app,
-        "PUT",
-        "/$/assistant/evask1",
-        &[
-            ("authorization", &b("alice")),
-            ("content-type", "application/json"),
-        ],
-        &serde_json::json!({ "enabled": true, "send": "rows" }).to_string(),
-    )
-    .await;
-    assert_eq!(assist_put1.status, StatusCode::OK, "{}", assist_put1.text());
+    enable_assistant_rows(&s.app, "evask1").await;
 
     let ask_alice = call(
         &s.app,
@@ -3469,34 +2990,16 @@ level = "read"
         ask_ra.text()
     );
 
-    ds_ask1
-        .store
-        .detach_managed(sparkles::managed::OwnerKind::Evidence, ACCEPTED)
-        .unwrap();
-    ev_api::configure(&ds_ask1.dataset, &cleared, &Control::none()).unwrap();
+    detach_and_clear_policy(&ds_ask1, ACCEPTED, &cleared);
 
-    let asks_alice = call(
-        &s.app,
-        "GET",
-        "/$/asks/evask1",
-        &[("authorization", &b("alice"))],
-        "",
-    )
-    .await;
+    let asks_alice = get_as(&s.app, "/$/asks/evask1", Some(&b("alice"))).await;
     assert_eq!(asks_alice.status, StatusCode::OK, "{}", asks_alice.text());
     assert!(
         asks_alice.text().contains("Secret projected ask answer"),
         "admin must see stored ask answer: {}",
         asks_alice.text()
     );
-    let asks_ra = call(
-        &s.app,
-        "GET",
-        "/$/asks/evask1",
-        &[("authorization", &b("ra"))],
-        "",
-    )
-    .await;
+    let asks_ra = get_as(&s.app, "/$/asks/evask1", Some(&b("ra"))).await;
     assert_eq!(asks_ra.status, StatusCode::OK, "{}", asks_ra.text());
     assert!(
         !asks_ra.text().contains("Secret projected ask answer"),
@@ -3515,18 +3018,7 @@ level = "read"
     //     toggle, advance managed_generation at the same RDF commit, and withhold the
     //     footprint so `ra` cannot see its stored answer.
     let ds_ask2 = setup_ask_ds("evask2");
-    let assist_put2 = call(
-        &s.app,
-        "PUT",
-        "/$/assistant/evask2",
-        &[
-            ("authorization", &b("alice")),
-            ("content-type", "application/json"),
-        ],
-        &serde_json::json!({ "enabled": true, "send": "rows" }).to_string(),
-    )
-    .await;
-    assert_eq!(assist_put2.status, StatusCode::OK, "{}", assist_put2.text());
+    enable_assistant_rows(&s.app, "evask2").await;
     *remove_target.lock() = ds_ask2.clone();
     let commit_before_ask = ds_ask2.store.head_commit().seq;
     let gen_before_ask = ds_ask2.store.managed_generation();
@@ -3562,14 +3054,7 @@ level = "read"
         ds_ask2.store.managed_generation() > gen_before_ask,
         "mid-ask policy removal must advance managed_generation"
     );
-    let asks_ra_mid = call(
-        &s.app,
-        "GET",
-        "/$/asks/evask2",
-        &[("authorization", &b("ra"))],
-        "",
-    )
-    .await;
+    let asks_ra_mid = get_as(&s.app, "/$/asks/evask2", Some(&b("ra"))).await;
     assert_eq!(asks_ra_mid.status, StatusCode::OK, "{}", asks_ra_mid.text());
     let asks_list = asks_ra_mid.json()["asks"].as_array().unwrap().clone();
     assert_eq!(
@@ -3591,30 +3076,10 @@ level = "read"
     //     withhold its footprint so narrowing the SAME account's grants (while still
     //     covering every recorded graph) withholds the saved answer on `GET /$/asks`.
     let ds_hist = setup_ask_ds("evask_hist");
-    let assist_put_h = call(
-        &s.app,
-        "PUT",
-        "/$/assistant/evask_hist",
-        &[
-            ("authorization", &b("alice")),
-            ("content-type", "application/json"),
-        ],
-        &serde_json::json!({ "enabled": true, "send": "rows" }).to_string(),
-    )
-    .await;
-    assert_eq!(
-        assist_put_h.status,
-        StatusCode::OK,
-        "{}",
-        assist_put_h.text()
-    );
+    enable_assistant_rows(&s.app, "evask_hist").await;
     let hist_commit = ds_hist.store.head_commit().seq;
     // Clear live policy at the SAME RDF commit `hist_commit` before the Ask starts.
-    ds_hist
-        .store
-        .detach_managed(sparkles::managed::OwnerKind::Evidence, ACCEPTED)
-        .unwrap();
-    ev_api::configure(&ds_hist.dataset, &cleared, &Control::none()).unwrap();
+    detach_and_clear_policy(&ds_hist, ACCEPTED, &cleared);
     assert_eq!(ds_hist.store.head_commit().seq, hist_commit);
     assert!(ds_hist.store.snapshot().evidence_visibility_key().is_none());
 
@@ -3624,7 +3089,7 @@ level = "read"
         "POST",
         "/evask_hist/ask",
         &[
-            ("authorization", &basic("evnarrow", "evnarrow-pw")),
+            ("authorization", &b("evnarrow")),
             ("content-type", "application/json"),
             ("accept", "application/json"),
         ],
@@ -3654,14 +3119,7 @@ level = "read"
     });
     s.state.auth.as_ref().unwrap().reload().unwrap();
 
-    let asks_narrowed = call(
-        &s.app,
-        "GET",
-        "/$/asks/evask_hist",
-        &[("authorization", &basic("evnarrow", "evnarrow-pw"))],
-        "",
-    )
-    .await;
+    let asks_narrowed = get_as(&s.app, "/$/asks/evask_hist", Some(&b("evnarrow"))).await;
     assert_eq!(
         asks_narrowed.status,
         StatusCode::OK,
@@ -3684,78 +3142,23 @@ level = "read"
     //    and return a fresh empty `reset` on reconnect with `Last-Event-ID`.
     let ds_live = s.state.attach("evlive", DbType::Memory, None).unwrap();
     ev_api::configure(&ds_live.dataset, &settings, &Control::none()).unwrap();
-    let p2 = ev_api::propose(
-        None,
-        &ds_live.dataset,
-        &ds_live.dataset,
-        &EvidenceInput {
-            revisions: vec![SourceRevisionInput {
-                was_revision_of: None,
-                version: RecordVersion::V1,
-                key: RecordKey::new("rev-live").unwrap(),
-                source: iri("urn:source:live"),
-                source_key: RecordKey::new("src-live").unwrap(),
-                upstream_version: None,
-                content: SourceContent::MetadataOnly {
-                    digest: sha("src-live"),
-                },
-                metadata: Default::default(),
-                times: Default::default(),
-                lineage: Default::default(),
-            }],
-            claims: vec![ClaimInput {
-                version: RecordVersion::V1,
-                key: RecordKey::new("claim-live").unwrap(),
-                occurrence_key: RecordKey::new("clive").unwrap(),
-                revision: RecordRef::Local(RecordKey::new("rev-live").unwrap()),
-                proposition: oxrdf::Triple::new(
-                    iri("urn:live:s"),
-                    iri("http://ex/knows"),
-                    iri("urn:live:o"),
-                ),
-                kind: ClaimKind::Reported,
-                polarity: Polarity::Positive,
-                attributed_author: iri("urn:author"),
-                scope: Default::default(),
-                confidence: Default::default(),
-                validity: None,
-            }],
-            ..Default::default()
-        },
-        &po,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
-    let rec_live = p2.records.iter().find(|r| r.key == "claim-live").unwrap();
-    let mut ro2 = ReviewOptions::new(iri("urn:reviewer"));
-    ro2.if_head = Some(ds_live.store.head_commit().seq);
-    ev_api::review(
-        None,
-        &ds_live.dataset,
-        &ds_live.dataset,
-        "main",
-        1,
-        &[DecisionInput {
-            key: "dlive".into(),
-            target: rec_live.iri.clone(),
-            target_digest: rec_live.digest,
-            disposition: Disposition::Accepted,
-            supersedes: None,
-        }],
-        &ro2,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let live_claims = propose_claims_in(
+        &ds_live,
+        (SOURCES_A, CLAIMS_A),
+        ("rev-live", "urn:source:live", "src-live"),
+        &[(
+            "claim-live",
+            "clive",
+            oxrdf::Triple::new(iri("urn:live:s"), iri("http://ex/knows"), iri("urn:live:o")),
+        )],
+        ("urn:author", "urn:importer"),
+    );
+    accept_claims_in(&ds_live, &live_claims, "urn:reviewer");
 
     let live_commit = ds_live.store.head_commit().seq;
     let live_q =
         format!("SELECT ?o WHERE {{ GRAPH <{ACCEPTED}> {{ <urn:live:s> <http://ex/knows> ?o }} }}");
-    let live_uri = format!(
-        "/evlive/live?query={}",
-        url::form_urlencoded::byte_serialize(live_q.as_bytes()).collect::<String>()
-    );
+    let live_uri = format!("/evlive/live?query={}", enc(&live_q));
     let resp = s
         .app
         .clone()
@@ -3849,37 +3252,11 @@ level = "read"
 #[tokio::test]
 async fn projection_reconciliation_requires_admin_and_respects_drift() {
     let s = proposal_server();
-    let alice = b("alice");
-    let evw = basic("evw", "evw-pw");
-    let bob = b("bob");
-
-    let settings = serde_json::json!({
-        "format": 1, "profile": 1, "enabled": true,
-        "sourceRecords": ["urn:ev:sources"],
-        "proposals": ["urn:ev:claims"],
-        "decisions": ["urn:ev:decisions"],
-        "supports": ["urn:ev:supports"],
-        "projections": ["urn:ev:accepted"],
-        "policies": {
-            "main": {
-                "version": 1,
-                "admittedKinds": ["reported"],
-                "conflicts": "refuse",
-                "boundary": ["urn:ev:sources", "urn:ev:claims"],
-                "decisions": "urn:ev:decisions",
-                "supports": "urn:ev:supports",
-                "output": "urn:ev:accepted"
-            }
-        }
-    });
-    let r = call(
+    let settings = reconcile_policy_settings_json();
+    let r = put_json_user(
         &s.app,
-        "PUT",
+        "alice",
         "/$/evidence/ev/settings",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
         &settings.to_string(),
     )
     .await;
@@ -3888,41 +3265,21 @@ async fn projection_reconciliation_requires_admin_and_respects_drift() {
     let body = serde_json::json!({"policy": "main"}).to_string();
 
     // Anonymous caller gets 401.
-    let r = call(
+    let r = call_json_auth(
         &s.app,
         "POST",
         "/$/evidence/ev/projections/reconcile",
-        &[("content-type", "application/json")],
+        None,
         &body,
     )
     .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text());
 
     // Non-admin writer (evw) and unauthorized user (bob) are refused.
-    let r = call(
-        &s.app,
-        "POST",
-        "/$/evidence/ev/projections/reconcile",
-        &[
-            ("authorization", &evw),
-            ("content-type", "application/json"),
-        ],
-        &body,
-    )
-    .await;
+    let r = post_json_user(&s.app, "evw", "/$/evidence/ev/projections/reconcile", &body).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 
-    let r = call(
-        &s.app,
-        "POST",
-        "/$/evidence/ev/projections/reconcile",
-        &[
-            ("authorization", &bob),
-            ("content-type", "application/json"),
-        ],
-        &body,
-    )
-    .await;
+    let r = post_json_user(&s.app, "bob", "/$/evidence/ev/projections/reconcile", &body).await;
     assert!(
         matches!(r.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
         "{}: {}",
@@ -3931,11 +3288,9 @@ async fn projection_reconciliation_requires_admin_and_respects_drift() {
     );
 
     // Introduce declared evidence settings drift and confirm 409 evidence-settings-drift.
-    let dir = tempfile::tempdir().unwrap();
-    let f = dir.path().join("settings.json");
-    std::fs::write(
-        &f,
-        serde_json::json!({
+    let dir = replace_declared_settings(
+        &s.state,
+        &serde_json::json!({
             "datasets": {
                 "ev": {
                     "evidence": {
@@ -3949,23 +3304,13 @@ async fn projection_reconciliation_requires_admin_and_respects_drift() {
                     }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let declared = crate::settings::Settings::load(&f, None)
-        .unwrap()
-        .declared();
-    s.state.settings.replace_declared_for_test(declared);
+        }),
+    );
 
-    let r = call(
+    let r = post_json_user(
         &s.app,
-        "POST",
+        "alice",
         "/$/evidence/ev/projections/reconcile",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
         &body,
     )
     .await;
@@ -3973,24 +3318,13 @@ async fn projection_reconciliation_requires_admin_and_respects_drift() {
     assert_eq!(r.json()["code"], "evidence-settings-drift");
 
     // Reconcile the declared settings, then admin projection reconciliation succeeds.
-    let r = call(
-        &s.app,
-        "DELETE",
-        "/$/settings/ev/evidence",
-        &[("authorization", &alice)],
-        "",
-    )
-    .await;
+    let r = delete_as(&s.app, "/$/settings/ev/evidence", &b("alice")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 
-    let r = call(
+    let r = post_json_user(
         &s.app,
-        "POST",
+        "alice",
         "/$/evidence/ev/projections/reconcile",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
         &body,
     )
     .await;
@@ -4001,53 +3335,14 @@ async fn projection_reconciliation_requires_admin_and_respects_drift() {
 
 #[tokio::test]
 async fn projection_reconciliation_branch_admin_and_authority_changed() {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
-    let s = build(Fixture {
-        extra: format!(
-            r#"
-[[users]]
-name = "devadmin"
-password = "{devadmin}"
-[[users.grants]]
-dataset = "ev"
-level = "admin"
-branches = ["dev"]
-"#,
-            devadmin = h("devadmin-pw"),
-        ),
-        ..Default::default()
-    });
-    let ds = s.state.attach("ev", DbType::Persistent, None).unwrap();
-    let alice = b("alice");
-    let devadmin = basic("devadmin", "devadmin-pw");
+    let s = devadmin_server();
+    let ds = s.state.get("ev").unwrap();
 
-    let settings = serde_json::json!({
-        "format": 1, "profile": 1, "enabled": true,
-        "sourceRecords": ["urn:ev:sources"],
-        "proposals": ["urn:ev:claims"],
-        "decisions": ["urn:ev:decisions"],
-        "supports": ["urn:ev:supports"],
-        "projections": ["urn:ev:accepted"],
-        "policies": {
-            "main": {
-                "version": 1,
-                "admittedKinds": ["reported"],
-                "conflicts": "refuse",
-                "boundary": ["urn:ev:sources", "urn:ev:claims"],
-                "decisions": "urn:ev:decisions",
-                "supports": "urn:ev:supports",
-                "output": "urn:ev:accepted"
-            }
-        }
-    });
-    let r = call(
+    let settings = reconcile_policy_settings_json();
+    let r = put_json_user(
         &s.app,
-        "PUT",
+        "alice",
         "/$/evidence/ev/settings",
-        &[
-            ("authorization", &alice),
-            ("content-type", "application/json"),
-        ],
         &settings.to_string(),
     )
     .await;
@@ -4060,14 +3355,10 @@ branches = ["dev"]
     let body = serde_json::json!({"policy": "main"}).to_string();
 
     // Branch-only admin is refused on main and succeeds on ?branch=dev.
-    let r = call(
+    let r = post_json_user(
         &s.app,
-        "POST",
+        "devadmin",
         "/$/evidence/ev/projections/reconcile",
-        &[
-            ("authorization", &devadmin),
-            ("content-type", "application/json"),
-        ],
         &body,
     )
     .await;
@@ -4078,14 +3369,10 @@ branches = ["dev"]
         r.text()
     );
 
-    let r = call(
+    let r = post_json_user(
         &s.app,
-        "POST",
+        "devadmin",
         "/$/evidence/ev/projections/reconcile?branch=dev",
-        &[
-            ("authorization", &devadmin),
-            ("content-type", "application/json"),
-        ],
         &body,
     )
     .await;
@@ -4117,14 +3404,11 @@ branches = ["dev"]
         })),
     );
     let head = ds.store.head_commit().seq;
-    let r = call(
+    let r = call_json_auth(
         &s.app,
         "POST",
         "/$/evidence/ev/projections/reconcile",
-        &[
-            ("authorization", &bearer(&token)),
-            ("content-type", "application/json"),
-        ],
+        Some(&bearer(&token)),
         &body,
     )
     .await;

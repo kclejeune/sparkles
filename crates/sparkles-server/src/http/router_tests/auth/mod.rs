@@ -22,7 +22,9 @@ mod forms;
 mod graphql;
 mod graphrag;
 pub(super) mod graphs;
+mod helpers;
 mod io_profile;
+use helpers::*;
 #[cfg(feature = "mcp")]
 mod mcp_oauth;
 #[cfg(feature = "mcp")]
@@ -217,7 +219,6 @@ impl Default for Fixture {
 /// `etl` (writes wiki), `prometheus` (metrics) and `old` (expired); OIDC and proxy
 /// identities in group `sparkles` are admitted, and `kg-editors` write `wiki`.
 pub(super) fn config_text(f: &Fixture) -> String {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     let mut bob = Vec::new();
     if f.bob_wiki {
         bob.push(r#"wiki = "write""#);
@@ -279,10 +280,10 @@ origins = ["https://yasgui.example"]
 {extra}
 "#,
         public_url = f.public_url,
-        alice = h("alice-pw"),
-        bob_pw = h("bob-pw"),
+        alice = user_pw("alice"),
+        bob_pw = user_pw("bob"),
         bob = bob.join(", "),
-        carol = h("carol-pw"),
+        carol = user_pw("carol"),
         etl = token_hash(&t_etl()),
         prom = token_hash(&t_prom()),
         old = token_hash(&t_old()),
@@ -378,13 +379,11 @@ fn open_state(
     let st = Arc::new(st);
     for name in ["wiki", "team-a", "secret", "public"] {
         let ds = st.attach(name, DbType::Mem, None).unwrap();
-        ds.store
-            .load(&[Source::from_bytes(
-                format!("<http://ex.org/{name}> <http://ex.org/p> \"1\" .").into_bytes(),
-                oxrdfio::RdfFormat::NTriples,
-                None,
-            )])
-            .unwrap();
+        load_rdf(
+            &ds.store,
+            &format!("<http://ex.org/{name}> <http://ex.org/p> \"1\" ."),
+            oxrdfio::RdfFormat::NTriples,
+        );
     }
     st.set_phase(crate::obs::Phase::Ready);
     let app = router(st.clone());
@@ -1177,21 +1176,7 @@ async fn no_update_over_get() {
 // ---------------------------------------------------------------------------
 
 async fn wait_task(st: &AppState, id: &str) -> crate::state::Task {
-    let t0 = std::time::Instant::now();
-    loop {
-        let t = st
-            .tasks
-            .lock()
-            .iter()
-            .find(|t| t.id == id)
-            .cloned()
-            .unwrap();
-        if t.state != "running" {
-            return t;
-        }
-        assert!(t0.elapsed() < Duration::from_secs(30));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_task_done(st, id, Duration::from_secs(30), Duration::from_millis(20)).await
 }
 
 #[tokio::test]
