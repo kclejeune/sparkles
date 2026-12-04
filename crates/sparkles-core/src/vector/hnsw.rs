@@ -28,7 +28,7 @@
 //!   sorted node numbers plus `M + 1` words per node. Both can be mapped from a file.
 
 use super::persist::Slice;
-use super::quant::Sq8Table;
+use super::quant::QuantTable;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -113,8 +113,8 @@ pub struct Graph {
     pub level0: Slice<u32>,
     /// per upper layer (1..=top): its sorted nodes, and `M + 1` words per node
     pub upper: Vec<(Slice<u32>, Slice<u32>)>,
-    /// optional in-memory SQ8 quantized copy of the base nodes for fast SIMD traversal
-    pub(crate) quant: Option<Arc<Sq8Table>>,
+    /// optional quantized copy of the base nodes (SQ8, F16, BQ, or PQ) for fast traversal
+    pub(crate) quant: Option<Arc<QuantTable>>,
 }
 
 /// Compact node-indexed predicate bitmask (1 bit per node; 1M nodes = 125 KiB in L2 cache).
@@ -243,12 +243,15 @@ fn splitmix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Maximum HNSW layer index (levels are clamped to `0..=MAX_LEVEL`).
+pub(crate) const MAX_LEVEL: usize = 24;
+
 /// The level of node `i`: a hash of its number and the seed, so it does not depend on
 /// the order of insertion.
 pub(crate) fn level_of(i: u32, p: &Params) -> usize {
     let u = ((splitmix(p.seed ^ splitmix(i as u64)) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
     let ml = 1.0 / (p.m.max(2) as f64).ln();
-    ((-u.ln() * ml) as usize).min(24)
+    ((-u.ln() * ml) as usize).min(MAX_LEVEL)
 }
 
 thread_local! {
@@ -1173,10 +1176,22 @@ impl Graph {
     }
 
     /// Check that the packed links are consistent (after mapping a file): every count
-    /// and link in range.
+    /// and link in range, using checked arithmetic so malformed metadata never panics.
     pub fn check(&self) -> bool {
         let (m, n) = (self.m, self.nodes);
-        if m < 2 || self.level0.len() != n * (2 * m + 1) || self.upper.len() != self.top {
+        if !(2..=super::config::MAX_M).contains(&m)
+            || self.top > MAX_LEVEL
+            || self.upper.len() != self.top
+        {
+            return false;
+        }
+        let Some(stride0) = m.checked_mul(2).and_then(|x| x.checked_add(1)) else {
+            return false;
+        };
+        let Some(stride_u) = m.checked_add(1) else {
+            return false;
+        };
+        if n.checked_mul(stride0) != Some(self.level0.len()) {
             return false;
         }
         if n > 0 && self.entry as usize >= n {
@@ -1188,12 +1203,12 @@ impl Graph {
                     && c[1..1 + c[0] as usize].iter().all(|&x| (x as usize) < n)
             })
         };
-        ok(&self.level0, 2 * m + 1)
+        ok(&self.level0, stride0)
             && self.upper.iter().all(|(ns, ls)| {
-                ls.len() == ns.len() * (m + 1)
+                ns.len().checked_mul(stride_u) == Some(ls.len())
                     && ns.windows(2).all(|w| w[0] < w[1])
                     && ns.iter().all(|&x| (x as usize) < n)
-                    && ok(ls, m + 1)
+                    && ok(ls, stride_u)
             })
     }
 

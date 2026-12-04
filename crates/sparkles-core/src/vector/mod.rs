@@ -710,17 +710,23 @@ pub fn is_vector_key(key: &[u8]) -> bool {
         && (key.ends_with(DATATYPE.as_bytes()) || key.ends_with(DATATYPE_B64.as_bytes()))
 }
 
+pub(crate) mod bq;
+pub mod cache;
 pub mod config;
 pub mod embed;
 pub mod hnsw;
 mod index;
 pub mod live;
 pub mod persist;
+pub(crate) mod pq;
 pub mod projection;
 pub(crate) mod quant;
 mod search;
 
-pub use config::{HnswConfig, SearchMode, VectorConfigFile, VectorIndexConfig, VectorIndexStatus};
+pub use cache::{CacheStats, FilterSignature, VectorCacheKey, VectorResultCache};
+pub use config::{
+    HnswConfig, Quantization, SearchMode, VectorConfigFile, VectorIndexConfig, VectorIndexStatus,
+};
 pub(crate) use index::{BuildCtl, Carry, Outcome, build_index};
 pub use index::{Built, GenerationVectors, PackedStatus, PredicateVectors, Segment, check_files};
 pub use projection::{Projection, ProjectionConfig, ProjectionMethod};

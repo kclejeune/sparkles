@@ -40,10 +40,21 @@ use crate::store::keyset::KeySet;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockUpgradableReadGuard};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::ops::Bound;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Rows inserted per batch.
 pub const BATCH: usize = 512;
+
+/// Maximum delta rows scanned/buffered per catch-up iteration, bounding peak scratch
+/// memory even when one `(s, o)` pair repeats across many graphs or millions of rows
+/// change between commits.
+const SCAN_BATCH: usize = 4096;
+
+/// Maximum distinct graph IDs tracked in [`Caught::graphs`] for exact filtered caught-up
+/// shortcuts.
+const MAX_CAUGHT_GRAPHS: usize = 64;
 
 /// The `by_key` value of a pair that was looked at but is no node: its vector cannot be
 /// scored under the index's metric (a zero norm under cosine), or has another dimension.
@@ -56,6 +67,13 @@ pub(crate) type Item = ((u64, u64), Option<Arc<[f32]>>);
 #[derive(Default)]
 pub struct Live {
     state: RwLock<LiveState>,
+    /// Serializes budgeted batch insertions so deterministic node IDs (`first + j`) used
+    /// to size reservations match the IDs assigned in [`Live::insert`].
+    insert_mu: parking_lot::Mutex<()>,
+    /// Cumulative delta rows inspected by [`catch_up`] across all passes.
+    catch_up_rows_scanned: AtomicU64,
+    /// Cumulative delta rows scanned by [`overlay_split`] when not caught up.
+    overlay_split_rows_scanned: AtomicU64,
 }
 
 /// The nodes inserted since the build.
@@ -81,6 +99,12 @@ pub struct LiveState {
     entry: Option<(u32, usize)>,
     /// bytes of links in `links` and `side`
     link_bytes: u64,
+    /// monotonic revision incremented whenever nodes/skipped keys or the caught-up
+    /// watermark change (keyed into the vector result cache)
+    revision: u64,
+    /// exact byte cost of the next delta item that catch-up could not fit into the
+    /// generation budget, cleared as soon as any item is inserted or catch-up finishes.
+    budget_blocked_bytes: Option<u64>,
     /// the last snapshot whose rows were all looked at: a search of a snapshot with the
     /// same delta has no row to score exactly
     caught: Option<Caught>,
@@ -93,11 +117,72 @@ struct Caught {
     commit: u64,
     /// its inserted rows under the predicate
     rows: u64,
+    /// exact count of rows in `ins` under the predicate whose (s, o) is a live node, so
+    /// `overlay_split` answers in O(log N) without rescanning when caught up
+    indexed: u64,
+    /// sorted unique graph IDs of the `indexed` live-node rows (`None` when > 64 graphs
+    /// or after deletes narrowed the graph set without a full recount), enabling exact
+    /// O(|graphs|) filtered caught-up coverage checks
+    graphs: Option<Vec<u64>>,
     /// its inserted keys in PSO order, which identify the delta: a transaction's view at
     /// the same commit that changed the delta, or an access view that masks part of it,
     /// has another root. Holding the set keeps its root alive, so a later tree cannot
     /// reuse the address and match falsely.
     ins: KeySet,
+}
+
+/// Precomputed insertion plan with its exact net [`LiveState::bytes`] growth, built under
+/// a read lock before mutating [`LiveState`].
+struct PreparedInsert {
+    first: u32,
+    valid: Vec<(u64, u64)>,
+    bdata: Vec<f32>,
+    bnorms: Vec<f32>,
+    levels: Vec<u8>,
+    skipped: Vec<(u64, u64)>,
+    chosen: Vec<Vec<Vec<u32>>>,
+    updates: Vec<((u8, u32), Vec<u32>)>,
+    exact_bytes: u64,
+}
+
+/// Exact net increase in [`LiveState::bytes`] caused by applying `(valid, skipped, chosen,
+/// updates)` to `st`, assuming `valid` and `skipped` contain distinct pairs absent from
+/// `st.by_key`.
+fn exact_insert_bytes(
+    st: &LiveState,
+    first: u32,
+    dim: usize,
+    valid_len: usize,
+    skipped_len: usize,
+    chosen: &[Vec<Vec<u32>>],
+    updates: &[((u8, u32), Vec<u32>)],
+) -> u64 {
+    let mut delta: i64 = 0;
+    delta += (valid_len as i64) * ((dim as i64) * 4 + 4 + 16 + 1 + SKIPPED_ROW_BYTES as i64);
+    delta += (skipped_len as i64) * (SKIPPED_ROW_BYTES as i64);
+    for layers in chosen {
+        for links in layers {
+            delta += (links.len() as i64) * 4 + 24;
+        }
+    }
+    let base = st.base;
+    for ((l, e), list) in updates {
+        if *e < base {
+            delta += (list.len() as i64) * 4 + 32;
+            if let Some(old) = st.side.get(&(*l, *e)) {
+                delta -= (old.len() as i64) * 4 + 32;
+            }
+        } else if *e < first {
+            let i = (*e - base) as usize;
+            let old_len = st.links[i][*l as usize].len() as i64;
+            delta += (list.len() as i64 - old_len) * 4;
+        } else {
+            let j = (*e - first) as usize;
+            let old_len = chosen[j][*l as usize].len() as i64;
+            delta += (list.len() as i64 - old_len) * 4;
+        }
+    }
+    delta.max(0) as u64
 }
 
 impl Live {
@@ -109,12 +194,152 @@ impl Live {
                 dim,
                 ..Default::default()
             }),
+            insert_mu: parking_lot::Mutex::new(()),
+            catch_up_rows_scanned: AtomicU64::new(0),
+            overlay_split_rows_scanned: AtomicU64::new(0),
         }
+    }
+
+    /// Total delta rows scanned by [`catch_up`] over this layer's lifetime.
+    pub fn catch_up_rows_scanned(&self) -> u64 {
+        self.catch_up_rows_scanned.load(Ordering::Relaxed)
+    }
+
+    /// Total delta rows scanned by [`overlay_split`] over this layer's lifetime.
+    pub fn overlay_split_rows_scanned(&self) -> u64 {
+        self.overlay_split_rows_scanned.load(Ordering::Relaxed)
     }
 
     /// The layer as it stands (searches hold this while they walk the graph).
     pub fn read(&self) -> RwLockReadGuard<'_, LiveState> {
         self.state.read()
+    }
+
+    /// Compute links and reverse updates for `items` under a read lock without mutating
+    /// [`LiveState`], returning the exact byte growth of applying the batch. Caller must
+    /// hold `self.insert_mu` so graph topology stays unchanged until [`Self::apply_insert`].
+    fn prepare_insert(&self, b: &Built, items: Vec<Item>, p: &Params) -> Option<PreparedInsert> {
+        let g = b.graph.as_deref()?;
+        let st = self.state.read();
+        let metric = b.config.metric;
+        let dim = st.dim;
+        let mut skipped: Vec<(u64, u64)> = Vec::new();
+        let (mut valid, mut bdata, mut bnorms) = (Vec::new(), Vec::new(), Vec::new());
+        let mut batch_keys: FxHashSet<(u64, u64)> = FxHashSet::default();
+        for (key, v) in items {
+            if st.by_key.contains_key(&key) || !batch_keys.insert(key) {
+                continue;
+            }
+            match v {
+                Some(v) if v.len() == dim => {
+                    let n = norm(&v);
+                    if metric == Metric::Cosine && n == 0.0 {
+                        skipped.push(key);
+                    } else {
+                        valid.push(key);
+                        bdata.extend_from_slice(&v);
+                        bnorms.push(n);
+                    }
+                }
+                _ => skipped.push(key),
+            }
+        }
+        let first = st.base + st.keys.len() as u32;
+        let nb = valid.len();
+        let levels: Vec<u8> = (0..nb as u32)
+            .map(|j| hnsw::level_of(first + j, p) as u8)
+            .collect();
+        let vecs = Vectors {
+            seg: &b.segment,
+            node_rows: &b.node_rows,
+            live: &st,
+            batch: &bdata,
+            batch_norms: &bnorms,
+            first,
+            metric,
+            len: first as usize + nb,
+        };
+        let view = View {
+            graph: g,
+            live: &st,
+        };
+        let chosen = choose(&vecs, &view, &levels, first, p);
+        let updates = reverse(&vecs, &view, &chosen, first, p);
+        let exact_bytes = exact_insert_bytes(
+            &st,
+            first,
+            dim,
+            valid.len(),
+            skipped.len(),
+            &chosen,
+            &updates,
+        );
+        Some(PreparedInsert {
+            first,
+            valid,
+            bdata,
+            bnorms,
+            levels,
+            skipped,
+            chosen,
+            updates,
+            exact_bytes,
+        })
+    }
+
+    /// Apply a precomputed [`PreparedInsert`] under a write lock. Caller must hold
+    /// `self.insert_mu`.
+    fn apply_insert(&self, b: &Built, prep: PreparedInsert) -> usize {
+        let Some(g) = b.graph.as_deref() else {
+            return 0;
+        };
+        let mut w = self.state.write();
+        debug_assert_eq!(w.base + w.keys.len() as u32, prep.first);
+        let before_bytes = w.bytes();
+        let nb = prep.valid.len();
+        let top = w.entry.or(Layers::entry(g)).map(|e| e.1);
+        let mut best: Option<(u32, usize)> = None;
+        w.data.extend_from_slice(&prep.bdata);
+        w.norms.extend_from_slice(&prep.bnorms);
+        for (j, (key, links)) in prep.valid.into_iter().zip(prep.chosen).enumerate() {
+            let id = prep.first + j as u32;
+            let l = prep.levels[j] as usize;
+            w.keys.push(key);
+            w.levels.push(prep.levels[j]);
+            w.link_bytes += links.iter().map(|x| x.len() as u64 * 4 + 24).sum::<u64>();
+            w.links.push(links);
+            w.by_key.insert(key, id);
+            if top.is_none_or(|t| l > t) && best.is_none_or(|b| l > b.1) {
+                best = Some((id, l));
+            }
+        }
+        let skipped_any = !prep.skipped.is_empty();
+        for key in prep.skipped {
+            w.by_key.insert(key, SKIPPED);
+        }
+        let base = w.base;
+        for ((l, e), list) in prep.updates {
+            if e < base {
+                w.link_bytes += list.len() as u64 * 4 + 32;
+                if let Some(old) = w.side.insert((l, e), list) {
+                    w.link_bytes -= old.len() as u64 * 4 + 32;
+                }
+            } else {
+                let i = (e - base) as usize;
+                let old = std::mem::replace(&mut w.links[i][l as usize], list);
+                let new = w.links[i][l as usize].len() as u64;
+                w.link_bytes = w.link_bytes + new * 4 - old.len() as u64 * 4;
+            }
+        }
+        if best.is_some() {
+            w.entry = best;
+        }
+        if nb > 0 || skipped_any {
+            w.budget_blocked_bytes = None;
+            w.revision = w.revision.wrapping_add(1);
+        }
+        debug_assert_eq!(w.bytes(), before_bytes.saturating_add(prep.exact_bytes));
+        nb
     }
 
     /// Insert `items`, (subject, object) pairs and their vectors (`None`: not a vector),
@@ -188,6 +413,7 @@ impl Live {
                 best = Some((id, l));
             }
         }
+        let skipped_any = !skipped.is_empty();
         for key in skipped {
             w.by_key.insert(key, SKIPPED);
         }
@@ -208,6 +434,10 @@ impl Live {
         if best.is_some() {
             w.entry = best;
         }
+        if nb > 0 || skipped_any {
+            w.budget_blocked_bytes = None;
+            w.revision = w.revision.wrapping_add(1);
+        }
         nb
     }
 }
@@ -216,6 +446,12 @@ impl LiveState {
     /// Live nodes.
     pub fn nodes(&self) -> usize {
         self.keys.len()
+    }
+
+    /// Monotonic revision of this live layer (increments on every node insert, skipped
+    /// pair, or watermark update).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// The node of pair (s, o), if it is one.
@@ -243,6 +479,41 @@ impl LiveState {
                 && c.rows == rows
                 && c.ins.same(&snap.delta.ins[Perm::Pso.index()])
         })
+    }
+
+    /// When the layer has already caught up with `snap`'s exact delta `KeySet`, return
+    /// the cached count of indexed rows under the predicate in O(1) without scanning.
+    pub(crate) fn caught_up_indexed(&self, snap: &Snapshot, rows: u64) -> Option<u64> {
+        self.caught.as_ref().and_then(|c| {
+            (c.commit == snap.commit
+                && c.rows == rows
+                && c.ins.same(&snap.delta.ins[Perm::Pso.index()]))
+            .then_some(c.indexed)
+        })
+    }
+
+    /// When the layer has caught up with `snap`'s exact delta `KeySet` AND `graph` accepts
+    /// every indexed live-node row's graph (or `indexed == 0`), return the exact count of
+    /// covered rows in scope without walking the delta. Returns `None` if a graph filter
+    /// excludes some inserted graphs (so the caller should count accepted rows directly).
+    pub(crate) fn caught_up_for_graph(
+        &self,
+        snap: &Snapshot,
+        rows: u64,
+        graph: &dyn Fn(u64) -> bool,
+    ) -> Option<u64> {
+        let c = self.caught.as_ref()?;
+        if c.commit != snap.commit
+            || c.rows != rows
+            || !c.ins.same(&snap.delta.ins[Perm::Pso.index()])
+        {
+            return None;
+        }
+        if c.indexed == 0 {
+            return Some(0);
+        }
+        let gs = c.graphs.as_ref()?;
+        gs.iter().all(|&g| graph(g)).then_some(c.indexed)
     }
 
     /// The first live node's number (the frozen graph's node count).
@@ -537,88 +808,545 @@ pub(crate) fn pred_in(b: &Built, snap: &Snapshot) -> Option<u64> {
         .or_else(|| snap.lookup_iri(&b.config.predicate).map(|i| i.0))
 }
 
-/// Insert the rows of `snap`'s delta that `b`'s graph lacks, in batches, until none is
-/// left, `cancel` says stop, or the next batch would pass the vector memory budget, which
-/// the layer counts against. Returns the nodes added.
-pub(crate) fn catch_up(snap: &Snapshot, b: &Built, cancel: &dyn Fn() -> bool) -> usize {
-    let (Some(_), Some(pred), Some(p)) = (b.graph.as_ref(), pred_in(b, snap), params_of(b)) else {
-        return 0;
-    };
-    let gv = &snap.generation.vectors;
-    let pi = Perm::Pso.index();
-    let (lo, hi) = ([pred, 0, 0, 0], [pred, u64::MAX, u64::MAX, u64::MAX]);
-    let mut total = 0;
-    loop {
-        if cancel() {
-            return total;
-        }
-        let keys: Vec<(u64, u64)> = {
-            let st = b.live.read();
-            let mut seen: FxHashSet<(u64, u64)> = FxHashSet::default();
-            let mut out = Vec::new();
-            for k in snap.delta.ins[pi].range(lo..=hi) {
-                let key = (k[1], k[2]);
-                if !st.seen(key.0, key.1) && seen.insert(key) {
-                    out.push(key);
-                    if out.len() >= BATCH {
-                        break;
-                    }
-                }
-            }
-            out
-        };
-        if keys.is_empty() {
-            let rows = snap.delta.ins[pi].count_between(&lo, &hi) as u64;
-            let mut st = b.live.state.write();
-            if st.caught.as_ref().is_none_or(|c| c.commit <= snap.commit) {
-                st.caught = Some(Caught {
-                    commit: snap.commit,
-                    rows,
-                    ins: snap.delta.ins[pi].clone(),
-                });
-            }
-            return total;
-        }
-        // the rows that become nodes, as many as fit in the budget; the others stay
-        // unseen for a later pass
-        let dim = b.segment.dim;
-        let per_row = row_bytes(b, &p);
-        let room = super::budget().saturating_sub(gv.used_bytes());
-        let mut fit = room / per_row.max(1);
-        let mut items: Vec<Item> = Vec::with_capacity(keys.len());
-        let mut left = false;
-        for key in keys {
-            let v = gv.overlay_vector(snap, key.1);
-            if v.as_ref().is_some_and(|v| v.len() == dim) {
-                if fit == 0 {
-                    left = true;
-                    continue;
-                }
-                fit -= 1;
-            }
-            items.push((key, v));
-        }
-        if !items.is_empty() {
-            total += b.live.insert(b, items, &p);
-        }
-        if left {
-            return total;
+fn record_caught_graph(graphs: &mut Option<Vec<u64>>, gid: u64) {
+    if let Some(gs) = graphs.as_mut()
+        && let Err(pos) = gs.binary_search(&gid)
+    {
+        if gs.len() < MAX_CAUGHT_GRAPHS {
+            gs.insert(pos, gid);
+        } else {
+            *graphs = None;
         }
     }
 }
 
-/// Whether `b`'s live layer cannot take another node within the vector memory budget as
-/// it stands now, so catch-up leaves the rows it lacks pending. Computed on each call,
-/// so it turns false as soon as the budget is raised or other indexes shrink.
-pub(crate) fn at_budget(snap: &Snapshot, b: &Built) -> bool {
-    params_of(b)
-        .is_some_and(|p| snap.generation.vectors.used_bytes() + row_bytes(b, &p) > super::budget())
+/// Fixed `by_key` entry byte cost retained for each skipped `(subject, object)` pair
+/// (non-vector literal, wrong dimension, or cosine zero-norm vector).
+const SKIPPED_ROW_BYTES: u64 = 24;
+
+fn is_scorable_vector(v: Option<&Arc<[f32]>>, dim: usize, metric: Metric) -> bool {
+    v.is_some_and(|v| v.len() == dim && !(metric == Metric::Cosine && norm(v) == 0.0))
 }
 
-/// An upper bound of the bytes one node adds to `b`'s live layer: its vector, norm,
-/// key, level and map entry, and a full list of links on layer 0.
-fn row_bytes(b: &Built, p: &Params) -> u64 {
-    b.segment.dim as u64 * 4 + 4 + 16 + 1 + 24 + (2 * p.m as u64 + 1) * 4
+fn frozen_on_layer(g: &Graph, layer: usize) -> usize {
+    if layer == 0 {
+        g.nodes
+    } else {
+        g.upper.get(layer - 1).map_or(0, |(ns, _)| ns.len())
+    }
+}
+
+/// Lower bound on bytes added by one valid node at `level` (even with zero links).
+fn node_min_bytes(dim: usize, level: usize) -> u64 {
+    (dim as u64)
+        .saturating_mul(4)
+        .saturating_add(4 + 16 + 1 + SKIPPED_ROW_BYTES)
+        .saturating_add(((level as u64) + 1).saturating_mul(24))
+}
+
+/// Exact worst-case bytes added to `b`'s live layer by one valid node inserted at HNSW
+/// `level`, accounting for its vector, norm, key, level byte, `by_key` entry, full
+/// outgoing link lists on layers `0..=level`, and worst-case reverse-link updates
+/// (including new replacement lists in `side` for frozen target nodes).
+fn node_max_bytes(g: &Graph, dim: usize, p: &Params, level: usize) -> u64 {
+    let mut bytes = (dim as u64)
+        .saturating_mul(4)
+        .saturating_add(4 + 16 + 1 + SKIPPED_ROW_BYTES);
+    for layer in 0..=level {
+        let cap = p.cap(layer);
+        let outgoing = (cap as u64).saturating_mul(4).saturating_add(24);
+        let rev_frozen = cap.min(frozen_on_layer(g, layer)) as u64;
+        let rev_live = (cap as u64).saturating_sub(rev_frozen);
+        let side_entry = (cap as u64).saturating_mul(4).saturating_add(32);
+        let reverse = rev_frozen
+            .saturating_mul(side_entry)
+            .saturating_add(rev_live.saturating_mul(4));
+        bytes = bytes.saturating_add(outgoing).saturating_add(reverse);
+    }
+    bytes
+}
+
+/// Insert `keys` into `b`'s live layer within the vector memory budget, coordinating
+/// cache eviction and growth reservation atomically with concurrent result-cache commits.
+/// Reserves both the retained `by_key` bytes of skipped pairs and the worst-case link
+/// growth (including frozen-node replacement lists in `side`) of valid nodes before
+/// mutating `b.live`, and falls back to exact precomputed single-node admission at the
+/// tight budget boundary so no valid headroom is wasted while never overshooting `budget`.
+/// Returns `(nodes_added, budget_exhausted)`.
+fn insert_batch_budgeted(
+    snap: &Snapshot,
+    b: &Built,
+    p: &Params,
+    keys: Vec<(u64, u64)>,
+    budget: u64,
+) -> (usize, bool) {
+    let Some(g) = b.graph.as_deref() else {
+        return (0, false);
+    };
+    let _insert_guard = b.live.insert_mu.lock();
+    let gv = &snap.generation.vectors;
+    let dim = b.segment.dim;
+    let metric = b.config.metric;
+
+    // Filter already-seen and duplicate pairs up front so the sequence of `first + j`
+    // node IDs computed for reservation matches `Live::insert` exactly.
+    let mut remaining: Vec<Item> = {
+        let st = b.live.read();
+        let mut batch_keys: FxHashSet<(u64, u64)> = FxHashSet::default();
+        keys.into_iter()
+            .filter(|key| !st.by_key.contains_key(key) && batch_keys.insert(*key))
+            .map(|key| (key, gv.overlay_vector(snap, key.1)))
+            .collect()
+    };
+
+    let mut total_added = 0usize;
+    while !remaining.is_empty() {
+        let first = {
+            let st = b.live.read();
+            st.base + st.keys.len() as u32
+        };
+        let mut need = 0u64;
+        let mut valid_idx = 0u32;
+        for (_, v) in &remaining {
+            if is_scorable_vector(v.as_ref(), dim, metric) {
+                let level = hnsw::level_of(first + valid_idx, p);
+                need = need.saturating_add(node_max_bytes(g, dim, p, level));
+                valid_idx += 1;
+            } else {
+                need = need.saturating_add(SKIPPED_ROW_BYTES);
+            }
+        }
+
+        let mut items: Vec<Item> = Vec::with_capacity(remaining.len());
+        let mut deferred: Vec<Item> = Vec::new();
+        let batch = std::mem::take(&mut remaining);
+        let mut last_room = 0u64;
+        let reservation = gv.reserve_live_growth(budget, need, |room| {
+            last_room = room;
+            let mut used_room = 0u64;
+            let mut taken_valid = 0u32;
+            let mut stopped = false;
+            for (key, v) in batch {
+                if stopped {
+                    deferred.push((key, v));
+                    continue;
+                }
+                let scorable = is_scorable_vector(v.as_ref(), dim, metric);
+                let cost = if scorable {
+                    let level = hnsw::level_of(first + taken_valid, p);
+                    node_max_bytes(g, dim, p, level)
+                } else {
+                    SKIPPED_ROW_BYTES
+                };
+                if used_room.saturating_add(cost) > room {
+                    stopped = true;
+                    deferred.push((key, v));
+                    continue;
+                }
+                if scorable {
+                    taken_valid += 1;
+                }
+                used_room = used_room.saturating_add(cost);
+                items.push((key, v));
+            }
+            used_room
+        });
+
+        let took_any = !items.is_empty();
+        let added = if took_any {
+            b.live.insert(b, items, p)
+        } else {
+            0
+        };
+        reservation.finish(budget);
+        total_added += added;
+
+        if deferred.is_empty() {
+            return (total_added, false);
+        }
+        if took_any {
+            // Worst-case reservation slack released by `finish` may let more deferred items
+            // fit within `budget`; continue until all fit or the next item cannot fit.
+            remaining = deferred;
+            continue;
+        }
+
+        // Tight budget boundary: the next item did not fit under its worst-case upper
+        // bound. For a skipped pair, `SKIPPED_ROW_BYTES` is already exact; for a valid
+        // vector, compute its exact link + frozen-`side` byte cost before mutating
+        // `LiveState` and admit it iff that exact cost fits under `budget_mu`.
+        let next_item = deferred.remove(0);
+        if !is_scorable_vector(next_item.1.as_ref(), dim, metric) {
+            b.live.state.write().budget_blocked_bytes = Some(SKIPPED_ROW_BYTES);
+            return (total_added, true);
+        }
+        let next_level = hnsw::level_of(first, p);
+        let min_cost = node_min_bytes(dim, next_level);
+        if last_room < min_cost {
+            b.live.state.write().budget_blocked_bytes = Some(min_cost);
+            return (total_added, true);
+        }
+        let Some(prep) = b.live.prepare_insert(b, vec![next_item], p) else {
+            return (total_added, false);
+        };
+        let exact = prep.exact_bytes;
+        let mut admitted = false;
+        let exact_res = gv.reserve_live_growth(budget, exact, |room| {
+            if exact <= room {
+                admitted = true;
+                exact
+            } else {
+                0
+            }
+        });
+        if admitted {
+            total_added += b.live.apply_insert(b, prep);
+            exact_res.finish(budget);
+            remaining = deferred;
+            continue;
+        }
+        exact_res.finish(budget);
+        b.live.state.write().budget_blocked_bytes = Some(exact);
+        return (total_added, true);
+    }
+    (total_added, false)
+}
+
+/// Flush one bounded chunk of `(key, is_added)` diff entries from `symmetric_difference`.
+/// Returns `(nodes_added, aborted)` where `aborted` means cancellation or budget refusal.
+#[allow(clippy::too_many_arguments)]
+fn flush_diff_chunk(
+    snap: &Snapshot,
+    b: &Built,
+    p: &Params,
+    chunk: &mut Vec<([u64; 4], bool)>,
+    indexed: &mut u64,
+    graphs: &mut Option<Vec<u64>>,
+    cancel: &dyn Fn() -> bool,
+    budget: u64,
+) -> (usize, bool) {
+    if chunk.is_empty() {
+        return (0, false);
+    }
+    let mut new_pairs: Vec<(u64, u64)> = Vec::new();
+    let mut pending_added: Vec<(u64, u64, u64)> = Vec::new();
+    let mut saw_removal = false;
+    {
+        let st = b.live.read();
+        let mut batch_seen: FxHashSet<(u64, u64)> = FxHashSet::default();
+        for &(k, is_added) in chunk.iter() {
+            let pair = (k[1], k[2]);
+            if is_added {
+                if st.seen(pair.0, pair.1) {
+                    if st.node_of(pair.0, pair.1).is_some() {
+                        *indexed = indexed.saturating_add(1);
+                        record_caught_graph(graphs, k[3]);
+                    }
+                } else {
+                    pending_added.push((pair.0, pair.1, k[3]));
+                    if batch_seen.insert(pair) {
+                        new_pairs.push(pair);
+                    }
+                }
+            } else if st.node_of(pair.0, pair.1).is_some() {
+                *indexed = indexed.saturating_sub(1);
+                saw_removal = true;
+            }
+        }
+    }
+    chunk.clear();
+    if saw_removal && graphs.as_ref().is_some_and(|g| g.len() > 1) {
+        *graphs = None;
+    }
+
+    let mut total = 0usize;
+    for sub in new_pairs.chunks(BATCH) {
+        if cancel() {
+            return (total, true);
+        }
+        let (added, left) = insert_batch_budgeted(snap, b, p, sub.to_vec(), budget);
+        total += added;
+        if left {
+            return (total, true);
+        }
+    }
+    if cancel() {
+        return (total, true);
+    }
+    if !pending_added.is_empty() {
+        let st = b.live.read();
+        for (i, (s, o, g)) in pending_added.into_iter().enumerate() {
+            if i & 255 == 255 && cancel() {
+                return (total, true);
+            }
+            if st.node_of(s, o).is_some() {
+                *indexed = indexed.saturating_add(1);
+                record_caught_graph(graphs, g);
+            }
+        }
+    }
+    if cancel() {
+        return (total, true);
+    }
+    if *indexed == 0 {
+        *graphs = Some(Vec::new());
+    }
+    (total, false)
+}
+
+/// Insert the rows of `snap`'s delta that `b`'s graph lacks, in batches, until none is
+/// left, `cancel` says stop, or the next batch would pass the vector memory budget, which
+/// the layer counts against. Returns the nodes added.
+///
+/// Incremental catch-up bounds both scan work and peak scratch memory:
+/// 1. When a prior caught-up watermark (`Caught::ins`) exists,
+///    [`KeySet::symmetric_difference_range_cancellable`] seeks directly to the predicate
+///    range with O(tree height) leaf cursors, skips shared leaves while polling `cancel`,
+///    and streams target-predicate changes in bounded chunks of at most [`SCAN_BATCH`] rows.
+/// 2. On an initial cold pass (no watermark yet), a forward `Bound<[u64; 4]>` cursor
+///    advances in chunks of at most [`SCAN_BATCH`] rows and [`BATCH`] unseen pairs, polling
+///    cancellation during scanning, counting, and before watermark publication.
+pub(crate) fn catch_up(snap: &Snapshot, b: &Built, cancel: &dyn Fn() -> bool) -> usize {
+    catch_up_with_budget(snap, b, cancel, super::budget())
+}
+
+pub(crate) fn catch_up_with_budget(
+    snap: &Snapshot,
+    b: &Built,
+    cancel: &dyn Fn() -> bool,
+    budget: u64,
+) -> usize {
+    let (Some(_), Some(pred), Some(p)) = (b.graph.as_ref(), pred_in(b, snap), params_of(b)) else {
+        return 0;
+    };
+    let pi = Perm::Pso.index();
+    let ins_set = &snap.delta.ins[pi];
+    let (lo, hi) = ([pred, 0, 0, 0], [pred, u64::MAX, u64::MAX, u64::MAX]);
+
+    let prev_caught = b.live.read().caught.clone();
+
+    // Fast path 1: identical delta KeySet as the last caught-up pass -> zero rows scanned.
+    if let Some(ref prev) = prev_caught
+        && prev.ins.same(ins_set)
+    {
+        if prev.commit < snap.commit {
+            if cancel() {
+                return 0;
+            }
+            let mut st = b.live.state.write();
+            if st.caught.as_ref().is_none_or(|c| c.commit <= snap.commit) {
+                st.caught = Some(Caught {
+                    commit: snap.commit,
+                    rows: prev.rows,
+                    indexed: prev.indexed,
+                    graphs: prev.graphs.clone(),
+                    ins: ins_set.clone(),
+                });
+                st.budget_blocked_bytes = None;
+                st.revision = st.revision.wrapping_add(1);
+            }
+        }
+        return 0;
+    }
+
+    // Fast path 2: streaming incremental diff against the previous caught-up watermark
+    // using bounded O(height) leaf cursors scoped directly to `[lo, hi]`.
+    if let Some(prev) = prev_caught {
+        if cancel() {
+            return 0;
+        }
+        let mut pred_scanned = 0u64;
+        let mut total_added = 0usize;
+        let mut indexed = prev.indexed;
+        let mut graphs = prev.graphs.clone();
+        let mut chunk: Vec<([u64; 4], bool)> = Vec::new();
+        let mut aborted = false;
+
+        let completed =
+            ins_set.symmetric_difference_range_cancellable(&prev.ins, &lo, &hi, cancel, |k| {
+                pred_scanned += 1;
+                chunk.push((*k, ins_set.contains(k)));
+                if chunk.len() >= SCAN_BATCH {
+                    let (added, stop) = flush_diff_chunk(
+                        snap,
+                        b,
+                        &p,
+                        &mut chunk,
+                        &mut indexed,
+                        &mut graphs,
+                        cancel,
+                        budget,
+                    );
+                    total_added += added;
+                    if stop {
+                        aborted = true;
+                        return false;
+                    }
+                }
+                true
+            });
+
+        b.live
+            .catch_up_rows_scanned
+            .fetch_add(pred_scanned, Ordering::Relaxed);
+        if !completed || aborted || cancel() {
+            return total_added;
+        }
+        if !chunk.is_empty() {
+            let (added, stop) = flush_diff_chunk(
+                snap,
+                b,
+                &p,
+                &mut chunk,
+                &mut indexed,
+                &mut graphs,
+                cancel,
+                budget,
+            );
+            total_added += added;
+            if stop || cancel() {
+                return total_added;
+            }
+        }
+        let rows = ins_set.count_between(&lo, &hi) as u64;
+        if cancel() {
+            return total_added;
+        }
+        let mut st = b.live.state.write();
+        if st.caught.as_ref().is_none_or(|c| c.commit <= snap.commit) {
+            st.caught = Some(Caught {
+                commit: snap.commit,
+                rows,
+                indexed,
+                graphs,
+                ins: ins_set.clone(),
+            });
+            st.budget_blocked_bytes = None;
+            st.revision = st.revision.wrapping_add(1);
+        }
+        return total_added;
+    }
+
+    // Cold pass (no prior caught-up watermark): advance a forward cursor in bounded chunks
+    // of at most `SCAN_BATCH` rows and `BATCH` unseen pairs, polling cancellation mid-scan.
+    let mut total = 0usize;
+    let mut indexed_total = 0u64;
+    let mut graphs: Option<Vec<u64>> = Some(Vec::new());
+    let mut cursor: Bound<[u64; 4]> = Bound::Included(lo);
+    loop {
+        if cancel() {
+            return total;
+        }
+        let mut scanned = 0usize;
+        let mut last_key: Option<[u64; 4]> = None;
+        let mut unseen_rows: Vec<(u64, u64, u64)> = Vec::new();
+        let mut cancelled = false;
+        let keys: Vec<(u64, u64)> = {
+            let st = b.live.read();
+            let mut seen: FxHashSet<(u64, u64)> = FxHashSet::default();
+            let mut out = Vec::new();
+            for k in ins_set.range((cursor, Bound::Included(hi))) {
+                if scanned & 255 == 255 && cancel() {
+                    cancelled = true;
+                    break;
+                }
+                scanned += 1;
+                last_key = Some(*k);
+                let key = (k[1], k[2]);
+                if st.seen(key.0, key.1) {
+                    if st.node_of(key.0, key.1).is_some() {
+                        indexed_total += 1;
+                        record_caught_graph(&mut graphs, k[3]);
+                    }
+                } else {
+                    unseen_rows.push((key.0, key.1, k[3]));
+                    if seen.insert(key) {
+                        out.push(key);
+                    }
+                }
+                if out.len() >= BATCH || scanned >= SCAN_BATCH {
+                    break;
+                }
+            }
+            out
+        };
+        b.live
+            .catch_up_rows_scanned
+            .fetch_add(scanned as u64, Ordering::Relaxed);
+        if cancelled || cancel() {
+            return total;
+        }
+
+        let hit_cap = keys.len() >= BATCH || scanned >= SCAN_BATCH;
+        if !keys.is_empty() {
+            let (added, left) = insert_batch_budgeted(snap, b, &p, keys, budget);
+            total += added;
+            if left {
+                return total;
+            }
+        }
+        if cancel() {
+            return total;
+        }
+        if !unseen_rows.is_empty() {
+            let st = b.live.read();
+            for (i, (s, o, g)) in unseen_rows.into_iter().enumerate() {
+                if i & 255 == 255 && cancel() {
+                    return total;
+                }
+                if st.node_of(s, o).is_some() {
+                    indexed_total += 1;
+                    record_caught_graph(&mut graphs, g);
+                }
+            }
+        }
+        if cancel() {
+            return total;
+        }
+        if hit_cap && let Some(lk) = last_key {
+            cursor = Bound::Excluded(lk);
+            continue;
+        }
+        let rows = ins_set.count_between(&lo, &hi) as u64;
+        if cancel() {
+            return total;
+        }
+        let mut st = b.live.state.write();
+        if st.caught.as_ref().is_none_or(|c| c.commit <= snap.commit) {
+            st.caught = Some(Caught {
+                commit: snap.commit,
+                rows,
+                indexed: indexed_total,
+                graphs,
+                ins: ins_set.clone(),
+            });
+            st.budget_blocked_bytes = None;
+            st.revision = st.revision.wrapping_add(1);
+        }
+        return total;
+    }
+}
+
+/// Whether `b`'s live layer cannot take another node within the vector memory budget as
+/// it stands now, so catch-up leaves the rows it lacks pending. Computed on each call
+/// (ignoring evictable result-cache entries), so it turns false as soon as the budget is
+/// raised or other indexes shrink.
+pub(crate) fn at_budget(snap: &Snapshot, b: &Built) -> bool {
+    let (Some(_), Some(p)) = (b.graph.as_deref(), params_of(b)) else {
+        return false;
+    };
+    let next_cost = {
+        let st = b.live.read();
+        st.budget_blocked_bytes.unwrap_or_else(|| {
+            let next_id = st.base + st.keys.len() as u32;
+            node_min_bytes(b.segment.dim, hnsw::level_of(next_id, &p))
+        })
+    };
+    snap.generation
+        .vectors
+        .index_used_bytes()
+        .saturating_add(next_cost)
+        > super::budget()
 }
 
 /// The rows of `snap`'s delta under `b`'s predicate that its graph holds, and those
@@ -627,11 +1355,20 @@ pub(crate) fn overlay_split(snap: &Snapshot, b: &Built) -> (u64, u64) {
     let (Some(_), Some(pred)) = (b.graph.as_ref(), pred_in(b, snap)) else {
         return (0, 0);
     };
-    let gv = &snap.generation.vectors;
-    let st = b.live.read();
     let pi = Perm::Pso.index();
-    let (mut indexed, mut pending) = (0, 0);
-    for k in snap.delta.ins[pi].range([pred, 0, 0, 0]..=[pred, u64::MAX, u64::MAX, u64::MAX]) {
+    let (lo, hi) = ([pred, 0, 0, 0], [pred, u64::MAX, u64::MAX, u64::MAX]);
+    let rows = snap.delta.ins[pi].count_between(&lo, &hi) as u64;
+    if rows == 0 {
+        return (0, 0);
+    }
+    let st = b.live.read();
+    if let Some(indexed) = st.caught_up_indexed(snap, rows) {
+        return (indexed, 0);
+    }
+    let gv = &snap.generation.vectors;
+    let (mut indexed, mut pending, mut scanned) = (0u64, 0u64, 0u64);
+    for k in snap.delta.ins[pi].range(lo..=hi) {
+        scanned += 1;
         if st.node_of(k[1], k[2]).is_some() {
             indexed += 1;
         } else if !st.seen(k[1], k[2])
@@ -642,5 +1379,517 @@ pub(crate) fn overlay_split(snap: &Snapshot, b: &Built) -> (u64, u64) {
             pending += 1;
         }
     }
+    b.live
+        .overlay_split_rows_scanned
+        .fetch_add(scanned, Ordering::Relaxed);
     (indexed, pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::Source;
+    use crate::store::{Store, StoreOptions};
+    use crate::vector::{HnswConfig, VectorIndexConfig};
+    use oxrdfio::RdfFormat;
+
+    #[test]
+    fn incremental_catch_up_scans_only_new_rows_and_skips_caught_up_overlay_walk() {
+        let store = Store::in_memory(StoreOptions::default());
+        store.sequential_vector_builds(true);
+        store.pause_vector_catch_up(true);
+
+        // Load base vectors and build index.
+        let mut base = String::new();
+        for i in 0..64usize {
+            let v = [1.0, (i as f32) * 0.01, 0.2, 0.3];
+            base.push_str(&format!(
+                "<urn:b:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                base.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let cfg = VectorIndexConfig {
+            hnsw: Some(HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 32,
+            }),
+            exact_threshold: 0,
+            ..VectorIndexConfig::new("urn:emb", 4)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+
+        // Commit 1: insert 1,200 new vectors (> 2 * BATCH = 1024) into the delta.
+        let mut c1 = String::new();
+        for i in 0..1_200usize {
+            let v = [(i as f32 * 0.03).cos(), (i as f32 * 0.03).sin(), 0.5, 0.1];
+            c1.push_str(&format!(
+                "<urn:d1:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                c1.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+
+        let snap1 = store.snapshot();
+        let built = snap1.generation.vectors.built("emb").unwrap();
+        let added1 = catch_up(&snap1, &built, &|| false);
+        assert_eq!(added1, 1_200);
+        // Forward cursor scans each row exactly once (1,200), NOT 512 + 1024 + 1200 = 2,736!
+        assert_eq!(
+            built.live.catch_up_rows_scanned(),
+            1_200,
+            "cold cursor catch-up must scan each delta row once"
+        );
+
+        // Once caught up, overlay_split answers in O(log N) with zero rows scanned.
+        assert_eq!(overlay_split(&snap1, &built), (1_200, 0));
+        assert_eq!(built.live.overlay_split_rows_scanned(), 0);
+
+        // Repeat catch_up on the exact same snapshot: 0 additional rows scanned.
+        assert_eq!(catch_up(&snap1, &built, &|| false), 0);
+        assert_eq!(built.live.catch_up_rows_scanned(), 1_200);
+
+        // Commit 2: add just 25 new vectors on top of the 1,200 existing delta vectors.
+        let mut c2 = String::new();
+        for i in 0..25usize {
+            let v = [(i as f32 * 0.11).cos(), (i as f32 * 0.11).sin(), 0.8, 0.2];
+            c2.push_str(&format!(
+                "<urn:d2:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                c2.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+
+        let snap2 = store.snapshot();
+        let before_scan = built.live.catch_up_rows_scanned();
+        let added2 = catch_up(&snap2, &built, &|| false);
+        let delta_scanned = built.live.catch_up_rows_scanned() - before_scan;
+        assert_eq!(added2, 25);
+        assert_eq!(
+            delta_scanned, 25,
+            "incremental watermark diff must inspect only the 25 newly added keys, not rescan all 1,225"
+        );
+        assert_eq!(overlay_split(&snap2, &built), (1_225, 0));
+        assert_eq!(built.live.overlay_split_rows_scanned(), 0);
+    }
+
+    #[test]
+    fn incremental_catch_up_handles_deletes_multi_graph_churn_and_cancel_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        let store = Store::in_memory(StoreOptions::default());
+        store.sequential_vector_builds(true);
+        store.pause_vector_catch_up(true);
+
+        // Base vectors and HNSW index.
+        let mut base = String::new();
+        for i in 0..48usize {
+            let v = [1.0, (i as f32) * 0.02, 0.3, 0.4];
+            base.push_str(&format!(
+                "<urn:base:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                base.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let cfg = VectorIndexConfig {
+            hnsw: Some(HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 32,
+            }),
+            exact_threshold: 0,
+            ..VectorIndexConfig::new("urn:emb", 4)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+
+        // 1) Insert 200 delta vectors in <urn:g:0> and catch up.
+        let mut ins1 = String::new();
+        for i in 0..200usize {
+            let v = [(i as f32 * 0.05).cos(), (i as f32 * 0.05).sin(), 0.5, 0.1];
+            ins1.push_str(&format!(
+                "<urn:del:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:0> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                ins1.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let snap1 = store.snapshot();
+        let built = snap1.generation.vectors.built("emb").unwrap();
+        assert_eq!(catch_up(&snap1, &built, &|| false), 200);
+        assert_eq!(overlay_split(&snap1, &built), (200, 0));
+        assert_eq!(built.live.overlay_split_rows_scanned(), 0);
+
+        // 2) Delete 50 of those delta quads -> incremental diff must decrement `indexed`
+        // cleanly and still serve O(log N) overlay_split with 0 scanned rows.
+        let mut del_q = String::from("DELETE DATA { GRAPH <urn:g:0> {\n");
+        for i in 0..50usize {
+            let v = [(i as f32 * 0.05).cos(), (i as f32 * 0.05).sin(), 0.5, 0.1];
+            del_q.push_str(&format!(
+                "  <urn:del:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        del_q.push_str("} }");
+        crate::sparql::update::update(&store, &del_q, &crate::sparql::QueryOptions::default())
+            .unwrap();
+        let snap2 = store.snapshot();
+        assert_eq!(catch_up(&snap2, &built, &|| false), 0);
+        assert_eq!(overlay_split(&snap2, &built), (150, 0));
+        assert_eq!(built.live.overlay_split_rows_scanned(), 0);
+
+        // 3) Insert the SAME (s, o) pair across 80 distinct graphs (> MAX_CAUGHT_GRAPHS=64).
+        let shared_v = [0.25, 0.5, 0.75, 0.1];
+        let mut mg = String::new();
+        for g in 0..80usize {
+            mg.push_str(&format!(
+                "<urn:multi:one> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:mg:{g:03}> .\n",
+                crate::vector::canonical(&shared_v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(mg.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        let snap3 = store.snapshot();
+        assert_eq!(catch_up(&snap3, &built, &|| false), 1);
+        assert_eq!(overlay_split(&snap3, &built), (230, 0));
+        assert_eq!(built.live.overlay_split_rows_scanned(), 0);
+
+        // 4) Unrelated-predicate churn (600 triples on <urn:aaa_other>): range-scoped
+        // leaf cursor seeks directly to <urn:emb> without scanning unrelated predicates.
+        let mut other = String::new();
+        for i in 0..600usize {
+            other.push_str(&format!("<urn:o:{i:04}> <urn:aaa_other> \"val-{i}\" .\n"));
+        }
+        store
+            .load(&[Source::from_bytes(
+                other.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap4 = store.snapshot();
+        let scan_before_other = built.live.catch_up_rows_scanned();
+        assert_eq!(catch_up(&snap4, &built, &|| false), 0);
+        assert_eq!(
+            built.live.catch_up_rows_scanned() - scan_before_other,
+            0,
+            "unrelated-predicate churn must scan 0 target rows"
+        );
+        assert_eq!(overlay_split(&snap4, &built), (230, 0));
+
+        // 5) Large multi-chunk diff (> SCAN_BATCH = 4096 rows): cancel mid-chunk, verify
+        // partial progress does not corrupt watermark, and retry finishes with exact counts.
+        let mut big = String::new();
+        for i in 0..5_000usize {
+            let v = [
+                (i as f32 * 0.013).cos(),
+                (i as f32 * 0.013).sin(),
+                (i as f32 * 0.007).cos(),
+                0.2,
+            ];
+            big.push_str(&format!(
+                "<urn:big:{i:05}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:0> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                big.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let snap5 = store.snapshot();
+        let big_polls = AtomicUsize::new(0);
+        let cancel_mid_big = || big_polls.fetch_add(1, Ordering::Relaxed) >= 10;
+        let partial = catch_up(&snap5, &built, &cancel_mid_big);
+        assert!(
+            partial < 5_000,
+            "mid-stream cancel must stop before indexing all 5,000 rows (got {partial})"
+        );
+        // Watermark must still be at snap4, not snap5, so retry indexes the remainder.
+        let rest = catch_up(&snap5, &built, &|| false);
+        assert_eq!(partial + rest, 5_000);
+        assert_eq!(overlay_split(&snap5, &built), (5_230, 0));
+        assert_eq!(built.live.overlay_split_rows_scanned(), 0);
+
+        // 6) Cancellation during a shared-leaf run BEFORE any changed key is yielded:
+        //    5,230 rows span > 80 leaves under `<urn:emb>`. Insert 1 trailing vector so
+        //    all leading leaves are shared; cancel trips on the 3rd poll (inside the
+        //    shared-leaf skip loop) before the single new key is ever delivered!
+        let tail_nq = format!(
+            "<urn:tail:one> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:0> .\n",
+            crate::vector::canonical(&[0.9, 0.1, 0.2, 0.3])
+        );
+        store
+            .load(&[Source::from_bytes(
+                tail_nq.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let snap6 = store.snapshot();
+        let shared_polls = AtomicUsize::new(0);
+        let before_shared_scan = built.live.catch_up_rows_scanned();
+        let added_shared = catch_up(&snap6, &built, &|| {
+            shared_polls.fetch_add(1, Ordering::Relaxed) >= 2
+        });
+        assert_eq!(
+            added_shared, 0,
+            "cancellation inside shared-leaf run must abort before indexing trailing key"
+        );
+        assert_eq!(
+            built.live.catch_up_rows_scanned() - before_shared_scan,
+            0,
+            "must cancel during shared-leaf skip before yielding any changed key"
+        );
+        assert!(shared_polls.load(Ordering::Relaxed) >= 2);
+        // Watermark stayed at snap5; retry indexes the 1 trailing key and catches up.
+        assert_eq!(catch_up(&snap6, &built, &|| false), 1);
+        assert_eq!(overlay_split(&snap6, &built), (5_231, 0));
+        assert_eq!(built.live.overlay_split_rows_scanned(), 0);
+
+        // 7) Cold pass final short-batch cancellation BEFORE watermark publication:
+        //    build a fresh store with 16 delta rows (< BATCH), trip cancel right after
+        //    batch insertion (before publishing `st.caught`), and verify `st.caught`
+        //    stays `None` until retry succeeds.
+        let store2 = Store::in_memory(StoreOptions::default());
+        store2.sequential_vector_builds(true);
+        store2.pause_vector_catch_up(true);
+        let mut base2 = String::new();
+        for i in 0..16usize {
+            base2.push_str(&format!(
+                "<urn:c2b:{i:02}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&[1.0, i as f32 * 0.1, 0.2, 0.3])
+            ));
+        }
+        store2
+            .load(&[Source::from_bytes(
+                base2.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store2.compact().unwrap();
+        store2
+            .create_vector_index(
+                "emb",
+                VectorIndexConfig {
+                    hnsw: Some(HnswConfig {
+                        m: 8,
+                        ef_construction: 32,
+                        ef_search: 32,
+                    }),
+                    exact_threshold: 0,
+                    ..VectorIndexConfig::new("urn:emb", 4)
+                },
+            )
+            .unwrap();
+        assert_eq!(store2.wait_vector_index("emb").unwrap().state, "ready");
+        let mut short_d = String::new();
+        for i in 0..16usize {
+            short_d.push_str(&format!(
+                "<urn:c2d:{i:02}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&[0.5, i as f32 * 0.1, 0.7, 0.1])
+            ));
+        }
+        store2
+            .load(&[Source::from_bytes(
+                short_d.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap_c2 = store2.snapshot();
+        let built2 = snap_c2.generation.vectors.built("emb").unwrap();
+        // Polls on a 16-row cold pass: 0 (loop entry), 1 (post-scan), 2 (post-insert),
+        // 3 (post-unseen count), 4 (pre-watermark publish). Trip at poll 2 so insertion
+        // ran but watermark MUST NOT be published!
+        let cold_polls = AtomicUsize::new(0);
+        let added_c2 = catch_up(&snap_c2, &built2, &|| {
+            cold_polls.fetch_add(1, Ordering::Relaxed) >= 2
+        });
+        assert_eq!(added_c2, 16);
+        assert!(
+            built2.live.read().caught.is_none(),
+            "cancellation after final short-batch insertion must not publish cold watermark"
+        );
+        // Retry publishes the watermark cleanly without re-inserting already-seen nodes.
+        assert_eq!(catch_up(&snap_c2, &built2, &|| false), 0);
+        assert!(built2.live.read().caught.is_some());
+        assert_eq!(overlay_split(&snap_c2, &built2), (16, 0));
+        assert_eq!(built2.live.overlay_split_rows_scanned(), 0);
+    }
+
+    #[test]
+    fn catch_up_budget_reserves_skipped_pairs_and_frozen_side_links_with_empty_cache() {
+        let make_single_frozen_store = || {
+            let store = Store::in_memory(StoreOptions::default());
+            store.sequential_vector_builds(true);
+            store.pause_vector_catch_up(true);
+            let base = format!(
+                "<urn:b0> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&[1.0, 0.0])
+            );
+            store
+                .load(&[Source::from_bytes(
+                    base.into_bytes(),
+                    RdfFormat::NTriples,
+                    None,
+                )])
+                .unwrap();
+            store.compact().unwrap();
+            let cfg = VectorIndexConfig {
+                hnsw: Some(HnswConfig {
+                    m: 2,
+                    ef_construction: 8,
+                    ef_search: 8,
+                }),
+                exact_threshold: 0,
+                ..VectorIndexConfig::new("urn:emb", 2)
+            };
+            store.create_vector_index("emb", cfg).unwrap();
+            assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+            store
+        };
+
+        // Case A: Skipped pairs (wrong-dimension vector and plain literal) at the exact
+        // budget boundary with an empty result cache must not push used_bytes over budget.
+        let store_skip = make_single_frozen_store();
+        let snap0 = store_skip.snapshot();
+        let gv_skip = &snap0.generation.vectors;
+        assert_eq!(gv_skip.result_cache().used_bytes(), 0);
+        let base_used = gv_skip.used_bytes();
+
+        let bad_rows = format!(
+            "<urn:bad1> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n\
+             <urn:bad2> <urn:emb> \"not-a-vector\" .\n",
+            crate::vector::canonical(&[1.0, 2.0, 3.0])
+        );
+        store_skip
+            .load(&[Source::from_bytes(
+                bad_rows.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap_skip = store_skip.snapshot();
+        let built_skip = snap_skip.generation.vectors.built("emb").unwrap();
+
+        // Exact cap (0 bytes headroom): neither skipped pair may be inserted.
+        let added = catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used);
+        assert_eq!(added, 0);
+        assert_eq!(
+            snap_skip.generation.vectors.used_bytes(),
+            base_used,
+            "skipped pairs must not grow live layer past exact budget with empty cache"
+        );
+        assert!(built_skip.live.read().caught.is_none());
+
+        // 23 bytes headroom (< 24-byte SKIPPED entry): still refused.
+        catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + 23);
+        assert_eq!(snap_skip.generation.vectors.used_bytes(), base_used);
+
+        // Exactly 24 bytes headroom: admits 1 skipped pair and leaves the 2nd pending.
+        catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + 24);
+        assert_eq!(snap_skip.generation.vectors.used_bytes(), base_used + 24);
+        assert!(built_skip.live.read().caught.is_none());
+
+        // 48 bytes headroom: admits the 2nd skipped pair and marks caught up.
+        catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + 48);
+        assert_eq!(snap_skip.generation.vectors.used_bytes(), base_used + 48);
+        assert!(built_skip.live.read().caught.is_some());
+
+        // Case B: Valid vector linking to the frozen node (`m = 2`) with an empty cache.
+        // Its actual growth includes both the outgoing list (28 B) and the frozen node's
+        // `side` replacement list (36 B), totaling 117 B. Tight budgets below `node_max_bytes`
+        // must never overshoot.
+        let store_valid = make_single_frozen_store();
+        let snap_v0 = store_valid.snapshot();
+        assert_eq!(snap_v0.generation.vectors.result_cache().used_bytes(), 0);
+        let base_v = snap_v0.generation.vectors.used_bytes();
+
+        let good_row = format!(
+            "<urn:d0> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+            crate::vector::canonical(&[0.0, 1.0])
+        );
+        store_valid
+            .load(&[Source::from_bytes(
+                good_row.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap_v1 = store_valid.snapshot();
+        let built_v = snap_v1.generation.vectors.built("emb").unwrap();
+        let p = params_of(&built_v).unwrap();
+        let g = built_v.graph.as_deref().unwrap();
+        let level = hnsw::level_of(g.nodes as u32, &p);
+        let shared_layers = level.min(g.top) + 1;
+        let upper_empty = level.saturating_sub(g.top);
+        // Exact cost of 1 live node (2D) linking to 1 frozen node (`m = 2`):
+        // base (8+4+16+1+24 = 53) + per shared layer (outgoing 28 + frozen side 36)
+        // + per higher empty layer (24).
+        let exact_cost = 53 + (shared_layers as u64) * (28 + 36) + (upper_empty as u64) * 24;
+        assert!(exact_cost >= 117);
+
+        for headroom in [0u64, 73, 100, exact_cost - 1] {
+            let cap = base_v + headroom;
+            let added = catch_up_with_budget(&snap_v1, &built_v, &|| false, cap);
+            assert_eq!(
+                added, 0,
+                "headroom {headroom} below exact node cost {exact_cost} must refuse insert"
+            );
+            assert!(
+                snap_v1.generation.vectors.used_bytes() <= cap,
+                "used_bytes {} exceeded budget {cap}",
+                snap_v1.generation.vectors.used_bytes()
+            );
+        }
+
+        // At `base_v + exact_cost`, the valid node is admitted to the exact byte with zero overshoot.
+        let cap_ok = base_v + exact_cost;
+        let added = catch_up_with_budget(&snap_v1, &built_v, &|| false, cap_ok);
+        assert_eq!(added, 1);
+        let final_used = snap_v1.generation.vectors.used_bytes();
+        assert_eq!(
+            final_used, cap_ok,
+            "expected exact growth including outgoing + frozen side list ({exact_cost} B)"
+        );
+        assert!(built_v.live.read().caught.is_some());
+    }
 }

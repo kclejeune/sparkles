@@ -53,6 +53,253 @@ impl Default for HnswConfig {
 /// Largest `M`, `efConstruction` and `efSearch`.
 pub const MAX_M: usize = 128;
 pub const MAX_EF: usize = 4096;
+/// Largest number of Product Quantization subspaces.
+pub const MAX_PQ_SUBSPACES: usize = 1024;
+/// Default bits per Product Quantization subspace code (256 centroids).
+pub const DEFAULT_PQ_BITS: u8 = 8;
+
+/// Quantization mode for an index's approximate HNSW traversal table.
+///
+/// Traversal uses quantized distances only to select candidates; every returned candidate
+/// is rescored with the exact `f32` [`super::score`] kernel so final scores and ordering
+/// stay exact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Quantization {
+    /// Per-vector 8-bit scalar quantization (default; preserves existing behavior).
+    #[default]
+    Sq8,
+    /// Full-precision `f32` traversal (disables quantization).
+    F32,
+    /// Half-precision IEEE 754 binary16 traversal (2 bytes/dim).
+    F16,
+    /// 1-bit Binary Quantization: sign-bit packing into `u64` words with POPCNT/Hamming
+    /// distance and exact `f32` (or optional SQ8 -> `f32`) rescoring of top-`rerank_k`.
+    Bq {
+        /// Oversampled candidate pool before rescoring (`None`: automatic oversampling).
+        rerank_k: Option<usize>,
+        /// Optional intermediate SQ8 rescoring before exact `f32` scoring.
+        sq8_rescore: bool,
+    },
+    /// Product Quantization: subspace k-means codebooks with LUT asymmetric distance
+    /// computation and exact `f32` rescoring of top-`rerank_k`.
+    Pq {
+        /// Number of subspaces (`0`: automatic choice from dimension).
+        subspaces: usize,
+        /// Bits per subspace code (`1..=8`, default `8` = 256 centroids).
+        bits: u8,
+        /// Oversampled candidate pool before rescoring (`None`: automatic oversampling).
+        rerank_k: Option<usize>,
+    },
+}
+
+impl Quantization {
+    /// 1-bit Binary Quantization with optional `rerank_k` and SQ8 intermediate rescoring.
+    pub const fn bq(rerank_k: Option<usize>, sq8_rescore: bool) -> Self {
+        Quantization::Bq {
+            rerank_k,
+            sq8_rescore,
+        }
+    }
+
+    /// Product Quantization with `subspaces` (`0` = auto), `bits` per code (`1..=8`), and
+    /// optional `rerank_k`.
+    pub const fn pq(subspaces: usize, bits: u8, rerank_k: Option<usize>) -> Self {
+        Quantization::Pq {
+            subspaces,
+            bits,
+            rerank_k,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Quantization::Sq8)
+    }
+
+    /// Whether this mode persists its quantized representation in `.spkv` v2 files.
+    pub fn persists_in_spkv(&self) -> bool {
+        matches!(
+            self,
+            Quantization::F16 | Quantization::Bq { .. } | Quantization::Pq { .. }
+        )
+    }
+
+    /// Configured `rerank_k` override for BQ/PQ modes.
+    pub fn rerank_k(&self) -> Option<usize> {
+        match *self {
+            Quantization::Bq { rerank_k, .. } | Quantization::Pq { rerank_k, .. } => rerank_k,
+            Quantization::Sq8 | Quantization::F32 | Quantization::F16 => None,
+        }
+    }
+
+    /// Validate quantization parameters against `dim`.
+    pub fn validate(&self, dim: usize) -> Result<()> {
+        match *self {
+            Quantization::Sq8 | Quantization::F32 | Quantization::F16 => Ok(()),
+            Quantization::Bq { rerank_k, .. } => {
+                if let Some(rk) = rerank_k
+                    && !(1..=MAX_EF.max(MAX_K)).contains(&rk)
+                {
+                    return Err(Error::invalid(format!(
+                        "quantization.rerankK: must be 1..={}",
+                        MAX_EF.max(MAX_K)
+                    )));
+                }
+                Ok(())
+            }
+            Quantization::Pq {
+                subspaces,
+                bits,
+                rerank_k,
+            } => {
+                if !(1..=8).contains(&bits) {
+                    return Err(Error::invalid("quantization.bits: must be 1..=8"));
+                }
+                if subspaces > dim || subspaces > MAX_PQ_SUBSPACES {
+                    return Err(Error::invalid(format!(
+                        "quantization.subspaces: must be 0 (auto) or 1..={}",
+                        dim.min(MAX_PQ_SUBSPACES)
+                    )));
+                }
+                if let Some(rk) = rerank_k
+                    && !(1..=MAX_EF.max(MAX_K)).contains(&rk)
+                {
+                    return Err(Error::invalid(format!(
+                        "quantization.rerankK: must be 1..={}",
+                        MAX_EF.max(MAX_K)
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Serialize for Quantization {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct BqObj {
+            mode: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rerank_k: Option<usize>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            sq8_rescore: bool,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PqObj {
+            mode: &'static str,
+            #[serde(skip_serializing_if = "is_zero")]
+            subspaces: usize,
+            bits: u8,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rerank_k: Option<usize>,
+        }
+        fn is_zero(v: &usize) -> bool {
+            *v == 0
+        }
+        match *self {
+            Quantization::Sq8 => s.serialize_str("sq8"),
+            Quantization::F32 => s.serialize_str("f32"),
+            Quantization::F16 => s.serialize_str("f16"),
+            Quantization::Bq {
+                rerank_k: None,
+                sq8_rescore: false,
+            } => s.serialize_str("bq"),
+            Quantization::Bq {
+                rerank_k,
+                sq8_rescore,
+            } => BqObj {
+                mode: "bq",
+                rerank_k,
+                sq8_rescore,
+            }
+            .serialize(s),
+            Quantization::Pq {
+                subspaces: 0,
+                bits: DEFAULT_PQ_BITS,
+                rerank_k: None,
+            } => s.serialize_str("pq"),
+            Quantization::Pq {
+                subspaces,
+                bits,
+                rerank_k,
+            } => PqObj {
+                mode: "pq",
+                subspaces,
+                bits,
+                rerank_k,
+            }
+            .serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Quantization {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Obj {
+            mode: String,
+            #[serde(default)]
+            rerank_k: Option<usize>,
+            #[serde(default)]
+            sq8_rescore: bool,
+            #[serde(default)]
+            subspaces: usize,
+            #[serde(default = "default_pq_bits")]
+            bits: u8,
+        }
+        fn default_pq_bits() -> u8 {
+            DEFAULT_PQ_BITS
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Name(String),
+            Object(Obj),
+        }
+        let from_name = |name: &str| -> std::result::Result<Quantization, D::Error> {
+            match name {
+                "sq8" | "i8" => Ok(Quantization::Sq8),
+                "f32" => Ok(Quantization::F32),
+                "f16" => Ok(Quantization::F16),
+                "bq" | "binary" => Ok(Quantization::Bq {
+                    rerank_k: None,
+                    sq8_rescore: false,
+                }),
+                "pq" => Ok(Quantization::Pq {
+                    subspaces: 0,
+                    bits: DEFAULT_PQ_BITS,
+                    rerank_k: None,
+                }),
+                other => Err(serde::de::Error::custom(format!(
+                    "unknown quantization mode {other:?} (expected f32, f16, sq8, i8, bq, binary, or pq)"
+                ))),
+            }
+        };
+        match Repr::deserialize(d)? {
+            Repr::Name(name) => from_name(&name),
+            Repr::Object(o) => match o.mode.as_str() {
+                "sq8" | "i8" => Ok(Quantization::Sq8),
+                "f32" => Ok(Quantization::F32),
+                "f16" => Ok(Quantization::F16),
+                "bq" | "binary" => Ok(Quantization::Bq {
+                    rerank_k: o.rerank_k,
+                    sq8_rescore: o.sq8_rescore,
+                }),
+                "pq" => Ok(Quantization::Pq {
+                    subspaces: o.subspaces,
+                    bits: o.bits,
+                    rerank_k: o.rerank_k,
+                }),
+                other => Err(serde::de::Error::custom(format!(
+                    "unknown quantization mode {other:?} (expected f32, f16, sq8, i8, bq, binary, or pq)"
+                ))),
+            },
+        }
+    }
+}
 
 fn default_metric() -> Metric {
     Metric::Cosine
@@ -118,6 +365,9 @@ pub struct VectorIndexConfig {
     /// compute the vectors from the dataset's text with an embeddings endpoint (F08)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding: Option<super::embed::EmbeddingConfig>,
+    /// quantization mode for approximate traversal (default: `sq8`)
+    #[serde(default, skip_serializing_if = "Quantization::is_default")]
+    pub quantization: Quantization,
 }
 
 impl VectorIndexConfig {
@@ -131,6 +381,7 @@ impl VectorIndexConfig {
             hnsw: default_hnsw(),
             exact_threshold: default_exact_threshold(),
             embedding: None,
+            quantization: Quantization::default(),
         }
     }
 
@@ -160,21 +411,48 @@ impl VectorIndexConfig {
         if let Some(e) = &self.embedding {
             e.validate(&self.predicate)?;
         }
+        self.quantization.validate(self.dimension)?;
         Ok(())
     }
 
-    /// FNV-1a of the fields that decide what is built (predicate, dimension, metric, `M`
-    /// and `efConstruction`): the identity of an index's files. `efSearch`, the exact
-    /// threshold and the model label change only searches.
+    /// FNV-1a of the fields that decide what is built (predicate, dimension, metric, `M`,
+    /// `efConstruction`, and non-default quantization build settings): the identity of an
+    /// index's files. `efSearch`, `rerankK`, the exact threshold and the model label
+    /// change only searches.
     pub fn build_hash(&self) -> u64 {
-        let key = serde_json::json!([
-            FORMAT_VERSION,
-            super::persist::FILE_VERSION,
-            self.predicate,
-            self.dimension,
-            self.metric,
-            self.hnsw.map(|h| (h.m, h.ef_construction)),
-        ]);
+        let key = if self.quantization.is_default() {
+            serde_json::json!([
+                FORMAT_VERSION,
+                super::persist::FILE_VERSION_V1,
+                self.predicate,
+                self.dimension,
+                self.metric,
+                self.hnsw.map(|h| (h.m, h.ef_construction)),
+            ])
+        } else {
+            let qkey = match self.quantization {
+                Quantization::Sq8 => serde_json::json!("sq8"),
+                Quantization::F32 => serde_json::json!("f32"),
+                // Version-tag F16 and PQ build hashes so pre-fix v2 files (without the
+                // severe-offset F16 guard or f64 PQ training) cleanly invalidate and rebuild.
+                Quantization::F16 => serde_json::json!(["f16", 2]),
+                Quantization::Bq { sq8_rescore, .. } => {
+                    serde_json::json!(["bq", sq8_rescore])
+                }
+                Quantization::Pq {
+                    subspaces, bits, ..
+                } => serde_json::json!(["pq", 2, subspaces, bits]),
+            };
+            serde_json::json!([
+                FORMAT_VERSION,
+                super::persist::FILE_VERSION_V2,
+                self.predicate,
+                self.dimension,
+                self.metric,
+                self.hnsw.map(|h| (h.m, h.ef_construction)),
+                qkey,
+            ])
+        };
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in serde_json::to_vec(&key).expect("serializable") {
             h ^= b as u64;
@@ -456,5 +734,85 @@ mod tests {
         f.indexes.insert("a".into(), ok.clone());
         f.indexes.insert("b".into(), ok);
         assert!(f.validate().unwrap_err().to_string().contains("twice"));
+    }
+
+    #[test]
+    fn quantization_json_validation_and_build_hashes() {
+        // Default config omits `quantization` and defaults to Sq8.
+        let def = VectorIndexConfig::new("http://x/emb", 64);
+        assert_eq!(def.quantization, Quantization::Sq8);
+        let j = serde_json::to_value(&def).unwrap();
+        assert!(j.get("quantization").is_none());
+
+        // Shorthand forms round-trip cleanly.
+        for (raw, expected) in [
+            (r#""f32""#, Quantization::F32),
+            (r#""f16""#, Quantization::F16),
+            (r#""sq8""#, Quantization::Sq8),
+            (r#""i8""#, Quantization::Sq8),
+            (r#""bq""#, Quantization::bq(None, false)),
+            (r#""binary""#, Quantization::bq(None, false)),
+            (r#""pq""#, Quantization::pq(0, DEFAULT_PQ_BITS, None)),
+        ] {
+            let s =
+                format!(r#"{{"predicate":"http://x/emb","dimension":64,"quantization":{raw}}}"#);
+            let cfg: VectorIndexConfig = serde_json::from_str(&s).unwrap();
+            assert_eq!(cfg.quantization, expected, "raw={raw}");
+            assert!(cfg.validate().is_ok());
+        }
+
+        // Structured BQ & PQ configs round-trip through JSON.
+        let bq_cfg: VectorIndexConfig = serde_json::from_str(
+            r#"{"predicate":"http://x/emb","dimension":128,"quantization":{"mode":"bq","rerankK":128,"sq8Rescore":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(bq_cfg.quantization, Quantization::bq(Some(128), true));
+        assert!(bq_cfg.validate().is_ok());
+        let bq_rt: VectorIndexConfig =
+            serde_json::from_value(serde_json::to_value(&bq_cfg).unwrap()).unwrap();
+        assert_eq!(bq_rt, bq_cfg);
+
+        let pq_cfg: VectorIndexConfig = serde_json::from_str(
+            r#"{"predicate":"http://x/emb","dimension":128,"quantization":{"mode":"pq","subspaces":16,"bits":8,"rerankK":64}}"#,
+        )
+        .unwrap();
+        assert_eq!(pq_cfg.quantization, Quantization::pq(16, 8, Some(64)));
+        assert!(pq_cfg.validate().is_ok());
+        let pq_rt: VectorIndexConfig =
+            serde_json::from_value(serde_json::to_value(&pq_cfg).unwrap()).unwrap();
+        assert_eq!(pq_rt, pq_cfg);
+
+        // Changing rerankK keeps build_hash; changing mode/subspaces/bits/sq8Rescore changes it.
+        let mut pq_rerank = pq_cfg.clone();
+        pq_rerank.quantization = Quantization::pq(16, 8, Some(256));
+        assert_eq!(pq_rerank.build_hash(), pq_cfg.build_hash());
+
+        let mut pq_other_m = pq_cfg.clone();
+        pq_other_m.quantization = Quantization::pq(8, 8, Some(64));
+        assert_ne!(pq_other_m.build_hash(), pq_cfg.build_hash());
+
+        let mut bq_rerank = bq_cfg.clone();
+        bq_rerank.quantization = Quantization::bq(Some(256), true);
+        assert_eq!(bq_rerank.build_hash(), bq_cfg.build_hash());
+        let mut bq_no_sq8 = bq_cfg.clone();
+        bq_no_sq8.quantization = Quantization::bq(Some(128), false);
+        assert_ne!(bq_no_sq8.build_hash(), bq_cfg.build_hash());
+
+        // Validation catches invalid PQ/BQ settings.
+        let mut bad = VectorIndexConfig::new("http://x/emb", 16);
+        bad.quantization = Quantization::pq(32, 8, None);
+        assert!(bad.validate().is_err());
+        bad.quantization = Quantization::pq(4, 0, None);
+        assert!(bad.validate().is_err());
+        bad.quantization = Quantization::pq(4, 9, None);
+        assert!(bad.validate().is_err());
+        bad.quantization = Quantization::bq(Some(0), false);
+        assert!(bad.validate().is_err());
+        assert!(
+            serde_json::from_str::<VectorIndexConfig>(
+                r#"{"predicate":"http://x/emb","dimension":16,"quantization":"unknown"}"#
+            )
+            .is_err()
+        );
     }
 }

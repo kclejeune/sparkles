@@ -42,7 +42,12 @@ pub const DIR: &str = "vectors";
 pub const EXT: &str = "spkv";
 pub const MAGIC: [u8; 8] = *b"SPKVEC\0\x01";
 pub const FOOTER_MAGIC: [u8; 8] = *b"SPKVECF\x01";
-pub const FILE_VERSION: u32 = 1;
+/// v1 format: packed segment and optional HNSW graph (no persisted quantization sections).
+pub const FILE_VERSION_V1: u32 = 1;
+/// v2 format: v1 layout plus optional persisted quantization metadata and payload sections.
+pub const FILE_VERSION_V2: u32 = 2;
+/// Base format version (v1); retained for compatibility with callers and v1 config hashes.
+pub const FILE_VERSION: u32 = FILE_VERSION_V1;
 const HEADER: usize = 64;
 const FOOTER: usize = 32;
 const ALIGN: usize = 64;
@@ -52,6 +57,8 @@ pub(crate) const SUPPORTED: bool = cfg!(target_endian = "little");
 
 mod sealed {
     pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
     impl Sealed for u32 {}
     impl Sealed for u64 {}
     impl Sealed for f32 {}
@@ -60,6 +67,8 @@ mod sealed {
 
 /// Plain values a section can hold.
 pub trait Pod: sealed::Sealed + Copy + Send + Sync + 'static {}
+impl Pod for u8 {}
+impl Pod for u16 {}
 impl Pod for u32 {}
 impl Pod for u64 {}
 impl Pod for f32 {}
@@ -206,9 +215,46 @@ fn pad(n: usize) -> usize {
     n.div_ceil(ALIGN) * ALIGN
 }
 
-/// Write `path` durably (a synced temporary file renamed over it, then the directory
-/// synced). The first two sections after `meta` (ids) are covered by the open checksum.
+/// Error returned by [`write_version_status`], distinguishing pre-rename failures
+/// (`published == false`) from post-rename directory-sync failures (`published == true`).
+#[derive(Debug)]
+pub(crate) struct WriteError {
+    pub(crate) err: crate::error::Error,
+    pub(crate) published: bool,
+}
+
+/// Write `path` durably in v1 format (a synced temporary file renamed over it, then the
+/// directory synced). The first two sections after `meta` (ids) are covered by the open
+/// checksum.
 pub fn write(path: &Path, ident: &Identity, rows: u64, sections: &[Out<'_>]) -> Result<()> {
+    write_version(path, FILE_VERSION_V1, ident, rows, sections)
+}
+
+/// Write `path` durably with an explicit format `version` ([`FILE_VERSION_V1`] or
+/// [`FILE_VERSION_V2`]).
+pub fn write_version(
+    path: &Path,
+    version: u32,
+    ident: &Identity,
+    rows: u64,
+    sections: &[Out<'_>],
+) -> Result<()> {
+    write_version_status(path, version, ident, rows, sections).map_err(|e| e.err)
+}
+
+/// Write `path` durably with an explicit format `version`, reporting whether `rename`
+/// already published the file before any error occurred.
+pub(crate) fn write_version_status(
+    path: &Path,
+    version: u32,
+    ident: &Identity,
+    rows: u64,
+    sections: &[Out<'_>],
+) -> std::result::Result<(), WriteError> {
+    let pre_err = |err: crate::error::Error| WriteError {
+        err,
+        published: false,
+    };
     let n = sections.len();
     let table_end = HEADER + n * 16;
     let mut offsets = Vec::with_capacity(n);
@@ -220,7 +266,7 @@ pub fn write(path: &Path, ident: &Identity, rows: u64, sections: &[Out<'_>]) -> 
     let len = at + FOOTER;
     let mut header = [0u8; HEADER];
     header[0..8].copy_from_slice(&MAGIC);
-    header[8..12].copy_from_slice(&FILE_VERSION.to_le_bytes());
+    header[8..12].copy_from_slice(&version.to_le_bytes());
     header[12..16].copy_from_slice(&(n as u32).to_le_bytes());
     header[16..24].copy_from_slice(&rows.to_le_bytes());
     header[24..32].copy_from_slice(&ident.config_hash.to_le_bytes());
@@ -245,7 +291,7 @@ pub fn write(path: &Path, ident: &Identity, rows: u64, sections: &[Out<'_>]) -> 
     }
     let rest_crc = c.sum();
     if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+        std::fs::create_dir_all(d).map_err(|e| pre_err(e.into()))?;
     }
     let tmp = path.with_extension(format!("{EXT}.tmp"));
     let r = (|| -> Result<()> {
@@ -274,15 +320,22 @@ pub fn write(path: &Path, ident: &Identity, rows: u64, sections: &[Out<'_>]) -> 
     })();
     if let Err(e) = r {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        return Err(pre_err(e));
     }
-    std::fs::rename(&tmp, path)?;
-    crate::store::sync_dir(path.parent().unwrap_or(Path::new(".")))
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(pre_err(e.into()));
+    }
+    crate::store::sync_dir(path.parent().unwrap_or(Path::new("."))).map_err(|err| WriteError {
+        err,
+        published: true,
+    })
 }
 
 /// A mapped and checked file.
 pub struct Mapped {
     map: Arc<memmap2::Mmap>,
+    pub version: u32,
     pub rows: u64,
     table: Vec<(usize, usize)>,
 }
@@ -317,10 +370,10 @@ impl Mapped {
         if map[0..8] != MAGIC || u32_at(56) != crc32(&[&map[0..56]]) {
             return Err(bad("damaged header"));
         }
-        if u32_at(8) != FILE_VERSION {
+        let version = u32_at(8);
+        if version != FILE_VERSION_V1 && version != FILE_VERSION_V2 {
             return Err(Problem::Unusable(format!(
-                "format version {} (this build reads {FILE_VERSION})",
-                u32_at(8)
+                "format version {version} (this build reads {FILE_VERSION_V1}..={FILE_VERSION_V2})"
             )));
         }
         let f0 = n - FOOTER;
@@ -340,23 +393,35 @@ impl Mapped {
             return Err(bad("section table out of bounds"));
         }
         let mut table = Vec::with_capacity(sections);
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(sections);
         for i in 0..sections {
-            let (o, l) = (
-                u64_at(HEADER + i * 16) as usize,
-                u64_at(HEADER + i * 16 + 8) as usize,
-            );
-            if !o.is_multiple_of(ALIGN) || o < table_end || o.checked_add(l).is_none_or(|e| e > f0)
-            {
+            let (Some(o), Some(l)) = (
+                usize::try_from(u64_at(HEADER + i * 16)).ok(),
+                usize::try_from(u64_at(HEADER + i * 16 + 8)).ok(),
+            ) else {
+                return Err(bad("section out of bounds"));
+            };
+            let Some(end) = o.checked_add(l) else {
+                return Err(bad("section out of bounds"));
+            };
+            if !o.is_multiple_of(ALIGN) || o < table_end || end > f0 {
                 return Err(bad("section out of bounds"));
             }
             table.push((o, l));
+            spans.push((o, end));
+        }
+        spans.sort_unstable();
+        if spans.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err(bad("overlapping sections"));
         }
         let mut parts: Vec<&[u8]> = vec![&map[0..table_end]];
         parts.extend(table.iter().take(2).map(|&(o, l)| &map[o..o + l]));
         if crc32(&parts) != u32_at(f0) {
             return Err(bad("checksum mismatch"));
         }
-        if verify_data {
+        // Always verify v2 payload checksums on open so corrupted quantized payloads (PQ
+        // codes/centroids, BQ means/codes/padding bits, F16 codes) are caught immediately.
+        if verify_data || version == FILE_VERSION_V2 {
             let rest: Vec<&[u8]> = table.iter().skip(2).map(|&(o, l)| &map[o..o + l]).collect();
             if crc32(&rest) != u32_at(f0 + 4) {
                 return Err(bad("data checksum mismatch"));
@@ -372,6 +437,7 @@ impl Mapped {
         }
         Ok(Mapped {
             map: Arc::new(map),
+            version,
             rows,
             table,
         })
@@ -456,5 +522,86 @@ mod tests {
             Mapped::open(&d.path().join("none"), None, false).err(),
             Some(Problem::Missing)
         );
+    }
+
+    #[test]
+    fn v1_v2_and_unknown_version_refusal() {
+        let d = tempfile::tempdir().unwrap();
+        let id = Identity {
+            config_hash: 11,
+            base_seq: 2,
+            quads: 5,
+            terms: 9,
+        };
+        let meta = [1u64, 2, 3];
+        let ids = [[1u64, 2, 3]];
+        let bytes_sec = [10u8, 20, 30, 40];
+        let u16_sec = [1u16, 2, 3, 4];
+
+        let p1 = file_of(d.path(), "v1");
+        write_version(
+            &p1,
+            FILE_VERSION_V1,
+            &id,
+            1,
+            &[Out::of(&meta), Out::of(&ids)],
+        )
+        .unwrap();
+        let m1 = Mapped::open(&p1, Some(&id), true).unwrap();
+        assert_eq!(m1.version, FILE_VERSION_V1);
+
+        let p2 = file_of(d.path(), "v2");
+        write_version(
+            &p2,
+            FILE_VERSION_V2,
+            &id,
+            1,
+            &[
+                Out::of(&meta),
+                Out::of(&ids),
+                Out::of(&bytes_sec),
+                Out::of(&u16_sec),
+            ],
+        )
+        .unwrap();
+        let m2 = Mapped::open(&p2, Some(&id), true).unwrap();
+        assert_eq!(m2.version, FILE_VERSION_V2);
+        assert_eq!(&*m2.slice::<u8>(2).unwrap(), &bytes_sec);
+        assert_eq!(&*m2.slice::<u16>(3).unwrap(), &u16_sec);
+
+        // Unknown versions (0, 3, 99) are cleanly refused with an explicit version message.
+        for bad_ver in [0u32, 3, 99] {
+            let pb = file_of(d.path(), &format!("bad_{bad_ver}"));
+            write_version(&pb, bad_ver, &id, 1, &[Out::of(&meta), Out::of(&ids)]).unwrap();
+            let err = Mapped::open(&pb, Some(&id), false).err().unwrap();
+            assert!(
+                matches!(err, Problem::Unusable(ref s) if s.contains(&format!("format version {bad_ver}"))),
+                "unexpected error for version {bad_ver}: {err:?}"
+            );
+        }
+
+        // Overlapping sections (even with recomputed checksums) are cleanly refused.
+        let mut raw = std::fs::read(&p2).unwrap();
+        // Point section 3 at the exact same offset/len as section 2.
+        let sec2_entry = raw[HEADER + 2 * 16..HEADER + 3 * 16].to_vec();
+        raw[HEADER + 3 * 16..HEADER + 4 * 16].copy_from_slice(&sec2_entry);
+        let table_end = HEADER + 4 * 16;
+        let f0 = raw.len() - FOOTER;
+        let s0_off = u64::from_le_bytes(raw[HEADER..HEADER + 8].try_into().unwrap()) as usize;
+        let s0_len = u64::from_le_bytes(raw[HEADER + 8..HEADER + 16].try_into().unwrap()) as usize;
+        let s1_off = u64::from_le_bytes(raw[HEADER + 16..HEADER + 24].try_into().unwrap()) as usize;
+        let s1_len = u64::from_le_bytes(raw[HEADER + 24..HEADER + 32].try_into().unwrap()) as usize;
+        let new_hcrc = crc32(&[
+            &raw[0..table_end],
+            &raw[s0_off..s0_off + s0_len],
+            &raw[s1_off..s1_off + s1_len],
+        ]);
+        raw[f0..f0 + 4].copy_from_slice(&new_hcrc.to_le_bytes());
+        let p_ov = file_of(d.path(), "overlap");
+        std::fs::write(&p_ov, &raw).unwrap();
+        assert!(matches!(
+            Mapped::open(&p_ov, Some(&id), false),
+            Err(Problem::Unusable(ref s)) if s.contains("overlapping")
+        ));
     }
 }

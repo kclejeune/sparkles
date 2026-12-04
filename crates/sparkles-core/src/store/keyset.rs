@@ -641,44 +641,54 @@ impl KeySet {
         self.iter().next()
     }
 
-    /// The leaves of the set in key order.
-    fn leaves(&self) -> Vec<&Arc<Node>> {
-        let mut out = Vec::new();
-        let mut stack: Vec<&Arc<Node>> = self.root.iter().collect();
-        while let Some(n) = stack.pop() {
-            match &**n {
-                Node::Leaf(_) => out.push(n),
-                Node::Branch(b) => stack.extend(b.children.iter().rev()),
-            }
-        }
-        out
-    }
-
-    /// Call `f` with each key that one of `self` and `other` holds and the other does
-    /// not, in key order, until `f` returns false, and say whether `f` saw them all. A leaf
-    /// that both sets share, as a set and a clone of it share the leaves no write copied,
-    /// is passed over without reading its keys when both walks reach it at once. So two
-    /// versions of one set compare in a step per leaf and a step per key of the leaves
-    /// that writes copied, and sets that share nothing compare key by key.
-    pub fn symmetric_difference(&self, other: &KeySet, mut f: impl FnMut(&Key) -> bool) -> bool {
+    /// Call `f` with each key in `[lo, hi]` that one of `self` and `other` holds and the
+    /// other does not, in key order, until `f` returns false or `cancel()` returns true.
+    /// Returns `true` iff every differing key in `[lo, hi]` was delivered without stopping.
+    ///
+    /// Uses bounded O(tree height) leaf cursors instead of materializing all leaf arrays,
+    /// skips shared leaves (`Arc::ptr_eq`) without reading their keys, and polls `cancel()`
+    /// periodically during both shared-leaf runs and key comparisons.
+    pub fn symmetric_difference_range_cancellable(
+        &self,
+        other: &KeySet,
+        lo: &Key,
+        hi: &Key,
+        cancel: &dyn Fn() -> bool,
+        mut f: impl FnMut(&Key) -> bool,
+    ) -> bool {
         if self.same(other) {
             return true;
         }
-        let (a, b) = (self.leaves(), other.leaves());
-        fn leaf(n: &Arc<Node>) -> &[Key] {
-            match &**n {
-                Node::Leaf(k) => k,
-                Node::Branch(_) => &[],
-            }
+        if cancel() {
+            return false;
         }
-        let (mut la, mut ka, mut lb, mut kb) = (0, 0, 0, 0);
+        let (mut ca, mut ka) = LeafCursor::seek(self.root.as_ref(), lo);
+        let (mut cb, mut kb) = LeafCursor::seek(other.root.as_ref(), lo);
+        let mut steps = 0u64;
         loop {
-            while ka == 0 && kb == 0 && la < a.len() && lb < b.len() && Arc::ptr_eq(a[la], b[lb]) {
-                la += 1;
-                lb += 1;
+            while ka == 0
+                && kb == 0
+                && let (Some(na), Some(nb)) = (ca.leaf, cb.leaf)
+                && Arc::ptr_eq(na, nb)
+            {
+                steps += 1;
+                if steps & 63 == 63 && cancel() {
+                    return false;
+                }
+                if let Some(ks) = ca.keys()
+                    && ks.first().is_some_and(|first| first > hi)
+                {
+                    return true;
+                }
+                ca.advance_leaf();
+                cb.advance_leaf();
             }
-            let x = (la < a.len()).then(|| &leaf(a[la])[ka]);
-            let y = (lb < b.len()).then(|| &leaf(b[lb])[kb]);
+            steps += 1;
+            if steps & 63 == 63 && cancel() {
+                return false;
+            }
+            let x = ca.keys().and_then(|ks| ks.get(ka)).filter(|&k| k <= hi);
+            let y = cb.keys().and_then(|ks| ks.get(kb)).filter(|&k| k <= hi);
             let (step_a, step_b) = match (x, y) {
                 (None, None) => return true,
                 (Some(x), None) => {
@@ -711,17 +721,106 @@ impl KeySet {
             };
             if step_a {
                 ka += 1;
-                if ka == leaf(a[la]).len() {
-                    (la, ka) = (la + 1, 0);
+                if ka >= ca.keys().map_or(0, <[Key]>::len) {
+                    ca.advance_leaf();
+                    ka = 0;
                 }
             }
             if step_b {
                 kb += 1;
-                if kb == leaf(b[lb]).len() {
-                    (lb, kb) = (lb + 1, 0);
+                if kb >= cb.keys().map_or(0, <[Key]>::len) {
+                    cb.advance_leaf();
+                    kb = 0;
                 }
             }
         }
+    }
+
+    /// Call `f` with each key that one of `self` and `other` holds and the other does
+    /// not, in key order, until `f` returns false, and say whether `f` saw them all. A leaf
+    /// that both sets share, as a set and a clone of it share the leaves no write copied,
+    /// is passed over without reading its keys when both walks reach it at once. So two
+    /// versions of one set compare in a step per leaf and a step per key of the leaves
+    /// that writes copied, and sets that share nothing compare key by key.
+    pub fn symmetric_difference(&self, other: &KeySet, f: impl FnMut(&Key) -> bool) -> bool {
+        self.symmetric_difference_range_cancellable(other, &[0; 4], &[u64::MAX; 4], &|| false, f)
+    }
+}
+
+/// Bounded O(tree height) cursor walking `KeySet` leaves in key order.
+struct LeafCursor<'a> {
+    stack: Vec<(&'a Branch, usize)>,
+    leaf: Option<&'a Arc<Node>>,
+}
+
+impl<'a> LeafCursor<'a> {
+    fn seek(root: Option<&'a Arc<Node>>, lo: &Key) -> (Self, usize) {
+        let mut cur = LeafCursor {
+            stack: Vec::new(),
+            leaf: None,
+        };
+        let Some(mut node) = root else {
+            return (cur, 0);
+        };
+        loop {
+            match &**node {
+                Node::Leaf(keys) => {
+                    let pos = keys.partition_point(|k| k < lo);
+                    if pos < keys.len() {
+                        cur.leaf = Some(node);
+                        return (cur, pos);
+                    }
+                    cur.advance_leaf();
+                    return (cur, 0);
+                }
+                Node::Branch(b) => {
+                    let idx = b.lasts.partition_point(|last| last < lo);
+                    if idx >= b.children.len() {
+                        return (cur, 0);
+                    }
+                    cur.stack.push((b, idx + 1));
+                    node = &b.children[idx];
+                }
+            }
+        }
+    }
+
+    fn descend_left(&mut self, mut node: &'a Arc<Node>) {
+        loop {
+            match &**node {
+                Node::Leaf(_) => {
+                    self.leaf = Some(node);
+                    return;
+                }
+                Node::Branch(b) => {
+                    if b.children.is_empty() {
+                        self.leaf = None;
+                        return;
+                    }
+                    self.stack.push((b, 1));
+                    node = &b.children[0];
+                }
+            }
+        }
+    }
+
+    fn advance_leaf(&mut self) {
+        self.leaf = None;
+        while let Some((b, next_idx)) = self.stack.pop() {
+            if next_idx < b.children.len() {
+                self.stack.push((b, next_idx + 1));
+                self.descend_left(&b.children[next_idx]);
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn keys(&self) -> Option<&'a [Key]> {
+        self.leaf.map(|n| match &**n {
+            Node::Leaf(k) => k.as_slice(),
+            Node::Branch(_) => &[],
+        })
     }
 }
 
