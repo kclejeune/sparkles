@@ -31,13 +31,42 @@ pub(crate) const METRIC_MODEL_PLANAR: u8 = 1;
 pub(crate) const METRIC_MODEL_GEODESIC: u8 = 2;
 pub(crate) const METRIC_MODEL_HAVERSINE: u8 = 3;
 
-/// Metadata flag bits stored in `column.spkg` v3 entries.
+/// Metadata flag bits stored in `column.spkg` entries.
 pub(crate) const META_FLAG_LINEARIZED: u8 = 1;
 pub(crate) const META_FLAG_EMPTY: u8 = 2;
 pub(crate) const META_FLAG_HAS_Z: u8 = 4;
 pub(crate) const META_FLAG_HAS_M: u8 = 8;
-const META_FLAGS_MASK: u8 =
-    META_FLAG_LINEARIZED | META_FLAG_EMPTY | META_FLAG_HAS_Z | META_FLAG_HAS_M;
+/// Every coordinate in the geometry (including polygon/multipolygon interior rings and
+/// geometry collections) is in a WGS 84 CRS (`CrsId::is_wgs84`), finite, and within
+/// valid geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+pub(crate) const META_FLAG_WGS84_IN_BOUNDS: u8 = 16;
+const META_FLAGS_MASK: u8 = META_FLAG_LINEARIZED
+    | META_FLAG_EMPTY
+    | META_FLAG_HAS_Z
+    | META_FLAG_HAS_M
+    | META_FLAG_WGS84_IN_BOUNDS;
+
+/// Whether `g` is non-empty, in a WGS 84 CRS (`CrsId::is_wgs84`), and every coordinate
+/// in `g` (including polygon/multipolygon interior rings and geometry collections) is
+/// finite and within valid geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+pub(crate) fn wgs84_all_coords_in_bounds(g: &Geom) -> bool {
+    use sparkles_geometry::georust::CoordsIter;
+    if g.empty || !g.crs.known().is_some_and(|c| c.is_wgs84()) {
+        return false;
+    }
+    let mut any = false;
+    for c in g.g.coords_iter() {
+        any = true;
+        if !(c.x.is_finite()
+            && c.y.is_finite()
+            && (-180.0..=180.0).contains(&c.x)
+            && (-90.0..=90.0).contains(&c.y))
+        {
+            return false;
+        }
+    }
+    any
+}
 
 /// Sentinel declared-type byte for non-geometry entries in `column.spkg`.
 const DECLARED_NONE: u8 = 0xFF;
@@ -95,7 +124,7 @@ impl EntryMeta {
             perimeter_m: 0.0,
             dim: 0,
             metric_model: METRIC_MODEL_PLANAR,
-            flags: 0,
+            flags: META_FLAG_WGS84_IN_BOUNDS,
             declared: persist::type_code(GeomType::Point),
         }
     }
@@ -107,7 +136,12 @@ impl EntryMeta {
             0
         } | if g.empty { META_FLAG_EMPTY } else { 0 }
             | if g.layout.has_z() { META_FLAG_HAS_Z } else { 0 }
-            | if g.layout.has_m() { META_FLAG_HAS_M } else { 0 };
+            | if g.layout.has_m() { META_FLAG_HAS_M } else { 0 }
+            | if wgs84_all_coords_in_bounds(g) {
+                META_FLAG_WGS84_IN_BOUNDS
+            } else {
+                0
+            };
         let declared = persist::type_code(g.declared);
         let dim = g.dim();
         let unavailable = Self {
@@ -165,6 +199,16 @@ impl EntryMeta {
         }
         if (self.flags & !META_FLAGS_MASK) != 0 {
             return false;
+        }
+        if self.wgs84_in_bounds() {
+            if self.is_empty() {
+                return false;
+            }
+            if let Some(crs) = crs
+                && !crs.known().is_some_and(|c| c.is_wgs84())
+            {
+                return false;
+            }
         }
         let Some(decl) = persist::type_of(self.declared) else {
             return false;
@@ -306,6 +350,11 @@ impl EntryMeta {
     #[inline]
     pub(crate) fn has_m(&self) -> bool {
         self.flags & META_FLAG_HAS_M != 0
+    }
+
+    #[inline]
+    pub(crate) fn wgs84_in_bounds(&self) -> bool {
+        self.flags & META_FLAG_WGS84_IN_BOUNDS != 0
     }
 
     #[inline]
@@ -1084,7 +1133,10 @@ impl Column {
                         return Err("column entry out of bounds".into());
                     }
                     let crs = &file.crs[e.crs as usize];
-                    if !e.meta.is_valid(true, Some(crs)) {
+                    if !e.meta.is_valid(true, Some(crs))
+                        || (e.meta.wgs84_in_bounds()
+                            && !super::index::wgs84_box_in_bounds(e.bbox.map(f64::from)))
+                    {
                         return Err("damaged column entry metadata".into());
                     }
                     off += u64::from(e.len);

@@ -252,11 +252,15 @@ pub(crate) fn wgs84_box_in_bounds(b: [f64; 4]) -> bool {
 
 /// Flag bit on [`SlotCert`]: every in-scope base quad on this predicate slot (including
 /// non-vocab inline values, IRIs, blank nodes, non-geometry literals, and skipped
-/// geometries) was indexed as a non-pair `Slot::Geom` entry, and every such entry is a
-/// non-empty WGS 84 (`CrsId::is_wgs84`) geometry with a finite envelope within valid
+/// geometries) was indexed as a non-pair `Slot::Geom` entry, and every coordinate of
+/// every such entry (including polygon/multipolygon interior rings and geometry
+/// collections) is non-empty WGS 84 (`CrsId::is_wgs84`), finite, and within valid
 /// geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
-pub(crate) const SLOT_CERT_CLEAN_WGS84: u32 = 1 << 0;
-const SLOT_CERT_FLAGS_MASK: u32 = SLOT_CERT_CLEAN_WGS84;
+///
+/// Uses bit 1 so earlier v4 sidecars written with bit 0 (prior to full-coordinate bounds
+/// certification) are strictly refused and rebuilt.
+pub(crate) const SLOT_CERT_CLEAN_WGS84_BOUNDED: u32 = 1 << 1;
+const SLOT_CERT_FLAGS_MASK: u32 = SLOT_CERT_CLEAN_WGS84_BOUNDED;
 /// Bytes of one [`SlotCert`] record in `rtree.spkg` (v4).
 const SLOT_CERT_BYTES: usize = 16;
 
@@ -269,14 +273,14 @@ pub(crate) struct SlotCert {
     pub total_in_scope: u64,
     /// Maximum vertex count across all indexed non-pair base geometries on this slot.
     pub max_vertices: u32,
-    /// Certificate flags (`SLOT_CERT_CLEAN_WGS84`).
+    /// Certificate flags (`SLOT_CERT_CLEAN_WGS84_BOUNDED`).
     pub flags: u32,
 }
 
 impl SlotCert {
     #[inline]
     pub(crate) fn is_clean_wgs84(self) -> bool {
-        self.flags & SLOT_CERT_CLEAN_WGS84 != 0
+        self.flags & SLOT_CERT_CLEAN_WGS84_BOUNDED != 0
     }
 
     /// Strict validation of a persisted [`SlotCert`] against its slot's indexed row
@@ -728,7 +732,8 @@ pub(crate) fn build_base(
         {
             let verts = e.vertices();
             let valid_wgs84 = e.crs().known().is_some_and(|c| c.is_wgs84())
-                && e.meta().is_some_and(|m| !m.is_empty())
+                && e.meta()
+                    .is_some_and(|m| !m.is_empty() && m.wgs84_in_bounds())
                 && verts > 0
                 && wgs84_box_in_bounds(e.bbox84());
             for &(p, slot) in &preds {
@@ -756,7 +761,11 @@ pub(crate) fn build_base(
         base.slot_certs[si] = SlotCert {
             total_in_scope: total_in_scope[si],
             max_vertices: max_vertices[si],
-            flags: if clean { SLOT_CERT_CLEAN_WGS84 } else { 0 },
+            flags: if clean {
+                SLOT_CERT_CLEAN_WGS84_BOUNDED
+            } else {
+                0
+            },
         };
     }
     if (ctl.cancel)() {
@@ -1441,7 +1450,7 @@ mod tests {
         let ok = SlotCert {
             total_in_scope: 10,
             max_vertices: 4,
-            flags: SLOT_CERT_CLEAN_WGS84,
+            flags: SLOT_CERT_CLEAN_WGS84_BOUNDED,
         };
         assert!(ok.is_valid(10, 100));
         assert!(
@@ -1455,28 +1464,38 @@ mod tests {
         let empty_ok = SlotCert {
             total_in_scope: 0,
             max_vertices: 0,
-            flags: SLOT_CERT_CLEAN_WGS84,
+            flags: SLOT_CERT_CLEAN_WGS84_BOUNDED,
         };
         assert!(empty_ok.is_valid(0, 100));
         let empty_bad_verts = SlotCert {
             total_in_scope: 0,
             max_vertices: 1,
-            flags: SLOT_CERT_CLEAN_WGS84,
+            flags: SLOT_CERT_CLEAN_WGS84_BOUNDED,
         };
         assert!(!empty_bad_verts.is_valid(0, 100));
         let populated_zero_verts = SlotCert {
             total_in_scope: 10,
             max_vertices: 0,
-            flags: SLOT_CERT_CLEAN_WGS84,
+            flags: SLOT_CERT_CLEAN_WGS84_BOUNDED,
         };
         assert!(
             !populated_zero_verts.is_valid(10, 100),
             "populated clean slot must have max_vertices > 0"
         );
+        // Earlier pre-bounds v4 bit (1 << 0) must be rejected so older sidecars rebuild.
+        let legacy_bit = SlotCert {
+            total_in_scope: 10,
+            max_vertices: 1,
+            flags: 1 << 0,
+        };
+        assert!(
+            !legacy_bit.is_valid(10, 100),
+            "pre-bounds v4 flag bit 0 must be refused"
+        );
         let unknown_flag = SlotCert {
             total_in_scope: 10,
             max_vertices: 1,
-            flags: SLOT_CERT_CLEAN_WGS84 | (1 << 1),
+            flags: SLOT_CERT_CLEAN_WGS84_BOUNDED | (1 << 2),
         };
         assert!(!unknown_flag.is_valid(10, 100));
         let uncertified = SlotCert {
