@@ -321,6 +321,11 @@ impl Evidence {
         Ok(())
     }
 
+    /// Bytes still unspent in this run's allowance.
+    pub(super) fn remaining_bytes(&self) -> u64 {
+        self.limits.bytes.saturating_sub(self.spent)
+    }
+
     /// Charge `n` references to pairs.
     pub fn charge_refs(&mut self, n: usize) -> Result<(), RunError> {
         self.charge((n as u64).saturating_mul(REF_BYTES))
@@ -437,6 +442,11 @@ impl Evidence {
     /// The pairs of a triple the run read, empty when it has no claim.
     pub fn claims(&self, k: &TripleKey) -> &[u32] {
         self.triples.get(k).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the run has already read evidence claims for `k`.
+    pub(super) fn has_triple(&self, k: &TripleKey) -> bool {
+        self.triples.contains_key(k)
     }
 
     /// Refuse an input with more claim occurrences behind it than the bound allows.

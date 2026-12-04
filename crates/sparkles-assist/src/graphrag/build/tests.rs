@@ -3181,3 +3181,930 @@ async fn circuit_refresh_in_memory_rename_preserves_runtime_settings_and_figures
     .await
     .unwrap();
 }
+
+/// Canonical per-community snapshot for differential `prepare` comparisons (ignoring
+/// randomly minted community IRIs).
+#[derive(Debug, PartialEq, Eq)]
+struct NodeSnapshot {
+    depth: u32,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    members: Vec<String>,
+    fact_count: u64,
+    facts: Vec<Fact>,
+    digests: Vec<u64>,
+}
+
+fn node_snapshots(prep: &Prepared) -> Vec<NodeSnapshot> {
+    prep.nodes
+        .iter()
+        .map(|n| NodeSnapshot {
+            depth: n.depth,
+            parent: n.parent,
+            children: n.children.clone(),
+            members: n.members.clone(),
+            fact_count: n.fact_count,
+            facts: n.facts.clone(),
+            digests: n.digests.clone(),
+        })
+        .collect()
+}
+
+fn assert_prepared_eq(lhs: &Prepared, rhs: &Prepared) {
+    assert_eq!(lhs.source_commit, rhs.source_commit);
+    assert_eq!(lhs.projection_graphs, rhs.projection_graphs);
+    assert_eq!(node_snapshots(lhs), node_snapshots(rhs));
+    assert_eq!(lhs.info, rhs.info);
+    assert_eq!(lhs.entity_claims, rhs.entity_claims);
+    assert_eq!(lhs.gone, rhs.gone);
+    assert_eq!(lhs.ended, rhs.ended);
+    assert_eq!(lhs.revisions, rhs.revisions);
+    match (&lhs.evidence, &rhs.evidence) {
+        (Some(le), Some(re)) => {
+            for n in &lhs.nodes {
+                for f in &n.facts {
+                    let k = key(f);
+                    let lp: Vec<_> = le.claims(&k).iter().map(|&i| le.pair(i).clone()).collect();
+                    let rp: Vec<_> = re.claims(&k).iter().map(|&i| re.pair(i).clone()).collect();
+                    assert_eq!(lp, rp, "evidence claims differed for {f:?}");
+                }
+            }
+        }
+        (None, None) => {}
+        _ => panic!("evidence presence mismatch"),
+    }
+}
+
+/// Multi-level graph with 4 dense clusters in 2 pairs, inter-child edges, multiple
+/// projection graphs, competing named + blank-node reifiers across graphs, literals for
+/// deterministic truncation, and an unprojected background graph.
+fn multilevel_reifier_trig(extra_graph: &str, unprojected_graph: &str) -> String {
+    let mut t = String::new();
+    t.push_str(&format!("<{ORG}> {{\n"));
+    for c in ["a", "b", "c", "d"] {
+        for i in 0..5 {
+            t.push_str(&format!(
+                "<http://ex/{c}{i}> <http://www.w3.org/2000/01/rdf-schema#label> \"{c}{i}\" .\n"
+            ));
+            for note in 0..4 {
+                t.push_str(&format!(
+                    "<http://ex/{c}{i}> <http://ex/note> \"{c}{i}-n{note}\" .\n"
+                ));
+            }
+            for j in (i + 1)..5 {
+                t.push_str(&format!(
+                    "<http://ex/{c}{i}> <http://ex/knows> <http://ex/{c}{j}> .\n"
+                ));
+            }
+        }
+    }
+    // Inter-cluster bridges inside each pair (a-b and c-d) and between pairs (b-c).
+    for (x, y) in [("a", "b"), ("c", "d")] {
+        for i in 0..4 {
+            t.push_str(&format!(
+                "<http://ex/{x}{i}> <http://ex/near> <http://ex/{y}{i}> .\n"
+            ));
+        }
+    }
+    t.push_str("<http://ex/b4> <http://ex/far> <http://ex/c4> .\n");
+    // Competing reifiers in ORG (larger IRI + blank node that must be ignored).
+    t.push_str(
+        "<http://ex/reifier/z-org> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://ex/a0> <http://ex/near> <http://ex/b0> )>> .\n",
+    );
+    t.push_str(
+        "_:b_ignored <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://ex/a0> <http://ex/near> <http://ex/b0> )>> .\n",
+    );
+    t.push_str(
+        "<http://ex/reifier/z-leaf> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://ex/a0> <http://ex/knows> <http://ex/a1> )>> .\n",
+    );
+    t.push_str("}\n");
+
+    // Second projection graph holds smaller named reifiers for the same triples plus
+    // a reifier on a triple that has NO reifier in ORG (testing MIN across graphs).
+    t.push_str(&format!("<{extra_graph}> {{\n"));
+    t.push_str("<http://ex/a0> <http://ex/near> <http://ex/b0> .\n");
+    t.push_str(
+        "<http://ex/reifier/a-least> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://ex/a0> <http://ex/near> <http://ex/b0> )>> .\n",
+    );
+    t.push_str(
+        "<http://ex/reifier/m-mid> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://ex/a0> <http://ex/near> <http://ex/b0> )>> .\n",
+    );
+    t.push_str("<http://ex/a0> <http://ex/knows> <http://ex/a1> .\n");
+    t.push_str(
+        "<http://ex/reifier/a-leaf> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://ex/a0> <http://ex/knows> <http://ex/a1> )>> .\n",
+    );
+    t.push_str("<http://ex/c0> <http://ex/near> <http://ex/d0> .\n");
+    t.push_str(
+        "<http://ex/reifier/c-only-extra> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://ex/c0> <http://ex/near> <http://ex/d0> )>> .\n",
+    );
+    t.push_str("}\n");
+
+    // Unprojected background graph: must never be scanned or leak facts into a sparse projection.
+    t.push_str(&format!("<{unprojected_graph}> {{\n"));
+    for i in 0..40 {
+        t.push_str(&format!(
+            "<http://ex/bg{i}> <http://ex/knows> <http://ex/bg{}> .\n",
+            i + 1
+        ));
+    }
+    t.push_str("<http://ex/a0> <http://ex/secret> \"must-not-appear\" .\n");
+    t.push_str("}\n");
+    t
+}
+
+/// EXT-13 differential test: cross-level subject-fact reuse produces output bit-for-bit
+/// identical to uncached preparation across a multi-level hierarchy with multiple
+/// projection graphs, competing named/blank reifiers, folded/parent edge selection, and
+/// deterministic sort/truncate, while fetching each distinct subject only once.
+#[test]
+fn prepare_reuses_subject_facts_across_multilevel_hierarchy_differential() {
+    const EXTRA: &str = "urn:g:extra";
+    const UNPROJECTED: &str = "urn:g:background";
+
+    let st = Arc::new(
+        crate::configure_builder(crate::state::AppStateBuilder::standalone(
+            Default::default(),
+            Duration::from_secs(30),
+        ))
+        .build_standalone(),
+    );
+    let ds = st.attach("org", DbType::Mem, None).unwrap();
+    ds.store
+        .load(&[Source::from_bytes(
+            multilevel_reifier_trig(EXTRA, UNPROJECTED).into_bytes(),
+            RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+
+    // Tight maxFactsPerCommunity forces deterministic sort & truncate on both leaves and parents.
+    let s = settings(json!({
+        "projection": { "graphs": [ORG, EXTRA] },
+        "levels": 3,
+        "resolution": 0.5,
+        "minCommunitySize": 2,
+        "maxFactsPerCommunity": 6
+    }));
+    let run_ctx = Run {
+        st: &st,
+        ds,
+        settings: s,
+        mode: Mode::Build,
+        confirmed: true,
+        task: None,
+        task_id: "diff-1".into(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        limits: Limits::default(),
+    };
+    let principal = Principal::local();
+    let previous = BuildState::default();
+
+    let mut uncached_stats = SubjectFactStats::default();
+    let uncached = run_ctx
+        .prepare_uncached_reference(&principal, &previous, Some(&mut uncached_stats))
+        .unwrap();
+
+    let mut reused_stats = SubjectFactStats::default();
+    let reused = run_ctx
+        .prepare_with_cache(&principal, &previous, None, Some(&mut reused_stats))
+        .unwrap();
+
+    assert_prepared_eq(&reused, &uncached);
+
+    // Verify multi-level hierarchy was actually exercised.
+    let max_depth = reused.nodes.iter().map(|n| n.depth).max().unwrap_or(0);
+    assert!(
+        max_depth >= 1,
+        "expected multi-level hierarchy, got depths: {:?}",
+        reused.nodes.iter().map(|n| n.depth).collect::<Vec<_>>()
+    );
+    assert!(
+        reused
+            .nodes
+            .iter()
+            .any(|n| !n.leaf() && !n.facts.is_empty()),
+        "expected at least one non-leaf parent with selected edges/folded facts"
+    );
+
+    // Distinct subjects across all communities vs total memberships across levels.
+    let distinct_subjects: BTreeSet<&str> = reused
+        .nodes
+        .iter()
+        .flat_map(|n| n.members.iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        reused_stats.total_memberships,
+        uncached_stats.total_memberships
+    );
+    assert!(
+        reused_stats.total_memberships > distinct_subjects.len(),
+        "expected cross-level memberships ({}) > distinct subjects ({})",
+        reused_stats.total_memberships,
+        distinct_subjects.len()
+    );
+    assert_eq!(
+        uncached_stats.subject_reads,
+        uncached_stats.total_memberships
+    );
+    assert_eq!(
+        reused_stats.subject_reads,
+        distinct_subjects.len(),
+        "each distinct subject must be fetched exactly once: {reused_stats:?}"
+    );
+    assert_eq!(
+        reused_stats.cache_hits,
+        reused_stats.total_memberships - distinct_subjects.len(),
+        "every repeated membership across levels must hit the cache: {reused_stats:?}"
+    );
+    assert!(reused_stats.peak_cache_bytes > 0);
+
+    // Verify least named reifier selection across graphs on both leaf and parent facts,
+    // and confirm unprojected background graph facts never leaked in.
+    let mut saw_least_bridge_reifier = false;
+    let mut saw_least_leaf_reifier = false;
+    let mut saw_extra_only_reifier = false;
+    for n in &reused.nodes {
+        assert!(
+            n.facts.len() <= 6,
+            "truncation limit must hold for every community"
+        );
+        for f in &n.facts {
+            assert_ne!(
+                f.p, "<http://ex/secret>",
+                "unprojected background graph must not be read"
+            );
+            if f.s == "<http://ex/a0>" && f.p == "<http://ex/near>" && f.o == "<http://ex/b0>" {
+                assert_eq!(f.reifier.as_deref(), Some("<http://ex/reifier/a-least>"));
+                saw_least_bridge_reifier = true;
+            }
+            if f.s == "<http://ex/a0>" && f.p == "<http://ex/knows>" && f.o == "<http://ex/a1>" {
+                assert_eq!(f.reifier.as_deref(), Some("<http://ex/reifier/a-leaf>"));
+                saw_least_leaf_reifier = true;
+            }
+            if f.s == "<http://ex/c0>" && f.p == "<http://ex/near>" && f.o == "<http://ex/d0>" {
+                assert_eq!(
+                    f.reifier.as_deref(),
+                    Some("<http://ex/reifier/c-only-extra>")
+                );
+                saw_extra_only_reifier = true;
+            }
+        }
+    }
+    assert!(
+        saw_least_bridge_reifier && saw_least_leaf_reifier && saw_extra_only_reifier,
+        "expected reified facts to be verified across leaf and parent levels"
+    );
+}
+
+/// EXT-13 budget & pool test: retained subject-fact cache bytes are pre-admitted and
+/// charged against the run's byte allowance, `query_memory_bytes`, and the server
+/// `QueryPool`, cleanly evicting or falling back without changing output or leaking grants.
+#[test]
+fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
+    const EXTRA: &str = "urn:g:extra";
+    const UNPROJECTED: &str = "urn:g:background";
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = Arc::new(
+        crate::state::AppState::with_memory(
+            dir.path(),
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+            Some(16 << 20),
+        )
+        .unwrap(),
+    );
+    let pool = st.catalog.pool().expect("query pool configured").clone();
+    let ds = st.attach("org", DbType::Mem, None).unwrap();
+    ds.store
+        .load(&[Source::from_bytes(
+            multilevel_reifier_trig(EXTRA, UNPROJECTED).into_bytes(),
+            RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+
+    let s = settings(json!({
+        "projection": { "graphs": [ORG, EXTRA] },
+        "levels": 3,
+        "resolution": 0.5,
+        "minCommunitySize": 2,
+        "maxFactsPerCommunity": 6
+    }));
+    let principal = Principal::local();
+    let previous = BuildState::default();
+
+    let make_run = |limits: Limits| Run {
+        st: &st,
+        ds: ds.clone(),
+        settings: s.clone(),
+        mode: Mode::Build,
+        confirmed: true,
+        task: None,
+        task_id: "budget-test".into(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        limits,
+    };
+
+    let uncached = make_run(Limits::default())
+        .prepare_uncached_reference(&principal, &previous, None)
+        .unwrap();
+    let distinct_subjects: BTreeSet<&str> = uncached
+        .nodes
+        .iter()
+        .flat_map(|n| n.members.iter().map(String::as_str))
+        .collect();
+
+    // 1. Uncontended pooled run: reuses all subjects and releases all pool credit on drop.
+    let mut pooled_stats = SubjectFactStats::default();
+    let pooled = make_run(Limits::default())
+        .prepare_with_cache(&principal, &previous, None, Some(&mut pooled_stats))
+        .unwrap();
+    assert_prepared_eq(&pooled, &uncached);
+    assert_eq!(pooled_stats.subject_reads, distinct_subjects.len());
+    assert!(pooled_stats.peak_cache_bytes > 0);
+    assert_eq!(
+        pool.granted(),
+        0,
+        "subject-fact cache must release all query pool grants after prepare"
+    );
+
+    // 2. Tight `Run.limits.bytes` (one third of peak): caps retained bytes, triggers eviction
+    //    or budget skipping, falls back to re-reading evicted subjects, and matches output.
+    let tight_cap = (pooled_stats.peak_cache_bytes / 3).max(512);
+    let mut tight_stats = SubjectFactStats::default();
+    let tight = make_run(Limits {
+        bytes: tight_cap,
+        ..Limits::default()
+    })
+    .prepare_with_cache(&principal, &previous, None, Some(&mut tight_stats))
+    .unwrap();
+    assert_prepared_eq(&tight, &uncached);
+    assert!(
+        tight_stats.peak_cache_bytes <= tight_cap,
+        "peak retained bytes {} exceeded cap {tight_cap}",
+        tight_stats.peak_cache_bytes
+    );
+    assert!(
+        tight_stats.evictions > 0 || tight_stats.skipped_for_budget > 0,
+        "expected tight budget to evict or skip caching: {tight_stats:?}"
+    );
+    assert!(
+        tight_stats.subject_reads > distinct_subjects.len()
+            && tight_stats.subject_reads <= tight_stats.total_memberships,
+        "expected partial fallback reads under tight cap: {tight_stats:?}"
+    );
+    assert_eq!(pool.granted(), 0);
+
+    // 3. Zero budget (`Run.limits.bytes = 0`): clean full fallback with zero cached bytes.
+    let mut zero_stats = SubjectFactStats::default();
+    let zero = make_run(Limits {
+        bytes: 0,
+        ..Limits::default()
+    })
+    .prepare_with_cache(&principal, &previous, None, Some(&mut zero_stats))
+    .unwrap();
+    assert_prepared_eq(&zero, &uncached);
+    assert_eq!(zero_stats.peak_cache_bytes, 0);
+    assert_eq!(zero_stats.cache_hits, 0);
+    assert_eq!(zero_stats.subject_reads, zero_stats.total_memberships);
+    assert_eq!(pool.granted(), 0);
+
+    // 4. `opts.max_memory_bytes` (from `st.limits.query_memory_bytes`) bounds the cache cap.
+    let q_opts = QueryOptions {
+        max_memory_bytes: Some(tight_cap),
+        ..Default::default()
+    };
+    assert_eq!(
+        subject_cache_base_limit(&Limits::default(), &q_opts, None, None),
+        tight_cap
+    );
+
+    // 5. Contended pool: hold 12 MiB of the 16 MiB pool so only 4 MiB remains; prepare
+    //    shares a single granule cleanly, matches uncached output, and releases its grant.
+    let hog = pool.try_grant(12 << 20).expect("hold 12 MiB of pool");
+    let mut contended_stats = SubjectFactStats::default();
+    let contended = make_run(Limits::default())
+        .prepare_with_cache(&principal, &previous, None, Some(&mut contended_stats))
+        .unwrap();
+    assert_prepared_eq(&contended, &uncached);
+    assert_eq!(
+        pool.granted(),
+        12 << 20,
+        "prepare must release all of its own pool granules under contention"
+    );
+    drop(hog);
+    assert_eq!(pool.granted(), 0);
+}
+
+/// EXT-13 review-policy differential test: cross-level subject-fact reuse under an active
+/// review policy preserves output-only origin filtering, policy-dependent fact digests,
+/// least named reifier across ordinary + output graphs, and evidence claims across both
+/// full reuse and tight-budget eviction.
+#[test]
+fn prepare_reuses_subject_facts_under_review_policy_differential() {
+    use oxrdf::{Literal, NamedNode, Triple};
+    use sparkles::access::GraphAccess;
+    use sparkles::evidence::{
+        self, ClaimInput, ClaimKind, ConflictMode, DecisionInput, Disposition, EvidenceInput,
+        Polarity, Policy, ProposeOptions, RecordKey, RecordRef, RecordVersion, ReviewOptions,
+        Settings, Sha256Digest, SourceContent, SourceRevisionInput,
+    };
+    use sparkles::task::Control;
+
+    const SOURCES: &str = "urn:ev:sources";
+    const CLAIMS: &str = "urn:ev:claims";
+    const HIDDEN_CLAIMS: &str = "urn:ev:hidden-claims";
+    const DECISIONS: &str = "urn:ev:decisions";
+    const SUPPORTS: &str = "urn:ev:supports";
+    const ACCEPTED: &str = "urn:ev:accepted";
+
+    let iri = |s: &str| NamedNode::new(s).unwrap();
+    let ex = |local: &str| iri(&format!("http://ex/{local}"));
+    let sha = |t: &str| Sha256Digest::of_bytes(t.as_bytes(), &Control::none()).unwrap();
+    let all = || Some(Arc::new(GraphAccess::all()));
+
+    let st = Arc::new(
+        crate::configure_builder(crate::state::AppStateBuilder::standalone(
+            Default::default(),
+            Duration::from_secs(30),
+        ))
+        .build_standalone(),
+    );
+    let ds = st.attach("ev", DbType::Mem, None).unwrap();
+    let prep = sparkles::access::Preparation::new(Control::none(), 64 << 20).unwrap();
+    ds.dataset
+        .store()
+        .activate_memory_configuration_history(&prep)
+        .unwrap();
+    drop(prep);
+
+    let ev_settings = Settings {
+        enabled: true,
+        source_records: vec![SOURCES.into()],
+        proposals: vec![CLAIMS.into(), HIDDEN_CLAIMS.into()],
+        decisions: vec![DECISIONS.into()],
+        supports: vec![SUPPORTS.into()],
+        projections: vec![ACCEPTED.into()],
+        policies: [(
+            "main".into(),
+            Policy {
+                version: 1,
+                admitted_kinds: vec![ClaimKind::Reported],
+                required_scope: vec![],
+                conflicts: ConflictMode::AdmitLabelled,
+                boundary: vec![SOURCES.into(), CLAIMS.into(), HIDDEN_CLAIMS.into()],
+                decisions: DECISIONS.into(),
+                supports: SUPPORTS.into(),
+                output: ACCEPTED.into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    evidence::configure(&ds.dataset, &ev_settings, &Control::none()).unwrap();
+
+    // Load 4 clusters in 2 pairs into ORG so we get a multi-level hierarchy, plus
+    // a dual-graph triple (ORG + ACCEPTED) and competing reifiers.
+    let mut trig = format!("<{ORG}> {{\n");
+    for c in ["a", "b", "c", "d"] {
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                trig.push_str(&format!(
+                    "<http://ex/{c}{i}> <http://ex/knows> <http://ex/{c}{j}> .\n"
+                ));
+            }
+        }
+    }
+    for (x, y) in [("a", "b"), ("c", "d")] {
+        for i in 0..3 {
+            trig.push_str(&format!(
+                "<http://ex/{x}{i}> <http://ex/near> <http://ex/{y}{i}> .\n"
+            ));
+        }
+    }
+    trig.push_str("<http://ex/b4> <http://ex/far> <http://ex/c4> .\n");
+    // Dual-graph fact also present in ORG (so even with a hidden claim it stays visible).
+    trig.push_str("<http://ex/a0> <http://ex/dual> <http://ex/b0> .\n");
+    trig.push_str("}\n");
+    ds.store
+        .load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+
+    let propose_and_accept = |proposal_graph: &str, source_tag: &str, proposition: Triple| {
+        let rk = |k: &str| RecordKey::new(k).unwrap();
+        let input = EvidenceInput {
+            revisions: vec![SourceRevisionInput {
+                version: RecordVersion::V1,
+                key: rk("rev"),
+                source: iri(&format!("urn:source:{source_tag}")),
+                source_key: rk(source_tag),
+                upstream_version: None,
+                content: SourceContent::MetadataOnly {
+                    digest: sha(source_tag),
+                },
+                metadata: Default::default(),
+                times: Default::default(),
+                lineage: Default::default(),
+                was_revision_of: None,
+            }],
+            claims: vec![ClaimInput {
+                version: RecordVersion::V1,
+                key: rk("claim"),
+                occurrence_key: rk("c"),
+                revision: RecordRef::Local(rk("rev")),
+                proposition,
+                kind: ClaimKind::Reported,
+                polarity: Polarity::Positive,
+                attributed_author: iri("urn:publisher"),
+                scope: Default::default(),
+                confidence: Default::default(),
+                validity: None,
+            }],
+            ..Default::default()
+        };
+        let mut po = ProposeOptions::new(iri("urn:principal:importer"));
+        po.proposal_graph = Some(iri(proposal_graph));
+        let proposed = evidence::propose(
+            None,
+            &ds.dataset,
+            &ds.dataset,
+            &input,
+            &po,
+            &mut |_, _| all(),
+            &Control::none(),
+        )
+        .unwrap();
+        let rec = proposed.records.iter().find(|r| r.key == "claim").unwrap();
+        let mut ro = ReviewOptions::new(iri("urn:principal:reviewer"));
+        ro.if_head = Some(ds.store.head_commit().seq);
+        evidence::review(
+            None,
+            &ds.dataset,
+            &ds.dataset,
+            "main",
+            1,
+            &[DecisionInput {
+                key: "d".into(),
+                target: rec.iri.clone(),
+                target_digest: rec.digest,
+                disposition: Disposition::Accepted,
+                supersedes: None,
+            }],
+            &ro,
+            &mut |_, _| all(),
+            &Control::none(),
+        )
+        .unwrap();
+    };
+
+    // 1. Output-only triple WITH a visible accepted claim (must be kept with policy digest).
+    propose_and_accept(
+        CLAIMS,
+        "vis-bridge",
+        Triple::new(ex("a1"), ex("evBridge"), ex("b1")),
+    );
+    propose_and_accept(
+        CLAIMS,
+        "vis-leaf",
+        Triple::new(ex("a0"), ex("evNote"), Literal::new_simple_literal("cited")),
+    );
+    // 2. Output-only triple whose accepted claim lives in HIDDEN_CLAIMS (must be excluded
+    //    for a principal that cannot read HIDDEN_CLAIMS!).
+    propose_and_accept(
+        HIDDEN_CLAIMS,
+        "hidden-only",
+        Triple::new(ex("a2"), ex("evHiddenOnly"), ex("b2")),
+    );
+    // 3. Dual-graph triple (in ORG AND ACCEPTED) whose accepted claim is in HIDDEN_CLAIMS
+    //    (must remain visible as an ordinary fact because `!o.only_output`!).
+    propose_and_accept(
+        HIDDEN_CLAIMS,
+        "hidden-dual",
+        Triple::new(ex("a0"), ex("dual"), ex("b0")),
+    );
+
+    // Restrict the principal so it reads everything EXCEPT HIDDEN_CLAIMS.
+    let principal = Principal::local().hiding_graphs(&[HIDDEN_CLAIMS.to_string()]);
+
+    let s = settings(json!({
+        "projection": { "graphs": [ORG] },
+        "levels": 3,
+        "resolution": 0.5,
+        "minCommunitySize": 2,
+        "reviewPolicy": "main"
+    }));
+    let previous = BuildState::default();
+    let make_run = |limits: Limits| Run {
+        st: &st,
+        ds: ds.clone(),
+        settings: s.clone(),
+        mode: Mode::Build,
+        confirmed: true,
+        task: None,
+        task_id: "ev-diff".into(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        limits,
+    };
+
+    let mut uncached_stats = SubjectFactStats::default();
+    let uncached = make_run(Limits::default())
+        .prepare_uncached_reference(&principal, &previous, Some(&mut uncached_stats))
+        .unwrap();
+
+    let mut reused_stats = SubjectFactStats::default();
+    let reused = make_run(Limits::default())
+        .prepare_with_cache(&principal, &previous, None, Some(&mut reused_stats))
+        .unwrap();
+
+    assert_prepared_eq(&reused, &uncached);
+
+    // Verify multi-level reuse happened under the review policy.
+    let distinct_subjects: BTreeSet<&str> = reused
+        .nodes
+        .iter()
+        .flat_map(|n| n.members.iter().map(String::as_str))
+        .collect();
+    assert!(reused_stats.total_memberships > distinct_subjects.len());
+    assert_eq!(reused_stats.subject_reads, distinct_subjects.len());
+    assert_eq!(
+        reused_stats.cache_hits,
+        reused_stats.total_memberships - distinct_subjects.len()
+    );
+
+    // Verify exact policy-dependent origin filtering across both leaf and parent levels.
+    let all_facts: Vec<&Fact> = reused.nodes.iter().flat_map(|n| n.facts.iter()).collect();
+    assert!(
+        all_facts
+            .iter()
+            .any(|f| f.p == "<http://ex/evBridge>" && f.s == "<http://ex/a1>"),
+        "visible output-only inter-child bridge must be kept"
+    );
+    assert!(
+        all_facts
+            .iter()
+            .any(|f| f.p == "<http://ex/evNote>" && f.s == "<http://ex/a0>"),
+        "visible output-only leaf fact must be kept"
+    );
+    assert!(
+        !all_facts.iter().any(|f| f.p == "<http://ex/evHiddenOnly>"),
+        "hidden output-only fact must be excluded across every level"
+    );
+    assert!(
+        all_facts
+            .iter()
+            .any(|f| f.p == "<http://ex/dual>" && f.s == "<http://ex/a0>"),
+        "dual-graph fact present in ORG must remain visible even when its claim is hidden"
+    );
+
+    // Also verify tight cache cap under review policy produces identical output & evidence.
+    let mut tight_stats = SubjectFactStats::default();
+    let tight = make_run(Limits::default())
+        .prepare_with_cache(
+            &principal,
+            &previous,
+            Some((reused_stats.peak_cache_bytes / 3).max(512)),
+            Some(&mut tight_stats),
+        )
+        .unwrap();
+    assert_prepared_eq(&tight, &uncached);
+    assert!(tight_stats.evictions > 0 || tight_stats.skipped_for_budget > 0);
+}
+
+/// EXT-13 explicit 3-level folded-member + zero-fact-subject differential test: verifies
+/// leaves, folded members at multiple levels, inter-child edges, edges to folded members,
+/// zero-fact subjects, deterministic truncation, and Belady eviction match uncached output.
+#[test]
+fn prepare_populate_community_facts_handles_folded_nodes_and_zero_fact_subjects() {
+    const G2: &str = "urn:g:g2";
+    let st = Arc::new(
+        crate::configure_builder(crate::state::AppStateBuilder::standalone(
+            Default::default(),
+            Duration::from_secs(30),
+        ))
+        .build_standalone(),
+    );
+    let ds = st.attach("org", DbType::Mem, None).unwrap();
+    let trig = format!(
+        r#"
+<{ORG}> {{
+  <http://ex/n0> <http://ex/knows> <http://ex/n1> .
+  <http://ex/n0> <http://ex/knows> <http://ex/n2> .
+  <http://ex/n0> <http://ex/aToFolded> <http://ex/f1> .
+  <http://ex/n0> <http://ex/note> "n0-a" .
+  <http://ex/n0> <http://ex/note> "n0-b" .
+  <http://ex/n1> <http://ex/knows> <http://ex/n3> .
+  <http://ex/n2> <http://ex/knows> <http://ex/n3> .
+  <http://ex/n2> <http://ex/toRootFolded> <http://ex/f0> .
+  <http://ex/f1> <http://ex/foldedNote> "folded-1" .
+  <http://ex/f1> <http://ex/foldedEdge> <http://ex/n1> .
+  <http://ex/f0> <http://ex/rootFoldedNote> "folded-0" .
+  <http://ex/reifier/z> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://ex/n0> <http://ex/aToFolded> <http://ex/f1> )>> .
+}}
+<{G2}> {{
+  <http://ex/n0> <http://ex/aToFolded> <http://ex/f1> .
+  <http://ex/reifier/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://ex/n0> <http://ex/aToFolded> <http://ex/f1> )>> .
+}}
+"#
+    );
+    ds.store
+        .load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+
+    // 3-level hierarchy:
+    //   0 (depth 0, root): children [1, 2], folded [<http://ex/f0>, <http://ex/empty_root>]
+    //   1 (depth 1, parent): children [3, 4], folded [<http://ex/f1>]
+    //   2 (depth 1, leaf): [<http://ex/n3>, <http://ex/empty_shared>]
+    //   3 (depth 2, leaf): [<http://ex/n0>, <http://ex/n1>]
+    //   4 (depth 2, leaf): [<http://ex/n2>]
+    let mk_node = |iri: &str,
+                   depth: u32,
+                   parent: Option<usize>,
+                   children: Vec<usize>,
+                   mut members: Vec<&str>| {
+        members.sort();
+        members.dedup();
+        Node {
+            iri: iri.into(),
+            depth,
+            parent,
+            children,
+            members: members.into_iter().map(String::from).collect(),
+            inherited: None,
+            fact_count: 0,
+            facts: Vec::new(),
+            digests: Vec::new(),
+        }
+    };
+    let template = vec![
+        mk_node(
+            "urn:c:0",
+            0,
+            None,
+            vec![1, 2],
+            vec![
+                "<http://ex/n0>",
+                "<http://ex/n1>",
+                "<http://ex/n2>",
+                "<http://ex/n3>",
+                "<http://ex/f0>",
+                "<http://ex/f1>",
+                "<http://ex/empty_shared>",
+                "<http://ex/empty_root>",
+            ],
+        ),
+        mk_node(
+            "urn:c:1",
+            1,
+            Some(0),
+            vec![3, 4],
+            vec![
+                "<http://ex/n0>",
+                "<http://ex/n1>",
+                "<http://ex/n2>",
+                "<http://ex/f1>",
+            ],
+        ),
+        mk_node(
+            "urn:c:2",
+            1,
+            Some(0),
+            vec![],
+            vec!["<http://ex/n3>", "<http://ex/empty_shared>"],
+        ),
+        mk_node(
+            "urn:c:3",
+            2,
+            Some(1),
+            vec![],
+            vec!["<http://ex/n0>", "<http://ex/n1>"],
+        ),
+        mk_node("urn:c:4", 2, Some(1), vec![], vec!["<http://ex/n2>"]),
+    ];
+
+    let s = settings(json!({
+        "projection": { "graphs": [ORG, G2] },
+        "maxFactsPerCommunity": 3
+    }));
+    let run_ctx = Run {
+        st: &st,
+        ds: ds.clone(),
+        settings: s,
+        mode: Mode::Build,
+        confirmed: true,
+        task: None,
+        task_id: "folded-diff".into(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        limits: Limits::default(),
+    };
+    let view = BuildView::Snapshot(ds.store.snapshot());
+    let opts = QueryOptions::default();
+    let graphs = vec![format!("<{ORG}>"), format!("<{G2}>")];
+
+    let mut uncached_nodes = template.clone();
+    let mut uncached_stats = SubjectFactStats::default();
+    run_ctx
+        .populate_community_facts_uncached_reference(
+            &view,
+            &opts,
+            &graphs,
+            None,
+            &mut None,
+            &mut uncached_nodes,
+            Some(&mut uncached_stats),
+        )
+        .unwrap();
+
+    let mut reused_nodes = template.clone();
+    let mut reused_stats = SubjectFactStats::default();
+    run_ctx
+        .populate_community_facts(
+            &view,
+            &opts,
+            &graphs,
+            None,
+            &mut None,
+            &mut reused_nodes,
+            None,
+            Some(&mut reused_stats),
+        )
+        .unwrap();
+
+    let snap = |nodes: &[Node]| -> Vec<NodeSnapshot> {
+        nodes
+            .iter()
+            .map(|n| NodeSnapshot {
+                depth: n.depth,
+                parent: n.parent,
+                children: n.children.clone(),
+                members: n.members.clone(),
+                fact_count: n.fact_count,
+                facts: n.facts.clone(),
+                digests: n.digests.clone(),
+            })
+            .collect()
+    };
+
+    assert_eq!(snap(&reused_nodes), snap(&uncached_nodes));
+    // 8 distinct subjects across 17 total memberships across 3 levels (including zero-fact subjects).
+    assert_eq!(reused_stats.total_memberships, 17);
+    assert_eq!(uncached_stats.subject_reads, 17);
+    assert_eq!(reused_stats.subject_reads, 8);
+    assert_eq!(reused_stats.cache_hits, 9);
+    // Verify parent 1 kept its folded member's facts + child-to-folded edge with least
+    // reifier <a>, while deterministically truncating `<http://ex/knows>` under max=3.
+    assert!(
+        reused_nodes[1].facts.iter().any(|f| {
+            f.s == "<http://ex/n0>"
+                && f.p == "<http://ex/aToFolded>"
+                && f.o == "<http://ex/f1>"
+                && f.reifier.as_deref() == Some("<http://ex/reifier/a>")
+        }),
+        "parent 1 must preserve child-to-folded edge and least named reifier: {:?}",
+        reused_nodes[1].facts
+    );
+    assert!(
+        !reused_nodes[1]
+            .facts
+            .iter()
+            .any(|f| f.p == "<http://ex/knows>" && f.o == "<http://ex/n2>"),
+        "parent 1 must deterministically truncate lexicographically larger inter-child edge: {:?}",
+        reused_nodes[1].facts
+    );
+    assert!(
+        reused_nodes[1]
+            .facts
+            .iter()
+            .any(|f| f.s == "<http://ex/f1>"),
+        "parent 1 must include its folded member's own facts: {:?}",
+        reused_nodes[1].facts
+    );
+    assert!(
+        reused_nodes[0]
+            .facts
+            .iter()
+            .any(|f| f.s == "<http://ex/f0>"),
+        "root must include its folded member's own facts: {:?}",
+        reused_nodes[0].facts
+    );
+
+    // Also verify tight cap (allowing ~2 subjects) produces exact same snapshots.
+    let mut tight_nodes = template;
+    let mut tight_stats = SubjectFactStats::default();
+    run_ctx
+        .populate_community_facts(
+            &view,
+            &opts,
+            &graphs,
+            None,
+            &mut None,
+            &mut tight_nodes,
+            Some(900),
+            Some(&mut tight_stats),
+        )
+        .unwrap();
+    assert_eq!(snap(&tight_nodes), snap(&uncached_nodes));
+    assert!(tight_stats.peak_cache_bytes <= 900);
+    assert!(tight_stats.evictions > 0 || tight_stats.skipped_for_budget > 0);
+}

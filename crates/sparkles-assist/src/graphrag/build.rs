@@ -47,6 +47,11 @@ pub const CONFIRM_WAIT: Duration = Duration::from_secs(24 * 3600);
 pub const TASK_KIND: &str = "graphrag";
 /// The most members named in one query.
 const CHUNK: usize = 400;
+/// Default memory cap for the cross-level subject-fact cache during `prepare` (64 MiB),
+/// further bounded by the run's byte allowance, query memory limit, and memory pool.
+const SUBJECT_FACT_CACHE_BYTES: u64 = 64 << 20;
+/// Fixed overhead charged per cached subject entry (map bucket + eviction index).
+const SUBJECT_CACHE_ENTRY_OVERHEAD: u64 = 128;
 /// The bytes the byte bound adds for the request envelope of an estimate.
 const ENVELOPE_BYTES: usize = 512;
 /// How long one model call may take, at most.
@@ -192,13 +197,20 @@ impl BuildView {
     }
 }
 
-/// The rows of a query over a build view.
-fn rows(
+fn run_error(e: sparkles::Error) -> RunError {
+    match e {
+        sparkles::Error::Cancelled => RunError::Cancelled,
+        e => failed(e),
+    }
+}
+
+/// The rows of a query over a build view, preserving engine error variants.
+fn rows_raw(
     view: &BuildView,
     store: &sparkles::store::Store,
     q: &str,
     opts: &QueryOptions,
-) -> Result<sparql::output::OwnedRows, RunError> {
+) -> Result<sparql::output::OwnedRows, sparkles::Error> {
     let result = match view {
         BuildView::Snapshot(snap) => sparql::query(snap.clone(), q, opts),
         BuildView::Source { source, .. } => {
@@ -209,10 +221,17 @@ fn rows(
             sparql::query_source(source.clone(), store, q, &source_opts)
         }
     };
-    result.and_then(|r| r.rows()).map_err(|e| match e {
-        sparkles::Error::Cancelled => RunError::Cancelled,
-        e => failed(e),
-    })
+    result.and_then(|r| r.rows())
+}
+
+/// The rows of a query over a build view.
+fn rows(
+    view: &BuildView,
+    store: &sparkles::store::Store,
+    q: &str,
+    opts: &QueryOptions,
+) -> Result<sparql::output::OwnedRows, RunError> {
+    rows_raw(view, store, q, opts).map_err(run_error)
 }
 
 fn nt(t: &Option<Term>) -> Option<String> {
@@ -273,6 +292,329 @@ struct Origin {
     output: bool,
     /// no other graph of the projection holds it
     only_output: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubjectFactStats {
+    /// Total community-member appearances across all hierarchy levels.
+    pub(crate) total_memberships: usize,
+    /// Subject lookups issued to `facts_of` (sum of queried subject counts).
+    pub(crate) subject_reads: usize,
+    /// Number of `facts_of` query batches executed.
+    pub(crate) query_batches: usize,
+    /// Member lookups satisfied from the cross-level subject-fact cache.
+    pub(crate) cache_hits: usize,
+    /// Cached subjects evicted due to byte budget or pool pressure.
+    pub(crate) evictions: usize,
+    /// Multi-level subjects skipped from caching because they did not fit the budget.
+    pub(crate) skipped_for_budget: usize,
+    /// Peak retained bytes charged to the subject-fact cache during `prepare`.
+    pub(crate) peak_cache_bytes: u64,
+}
+
+struct CachedSubject {
+    facts: Vec<Fact>,
+    bytes: u64,
+    next_use: usize,
+}
+
+/// Conservative byte estimate for one retained subject entry in [`SubjectFactCache`].
+fn subject_entry_bytes(subject: &str, facts: &[Fact], vec_cap: usize) -> u64 {
+    // Charge map key + eviction index key, Vec header + allocated Fact slots, and each
+    // Fact's allocated string capacities plus fixed map/tree overhead.
+    let key_bytes = (std::mem::size_of::<String>() + subject.len()) as u64 * 2;
+    let vec_bytes = std::mem::size_of::<Vec<Fact>>() as u64
+        + (vec_cap as u64).saturating_mul(std::mem::size_of::<Fact>() as u64);
+    let heap_bytes: u64 = facts
+        .iter()
+        .map(|f| {
+            (f.s.capacity()
+                + f.p.capacity()
+                + f.o.capacity()
+                + f.reifier.as_ref().map_or(0, String::capacity)) as u64
+        })
+        .sum();
+    SUBJECT_CACHE_ENTRY_OVERHEAD
+        .saturating_add(key_bytes)
+        .saturating_add(vec_bytes)
+        .saturating_add(heap_bytes)
+}
+
+/// Effective base byte cap for the cross-level subject-fact cache.
+fn subject_cache_base_limit(
+    run_limits: &Limits,
+    opts: &QueryOptions,
+    grant: Option<&Arc<sparkles::sparql::pool::PoolGrant>>,
+    override_limit: Option<u64>,
+) -> u64 {
+    let mut cap = SUBJECT_FACT_CACHE_BYTES.min(run_limits.bytes);
+    if let Some(limit) = opts.max_memory_bytes {
+        cap = cap.min(limit);
+    }
+    if let Some(grant) = grant {
+        cap = cap.min(grant.pool().capacity() / 2);
+    }
+    if let Some(limit) = override_limit {
+        cap = cap.min(limit);
+    }
+    cap
+}
+
+/// Bounded cross-level cache of evidence-filtered facts per subject under a fixed
+/// authorized build view. Retains entries only after pre-admitting their estimated bytes
+/// against the run's byte budget and optional query memory pool grant, and evicts entries
+/// needed furthest in the future when capped.
+struct SubjectFactCache {
+    entries: HashMap<String, CachedSubject>,
+    /// `(next_use_step, subject)` ordered so `last()` is needed furthest in the future.
+    eviction: BTreeSet<(usize, String)>,
+    used_bytes: u64,
+    grant: Option<Arc<sparkles::sparql::pool::PoolGrant>>,
+    owns_grant: bool,
+    disabled: bool,
+    #[cfg(test)]
+    stats: SubjectFactStats,
+}
+
+impl SubjectFactCache {
+    fn new(grant: Option<Arc<sparkles::sparql::pool::PoolGrant>>, owns_grant: bool) -> Self {
+        Self {
+            entries: HashMap::new(),
+            eviction: BTreeSet::new(),
+            used_bytes: 0,
+            grant,
+            owns_grant,
+            disabled: false,
+            #[cfg(test)]
+            stats: SubjectFactStats::default(),
+        }
+    }
+
+    fn contains(&self, subject: &str) -> bool {
+        self.entries.contains_key(subject)
+    }
+
+    fn get(&self, subject: &str) -> Option<&[Fact]> {
+        self.entries.get(subject).map(|e| e.facts.as_slice())
+    }
+
+    fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    fn release_bytes(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.used_bytes = self.used_bytes.saturating_sub(bytes);
+        if let Some(grant) = &self.grant {
+            grant.release(bytes);
+        }
+    }
+
+    fn remove(&mut self, subject: &str) {
+        if let Some(entry) = self.entries.remove(subject) {
+            let removed = self.eviction.remove(&(entry.next_use, subject.to_string()));
+            debug_assert!(removed);
+            self.release_bytes(entry.bytes);
+        }
+    }
+
+    fn evict_furthest(&mut self) -> bool {
+        let Some((step, key)) = self.eviction.pop_last() else {
+            return false;
+        };
+        if let Some(entry) = self.entries.remove(&key) {
+            debug_assert_eq!(entry.next_use, step);
+            self.release_bytes(entry.bytes);
+            #[cfg(test)]
+            {
+                self.stats.evictions += 1;
+            }
+        }
+        true
+    }
+
+    /// Update a cached subject after `current_step`, retiring it immediately once it has
+    /// no remaining community appearances.
+    fn advance_use(&mut self, subject: &str, current_step: usize, next_use: Option<usize>) {
+        let Some(next) = next_use else {
+            self.remove(subject);
+            return;
+        };
+        if let Some(entry) = self.entries.get_mut(subject) {
+            let removed = self.eviction.remove(&(entry.next_use, subject.to_string()));
+            debug_assert!(removed && entry.next_use == current_step);
+            entry.next_use = next;
+            self.eviction.insert((next, subject.to_string()));
+        }
+    }
+
+    /// Evict furthest-future entries until `used_bytes <= limit`, leaving entries needed
+    /// at or before `min_step` intact.
+    fn shrink_above_step(&mut self, limit: u64, min_step: usize) {
+        let mut evicted = false;
+        while self.used_bytes > limit
+            && self
+                .eviction
+                .last()
+                .is_some_and(|&(step, _)| step > min_step)
+        {
+            if !self.evict_furthest() {
+                break;
+            }
+            evicted = true;
+        }
+        if evicted
+            && self.owns_grant
+            && let Some(grant) = &self.grant
+        {
+            grant.trim_to_used();
+        }
+    }
+
+    /// Evict furthest-future entries until `used_bytes <= limit`.
+    fn shrink_to(&mut self, limit: u64) {
+        let mut evicted = false;
+        while self.used_bytes > limit {
+            if !self.evict_furthest() {
+                break;
+            }
+            evicted = true;
+        }
+        if evicted
+            && self.owns_grant
+            && let Some(grant) = &self.grant
+        {
+            grant.trim_to_used();
+        }
+    }
+
+    /// Drop every cached entry, release all pool credit, and disable further caching for
+    /// this run so mandatory queries never fail from optional cache retention.
+    fn clear_and_disable(&mut self) {
+        #[cfg(test)]
+        {
+            self.stats.evictions += self.entries.len();
+        }
+        self.entries.clear();
+        self.eviction.clear();
+        let bytes = self.used_bytes;
+        self.release_bytes(bytes);
+        if self.owns_grant
+            && let Some(grant) = &self.grant
+        {
+            grant.trim_to_used();
+        }
+        self.disabled = true;
+    }
+
+    /// Pre-admit and retain `facts` for `subject` (next needed at `next_use`) under
+    /// `limit` and any active pool grant, evicting strictly further-future entries when
+    /// needed or falling back without caching when capped.
+    fn admit(&mut self, subject: String, mut facts: Vec<Fact>, next_use: usize, limit: u64) {
+        if self.disabled || limit == 0 || self.entries.contains_key(&subject) {
+            if !self.entries.contains_key(&subject) {
+                #[cfg(test)]
+                {
+                    self.stats.skipped_for_budget += 1;
+                }
+            }
+            return;
+        }
+        facts.shrink_to_fit();
+        let bytes = subject_entry_bytes(&subject, &facts, facts.capacity());
+        if bytes > limit {
+            #[cfg(test)]
+            {
+                self.stats.skipped_for_budget += 1;
+            }
+            return;
+        }
+        if self.used_bytes.saturating_add(bytes) > limit {
+            let needed = self.used_bytes.saturating_add(bytes) - limit;
+            let mut reclaimable = 0u64;
+            for &(step, ref key) in self.eviction.iter().rev() {
+                if step <= next_use {
+                    break;
+                }
+                if let Some(entry) = self.entries.get(key) {
+                    reclaimable = reclaimable.saturating_add(entry.bytes);
+                    if reclaimable >= needed {
+                        break;
+                    }
+                }
+            }
+            if reclaimable < needed {
+                #[cfg(test)]
+                {
+                    self.stats.skipped_for_budget += 1;
+                }
+                return;
+            }
+            while self.used_bytes.saturating_add(bytes) > limit {
+                if !self.evict_furthest() {
+                    break;
+                }
+            }
+            if self.owns_grant
+                && let Some(grant) = &self.grant
+            {
+                grant.trim_to_used();
+            }
+        }
+        if let Some(grant) = self.grant.clone() {
+            loop {
+                match grant.charge(bytes) {
+                    Ok(()) => break,
+                    Err(_) => {
+                        let can_evict = self
+                            .eviction
+                            .last()
+                            .is_some_and(|&(step, _)| step > next_use);
+                        if !can_evict {
+                            #[cfg(test)]
+                            {
+                                self.stats.skipped_for_budget += 1;
+                            }
+                            return;
+                        }
+                        self.evict_furthest();
+                        if self.owns_grant {
+                            grant.trim_to_used();
+                        }
+                    }
+                }
+            }
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        #[cfg(test)]
+        {
+            self.stats.peak_cache_bytes = self.stats.peak_cache_bytes.max(self.used_bytes);
+        }
+        self.eviction.insert((next_use, subject.clone()));
+        self.entries.insert(
+            subject,
+            CachedSubject {
+                facts,
+                bytes,
+                next_use,
+            },
+        );
+    }
+}
+
+impl Drop for SubjectFactCache {
+    fn drop(&mut self) {
+        let bytes = self.used_bytes;
+        self.release_bytes(bytes);
+        if self.owns_grant
+            && let Some(grant) = &self.grant
+        {
+            grant.trim_to_used();
+        }
+    }
 }
 
 /// What the reports graph holds about a community before the run.
@@ -613,6 +955,46 @@ impl Run<'_> {
     /// reads the evidence view's snapshot throughout (spec C25, "Reports on accepted
     /// evidence").
     fn prepare(&self, p: &Principal, previous: &BuildState) -> Result<Prepared, RunError> {
+        self.prepare_inner(
+            p,
+            previous,
+            None,
+            #[cfg(test)]
+            false,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn prepare_with_cache(
+        &self,
+        p: &Principal,
+        previous: &BuildState,
+        cache_cap_override: Option<u64>,
+        stats_out: Option<&mut SubjectFactStats>,
+    ) -> Result<Prepared, RunError> {
+        self.prepare_inner(p, previous, cache_cap_override, false, stats_out)
+    }
+
+    #[cfg(test)]
+    fn prepare_uncached_reference(
+        &self,
+        p: &Principal,
+        previous: &BuildState,
+        stats_out: Option<&mut SubjectFactStats>,
+    ) -> Result<Prepared, RunError> {
+        self.prepare_inner(p, previous, Some(0), true, stats_out)
+    }
+
+    fn prepare_inner(
+        &self,
+        p: &Principal,
+        previous: &BuildState,
+        cache_cap_override: Option<u64>,
+        #[cfg(test)] use_uncached_reference: bool,
+        #[cfg(test)] stats_out: Option<&mut SubjectFactStats>,
+    ) -> Result<Prepared, RunError> {
         self.check()?;
         let opts = options_of(self.st, &self.ds, p, self.cancel.clone());
         if self.settings.review_policy.is_some() {
@@ -748,114 +1130,39 @@ impl Run<'_> {
         self.progress(0.05, "reading the facts of each community");
         let graphs: Vec<String> = proj.graphs.iter().map(|g| format!("<{g}>")).collect();
         let mut info: HashMap<String, EntityInfo> = HashMap::new();
-        let order: Vec<usize> = (0..nodes.len()).rev().collect();
-        // a fact's digest covers its claims and their decisions under a policy (§5)
-        let digest = |ev: &Option<Evidence>, f: &Fact| -> u64 {
-            match ev {
-                Some(e) => {
-                    let pairs: Vec<(String, String)> = e
-                        .claims(&key(f))
-                        .iter()
-                        .map(|&i| e.pair(i).clone())
-                        .collect();
-                    super::evidence::fact_digest(f, &e.policy, &pairs)
-                }
-                None => fact_digest(f),
-            }
-        };
-        for (k, &i) in order.iter().enumerate() {
-            self.check()?;
-            if k % 64 == 0 {
-                self.progress(
-                    0.05 + 0.1 * k as f32 / order.len().max(1) as f32,
-                    "reading the facts of each community",
-                );
-            }
-            let read =
-                self.facts_of(&view, &opts, &graphs, &nodes[i].members, output.as_deref())?;
-            let facts: Vec<Fact> = match ev.as_mut() {
-                None => read.into_iter().map(|(f, _)| f).collect(),
-                Some(e) => {
-                    // a triple of the output graph enters with the claims the run can
-                    // cite, or as an ordinary fact when another graph also holds it
-                    let keys: Vec<TripleKey> = read
-                        .iter()
-                        .filter(|(_, o)| o.output)
-                        .map(|(f, _)| key(f))
-                        .collect();
-                    e.read(&keys)?;
-                    read.into_iter()
-                        .filter(|(f, o)| !o.only_output || !e.claims(&key(f)).is_empty())
-                        .map(|(f, _)| f)
-                        .collect()
-                }
-            };
-            if nodes[i].leaf() {
-                let members: BTreeSet<String> = nodes[i].members.iter().cloned().collect();
-                let chosen = report::select_facts(
-                    &members,
-                    &facts,
-                    self.settings.max_facts_per_community as usize,
-                );
-                nodes[i].fact_count = facts.len() as u64;
-                let mut d: Vec<u64> = chosen.iter().map(|f| digest(&ev, f)).collect();
-                d.sort_unstable();
-                d.dedup();
-                nodes[i].digests = d;
-                nodes[i].facts = chosen;
-            } else {
-                // edges between children, by the child that holds each end
-                let mut owner: HashMap<&str, usize> = HashMap::new();
-                for &c in &nodes[i].children {
-                    for m in &nodes[c].members {
-                        owner.insert(m.as_str(), c);
-                    }
-                }
-                // a folded member, too small for a community of its own, is reported
-                // by its parent (§2.1): all its facts go in, as a leaf's would
-                let folded: BTreeSet<String> = nodes[i]
-                    .members
-                    .iter()
-                    .filter(|m| !owner.contains_key(m.as_str()))
-                    .cloned()
-                    .collect();
-                let own = report::select_facts(
-                    &folded,
-                    &facts
-                        .iter()
-                        .filter(|f| folded.contains(&f.s))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                    self.settings.max_facts_per_community as usize,
-                );
-                let mut edges: Vec<Fact> = facts
-                    .iter()
-                    .filter(|f| {
-                        f.o.starts_with('<')
-                            && match (owner.get(f.s.as_str()), owner.get(f.o.as_str())) {
-                                (Some(a), Some(b)) => a != b,
-                                (Some(_), None) => folded.contains(&f.o),
-                                (None, _) => false,
-                            }
-                    })
-                    .cloned()
-                    .collect();
-                edges.sort();
-                edges.dedup();
-                let room =
-                    (self.settings.max_facts_per_community as usize).saturating_sub(own.len());
-                edges.truncate(room);
-                let mut d: Vec<u64> = own.iter().map(|f| digest(&ev, f)).collect();
-                d.sort_unstable();
-                d.dedup();
-                nodes[i].digests = d;
-                edges.extend(own);
-                edges.sort();
-                edges.dedup();
-                nodes[i].fact_count = facts.len() as u64;
-                nodes[i].facts = edges;
-            }
+        #[cfg(test)]
+        if use_uncached_reference {
+            self.populate_community_facts_uncached_reference(
+                &view,
+                &opts,
+                &graphs,
+                output.as_deref(),
+                &mut ev,
+                &mut nodes,
+                stats_out,
+            )?;
+        } else {
+            self.populate_community_facts(
+                &view,
+                &opts,
+                &graphs,
+                output.as_deref(),
+                &mut ev,
+                &mut nodes,
+                cache_cap_override,
+                stats_out,
+            )?;
         }
+        #[cfg(not(test))]
+        self.populate_community_facts(
+            &view,
+            &opts,
+            &graphs,
+            output.as_deref(),
+            &mut ev,
+            &mut nodes,
+            cache_cap_override,
+        )?;
         // labels and types of every entity an input names
         let mut entities: BTreeSet<String> = BTreeSet::new();
         for n in &nodes {
@@ -1100,17 +1407,421 @@ impl Run<'_> {
         Ok(out)
     }
 
+    /// Populate each community's `facts`, `fact_count`, and `digests` (finest first),
+    /// reusing per-subject facts across hierarchy levels under the fixed authorized build
+    /// view while bounding retained cache bytes against the GraphRAG budget.
+    #[allow(clippy::too_many_arguments)]
+    fn populate_community_facts(
+        &self,
+        view: &BuildView,
+        opts: &QueryOptions,
+        graphs: &[String],
+        output: Option<&str>,
+        ev: &mut Option<Evidence>,
+        nodes: &mut [Node],
+        cache_cap_override: Option<u64>,
+        #[cfg(test)] stats_out: Option<&mut SubjectFactStats>,
+    ) -> Result<(), RunError> {
+        let order: Vec<usize> = (0..nodes.len()).rev().collect();
+        let (fact_grant, owns_grant) = match &opts.grant {
+            Some(g) => (Some(g.clone()), false),
+            None => match opts
+                .pool
+                .as_ref()
+                .cloned()
+                .or_else(|| self.ds.dataset.query_options().pool)
+            {
+                Some(pool) => (Some(Arc::new(pool.empty_grant())), true),
+                None => (None, false),
+            },
+        };
+        let base_limit =
+            subject_cache_base_limit(&self.limits, opts, fact_grant.as_ref(), cache_cap_override);
+        // Share the fact grant with snapshot fact queries so cached entries and
+        // fact-reading queries reuse the same pool granules instead of double-reserving.
+        let fact_opts = match (view, &fact_grant) {
+            (BuildView::Snapshot(_), Some(g)) => QueryOptions {
+                grant: Some(g.clone()),
+                ..opts.clone()
+            },
+            _ => opts.clone(),
+        };
+        let mut cache = SubjectFactCache::new(fact_grant, owns_grant);
+        // For each subject, record the steps in `order` where it appears in reverse so
+        // `pop()` yields the current step and `last()` yields the next upcoming step.
+        let mut uses: HashMap<String, Vec<usize>> = HashMap::new();
+        if base_limit > 0 && !graphs.is_empty() {
+            for (k, &node_idx) in order.iter().enumerate().rev() {
+                for m in &nodes[node_idx].members {
+                    uses.entry(m.clone()).or_default().push(k);
+                }
+            }
+        }
+        // a fact's digest covers its claims and their decisions under a policy (§5)
+        let digest = |ev: &Option<Evidence>, f: &Fact| -> u64 {
+            match ev {
+                Some(e) => {
+                    let pairs: Vec<(String, String)> = e
+                        .claims(&key(f))
+                        .iter()
+                        .map(|&i| e.pair(i).clone())
+                        .collect();
+                    super::evidence::fact_digest(f, &e.policy, &pairs)
+                }
+                None => fact_digest(f),
+            }
+        };
+        for (k, &i) in order.iter().enumerate() {
+            self.check()?;
+            if k % 64 == 0 {
+                self.progress(
+                    0.05 + 0.1 * k as f32 / order.len().max(1) as f32,
+                    "reading the facts of each community",
+                );
+            }
+            #[cfg(test)]
+            {
+                cache.stats.total_memberships += nodes[i].members.len();
+            }
+            let mut missing: Vec<String> = nodes[i]
+                .members
+                .iter()
+                .filter(|m| !cache.contains(m.as_str()))
+                .cloned()
+                .collect();
+            let read = if missing.is_empty() || graphs.is_empty() {
+                Vec::new()
+            } else {
+                #[cfg(test)]
+                {
+                    cache.stats.query_batches += 1;
+                }
+                match self.facts_of_raw(view, &fact_opts, graphs, &missing, output) {
+                    Ok(read) => read,
+                    Err(sparkles::Error::BudgetExceeded(b))
+                        if matches!(
+                            b.kind,
+                            sparkles::BudgetKind::ServerMemory | sparkles::BudgetKind::Memory
+                        ) && cache.used_bytes() > 0 =>
+                    {
+                        cache.clear_and_disable();
+                        missing = nodes[i].members.clone();
+                        #[cfg(test)]
+                        {
+                            cache.stats.query_batches += 1;
+                        }
+                        self.facts_of(view, &fact_opts, graphs, &missing, output)?
+                    }
+                    Err(e) => return Err(run_error(e)),
+                }
+            };
+            #[cfg(test)]
+            {
+                let hits = nodes[i].members.len().saturating_sub(missing.len());
+                cache.stats.cache_hits += hits;
+                if !graphs.is_empty() {
+                    cache.stats.subject_reads += missing.len();
+                }
+            }
+            let filtered: Vec<Fact> = match ev.as_mut() {
+                None => read.into_iter().map(|(f, _)| f).collect(),
+                Some(e) => {
+                    // a triple of the output graph enters with the claims the run can
+                    // cite, or as an ordinary fact when another graph also holds it
+                    let keys: Vec<TripleKey> = read
+                        .iter()
+                        .filter(|(_, o)| o.output)
+                        .map(|(f, _)| key(f))
+                        .collect();
+                    if !keys.is_empty() {
+                        let keys_est: u64 = keys
+                            .iter()
+                            .filter(|k| !e.has_triple(k))
+                            .map(|k| (k.0.len() + k.1.len() + k.2.len()) as u64 + 64)
+                            .sum();
+                        let pre_limit =
+                            base_limit.min(e.remaining_bytes().saturating_sub(keys_est));
+                        cache.shrink_above_step(pre_limit, k);
+                        e.read(&keys)?;
+                    }
+                    read.into_iter()
+                        .filter(|(f, o)| !o.only_output || !e.claims(&key(f)).is_empty())
+                        .map(|(f, _)| f)
+                        .collect()
+                }
+            };
+            let mut fetched: HashMap<String, Vec<Fact>> = HashMap::with_capacity(missing.len());
+            for m in &missing {
+                fetched.insert(m.clone(), Vec::new());
+            }
+            for f in filtered {
+                fetched.entry(f.s.clone()).or_default().push(f);
+            }
+            if nodes[i].leaf() {
+                let total: usize = nodes[i]
+                    .members
+                    .iter()
+                    .map(|m| {
+                        cache
+                            .get(m.as_str())
+                            .or_else(|| fetched.get(m.as_str()).map(Vec::as_slice))
+                            .map_or(0, <[Fact]>::len)
+                    })
+                    .sum();
+                let mut facts: Vec<Fact> = Vec::with_capacity(total);
+                for m in &nodes[i].members {
+                    if let Some(fs) = cache
+                        .get(m.as_str())
+                        .or_else(|| fetched.get(m.as_str()).map(Vec::as_slice))
+                    {
+                        facts.extend_from_slice(fs);
+                    }
+                }
+                let members: BTreeSet<String> = nodes[i].members.iter().cloned().collect();
+                let chosen = report::select_facts(
+                    &members,
+                    &facts,
+                    self.settings.max_facts_per_community as usize,
+                );
+                nodes[i].fact_count = facts.len() as u64;
+                let mut d: Vec<u64> = chosen.iter().map(|f| digest(ev, f)).collect();
+                d.sort_unstable();
+                d.dedup();
+                nodes[i].digests = d;
+                nodes[i].facts = chosen;
+            } else {
+                // edges between children, by the child that holds each end
+                let mut owner: HashMap<&str, usize> = HashMap::new();
+                for &c in &nodes[i].children {
+                    for m in &nodes[c].members {
+                        owner.insert(m.as_str(), c);
+                    }
+                }
+                // a folded member, too small for a community of its own, is reported
+                // by its parent (§2.1): all its facts go in, as a leaf's would
+                let folded: BTreeSet<String> = nodes[i]
+                    .members
+                    .iter()
+                    .filter(|m| !owner.contains_key(m.as_str()))
+                    .cloned()
+                    .collect();
+                let mut folded_facts: Vec<Fact> = Vec::new();
+                let mut edges: Vec<Fact> = Vec::new();
+                let mut fact_count: u64 = 0;
+                for m in &nodes[i].members {
+                    let fs = cache
+                        .get(m.as_str())
+                        .or_else(|| fetched.get(m.as_str()).map(Vec::as_slice))
+                        .unwrap_or(&[]);
+                    fact_count += fs.len() as u64;
+                    if folded.contains(m) {
+                        folded_facts.extend_from_slice(fs);
+                    } else if let Some(&a) = owner.get(m.as_str()) {
+                        for f in fs {
+                            if f.o.starts_with('<')
+                                && match owner.get(f.o.as_str()) {
+                                    Some(&b) => a != b,
+                                    None => folded.contains(&f.o),
+                                }
+                            {
+                                edges.push(f.clone());
+                            }
+                        }
+                    }
+                }
+                let own = report::select_facts(
+                    &folded,
+                    &folded_facts,
+                    self.settings.max_facts_per_community as usize,
+                );
+                edges.sort();
+                edges.dedup();
+                let room =
+                    (self.settings.max_facts_per_community as usize).saturating_sub(own.len());
+                edges.truncate(room);
+                let mut d: Vec<u64> = own.iter().map(|f| digest(ev, f)).collect();
+                d.sort_unstable();
+                d.dedup();
+                nodes[i].digests = d;
+                edges.extend(own);
+                edges.sort();
+                edges.dedup();
+                nodes[i].fact_count = fact_count;
+                nodes[i].facts = edges;
+            }
+            if base_limit > 0 && !graphs.is_empty() && !cache.disabled {
+                // First retire or update cache hits from this community, freeing bytes
+                // of subjects whose last community just finished before admitting new ones.
+                let mut to_admit: Vec<(String, usize)> = Vec::new();
+                for m in &nodes[i].members {
+                    let next_use = uses.get_mut(m.as_str()).and_then(|steps| {
+                        let popped = steps.pop();
+                        debug_assert_eq!(popped, Some(k));
+                        steps.last().copied()
+                    });
+                    if cache.contains(m.as_str()) {
+                        cache.advance_use(m.as_str(), k, next_use);
+                    } else if let Some(next) = next_use {
+                        to_admit.push((m.clone(), next));
+                    }
+                }
+                let effective_limit = match ev.as_ref() {
+                    Some(e) => base_limit.min(e.remaining_bytes()),
+                    None => base_limit,
+                };
+                cache.shrink_to(effective_limit);
+                for (m, next) in to_admit {
+                    if let Some(fs) = fetched.remove(&m) {
+                        cache.admit(m, fs, next, effective_limit);
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        if let Some(out) = stats_out {
+            *out = cache.stats;
+        }
+        Ok(())
+    }
+
+    /// Reference uncached community fact population (rereading every community's members
+    /// at every level) used by differential tests to verify exact output equivalence.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn populate_community_facts_uncached_reference(
+        &self,
+        view: &BuildView,
+        opts: &QueryOptions,
+        graphs: &[String],
+        output: Option<&str>,
+        ev: &mut Option<Evidence>,
+        nodes: &mut [Node],
+        stats_out: Option<&mut SubjectFactStats>,
+    ) -> Result<(), RunError> {
+        let order: Vec<usize> = (0..nodes.len()).rev().collect();
+        let mut stats = SubjectFactStats::default();
+        let digest = |ev: &Option<Evidence>, f: &Fact| -> u64 {
+            match ev {
+                Some(e) => {
+                    let pairs: Vec<(String, String)> = e
+                        .claims(&key(f))
+                        .iter()
+                        .map(|&i| e.pair(i).clone())
+                        .collect();
+                    super::evidence::fact_digest(f, &e.policy, &pairs)
+                }
+                None => fact_digest(f),
+            }
+        };
+        for (k, &i) in order.iter().enumerate() {
+            self.check()?;
+            if k % 64 == 0 {
+                self.progress(
+                    0.05 + 0.1 * k as f32 / order.len().max(1) as f32,
+                    "reading the facts of each community",
+                );
+            }
+            stats.total_memberships += nodes[i].members.len();
+            if !graphs.is_empty() && !nodes[i].members.is_empty() {
+                stats.query_batches += 1;
+                stats.subject_reads += nodes[i].members.len();
+            }
+            let read = self.facts_of(view, opts, graphs, &nodes[i].members, output)?;
+            let facts: Vec<Fact> = match ev.as_mut() {
+                None => read.into_iter().map(|(f, _)| f).collect(),
+                Some(e) => {
+                    let keys: Vec<TripleKey> = read
+                        .iter()
+                        .filter(|(_, o)| o.output)
+                        .map(|(f, _)| key(f))
+                        .collect();
+                    e.read(&keys)?;
+                    read.into_iter()
+                        .filter(|(f, o)| !o.only_output || !e.claims(&key(f)).is_empty())
+                        .map(|(f, _)| f)
+                        .collect()
+                }
+            };
+            if nodes[i].leaf() {
+                let members: BTreeSet<String> = nodes[i].members.iter().cloned().collect();
+                let chosen = report::select_facts(
+                    &members,
+                    &facts,
+                    self.settings.max_facts_per_community as usize,
+                );
+                nodes[i].fact_count = facts.len() as u64;
+                let mut d: Vec<u64> = chosen.iter().map(|f| digest(ev, f)).collect();
+                d.sort_unstable();
+                d.dedup();
+                nodes[i].digests = d;
+                nodes[i].facts = chosen;
+            } else {
+                let mut owner: HashMap<&str, usize> = HashMap::new();
+                for &c in &nodes[i].children {
+                    for m in &nodes[c].members {
+                        owner.insert(m.as_str(), c);
+                    }
+                }
+                let folded: BTreeSet<String> = nodes[i]
+                    .members
+                    .iter()
+                    .filter(|m| !owner.contains_key(m.as_str()))
+                    .cloned()
+                    .collect();
+                let own = report::select_facts(
+                    &folded,
+                    &facts
+                        .iter()
+                        .filter(|f| folded.contains(&f.s))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    self.settings.max_facts_per_community as usize,
+                );
+                let mut edges: Vec<Fact> = facts
+                    .iter()
+                    .filter(|f| {
+                        f.o.starts_with('<')
+                            && match (owner.get(f.s.as_str()), owner.get(f.o.as_str())) {
+                                (Some(a), Some(b)) => a != b,
+                                (Some(_), None) => folded.contains(&f.o),
+                                (None, _) => false,
+                            }
+                    })
+                    .cloned()
+                    .collect();
+                edges.sort();
+                edges.dedup();
+                let room =
+                    (self.settings.max_facts_per_community as usize).saturating_sub(own.len());
+                edges.truncate(room);
+                let mut d: Vec<u64> = own.iter().map(|f| digest(ev, f)).collect();
+                d.sort_unstable();
+                d.dedup();
+                nodes[i].digests = d;
+                edges.extend(own);
+                edges.sort();
+                edges.dedup();
+                nodes[i].fact_count = facts.len() as u64;
+                nodes[i].facts = edges;
+            }
+        }
+        if let Some(out) = stats_out {
+            *out = stats;
+        }
+        Ok(())
+    }
+
     /// The facts whose subject is a member, in the projection's graphs, without the
     /// excluded predicates. Under a review policy, each fact also says whether the
     /// policy's output graph `output` holds it and whether only that graph does.
-    fn facts_of(
+    fn facts_of_raw(
         &self,
         view: &BuildView,
         opts: &QueryOptions,
         graphs: &[String],
         members: &[String],
         output: Option<&str>,
-    ) -> Result<Vec<(Fact, Origin)>, RunError> {
+    ) -> Result<Vec<(Fact, Origin)>, sparkles::Error> {
         // MIN(?rf) takes the least reifier present across the fact's graphs, some of
         // which may hold none, whatever reading the dataset sets (roadmap item 1064)
         let opts = &QueryOptions {
@@ -1154,7 +1865,7 @@ impl Run<'_> {
                 REIFIES,
                 store::RDF_TYPE
             );
-            for r in rows(view, &self.ds.store, &q, opts)? {
+            for r in rows_raw(view, &self.ds.store, &q, opts)? {
                 let r = r.values();
                 if let (Some(s), Some(p), Some(o)) = (nt(&r[0]), nt(&r[1]), nt(&r[2])) {
                     let flag = |i: usize| matches!(r.get(i), Some(Some(Term::Literal(l))) if l.value() == "1");
@@ -1177,6 +1888,18 @@ impl Run<'_> {
         out.sort();
         out.dedup();
         Ok(out)
+    }
+
+    fn facts_of(
+        &self,
+        view: &BuildView,
+        opts: &QueryOptions,
+        graphs: &[String],
+        members: &[String],
+        output: Option<&str>,
+    ) -> Result<Vec<(Fact, Origin)>, RunError> {
+        self.facts_of_raw(view, opts, graphs, members, output)
+            .map_err(run_error)
     }
 
     /// The communities of the reports graph with their current reports and statuses.
