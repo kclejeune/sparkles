@@ -4,10 +4,11 @@
 
 import { expect, test } from './fixtures';
 import { DATASET, EX } from './data';
-import { encodeHandoff, type Handoff } from '../../src/lib/handoff';
+import type { Handoff } from '../../src/lib/handoff';
+import { exploreUrl } from '../helpers/explore';
+import { editor, handoffUrl, questionHeader, resultsRegion, runQuery } from '../helpers/query';
 
-const link = (h: Omit<Handoff, 'dataset'>) =>
-  `/ui/query?ds=${DATASET}#ask=${encodeHandoff({ dataset: DATASET, ...h })}`;
+const link = (h: Omit<Handoff, 'dataset'>) => handoffUrl(DATASET, h);
 
 test('a handoff link opens a tab with the question and does not run it (A1)', async ({ page }) => {
   const runs: string[] = [];
@@ -22,7 +23,7 @@ test('a handoff link opens a tab with the question and does not run it (A1)', as
       assumptions: ['"Grace Hopper" = ex:grace'],
     }),
   );
-  const header = page.getByRole('region', { name: 'Question' });
+  const header = questionHeader(page);
   await expect(header).toContainText('Who knows Grace Hopper?');
   await expect(header).toContainText('Finds the people who know Grace Hopper.');
   await expect(header).toContainText('"Grace Hopper" = ex:grace');
@@ -34,13 +35,13 @@ test('a handoff link opens a tab with the question and does not run it (A1)', as
   await expect(header.getByText(/estimated|no issues|warning/).first()).toBeVisible();
 
   expect(page.url()).not.toContain('#ask=');
-  await expect(page.locator('.cm-content')).toContainText('ex:knows ex:grace');
+  await expect(editor(page)).toContainText('ex:knows ex:grace');
   await expect(page.getByText('Run a query to see results here.')).toBeVisible();
   expect(runs).toEqual([]);
 
   // Run runs the query through the normal path
-  await page.getByRole('button', { name: /^Run\b/ }).click();
-  const results = page.getByRole('region', { name: 'Results' });
+  await runQuery(page);
+  const results = resultsRegion(page);
   await expect(results.getByRole('grid')).toContainText('ada');
 });
 
@@ -54,13 +55,13 @@ test('a link with an update is refused and leaves the editor empty (A2)', async 
   await expect(page.getByRole('alert')).toContainText(
     'This link contains an update. Links can only open queries.',
   );
-  await expect(page.locator('.cm-content')).not.toContainText('INSERT');
+  await expect(editor(page)).not.toContainText('INSERT');
   await expect(page.locator('.cm-placeholder')).toBeVisible();
-  await expect(page.getByRole('region', { name: 'Question' })).toHaveCount(0);
+  await expect(questionHeader(page)).toHaveCount(0);
 });
 
 test('the Memory tab and the Memory page render for a dataset without memory', async ({ page }) => {
-  await page.goto(`/ui/explore?ds=${DATASET}&iri=${encodeURIComponent(`${EX}ada`)}&view=memory`);
+  await page.goto(exploreUrl(DATASET, `${EX}ada`, '&view=memory'));
   const memory = page.getByLabel('Memory', { exact: true });
   await expect(memory.getByRole('region', { name: /Facts about/ })).toContainText(
     'analytical engine',

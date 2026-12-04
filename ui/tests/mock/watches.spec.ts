@@ -6,6 +6,7 @@
 
 import { expect, test, type APIRequestContext } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import { matchedCommitsList, ontologyUrl, openWatchDialog } from '../helpers/workbench';
 
 test.describe.configure({ timeout: 90_000 });
 
@@ -26,9 +27,7 @@ test('watches a subtree from the entity frame and lists the commits that change 
 }) => {
   const branch = 'watch-subtree';
   await newBranch(request, branch);
-  await page.goto(
-    `/ui/workbench/ontology?${new URLSearchParams({ ds: 'uni', branch, iri: `${UNI}Professor` })}`,
-  );
+  await page.goto(ontologyUrl({ ds: 'uni', branch, iri: `${UNI}Professor` }));
   const button = page.getByRole('button', { name: 'Watch', exact: true });
   await expect(button).toBeVisible({ timeout: 30_000 });
   await expect(button).toHaveAttribute('aria-pressed', 'false');
@@ -64,7 +63,7 @@ test('watches a subtree from the entity frame and lists the commits that change 
   await expect(row).toContainText('Subtree, 2 levels');
   await expect(row).toContainText(`uni@${branch}`);
   await row.getByRole('button', { name: `${UNI}Professor` }).click();
-  const commits = page.getByRole('list', { name: 'Matched commits' });
+  const commits = matchedCommitsList(page);
   await expect(commits.getByRole('listitem')).toHaveCount(2);
   const member = commits.getByRole('link', { name: `${UNI}Emeritus` }).first();
   await expect(member).toHaveAttribute('href', /view=history/);
@@ -82,11 +81,8 @@ test('watches a subtree from the entity frame and lists the commits that change 
 test('stops watching from the entity frame', async ({ page, request }) => {
   const branch = 'watch-stop';
   await newBranch(request, branch);
-  await page.goto(
-    `/ui/workbench/ontology?${new URLSearchParams({ ds: 'uni', branch, iri: `${UNI}Student` })}`,
-  );
-  await page.getByRole('button', { name: 'Watch', exact: true }).click({ timeout: 30_000 });
-  const dialog = page.getByRole('dialog', { name: 'Watch this entity' });
+  await page.goto(ontologyUrl({ ds: 'uni', branch, iri: `${UNI}Student` }));
+  const dialog = await openWatchDialog(page);
   await dialog.getByRole('button', { name: 'Watch', exact: true }).click();
   await page.getByRole('button', { name: 'Watching', exact: true }).click();
   const current = dialog.getByRole('list', { name: 'Your watches on this entity' });
@@ -123,7 +119,7 @@ test('a slow answer for one watch never shows under another', async ({ page, req
   await page.goto('/ui/watches');
   await page.getByRole('button', { name: `${UNI}Professor` }).click();
   await page.getByRole('button', { name: `${UNI}Student` }).click();
-  const commits = page.getByRole('list', { name: 'Matched commits' });
+  const commits = matchedCommitsList(page);
   await expect(commits.getByRole('link', { name: `${UNI}Student` })).toBeVisible();
   await page.waitForTimeout(2000);
   await expect(commits.getByRole('link', { name: `${UNI}Professor` })).toHaveCount(0);

@@ -2,23 +2,8 @@
 // formatter (mock/server.mjs: it collapses runs of spaces, trims line ends, and reports an
 // unclosed bracket as a syntax error).
 
-import { expect, test, type Page } from '@playwright/test';
-
-const editor = (page: Page) => page.locator('.cm-content');
-
-/** Replace the editor's text (typed as one insertion, so brackets are not auto-closed). */
-async function setText(page: Page, text: string) {
-  await editor(page).click();
-  await page.keyboard.press('ControlOrMeta+A');
-  await page.keyboard.press('Delete');
-  await page.keyboard.insertText(text);
-}
-
-/** The editor's text, line by line (an empty line holds only a `<br>`). */
-const textOf = async (page: Page) =>
-  (await editor(page).locator('.cm-line').allInnerTexts())
-    .map((l) => l.replace(/\n$/, ''))
-    .join('\n');
+import { expect, test } from '@playwright/test';
+import { editorText as textOf, setEditorText as setText } from '../helpers/query';
 
 test('Shift+Alt+F formats the query, and one undo restores it', async ({ page }) => {
   await page.goto('/ui/query');

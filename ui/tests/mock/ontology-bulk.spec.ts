@@ -7,6 +7,13 @@
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import {
+  bulkChanges as changes,
+  commitPreview,
+  openBulkTab,
+  pasteBulkEntities as pasteEntities,
+  previewDialog as preview,
+} from '../helpers/workbench';
 
 test.describe.configure({ timeout: 90_000 });
 
@@ -17,12 +24,7 @@ async function newBranch(request: APIRequestContext, name: string) {
   expect(made.status()).toBe(201);
 }
 
-async function openBulk(page: Page, branch: string) {
-  await page.goto(
-    `/ui/workbench/ontology?${new URLSearchParams({ ds: 'uni', branch, tab: 'bulk' })}`,
-  );
-  await expect(page.getByRole('group', { name: 'Bulk edit' })).toBeVisible({ timeout: 30_000 });
-}
+const openBulk = (page: Page, branch: string) => openBulkTab(page, { ds: 'uni', branch });
 
 /** The functional-style text of the branch's axioms of `type`. */
 async function axioms(request: APIRequestContext, branch: string, type: string) {
@@ -37,21 +39,7 @@ async function messages(request: APIRequestContext, branch: string): Promise<str
   return (await r.json()).commits.map((c: { message?: string }) => c.message ?? '');
 }
 
-const preview = (page: Page) => page.getByRole('dialog');
-async function commitPreview(page: Page) {
-  const d = preview(page);
-  await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
-  await d.getByRole('button', { name: 'Commit' }).click();
-  await expect(d).toBeHidden();
-}
-
-const changes = (page: Page) => page.getByRole('region', { name: 'Changes' });
 const list = (page: Page) => page.getByRole('list', { name: 'Entities in the list' });
-
-async function pasteEntities(page: Page, text: string) {
-  await page.getByRole('textbox', { name: 'Paste IRIs or prefixed names' }).fill(text);
-  await page.getByRole('button', { name: 'Add pasted' }).click();
-}
 
 const whoami = (name: string, level: string) => ({
   authEnabled: true,

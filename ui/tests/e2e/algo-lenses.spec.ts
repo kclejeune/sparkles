@@ -6,6 +6,12 @@
 
 import type { Page } from '@playwright/test';
 import { expect, open } from './fixtures';
+import {
+  drawnGraph as drawn,
+  drawnNodeLook,
+  lensesMenu as menu,
+  openExplore,
+} from '../helpers/explore';
 
 open.describe.configure({ mode: 'serial' });
 
@@ -35,24 +41,10 @@ open.beforeAll(async ({ request }) => {
   expect(u.ok(), await u.text()).toBe(true);
 });
 
-type Look = { size?: number; colour?: number };
-type Drawn = { nodes: [string, string, Look?][]; edges: [string, string, string?][] };
-const drawn = async (page: Page): Promise<Drawn> => {
-  const raw = await page.locator('.wrap[data-graph]').getAttribute('data-graph');
-  return raw ? JSON.parse(raw) : { nodes: [], edges: [] };
-};
 // A node without a label literal is drawn under its prefixed name, or its full IRI when no
 // dataset prefix covers it (the rendering preferences of item 625), as here.
-const look = async (page: Page, local: string) =>
-  (await drawn(page)).nodes.find(([l]) => l === `${EX}${local}`)?.[2];
-
-async function openHub(page: Page) {
-  await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), DS);
-  await page.goto(`/ui/explore?ds=${DS}&iri=${encodeURIComponent(`${EX}hub`)}`);
-  await expect.poll(async () => (await drawn(page)).nodes.length).toBeGreaterThan(10);
-}
-
-const menu = (page: Page) => page.getByRole('dialog', { name: 'Lenses' });
+const look = (page: Page, local: string) => drawnNodeLook(page, `${EX}${local}`);
+const openHub = (page: Page) => openExplore(page, DS, `${EX}hub`, { minNodes: 10 });
 
 open('A3: drawn-graph PageRank makes the hub the largest node', async ({ page, request }) => {
   await openHub(page);

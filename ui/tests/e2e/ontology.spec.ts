@@ -6,6 +6,12 @@
 
 import type { APIRequestContext, Page } from '@playwright/test';
 import { expect, open } from './fixtures';
+import {
+  classesTree as tree,
+  commitPreview,
+  expandTreeItem,
+  previewDialog as preview,
+} from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -44,19 +50,7 @@ async function count(request: APIRequestContext, target: string, pattern: string
   return Number((await r.json()).results.bindings[0].n.value);
 }
 
-const tree = (page: Page) => page.getByRole('tree', { name: 'Classes (asserted)' });
-const expand = (page: Page, name: string) =>
-  tree(page)
-    .getByRole('button', { name: `Expand ${name}` })
-    .click();
-const preview = (page: Page) => page.getByRole('dialog');
-
-async function commitPreview(page: Page) {
-  const d = preview(page);
-  await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
-  await d.getByRole('button', { name: 'Commit' }).click();
-  await expect(d).toBeHidden();
-}
+const expand = (page: Page, name: string) => expandTreeItem(tree(page), name);
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });

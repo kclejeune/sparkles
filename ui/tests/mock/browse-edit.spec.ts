@@ -8,27 +8,22 @@
 import { expect, test, type Locator, type Page, type APIRequestContext } from '@playwright/test';
 import { pageAction } from '../page-actions';
 import { expectNoSidewaysScroll } from '../phone';
+import {
+  browseTermUrl as term,
+  commitPreview as commit,
+  editModeBar as bar,
+  previewDialog as preview,
+} from '../helpers/workbench';
 
 test.describe.configure({ mode: 'serial', timeout: 120_000 });
 test.use({ actionTimeout: 15_000 });
 
 const UNI = 'http://example.org/uni#';
 const TH = 'http://example.org/thesaurus/';
-const term = (ds: string, iri: string, extra = '') =>
-  `/ui/browse?ds=${ds}&iri=${encodeURIComponent(iri)}${extra}`;
-const bar = (page: Page) => page.getByRole('toolbar', { name: 'Edit mode' });
-const preview = (page: Page) => page.getByRole('dialog');
 
 async function open(page: Page, url: string) {
   await page.goto(url);
   await expect(page.locator('h1.term-title')).toBeVisible({ timeout: 30_000 });
-}
-
-async function commit(page: Page) {
-  const d = preview(page);
-  await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
-  await d.getByRole('button', { name: 'Commit' }).click();
-  await expect(d).toBeHidden();
 }
 
 /** Protects `main` of `ds`, runs `body`, then lifts the protection and drops `branch`. */

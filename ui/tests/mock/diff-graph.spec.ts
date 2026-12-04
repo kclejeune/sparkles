@@ -5,6 +5,9 @@
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll, phone } from '../phone';
+import { historyPanel } from '../helpers/datasets';
+import { diffDrawnGraph as drawn, diffView as view } from '../helpers/explore';
+import { selectDataset } from '../helpers/query';
 
 test.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -49,16 +52,9 @@ test.beforeAll(async ({ request }) => {
 });
 
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'chrono4'));
+  await selectDataset(page, 'chrono4');
 });
 
-type Drawn = { nodes: [string, string][]; edges: [string, string][] };
-
-const view = (page: Page) => page.locator('.dg');
-const drawn = async (page: Page): Promise<Drawn> => {
-  const raw = await view(page).locator('.wrap[data-graph]').getAttribute('data-graph');
-  return raw ? JSON.parse(raw) : { nodes: [], edges: [] };
-};
 const labels = async (page: Page) => (await drawn(page)).nodes.map(([l]) => l).join(' ');
 const diffUrl = (to: number, from: number, extra = '') =>
   `/ui/explore?ds=chrono4&diff=commit%3A${to}&diffFrom=commit%3A${from}${extra}`;
@@ -99,9 +95,7 @@ test('A11: Show on graph in the History panel draws the commit and nothing else'
 
 test('A11 from the commit graph, and the list of changes', async ({ page }) => {
   await page.goto('/ui/datasets/chrono4');
-  const panel = page.locator('section.panel', {
-    has: page.getByRole('heading', { name: 'History', exact: true }),
-  });
+  const panel = historyPanel(page);
   const toggle = panel.getByRole('button', { name: 'Graph', exact: true });
   await expect(toggle).toHaveAttribute('aria-pressed', /true|false/, { timeout: 30_000 });
   if ((await toggle.getAttribute('aria-pressed')) !== 'true') await toggle.click();

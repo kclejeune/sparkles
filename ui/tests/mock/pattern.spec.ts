@@ -5,25 +5,16 @@
 // (`mise run ui:wasm`), which the mock UI loads for the builder even though it formats
 // through the mock's endpoint.
 
-import { expect, test, type Locator, type Page } from '@playwright/test';
-import { expectNoSidewaysScroll, selectAll } from '../phone';
-
-const editor = (page: Page) => page.locator('.cm-content');
-
-async function setText(page: Page, text: string) {
-  await editor(page).click();
-  await selectAll(page);
-  await page.keyboard.press('Delete');
-  await page.keyboard.insertText(text);
-}
-
-const textOf = async (page: Page) =>
-  (await editor(page).locator('.cm-line').allInnerTexts())
-    .map((l) => l.replace(/\n$/, ''))
-    .join('\n');
-
-const pane = (page: Page) => page.getByRole('region', { name: 'Pattern', exact: true });
-const canvas = (page: Page) => pane(page).locator('.pcanvas');
+import { expect, test, type Locator } from '@playwright/test';
+import { expectNoSidewaysScroll } from '../phone';
+import {
+  editor,
+  editorText as textOf,
+  openPatternPane as openPane,
+  patternCanvas as canvas,
+  patternPane as pane,
+  setEditorText as setText,
+} from '../helpers/query';
 
 type Graph = {
   nodes: string[][];
@@ -50,13 +41,6 @@ SELECT * WHERE {
   BIND(YEAR(NOW()) AS ?y) # year
   ?person ex:name ?name .
 }`;
-
-async function openPane(page: Page, text: string) {
-  await page.goto('/ui/query');
-  await setText(page, text);
-  await page.getByRole('button', { name: 'Pattern', exact: true }).click();
-  await expect(pane(page)).toHaveAttribute('data-state', 'ok');
-}
 
 /** Wait for the canvas to settle after the text changed. */
 async function redrawn(c: Locator, before: number) {

@@ -6,26 +6,19 @@
 import type { Page } from '@playwright/test';
 import { anonymous, expect, test } from './fixtures';
 import { PASSWORD, PATHS_DATASET, PATHS_EX, READER } from './data';
-
-const panel = (page: Page) => page.getByRole('region', { name: 'Paths' });
-const list = (page: Page) => panel(page).getByRole('listbox', { name: 'Paths found' });
+import {
+  choosePathEnd as choose,
+  drawnGraph,
+  openExplore,
+  pathsList as list,
+  pathsPanel as panel,
+} from '../helpers/explore';
 
 async function openAlice(page: Page, extra = '') {
-  await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), PATHS_DATASET);
-  await page.goto(
-    `/ui/explore?ds=${PATHS_DATASET}&iri=${encodeURIComponent(`${PATHS_EX}alice`)}${extra}`,
-  );
+  await openExplore(page, PATHS_DATASET, `${PATHS_EX}alice`, { extra });
   await expect(page.locator('.wrap[data-graph]')).toBeVisible({ timeout: 30_000 });
   await page.getByRole('button', { name: 'Paths', exact: true }).click();
   await expect(panel(page).locator('#path-from').locator('..')).toContainText('Alice');
-}
-
-async function choose(page: Page, end: 'From' | 'To', text: string) {
-  await panel(page).getByRole('combobox', { name: end }).fill(text);
-  await panel(page)
-    .getByRole('option', { name: new RegExp(`^${text}\\b`) })
-    .first()
-    .click();
 }
 
 /** Each path's row text in the list. */
@@ -71,12 +64,7 @@ test('A4: the k shortest paths from Alice to Lyon are listed in order of length'
   // the graph carries path 1's number; the edge's label is prefixed once Explore has read
   // the dataset's prefixes, which can come after the edge is drawn
   await expect
-    .poll(async () => {
-      const raw = await page.locator('.wrap[data-graph]').getAttribute('data-graph');
-      return (JSON.parse(raw ?? '{"edges":[]}') as { edges: [string][] }).edges.some(([l]) =>
-        /^(ex:)?worksFor · 1$/.test(l),
-      );
-    })
+    .poll(async () => (await drawnGraph(page)).edges.some(([l]) => /^(ex:)?worksFor · 1$/.test(l)))
     .toBe(true);
 });
 

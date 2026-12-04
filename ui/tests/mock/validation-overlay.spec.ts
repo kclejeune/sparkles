@@ -7,6 +7,13 @@
 import { expect, test, type Page } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { expectNoSidewaysScroll } from '../phone';
+import {
+  exploreUrl,
+  lensesMenu,
+  validationBadges as badgesOf,
+  validationResultsDialog,
+} from '../helpers/explore';
+import { selectDataset } from '../helpers/query';
 
 const SHOTS = '../target/audits/u07-row120';
 mkdirSync(SHOTS, { recursive: true });
@@ -54,16 +61,11 @@ test.beforeAll(async ({ request }) => {
 });
 
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'quality'));
+  await selectDataset(page, 'quality');
 });
 
-const badgesOf = async (page: Page): Promise<Record<string, string>> => {
-  const raw = await page.locator('.wrap[data-badges]').getAttribute('data-badges');
-  return Object.fromEntries(raw ? JSON.parse(raw) : []);
-};
-
 async function open(page: Page, count = 4) {
-  await page.goto(`/ui/explore?ds=quality&iri=${encodeURIComponent(`${EX}p1`)}`);
+  await page.goto(exploreUrl('quality', `${EX}p1`));
   await expect
     .poll(async () => Object.keys(await badgesOf(page)).length, { timeout: 15_000 })
     .toBe(count);
@@ -75,7 +77,7 @@ test('A10: the people without names have one violation each', async ({ page }) =
   for (const p of ['p1', 'p2', 'p3', 'p4']) expect(b[`<${EX}${p}>`]).toBe('✕1');
   // the badge channel's validation lens, on by default with a guard, and its legend
   await page.getByRole('button', { name: /^Lenses/ }).click();
-  const menu = page.getByRole('dialog', { name: 'Lenses' });
+  const menu = lensesMenu(page);
   await expect(menu.getByRole('combobox', { name: 'Badges' })).toHaveValue('validation');
   await expect(menu.getByRole('combobox', { name: 'Validation source' })).toHaveValue('guard');
   await expect(menu.getByTestId('lens-status-badge')).toContainText('4 nodes have results');
@@ -89,7 +91,7 @@ test('A10: the people without names have one violation each', async ({ page }) =
 test('A12: Show triples marks the person, the email edge and the literal', async ({ page }) => {
   await open(page);
   await page.getByRole('button', { name: /p4, 1 violation/ }).click();
-  const panel = page.getByRole('dialog', { name: /Validation results of/ });
+  const panel = validationResultsDialog(page);
   await expect(panel).toContainText('sh:pattern');
   await expect(panel).toContainText('not an email address');
   await panel.getByRole('button', { name: 'Show triples' }).click();

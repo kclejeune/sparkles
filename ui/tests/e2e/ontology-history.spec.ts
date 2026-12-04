@@ -6,6 +6,11 @@
 
 import type { APIRequestContext, Page } from '@playwright/test';
 import { expect, open } from './fixtures';
+import {
+  commitPreview,
+  entityHistoryList as historyOf,
+  openEntityHistory,
+} from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -43,19 +48,8 @@ async function count(request: APIRequestContext, target: string, pattern: string
   return Number((await r.json()).results.bindings[0].n.value);
 }
 
-const historyOf = (page: Page) =>
-  page.getByRole('list', { name: 'Commits that changed the entity' });
-
-async function openHistory(page: Page, iri: string) {
-  await page.goto(
-    `/ui/workbench/ontology?${new URLSearchParams({ ds: DS, branch: BRANCH, iri, view: 'history' })}`,
-  );
-  await expect(page.getByRole('button', { name: 'History', exact: true })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-    { timeout: 30_000 },
-  );
-}
+const openHistory = (page: Page, iri: string) =>
+  openEntityHistory(page, { ds: DS, branch: BRANCH, iri });
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
@@ -106,10 +100,7 @@ open('lists the commits that changed Professor and reverts one', async ({ page, 
   await expect(changed.locator('li.added')).toHaveCount(0);
 
   await page.getByRole('button', { name: /^Revert commit \d+$/ }).click();
-  const d = page.getByRole('dialog');
-  await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
-  await d.getByRole('button', { name: 'Commit' }).click();
-  await expect(d).toBeHidden();
+  await commitPreview(page);
   await expect.poll(() => count(request, `${DS}@${BRANCH}`, RESTRICTION)).toBe(1);
   // main never had the edits
   expect(await count(request, DS, RESTRICTION)).toBe(1);

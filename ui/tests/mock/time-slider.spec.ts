@@ -5,6 +5,16 @@
 // commit 2. The mock's seeded `foaf` history has no readable states, which is the gone case.
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import {
+  atField,
+  historySlider as slider,
+  openHistorySlider,
+  resultsGrid as grid,
+  runQuery,
+  seedQueryTab,
+  sliderLeft as left,
+  sliderRight as right,
+} from '../helpers/query';
 
 test.describe.configure({ mode: 'serial', timeout: 90_000 });
 
@@ -39,31 +49,11 @@ test.beforeAll(async ({ request }) => {
 });
 
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(
-    ([query]) => {
-      localStorage.setItem('sparkles.dataset', 'chrono');
-      localStorage.setItem(
-        'sparkles.queryTabs',
-        JSON.stringify({ tabs: [{ id: 't1', title: 'Query 1', query }], active: 't1' }),
-      );
-    },
-    [QUERY],
-  );
+  await seedQueryTab(page, 'chrono', QUERY);
 });
 
-const slider = (page: Page) => page.getByRole('region', { name: 'History time slider' });
-const right = (page: Page) => slider(page).getByRole('slider', { name: /^(Commit|Compared to)$/ });
-const left = (page: Page) => slider(page).getByRole('slider', { name: 'Compared from' });
-const grid = (page: Page) => page.getByRole('grid');
-const run = (page: Page) => page.getByRole('button', { name: /^Run/ }).click();
-
-async function openSlider(page: Page) {
-  await page.goto('/ui/query');
-  await run(page);
-  await expect(grid(page)).toContainText('/carol');
-  await page.getByRole('button', { name: 'History', exact: true }).click();
-  await expect(slider(page)).toBeVisible();
-}
+const run = (page: Page) => runQuery(page);
+const openSlider = (page: Page) => openHistorySlider(page, '/carol');
 
 test('A1: stepping back with the keyboard reads the earlier commits', async ({ page }) => {
   await openSlider(page);
@@ -78,11 +68,11 @@ test('A1: stepping back with the keyboard reads the earlier commits', async ({ p
   await expect(grid(page).getByRole('row')).toHaveCount(2);
   await expect(slider(page)).toContainText('commit 1');
   // the At field is the same state
-  await expect(page.locator('input[list="at-options"]')).toHaveValue('commit:1');
+  await expect(atField(page)).toHaveValue('commit:1');
   // End returns to the head
   await page.keyboard.press('End');
   await expect(grid(page)).toContainText('/carol');
-  await expect(page.locator('input[list="at-options"]')).toHaveValue('');
+  await expect(atField(page)).toHaveValue('');
 });
 
 test('A2 and A3: compare marks the rows and a link restores them', async ({ page }) => {

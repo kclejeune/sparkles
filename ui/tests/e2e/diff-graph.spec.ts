@@ -4,8 +4,10 @@
 // for ex:acme. The tests read commit numbers from the receipts, because the numbering of the
 // first commit is the server's business.
 
-import type { APIRequestContext, Page } from '@playwright/test';
+import type { APIRequestContext } from '@playwright/test';
 import { expect, open } from './fixtures';
+import { diffDrawnGraph as drawn, diffView as view } from '../helpers/explore';
+import { historySlider, selectDataset, sliderRight } from '../helpers/query';
 
 open.describe.configure({ mode: 'serial' });
 
@@ -54,16 +56,8 @@ open.beforeAll(async ({ request }) => {
 });
 
 open.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'chronodiff'));
+  await selectDataset(page, 'chronodiff');
 });
-
-type Drawn = { nodes: [string, string][]; edges: [string, string][] };
-
-const view = (page: Page) => page.locator('.dg');
-const drawn = async (page: Page): Promise<Drawn> => {
-  const raw = await view(page).locator('.wrap[data-graph]').getAttribute('data-graph');
-  return raw ? JSON.parse(raw) : { nodes: [], edges: [] };
-};
 
 open(
   'A11: Show on graph in the History panel draws the commit and nothing else',
@@ -103,8 +97,8 @@ open('A14: the overview compares the last two commits', async ({ page }) => {
   await page.goto('/ui/explore?ds=chronodiff');
   await expect(page.getByRole('navigation', { name: 'Overview levels' })).toBeVisible();
   await page.keyboard.press('Shift+H');
-  const slider = page.getByRole('region', { name: 'Overview history time slider' });
-  const right = slider.getByRole('slider', { name: /^(Commit|Compared to)$/ });
+  const slider = historySlider(page, 'Overview history time slider');
+  const right = sliderRight(page, slider);
   await expect(right).toHaveAttribute('aria-valuenow', String(fourth));
   const grouped = page.waitForResponse((r) => r.url().includes('group=class'));
   await slider.getByRole('button', { name: 'Compare' }).click();

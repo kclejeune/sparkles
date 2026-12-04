@@ -3,15 +3,12 @@
 // dialogs are opened and left without saving anything.
 
 import { expect, test, type Page } from '@playwright/test';
-import { expectNoSidewaysScroll, phone, selectAll } from '../phone';
+import { expectNoSidewaysScroll, phone } from '../phone';
+import { openAndRunQuery, resultsRegion } from '../helpers/query';
+import { waitForSettled as settle } from '../helpers/shell';
 
 test.use(phone);
 test.describe.configure({ timeout: 90_000 });
-
-async function settle(page: Page) {
-  await page.waitForLoadState('networkidle');
-  await expect(page.locator('main .spinner')).toHaveCount(0, { timeout: 15_000 });
-}
 
 async function visit(page: Page, url: string) {
   await page.goto(url);
@@ -42,13 +39,8 @@ async function expectSheet(page: Page, where: string) {
 }
 
 async function run(page: Page, ds: string, query: string) {
-  await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), ds);
-  await page.goto('/ui/query');
-  await page.locator('.cm-content').click();
-  await selectAll(page);
-  await page.keyboard.insertText(query);
-  await page.getByRole('button', { name: /^Run\b/ }).click();
-  const results = page.getByRole('region', { name: 'Results' });
+  await openAndRunQuery(page, ds, query);
+  const results = resultsRegion(page);
   await expect(results.getByRole('tab', { name: /Table/ })).toBeVisible();
   await expectNoSidewaysScroll(page, 'the query page');
   return results;

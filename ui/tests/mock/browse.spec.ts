@@ -5,18 +5,15 @@
 
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { pageAction } from '../page-actions';
+import { browseTermUrl, openBrowseTerm } from '../helpers/workbench';
 
 test.describe.configure({ timeout: 90_000 });
 
 const UNI = 'http://example.org/uni#';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
-const termUrl = (local: string, extra = '') =>
-  `/ui/browse?ds=uni&iri=${encodeURIComponent(UNI + local)}${extra}`;
-
-async function openTerm(page: Page, local: string, extra = '') {
-  await page.goto(termUrl(local, extra));
-  await expect(page.locator('h1.term-title')).toBeVisible({ timeout: 30_000 });
-}
+const termUrl = (local: string, extra = '') => browseTermUrl('uni', UNI + local, extra);
+const openTerm = (page: Page, local: string, extra = '') =>
+  openBrowseTerm(page, 'uni', UNI + local, extra, { timeout: 30_000 });
 
 /** Nothing on the page scrolls sideways. */
 async function expectNoOverflow(page: Page) {

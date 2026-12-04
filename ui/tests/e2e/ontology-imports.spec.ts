@@ -10,6 +10,12 @@
 import type { Page } from '@playwright/test';
 import { IMPORTS_AUTH, PASSWORD, USER } from './data';
 import { anonymous, expect, open, server } from './fixtures';
+import {
+  importMapTable as mapTable,
+  importsClosure as closure,
+  openImportsTab,
+  unresolvedImports as unresolved,
+} from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -24,16 +30,8 @@ const APP = `<${GRAPH}> a <${OWL}Ontology> ; <${OWL}imports> <${LIB}>, <http://e
 const LIBRARY = `<${LIB}> a <${OWL}Ontology> ; <${OWL}imports> <${GRAPH}> .
 <http://example.org/Lib> a <${OWL}Class> .`;
 
-async function openImports(page: Page, ds: string, branch: string | null) {
-  const p = new URLSearchParams({ ds, graph: GRAPH, tab: 'imports' });
-  if (branch) p.set('branch', branch);
-  await page.goto(`/ui/workbench/ontology?${p}`);
-  await expect(page.getByRole('region', { name: 'Imports' })).toBeVisible({ timeout: 30_000 });
-}
-
-const closure = (page: Page) => page.getByLabel('Imports closure');
-const unresolved = (page: Page) => page.getByRole('list', { name: 'Unresolved imports' });
-const mapTable = (page: Page) => page.getByRole('table', { name: 'Import map' });
+const openImports = (page: Page, ds: string, branch: string | null) =>
+  openImportsTab(page, { ds, branch, graph: GRAPH });
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });

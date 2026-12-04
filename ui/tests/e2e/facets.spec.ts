@@ -7,6 +7,15 @@
 
 import type { APIRequestContext } from '@playwright/test';
 import { expect, open } from './fixtures';
+import { facetPanel, facetSection } from '../helpers/explore';
+import {
+  editor,
+  editorText,
+  openAndRunQuery,
+  resultsRegion,
+  runQuery,
+  tableTab,
+} from '../helpers/query';
 
 open.describe.configure({ mode: 'serial' });
 
@@ -82,21 +91,15 @@ open(
 open(
   'A5. Apply to query on the query page counts what the panel says',
   async ({ page, request }) => {
-    await page.addInitScript((n) => localStorage.setItem('sparkles.dataset', n), NAME);
-    await page.goto('/ui/query');
-    const editor = page.locator('.cm-content');
-    await editor.click();
-    await page.keyboard.press('ControlOrMeta+a');
     const text = `PREFIX ex: <${EX}>\n# every person\nSELECT ?person WHERE {\n  ?person a ex:Person .\n}\n`;
-    await page.keyboard.insertText(text);
-    await page.getByRole('button', { name: /^Run\b/ }).click();
-    const results = page.getByRole('region', { name: 'Results' });
+    await openAndRunQuery(page, NAME, text);
+    const results = resultsRegion(page);
     await expect(results.getByRole('grid')).toBeVisible();
     await results.getByRole('tab', { name: 'Facets' }).click();
-    const panel = page.getByTestId('facet-panel');
+    const panel = facetPanel(page);
     await expect(panel.getByRole('heading', { name: /400 values of \?person/ })).toBeVisible();
-    const age = panel.locator(`[data-testid="facet"][data-property="${EX}age"]`);
-    const country = panel.locator(`[data-testid="facet"][data-property="${EX}country"]`);
+    const age = facetSection(panel, `${EX}age`);
+    const country = facetSection(panel, `${EX}country`);
     await expect(age.locator('.bin').first()).toBeVisible();
     // ages from the third bin to the sixth, and two countries
     await age.getByRole('group', { name: /age histogram/ }).focus();
@@ -111,11 +114,9 @@ open(
     const matching = Number((await line.locator('strong').innerText()).replace(/,/g, ''));
     expect(matching).toBeGreaterThan(0);
     await panel.getByRole('button', { name: 'Apply to query' }).click();
-    await expect(editor).toContainText('?person ex:age ?age .');
-    await expect(editor).toContainText('FILTER(?country IN ("FR", "DE"))');
-    const now = await page.evaluate(() =>
-      [...document.querySelectorAll('.cm-content .cm-line')].map((l) => l.textContent).join('\n'),
-    );
+    await expect(editor(page)).toContainText('?person ex:age ?age .');
+    await expect(editor(page)).toContainText('FILTER(?country IN ("FR", "DE"))');
+    const now = await editorText(page);
     // the text before and after the edits is byte-identical
     expect(
       now.startsWith(
@@ -128,7 +129,7 @@ open(
     expect(
       await count(request, `PREFIX ex: <${EX}>\nSELECT (COUNT(DISTINCT ?person) AS ?n) ${where}`),
     ).toBe(matching);
-    await page.getByRole('button', { name: /^Run\b/ }).click();
-    await expect(results.getByRole('tab', { name: /Table/ })).toContainText(String(matching));
+    await runQuery(page);
+    await expect(tableTab(page)).toContainText(String(matching));
   },
 );

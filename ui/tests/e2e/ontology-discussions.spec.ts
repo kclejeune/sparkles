@@ -9,6 +9,7 @@
 import type { APIRequestContext, Page } from '@playwright/test';
 import { DISCUSSIONS_AUTH, PASSWORD, READER } from './data';
 import { anonymous, expect, open, server, test } from './fixtures';
+import { entityThreads as threadsOf, openDiscussionView } from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -48,18 +49,8 @@ async function count(
   return Number((await r.json()).results.bindings[0].n.value);
 }
 
-async function openDiscussion(page: Page, ds: string, branch: string | null) {
-  const p = new URLSearchParams({ ds, graph: GRAPH, iri: `${UNI}Professor`, view: 'discussion' });
-  if (branch) p.set('branch', branch);
-  await page.goto(`/ui/workbench/ontology?${p}`);
-  await expect(page.getByRole('button', { name: 'Discussion', exact: true })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-    { timeout: 30_000 },
-  );
-}
-
-const threadsOf = (page: Page) => page.getByRole('list', { name: 'Threads on the entity' });
+const openDiscussion = (page: Page, ds: string, branch: string | null) =>
+  openDiscussionView(page, { ds, branch, graph: GRAPH, iri: `${UNI}Professor` });
 
 async function comment(page: Page, text: string) {
   const compose = page.getByRole('form', { name: 'New thread' });

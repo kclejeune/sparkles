@@ -2,44 +2,35 @@
 // the real formatter and query engine, entities through the server's ranking, a saved
 // query from `/$/queries`, the dataset's branches, and the phone.
 
+import type { Page } from '@playwright/test';
 import { expect, server, test } from './fixtures';
 import { DATASET } from './data';
-
-type Page = import('@playwright/test').Page;
-
-const search = (page: Page) => page.locator('.scope-search input[role="combobox"]');
-const list = (page: Page) => page.getByRole('listbox', { name: 'Search results' });
-const titles = (page: Page) => list(page).getByRole('option').locator('.title');
-const option = (page: Page, name: string) =>
-  list(page).getByRole('option', { name: new RegExp(`^${name}`) });
+import { editor, selectDataset, setEditorText } from '../helpers/query';
+import {
+  openPalette as palette,
+  paletteList as list,
+  paletteOption as option,
+  paletteTitles as titles,
+  VIEWPORTS,
+  visitPage,
+} from '../helpers/shell';
 
 async function visit(page: Page, url: string) {
-  await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), DATASET);
-  await page.goto(url);
-  await expect(page.locator('main h1')).toBeAttached();
-}
-
-async function palette(page: Page, text = '') {
-  await page.keyboard.press('ControlOrMeta+k');
-  await expect(search(page)).toBeFocused();
-  if (text) await page.keyboard.type(text);
+  await selectDataset(page, DATASET);
+  await visitPage(page, url);
 }
 
 test.describe('at 1440 pixels', () => {
-  test.use({ viewport: { width: 1440, height: 900 } });
+  test.use({ viewport: VIEWPORTS.LARGE });
 
   test('formats and runs the query, and the focus goes back to the editor', async ({ page }) => {
     await visit(page, '/ui/query');
-    const editor = page.locator('.cm-content');
-    await editor.click();
-    await page.keyboard.press('ControlOrMeta+a');
-    await page.keyboard.press('Delete');
-    await page.keyboard.insertText('select ?s where { ?s ?p ?o } limit 2');
+    await setEditorText(page, 'select ?s where { ?s ?p ?o } limit 2');
     await palette(page, '>form');
     await expect(titles(page)).toHaveText(['Format query', 'Open dataset settings']);
     await page.keyboard.press('Enter');
-    await expect(editor).toContainText('SELECT ?s');
-    await expect(editor).toBeFocused();
+    await expect(editor(page)).toContainText('SELECT ?s');
+    await expect(editor(page)).toBeFocused();
     await palette(page, '>run');
     await page.keyboard.press('Enter');
     await expect(page.getByRole('tab', { name: /^Table/ })).toBeVisible();
@@ -89,7 +80,7 @@ test.describe('at 1440 pixels', () => {
 });
 
 test.describe('at 390 pixels', () => {
-  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  test.use({ viewport: VIEWPORTS.PHONE, hasTouch: true, isMobile: true });
 
   test('the commands are a tap away', async ({ page }) => {
     await visit(page, '/ui/query');

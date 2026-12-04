@@ -8,6 +8,7 @@
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { expect, open } from './fixtures';
+import { notificationsLocators } from '../helpers/datasets';
 
 const URL = '/$/server/settings/notifications';
 
@@ -39,7 +40,13 @@ open(
     const hook = await receiver();
     try {
       await page.goto('/ui/admin/server');
-      const section = page.getByTestId('notifications-section');
+      const {
+        section,
+        channels,
+        routes,
+        recentDeliveries: recent,
+        row: fieldRow,
+      } = notificationsLocators(page);
       await expect(section.getByText('No channels.')).toBeVisible();
       await expect(section.getByTitle('Nothing is delivered except tests')).toHaveText('off');
 
@@ -49,7 +56,6 @@ open(
       await add.getByLabel('URL', { exact: true }).fill(hook.url);
       await add.getByRole('button', { name: 'Add', exact: true }).click();
       await expect(page.getByText('Added channel e2e-hook')).toBeVisible();
-      const channels = section.getByRole('table', { name: 'Notification channels' });
       const row = channels.locator('[data-channel="e2e-hook"]');
       await expect(row).toContainText(hook.url);
       await expect(row).toContainText('webhook');
@@ -60,15 +66,10 @@ open(
       await route.getByRole('checkbox', { name: 'e2e-hook' }).check();
       await route.getByRole('button', { name: 'Add', exact: true }).click();
       await expect(page.getByText('Added a route for backup.*')).toBeVisible();
-      const routes = section.getByRole('table', { name: 'Notification routes' });
       await expect(routes.locator('[data-route="backup.*"]')).toContainText('e2e-hook');
       // the route's channels are a field of the configuration panel, whose path escapes the
       // dot of the key, and CSS needs that backslash escaped again
-      const panel = page.getByTestId('settings-notification-configuration');
-      await expect(panel.locator('[data-field="routes.backup\\\\.*"]')).toHaveAttribute(
-        'data-source',
-        'runtime',
-      );
+      await expect(fieldRow('routes.backup\\\\.*')).toHaveAttribute('data-source', 'runtime');
 
       // a test reaches the receiver, though notifications are off
       await section.getByRole('button', { name: 'Send a test to e2e-hook' }).click();
@@ -78,9 +79,6 @@ open(
       // without a signing secret the request carries no Standard Webhooks signature
       expect(hook.received[0].headers['webhook-signature']).toBeUndefined();
       await expect(row).toContainText('1 ok');
-      const recent = page
-        .getByTestId('notification-deliveries')
-        .getByRole('table', { name: 'Recent deliveries' });
       const first = recent.locator('tbody tr').first();
       await expect(first).toContainText('notification.test');
       await expect(first).toContainText('e2e-hook');

@@ -2,6 +2,7 @@
 // mock's state and run in order; each uses names of its own.
 
 import { expect, test } from '@playwright/test';
+import { openAddRepositoryDialog, startDatasetBackup } from '../helpers/datasets';
 
 test('the backup table spans repositories and shows lineage, verify results and the manifest', async ({
   page,
@@ -31,9 +32,7 @@ test('the backup table spans repositories and shows lineage, verify results and 
 test('adding a repository tests the connection; a failed one can be removed again', async ({
   page,
 }) => {
-  await page.goto('/ui/admin/backups?tab=repositories');
-  await page.getByRole('button', { name: 'Add repository' }).click();
-  let dialog = page.getByRole('dialog', { name: 'Add repository' });
+  let dialog = await openAddRepositoryDialog(page);
   await dialog.getByRole('textbox', { name: 'Name' }).fill('e2e-offline');
   await dialog.getByRole('textbox', { name: 'Path' }).fill('/mnt/offline/e2e');
   await dialog.getByRole('button', { name: 'Add and test' }).click();
@@ -59,9 +58,7 @@ test('adding a repository tests the connection; a failed one can be removed agai
 test('S3 repositories added here name a credential source the operator defined', async ({
   page,
 }) => {
-  await page.goto('/ui/admin/backups?tab=repositories');
-  await page.getByRole('button', { name: 'Add repository' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Add repository' });
+  const dialog = await openAddRepositoryDialog(page);
   await dialog.getByRole('radio', { name: 'S3' }).check();
   await expect(dialog.getByRole('radio', { name: 'GCS' })).toHaveCount(0);
   await dialog.getByRole('textbox', { name: 'Name' }).fill('e2e-s3');
@@ -80,14 +77,11 @@ test('S3 repositories added here name a credential source the operator defined',
 });
 
 test('a backup made on the dataset page restores into a new dataset', async ({ page }) => {
-  await page.goto('/ui/datasets/foaf');
-  const panel = page.getByRole('region', { name: 'Backups' });
-  await panel.getByRole('button', { name: 'Back up now' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Back up foaf' });
-  await dialog.getByRole('combobox', { name: 'Repository' }).selectOption('local');
-  await dialog.getByRole('textbox', { name: 'Name' }).fill('e2e-backup-1');
-  await dialog.getByRole('textbox', { name: 'Note' }).fill('made by the e2e test');
-  await dialog.getByRole('button', { name: 'Back up' }).click();
+  const panel = await startDatasetBackup(page, 'foaf', {
+    repository: 'local',
+    name: 'e2e-backup-1',
+    note: 'made by the e2e test',
+  });
 
   const row = panel.getByRole('row', { name: /e2e-backup-1/ });
   await expect(row).toBeVisible({ timeout: 15_000 });

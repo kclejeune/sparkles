@@ -2,25 +2,13 @@
 // medium widths, the phone's expanding search and drawer, keyboard focus, and no sideways
 // scroll on any page at 1440, 900 and 390 pixels.
 
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import { selectDataset as onDataset } from '../helpers/query';
+import { shellSearch as search, VIEWPORTS, visitPage as visit } from '../helpers/shell';
 
 const UNI = 'http://example.org/uni#';
-const LARGE = { width: 1440, height: 900 };
-const MEDIUM = { width: 900, height: 900 };
-const PHONE = { width: 390, height: 844 };
-
-const search = (page: Page) => page.getByRole('combobox', { name: /^Search/ });
-
-async function onDataset(page: Page, ds: string) {
-  await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), ds);
-}
-
-/** Opens `url` and waits for the app to start, so that its keys answer. */
-async function visit(page: Page, url: string) {
-  await page.goto(url);
-  await expect(page.locator('main h1')).toBeAttached();
-}
+const { LARGE, MEDIUM, PHONE } = VIEWPORTS;
 
 test.describe('at 1440 pixels', () => {
   test.use({ viewport: LARGE });

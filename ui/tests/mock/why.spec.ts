@@ -6,6 +6,12 @@
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll, phone } from '../phone';
+import {
+  cyEdgeMidpoint as edgeOn,
+  drawnGraph as drawn,
+  openExplore,
+  whyPanel as panel,
+} from '../helpers/explore';
 
 test.describe.configure({ mode: 'serial', timeout: 90_000 });
 
@@ -44,50 +50,13 @@ test.beforeAll(async ({ request }) => {
   await create(request, 'why2');
 });
 
-type Drawn = { nodes: [string, string][]; edges: [string, string, string?][] };
-const drawn = async (page: Page): Promise<Drawn> => {
-  const raw = await page.locator('.wrap[data-graph]').getAttribute('data-graph');
-  return raw ? JSON.parse(raw) : { nodes: [], edges: [] };
-};
-
 async function open(page: Page, ds: string) {
-  await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), ds);
-  await page.goto(`/ui/explore?ds=${ds}&iri=${encodeURIComponent(`${EX}alice`)}`);
-  await expect.poll(async () => (await drawn(page)).nodes.length).toBeGreaterThan(3);
+  await openExplore(page, ds, `${EX}alice`, { minNodes: 3 });
   // the inferred-edge lens marks the type edges
   await expect
     .poll(async () => (await drawn(page)).edges.some(([, , i]) => i === 'inferred'))
     .toBe(true);
 }
-
-/** Where the canvas draws the middle of the edge from `from` to the node labelled `to`. */
-async function edgeOn(page: Page, from: string, to: string) {
-  return await page
-    .locator('.wrap canvas')
-    .first()
-    .evaluate(
-      (canvas, [from, to]) => {
-        type Node = { data(k: string): unknown };
-        type Edge = {
-          source(): Node;
-          target(): Node;
-          renderedMidpoint(): { x: number; y: number };
-        };
-        let el: HTMLElement | null = canvas.parentElement;
-        while (el && !('_cyreg' in el)) el = el.parentElement;
-        const cy = (el as unknown as { _cyreg: { cy: { edges(): Edge[] } } })._cyreg.cy;
-        const e = [...cy.edges()].find(
-          (x) => x.source().data('label') === from && x.target().data('label') === to,
-        )!;
-        const p = e.renderedMidpoint();
-        const box = el!.getBoundingClientRect();
-        return { x: box.left + p.x, y: box.top + p.y };
-      },
-      [from, to],
-    );
-}
-
-const panel = (page: Page) => page.getByTestId('why-panel');
 
 test('A10: a click on a dashed edge shows its tree, and Show on graph draws the premises', async ({
   page,

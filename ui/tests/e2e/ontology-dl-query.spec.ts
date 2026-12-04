@@ -5,6 +5,11 @@
 
 import type { Page } from '@playwright/test';
 import { expect, open } from './fixtures';
+import {
+  dlQueryAnswers as answers,
+  dlQueryEditor as editor,
+  previewDialog,
+} from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -31,9 +36,6 @@ uni:Teacher a owl:Class ; rdfs:label "Teacher"@en ;
     [ a owl:Restriction ; owl:onProperty uni:teaches ; owl:someValuesFrom uni:Course ] ) ] .
 uni:ada a owl:NamedIndividual , uni:Professor ; rdfs:label "Ada Lovelace"@en .
 `;
-
-const editor = (page: Page) => page.getByRole('textbox', { name: 'Class expression' });
-const answers = (page: Page) => page.getByRole('region', { name: 'DL query answers' });
 
 async function run(page: Page, text: string) {
   await editor(page).click();
@@ -97,7 +99,7 @@ open('a frame section reads a Manchester expression on the server', async ({ pag
   await page.keyboard.type("teaches only 'Graduate course'");
   await page.keyboard.press('Escape');
   await page.keyboard.press('Enter');
-  const d = page.getByRole('dialog');
+  const d = previewDialog(page);
   await expect(d).toContainText("Employee SubClassOf teaches only 'Graduate course'");
   await d.getByRole('button', { name: 'Cancel' }).click();
   await expect(d).toBeHidden();

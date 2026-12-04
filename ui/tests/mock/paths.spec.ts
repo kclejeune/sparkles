@@ -6,6 +6,14 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { expectNoSidewaysScroll } from '../phone';
+import {
+  choosePathEnd as choose,
+  drawnGraph as drawn,
+  openExplore,
+  pathsList as list,
+  pathsPanel as panel,
+} from '../helpers/explore';
+import { selectDataset } from '../helpers/query';
 
 test.describe.configure({ mode: 'serial', timeout: 90_000 });
 
@@ -45,14 +53,9 @@ test.beforeAll(async ({ request }) => {
 });
 
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'paths9'));
+  await selectDataset(page, 'paths9');
 });
 
-type Drawn = { nodes: [string, string][]; edges: [string, string][] };
-const drawn = async (page: Page): Promise<Drawn> => {
-  const raw = await page.locator('.wrap[data-graph]').getAttribute('data-graph');
-  return raw ? JSON.parse(raw) : { nodes: [], edges: [] };
-};
 const edgeLabels = async (page: Page) => (await drawn(page)).edges.map(([l]) => l);
 
 type CyLike = {
@@ -69,20 +72,8 @@ const styleOf = (page: Page, selector: string, name: string) =>
       [selector, name] as const,
     );
 
-const panel = (page: Page) => page.getByRole('region', { name: 'Paths' });
-const list = (page: Page) => panel(page).getByRole('listbox', { name: 'Paths found' });
-
-async function openAlice(page: Page, extra = '') {
-  await page.goto(`/ui/explore?ds=paths9&iri=${encodeURIComponent(`${EX}alice`)}${extra}`);
-  await expect.poll(async () => (await drawn(page)).nodes.length).toBeGreaterThan(1);
-}
-
-/** Choose an end by typing its label and picking the option. */
-async function choose(page: Page, end: 'From' | 'To', text: string, option: string | RegExp) {
-  const box = panel(page).getByRole('combobox', { name: end });
-  await box.fill(text);
-  await panel(page).getByRole('option', { name: option }).first().click();
-}
+const openAlice = (page: Page, extra = '') =>
+  openExplore(page, 'paths9', `${EX}alice`, { extra, minNodes: 1, selectInStorage: false });
 
 test('A4: k shortest paths from Alice to Lyon, listed and drawn in order', async ({ page }) => {
   await openAlice(page);

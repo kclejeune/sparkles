@@ -4,6 +4,7 @@
 // editor's preview. The tests build on each other, so they run in order.
 
 import { expect, open, server } from './fixtures';
+import { openAddRepositoryDialog, startDatasetBackup } from '../helpers/datasets';
 
 open.describe.configure({ mode: 'serial' });
 
@@ -44,9 +45,7 @@ open(
 );
 
 open('adding an fs repository tests the connection', async ({ page }) => {
-  await page.goto('/ui/admin/backups?tab=repositories');
-  await page.getByRole('button', { name: 'Add repository' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Add repository' });
+  const dialog = await openAddRepositoryDialog(page);
   await dialog.getByRole('textbox', { name: 'Name' }).fill(REPO);
   await dialog.getByRole('textbox', { name: 'Path' }).fill(`${server.repos}/local`);
   await dialog.getByRole('button', { name: 'Add and test' }).click();
@@ -59,14 +58,11 @@ open('adding an fs repository tests the connection', async ({ page }) => {
 });
 
 open('a backup made on the dataset page restores into a new dataset', async ({ page, request }) => {
-  await page.goto(`/ui/datasets/${DS}`);
-  const panel = page.getByRole('region', { name: 'Backups' });
-  await panel.getByRole('button', { name: 'Back up now' }).click();
-  const dialog = page.getByRole('dialog', { name: `Back up ${DS}` });
-  await dialog.getByRole('combobox', { name: 'Repository' }).selectOption(REPO);
-  await dialog.getByRole('textbox', { name: 'Name' }).fill('e2e-b1');
-  await dialog.getByRole('textbox', { name: 'Note' }).fill('made by the e2e test');
-  await dialog.getByRole('button', { name: 'Back up' }).click();
+  const panel = await startDatasetBackup(page, DS, {
+    repository: REPO,
+    name: 'e2e-b1',
+    note: 'made by the e2e test',
+  });
 
   const row = panel.getByRole('row', { name: /e2e-b1/ });
   await expect(row).toBeVisible({ timeout: 15_000 });

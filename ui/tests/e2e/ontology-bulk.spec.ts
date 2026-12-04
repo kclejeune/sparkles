@@ -9,6 +9,13 @@
 import type { APIRequestContext, Page } from '@playwright/test';
 import { BULK_AUTH, PASSWORD, READER } from './data';
 import { anonymous, expect, open, server } from './fixtures';
+import {
+  bulkChanges as changes,
+  commitPreview as commitPreviewDialog,
+  openBulkTab,
+  pasteBulkEntities as pasteEntities,
+  previewDialog as preview,
+} from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -58,34 +65,15 @@ async function count(
 
 const inGraph = (p: string) => `GRAPH <${GRAPH}> { ${p} }`;
 
-async function openBulk(page: Page, ds: string, branch: string | null) {
-  const p = new URLSearchParams({ ds, graph: GRAPH, tab: 'bulk' });
-  if (branch) p.set('branch', branch);
-  await page.goto(`/ui/workbench/ontology?${p}`);
-  await expect(page.getByRole('group', { name: 'Bulk edit' })).toBeVisible({ timeout: 30_000 });
-}
-
-const changes = (page: Page) => page.getByRole('region', { name: 'Changes' });
-const preview = (page: Page) => page.getByRole('dialog');
-async function commitPreview(page: Page) {
-  const d = preview(page);
-  await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit', {
-    timeout: 30_000,
-  });
-  await d.getByRole('button', { name: 'Commit' }).click();
-  await expect(d).toBeHidden({ timeout: 30_000 });
-}
+const openBulk = (page: Page, ds: string, branch: string | null) =>
+  openBulkTab(page, { ds, branch, graph: GRAPH });
+const commitPreview = (page: Page) => commitPreviewDialog(page, { timeout: 30_000 });
 
 async function findReplace(page: Page, find: string, replace: string) {
   const form = page.getByRole('form', { name: 'Find and replace' });
   await form.getByRole('textbox', { name: 'Find' }).fill(find);
   await form.getByRole('textbox', { name: 'Replace with' }).fill(replace);
   await form.getByRole('button', { name: 'Find' }).click();
-}
-
-async function pasteEntities(page: Page, text: string) {
-  await page.getByRole('textbox', { name: 'Paste IRIs or prefixed names' }).fill(text);
-  await page.getByRole('button', { name: 'Add pasted' }).click();
 }
 
 open.beforeAll(async ({ request }) => {

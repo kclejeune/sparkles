@@ -6,11 +6,11 @@
 
 import { expect, open } from './fixtures';
 import { BROWSE_DATASET as DS, BROWSE_TURTLE, CELLO } from '../browse-fixture';
+import { browseTermUrl } from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 
-const term = (n: number, extra = '') =>
-  `/ui/browse?ds=${DS}&iri=${encodeURIComponent(CELLO(n))}${extra}`;
+const term = (n: number, extra = '') => browseTermUrl(DS, CELLO(n), extra);
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });

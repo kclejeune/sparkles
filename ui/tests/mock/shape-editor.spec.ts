@@ -1,5 +1,11 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import {
+  commitPreview as commit,
+  expandTreeItem,
+  openShapeEditor,
+  shapesTree as tree,
+} from '../helpers/workbench';
 
 test.describe.configure({ timeout: 90_000 });
 const SH = 'http://www.w3.org/ns/shacl#';
@@ -33,13 +39,7 @@ async function update(request: APIRequestContext, ds: string, text: string) {
   });
   expect(r.ok(), await r.text()).toBe(true);
 }
-async function open(page: Page, ds: string, branch?: string) {
-  await page.goto(
-    `/ui/workbench/shapes?${new URLSearchParams({ ds, graph: GRAPH, ...(branch ? { branch } : {}) })}`,
-  );
-  await expect(page.getByRole('tree', { name: 'SHACL shapes' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'New node shape', exact: true })).toBeEnabled();
-}
+const open = (page: Page, ds: string, branch?: string) => openShapeEditor(page, ds, GRAPH, branch);
 async function reportHeaders(request: APIRequestContext, ds: string) {
   const response = await request.get(`/$/branches/${ds}`);
   expect(response.ok()).toBe(true);
@@ -47,10 +47,9 @@ async function reportHeaders(request: APIRequestContext, ds: string) {
   const main = body.branches.find((b: { name: string }) => b.name === 'main');
   return { 'Sparkles-Dataset-Id': body.datasetId as string, 'Sparkles-Commit': String(main.head) };
 }
-const tree = (page: Page) => page.getByRole('tree', { name: 'SHACL shapes' });
 async function pick(page: Page, name: string) {
   if ((await tree(page).getByRole('button', { name, exact: true }).count()) === 0)
-    await tree(page).getByRole('button', { name: 'Expand Person', exact: true }).click();
+    await expandTreeItem(tree(page), 'Person');
   await tree(page).getByRole('button', { name, exact: true }).first().click();
   await expect(page.locator('.definition h2')).toBeVisible();
 }
@@ -58,12 +57,6 @@ async function changeCount(page: Page, value: string) {
   await pick(page, 'Name');
   await page.getByRole('textbox', { name: 'minCount value 1', exact: true }).fill(value);
   await page.getByRole('button', { name: 'Apply minCount', exact: true }).click();
-}
-async function commit(page: Page) {
-  const dialog = page.getByRole('dialog');
-  await expect(dialog.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
-  await dialog.getByRole('button', { name: 'Commit', exact: true }).click();
-  await expect(dialog).toBeHidden();
 }
 
 test('edits nested paths and constraints as one exact graph patch, and reverts the commit', async ({

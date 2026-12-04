@@ -5,31 +5,17 @@
 // its text differs from the text that ran (A19), the keyboard, and the 390 px sheet.
 
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { expectNoSidewaysScroll, selectAll } from '../phone';
+import { expectNoSidewaysScroll } from '../phone';
+import {
+  editor,
+  patternPane as editorPane,
+  planOverlayOf as overlayOf,
+  ranPatternPane as ran,
+  resultsRegion as results,
+  runQuery,
+  setEditorText as setText,
+} from '../helpers/query';
 
-const editor = (page: Page) => page.locator('.cm-content');
-
-async function setText(page: Page, text: string) {
-  await editor(page).click();
-  await selectAll(page);
-  await page.keyboard.press('Delete');
-  await page.keyboard.insertText(text);
-}
-
-const results = (page: Page) => page.getByRole('region', { name: 'Results' });
-const ran = (page: Page) =>
-  results(page).getByRole('region', { name: 'Pattern of the query that ran' });
-const editorPane = (page: Page) => page.getByRole('region', { name: 'Pattern', exact: true });
-
-type Overlay = {
-  edges: [string, string, boolean, number][];
-  nodes: [string, string[]][];
-  lit: string[] | null;
-};
-const overlayOf = async (c: Locator): Promise<Overlay | null> => {
-  const raw = await c.getAttribute('data-overlay');
-  return raw ? JSON.parse(raw) : null;
-};
 const edgeText = async (c: Locator, label: string) =>
   (await overlayOf(c))?.edges.find((e) => e[0] === label)?.[1] ?? null;
 
@@ -43,8 +29,7 @@ LIMIT 20`;
 async function runAndOpenPattern(page: Page, text = Q) {
   await page.goto('/ui/query');
   await expect(editor(page)).toContainText('SELECT', { timeout: 30_000 });
-  await setText(page, text);
-  await page.getByRole('button', { name: /^Run\b/ }).click();
+  await runQuery(page, text);
   await results(page).getByRole('tab', { name: /Plan/ }).click();
   await results(page).getByRole('checkbox', { name: 'Plan on pattern' }).check();
   await results(page)

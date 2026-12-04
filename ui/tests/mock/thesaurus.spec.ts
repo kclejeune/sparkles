@@ -10,27 +10,19 @@
 import { expect, test, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
 import { pageAction } from '../page-actions';
+import {
+  commitPreview,
+  conceptNode as node,
+  conceptsTree as tree,
+  expandTreeItem,
+  previewDialog as preview,
+  thesaurusLabels as labels,
+} from '../helpers/workbench';
 
 test.describe.configure({ mode: 'serial', timeout: 90_000 });
 
 const TH = 'http://example.org/thesaurus/';
-const tree = (page: Page) => page.getByRole('tree', { name: 'Concepts' });
-const node = (page: Page, name: string) =>
-  tree(page).getByRole('button', { name, exact: true }).first();
-const expand = (page: Page, name: string) =>
-  tree(page)
-    .getByRole('button', { name: `Expand ${name}` })
-    .first()
-    .click();
-const preview = (page: Page) => page.getByRole('dialog');
-const labels = (page: Page) => page.getByRole('region', { name: 'Labels' });
-
-async function commitPreview(page: Page) {
-  const d = preview(page);
-  await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
-  await d.getByRole('button', { name: 'Commit' }).click();
-  await expect(d).toBeHidden();
-}
+const expand = (page: Page, name: string) => expandTreeItem(tree(page), name);
 
 async function open(page: Page, query = '') {
   await page.goto(`/ui/workbench/thesaurus?ds=thes${query}`);

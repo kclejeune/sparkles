@@ -7,6 +7,7 @@
 
 import { expect, test, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import { notificationsLocators } from '../helpers/datasets';
 
 const URL = '/$/server/settings/notifications';
 
@@ -16,17 +17,9 @@ test.beforeEach(async ({ request }) => {
 
 async function openSection(page: Page) {
   await page.goto('/ui/admin/server');
-  const section = page.getByTestId('notifications-section');
-  const channels = section.getByRole('table', { name: 'Notification channels' });
-  await expect(channels.locator('[data-channel=ops]')).toBeVisible();
-  const panel = page.getByTestId('settings-notification-configuration');
-  return {
-    section,
-    channels,
-    routes: section.getByRole('table', { name: 'Notification routes' }),
-    panel,
-    row: (field: string) => panel.locator(`[data-field="${field}"]`),
-  };
+  const loc = notificationsLocators(page);
+  await expect(loc.channels.locator('[data-channel=ops]')).toBeVisible();
+  return loc;
 }
 
 const runtime = async (page: Page) =>

@@ -3,27 +3,15 @@
 // a real misestimate on its edge and in the tree, and A17 shows actual rows only to a
 // reader whose view hides the estimates.
 
-import type { Locator, Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
 import { anonymous, expect, open, test } from './fixtures';
 import { PASSWORD, PATTERN_DATASET, READER } from './data';
-
-const editor = (page: Page) => page.locator('.cm-content');
-const results = (page: Page) => page.getByRole('region', { name: 'Results' });
-const ran = (page: Page) =>
-  results(page).getByRole('region', { name: 'Pattern of the query that ran' });
-
-async function setText(page: Page, text: string) {
-  await editor(page).click();
-  await page.keyboard.press('ControlOrMeta+a');
-  await page.keyboard.press('Delete');
-  await page.keyboard.insertText(text);
-}
-
-type Overlay = { edges: [string, string, boolean, number][] };
-const overlayOf = async (c: Locator): Promise<Overlay | null> => {
-  const raw = await c.getAttribute('data-overlay');
-  return raw ? JSON.parse(raw) : null;
-};
+import {
+  planOverlayOf as overlayOf,
+  ranPatternPane as ran,
+  resultsRegion as results,
+  runQuery,
+} from '../helpers/query';
 
 /** Run the query and open the result's Pattern tab with the plan on it. */
 async function runWithPlan(page: Page, text: string, ds = PATTERN_DATASET) {
@@ -31,8 +19,7 @@ async function runWithPlan(page: Page, text: string, ds = PATTERN_DATASET) {
   // `at` makes the page take its dataset from the address
   await page.goto(`/ui/query?ds=${ds}&at=`);
   await expect(page.getByRole('button', { name: new RegExp(ds) })).toBeVisible();
-  await setText(page, text);
-  await page.getByRole('button', { name: /^Run\b/ }).click();
+  await runQuery(page, text);
   await results(page)
     .getByRole('tab', { name: /Pattern/ })
     .click();

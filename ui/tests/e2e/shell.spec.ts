@@ -5,29 +5,24 @@
 import { expect, test } from './fixtures';
 import { expectNoSidewaysScroll } from '../phone';
 import { DATASET, EX } from './data';
-
-type Page = import('@playwright/test').Page;
-
-const search = (page: Page) => page.getByRole('combobox', { name: /^Search/ });
-
-/** Opens `url` and waits for the app to start, so that its keys answer. */
-async function visit(page: Page, url: string) {
-  await page.goto(url);
-  await expect(page.locator('main h1')).toBeAttached();
-}
+import { selectDataset } from '../helpers/query';
+import {
+  paletteList,
+  shellSearch as search,
+  VIEWPORTS,
+  visitPage as visit,
+} from '../helpers/shell';
 
 test.describe('at 1440 pixels', () => {
-  test.use({ viewport: { width: 1440, height: 900 } });
+  test.use({ viewport: VIEWPORTS.LARGE });
 
   test('Ctrl+K searches the entities of the open dataset', async ({ page }) => {
-    await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), DATASET);
+    await selectDataset(page, DATASET);
     await visit(page, '/ui/datasets');
     await page.keyboard.press('ControlOrMeta+k');
     await expect(search(page)).toBeFocused();
     await page.keyboard.type('pers');
-    const hit = page
-      .getByRole('listbox', { name: 'Search results' })
-      .getByRole('option', { name: /Person/ });
+    const hit = paletteList(page).getByRole('option', { name: /Person/ });
     await expect(hit).toBeVisible();
     await expect(hit).toContainText('class');
     await page.keyboard.press('Enter');
@@ -48,10 +43,10 @@ test.describe('at 1440 pixels', () => {
 });
 
 test.describe('at 390 pixels', () => {
-  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  test.use({ viewport: VIEWPORTS.PHONE, hasTouch: true, isMobile: true });
 
   test('the search expands over the bar and the drawer holds the pages', async ({ page }) => {
-    await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), DATASET);
+    await selectDataset(page, DATASET);
     await visit(page, '/ui/datasets');
     await expect(search(page)).toBeHidden();
     await page.getByRole('button', { name: 'Open search' }).click();
