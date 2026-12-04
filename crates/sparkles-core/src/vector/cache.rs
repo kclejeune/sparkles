@@ -6,7 +6,8 @@
 //! commit, pred, index_build_id, index_config_hash, live_revision, query_bits, metric, k,
 //! mode, dedup, distinct_subject, filter_signature)` so delta commits, index rebuilds,
 //! catch-up revisions (including skipped literals), and graph/subject filter differences
-//! never serve stale hits.
+//! never serve stale hits. Triple-masked snapshots (`snap.mask.is_some()`) bypass this
+//! shared cache so distinct triple-access visibility scopes never share cached hits.
 //!
 //! Each entry stores a single `Arc<VectorCacheKey>` shared between the hash table and
 //! LRU slab, and `used_bytes()` includes both payload heap bytes and live container

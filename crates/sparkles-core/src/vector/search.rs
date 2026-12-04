@@ -429,7 +429,8 @@ fn search_with_admit_and_budget(
     let ins_count_cache = snap.delta.ins[pi].count_between(&lo, &hi);
 
     // Zero-allocation per-generation bounded vector result cache lookup (skipped for
-    // uncacheable / historical snapshots, indexes still building, or oversized filters).
+    // uncacheable / historical / triple-masked snapshots, indexes still building, or
+    // oversized filters).
     let cache_draft = build_cache_key_draft(
         snap,
         q,
@@ -743,8 +744,8 @@ impl CacheKeyDraft {
 }
 
 /// Construct a zero-allocation stack [`CacheKeyDraft`] if this query is eligible for
-/// result caching; returns `None` if uncacheable (historical/uncommitted view, index
-/// still building, or oversized subject/graph/delta sets).
+/// result caching; returns `None` if uncacheable (historical, uncommitted, or
+/// triple-masked view, index still building, or oversized subject/graph/delta sets).
 #[allow(clippy::too_many_arguments)]
 fn build_cache_key_draft(
     snap: &Snapshot,
@@ -756,7 +757,7 @@ fn build_cache_key_draft(
     ins_count: usize,
     del_count: usize,
 ) -> Option<CacheKeyDraft> {
-    if !snap.cacheable || snap.historical {
+    if !snap.cacheable || snap.historical || snap.mask.is_some() {
         return None;
     }
     if q.subjects.is_some_and(|s| s.len() > MAX_CACHED_SUBJECTS) {
@@ -5328,5 +5329,274 @@ mod tests {
             1,
             "eager SPARQL query must populate the cache AND pass output admission after charge restoration"
         );
+    }
+
+    #[test]
+    fn triple_access_masks_bypass_result_cache_and_enforce_visibility_across_modes() {
+        use crate::access::{Caller, GraphAccess, Graphs, Limits, Protection, Rule, TripleRules};
+        use crate::sparql::{QueryOptions, query};
+        use std::collections::BTreeSet;
+
+        let access_for = |user: &str| -> Arc<GraphAccess> {
+            let p = Protection {
+                name: "private-owned".into(),
+                predicates: None,
+                classes: Some(vec!["urn:Private".into()]),
+                subclasses: false,
+                graphs: None,
+                pattern: Some("?s <urn:owner> ?user".into()),
+                prefixes: Default::default(),
+                hide_inferences: false,
+            };
+            let rules = TripleRules {
+                rules: vec![Rule {
+                    protection: Arc::new(p),
+                    read: Graphs::none(),
+                    write: Graphs::none(),
+                }],
+                caller: Caller {
+                    user: Some(user.to_string()),
+                    roles: Vec::new(),
+                    groups: Vec::new(),
+                },
+                limits: Limits::default(),
+            };
+            Arc::new(GraphAccess::with_triples(Graphs::All, Graphs::All, rules))
+        };
+
+        let subjects_of = |store: &Store, sparql: &str, access: Option<Arc<GraphAccess>>| {
+            let opts = QueryOptions {
+                graphs: access,
+                ..Default::default()
+            };
+            let res = query(store.snapshot(), sparql, &opts).unwrap();
+            res.rows()
+                .unwrap()
+                .into_iter()
+                .map(|r| r.values()[0].as_ref().unwrap().to_string())
+                .collect::<BTreeSet<String>>()
+        };
+
+        // 1) Implicit partition (no configured index): exact search with base + delta rows
+        //    in named graphs under union_default_graph=true (covers both default & GRAPH ?g).
+        let store = Store::in_memory(StoreOptions {
+            union_default_graph: true,
+            result_cache_min_ms: 0.0,
+            ..Default::default()
+        });
+        let base_nq = "\
+            <urn:s:pub> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> <urn:g:1> .\n\
+            <urn:s:base_alice> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> <urn:g:1> .\n\
+            <urn:s:base_alice> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> <urn:g:1> .\n\
+            <urn:s:base_alice> <urn:owner> \"alice\" <urn:g:1> .\n\
+            <urn:s:base_bob> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> <urn:g:1> .\n\
+            <urn:s:base_bob> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> <urn:g:1> .\n\
+            <urn:s:base_bob> <urn:owner> \"bob\" <urn:g:1> .\n";
+        store
+            .load(&[Source::from_bytes(
+                base_nq.as_bytes().to_vec(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let delta_nq = "\
+            <urn:s:delta_alice> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> <urn:g:1> .\n\
+            <urn:s:delta_alice> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> <urn:g:1> .\n\
+            <urn:s:delta_alice> <urn:owner> \"alice\" <urn:g:1> .\n\
+            <urn:s:delta_bob> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> <urn:g:1> .\n\
+            <urn:s:delta_bob> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> <urn:g:1> .\n\
+            <urn:s:delta_bob> <urn:owner> \"bob\" <urn:g:1> .\n";
+        store
+            .load(&[Source::from_bytes(
+                delta_nq.as_bytes().to_vec(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+
+        let q_exact = "SELECT ?s { (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> 30 \"exact:true\") }";
+        let q_graph_exact = "SELECT ?s { GRAPH ?g { (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> 30 \"exact:true\") } }";
+
+        // Warm the generation vector result cache with an unmasked query first.
+        let unmasked = subjects_of(&store, q_exact, None);
+        assert_eq!(unmasked.len(), 5);
+        assert_eq!(
+            store
+                .snapshot()
+                .generation
+                .vectors
+                .result_cache_stats()
+                .entries,
+            1
+        );
+
+        let alice = subjects_of(&store, q_exact, Some(access_for("alice")));
+        assert!(!alice.contains("<urn:s:base_bob>"));
+        assert!(!alice.contains("<urn:s:delta_bob>"));
+        assert!(alice.contains("<urn:s:pub>"));
+        assert!(alice.contains("<urn:s:base_alice>"));
+        assert!(alice.contains("<urn:s:delta_alice>"));
+        assert_eq!(alice.len(), 3);
+
+        let bob = subjects_of(&store, q_exact, Some(access_for("bob")));
+        assert!(!bob.contains("<urn:s:base_alice>"));
+        assert!(!bob.contains("<urn:s:delta_alice>"));
+        assert!(bob.contains("<urn:s:pub>"));
+        assert!(bob.contains("<urn:s:base_bob>"));
+        assert!(bob.contains("<urn:s:delta_bob>"));
+        assert_eq!(bob.len(), 3);
+
+        // Masked queries must not pollute the shared generation vector cache.
+        assert_eq!(
+            store
+                .snapshot()
+                .generation
+                .vectors
+                .result_cache_stats()
+                .entries,
+            1
+        );
+        // Repeat unmasked query hits the cache and still returns all 5 rows.
+        assert_eq!(subjects_of(&store, q_exact, None), unmasked);
+        assert_eq!(
+            store
+                .snapshot()
+                .generation
+                .vectors
+                .result_cache_stats()
+                .hits,
+            1
+        );
+
+        // Named GRAPH ?g query also isolates masks after an unmasked cache fill.
+        assert_eq!(subjects_of(&store, q_graph_exact, None).len(), 5);
+        let alice_g = subjects_of(&store, q_graph_exact, Some(access_for("alice")));
+        assert_eq!(alice_g.len(), 3);
+        assert!(alice_g.contains("<urn:s:pub>"));
+        assert!(alice_g.contains("<urn:s:base_alice>"));
+        assert!(alice_g.contains("<urn:s:delta_alice>"));
+        assert!(!alice_g.contains("<urn:s:base_bob>"));
+        assert!(!alice_g.contains("<urn:s:delta_bob>"));
+
+        // 2) Configured HNSW index with caught-up live layer: verify exact and approximate
+        //    (HNSW) modes enforce triple-access visibility on both base and live-layer rows.
+        let hnsw_store = Store::in_memory(StoreOptions {
+            result_cache_min_ms: 0.0,
+            ..Default::default()
+        });
+        hnsw_store.sequential_vector_builds(true);
+        hnsw_store.pause_vector_catch_up(true);
+        let mut hnsw_base = String::new();
+        for i in 0..32usize {
+            let v = [1.0f32, (i as f32) * 0.01, 0.0];
+            hnsw_base.push_str(&format!(
+                "<urn:b:{i:02}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        hnsw_base.push_str(
+            "<urn:b:00> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> .\n\
+             <urn:b:00> <urn:owner> \"alice\" .\n\
+             <urn:b:01> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> .\n\
+             <urn:b:01> <urn:owner> \"bob\" .\n",
+        );
+        hnsw_store
+            .load(&[Source::from_bytes(
+                hnsw_base.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        hnsw_store.compact().unwrap();
+        let cfg = crate::vector::VectorIndexConfig {
+            metric: Metric::Cosine,
+            hnsw: Some(crate::vector::HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 64,
+            }),
+            exact_threshold: 0,
+            ..crate::vector::VectorIndexConfig::new("urn:emb", 3)
+        };
+        hnsw_store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(hnsw_store.wait_vector_index("emb").unwrap().state, "ready");
+
+        // Insert live-layer rows and catch up the HNSW live layer before querying.
+        let hnsw_live = "\
+            <urn:l:alice> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> .\n\
+            <urn:l:alice> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> .\n\
+            <urn:l:alice> <urn:owner> \"alice\" .\n\
+            <urn:l:bob> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> .\n\
+            <urn:l:bob> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> .\n\
+            <urn:l:bob> <urn:owner> \"bob\" .\n\
+            <urn:l:pub> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> .\n";
+        hnsw_store
+            .load(&[Source::from_bytes(
+                hnsw_live.as_bytes().to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap = hnsw_store.snapshot();
+        let built = snap.generation.vectors.built("emb").unwrap();
+        assert_eq!(super::super::live::catch_up(&snap, &built, &|| false), 3);
+
+        let q_hnsw = "SELECT ?s { (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> 10) }";
+        let q_hnsw_exact = "SELECT ?s { (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> 10 \"exact:true\") }";
+
+        // Confirm HNSW path is taken directly on the unmasked snapshot and populates cache.
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let all_graphs = |_: u64| true;
+        let (unmasked_hits, info) = search(
+            &snap,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0],
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(info.method, "hnsw");
+        assert_eq!(unmasked_hits.len(), 10);
+
+        for sparql in [q_hnsw, q_hnsw_exact] {
+            let full = subjects_of(&hnsw_store, sparql, None);
+            assert_eq!(full.len(), 10);
+            assert!(full.contains("<urn:b:00>"));
+            assert!(full.contains("<urn:l:alice>"));
+            assert!(full.contains("<urn:b:01>"));
+            assert!(full.contains("<urn:l:bob>"));
+            let entries_after_unmasked = snap.generation.vectors.result_cache_stats().entries;
+
+            let alice = subjects_of(&hnsw_store, sparql, Some(access_for("alice")));
+            assert_eq!(alice.len(), 10, "alice visibility mismatch for {sparql}");
+            assert!(alice.contains("<urn:b:00>"));
+            assert!(alice.contains("<urn:l:alice>"));
+            assert!(!alice.contains("<urn:b:01>"));
+            assert!(!alice.contains("<urn:l:bob>"));
+            assert!(alice.contains("<urn:l:pub>"));
+
+            let bob = subjects_of(&hnsw_store, sparql, Some(access_for("bob")));
+            assert_eq!(bob.len(), 10, "bob visibility mismatch for {sparql}");
+            assert!(bob.contains("<urn:b:01>"));
+            assert!(bob.contains("<urn:l:bob>"));
+            assert!(!bob.contains("<urn:b:00>"));
+            assert!(!bob.contains("<urn:l:alice>"));
+            assert!(bob.contains("<urn:l:pub>"));
+
+            assert_eq!(
+                snap.generation.vectors.result_cache_stats().entries,
+                entries_after_unmasked,
+                "masked HNSW/exact queries must not insert into shared generation cache"
+            );
+        }
     }
 }
