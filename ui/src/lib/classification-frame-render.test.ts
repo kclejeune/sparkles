@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'svelte/server';
 import ClassificationFrameView from './components/ClassificationFrame.svelte';
-import type {
-  ClassificationOutcome,
-  ClassificationResult,
-  KeptClassification,
+import {
+  justificationAvailabilityText,
+  keptCapabilitiesOf,
+  keptCoverageSummary,
+  keptSupportsKind,
+  type ClassificationOutcome,
+  type ClassificationResult,
+  type KeptClassification,
 } from './classification-read';
 
 const baseResult: ClassificationResult = {
@@ -320,5 +324,129 @@ describe('ClassificationFrame partial classification rendering', () => {
     expect(inconsistentBody).toContain('Inconsistent');
     expect(inconsistentBody).toContain('The ontology is inconsistent.');
     expect(inconsistentBody).not.toContain('Consistency unknown');
+  });
+
+  it('hides unsatisfiability justification controls when justifications are unavailable', () => {
+    fixture.reply = availableReply(
+      {
+        tier: 'el',
+        partial: false,
+        complete: true,
+        consistency: 'consistent',
+        excludedCount: 0,
+        incompleteCount: 0,
+        unmappedCount: 0,
+      },
+      { iri: 'urn:OpenClass', present: true, unsatisfiable: true, incomplete: false },
+    );
+    const body = renderFrame();
+    expect(body).toContain('This class is unsatisfiable.');
+    expect(body).not.toContain('Explain unsatisfiability');
+    expect(body).toContain('Classification justifications are unavailable.');
+  });
+
+  it('keeps unbound unsatisfiability probes suppressed even when justifications are advertised, while reporting availability and badges', () => {
+    fixture.reply = {
+      ...availableReply(
+        {
+          tier: 'el',
+          partial: false,
+          complete: true,
+          consistency: 'consistent',
+          excludedCount: 0,
+          incompleteCount: 0,
+          unmappedCount: 0,
+        },
+        { iri: 'urn:OpenClass', present: true, unsatisfiable: true, incomplete: false },
+      ),
+      result: { ...baseResult, justifications: 'available' },
+    };
+    fixture.parts.parents = {
+      ...emptyPage(),
+      items: [
+        { iri: 'urn:ParentA', label: 'Parent A', labelLang: 'en', asserted: true },
+        { iri: 'urn:ParentB', label: 'Parent B', labelLang: 'en' },
+      ],
+      total: 2,
+    };
+    const body = renderFrame();
+    expect(body).toContain('This class is unsatisfiable.');
+    expect(body).not.toContain('Explain unsatisfiability');
+    expect(body).toContain('Classification justifications are available.');
+    expect(body).toContain('>Inferred<');
+    expect(body).toContain('>Asserted<');
+  });
+});
+
+describe('kept classification capability and coverage helpers', () => {
+  it('preserves named-classes-only summary when only class capabilities are advertised', () => {
+    const reply = availableReply(
+      {
+        tier: 'el',
+        partial: false,
+        complete: true,
+        consistency: 'consistent',
+        excludedCount: 0,
+        incompleteCount: 0,
+        unmappedCount: 0,
+      },
+      { iri: 'urn:C', present: true, unsatisfiable: false, incomplete: false },
+    );
+    expect(keptCoverageSummary(reply)).toBe('The kept classification covers named classes only.');
+    expect(keptSupportsKind(reply.result, 'Class')).toBe(true);
+    expect(keptSupportsKind(reply.result, 'ObjectProperty')).toBe(false);
+    expect(keptSupportsKind(reply.result, 'DataProperty')).toBe(false);
+    expect(keptSupportsKind(reply.result, 'NamedIndividual')).toBe(false);
+  });
+
+  it('adapts coverage summary and kind support when property and individual capabilities are returned', () => {
+    const extended: ClassificationResult = {
+      ...baseResult,
+      capabilities: [
+        'namedClassDirectParents',
+        'objectPropertyRoots',
+        'dataPropertyDirectParents',
+        'namedIndividualTypes',
+      ],
+      justifications: 'partial',
+    };
+    const caps = keptCapabilitiesOf(extended);
+    expect(caps).toEqual({
+      namedClasses: true,
+      objectProperties: true,
+      dataProperties: true,
+      namedIndividuals: true,
+      justifications: 'partial',
+    });
+    expect(keptSupportsKind(extended, 'ObjectProperty')).toBe(true);
+    expect(keptSupportsKind(extended, 'DataProperty')).toBe(true);
+    expect(keptSupportsKind(extended, 'NamedIndividual')).toBe(true);
+    const reply = {
+      ...availableReply(
+        {
+          tier: 'el',
+          partial: false,
+          complete: true,
+          consistency: 'consistent',
+          excludedCount: 0,
+          incompleteCount: 0,
+          unmappedCount: 0,
+        },
+        { iri: 'urn:C', present: true, unsatisfiable: false, incomplete: false },
+      ),
+      result: extended,
+    };
+    expect(keptCoverageSummary(reply)).toBe(
+      'The kept classification covers named classes, object properties, data properties and named individuals.',
+    );
+    expect(justificationAvailabilityText('unavailable')).toBe(
+      'Classification justifications are unavailable.',
+    );
+    expect(justificationAvailabilityText('partial')).toBe(
+      'Classification justifications are partially available.',
+    );
+    expect(justificationAvailabilityText('available')).toBe(
+      'Classification justifications are available.',
+    );
   });
 });

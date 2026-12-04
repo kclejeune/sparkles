@@ -17,7 +17,7 @@
     onopen,
   }: {
     ds: string;
-    finding: api.DiagnosticFinding;
+    finding?: api.DiagnosticFinding;
     commit: number;
     prefixes: PrefixMap;
     initial?: api.Justification | null;
@@ -55,7 +55,9 @@
     busy = true;
     error = '';
     try {
-      const report = await api.justify(ds, classIri ? { class: classIri } : { finding }, {
+      const query = classIri ? { class: classIri } : finding ? { finding } : null;
+      if (!query) return;
+      const report = await api.justify(ds, query, {
         at: String(commit),
         profile,
         signal: controller.signal,

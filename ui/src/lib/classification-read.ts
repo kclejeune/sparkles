@@ -14,6 +14,8 @@ export const CLASSIFICATION_PAGE_SIZE = 100;
 export const CLASSIFICATION_DISPLAY_CAP = 1000;
 export type ClassificationFramePart = 'parents' | 'equivalents' | 'sources' | 'excluded';
 export type ClassificationPart = ClassificationFramePart | 'roots' | 'children';
+export type KeptEntityKind = 'Class' | 'ObjectProperty' | 'DataProperty' | 'NamedIndividual';
+export type JustificationAvailability = 'unavailable' | 'available' | 'partial';
 export type ClassificationName = {
   iri: string;
   label: string | null;
@@ -21,6 +23,12 @@ export type ClassificationName = {
   equivalenceCount?: number;
   children?: number;
   parents?: number;
+  /** Optional server hint when the same relation is also stated in the asserted graph. */
+  asserted?: boolean;
+  /** Optional server hint when an axiom-level justification can be requested for this row. */
+  explanationAvailable?: boolean;
+  /** Optional server identifier for requesting a justification for this row. */
+  justificationId?: string | null;
 };
 export type ClassificationSourceRow =
   | { kind: 'requestedGraph'; ordinal: number; graph: string }
@@ -57,7 +65,14 @@ export type ClassificationResult = {
     warnings: number;
   };
   capabilities: string[];
-  justifications: 'unavailable';
+  justifications: JustificationAvailability;
+};
+export type KeptCapabilities = {
+  namedClasses: boolean;
+  objectProperties: boolean;
+  dataProperties: boolean;
+  namedIndividuals: boolean;
+  justifications: JustificationAvailability;
 };
 export type ClassificationOutcome = {
   tier: 'el' | 'horn' | 'disjunctive';
@@ -112,6 +127,10 @@ export type KeptEntity = KeptSelection & {
   parents: ClassificationPage | null;
   children: ClassificationPage | null;
   equivalents: ClassificationPage | null;
+  /** Optional kept individual types page when the server publishes assertion-inclusive entailments. */
+  types?: ClassificationPage | null;
+  /** Optional kept property/individual axioms when published by the server. */
+  axioms?: AxiomItem[] | null;
 };
 export type KeptAxioms = KeptSelection & {
   source: 'keptClassification';
@@ -235,20 +254,83 @@ export async function readKeptAxioms(
   return reply;
 }
 
-export function validateKeptSelection(reply: KeptSelection, view: ClassificationScope) {
+export function validateKeptSelection(
+  reply: KeptSelection,
+  view: ClassificationScope,
+  opts: { assertions?: boolean } = {},
+) {
   if (reply.commit !== view.commit) throw new Error('The kept read changed the displayed commit.');
   if (reply.status !== 'available') return;
   const { result, outcome } = reply;
+  const expectAssertions = opts.assertions ?? false;
   if (
     !result ||
     !outcome ||
     result.classifiedCommit !== view.commit ||
     result.mode !== view.mode ||
     result.imports !== (view.selection.imports ? 'dataset' : 'none') ||
-    result.assertions ||
+    result.assertions !== expectAssertions ||
     result.elOnly
   )
     throw new Error('The kept result has no matching source and outcome.');
+}
+
+/** Summarise which entity scopes and justification modes a kept classification advertises. */
+export function keptCapabilitiesOf(
+  result: ClassificationResult | null | undefined,
+): KeptCapabilities {
+  const caps = result?.capabilities ?? [];
+  const hasPrefix = (prefix: string) => caps.some((c) => c.startsWith(prefix));
+  return {
+    namedClasses: hasPrefix('namedClass'),
+    objectProperties: hasPrefix('objectProperty'),
+    dataProperties: hasPrefix('dataProperty'),
+    namedIndividuals: hasPrefix('namedIndividual'),
+    justifications: result?.justifications ?? 'unavailable',
+  };
+}
+
+/** Whether a kept classification result advertises entailment reads for `kind`. */
+export function keptSupportsKind(
+  result: ClassificationResult | null | undefined,
+  kind: KeptEntityKind,
+): boolean {
+  const caps = keptCapabilitiesOf(result);
+  switch (kind) {
+    case 'Class':
+      return caps.namedClasses;
+    case 'ObjectProperty':
+      return caps.objectProperties;
+    case 'DataProperty':
+      return caps.dataProperties;
+    case 'NamedIndividual':
+      return caps.namedIndividuals;
+  }
+}
+
+/** Plain-prose summary of what an available kept classification covers. */
+export function keptCoverageSummary(reply: KeptSelection): string {
+  if (reply.status !== 'available') return keptAvailability(reply);
+  const caps = keptCapabilitiesOf(reply.result);
+  if (!caps.objectProperties && !caps.dataProperties && !caps.namedIndividuals)
+    return 'The kept classification covers named classes only.';
+  const scopes: string[] = [];
+  if (caps.namedClasses) scopes.push('named classes');
+  if (caps.objectProperties) scopes.push('object properties');
+  if (caps.dataProperties) scopes.push('data properties');
+  if (caps.namedIndividuals) scopes.push('named individuals');
+  if (scopes.length === 1) return `The kept classification covers ${scopes[0]} only.`;
+  const head = scopes.slice(0, -1).join(', ');
+  return `The kept classification covers ${head} and ${scopes.at(-1)}.`;
+}
+
+/** Human-readable availability sentence for classification justifications. */
+export function justificationAvailabilityText(
+  justifications: JustificationAvailability | undefined,
+): string {
+  if (justifications === 'available') return 'Classification justifications are available.';
+  if (justifications === 'partial') return 'Classification justifications are partially available.';
+  return 'Classification justifications are unavailable.';
 }
 
 export function keptAvailability(reply: KeptSelection) {

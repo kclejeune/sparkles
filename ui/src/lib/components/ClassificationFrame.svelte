@@ -3,6 +3,7 @@
   import { ClassificationFrame } from '$lib/classification-frame.svelte';
   import {
     CLASSIFICATION_DISPLAY_CAP,
+    justificationAvailabilityText,
     keptAvailability,
     type ClassificationName,
     type ClassificationFramePart as ClassificationPart,
@@ -14,6 +15,7 @@
   import { consistencyInfo, OWL_THING, type AxiomItem, type ClassifyOptions } from '$lib/ontology';
   import { ClassifyOptionsState } from '$lib/explicit-classification.svelte';
   import type { InferredPins } from '$lib/inferred-read';
+  import type { PrefixMap } from '$lib/rdf';
   import MaterializedFrame from './MaterializedFrame.svelte';
 
   let {
@@ -24,6 +26,7 @@
     iri,
     commit,
     items,
+    prefixes = {},
     onopen,
     href,
     pins,
@@ -36,6 +39,7 @@
     iri: string;
     commit: number | null;
     items: AxiomItem[];
+    prefixes?: PrefixMap;
     onopen?: (iri: string) => void;
     href?: (iri: string) => string | null;
     pins?: InferredPins;
@@ -205,6 +209,7 @@
         {iri}
         {commit}
         {items}
+        {prefixes}
         {pins}
         {onopen}
         {href}
@@ -288,7 +293,8 @@
                       title={row.iri}
                       onclick={() => onopen?.(row.iri)}>{display(row)}</button
                     >{:else}<span title={row.iri}>{display(row)}</span>{/if}
-                  <span class="badge">Inferred</span>
+                  <span class="badge inferred">Inferred</span>
+                  {#if row.asserted}<span class="badge asserted">Asserted</span>{/if}
                   {#if (row.equivalenceCount ?? 0) > 1}<span class="note"
                       >parent group of {row.equivalenceCount} equivalent classes</span
                     >{/if}
@@ -379,8 +385,9 @@
     <details>
       <summary>Classification source and coverage</summary>
       <p class="note">
-        Direct named-class parents, equivalences and unsatisfiability only. Classification
-        justifications are unavailable.
+        Direct named-class parents, equivalences and unsatisfiability only. {justificationAvailabilityText(
+          result.justifications,
+        )}
       </p>
       <dl class="source">
         <dt>Input fingerprint</dt>
@@ -543,9 +550,23 @@
     box-shadow: var(--focus);
   }
   .badge {
+    display: inline-block;
     color: var(--text-2);
     font-size: 0.7rem;
+    font-weight: 500;
+    padding: 0 6px;
+    border-radius: 999px;
     margin-left: 0.4rem;
+    vertical-align: middle;
+  }
+  .badge.inferred {
+    color: var(--spark-ink, var(--text-2));
+    background: var(--spark-soft, var(--hover));
+  }
+  .badge.asserted {
+    color: var(--text-2);
+    border: 1px solid var(--border);
+    background: transparent;
   }
   .source {
     display: grid;

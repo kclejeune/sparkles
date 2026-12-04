@@ -121,6 +121,7 @@
   import TreeCrumbs from '$components/TreeCrumbs.svelte';
 
   import { ONTOLOGY_TABS, routes, type OntologyTab } from '$lib/routes';
+  import { tabListKeyMove } from '$lib/tabstrip';
 
   const TAB_LABEL: [OntologyTab, string][] = [
     ['tree', 'Tree'],
@@ -1501,11 +1502,40 @@
 
   // the command palette (ROADMAP item 631): `/` filters the tree, and this page's commands
   let filterInput: HTMLInputElement | undefined = $state();
+  let assertedTreeRef: ReturnType<typeof OntoTree> | undefined = $state();
+  let tabStripRef: HTMLDivElement | undefined = $state();
   usePageSearch(() => {
     if (!filterInput) return false;
     filterInput.focus();
     filterInput.select();
   });
+  async function copySelectedIri() {
+    if (!selected) return;
+    try {
+      await navigator.clipboard.writeText(selected);
+      toasts.push('success', 'Copied IRI', undefined, 1400);
+    } catch (e) {
+      toasts.error('Could not copy IRI', e);
+    }
+  }
+  function onTabKeyDown(e: KeyboardEvent, index: number) {
+    const next = tabListKeyMove(TAB_LABEL.length, index, e.key);
+    if (next == null) return;
+    e.preventDefault();
+    const [nextTab] = TAB_LABEL[next];
+    void nav({ tab: nextTab === 'tree' ? null : nextTab });
+    const buttons = tabStripRef?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    buttons?.[next]?.focus();
+  }
+  function onFilterKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && filter) {
+      e.preventDefault();
+      filter = '';
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      assertedTreeRef?.focus();
+    }
+  }
   /** The parent a new entity of `kind` gets from the selection, as the tree's button does. */
   const createParentFor = (kind: EntityKind) =>
     selected &&
@@ -1523,6 +1553,22 @@
       run: () => void goto(routes.browse(name, { iri: selected, graph, branch })),
     },
     {
+      id: 'ontology.copyIri',
+      label: 'Copy selected entity IRI',
+      icon: 'copy',
+      keywords: ['iri', 'uri', 'clipboard', 'copy'],
+      active: () => !!selected,
+      run: () => void copySelectedIri(),
+    },
+    {
+      id: 'ontology.inferred',
+      label: 'Toggle inferred hierarchy',
+      icon: 'layers',
+      keywords: ['inferred', 'reasoner', 'classification', 'entailment', 'show', 'hide'],
+      active: () => !!name && !!inferredKind,
+      run: () => void nav({ inferred: inferredOn ? null : '1' }),
+    },
+    {
       id: 'ontology.session',
       label: 'Start session',
       icon: 'branch',
@@ -1531,6 +1577,29 @@
       active: () => !!name && canWrite && !branch,
       run: startSession,
     },
+    ...TREE_KINDS.map((k) => ({
+      id: `ontology.kind.${k}`,
+      label: `Show ${KIND_LABEL[k].toLowerCase()} tree`,
+      icon: 'tree',
+      keywords: ['tree', 'hierarchy', KIND_LABEL[k].toLowerCase()],
+      active: () => !!name && (tab !== 'tree' || kind !== k),
+      run: () => void nav({ tab: null, kind: k === 'Class' ? null : k, iri: null, view: null }),
+    })),
+    ...(
+      [
+        ['frame', 'Frame', ['axioms', 'properties']],
+        ['usage', 'Usage', ['references', 'mentions']],
+        ['history', 'History', ['commits', 'revisions']],
+        ['discussion', 'Discussion', ['comments', 'threads']],
+      ] as const
+    ).map(([v, title, kw]) => ({
+      id: `ontology.view.${v}`,
+      label: `Entity view: ${title}`,
+      icon: 'book',
+      keywords: ['entity', 'view', ...kw],
+      active: () => !!name && !!selected && view !== v,
+      run: () => void nav({ view: v === 'frame' ? null : v }),
+    })),
     ...TREE_KINDS.map((k) => ({
       id: `ontology.new.${k}`,
       label: `New ${KIND_SINGULAR[k]}…`,
@@ -1560,6 +1629,22 @@
       keywords: ['description logic', 'manchester'],
       active: () => !!name && tab !== 'dlquery',
       run: () => void nav({ tab: 'dlquery' }),
+    },
+    {
+      id: 'ontology.shapes',
+      label: 'Open SHACL shapes editor',
+      icon: 'check',
+      keywords: ['shacl', 'shapes', 'validate', 'workbench'],
+      active: () => !!name,
+      run: () => void goto(routes.shapes(name, { branch })),
+    },
+    {
+      id: 'ontology.changeRequests',
+      label: 'Open Change requests',
+      icon: 'merge',
+      keywords: ['governance', 'review', 'change request', 'vocabulary'],
+      active: () => !!name,
+      run: () => void goto(routes.changeRequests(name)),
     },
   ]);
   useProvider(
@@ -1713,13 +1798,15 @@
     </div>
   {/if}
   {#if name && (summary || (tab === 'tree' && !loadError))}
-    <div class="tabs onto-tabs" role="tablist" aria-label="Ontology views">
-      {#each TAB_LABEL as [t, l] (t)}
+    <div class="tabs onto-tabs" role="tablist" aria-label="Ontology views" bind:this={tabStripRef}>
+      {#each TAB_LABEL as [t, l], idx (t)}
         <button
           class="tab"
           role="tab"
           aria-selected={tab === t}
-          onclick={() => nav({ tab: t === 'tree' ? null : t })}>{l}</button
+          tabindex={tab === t ? 0 : -1}
+          onclick={() => nav({ tab: t === 'tree' ? null : t })}
+          onkeydown={(e) => onTabKeyDown(e, idx)}>{l}</button
         >
       {/each}
     </div>
@@ -1853,6 +1940,7 @@
                 aria-label="Filter"
                 bind:this={filterInput}
                 bind:value={filter}
+                onkeydown={onFilterKeyDown}
               />
               {#if !readonly}
                 <button
@@ -1901,6 +1989,7 @@
                         </p>{/if}
                       {#if filtered.tree.roots.length}
                         <OntoTree
+                          bind:this={assertedTreeRef}
                           label="{KIND_LABEL[kindTab]} (asserted)"
                           roots={filtered.tree.roots}
                           children={(id) => filtered?.tree.children.get(id) ?? []}
@@ -1924,6 +2013,7 @@
                   {:else if level}
                     {#if level.roots().length}
                       <OntoTree
+                        bind:this={assertedTreeRef}
                         label="{KIND_LABEL[kindTab]} (asserted)"
                         roots={level.roots()}
                         children={(id) => level?.children(id) ?? []}
@@ -1950,6 +2040,7 @@
                       </p>{/if}
                     {#if individualLevel.roots().length}
                       <OntoTree
+                        bind:this={assertedTreeRef}
                         label="Individuals (asserted)"
                         roots={individualLevel.roots()}
                         children={(id) => individualLevel.children(id)}
@@ -2186,7 +2277,16 @@
             <div class="panel-head entity-head">
               <div class="who">
                 <h2>{nameOf(selected)}</h2>
-                <span class="mono faint iri">{selected}</span>
+                <span class="iri-row">
+                  <span class="mono faint iri">{selected}</span>
+                  <button
+                    type="button"
+                    class="btn ghost icon sm"
+                    aria-label="Copy IRI"
+                    title="Copy entity IRI"
+                    onclick={() => void copySelectedIri()}><Icon name="copy" size={12} /></button
+                  >
+                </span>
                 <span class="kinds">
                   {#each frameKinds as k (k)}<span class="badge">{KIND_SINGULAR[k]}</span>{/each}
                 </span>
@@ -2292,6 +2392,7 @@
                         iri={selected}
                         commit={frameCommit}
                         items={frameItems}
+                        {prefixes}
                         pins={frameCommit === summary?.commit ? inferredPins : undefined}
                         classifyOptions={parsedDeadline.error ? undefined : classifyOptions}
                         onopen={(iri) => nav({ iri, view: null })}
@@ -2900,6 +3001,12 @@
   }
   .entity-head h2 {
     font-size: var(--fs-lg);
+  }
+  .entity-head .iri-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
   }
   .entity-head .iri {
     font-size: var(--fs-xs);

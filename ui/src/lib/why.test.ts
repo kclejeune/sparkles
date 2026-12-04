@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { render } from 'svelte/server';
 import type { Term } from './api';
+import WhyPanel from './components/WhyPanel.svelte';
 import {
   deeper,
   explainTriple,
@@ -7,6 +9,7 @@ import {
   graft,
   how,
   leaves,
+  matchesPinnedMaterialization,
   premiseTriples,
   staleNote,
   maxId,
@@ -16,6 +19,7 @@ import {
   walk,
   type Derivation,
   type Explanation,
+  type MaterializationPin,
   type WhyTriple,
 } from './why';
 
@@ -269,5 +273,146 @@ describe('explainTriple', () => {
     answer(404, { error: 'Not Found' });
     const u = await explainTriple('ds', triple);
     expect(!u.ok && u.kind).toBe('unavailable');
+  });
+});
+
+describe('matchesPinnedMaterialization', () => {
+  const sourceId = `sha256:${'a'.repeat(64)}`;
+  const otherSourceId = `sha256:${'b'.repeat(64)}`;
+  const pin: MaterializationPin = { sourceId, commit: 7, producerCommit: 6, profile: 'owl-rl' };
+
+  it('accepts a fresh materialized explanation matching the pinned sourceId, commit and producerCommit', () => {
+    expect(
+      matchesPinnedMaterialization(
+        explanation({
+          source: 'materialized',
+          sourceId,
+          commit: 6,
+          stale: false,
+          commitsSince: 1,
+        }),
+        pin,
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      matchesPinnedMaterialization(
+        explanation({
+          source: 'materialized',
+          sourceId,
+          commit: 7,
+          stale: false,
+          commitsSince: 0,
+        }),
+        { sourceId, commit: 7, producerCommit: 7, profile: 'rdfs' },
+      ),
+    ).toEqual({ ok: true });
+  });
+
+  it('rejects explanations without a matching sourceId, including same-commit replacement materializations', () => {
+    const missingSourceId = matchesPinnedMaterialization(
+      explanation({ source: 'materialized', commit: 6, stale: false, commitsSince: 1 }),
+      pin,
+    );
+    expect(missingSourceId.ok).toBe(false);
+    if (!missingSourceId.ok) expect(missingSourceId.message).toContain('sourceId');
+
+    const replacedAtSameCommit = matchesPinnedMaterialization(
+      explanation({
+        source: 'materialized',
+        sourceId: otherSourceId,
+        commit: 6,
+        stale: false,
+        commitsSince: 1,
+      }),
+      pin,
+    );
+    expect(replacedAtSameCommit.ok).toBe(false);
+    if (!replacedAtSameCommit.ok)
+      expect(replacedAtSameCommit.message).toContain('materialization source changed');
+  });
+
+  it('rejects explanations when the head moves between frame load and explanation', () => {
+    const movedHead = matchesPinnedMaterialization(
+      explanation({
+        source: 'materialized',
+        sourceId,
+        commit: 6,
+        stale: false,
+        commitsSince: 2,
+      }),
+      pin,
+    );
+    expect(movedHead.ok).toBe(false);
+    const becameStale = matchesPinnedMaterialization(
+      explanation({
+        source: 'materialized',
+        sourceId,
+        commit: 6,
+        stale: true,
+        commitsSince: 1,
+      }),
+      pin,
+    );
+    expect(becameStale.ok).toBe(false);
+    const rematerialized = matchesPinnedMaterialization(
+      explanation({
+        source: 'materialized',
+        sourceId,
+        commit: 8,
+        stale: false,
+        commitsSince: 0,
+      }),
+      pin,
+    );
+    expect(rematerialized.ok).toBe(false);
+  });
+
+  it('rejects non-materialized, history-fallback or unverifiable explanations', () => {
+    expect(
+      matchesPinnedMaterialization(
+        explanation({ source: 'demand', sourceId, commit: 6, stale: false, commitsSince: 1 }),
+        pin,
+      ).ok,
+    ).toBe(false);
+    expect(
+      matchesPinnedMaterialization(
+        explanation({
+          source: 'materialized',
+          sourceId,
+          commit: 6,
+          readAtHead: true,
+          stale: false,
+          commitsSince: 1,
+        }),
+        pin,
+      ).ok,
+    ).toBe(false);
+    expect(
+      matchesPinnedMaterialization(
+        explanation({
+          source: 'materialized',
+          sourceId,
+          commit: 6,
+          stale: false,
+          commitsSince: undefined,
+        }),
+        pin,
+      ).ok,
+    ).toBe(false);
+  });
+});
+
+describe('WhyPanel rendering', () => {
+  it('omits Show on graph when no graph callback is supplied and renders it when provided', () => {
+    const triple = t('alice', RDF_TYPE, 'Employee');
+    const withoutGraph = render(WhyPanel, {
+      props: { ds: 'uni', triple, prefixes: {} },
+    }).body;
+    expect(withoutGraph).not.toContain('Show on graph');
+
+    const withGraph = render(WhyPanel, {
+      props: { ds: 'uni', triple, prefixes: {}, onshow: () => {} },
+    }).body;
+    expect(withGraph).toContain('Show on graph');
   });
 });

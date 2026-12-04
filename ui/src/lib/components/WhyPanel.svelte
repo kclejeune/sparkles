@@ -10,6 +10,7 @@
     deeper,
     graft,
     how,
+    matchesPinnedMaterialization,
     maxId,
     sameRead,
     readFor,
@@ -17,6 +18,7 @@
     premiseTriples,
     staleNote,
     type Derivation,
+    type MaterializationPin,
     type RelationAtom,
     type WhyResult,
     type WhyTriple,
@@ -29,6 +31,7 @@
     triple,
     prefixes,
     past = false,
+    pinnedMaterialization = null,
     onshow,
     onopen,
     onclose,
@@ -42,6 +45,11 @@
      * the panel says so instead of a tree that may not hold at that state.
      */
     past?: boolean;
+    /**
+     * When set, require the returned derivation to come from the exact pinned materialized
+     * revision and reject answers if the head or materialization moved.
+     */
+    pinnedMaterialization?: MaterializationPin | null;
     /** Draw these triples on the canvas and highlight them. */
     onshow?: (triples: WhyTriple[]) => void;
     /** Open a resource the tree names. */
@@ -75,7 +83,7 @@
     expanding = new Set();
   }
 
-  async function load(t: WhyTriple) {
+  async function load(t: WhyTriple, pin: MaterializationPin | null) {
     stopAll();
     const c = (ctl = new AbortController());
     result = null;
@@ -85,8 +93,20 @@
     refError = '';
     depthLimit = undefined;
     try {
-      const r = await explainTriple(ds, t, { maxTrees: MAX_TREES, signal: c.signal });
+      const r = await explainTriple(ds, t, {
+        maxTrees: MAX_TREES,
+        source: pin ? 'materialized' : undefined,
+        signal: c.signal,
+      });
       if (c.signal.aborted) return;
+      if (r.ok && pin) {
+        const check = matchesPinnedMaterialization(r.explanation, pin);
+        if (!check.ok) {
+          result = { ok: false, kind: 'unavailable', message: check.message };
+          announce = check.message;
+          return;
+        }
+      }
       result = r;
       if (r.ok) {
         trees = r.explanation.trees;
@@ -102,8 +122,9 @@
     const t = triple;
     void ds;
     const atPast = past;
+    const pin = pinnedMaterialization;
     untrack(() => {
-      if (!atPast) return void load(t);
+      if (!atPast) return void load(t, pin);
       stopAll();
       trees = [];
       index = 0;
@@ -168,7 +189,12 @@
         signal: c.signal,
       });
       if (gen !== generation) return;
-      if (r.ok && explanation && !sameRead(explanation, r.explanation)) refError = CHANGED;
+      const pinCheck =
+        r.ok && pinnedMaterialization
+          ? matchesPinnedMaterialization(r.explanation, pinnedMaterialization)
+          : { ok: true as const };
+      if (!pinCheck.ok) refError = pinCheck.message;
+      else if (r.ok && explanation && !sameRead(explanation, r.explanation)) refError = CHANGED;
       else if (r.ok) {
         result = r;
         trees = r.explanation.trees;
@@ -207,7 +233,13 @@
         signal: c.signal,
       });
       if (gen !== generation) return;
-      if (r.ok && expected && !sameRead(expected, r.explanation)) {
+      const pinCheck =
+        r.ok && pinnedMaterialization
+          ? matchesPinnedMaterialization(r.explanation, pinnedMaterialization)
+          : { ok: true as const };
+      if (!pinCheck.ok) {
+        refError = pinCheck.message;
+      } else if (r.ok && expected && !sameRead(expected, r.explanation)) {
         refError = CHANGED;
       } else if (r.ok && r.explanation.trees[0]) {
         const sub = r.explanation.trees[0];
@@ -315,9 +347,11 @@
   </div>
   <div class="target">
     {@render line(triple)}
-    <button class="btn sm" disabled={!tree} onclick={show}>
-      <Icon name="graph" size={13} /> Show on graph
-    </button>
+    {#if onshow}
+      <button class="btn sm" disabled={!tree} onclick={show}>
+        <Icon name="graph" size={13} /> Show on graph
+      </button>
+    {/if}
   </div>
   <div class="sr-only" aria-live="polite">{announce}</div>
   {#if !result}

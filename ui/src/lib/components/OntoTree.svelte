@@ -309,9 +309,9 @@
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const page = Math.max(1, Math.floor(viewH / rowH) - 1);
     const now = Date.now();
-    // a space goes on a name being typed, and otherwise selects the row
+    // a space goes on a name being typed, and otherwise selects the row; `*` expands siblings
     const typing = now - typedAt <= 1000 && typed.length > 0;
-    if (e.key.length === 1 && (e.key !== ' ' || typing)) {
+    if (e.key.length === 1 && e.key !== '*' && (e.key !== ' ' || typing)) {
       // type-ahead: the next row whose name starts with what was typed
       typed = typing ? typed + e.key : e.key;
       typedAt = now;
@@ -338,10 +338,17 @@
       cursorKey = rows[m.to].key;
       ensureVisible(m.to);
     } else if ('toggle' in m) ontoggle(m.toggle);
-    else if ('select' in m) {
+    else if ('expandSiblings' in m) {
+      for (const id of m.expandSiblings) ontoggle(id);
+    } else if ('select' in m) {
       cursorKey = rows[cursor].key;
       onselect(m.select);
     } else if ('more' in m) void doMore(m.more, rows[cursor].key);
+  }
+
+  /** Move keyboard focus to the tree root (e.g., on ArrowDown from a filter input). */
+  export function focus() {
+    list?.focus();
   }
 
   function pickRow(i: number) {

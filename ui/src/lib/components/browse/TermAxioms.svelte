@@ -125,6 +125,7 @@
           {iri}
           {commit}
           {imports}
+          {prefixes}
           {pins}
           items={groups.flatMap((g) => g.items.map((it) => it.axiom))}
           href={linker.href}

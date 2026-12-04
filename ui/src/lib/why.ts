@@ -45,6 +45,8 @@ export type Explanation = {
   entailed: true;
   commit: number;
   source: 'materialized' | 'rdfsOnRead' | 'demand';
+  /** Optional SHA-256 identity of the materialization that produced this derivation. */
+  sourceId?: string | null;
   partial?: boolean;
   reason?: string;
   trees: Derivation[];
@@ -252,6 +254,78 @@ export function readFor(node: Derivation, parent: ReadContext): ReadContext {
 /** An expansion must retain its commit, source and history-fallback marker. */
 export function sameRead(a: ReadContext, b: ReadContext): boolean {
   return a.commit === b.commit && a.source === b.source && !!a.readAtHead === !!b.readAtHead;
+}
+
+/** Revision and source identity of a materialized frame whose rows are being explained. */
+export type MaterializationPin = {
+  /** SHA-256 identity of the pinned materialization source. */
+  sourceId: string;
+  /** Displayed branch commit of the pinned materialized frame. */
+  commit: number;
+  /** Commit at which the pinned materialization was produced. */
+  producerCommit: number;
+  /** Reasoning profile of the pinned materialization. */
+  profile: 'rdfs' | 'owl-rl';
+};
+
+/**
+ * Verify that an explanation returned by `POST /$/reason/{ds}/explain` came from the
+ * exact pinned materialization (`sourceId` + `producerCommit`) and that the branch head
+ * has not moved since `pin.commit`.
+ */
+export function matchesPinnedMaterialization(
+  explanation: Explanation,
+  pin: MaterializationPin,
+): { ok: true } | { ok: false; message: string } {
+  if (explanation.source !== 'materialized') {
+    return {
+      ok: false,
+      message:
+        'The server did not explain this triple from a materialized closure, so it cannot verify the pinned frame.',
+    };
+  }
+  if (!explanation.sourceId) {
+    return {
+      ok: false,
+      message:
+        'The explanation response did not include a materialization sourceId, so it cannot be verified against the pinned frame.',
+    };
+  }
+  if (explanation.sourceId !== pin.sourceId) {
+    return {
+      ok: false,
+      message:
+        'The active materialization source changed at this commit, so this derivation does not match the pinned frame. Read the frame again.',
+    };
+  }
+  if (explanation.readAtHead) {
+    return {
+      ok: false,
+      message:
+        'The pinned materialization commit is no longer in history, so this derivation cannot be verified against the displayed frame.',
+    };
+  }
+  if (explanation.commit !== pin.producerCommit) {
+    return {
+      ok: false,
+      message: `The active materialization moved to commit ${explanation.commit} (displayed frame uses commit ${pin.producerCommit}). Read the frame again to inspect current derivations.`,
+    };
+  }
+  if (explanation.stale) {
+    return {
+      ok: false,
+      message:
+        'The branch moved and invalidated the materialization since this frame was loaded. Read the frame again.',
+    };
+  }
+  const expectedSince = pin.commit - pin.producerCommit;
+  if (explanation.commitsSince == null || explanation.commitsSince !== expectedSince) {
+    return {
+      ok: false,
+      message: `The branch head moved beyond displayed commit ${pin.commit}, so this derivation cannot be verified against the pinned frame. Read the frame again.`,
+    };
+  }
+  return { ok: true };
 }
 
 /** The panel's footer: which derivation of how many, its depth and its commit. */

@@ -236,12 +236,14 @@ export type KeyMove =
   | { toggle: string }
   | { select: string }
   | { more: string | null }
+  | { expandSiblings: string[] }
   | null;
 
 /**
  * What a key does when the cursor is on row `at` of `rows` and `page` rows fit a page.
  * Right opens a closed node or enters an open one, Left closes an open node or goes to the
- * parent, and Enter or Space selects, or reads the next page on a more-row.
+ * parent, `*` expands all closed sibling nodes at the current level, and Enter or Space
+ * selects, or reads the next page on a more-row.
  */
 export function keyMove(rows: readonly TreeRow[], at: number, key: string, page: number): KeyMove {
   if (!rows.length) return null;
@@ -268,6 +270,14 @@ export function keyMove(rows: readonly TreeRow[], at: number, key: string, page:
     case 'ArrowLeft':
       if (row.kind === 'node' && row.hasKids && row.open) return { toggle: row.id };
       return row.parent >= 0 ? { to: row.parent } : null;
+    case '*': {
+      const parent = row.parent;
+      const ids: string[] = [];
+      for (const r of rows) {
+        if (r.kind === 'node' && r.parent === parent && r.hasKids && !r.open) ids.push(r.id);
+      }
+      return ids.length ? { expandSiblings: ids } : null;
+    }
     case 'Enter':
     case ' ':
       return row.kind === 'node' ? { select: row.id } : { more: row.of };

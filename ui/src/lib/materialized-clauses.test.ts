@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { materializedClauses, trivialAxiom } from './materialized-clauses';
+import { axiomToWhyTriple, materializedClauses, trivialAxiom } from './materialized-clauses';
 import type { AxiomItem, AxiomJson } from './ontology';
 
+const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
 const OWL = 'http://www.w3.org/2002/07/owl#';
 const RDFS = 'http://www.w3.org/2000/01/rdf-schema#';
+const XSD = 'http://www.w3.org/2001/XMLSchema#';
 const G = 'urn:x-sparkles:inferred';
 const item = (axiom: AxiomJson, ofn: string): AxiomItem => ({
   type: axiom.type,
@@ -227,5 +229,146 @@ describe('materializedClauses', () => {
       {},
     );
     expect(data.other.map((r) => r.ofn)).toEqual(['F']);
+  });
+
+  it('tracks inferred-only and also-asserted counts and attaches explainable whyTriples', () => {
+    const items = [
+      item({ type: 'ClassAssertion', class: 'urn:Artist', individual: 'urn:ada' }, 'CA(Artist)'),
+      item({ type: 'ClassAssertion', class: 'urn:Musician', individual: 'urn:ada' }, 'CA(Mus)'),
+      item(
+        {
+          type: 'NegativeObjectPropertyAssertion',
+          property: 'urn:hates',
+          source: 'urn:ada',
+          target: 'urn:noise',
+        },
+        'NOPA',
+      ),
+    ];
+    const f = materializedClauses(
+      'NamedIndividual',
+      'urn:ada',
+      items,
+      new Set(['CA(Mus)']),
+      name,
+      {},
+    );
+    expect(f.inferredOnlyCount).toBe(2);
+    expect(f.alsoAssertedCount).toBe(1);
+    expect(f.clauses[0].rows[0].whyTriple).toEqual({
+      s: { type: 'uri', value: 'urn:ada' },
+      p: { type: 'uri', value: RDF + 'type' },
+      o: { type: 'uri', value: 'urn:Artist' },
+    });
+    expect(f.clauses[1].rows[0].whyTriple).toBeNull();
+  });
+});
+
+describe('axiomToWhyTriple', () => {
+  it('maps ground named class, property, characteristic and individual axioms to RDF triples', () => {
+    expect(
+      axiomToWhyTriple({ type: 'SubClassOf', subClass: 'urn:A', superClass: 'urn:B' }),
+    ).toEqual({
+      s: { type: 'uri', value: 'urn:A' },
+      p: { type: 'uri', value: RDFS + 'subClassOf' },
+      o: { type: 'uri', value: 'urn:B' },
+    });
+    expect(
+      axiomToWhyTriple({
+        type: 'SubObjectPropertyOf',
+        subProperty: 'urn:p',
+        superProperty: 'urn:q',
+      }),
+    ).toEqual({
+      s: { type: 'uri', value: 'urn:p' },
+      p: { type: 'uri', value: RDFS + 'subPropertyOf' },
+      o: { type: 'uri', value: 'urn:q' },
+    });
+    expect(
+      axiomToWhyTriple({ type: 'ObjectPropertyDomain', property: 'urn:p', domain: 'urn:D' }),
+    ).toEqual({
+      s: { type: 'uri', value: 'urn:p' },
+      p: { type: 'uri', value: RDFS + 'domain' },
+      o: { type: 'uri', value: 'urn:D' },
+    });
+    expect(
+      axiomToWhyTriple({ type: 'DataPropertyRange', property: 'urn:age', range: XSD + 'integer' }),
+    ).toEqual({
+      s: { type: 'uri', value: 'urn:age' },
+      p: { type: 'uri', value: RDFS + 'range' },
+      o: { type: 'uri', value: XSD + 'integer' },
+    });
+    expect(
+      axiomToWhyTriple({ type: 'InverseObjectProperties', first: 'urn:p', second: 'urn:invP' }),
+    ).toEqual({
+      s: { type: 'uri', value: 'urn:p' },
+      p: { type: 'uri', value: OWL + 'inverseOf' },
+      o: { type: 'uri', value: 'urn:invP' },
+    });
+    expect(axiomToWhyTriple({ type: 'TransitiveObjectProperty', property: 'urn:p' })).toEqual({
+      s: { type: 'uri', value: 'urn:p' },
+      p: { type: 'uri', value: RDF + 'type' },
+      o: { type: 'uri', value: OWL + 'TransitiveProperty' },
+    });
+    expect(
+      axiomToWhyTriple({
+        type: 'DataPropertyAssertion',
+        property: 'urn:label',
+        source: 'urn:ada',
+        value: { '@value': 'Ada', '@language': 'en' },
+      }),
+    ).toEqual({
+      s: { type: 'uri', value: 'urn:ada' },
+      p: { type: 'uri', value: 'urn:label' },
+      o: { type: 'literal', value: 'Ada', 'xml:lang': 'en' },
+    });
+    expect(
+      axiomToWhyTriple({
+        type: 'DataPropertyAssertion',
+        property: 'urn:age',
+        source: 'urn:ada',
+        value: { '@value': '36', '@type': XSD + 'integer' },
+      }),
+    ).toEqual({
+      s: { type: 'uri', value: 'urn:ada' },
+      p: { type: 'uri', value: 'urn:age' },
+      o: { type: 'literal', value: '36', datatype: XSD + 'integer' },
+    });
+    expect(axiomToWhyTriple({ type: 'SameIndividual', individuals: ['urn:a', 'urn:b'] })).toEqual({
+      s: { type: 'uri', value: 'urn:a' },
+      p: { type: 'uri', value: OWL + 'sameAs' },
+      o: { type: 'uri', value: 'urn:b' },
+    });
+  });
+
+  it('returns null for complex expressions, property chains, n-ary axioms and blank nodes', () => {
+    expect(
+      axiomToWhyTriple({
+        type: 'SubClassOf',
+        subClass: 'urn:A',
+        superClass: { type: 'ObjectSomeValuesFrom', property: 'urn:p', class: 'urn:B' },
+      }),
+    ).toBeNull();
+    expect(
+      axiomToWhyTriple({
+        type: 'SubObjectPropertyOf',
+        chain: ['urn:p', 'urn:q'],
+        superProperty: 'urn:r',
+      }),
+    ).toBeNull();
+    expect(
+      axiomToWhyTriple({ type: 'EquivalentClasses', classes: ['urn:A', 'urn:B', 'urn:C'] }),
+    ).toBeNull();
+    expect(
+      axiomToWhyTriple({ type: 'ClassAssertion', individual: '_:b0', class: 'urn:A' }),
+    ).toBeNull();
+    expect(
+      axiomToWhyTriple({
+        type: 'NegativeObjectPropertyAssertion',
+        property: 'urn:p',
+        source: 'urn:a',
+        target: 'urn:b',
+      }),
+    ).toBeNull();
   });
 });

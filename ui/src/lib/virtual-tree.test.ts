@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest';
+import { tabListKeyMove } from './tabstrip';
 import {
   ancestorsOfRow,
   flattenTree,
@@ -255,8 +256,39 @@ describe('keyMove', () => {
     expect(keyMove(withMore, at, 'Enter', 5)).toEqual({ more: 'a' });
   });
 
+  test('* expands all closed sibling nodes with children at the current level', () => {
+    const multi = flattenTree({
+      roots: ['a', 'b', 'c'],
+      ...treeOf({ a: ['a1', 'a2'], a1: ['x'], a2: ['y'], b: ['b1'] }),
+      open: (id) => id === 'a',
+    });
+    // rows: a (open), a1 (closed, kids), a2 (closed, kids), b (closed, kids), c (leaf)
+    expect(keyMove(multi, 1, '*', 5)).toEqual({ expandSiblings: ['a1', 'a2'] });
+    expect(keyMove(multi, 0, '*', 5)).toEqual({ expandSiblings: ['b'] });
+    expect(keyMove(multi, 4, '*', 5)).toEqual({ expandSiblings: ['b'] });
+    const allOpen = flattenTree({
+      roots: ['a', 'b'],
+      ...treeOf({ a: ['a1'] }),
+      open: () => true,
+    });
+    expect(keyMove(allOpen, 0, '*', 5)).toBeNull();
+  });
+
   test('other keys and an empty tree do nothing', () => {
     expect(keyMove(closed, 0, 'x', 5)).toBeNull();
     expect(keyMove([], 0, 'ArrowDown', 5)).toBeNull();
+  });
+});
+
+describe('tabListKeyMove', () => {
+  test('wraps on Left and Right, jumps on Home and End, ignores other keys', () => {
+    expect(tabListKeyMove(4, 0, 'ArrowRight')).toBe(1);
+    expect(tabListKeyMove(4, 3, 'ArrowRight')).toBe(0);
+    expect(tabListKeyMove(4, 0, 'ArrowLeft')).toBe(3);
+    expect(tabListKeyMove(4, 2, 'ArrowLeft')).toBe(1);
+    expect(tabListKeyMove(4, 2, 'Home')).toBe(0);
+    expect(tabListKeyMove(4, 1, 'End')).toBe(3);
+    expect(tabListKeyMove(4, 1, 'Enter')).toBeNull();
+    expect(tabListKeyMove(0, 0, 'ArrowRight')).toBeNull();
   });
 });
