@@ -229,6 +229,28 @@ pub fn measure<T>(operation: impl FnOnce() -> T) -> (T, Measurement) {
     )
 }
 
+/// Current live allocated bytes on the calling thread.
+pub fn thread_live() -> i64 {
+    COUNTS.with(|c| c.get().live)
+}
+
+/// Enable calling-thread peak tracking, reset the calling thread's peak to its current
+/// live bytes, and return that baseline.
+pub fn reset_thread_peak() -> i64 {
+    COUNTS.with(|cell| {
+        let mut c = cell.get();
+        c.active = true;
+        c.peak = c.live;
+        cell.set(c);
+        c.live
+    })
+}
+
+/// Peak live allocated bytes on the calling thread since the last [`reset_thread_peak`].
+pub fn thread_peak() -> i64 {
+    COUNTS.with(|c| c.get().peak)
+}
+
 /// Cumulative bytes allocated on the calling thread since thread start.
 pub fn thread_allocated_total() -> u64 {
     COUNTS.with(|c| c.get().cumulative)

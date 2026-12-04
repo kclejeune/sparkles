@@ -11,11 +11,11 @@
 //! parsed), and kept.
 
 use super::GeomRef;
-use super::config::GeoConfig;
+use super::config::{DistanceModel, GeoConfig};
 use super::crs::{CRS84, CRS84_IRI, CrsRef};
-use super::geom::GeomError;
+use super::geom::{Geom, GeomError, GeomType};
 use super::persist::{self, FileKind, Identity, Mapped};
-use super::vocab::{GEOJSON_LITERAL, GML_LITERAL, KML_LITERAL, WKT_LITERAL};
+use super::vocab::{GEOJSON_LITERAL, GML_LITERAL, KML_LITERAL, MetricProperty, WKT_LITERAL};
 use super::wgs84::{self, Pair};
 use crate::id::{Id, KEY_SEP, Tag};
 use crate::store::Snapshot;
@@ -24,6 +24,295 @@ use rustc_hash::FxHashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+/// Metric model tag stored in `column.spkg` v3 entries.
+pub(crate) const METRIC_MODEL_NONE: u8 = 0;
+pub(crate) const METRIC_MODEL_PLANAR: u8 = 1;
+pub(crate) const METRIC_MODEL_GEODESIC: u8 = 2;
+pub(crate) const METRIC_MODEL_HAVERSINE: u8 = 3;
+
+/// Metadata flag bits stored in `column.spkg` v3 entries.
+pub(crate) const META_FLAG_LINEARIZED: u8 = 1;
+pub(crate) const META_FLAG_EMPTY: u8 = 2;
+pub(crate) const META_FLAG_HAS_Z: u8 = 4;
+pub(crate) const META_FLAG_HAS_M: u8 = 8;
+const META_FLAGS_MASK: u8 =
+    META_FLAG_LINEARIZED | META_FLAG_EMPTY | META_FLAG_HAS_Z | META_FLAG_HAS_M;
+
+/// Sentinel declared-type byte for non-geometry entries in `column.spkg`.
+const DECLARED_NONE: u8 = 0xFF;
+
+/// Designated canonical quiet-NaN sentinel for unavailable metrics in `column.spkg`.
+const METRIC_UNAVAILABLE: f64 = f64::NAN;
+
+/// Precomputed SI geometry metrics and lightweight metadata stored in `column.spkg` (v3)
+/// so metric functions, metric property rewrites, and simple accessors answer in O(1)
+/// without decoding geometry coordinates.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EntryMeta {
+    pub area_m2: f64,
+    pub length_m: f64,
+    pub perimeter_m: f64,
+    pub dim: i8,
+    pub metric_model: u8,
+    pub flags: u8,
+    pub declared: u8,
+}
+
+#[inline]
+fn valid_metric_value(v: f64) -> bool {
+    v.is_finite() && v >= 0.0
+}
+
+#[inline]
+fn normalize_metric(v: f64) -> Option<f64> {
+    if !v.is_finite() || v < 0.0 {
+        None
+    } else if v == 0.0 {
+        Some(0.0)
+    } else {
+        Some(v)
+    }
+}
+
+impl EntryMeta {
+    pub(crate) fn empty_non_geom() -> Self {
+        Self {
+            area_m2: METRIC_UNAVAILABLE,
+            length_m: METRIC_UNAVAILABLE,
+            perimeter_m: METRIC_UNAVAILABLE,
+            dim: -1,
+            metric_model: METRIC_MODEL_NONE,
+            flags: 0,
+            declared: DECLARED_NONE,
+        }
+    }
+
+    pub(crate) fn point_crs84() -> Self {
+        Self {
+            area_m2: 0.0,
+            length_m: 0.0,
+            perimeter_m: 0.0,
+            dim: 0,
+            metric_model: METRIC_MODEL_PLANAR,
+            flags: 0,
+            declared: persist::type_code(GeomType::Point),
+        }
+    }
+
+    pub(crate) fn compute(g: &Geom, model: DistanceModel) -> Self {
+        let flags = if g.linearized {
+            META_FLAG_LINEARIZED
+        } else {
+            0
+        } | if g.empty { META_FLAG_EMPTY } else { 0 }
+            | if g.layout.has_z() { META_FLAG_HAS_Z } else { 0 }
+            | if g.layout.has_m() { META_FLAG_HAS_M } else { 0 };
+        let declared = persist::type_code(g.declared);
+        let dim = g.dim();
+        let unavailable = Self {
+            area_m2: METRIC_UNAVAILABLE,
+            length_m: METRIC_UNAVAILABLE,
+            perimeter_m: METRIC_UNAVAILABLE,
+            dim,
+            metric_model: METRIC_MODEL_NONE,
+            flags,
+            declared,
+        };
+        match super::ops::measure::compute_metrics(g, model) {
+            Ok(m) => {
+                let (Some(area_m2), Some(length_m), Some(perimeter_m)) = (
+                    normalize_metric(m.area_m2),
+                    normalize_metric(m.length_m),
+                    normalize_metric(m.perimeter_m),
+                ) else {
+                    return unavailable;
+                };
+                let metric_model = if m.planar || dim == 0 || g.empty {
+                    // Points, empty geometries, and planar CRSs have model-independent metrics.
+                    METRIC_MODEL_PLANAR
+                } else {
+                    match model {
+                        DistanceModel::Geodesic => METRIC_MODEL_GEODESIC,
+                        DistanceModel::Haversine => METRIC_MODEL_HAVERSINE,
+                    }
+                };
+                Self {
+                    area_m2,
+                    length_m,
+                    perimeter_m,
+                    dim,
+                    metric_model,
+                    flags,
+                    declared,
+                }
+            }
+            Err(_) => unavailable,
+        }
+    }
+
+    /// Strict validation of persisted `column.spkg` v3 metadata at open, including
+    /// consistency between `metric_model` and the entry's stored CRS.
+    pub(crate) fn is_valid(&self, is_geom: bool, crs: Option<&CrsRef>) -> bool {
+        if !is_geom {
+            return self.declared == DECLARED_NONE
+                && self.metric_model == METRIC_MODEL_NONE
+                && self.dim == -1
+                && self.flags == 0
+                && self.area_m2.is_nan()
+                && self.length_m.is_nan()
+                && self.perimeter_m.is_nan();
+        }
+        if (self.flags & !META_FLAGS_MASK) != 0 {
+            return false;
+        }
+        let Some(decl) = persist::type_of(self.declared) else {
+            return false;
+        };
+        let dim_ok = match decl {
+            GeomType::Point | GeomType::MultiPoint => self.dim == 0,
+            GeomType::LineString | GeomType::MultiLineString | GeomType::LinearRing => {
+                self.dim == 1
+            }
+            GeomType::Polygon
+            | GeomType::MultiPolygon
+            | GeomType::Triangle
+            | GeomType::Tin
+            | GeomType::PolyhedralSurface => self.dim == 2,
+            GeomType::GeometryCollection => {
+                if self.is_empty() {
+                    self.dim == -1
+                } else {
+                    (-1..=2).contains(&self.dim)
+                }
+            }
+        };
+        if !dim_ok {
+            return false;
+        }
+        match self.metric_model {
+            METRIC_MODEL_NONE => {
+                self.area_m2.is_nan() && self.length_m.is_nan() && self.perimeter_m.is_nan()
+            }
+            METRIC_MODEL_PLANAR | METRIC_MODEL_GEODESIC | METRIC_MODEL_HAVERSINE => {
+                if !(valid_metric_value(self.area_m2)
+                    && valid_metric_value(self.length_m)
+                    && valid_metric_value(self.perimeter_m))
+                {
+                    return false;
+                }
+                if (self.is_empty() || self.dim == 0)
+                    && (self.metric_model != METRIC_MODEL_PLANAR
+                        || self.area_m2 != 0.0
+                        || self.length_m != 0.0
+                        || self.perimeter_m != 0.0)
+                {
+                    return false;
+                }
+                if let Some(crs) = crs {
+                    match crs.known().map(|id| id.is_geographic()) {
+                        None => return false,
+                        Some(false) => {
+                            if self.metric_model != METRIC_MODEL_PLANAR {
+                                return false;
+                            }
+                        }
+                        Some(true) => {
+                            if !self.is_empty()
+                                && self.dim > 0
+                                && self.metric_model == METRIC_MODEL_PLANAR
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches_model(&self, model: DistanceModel) -> bool {
+        match self.metric_model {
+            METRIC_MODEL_PLANAR => true,
+            METRIC_MODEL_GEODESIC => model == DistanceModel::Geodesic,
+            METRIC_MODEL_HAVERSINE => model == DistanceModel::Haversine,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn area_m2(&self, model: DistanceModel) -> Option<f64> {
+        (self.matches_model(model) && valid_metric_value(self.area_m2)).then_some(self.area_m2)
+    }
+
+    #[inline]
+    pub(crate) fn length_m(&self, model: DistanceModel) -> Option<f64> {
+        (self.matches_model(model) && valid_metric_value(self.length_m)).then_some(self.length_m)
+    }
+
+    #[inline]
+    pub(crate) fn perimeter_m(&self, model: DistanceModel) -> Option<f64> {
+        (self.matches_model(model) && valid_metric_value(self.perimeter_m))
+            .then_some(self.perimeter_m)
+    }
+
+    #[inline]
+    pub(crate) fn metric_size(&self, model: DistanceModel) -> Option<f64> {
+        if !self.matches_model(model) {
+            return None;
+        }
+        if self.is_empty() {
+            return Some(0.0);
+        }
+        match self.dim {
+            2 => valid_metric_value(self.area_m2).then_some(self.area_m2),
+            1 => valid_metric_value(self.length_m).then_some(self.length_m),
+            _ => Some(0.0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn metric_property(
+        &self,
+        prop: MetricProperty,
+        model: DistanceModel,
+    ) -> Option<f64> {
+        match prop {
+            MetricProperty::HasMetricArea => self.area_m2(model),
+            MetricProperty::HasMetricLength => self.length_m(model),
+            MetricProperty::HasMetricPerimeterLength => self.perimeter_m(model),
+            MetricProperty::HasMetricSize => self.metric_size(model),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn linearized(&self) -> bool {
+        self.flags & META_FLAG_LINEARIZED != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.flags & META_FLAG_EMPTY != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_z(&self) -> bool {
+        self.flags & META_FLAG_HAS_Z != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_m(&self) -> bool {
+        self.flags & META_FLAG_HAS_M != 0
+    }
+
+    #[inline]
+    pub(crate) fn declared_type(&self) -> Option<GeomType> {
+        persist::type_of(self.declared)
+    }
+}
 
 /// A geometry literal of the column.
 pub struct ColumnEntry {
@@ -36,6 +325,8 @@ pub struct ColumnEntry {
 enum Source {
     Parsed {
         geom: GeomRef,
+        /// Precomputed SI metrics and metadata (`None` for transient recheck entries).
+        meta: Option<Box<EntryMeta>>,
         // Query-parsed entries keep their admission even when a hit is cloned out of
         // the search's memo. Store-owned entries have no query charge.
         _charge: Option<Box<crate::sparql::query_memory::QueryMemoryLease>>,
@@ -49,12 +340,26 @@ enum Source {
 }
 
 impl ColumnEntry {
-    /// An entry for `geom`, whose CRS84 envelope is `bbox84`.
+    /// An entry for `geom`, whose CRS84 envelope is `bbox84`, with precomputed metrics
+    /// using the default distance model.
+    #[allow(dead_code)]
     pub(crate) fn new(geom: GeomRef, bbox84: [f64; 4]) -> ColumnEntry {
+        let meta = EntryMeta::compute(&geom, DistanceModel::default());
+        ColumnEntry::with_meta(geom, bbox84, Some(meta))
+    }
+
+    /// An entry for `geom`, whose CRS84 envelope is `bbox84`, with optional precomputed
+    /// metrics.
+    pub(crate) fn with_meta(
+        geom: GeomRef,
+        bbox84: [f64; 4],
+        meta: Option<EntryMeta>,
+    ) -> ColumnEntry {
         ColumnEntry {
             bbox: round_out(bbox84),
             geom: Source::Parsed {
                 geom,
+                meta: meta.map(Box::new),
                 _charge: None,
             },
         }
@@ -63,6 +368,19 @@ impl ColumnEntry {
     /// The envelope in CRS84, rounded outward to `f32`.
     pub fn bbox84(&self) -> [f64; 4] {
         self.bbox.map(f64::from)
+    }
+
+    /// Whether this entry owns a query-scoped memory lease (`Source::Parsed { _charge: Some(_) }`)
+    /// that must not be outlived by an unleased `GeomRef` clone in a pull-local `PreparedCache`.
+    #[inline]
+    pub(crate) fn has_query_lease(&self) -> bool {
+        matches!(
+            self.geom,
+            Source::Parsed {
+                _charge: Some(_),
+                ..
+            }
+        )
     }
 
     /// The envelope as the trees hold it.
@@ -90,18 +408,31 @@ impl ColumnEntry {
         }
     }
 
+    /// Precomputed SI metrics and lightweight metadata (without decoding coordinates).
+    pub(crate) fn meta(&self) -> Option<EntryMeta> {
+        match &self.geom {
+            Source::Parsed { meta, .. } => meta.as_deref().copied(),
+            Source::Mapped { file, i, .. } => Some(file.entry(*i as usize).meta),
+        }
+    }
+
     /// Estimated memory of the entry and its geometry (an entry of a file: the entry
     /// alone; geometries decoded from files are counted by the file).
     pub(crate) fn bytes(&self) -> u64 {
         let g = match &self.geom {
-            Source::Parsed { geom: g, .. } => g.mem_size(),
+            Source::Parsed { geom: g, meta, .. } => {
+                g.mem_size()
+                    + meta
+                        .as_ref()
+                        .map_or(0, |_| std::mem::size_of::<EntryMeta>())
+            }
             Source::Mapped { .. } => 0,
         };
         (std::mem::size_of::<ColumnEntry>() + g) as u64
     }
 
     /// Vertices of the geometry (without decoding it).
-    fn vertices(&self) -> u32 {
+    pub(crate) fn vertices(&self) -> u32 {
         match &self.geom {
             Source::Parsed { geom: g, .. } => g.vertices,
             Source::Mapped { file, i, .. } => file.entry(*i as usize).vertices,
@@ -248,14 +579,18 @@ pub(crate) fn parse_slot(lex: &str, dt: &'static str, cfg: &GeoConfig, recheck: 
     }
     match g.bbox84() {
         Some(b) if b.iter().all(|x| x.is_finite()) => {
-            if !recheck {
+            let meta = if !recheck {
                 g.build_approx();
-            }
-            Slot::Geom(Arc::new(ColumnEntry::new(Arc::new(g), b)))
+                Some(EntryMeta::compute(&g, cfg.distance))
+            } else {
+                None
+            };
+            Slot::Geom(Arc::new(ColumnEntry::with_meta(Arc::new(g), b, meta)))
         }
-        _ if recheck => Slot::Geom(Arc::new(ColumnEntry::new(
+        _ if recheck => Slot::Geom(Arc::new(ColumnEntry::with_meta(
             Arc::new(g),
             [-180.0, -90.0, 180.0, 90.0],
+            None,
         ))),
         _ => Slot::Skipped(Skip::UnknownCrs(crs_iri(&g.crs))),
     }
@@ -637,17 +972,25 @@ impl Column {
         let mut entries = Vec::with_capacity(ids.len() * ENTRY);
         let mut off = 0u64;
         for &o in &ids {
-            let (kind, crs_i, bbox, len, vertices) = match &self.base[&o] {
+            let (kind, crs_i, bbox, len, vertices, meta) = match &self.base[&o] {
                 Slot::Geom(e) => (
                     KIND_GEOM,
                     ix(e.crs().iri()),
                     e.bbox,
                     e.record_len() as u32,
                     e.vertices(),
+                    e.meta().unwrap_or_else(EntryMeta::empty_non_geom),
                 ),
-                Slot::Skipped(Skip::UnknownCrs(iri)) => (KIND_UNKNOWN_CRS, ix(iri), [0.0; 4], 0, 0),
-                Slot::Skipped(s) => (skip_code(s), 0, [0.0; 4], 0, 0),
-                Slot::Other => (KIND_OTHER, 0, [0.0; 4], 0, 0),
+                Slot::Skipped(Skip::UnknownCrs(iri)) => (
+                    KIND_UNKNOWN_CRS,
+                    ix(iri),
+                    [0.0; 4],
+                    0,
+                    0,
+                    EntryMeta::empty_non_geom(),
+                ),
+                Slot::Skipped(s) => (skip_code(s), 0, [0.0; 4], 0, 0, EntryMeta::empty_non_geom()),
+                Slot::Other => (KIND_OTHER, 0, [0.0; 4], 0, 0, EntryMeta::empty_non_geom()),
             };
             entries.extend_from_slice(&o.to_le_bytes());
             entries.extend_from_slice(&off.to_le_bytes());
@@ -658,6 +1001,16 @@ impl Column {
             entries.extend_from_slice(&vertices.to_le_bytes());
             entries.extend_from_slice(&kind.to_le_bytes());
             entries.extend_from_slice(&crs_i.to_le_bytes());
+            entries.extend_from_slice(&meta.area_m2.to_le_bytes());
+            entries.extend_from_slice(&meta.length_m.to_le_bytes());
+            entries.extend_from_slice(&meta.perimeter_m.to_le_bytes());
+            entries.extend_from_slice(&[
+                meta.dim as u8,
+                meta.metric_model,
+                meta.flags,
+                meta.declared,
+            ]);
+            entries.extend_from_slice(&0u32.to_le_bytes());
             off += u64::from(len);
         }
         let mut index = persist::index_prefix(ident);
@@ -712,12 +1065,19 @@ impl Column {
                 return Err("column entries out of order".into());
             }
             last = Some(e.o);
+            if e.reserved != 0 {
+                return Err("damaged column entry metadata".into());
+            }
             let slot = match e.kind {
                 KIND_GEOM => {
                     // records follow each other in entry order
                     if e.off != off || file.record(i).is_none() || e.crs as usize >= file.crs.len()
                     {
                         return Err("column entry out of bounds".into());
+                    }
+                    let crs = &file.crs[e.crs as usize];
+                    if !e.meta.is_valid(true, Some(crs)) {
+                        return Err("damaged column entry metadata".into());
                     }
                     off += u64::from(e.len);
                     Slot::Geom(Arc::new(ColumnEntry {
@@ -729,15 +1089,30 @@ impl Column {
                         },
                     }))
                 }
-                KIND_UNKNOWN_CRS => match file.crs.get(e.crs as usize) {
-                    Some(c) => Slot::Skipped(Skip::UnknownCrs(match c {
-                        CrsRef::Unknown(iri) => iri.clone(),
-                        c => c.iri().into(),
-                    })),
-                    None => return Err("column entry out of bounds".into()),
-                },
-                KIND_OTHER => Slot::Other,
-                k => Slot::Skipped(skip_of(k).ok_or("unknown column entry kind")?),
+                KIND_UNKNOWN_CRS => {
+                    if !e.meta.is_valid(false, None) {
+                        return Err("damaged column entry metadata".into());
+                    }
+                    match file.crs.get(e.crs as usize) {
+                        Some(c) => Slot::Skipped(Skip::UnknownCrs(match c {
+                            CrsRef::Unknown(iri) => iri.clone(),
+                            c => c.iri().into(),
+                        })),
+                        None => return Err("column entry out of bounds".into()),
+                    }
+                }
+                KIND_OTHER => {
+                    if !e.meta.is_valid(false, None) {
+                        return Err("damaged column entry metadata".into());
+                    }
+                    Slot::Other
+                }
+                k => {
+                    if !e.meta.is_valid(false, None) {
+                        return Err("damaged column entry metadata".into());
+                    }
+                    Slot::Skipped(skip_of(k).ok_or("unknown column entry kind")?)
+                }
             };
             // points of W3C Basic Geo pairs are no literals
             if !wgs84::is_pair(e.o) {
@@ -760,8 +1135,8 @@ impl Column {
     }
 }
 
-/// Bytes of a column file entry.
-const ENTRY: usize = 48;
+/// Bytes of a column file entry (v3: 48-byte header + 32-byte precomputed metrics/meta).
+const ENTRY: usize = 80;
 
 const KIND_GEOM: u32 = 0;
 const KIND_UNKNOWN_CRS: u32 = 2;
@@ -796,6 +1171,8 @@ struct RawEntry {
     vertices: u32,
     kind: u32,
     crs: u32,
+    meta: EntryMeta,
+    reserved: u32,
 }
 
 /// A mapped `column.spkg`.
@@ -845,6 +1222,7 @@ impl ColumnFile {
         let b = &self.map.index()[self.entries + i * ENTRY..][..ENTRY];
         let u32_at = |k: usize| u32::from_le_bytes(b[k..k + 4].try_into().unwrap());
         let f32_at = |k: usize| f32::from_le_bytes(b[k..k + 4].try_into().unwrap());
+        let f64_at = |k: usize| f64::from_le_bytes(b[k..k + 8].try_into().unwrap());
         RawEntry {
             o: u64::from_le_bytes(b[0..8].try_into().unwrap()),
             off: u64::from_le_bytes(b[8..16].try_into().unwrap()),
@@ -853,6 +1231,16 @@ impl ColumnFile {
             vertices: u32_at(36),
             kind: u32_at(40),
             crs: u32_at(44),
+            meta: EntryMeta {
+                area_m2: f64_at(48),
+                length_m: f64_at(56),
+                perimeter_m: f64_at(64),
+                dim: b[72] as i8,
+                metric_model: b[73],
+                flags: b[74],
+                declared: b[75],
+            },
+            reserved: u32_at(76),
         }
     }
 
@@ -1100,5 +1488,386 @@ mod tests {
         assert!(b[0] < b[2]);
         // exactly representable values stay
         assert_eq!(round_out([1.0, -2.5, 3.0, 4.0]), [1.0, -2.5, 3.0, 4.0]);
+    }
+
+    /// `column.spkg` v3 persists precomputed SI metrics and lightweight metadata so
+    /// `geof:metricArea`/`length`/`perimeter`, accessors, and `geo:hasMetric*` rewrites
+    /// answer from the mmap'd index section with zero geometry record decodes, match
+    /// unindexed evaluation across eager and cursor modes, fall back cleanly on a
+    /// `DistanceModel` switch, and refuse corrupted entry metadata.
+    #[test]
+    fn column_v3_persists_precomputed_metrics_without_decoding() {
+        use crate::io::{RdfFormat, Source as RdfSource};
+        use crate::sparql::{QueryOptions, query};
+        use crate::store::{Store, StoreOptions};
+        use oxrdf::Term;
+
+        let ttl = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:fPoly geo:hasDefaultGeometry ex:gPoly .
+ex:gPoly geo:asWKT "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"^^geo:wktLiteral .
+ex:fHole geo:hasDefaultGeometry ex:gHole .
+ex:gHole geo:asWKT "POLYGON((0 0, 2 0, 2 2, 0 2, 0 0), (0.2 0.2, 1 0.2, 1 1, 0.2 1, 0.2 0.2))"^^geo:wktLiteral .
+ex:fCw geo:hasDefaultGeometry ex:gCw .
+ex:gCw geo:asWKT "POLYGON((0 0, 0 1, 1 1, 1 0, 0 0))"^^geo:wktLiteral .
+ex:fProj geo:hasDefaultGeometry ex:gProj .
+ex:gProj geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/3857> POLYGON((0 0, 100 0, 100 200, 0 200, 0 0))"^^geo:wktLiteral .
+ex:fLine geo:hasDefaultGeometry ex:gLine .
+ex:gLine geo:asWKT "LINESTRING(0 0, 1 0, 1 1)"^^geo:wktLiteral .
+ex:fPt geo:hasDefaultGeometry ex:gPt .
+ex:gPt geo:asWKT "POINT Z(2 3 4)"^^geo:wktLiteral .
+ex:fEmpty geo:hasDefaultGeometry ex:gEmpty .
+ex:gEmpty geo:asWKT "POLYGON EMPTY"^^geo:wktLiteral .
+ex:fBad geo:hasDefaultGeometry ex:gBad .
+ex:gBad geo:asWKT "NOT WKT"^^geo:wktLiteral .
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let plain = Store::in_memory(StoreOptions::default());
+        plain
+            .load(&[RdfSource::from_bytes(
+                ttl.as_bytes().to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+
+        {
+            let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            ds.load(&[RdfSource::from_bytes(
+                ttl.as_bytes().to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+            let cfg = GeoConfig {
+                query_rewrite: true,
+                ..GeoConfig::default()
+            };
+            ds.enable_geo(cfg).unwrap();
+            ds.wait_geo();
+            let status = ds.geo_status().unwrap();
+            assert_eq!(status.state, "ready");
+        }
+
+        // Reopen from disk so `column.spkg` v3 is mmap'd without parsing literals.
+        let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        ds.wait_geo();
+        let status = ds.geo_status().unwrap();
+        assert_eq!(status.state, "ready");
+        assert!(status.files.unwrap().opened, "reopened from column.spkg v3");
+
+        let pfx = "PREFIX ex: <http://example.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/>
+";
+        let queries = [
+            "SELECT ?g (geof:metricArea(?w) AS ?a) (geof:area(?w, uom:squareKilometre) AS ?akm) \
+             (geof:metricLength(?w) AS ?l) (geof:length(?w, uom:kilometre) AS ?lkm) \
+             (geof:metricPerimeter(?w) AS ?p) (geof:perimeter(?w, uom:kilometre) AS ?pkm) \
+             (geof:dimension(?w) AS ?d) (geof:coordinateDimension(?w) AS ?cd) \
+             (geof:spatialDimension(?w) AS ?sd) (geof:is3D(?w) AS ?z) \
+             (geof:isMeasured(?w) AS ?m) (geof:isEmpty(?w) AS ?e) \
+             (geof:geometryType(?w) AS ?t) (geof:getSRID(?w) AS ?srid) \
+             WHERE { ?g geo:asWKT ?w } ORDER BY ?g",
+            "SELECT ?x ?v WHERE { ?x geo:hasMetricArea ?v } ORDER BY ?x",
+            "SELECT ?x ?v WHERE { ?x geo:hasMetricLength ?v } ORDER BY ?x",
+            "SELECT ?x ?v WHERE { ?x geo:hasMetricPerimeterLength ?v } ORDER BY ?x",
+            "SELECT ?x ?v WHERE { ?x geo:hasMetricSize ?v } ORDER BY ?x",
+        ];
+
+        let run = |store: &Store, q: &str, cursor: bool| -> Vec<Vec<Option<Term>>> {
+            let full = format!("{pfx}{q}");
+            let opts = QueryOptions {
+                no_cache: true,
+                ..Default::default()
+            };
+            if !cursor {
+                return query(store.snapshot(), &full, &opts)
+                    .unwrap()
+                    .test_application_rows();
+            }
+            let mut cur = crate::sparql::select_cursor(
+                store.snapshot(),
+                &full,
+                &opts,
+                &crate::sparql::CursorOptions {
+                    batch_rows: 4,
+                    fallback: crate::sparql::FallbackPolicy::RejectMaterialization,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(batch) = cur.next_batch().unwrap() {
+                for i in 0..batch.len() {
+                    out.push(batch.row(i).unwrap().values().to_vec());
+                }
+            }
+            out
+        };
+
+        // Compare geof:* functions & accessors against unindexed store (both eager & cursor)
+        // with bit-exact equality (no epsilon tolerance).
+        for cursor in [false, true] {
+            let expected = run(&plain, queries[0], cursor);
+            let actual = run(&ds, queries[0], cursor);
+            assert_eq!(actual, expected, "exact mismatch cursor={cursor}");
+        }
+
+        // Exact FILTER equality and bound-object derived property lookup using the exact
+        // unindexed live values (would fail on even a 1-ULP discrepancy!).
+        let live_poly = run(
+            &plain,
+            "SELECT (geof:metricArea(?w) AS ?a) (geof:metricLength(?w) AS ?l) (geof:metricPerimeter(?w) AS ?p) \
+             WHERE { ex:gPoly geo:asWKT ?w }",
+            false,
+        );
+        let term_lit = |t: &Option<Term>| match t {
+            Some(Term::Literal(l)) => l.value().to_string(),
+            other => panic!("expected literal, got {other:?}"),
+        };
+        let exact_area = term_lit(&live_poly[0][0]);
+        let exact_len = term_lit(&live_poly[0][1]);
+        let exact_perim = term_lit(&live_poly[0][2]);
+        let eq_filter = format!(
+            "SELECT ?g WHERE {{ ?g geo:asWKT ?w . \
+             FILTER(geof:metricArea(?w) = \"{exact_area}\"^^<http://www.w3.org/2001/XMLSchema#double> && \
+                    geof:metricLength(?w) = \"{exact_len}\"^^<http://www.w3.org/2001/XMLSchema#double> && \
+                    geof:metricPerimeter(?w) = \"{exact_perim}\"^^<http://www.w3.org/2001/XMLSchema#double>) }} \
+             ORDER BY ?g"
+        );
+        let exp_eq_filter = run(&plain, &eq_filter, false);
+        assert!(!exp_eq_filter.is_empty());
+        for cursor in [false, true] {
+            let rows = run(&ds, &eq_filter, cursor);
+            assert_eq!(
+                rows, exp_eq_filter,
+                "exact FILTER equality mismatch cursor={cursor}"
+            );
+        }
+        let bound_prop = format!(
+            "SELECT ?g WHERE {{ ?g geo:hasMetricLength \"{exact_len}\"^^<http://www.w3.org/2001/XMLSchema#double> }} \
+             ORDER BY ?g"
+        );
+        let eager_bound = run(&ds, &bound_prop, false);
+        let cursor_bound = run(&ds, &bound_prop, true);
+        assert_eq!(
+            eager_bound, cursor_bound,
+            "bound-object hasMetricLength eager vs cursor mismatch"
+        );
+        assert!(
+            eager_bound.iter().any(|r| matches!(
+                &r[0],
+                Some(Term::NamedNode(n)) if n.as_str() == "http://example.org/gPoly"
+            )),
+            "bound-object hasMetricLength must match ex:gPoly: {eager_bound:?}"
+        );
+        assert!(
+            eager_bound.iter().any(|r| matches!(
+                &r[0],
+                Some(Term::NamedNode(n)) if n.as_str() == "http://example.org/fPoly"
+            )),
+            "bound-object hasMetricLength must match ex:fPoly: {eager_bound:?}"
+        );
+
+        // Run all 4 GeoSPARQL 1.1 metric property rewrites (both eager & cursor).
+        for q in &queries[1..] {
+            let eager = run(&ds, q, false);
+            let streamed = run(&ds, q, true);
+            assert_eq!(eager, streamed, "eager vs cursor mismatch on {q}");
+            assert!(!eager.is_empty(), "expected rows for {q}");
+        }
+
+        // Critical verification: zero geometry records were decoded from `column.spkg`!
+        let snap = ds.snapshot();
+        let base = snap.geo.as_deref().unwrap().base.as_ref().unwrap();
+        let decoded = base
+            .column
+            .file
+            .as_ref()
+            .unwrap()
+            .decoded
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            decoded, 0,
+            "metric functions, accessors, and metric rewrites must not decode coordinates"
+        );
+
+        // Switching distance model to Haversine without rebuilding cleanly falls back to
+        // live Haversine for geographic polygons while keeping exact values.
+        let haversine_cfg = GeoConfig {
+            query_rewrite: true,
+            distance: DistanceModel::Haversine,
+            ..GeoConfig::default()
+        };
+        ds.enable_geo(haversine_cfg).unwrap();
+        ds.wait_geo();
+        let hav_rows = run(
+            &ds,
+            "SELECT (geof:metricArea(?w) AS ?a) WHERE { ex:gPoly geo:asWKT ?w }",
+            false,
+        );
+        let hav_area: f64 = match &hav_rows[0][0] {
+            Some(Term::Literal(l)) => l.value().parse().unwrap(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        let geo_ref = super::super::ops::measure::area_m2(
+            &super::super::parse("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))", WKT_LITERAL).unwrap(),
+            DistanceModel::Geodesic,
+        )
+        .unwrap();
+        let hav_ref = super::super::ops::measure::area_m2(
+            &super::super::parse("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))", WKT_LITERAL).unwrap(),
+            DistanceModel::Haversine,
+        )
+        .unwrap();
+        assert_eq!(hav_area.to_bits(), hav_ref.to_bits());
+        assert!((hav_area - geo_ref).abs() / geo_ref > 1e-4);
+
+        // Corrupted v3 `EntryMeta` payloads (CRC-corrected) must be cleanly refused at open.
+        let gen_name = snap.generation.name.clone();
+        drop(snap);
+        drop(ds);
+        let col_path = dir
+            .path()
+            .join(&gen_name)
+            .join(persist::DIR)
+            .join(persist::COLUMN_FILE);
+        let orig = std::fs::read(&col_path).unwrap();
+        let header = persist::Header::decode(&orig).unwrap();
+        let idx_end = persist::HEADER_BYTES + header.index_bytes as usize;
+        let orig_map = Arc::new(Mapped::open(&col_path, FileKind::Column, None, true).unwrap());
+        let orig_file = ColumnFile::new(orig_map).unwrap();
+        let mut poly_idx = None;
+        let mut geo_line_idx = None;
+        let mut proj_poly_idx = None;
+        let mut geo_point_planar_ok = false;
+        let mut non_geom_idx = None;
+        for i in 0..orig_file.n {
+            let e = orig_file.entry(i);
+            if e.kind == KIND_GEOM {
+                let crs = &orig_file.crs[e.crs as usize];
+                match crs.known().map(|id| id.is_geographic()) {
+                    Some(true) => {
+                        if e.meta.dim == 2 && !e.meta.is_empty() && poly_idx.is_none() {
+                            poly_idx = Some(i);
+                        } else if e.meta.dim == 1 && !e.meta.is_empty() && geo_line_idx.is_none() {
+                            geo_line_idx = Some(i);
+                        } else if e.meta.dim == 0 && e.meta.metric_model == METRIC_MODEL_PLANAR {
+                            geo_point_planar_ok = true;
+                        }
+                    }
+                    Some(false)
+                        if e.meta.dim == 2 && !e.meta.is_empty() && proj_poly_idx.is_none() =>
+                    {
+                        proj_poly_idx = Some(i);
+                    }
+                    Some(false) | None => {}
+                }
+            } else if non_geom_idx.is_none() {
+                non_geom_idx = Some(i);
+            }
+        }
+        let poly_idx = poly_idx.expect("geographic polygon entry");
+        let geo_line_idx = geo_line_idx.expect("geographic linestring entry");
+        let proj_poly_idx = proj_poly_idx.expect("projected polygon entry");
+        let non_geom_idx = non_geom_idx.expect("non-geometry entry");
+        assert!(
+            geo_point_planar_ok,
+            "geographic point must keep METRIC_MODEL_PLANAR"
+        );
+        // Also verify `EntryMeta::is_valid` directly for geographic empty polygons and unknown CRS.
+        let empty_geo_poly = EntryMeta {
+            area_m2: 0.0,
+            length_m: 0.0,
+            perimeter_m: 0.0,
+            dim: 2,
+            metric_model: METRIC_MODEL_PLANAR,
+            flags: META_FLAG_EMPTY,
+            declared: persist::type_code(GeomType::Polygon),
+        };
+        assert!(empty_geo_poly.is_valid(true, Some(&CrsRef::from_iri(None))));
+        let unknown_crs = CrsRef::from_iri(Some("http://example.org/unknown-crs"));
+        assert!(!empty_geo_poly.is_valid(true, Some(&unknown_crs)));
+        let unknown_crs_none = EntryMeta {
+            area_m2: METRIC_UNAVAILABLE,
+            length_m: METRIC_UNAVAILABLE,
+            perimeter_m: METRIC_UNAVAILABLE,
+            metric_model: METRIC_MODEL_NONE,
+            ..empty_geo_poly
+        };
+        assert!(unknown_crs_none.is_valid(true, Some(&unknown_crs)));
+        let entries_start = orig_file.entries;
+
+        let check_refused = |label: &str, entry_i: usize, mutate: &dyn Fn(&mut [u8])| {
+            let mut raw = orig.clone();
+            let at = persist::HEADER_BYTES + entries_start + entry_i * ENTRY;
+            mutate(&mut raw[at..at + ENTRY]);
+            let new_crc = persist::crc32(&[&raw[persist::HEADER_BYTES..idx_end]]);
+            let footer_at = raw.len() - persist::FOOTER_BYTES;
+            raw[footer_at + 8..footer_at + 12].copy_from_slice(&new_crc.to_le_bytes());
+            let bad_path = dir.path().join(format!("bad_{label}.spkg"));
+            std::fs::write(&bad_path, &raw).unwrap();
+            let mapped = Arc::new(Mapped::open(&bad_path, FileKind::Column, None, true).unwrap());
+            let err = Column::read(mapped)
+                .err()
+                .unwrap_or_else(|| panic!("mutation {label} should be refused"));
+            assert!(
+                err.contains("metadata"),
+                "mutation {label}: unexpected err: {err}"
+            );
+        };
+
+        // EntryMeta offsets within an 80-byte entry:
+        // 48..56 area_m2, 56..64 length_m, 64..72 perimeter_m,
+        // 72 dim, 73 metric_model, 74 flags, 75 declared, 76..80 reserved.
+        check_refused("reserved_nonzero", poly_idx, &|e| e[79] = 1);
+        check_refused("neg_finite_area", poly_idx, &|e| {
+            e[48..56].copy_from_slice(&(-1.0f64).to_le_bytes());
+        });
+        check_refused("pos_inf_length", poly_idx, &|e| {
+            e[56..64].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        });
+        check_refused("neg_inf_perim", poly_idx, &|e| {
+            e[64..72].copy_from_slice(&f64::NEG_INFINITY.to_le_bytes());
+        });
+        check_refused("nan_with_geodesic_model", poly_idx, &|e| {
+            e[48..56].copy_from_slice(&f64::NAN.to_le_bytes());
+        });
+        check_refused("finite_with_none_model", poly_idx, &|e| {
+            e[73] = METRIC_MODEL_NONE;
+        });
+        check_refused("geo_poly_with_planar_model", poly_idx, &|e| {
+            e[73] = METRIC_MODEL_PLANAR;
+        });
+        check_refused("geo_line_with_planar_model", geo_line_idx, &|e| {
+            e[73] = METRIC_MODEL_PLANAR;
+        });
+        check_refused("proj_poly_with_geodesic_model", proj_poly_idx, &|e| {
+            e[73] = METRIC_MODEL_GEODESIC;
+        });
+        check_refused("proj_poly_with_haversine_model", proj_poly_idx, &|e| {
+            e[73] = METRIC_MODEL_HAVERSINE;
+        });
+        check_refused("geom_with_declared_none", poly_idx, &|e| {
+            e[75] = DECLARED_NONE;
+        });
+        check_refused("geom_with_mismatched_dim", poly_idx, &|e| {
+            e[72] = 0; // Polygon declared with dim=0
+        });
+        check_refused("non_geom_with_declared_point", non_geom_idx, &|e| {
+            e[75] = persist::type_code(GeomType::Point);
+        });
+        check_refused("non_geom_with_planar_model", non_geom_idx, &|e| {
+            e[73] = METRIC_MODEL_PLANAR;
+            e[48..56].copy_from_slice(&0.0f64.to_le_bytes());
+            e[56..64].copy_from_slice(&0.0f64.to_le_bytes());
+            e[64..72].copy_from_slice(&0.0f64.to_le_bytes());
+        });
+        check_refused("non_geom_with_finite_metric", non_geom_idx, &|e| {
+            e[48..56].copy_from_slice(&1.0f64.to_le_bytes());
+        });
     }
 }

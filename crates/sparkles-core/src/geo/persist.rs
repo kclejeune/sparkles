@@ -33,9 +33,11 @@
 //!   slot (`u64`), the flatbush buffer of the packed tree, the Basic Geo pairs (`[id,
 //!   lat, long]` plus the two quads' base flags).
 //! * `column.spkg`: index = engine, terms, entry count, the CRS table (IRIs), then one
-//!   48-byte entry per literal sorted by id (`o: u64`, record offset `u64`, the `f32`
-//!   CRS84 envelope, record length `u32`, vertices `u32`, kind `u32`, CRS `u32`); data =
-//!   the geometry records ([`encode`]), decoded on demand.
+//!   80-byte entry per literal sorted by id (`o: u64`, record offset `u64`, the `f32`
+//!   CRS84 envelope, record length `u32`, vertices `u32`, kind `u32`, CRS `u32`,
+//!   precomputed SI `area_m2`/`length_m`/`perimeter_m` `f64`s, topological dimension,
+//!   metric model tag, flags, declared type, reserved `u32`); data = the geometry records
+//!   ([`encode`]), decoded on demand.
 //!
 //! A file is used only when magic, version, kind, configuration hash, base commit, quad
 //! count, rows, the build hash, the term count and all three checksums match (the data
@@ -60,10 +62,12 @@ pub const COLUMN_FILE: &str = "column.spkg";
 
 pub const MAGIC: [u8; 8] = *b"SPKGEO\0\x01";
 pub const FOOTER_MAGIC: [u8; 8] = *b"SPKGEOF\x01";
-/// Format version 2 adds persisted [`RegionApprox`](sparkles_geometry::ops::cells::RegionApprox)
-/// polygon approximations and linearized-GML flags inside `column.spkg` geometry records.
-/// Files of any other version (older or unknown newer) are cleanly refused.
-pub const FILE_VERSION: u32 = 2;
+/// Format version 3 adds precomputed SI geometry metrics (`area_m2`, `length_m`,
+/// `perimeter_m`) and lightweight metadata (`dim`, `metric_model`, `flags`, `declared`)
+/// to each 80-byte `column.spkg` index entry so metric queries answer in O(1) without
+/// decoding coordinates. Files of any other version (v1, v2, or unknown newer) are
+/// cleanly refused and rebuilt.
+pub const FILE_VERSION: u32 = 3;
 pub const HEADER_BYTES: usize = 64;
 pub const FOOTER_BYTES: usize = 32;
 
@@ -520,7 +524,7 @@ const HAS_APPROX: u8 = 8;
 /// Nesting allowed in records (collections in collections), as in literals.
 const MAX_DEPTH: usize = 64;
 
-fn type_code(t: GeomType) -> u8 {
+pub(crate) fn type_code(t: GeomType) -> u8 {
     match t {
         GeomType::Point => 0,
         GeomType::LineString => 1,
@@ -536,7 +540,7 @@ fn type_code(t: GeomType) -> u8 {
     }
 }
 
-fn type_of(c: u8) -> Option<GeomType> {
+pub(crate) fn type_of(c: u8) -> Option<GeomType> {
     Some(match c {
         0 => GeomType::Point,
         1 => GeomType::LineString,
@@ -1026,7 +1030,7 @@ mod tests {
             assert!(open(&p2, &ident).is_err(), "byte {i} flipped");
         }
         // Unknown newer and older file versions are cleanly refused with a version message.
-        for bad_version in [1u32, FILE_VERSION + 1, 99] {
+        for bad_version in [1u32, 2u32, FILE_VERSION + 1, 99] {
             let mut b = bytes.clone();
             let mut h = Header::decode(&b).unwrap();
             h.version = bad_version;

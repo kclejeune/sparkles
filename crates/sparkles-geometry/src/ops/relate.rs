@@ -22,7 +22,51 @@ use crate::{GeomRef, Relation};
 use georust::dimensions::Dimensions;
 use georust::relate::IntersectionMatrix;
 use georust::{BoundingRect, Geometry, HasDimensions, Intersects, PreparedGeometry, Rect, Relate};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Pre-parsed static DE-9IM matrices for fast-path cell/interior hits (zero heap
+/// allocation per test).
+fn cached_matrix(
+    cell: &'static OnceLock<IntersectionMatrix>,
+    s: &'static str,
+) -> IntersectionMatrix {
+    cell.get_or_init(|| s.parse().expect("valid static DE-9IM matrix"))
+        .clone()
+}
+
+fn static_inside_matrix(dim: i8, areal: bool, transposed: bool) -> Option<IntersectionMatrix> {
+    static PT_IN: OnceLock<IntersectionMatrix> = OnceLock::new();
+    static AREA_IN: OnceLock<IntersectionMatrix> = OnceLock::new();
+    static PT_IN_T: OnceLock<IntersectionMatrix> = OnceLock::new();
+    static AREA_IN_T: OnceLock<IntersectionMatrix> = OnceLock::new();
+    match (dim, areal, transposed) {
+        (0, _, false) => Some(cached_matrix(&PT_IN, "0F2FF1FF2")),
+        (2, true, false) => Some(cached_matrix(&AREA_IN, "212FF1FF2")),
+        (0, _, true) => Some(cached_matrix(&PT_IN_T, "0FFFFF212")),
+        (2, true, true) => Some(cached_matrix(&AREA_IN_T, "2FF1FF212")),
+        _ => None,
+    }
+}
+
+fn static_outside_matrix(dim: i8, areal: bool) -> Option<IntersectionMatrix> {
+    static PT_OUT: OnceLock<IntersectionMatrix> = OnceLock::new();
+    static AREA_OUT: OnceLock<IntersectionMatrix> = OnceLock::new();
+    match (dim, areal) {
+        (0, _) => Some(cached_matrix(&PT_OUT, "FF2FF10F2")),
+        (2, true) => Some(cached_matrix(&AREA_OUT, "FF2FF1212")),
+        _ => None,
+    }
+}
+
+/// Whether `a` and `b` share internal coordinates (same CRS, or both WGS 84 lon/lat).
+#[inline]
+fn same_frame(a: &Geom, b: &Geom) -> bool {
+    a.crs == b.crs
+        || matches!(
+            (a.crs.known(), b.crs.known()),
+            (Some(x), Some(y)) if x.is_wgs84() && y.is_wgs84()
+        )
+}
 
 /// Whether `r(a, b)` holds (`b` is transformed into `a`'s CRS).
 pub fn relation(a: &Geom, b: &Geom, r: Relation) -> Result<bool, OpError> {
@@ -64,7 +108,7 @@ pub fn pattern_needs_intersection(pattern: &str) -> Result<bool, OpError> {
 }
 
 /// A geometry prepared for many tests against other geometries (an edge index built
-/// once). It is not `Send`: build one per thread.
+/// once). It is not `Send`: build one per thread or per pull.
 pub struct Prepared {
     g: GeomRef,
     /// `None` for an empty geometry, or when preparing failed (tests then use the
@@ -103,6 +147,252 @@ impl Prepared {
         }
     }
 
+    fn part_and_ring_counts(g: &Geometry<f64>) -> (usize, usize) {
+        match g {
+            Geometry::Point(_) | Geometry::Line(_) | Geometry::Rect(_) | Geometry::Triangle(_) => {
+                (1, 1)
+            }
+            Geometry::LineString(_) => (1, 1),
+            Geometry::Polygon(p) => (1, 1 + p.interiors().len()),
+            Geometry::MultiPoint(mp) => (mp.0.len().max(1), mp.0.len().max(1)),
+            Geometry::MultiLineString(ml) => (ml.0.len().max(1), ml.0.len().max(1)),
+            Geometry::MultiPolygon(mp) => {
+                let rings: usize = mp.0.iter().map(|p| 1 + p.interiors().len()).sum();
+                (mp.0.len().max(1), rings.max(1))
+            }
+            Geometry::GeometryCollection(gc) => {
+                let mut parts = 1usize;
+                let mut rings = 0usize;
+                for item in &gc.0 {
+                    let (p, r) = Self::part_and_ring_counts(item);
+                    parts = parts.saturating_add(p);
+                    rings = rings.saturating_add(r);
+                }
+                (parts, rings.max(1))
+            }
+        }
+    }
+
+    /// Total line-segment count across a geometry's linear and polygonal boundaries.
+    fn total_segments(g: &Geometry<f64>) -> usize {
+        match g {
+            Geometry::Point(_) | Geometry::MultiPoint(_) => 0,
+            Geometry::Line(_) => 1,
+            Geometry::Rect(_) => 4,
+            Geometry::Triangle(_) => 3,
+            Geometry::LineString(ls) => ls.0.len().saturating_sub(1),
+            Geometry::MultiLineString(mls) => mls
+                .0
+                .iter()
+                .map(|ls| ls.0.len().saturating_sub(1))
+                .fold(0usize, usize::saturating_add),
+            Geometry::Polygon(p) => {
+                let ext = p.exterior().0.len().saturating_sub(1);
+                let holes: usize = p
+                    .interiors()
+                    .iter()
+                    .map(|r| r.0.len().saturating_sub(1))
+                    .fold(0usize, usize::saturating_add);
+                ext.saturating_add(holes)
+            }
+            Geometry::MultiPolygon(mp) => {
+                mp.0.iter()
+                    .map(|p| {
+                        let ext = p.exterior().0.len().saturating_sub(1);
+                        let holes: usize = p
+                            .interiors()
+                            .iter()
+                            .map(|r| r.0.len().saturating_sub(1))
+                            .fold(0usize, usize::saturating_add);
+                        ext.saturating_add(holes)
+                    })
+                    .fold(0usize, usize::saturating_add)
+            }
+            Geometry::GeometryCollection(gc) => {
+                gc.0.iter()
+                    .map(Self::total_segments)
+                    .fold(0usize, usize::saturating_add)
+            }
+        }
+    }
+
+    /// Sum of `s_i * s_j` across distinct rings `(i < j)` whose bounding boxes intersect
+    /// without allocating on the heap (uses a fixed 256-entry stack array, falling back to
+    /// the O(N) closed-form upper bound when there are more than 256 rings).
+    fn cross_ring_pairs<'a>(rings: impl Iterator<Item = &'a georust::LineString<f64>>) -> usize {
+        const STACK_CAP: usize = 256;
+        let mut rects = [([0.0f64; 4], 0usize); STACK_CAP];
+        let mut count = 0usize;
+        let mut sum = 0usize;
+        let mut sum_sq = 0usize;
+        let mut overflow = false;
+        for r in rings {
+            let s = r.0.len().saturating_sub(1);
+            if s == 0 {
+                continue;
+            }
+            sum = sum.saturating_add(s);
+            sum_sq = sum_sq.saturating_add(s.saturating_mul(s));
+            if !overflow {
+                if count >= STACK_CAP {
+                    overflow = true;
+                } else if let Some(rect) = r.bounding_rect() {
+                    let (min, max) = (rect.min(), rect.max());
+                    rects[count] = ([min.x, min.y, max.x, max.y], s);
+                    count += 1;
+                }
+            }
+        }
+        if count <= 1 && !overflow {
+            return 0;
+        }
+        if overflow {
+            return sum.saturating_mul(sum).saturating_sub(sum_sq) / 2;
+        }
+        let mut pairs = 0usize;
+        for i in 0..count {
+            let (ra, sa) = rects[i];
+            for &(rb, sb) in &rects[i + 1..count] {
+                if ra[0] <= rb[2] && rb[0] <= ra[2] && ra[1] <= rb[3] && rb[1] <= ra[3] {
+                    pairs = pairs.saturating_add(sa.saturating_mul(sb));
+                }
+            }
+        }
+        pairs
+    }
+
+    /// Upper bound on self-intersection pairs that `geo` 0.33.1's `GeometryGraph::compute_self_nodes`
+    /// (`RStarEdgeSetIntersector::compute_intersections_within_set`) can record while preparing `g`.
+    ///
+    /// Runs completely without heap allocation so sizing passes never allocate before memory
+    /// admission. Single-ring polygons, closed single linestrings, and disjoint multipolygons
+    /// have 0 pairs.
+    fn max_self_crossings(g: &Geometry<f64>) -> usize {
+        match g {
+            Geometry::Point(_)
+            | Geometry::MultiPoint(_)
+            | Geometry::Line(_)
+            | Geometry::Rect(_)
+            | Geometry::Triangle(_) => 0,
+            Geometry::LineString(ls) => {
+                if ls.is_closed() {
+                    0
+                } else {
+                    let s = ls.0.len().saturating_sub(1);
+                    s.saturating_mul(s.saturating_sub(1)) / 2
+                }
+            }
+            Geometry::Polygon(p) => {
+                if p.interiors().is_empty() {
+                    0
+                } else {
+                    Self::cross_ring_pairs(
+                        std::iter::once(p.exterior()).chain(p.interiors().iter()),
+                    )
+                }
+            }
+            Geometry::MultiPolygon(mp) => Self::cross_ring_pairs(
+                mp.0.iter()
+                    .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors().iter())),
+            ),
+            Geometry::MultiLineString(mls) => {
+                if mls.is_closed() {
+                    Self::cross_ring_pairs(mls.0.iter())
+                } else {
+                    let s = Self::total_segments(g);
+                    s.saturating_mul(s.saturating_sub(1)) / 2
+                }
+            }
+            Geometry::GeometryCollection(_) => {
+                let s = Self::total_segments(g);
+                s.saturating_mul(s.saturating_sub(1)) / 2
+            }
+        }
+    }
+
+    /// Upper bound on physical heap bytes retained by `PreparedGeometry::from(g.g.clone())`:
+    /// two cloned `Geometry<f64>` coordinate arrays (`2 * 16 B/v`), `GeometryGraph` edge
+    /// coordinates (`16 B/v`), `rstar::RTree<Segment<f64>>` leaf + parent nodes (`~90-112 B/v`),
+    /// per-part `Edge`/`NodeMap` overhead, plus worst-case self-intersection `BTreeSet`/`NodeMap`
+    /// records for open linework and overlapping multi-ring geometries (`320 B/crossing`).
+    fn retained_prep_bytes(g: &Geom) -> usize {
+        let v = g.vertices as usize;
+        let (parts, rings) = Self::part_and_ring_counts(&g.g);
+        let crossings = Self::max_self_crossings(&g.g);
+        v.saturating_mul(160)
+            .saturating_add(parts.saturating_add(rings).saturating_mul(512))
+            .saturating_add(crossings.saturating_mul(320))
+            .saturating_add(2048)
+    }
+
+    /// Guaranteed upper bound on retained [`Prepared::mem_size`] for `g` (without
+    /// transient construction scratch), used to size retained cache eviction budgets.
+    pub fn estimate_retained_mem_size(g: &Geom) -> usize {
+        if g.empty {
+            return std::mem::size_of::<Prepared>();
+        }
+        let approx_retained = if g.approx.is_none() {
+            RegionApprox::estimate_mem_size(&g.g, g.vertices)
+        } else {
+            0
+        };
+        std::mem::size_of::<Prepared>()
+            .saturating_add(Self::retained_prep_bytes(g))
+            .saturating_add(approx_retained)
+    }
+
+    /// Guaranteed upper bound on peak heap allocation during [`Prepared::new`] (and on
+    /// [`Prepared::mem_size`]) for pre-construction memory admission. Covers both
+    /// `PreparedGeometry` construction scratch (`segments` doubling, `rstar::bulk_load`,
+    /// and self-intersection `BTreeSet`/`BTreeMap` growth) and any on-demand
+    /// [`RegionApprox::build`] peak scratch.
+    pub fn estimate_mem_size(g: &Geom) -> usize {
+        if g.empty {
+            return std::mem::size_of::<Prepared>();
+        }
+        let v = g.vertices as usize;
+        let (parts, rings) = Self::part_and_ring_counts(&g.g);
+        let crossings = Self::max_self_crossings(&g.g);
+        let retained_prep = Self::retained_prep_bytes(g);
+        let prep_scratch = v
+            .saturating_mul(144)
+            .saturating_add(parts.saturating_add(rings).saturating_mul(256))
+            .saturating_add(crossings.saturating_mul(64))
+            .saturating_add(4096);
+        let approx_peak = if g.approx.is_none() {
+            RegionApprox::estimate_peak_mem_size(&g.g, g.vertices)
+        } else {
+            0
+        };
+        let approx_retained = if g.approx.is_none() {
+            RegionApprox::estimate_mem_size(&g.g, g.vertices)
+        } else {
+            0
+        };
+        let peak_extra = prep_scratch.max(approx_peak).max(approx_retained);
+        std::mem::size_of::<Prepared>()
+            .saturating_add(retained_prep)
+            .saturating_add(peak_extra)
+    }
+
+    /// Upper bound on physical heap bytes retained by this prepared acceleration structure
+    /// (excluding the shared [`GeomRef`] already held by the caller or index column).
+    pub fn mem_size(&self) -> usize {
+        let prep_bytes = if self.prep.is_some() {
+            Self::retained_prep_bytes(&self.g)
+        } else {
+            0
+        };
+        let owned_approx = if self.g.approx.is_none() {
+            self.approx.as_ref().map_or(0, |a| a.mem_size())
+        } else {
+            0
+        };
+        std::mem::size_of::<Prepared>()
+            .saturating_add(prep_bytes)
+            .saturating_add(owned_approx)
+    }
+
     /// The matrix of `(self, b)`, with `b`'s facts `fb`, when the approximation decides
     /// where `b` lies: `b` in the region's interior, or disjoint from it. Only for points
     /// and regions, whose boundaries' dimensions are known without computing them.
@@ -113,12 +403,9 @@ impl Prepared {
     ) -> Option<IntersectionMatrix> {
         let approx = self.approx.as_deref()?;
         let rb = fb.rect?;
-        // b's interior and boundary dimensions
-        let (ib, bb) = match fb.dim {
-            0 => ('0', 'F'),
-            2 if fb.areal => ('2', '1'),
-            _ => return None,
-        };
+        if fb.dim != 0 && !(fb.dim == 2 && fb.areal) {
+            return None;
+        }
         let box_b = rect_arr(rb);
         let side = match approx.grid.side(box_b) {
             Some(s) => Some(s),
@@ -127,11 +414,10 @@ impl Prepared {
             None if b_approx.is_some_and(|ba| !approx.outers_intersect(ba)) => Some(Side::Outside),
             None => None,
         }?;
-        let m = match side {
-            Side::Inside => format!("{ib}{bb}2FF1FF2"),
-            Side::Outside => format!("FF2FF1{ib}{bb}2"),
-        };
-        m.parse().ok()
+        match side {
+            Side::Inside => static_inside_matrix(fb.dim, fb.areal, false),
+            Side::Outside => static_outside_matrix(fb.dim, fb.areal),
+        }
     }
 
     pub fn geom(&self) -> &GeomRef {
@@ -142,6 +428,15 @@ impl Prepared {
         match &self.prep {
             Some(p) => guarded(what, || p.relate(&b.g)),
             None => guarded(what, || self.g.g.relate(&b.g)),
+        }
+    }
+
+    fn matrix_prepared(&self, other: &Prepared, what: &str) -> Result<IntersectionMatrix, OpError> {
+        match (&self.prep, &other.prep) {
+            (Some(pa), Some(pb)) => guarded(what, || pa.relate(pb)),
+            (Some(pa), None) => guarded(what, || pa.relate(&other.g.g)),
+            (None, Some(pb)) => guarded(what, || self.g.g.relate(pb)),
+            (None, None) => guarded(what, || self.g.g.relate(&other.g.g)),
         }
     }
 
@@ -172,6 +467,39 @@ impl Prepared {
         Ok((holds(&im, r, self.facts.dim, fb.dim), false))
     }
 
+    /// `r(self, other)` reusing both prepared geometry graphs when they share a frame.
+    pub fn relation_prepared(&self, other: &Prepared, r: Relation) -> Result<bool, OpError> {
+        self.relation_prepared_tracked(other, r).map(|(ok, _)| ok)
+    }
+
+    /// `r(self, other)` reusing both prepared geometry graphs when they share a frame,
+    /// also reporting whether exact DE-9IM computation was skipped.
+    pub fn relation_prepared_tracked(
+        &self,
+        other: &Prepared,
+        r: Relation,
+    ) -> Result<(bool, bool), OpError> {
+        if !same_frame(&self.g, &other.g) {
+            return self.relation_tracked(&other.g, r);
+        }
+        if let Some(v) = decided(&self.facts, &other.facts, r) {
+            return Ok((v, true));
+        }
+        if let Some(v) = decide_by_approx(
+            &self.g,
+            &self.facts,
+            self.approx.as_deref(),
+            &other.g,
+            &other.facts,
+            other.approx.as_deref(),
+            r,
+        ) {
+            return Ok((v, true));
+        }
+        let im = self.matrix_prepared(other, r.local())?;
+        Ok((holds(&im, r, self.facts.dim, other.facts.dim), false))
+    }
+
     /// The DE-9IM matrix of `(self, b)` against `pattern`.
     pub fn relate(&self, b: &Geom, pattern: &str) -> Result<bool, OpError> {
         self.relate_tracked(b, pattern).map(|(ok, _)| ok)
@@ -185,6 +513,29 @@ impl Prepared {
         match (fb.empty, self.matrix_by_cells(&fb, b.approx.as_deref())) {
             (false, Some(im)) => Ok((matches(&im, pattern)?, true)),
             _ => Ok((matches(&self.matrix(&b, "relate")?, pattern)?, false)),
+        }
+    }
+
+    /// [`Prepared::relate_tracked`] reusing both prepared geometry graphs when they share
+    /// a frame.
+    pub fn relate_prepared_tracked(
+        &self,
+        other: &Prepared,
+        pattern: &str,
+    ) -> Result<(bool, bool), OpError> {
+        if !same_frame(&self.g, &other.g) {
+            return self.relate_tracked(&other.g, pattern);
+        }
+        check_pattern(pattern)?;
+        match (
+            other.facts.empty,
+            self.matrix_by_cells(&other.facts, other.approx.as_deref()),
+        ) {
+            (false, Some(im)) => Ok((matches(&im, pattern)?, true)),
+            _ => Ok((
+                matches(&self.matrix_prepared(other, "relate")?, pattern)?,
+                false,
+            )),
         }
     }
 }
@@ -371,17 +722,7 @@ fn decide_by_approx(
 /// DE-9IM matrix when `inner` (point or areal) lies strictly in the interior of an areal
 /// geometry (`transposed == false`: `inner` is `b`, `transposed == true`: `inner` is `a`).
 fn inside_matrix(inner: &Facts, transposed: bool) -> Option<IntersectionMatrix> {
-    let (ii, ib) = match inner.dim {
-        0 => ('0', 'F'),
-        2 if inner.areal => ('2', '1'),
-        _ => return None,
-    };
-    let s = if transposed {
-        format!("{ii}FF{ib}FF212")
-    } else {
-        format!("{ii}{ib}2FF1FF2")
-    };
-    s.parse().ok()
+    static_inside_matrix(inner.dim, inner.areal, transposed)
 }
 
 fn check_pattern(p: &str) -> Result<(), OpError> {

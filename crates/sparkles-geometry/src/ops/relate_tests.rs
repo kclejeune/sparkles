@@ -18,6 +18,62 @@ const GA: &str = "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))";
 const GB: &str = "POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))";
 const GC: &str = "POLYGON((10 0, 20 0, 20 10, 10 10, 10 0))";
 
+/// `Prepared::relation_prepared` and `relate_prepared_tracked` reuse both geometry
+/// graphs and agree with unprepared `relation`/`relate` across all 24 relations and
+/// DE-9IM patterns, including large polygons with `RegionApprox` and mixed CRSs.
+#[test]
+fn prepared_to_prepared_matches_unprepared_across_all_relations() {
+    let make_poly = |cx: f64, cy: f64, r_out: f64, r_in: f64, n: usize| -> String {
+        let mut ring = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let a = std::f64::consts::TAU * (i as f64) / (n as f64);
+            let r = if i % 2 == 0 { r_out } else { r_in };
+            ring.push(format!("{:.6} {:.6}", cx + r * a.cos(), cy + r * a.sin()));
+        }
+        ring.push(ring[0].clone());
+        format!("POLYGON(({}))", ring.join(", "))
+    };
+    let p1 = make_poly(0.0, 0.0, 5.0, 4.0, 48);
+    let p2 = make_poly(3.0, 0.0, 4.0, 3.0, 48);
+    let p3 = make_poly(0.0, 0.0, 2.0, 1.8, 48);
+    let p4 = make_poly(20.0, 20.0, 2.0, 1.8, 48);
+    let shapes = [
+        GA.to_string(),
+        GB.to_string(),
+        GC.to_string(),
+        p1,
+        p2,
+        p3,
+        p4,
+        "POINT(0 0)".to_string(),
+        "LINESTRING(-10 0, 10 0)".to_string(),
+        "<http://www.opengis.net/def/crs/EPSG/0/4326> POLYGON((0 0, 0 10, 10 10, 10 0, 0 0))"
+            .to_string(),
+        "<http://www.opengis.net/def/crs/EPSG/0/3857> POLYGON((0 0, 100000 0, 100000 100000, 0 100000, 0 0))"
+            .to_string(),
+    ];
+    let geoms: Vec<GeomRef> = shapes.iter().map(|s| Arc::new(g(s))).collect();
+    let preps: Vec<Prepared> = geoms.iter().map(|gr| Prepared::new(gr.clone())).collect();
+    for p in &preps {
+        assert!(p.mem_size() >= std::mem::size_of::<Prepared>());
+    }
+    let patterns = ["212101212", "T*F**F***", "FF*FF****", "F***T****"];
+    for i in 0..geoms.len() {
+        for j in 0..geoms.len() {
+            for r in Relation::ALL {
+                let exact = relation(&geoms[i], &geoms[j], r).unwrap();
+                let both = preps[i].relation_prepared(&preps[j], r).unwrap();
+                assert_eq!(both, exact, "{r:?}({}, {})", i, j);
+            }
+            for pat in patterns {
+                let exact = relate(&geoms[i], &geoms[j], pat).unwrap();
+                let (both, _) = preps[i].relate_prepared_tracked(&preps[j], pat).unwrap();
+                assert_eq!(both, exact, "relate({pat})({}, {})", i, j);
+            }
+        }
+    }
+}
+
 #[test]
 fn acceptance_relations() {
     for (r, b) in [
@@ -426,5 +482,74 @@ fn region_approx_agrees_on_pairs_of_large_regions_and_round_trips() {
     assert!(
         skipped_overlap_env * 2 >= total_overlap_env,
         "expected >=50% exact tests skipped on overlapping envelopes: {skipped_overlap_env}/{total_overlap_env}"
+    );
+}
+
+#[test]
+fn prepared_estimate_mem_size_is_upper_bound_without_precomputed_approx() {
+    // 1. 4,097-vertex circle (the exact Sol r2 reproducer where `CellGrid` hits 256×256 = 65,536 B).
+    let n = 4096usize;
+    let mut ring = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let a = (i % n) as f64 * std::f64::consts::TAU / n as f64;
+        ring.push(format!("{:.8} {:.8}", a.cos() * 10.0, a.sin() * 10.0));
+    }
+    let circle = g(&format!("POLYGON(({}))", ring.join(", ")));
+    assert!(circle.approx.is_none());
+    assert_eq!(circle.vertices, 4097);
+    let est_circle = Prepared::estimate_mem_size(&circle);
+    let actual_circle = Prepared::new(circle.into()).mem_size();
+    assert!(
+        est_circle >= actual_circle,
+        "4097-vertex circle estimate {est_circle} < actual {actual_circle}"
+    );
+
+    // 2. Extreme aspect-ratio ribbon (tests axis clamping MIN_SIDE=8 / MAX_SIDE=256).
+    let mut ribbon_pts = Vec::new();
+    for i in 0..=200 {
+        ribbon_pts.push(format!("{:.4} 0.0", i as f64 * 10.0));
+    }
+    for i in (0..=200).rev() {
+        ribbon_pts.push(format!("{:.4} 0.01", i as f64 * 10.0));
+    }
+    ribbon_pts.push("0.0000 0.0".to_string());
+    let ribbon = g(&format!("POLYGON(({}))", ribbon_pts.join(", ")));
+    assert!(ribbon.approx.is_none());
+    let est_ribbon = Prepared::estimate_mem_size(&ribbon);
+    let actual_ribbon = Prepared::new(ribbon.into()).mem_size();
+    assert!(
+        est_ribbon >= actual_ribbon,
+        "extreme aspect-ratio ribbon estimate {est_ribbon} < actual {actual_ribbon}"
+    );
+
+    // 3. MultiPolygon with 100 polygons of 20 vertices each (tests multi-part outer rings).
+    let mut parts = Vec::new();
+    for p in 0..100 {
+        let cx = (p % 10) as f64 * 3.0;
+        let cy = (p / 10) as f64 * 3.0;
+        let mut pts = Vec::with_capacity(21);
+        for i in 0..=20 {
+            let a = (i % 20) as f64 * std::f64::consts::TAU / 20.0;
+            pts.push(format!("{:.6} {:.6}", cx + a.cos(), cy + a.sin()));
+        }
+        parts.push(format!("(({}))", pts.join(", ")));
+    }
+    let mp = g(&format!("MULTIPOLYGON({})", parts.join(", ")));
+    assert!(mp.approx.is_none());
+    let est_mp = Prepared::estimate_mem_size(&mp);
+    let actual_mp = Prepared::new(mp.into()).mem_size();
+    assert!(
+        est_mp >= actual_mp,
+        "100-part MultiPolygon estimate {est_mp} < actual {actual_mp}"
+    );
+
+    // 4. Small 5-vertex polygon (below RegionApprox threshold).
+    let sq = g("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))");
+    assert!(sq.approx.is_none());
+    let est_sq = Prepared::estimate_mem_size(&sq);
+    let actual_sq = Prepared::new(sq.into()).mem_size();
+    assert!(
+        est_sq >= actual_sq,
+        "small polygon estimate {est_sq} < actual {actual_sq}"
     );
 }

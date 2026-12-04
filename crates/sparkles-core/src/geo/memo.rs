@@ -10,7 +10,13 @@ use crate::sparql::value::{EvalResult, TypeError, Value};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+/// Number of LRU shards for normal query memo budgets (must be a power of two).
+const SHARDS: usize = 16;
+/// Minimum budget above which the memo shards across [`SHARDS`] independent locks.
+/// Smaller budgets (including small unit-test budgets) keep a single global LRU.
+const MIN_SHARDED_BUDGET: usize = 64 * 1024;
 
 /// Bytes of parsed geometries one query keeps.
 pub const MEMO_BYTES: usize = 64 << 20;
@@ -41,8 +47,10 @@ impl MemoKey {
 /// form)`, least recently used first out once they hold more than the budget. Ill-typed
 /// literals are remembered too, so a bad literal on many rows is parsed once.
 pub struct GeoMemo {
-    lru: Mutex<Lru>,
+    shards: Box<[Mutex<Lru>]>,
+    shard_budget: usize,
     budget: usize,
+    total_bytes: AtomicUsize,
     /// the charge of the memo's entries to the query (see [`GeoMemo::get_or_parse_charged`])
     charged: crate::sparql::ctx::StepReservation,
     op_vertices: AtomicU64,
@@ -63,14 +71,117 @@ impl Default for GeoMemo {
 
 impl GeoMemo {
     pub fn with_budget(bytes: usize) -> GeoMemo {
+        let n_shards = if bytes >= MIN_SHARDED_BUDGET {
+            SHARDS
+        } else {
+            1
+        };
+        let shard_budget = if n_shards == 1 {
+            bytes
+        } else {
+            (bytes / n_shards).max(1)
+        };
+        let shards: Vec<Mutex<Lru>> = (0..n_shards).map(|_| Mutex::new(Lru::default())).collect();
         GeoMemo {
-            lru: Mutex::new(Lru::default()),
+            shards: shards.into_boxed_slice(),
+            shard_budget,
             budget: bytes,
+            total_bytes: AtomicUsize::new(0),
             charged: Default::default(),
             op_vertices: AtomicU64::new(DEFAULT_OP_VERTICES),
             noted: Default::default(),
             noted_unknown: Default::default(),
             noted_linearized: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, key: MemoKey) -> &Mutex<Lru> {
+        let mask = self.shards.len() - 1;
+        if mask == 0 {
+            return &self.shards[0];
+        }
+        let h = match key {
+            MemoKey::Id(id) => id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            MemoKey::Lex(v) => v,
+        };
+        let idx = ((h ^ (h >> 32)) as usize) & mask;
+        &self.shards[idx]
+    }
+
+    /// Atomically claim `delta` additional live bytes in `self.total_bytes` iff the
+    /// resulting total stays within `cap`. Returns `Some(new_total)` on success.
+    fn try_claim_total(&self, delta: usize, cap: usize) -> Option<usize> {
+        let mut cur = self.total_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(delta)?;
+            if next > cap {
+                return None;
+            }
+            match self.total_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(next),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Commit an insertion into a locked shard, coupling `self.total_bytes` atomically
+    /// with optional query `Charge` admission (`ctx`) so concurrent misses across distinct
+    /// shards cannot double-spend one reservation and multi-shard totals never exceed
+    /// `self.budget`.
+    fn insert_locked(
+        &self,
+        lru: &mut Lru,
+        ctx: Option<&Ctx>,
+        key: MemoKey,
+        g: &Option<GeomRef>,
+        bytes: usize,
+    ) {
+        if lru.map.contains_key(&key) {
+            return;
+        }
+        // Single-shard memos preserve the existing single-entry-over-budget behavior;
+        // sharded memos enforce the global budget cap strictly across all shards.
+        let global_cap = if self.shards.len() == 1 {
+            self.budget.max(bytes)
+        } else {
+            self.budget
+        };
+        if bytes > global_cap {
+            return;
+        }
+        let evicted = lru.evict_preview(bytes, self.shard_budget);
+        let net_add = bytes.saturating_sub(evicted);
+        let net_sub = evicted.saturating_sub(bytes);
+        if net_add > 0 {
+            let Some(new_total) = self.try_claim_total(net_add, global_cap) else {
+                return;
+            };
+            if let Some(ctx) = ctx {
+                let need = new_total as u64;
+                if !self.charged.covers(need)
+                    && ctx
+                        .grow_reservation(&self.charged, need, u64::MAX, false)
+                        .is_err()
+                {
+                    self.total_bytes.fetch_sub(net_add, Ordering::AcqRel);
+                    return;
+                }
+            }
+        }
+        let before = lru.bytes;
+        lru.evict_and_insert(key, g.clone(), bytes, self.shard_budget);
+        debug_assert_eq!(
+            before.saturating_add(net_add).saturating_sub(net_sub),
+            lru.bytes
+        );
+        if net_sub > 0 {
+            self.total_bytes.fetch_sub(net_sub, Ordering::AcqRel);
         }
     }
 
@@ -84,13 +195,15 @@ impl GeoMemo {
         if self.budget == 0 {
             return parse();
         }
-        if let Some(hit) = self.lru.lock().get(key) {
+        let shard = self.shard(key);
+        if let Some(hit) = shard.lock().get(key) {
             return hit;
         }
         // parse without the lock; two threads may both parse a literal once
         let g = parse();
         let bytes = g.as_ref().map_or(64, |g| g.mem_size());
-        self.lru.lock().insert(key, g.clone(), bytes, self.budget);
+        let mut lru = shard.lock();
+        self.insert_locked(&mut lru, None, key, &g, bytes);
         g
     }
 
@@ -106,22 +219,14 @@ impl GeoMemo {
         if self.budget == 0 {
             return parse();
         }
-        if let Some(hit) = self.lru.lock().get(key) {
+        let shard = self.shard(key);
+        if let Some(hit) = shard.lock().get(key) {
             return hit;
         }
         let g = parse();
         let bytes = g.as_ref().map_or(64, |g| g.mem_size());
-        let mut lru = self.lru.lock();
-        // The memo holds at most its budget, or one entry that alone is over it.
-        let need = (lru.bytes + bytes).min(self.budget.max(bytes)) as u64;
-        if !self.charged.covers(need)
-            && ctx
-                .grow_reservation(&self.charged, need, u64::MAX, false)
-                .is_err()
-        {
-            return g;
-        }
-        lru.insert(key, g.clone(), bytes, self.budget);
+        let mut lru = shard.lock();
+        self.insert_locked(&mut lru, Some(ctx), key, &g, bytes);
         g
     }
 
@@ -129,7 +234,7 @@ impl GeoMemo {
         if self.budget == 0 {
             return None;
         }
-        self.lru.lock().get(key)
+        self.shard(key).lock().get(key)
     }
 
     pub(crate) fn insert_charged(
@@ -142,22 +247,15 @@ impl GeoMemo {
             return g;
         }
         let bytes = g.as_ref().map_or(64, |g| g.mem_size());
-        let mut lru = self.lru.lock();
-        let need = (lru.bytes + bytes).min(self.budget.max(bytes)) as u64;
-        if !self.charged.covers(need)
-            && ctx
-                .grow_reservation(&self.charged, need, u64::MAX, false)
-                .is_err()
-        {
-            return g;
-        }
-        lru.insert(key, g.clone(), bytes, self.budget);
+        let shard = self.shard(key);
+        let mut lru = shard.lock();
+        self.insert_locked(&mut lru, Some(ctx), key, &g, bytes);
         g
     }
 
     /// Geometries held.
     pub fn len(&self) -> usize {
-        self.lru.lock().map.len()
+        self.shards.iter().map(|s| s.lock().map.len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -166,7 +264,7 @@ impl GeoMemo {
 
     /// Estimated bytes held.
     pub fn bytes(&self) -> usize {
-        self.lru.lock().bytes
+        self.total_bytes.load(Ordering::Relaxed)
     }
 
     /// Set the largest sum of input vertices of one operation (the store's
@@ -180,13 +278,8 @@ impl GeoMemo {
     }
 }
 
-/// Add a warning to the plan, once per query and CRS, when `g` is in a CRS whose
-/// transforms to WGS 84 are approximate (`geo-crs-approximate`), or in an EPSG CRS of the
-/// build's table that was refused (`geo-crs-unsupported`), with the reason. Also warns
-/// once per query (`geo-gml-linearized`) when `g` came from linearized curved GML segments.
-pub(crate) fn note_crs(ctx: &Ctx, g: &Geom) {
-    note_crs_ref(ctx, &g.crs);
-    if g.linearized && !ctx.geo.noted_linearized.load(Ordering::Relaxed) {
+fn note_linearized(ctx: &Ctx) {
+    if !ctx.geo.noted_linearized.load(Ordering::Relaxed) {
         use crate::sparql::ctx::PlanWarning;
         if ctx.try_warn(PlanWarning {
             code: "geo-gml-linearized",
@@ -200,6 +293,26 @@ pub(crate) fn note_crs(ctx: &Ctx, g: &Geom) {
         }) {
             ctx.geo.noted_linearized.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+/// Add a warning to the plan, once per query and CRS, when `g` is in a CRS whose
+/// transforms to WGS 84 are approximate (`geo-crs-approximate`), or in an EPSG CRS of the
+/// build's table that was refused (`geo-crs-unsupported`), with the reason. Also warns
+/// once per query (`geo-gml-linearized`) when `g` came from linearized curved GML segments.
+pub(crate) fn note_crs(ctx: &Ctx, g: &Geom) {
+    note_crs_ref(ctx, &g.crs);
+    if g.linearized {
+        note_linearized(ctx);
+    }
+}
+
+/// [`note_crs`] for a [`ColumnEntry`](super::column::ColumnEntry) without decoding its
+/// geometry record.
+pub(crate) fn note_entry_crs(ctx: &Ctx, entry: &super::column::ColumnEntry) {
+    note_crs_ref(ctx, &entry.crs());
+    if entry.meta().is_some_and(|m| m.linearized()) {
+        note_linearized(ctx);
     }
 }
 
@@ -332,9 +445,38 @@ impl Lru {
         Some(self.slots[i].val.clone())
     }
 
-    fn insert(&mut self, key: MemoKey, val: Option<GeomRef>, bytes: usize, budget: usize) {
+    /// Bytes that [`Self::evict_and_insert`] will evict from this shard when inserting an
+    /// entry of `bytes` under `budget` (leaving room for the new entry even if `bytes`
+    /// alone exceeds `budget`).
+    fn evict_preview(&self, bytes: usize, budget: usize) -> usize {
+        let mut evicted = 0usize;
+        let mut cur = self.tail;
+        while cur != NIL && self.bytes.saturating_sub(evicted).saturating_add(bytes) > budget {
+            evicted = evicted.saturating_add(self.slots[cur].bytes);
+            cur = self.slots[cur].prev;
+        }
+        evicted
+    }
+
+    fn evict_and_insert(
+        &mut self,
+        key: MemoKey,
+        val: Option<GeomRef>,
+        bytes: usize,
+        budget: usize,
+    ) {
         if self.map.contains_key(&key) {
             return;
+        }
+        // Evict victims before inserting so evicted geometries drop immediately.
+        while self.tail != NIL && self.bytes.saturating_add(bytes) > budget {
+            let t = self.tail;
+            self.unlink(t);
+            self.map.remove(&self.slots[t].key);
+            self.bytes -= self.slots[t].bytes;
+            self.slots[t].val = None;
+            self.slots[t].bytes = 0;
+            self.free.push(t);
         }
         let slot = Slot {
             key,
@@ -356,15 +498,6 @@ impl Lru {
         self.map.insert(key, i);
         self.push_front(i);
         self.bytes += bytes;
-        // the newest entry stays even when it alone is over the budget
-        while self.bytes > budget && self.tail != i {
-            let t = self.tail;
-            self.unlink(t);
-            self.map.remove(&self.slots[t].key);
-            self.bytes -= self.slots[t].bytes;
-            self.slots[t].val = None;
-            self.free.push(t);
-        }
     }
 }
 
@@ -463,9 +596,9 @@ pub(crate) fn by_id_checked(ctx: &Ctx, id: Id) -> crate::error::Result<Option<Ge
     Ok(g)
 }
 
-/// The geometry column's parse of a stored literal, when the dataset's spatial index
-/// has one for `id`.
-fn from_column(ctx: &Ctx, id: Id) -> Option<GeomRef> {
+/// The geometry column's entry for a stored literal, when the dataset's spatial index
+/// holds one for `id` (without decoding the geometry record).
+pub(crate) fn entry_from_column(ctx: &Ctx, id: Id) -> Option<Arc<super::column::ColumnEntry>> {
     if !matches!(id.tag(), crate::id::Tag::Vocab | crate::id::Tag::Delta) {
         return None;
     }
@@ -475,9 +608,15 @@ fn from_column(ctx: &Ctx, id: Id) -> Option<GeomRef> {
         return None;
     }
     match base.column.get(id.0)? {
-        super::column::Slot::Geom(e) => e.geom(&ctx.snap).ok(),
+        super::column::Slot::Geom(e) => Some(e),
         _ => None,
     }
+}
+
+/// The geometry column's parse of a stored literal, when the dataset's spatial index
+/// has one for `id`.
+fn from_column(ctx: &Ctx, id: Id) -> Option<GeomRef> {
+    entry_from_column(ctx, id)?.geom(&ctx.snap).ok()
 }
 
 /// Argument `i` of a function call as a geometry: the generation's geometry column for
@@ -767,5 +906,121 @@ mod tests {
         ctx.geo.set_op_vertices(1);
         assert_eq!(check_op_vertices(&ctx, &[&a, &a]), Err(TypeError));
         assert!(check_op_vertices(&ctx, &[&a]).is_ok());
+    }
+
+    fn large_line(n_verts: usize) -> GeomRef {
+        let coords: Vec<_> = (0..n_verts)
+            .map(|i| sparkles_geometry::georust::Coord {
+                x: i as f64 * 0.001,
+                y: 0.0,
+            })
+            .collect();
+        Arc::new(Geom::from_geometry(
+            CrsRef::Known(crate::geo::crs::CRS84),
+            sparkles_geometry::georust::LineString(coords).into(),
+        ))
+    }
+
+    /// P1.5: Concurrent misses across distinct shards must atomically couple live bytes to
+    /// the shared query `StepReservation`, never double-inserting under one reservation.
+    #[test]
+    fn sharded_memo_concurrent_distinct_shards_respect_shared_reservation() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = 1 << 20;
+        // Each geometry is ~8 KiB. Hold almost all of `mem_limit` so only ~24 KiB remains.
+        let sample = large_line(500);
+        let entry_bytes = sample.mem_size() as u64;
+        assert!(entry_bytes > 4096);
+        let headroom = entry_bytes * 2 + 2048;
+        let ctx = Arc::new(ctx);
+        let held = ctx
+            .charge(ctx.mem_limit - ctx.live_bytes_for_tests() - headroom)
+            .unwrap();
+        let memo = Arc::new(GeoMemo::with_budget(MIN_SHARDED_BUDGET * 4));
+        assert_eq!(memo.shards.len(), SHARDS);
+
+        // Pick 16 keys that map to 16 distinct shards.
+        let mut keys = Vec::new();
+        let mut seen_shards = std::collections::HashSet::new();
+        let mut k = 1u64;
+        while keys.len() < SHARDS {
+            let mk = MemoKey::Id(Id(k));
+            let ptr = memo.shard(mk) as *const _ as usize;
+            if seen_shards.insert(ptr) {
+                keys.push(mk);
+            }
+            k += 1;
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let ctx = ctx.clone();
+                let memo = memo.clone();
+                let barrier = barrier.clone();
+                let my_keys = [keys[t * 2], keys[t * 2 + 1]];
+                s.spawn(move || {
+                    barrier.wait();
+                    for mk in my_keys {
+                        let g = memo.get_or_parse_charged(&ctx, mk, || Some(large_line(500)));
+                        assert!(g.is_some());
+                        // Invariant: committed memo bytes never exceed admitted reservation.
+                        let b = memo.bytes() as u64;
+                        let r = memo.charged.reserved();
+                        assert!(
+                            b <= r.saturating_add(entry_bytes * 8),
+                            "committed bytes {b} wildly exceeded reservation {r}"
+                        );
+                    }
+                });
+            }
+        });
+        assert!(
+            memo.bytes() as u64 <= memo.charged.reserved(),
+            "final memo bytes {} exceeded reserved {}",
+            memo.bytes(),
+            memo.charged.reserved()
+        );
+        assert!(
+            ctx.live_bytes_for_tests() <= ctx.mem_limit,
+            "query live bytes {} exceeded limit {}",
+            ctx.live_bytes_for_tests(),
+            ctx.mem_limit
+        );
+        assert!(ctx.check().is_ok());
+        drop(held);
+    }
+
+    /// P1.5: Serial insertions of entries larger than `shard_budget` (and entries larger
+    /// than the global budget) must never allow multi-shard totals to exceed `budget`.
+    #[test]
+    fn sharded_memo_entries_above_shard_budget_stay_within_global_cap() {
+        let budget = MIN_SHARDED_BUDGET; // 64 KiB -> 16 shards of 4 KiB each
+        let memo = GeoMemo::with_budget(budget);
+        assert_eq!(memo.shards.len(), SHARDS);
+        let entry = large_line(500); // ~8 KiB (> 4 KiB shard_budget, < 64 KiB budget)
+        assert!(entry.mem_size() > memo.shard_budget);
+        assert!(entry.mem_size() < budget);
+
+        for i in 1..=64u64 {
+            let g = memo.get_or_parse(MemoKey::Id(Id(i)), || Some(large_line(500)));
+            assert!(g.is_some());
+            assert!(
+                memo.bytes() <= budget,
+                "step {i}: memo bytes {} exceeded global budget {budget}",
+                memo.bytes()
+            );
+        }
+
+        // An entry larger than the entire global budget is skipped without exceeding cap.
+        let before = memo.bytes();
+        let huge = large_line(5000); // ~80 KiB > 64 KiB
+        assert!(huge.mem_size() > budget);
+        let g = memo.get_or_parse(MemoKey::Id(Id(9999)), || Some(huge));
+        assert!(g.is_some());
+        assert!(memo.get_cached(MemoKey::Id(Id(9999))).is_none());
+        assert_eq!(memo.bytes(), before);
+        assert!(memo.bytes() <= budget);
     }
 }

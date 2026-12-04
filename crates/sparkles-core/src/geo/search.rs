@@ -126,7 +126,11 @@ impl<'a> Rechecked<'a> {
 }
 
 #[inline]
-fn recheck_controlled(ctx: &Ctx, id: Id, cfg: &GeoConfig) -> Result<Option<Arc<ColumnEntry>>> {
+pub(super) fn recheck_controlled(
+    ctx: &Ctx,
+    id: Id,
+    cfg: &GeoConfig,
+) -> Result<Option<Arc<ColumnEntry>>> {
     let parse_charge = ctx.charge(0)?;
     let slot = classify_controlled(ctx, id, cfg, true, &parse_charge)?;
     drop(parse_charge);
