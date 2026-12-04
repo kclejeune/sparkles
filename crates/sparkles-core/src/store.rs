@@ -12300,6 +12300,9 @@ pub(crate) struct Replay {
 /// nothing.
 pub(crate) fn wal_torn_from(buf: &[u8], at: usize, seq: u64) -> bool {
     let recs = buf.as_chunks::<WAL_REC>().0;
+    if wal::probe::commit_at_proves_durable(recs, at, seq) {
+        return false;
+    }
     for (i, rec) in recs.iter().enumerate().skip(at + 1) {
         if rec[0] != WAL_COMMIT {
             continue;
