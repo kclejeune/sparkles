@@ -41,10 +41,16 @@ pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
         static CODEC: std::cell::RefCell<Option<BlockCodec>> =
             const { std::cell::RefCell::new(None) };
     }
-    CODEC.with_borrow_mut(|c| match c {
-        Some(c) => c.compress(raw),
-        None => c.insert(BlockCodec::new()?).compress(raw),
-    })
+    match CODEC.try_with(|cell| {
+        let mut guard = cell.borrow_mut();
+        match guard.as_mut() {
+            Some(c) => c.compress(raw),
+            None => guard.insert(BlockCodec::new()?).compress(raw),
+        }
+    }) {
+        Ok(res) => res,
+        Err(_) => BlockCodec::new()?.compress(raw),
+    }
 }
 
 /// Decompress a block of `len` bytes into `out`. Each thread keeps one zstd context.
@@ -59,14 +65,24 @@ pub(super) fn decompress(comp: &[u8], len: usize, out: &mut Vec<u8>, what: &str)
                 const { std::cell::RefCell::new(None) };
         }
         out.reserve(len);
-        DECODER.with_borrow_mut(|d| -> Result<()> {
-            let d = match d {
-                Some(d) => d,
-                None => d.insert(zstd::bulk::Decompressor::new()?),
-            };
+        let mut run = |d: &mut zstd::bulk::Decompressor<'static>| -> Result<()> {
             d.decompress_to_buffer(comp, out).map_err(|e| bad(&e))?;
             Ok(())
-        })?;
+        };
+        match DECODER.try_with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let d = match guard.as_mut() {
+                Some(d) => d,
+                None => guard.insert(zstd::bulk::Decompressor::new()?),
+            };
+            run(d)
+        }) {
+            Ok(res) => res?,
+            Err(_) => {
+                let mut d = zstd::bulk::Decompressor::new()?;
+                run(&mut d)?;
+            }
+        }
     }
     #[cfg(not(feature = "zstd"))]
     {

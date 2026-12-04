@@ -11968,11 +11968,14 @@ impl Drop for Store {
         {
             let mut w = self.guarded_writer();
             let deleted = self.branching.deleted.load(Ordering::Acquire);
-            if deleted || self.group.as_ref().is_some_and(|g| g.failed()) {
+            let group_failed = self.group.as_ref().is_some_and(|g| g.failed());
+            if deleted || group_failed {
                 w.poisoned = true;
             }
-            // a guard keeps what it knows of the head for the next open
-            if !w.poisoned
+            // a guard keeps what it knows of the head for the next open; a cleanly
+            // force-deleted branch still notifies its guard on drop while skipping
+            // disk trimming below because its directory is already removed
+            if (!w.poisoned || (deleted && !group_failed))
                 && !std::thread::panicking()
                 && self.root.is_some()
                 && let Some(g) = self.guard()
