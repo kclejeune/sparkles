@@ -97,10 +97,10 @@ fn fixture(name: &str) -> (Vec<Axiom>, BTreeSet<String>, BTreeSet<(String, Strin
     // HermiT 1.4.5.519 misses the range of a superproperty of a chain's result, so the
     // reference of such a fixture is Konclude 0.7.0's, which entails it
     let case = d.join(format!("{name}.ofn"));
-    let text = oracle_store::read_oracle_string(&case, "konclude")
-        .unwrap()
-        .or_else(|| oracle_store::read_oracle_string(&case, "hermit").unwrap())
-        .unwrap();
+    let text = match oracle_store::read_oracle_string(&case, "konclude").unwrap() {
+        Some(text) => text,
+        None => oracle_store::require_oracle_string(&case, "hermit").unwrap(),
+    };
     let (classes, want) = hermit(&text);
     (doc.axioms, classes, want)
 }

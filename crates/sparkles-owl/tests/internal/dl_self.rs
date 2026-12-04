@@ -772,9 +772,8 @@ fn hermit_fixture(stem: &str) -> (Vec<Axiom>, Vec<String>, BTreeSet<(String, Str
             .collect()
     };
     let mut up: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let hermit = super::oracle_store::read_oracle_file(&dir.join(format!("{stem}.hermit.ofn")))
-        .unwrap()
-        .unwrap();
+    let hermit =
+        super::oracle_store::require_oracle_file(&dir.join(format!("{stem}.hermit.ofn"))).unwrap();
     for line in hermit.lines() {
         let ns = iris(line);
         if line.starts_with("SubClassOf(") && ns.len() == 2 {

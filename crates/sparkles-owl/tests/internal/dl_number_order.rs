@@ -667,9 +667,7 @@ fn the_fixtures_with_minimums_keep_their_answers_with_the_order() {
         names.insert(THING.to_string());
         names.insert(NOTHING.to_string());
         let want = reference(
-            &super::oracle_store::read_oracle_string(case, "hermit")
-                .unwrap()
-                .unwrap(),
+            &super::oracle_store::require_oracle_string(case, "hermit").unwrap(),
             &names,
         );
         let answer = |order: bool, threads: usize, expansion: Expansion| {

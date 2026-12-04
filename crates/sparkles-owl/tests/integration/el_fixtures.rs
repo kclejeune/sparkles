@@ -42,6 +42,13 @@ const KONCLUDE_DIFFERS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The ten cases where Konclude 0.7.0-1138 stopped with a segmentation fault and wrote no
+/// reference taxonomy. Every other case in `el587` must carry both HermiT and Konclude outputs.
+const KONCLUDE_MISSING: &[&str] = &[
+    "case-059", "case-090", "case-141", "case-153", "case-168", "case-229", "case-237", "case-260",
+    "case-292", "case-302",
+];
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/el587")
 }
@@ -117,9 +124,11 @@ fn the_classifier_entails_what_a_complete_reasoner_entails() {
     let mut differs = Vec::new();
     let mut failures = Vec::new();
     for case in &cases {
-        let Some(want) = super::oracle_store::read_oracle_string(case, "hermit").unwrap() else {
-            continue;
-        };
+        let stem = case
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let want = super::oracle_store::require_oracle_string(case, "hermit").unwrap();
         let doc = ofn_read::parse(&std::fs::read_to_string(case).unwrap()).unwrap();
         let mut k = Classifier::of(&doc.axioms);
         let out = k.classify(&Limits::default()).unwrap();
@@ -156,20 +165,32 @@ fn the_classifier_entails_what_a_complete_reasoner_entails() {
                 got.difference(&want).collect::<Vec<_>>()
             ));
         }
-        if let Some(other) = super::oracle_store::read_oracle_string(case, "konclude").unwrap()
-            && !other.trim().is_empty()
-        {
+        if KONCLUDE_MISSING.contains(&stem) {
+            assert!(
+                super::oracle_store::read_oracle_string(case, "konclude")
+                    .unwrap()
+                    .is_none(),
+                "el587/{stem}.konclude.ofn is listed in KONCLUDE_MISSING but is present"
+            );
+        } else {
+            let other = super::oracle_store::require_oracle_string(case, "konclude").unwrap();
+            assert!(
+                !other.trim().is_empty(),
+                "el587/{stem}.konclude.ofn is unexpectedly empty"
+            );
             konclude += 1;
             if reference(&other, &classes) != want {
-                let stem = case
-                    .file_stem()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
                 differs.push(stem.to_string());
             }
         }
         checked += 1;
     }
+    assert_eq!(checked, cases.len(), "every el587 case must be checked");
+    assert_eq!(
+        konclude,
+        cases.len() - KONCLUDE_MISSING.len(),
+        "every non-exempt el587 case must be checked against Konclude"
+    );
     let known: Vec<String> = KONCLUDE_DIFFERS
         .iter()
         .map(|(c, _)| c.to_string())

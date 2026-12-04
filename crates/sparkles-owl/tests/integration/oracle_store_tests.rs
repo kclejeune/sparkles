@@ -1,11 +1,13 @@
-//! Verification tests for the content-addressed OWL reference oracle store across
-//! `dl603`, `el587`, and `dl712` (and direct-file fallback on non-deduplicated corpora).
+//! Verification tests for the versioned content-addressed OWL reference oracle store
+//! across `dl603`, `el587`, and `dl712` (plus fallback and negative-path guarantees).
 
 use super::oracle_store::{
-    BLOBS_DIR, MANIFEST_NAME, expand_corpus, has_oracle, manifest_entries, read_oracle_bytes,
-    read_oracle_file, read_oracle_string, sha256_hex,
+    BLOBS_DIR, MANIFEST_HEADER, MANIFEST_NAME, expand_corpus, has_oracle, manifest_entries,
+    parse_manifest, read_oracle_bytes, read_oracle_file, read_oracle_string, require_oracle_file,
+    require_oracle_string, sha256_hex,
 };
 use std::collections::BTreeSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -66,7 +68,7 @@ const DEDUPLICATED_CORPORA: &[CorpusSpec] = &[
             "shq-013",
             "sroiq-049",
         ],
-        manifest_sha256: "153c241d7c57aedf249132a2c83104e3b23103947d1933a4fcf68c9734e55863",
+        manifest_sha256: "783d7e9be7bbd99a9719a6e68671897bebd0263909649461a11775217edab4f0",
     },
     CorpusSpec {
         name: "el587",
@@ -78,7 +80,7 @@ const DEDUPLICATED_CORPORA: &[CorpusSpec] = &[
             "case-059", "case-090", "case-141", "case-153", "case-168", "case-229", "case-237",
             "case-260", "case-292", "case-302",
         ],
-        manifest_sha256: "05f8dd70b47a322621e64eff012da3402c53410a1a703019756bd2b3d224333a",
+        manifest_sha256: "2056ce2db5eccdc27cfb9cbd4f51128892746bb9ec478c8ce207c9bc1dc83336",
     },
     CorpusSpec {
         name: "dl712",
@@ -87,7 +89,7 @@ const DEDUPLICATED_CORPORA: &[CorpusSpec] = &[
         konclude: 208,
         unique_blobs: 214,
         missing_konclude: &[],
-        manifest_sha256: "3ade765c59212de406578064cd9d0ab3aac9427284b5616e65574acb55967e99",
+        manifest_sha256: "1573710d648af15611dd0c8429da57dc7098cd9c8cdac022f3d7e6fb2db883c3",
     },
 ];
 
@@ -96,6 +98,11 @@ fn deduplicated_owl_oracles_match_original_digests_and_expand_deterministically(
     for spec in DEDUPLICATED_CORPORA {
         let dir = fixtures_root().join(spec.name);
         let manifest_bytes = std::fs::read(dir.join(MANIFEST_NAME)).unwrap();
+        assert!(
+            !manifest_bytes.contains(&b'\r'),
+            "{}: manifest must use LF line endings",
+            spec.name
+        );
         assert_eq!(
             sha256_hex(&manifest_bytes),
             spec.manifest_sha256,
@@ -104,10 +111,15 @@ fn deduplicated_owl_oracles_match_original_digests_and_expand_deterministically(
         );
 
         let manifest_text = std::str::from_utf8(&manifest_bytes).unwrap();
-        let manifest_names: Vec<&str> = manifest_text
-            .lines()
-            .map(|line| line.split_once("  ").unwrap().1)
-            .collect();
+        let mut lines = manifest_text.lines();
+        assert_eq!(
+            lines.next(),
+            Some(MANIFEST_HEADER),
+            "{}: missing version header",
+            spec.name
+        );
+        let manifest_names: Vec<&str> =
+            lines.map(|line| line.split_once("  ").unwrap().1).collect();
         let mut sorted_names = manifest_names.clone();
         sorted_names.sort_unstable();
         sorted_names.dedup();
@@ -157,8 +169,7 @@ fn deduplicated_owl_oracles_match_original_digests_and_expand_deterministically(
             let hermit_bytes = read_oracle_bytes(case, "hermit").unwrap().unwrap();
             assert_eq!(sha256_hex(&hermit_bytes), *expected_h);
             assert_eq!(
-                read_oracle_file(&dir.join(&hermit_name))
-                    .unwrap()
+                require_oracle_file(&dir.join(&hermit_name))
                     .unwrap()
                     .as_bytes(),
                 hermit_bytes.as_slice()
@@ -259,4 +270,130 @@ fn non_deduplicated_corpora_fall_back_to_direct_oracle_files() {
 
     let repair = fixtures_root().join("dl_repair_bounds/s2-g2-011.hermit.ofn");
     assert!(read_oracle_file(&repair).unwrap().is_some());
+}
+
+#[test]
+fn manifest_parser_rejects_missing_or_unknown_version_and_crlf() {
+    let tmp = TempDir::new("version-check");
+    let digest = sha256_hex(b"");
+
+    let cases = [
+        ("empty", Vec::new(), "empty manifest"),
+        (
+            "unversioned",
+            format!("{digest}  case-000.hermit.ofn\n").into_bytes(),
+            "unsupported or missing oracle manifest version header",
+        ),
+        (
+            "future-version",
+            format!("# sparkles-oracle-store v2\n{digest}  case-000.hermit.ofn\n").into_bytes(),
+            "unsupported or missing oracle manifest version header",
+        ),
+        (
+            "crlf",
+            format!("{MANIFEST_HEADER}\r\n{digest}  case-000.hermit.ofn\r\n").into_bytes(),
+            "CR byte found",
+        ),
+    ];
+
+    for (label, content, expected_msg) in cases {
+        let path = tmp.path().join(format!("{label}.sha256"));
+        std::fs::write(&path, content).unwrap();
+        let err = parse_manifest(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}");
+        assert!(
+            err.to_string().contains(expected_msg),
+            "{label}: unexpected error `{err}`"
+        );
+    }
+}
+
+#[test]
+fn manifest_parser_rejects_unsafe_basenames_and_suffixes_before_writing() {
+    let tmp = TempDir::new("unsafe-names");
+    let digest = sha256_hex(b"ok\n");
+    let bad_names = [
+        "../escape.hermit.ofn",
+        "/abs.hermit.ofn",
+        "nested/case.hermit.ofn",
+        "nested\\case.hermit.ofn",
+        "C:case.hermit.ofn",
+        ".hermit.ofn",
+        "case.ofn",
+        "case.txt",
+    ];
+
+    for (idx, bad) in bad_names.iter().enumerate() {
+        let corpus = tmp.path().join(format!("corpus-{idx}"));
+        std::fs::create_dir_all(corpus.join(BLOBS_DIR)).unwrap();
+        std::fs::write(
+            corpus.join(BLOBS_DIR).join(format!("{digest}.ofn")),
+            b"ok\n",
+        )
+        .unwrap();
+        std::fs::write(
+            corpus.join(MANIFEST_NAME),
+            format!("{MANIFEST_HEADER}\n{digest}  {bad}\n"),
+        )
+        .unwrap();
+
+        let dest = tmp.path().join(format!("dest-{idx}"));
+        let err = expand_corpus(&corpus, &dest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad}");
+        assert!(
+            err.to_string().contains(":2:"),
+            "{bad}: expected line number `:2:` in `{err}`"
+        );
+        assert!(
+            !dest.exists(),
+            "{bad}: expander must not create destination before validating manifest"
+        );
+    }
+}
+
+#[test]
+fn packed_corpus_requires_manifest_and_errors_include_corpus_oracle_and_digest() {
+    let tmp = TempDir::new("packed-errors");
+
+    // A packed corpus name without `oracles.sha256` must fail loudly instead of falling back.
+    let missing_manifest_dir = tmp.path().join("dl603");
+    std::fs::create_dir_all(&missing_manifest_dir).unwrap();
+    let case_path = missing_manifest_dir.join("alc-000.ofn");
+    std::fs::write(&case_path, "").unwrap();
+    let err = read_oracle_string(&case_path, "hermit").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(
+        err.to_string().contains("dl603") && err.to_string().contains(MANIFEST_NAME),
+        "unexpected error: {err}"
+    );
+
+    // Missing required row names corpus and virtual oracle filename; missing blob also names digest.
+    let broken_dir = tmp.path().join("el587");
+    std::fs::create_dir_all(broken_dir.join(BLOBS_DIR)).unwrap();
+    let missing_digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    std::fs::write(
+        broken_dir.join(MANIFEST_NAME),
+        format!("{MANIFEST_HEADER}\n{missing_digest}  case-000.hermit.ofn\n"),
+    )
+    .unwrap();
+
+    let missing_row_err =
+        require_oracle_string(&broken_dir.join("case-001.ofn"), "hermit").unwrap_err();
+    assert_eq!(missing_row_err.kind(), io::ErrorKind::NotFound);
+    assert!(
+        missing_row_err.to_string().contains("el587")
+            && missing_row_err.to_string().contains("case-001.hermit.ofn"),
+        "unexpected missing-row error: {missing_row_err}"
+    );
+
+    let missing_blob_err =
+        require_oracle_string(&broken_dir.join("case-000.ofn"), "hermit").unwrap_err();
+    assert_eq!(missing_blob_err.kind(), io::ErrorKind::NotFound);
+    let msg = missing_blob_err.to_string();
+    assert!(
+        msg.contains("el587")
+            && msg.contains("case-000.hermit.ofn")
+            && msg.contains(missing_digest),
+        "unexpected missing-blob error: {msg}"
+    );
 }

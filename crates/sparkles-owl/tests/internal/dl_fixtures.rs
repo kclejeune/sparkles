@@ -9,7 +9,7 @@
 //! families that the classifier takes whole are counted in [`HORN_WHOLE`], so that a rule
 //! that stops taking a case shows.
 
-use super::oracle_store::{read_oracle_file, read_oracle_string};
+use super::oracle_store::{require_oracle_file, require_oracle_string};
 use super::reference;
 use sparkles_owl::classify::{Classifier, Consistency, Expansion, Limits, Tier};
 use sparkles_owl::model::*;
@@ -66,7 +66,7 @@ fn check_soundness_and_completeness(shard: usize) {
             .file_stem()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let want = read_oracle_string(case, "hermit").unwrap().unwrap();
+        let want = require_oracle_string(case, "hermit").unwrap();
         let doc = ofn_read::parse(&std::fs::read_to_string(case).unwrap()).unwrap();
         let mut classes: BTreeSet<String> = doc
             .axioms
@@ -224,10 +224,7 @@ fn the_counting_cases_with_many_successor_equalities_finish_in_tier_d() {
             .collect();
         classes.insert(THING.to_string());
         classes.insert(NOTHING.to_string());
-        let want = reference(
-            &read_oracle_string(&path, "hermit").unwrap().unwrap(),
-            &classes,
-        );
+        let want = reference(&require_oracle_string(&path, "hermit").unwrap(), &classes);
         for (threads, expansion) in [
             (1, Expansion::Cautious),
             (4, Expansion::Cautious),
@@ -376,10 +373,7 @@ fn the_compound_qualifier_cases_give_hermits_answer_within_the_bound() {
             .collect();
         classes.insert(THING.to_string());
         classes.insert(NOTHING.to_string());
-        let want = reference(
-            &read_oracle_string(case, "hermit").unwrap().unwrap(),
-            &classes,
-        );
+        let want = reference(&require_oracle_string(case, "hermit").unwrap(), &classes);
         for threads in [1, 4, 8] {
             let mut k = Classifier::of(&doc.axioms);
             let out = k
@@ -437,10 +431,7 @@ fn a_context_that_gives_way_keeps_shq_041_within_the_bound_without_the_order() {
         .collect();
     classes.insert(THING.to_string());
     classes.insert(NOTHING.to_string());
-    let want = reference(
-        &read_oracle_string(&path, "hermit").unwrap().unwrap(),
-        &classes,
-    );
+    let want = reference(&require_oracle_string(&path, "hermit").unwrap(), &classes);
     for threads in [1, 4, 8] {
         for expansion in [Expansion::Cautious, Expansion::Eager] {
             let mut k = Classifier::of(&doc.axioms);
@@ -507,10 +498,7 @@ fn check_repaired_selection(select_ground: bool) {
             AxiomKind::Declaration(Entity::Class(c)) => Some(c.as_str().to_owned()),
             _ => None,
         }));
-        let want = reference(
-            &read_oracle_file(&reference_path).unwrap().unwrap(),
-            &classes,
-        );
+        let want = reference(&require_oracle_file(&reference_path).unwrap(), &classes);
         for threads in [1, 4] {
             let mut classifier = Classifier::of(&doc.axioms);
             let out = classifier
@@ -587,7 +575,7 @@ fn the_rooted_run_is_exact_on_the_shoi_fixtures_within_its_bound() {
             .file_stem()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let want = read_oracle_string(case, "hermit").unwrap().unwrap();
+        let want = require_oracle_string(case, "hermit").unwrap();
         let doc = ofn_read::parse(&std::fs::read_to_string(case).unwrap()).unwrap();
         let mut classes: BTreeSet<String> = doc
             .axioms
@@ -825,10 +813,7 @@ fn rooted_irreflexivity_agrees_with_hermit_on_dl603() {
             })
             .collect();
         classes.extend([THING.to_string(), NOTHING.to_string()]);
-        let want = reference(
-            &read_oracle_string(&case, "hermit").unwrap().unwrap(),
-            &classes,
-        );
+        let want = reference(&require_oracle_string(&case, "hermit").unwrap(), &classes);
         let inconsistent = want.contains(&(THING.to_string(), NOTHING.to_string()));
         let stem = case.file_stem().unwrap().to_string_lossy();
         // Item 1475 tracks the pre-existing omission of mixed-038's disjoint union.
@@ -929,7 +914,7 @@ fn the_classes_outside_incomplete_have_hermits_answer() {
             .collect();
         classes.insert(THING.to_string());
         classes.insert(NOTHING.to_string());
-        let text = read_oracle_string(case, "hermit").unwrap().unwrap();
+        let text = require_oracle_string(case, "hermit").unwrap();
         let want = reference(&text, &classes);
         let inconsistent = want.contains(&(THING.to_string(), NOTHING.to_string()));
         for el_only in [false, true] {

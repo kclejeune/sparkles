@@ -4,16 +4,23 @@
 //!
 //! Deduplicated fixture corpora (`dl603`, `el587`, `dl712`) store each distinct
 //! `.hermit.ofn` / `.konclude.ofn` byte string once under `oracles/<sha256>.ofn`,
-//! indexed by `oracles.sha256` (`<sha256>  <filename>`). Non-deduplicated fixture
+//! indexed by a versioned `oracles.sha256` manifest (`# sparkles-oracle-store v1`
+//! followed by sorted `<sha256>  <filename>` rows). Packed corpora require their
+//! manifest and refuse falling back to loose files; non-deduplicated fixture
 //! directories continue to read `<case>.<engine>.ofn` directly.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub const MANIFEST_NAME: &str = "oracles.sha256";
+pub const MANIFEST_HEADER: &str = "# sparkles-oracle-store v1";
 pub const BLOBS_DIR: &str = "oracles";
+pub const PACKED_CORPORA: &[&str] = &["dl603", "el587", "dl712"];
+pub const ORACLE_SUFFIXES: &[&str] = &[".hermit.ofn", ".konclude.ofn"];
 
 type ManifestCache = Mutex<HashMap<PathBuf, Option<BTreeMap<String, String>>>>;
 
@@ -22,17 +29,106 @@ fn cache() -> &'static ManifestCache {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn parse_manifest(manifest_path: &Path) -> io::Result<BTreeMap<String, String>> {
-    let text = std::fs::read_to_string(manifest_path)?;
+fn corpus_label(corpus_dir: &Path) -> String {
+    corpus_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| corpus_dir.display().to_string())
+}
+
+pub fn is_packed_corpus(corpus_dir: &Path) -> bool {
+    corpus_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| PACKED_CORPORA.contains(&name))
+}
+
+/// Validates that `name` is a safe oracle basename (`<stem>.hermit.ofn` or
+/// `<stem>.konclude.ofn`) with no path separators, drive prefixes, or traversal components.
+pub fn validate_oracle_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("empty oracle filename".to_owned());
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') || name.contains(':') {
+        return Err(format!(
+            "invalid path characters in oracle filename `{name}`"
+        ));
+    }
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return Err(format!(
+            "absolute path not allowed in oracle filename `{name}`"
+        ));
+    }
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(part)), None) if part == OsStr::new(name) => {}
+        _ => {
+            return Err(format!(
+                "oracle filename `{name}` must be a single normal path component"
+            ));
+        }
+    }
+    let Some(suffix) = ORACLE_SUFFIXES.iter().find(|s| name.ends_with(*s)) else {
+        return Err(format!("unexpected oracle suffix in `{name}`"));
+    };
+    let stem = &name[..name.len() - suffix.len()];
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return Err(format!("invalid case stem in oracle filename `{name}`"));
+    }
+    Ok(())
+}
+
+/// Parses and validates a versioned `oracles.sha256` manifest file.
+pub fn parse_manifest(manifest_path: &Path) -> io::Result<BTreeMap<String, String>> {
+    let raw = std::fs::read(manifest_path)?;
+    if raw.contains(&b'\r') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}:1: CR byte found; manifest must use LF line endings",
+                manifest_path.display()
+            ),
+        ));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: invalid UTF-8: {err}", manifest_path.display()),
+        )
+    })?;
+
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}:1: empty manifest; missing version header `{MANIFEST_HEADER}`",
+                manifest_path.display()
+            ),
+        ));
+    };
+    if first != MANIFEST_HEADER {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}:1: unsupported or missing oracle manifest version header `{first}` (expected `{MANIFEST_HEADER}`)",
+                manifest_path.display()
+            ),
+        ));
+    }
+
     let mut entries = BTreeMap::new();
-    for (idx, line) in text.lines().enumerate() {
+    let mut prev_name: Option<String> = None;
+    for (idx, line) in lines.enumerate() {
+        let lineno = idx + 2;
         let Some((digest, name)) = line.split_once("  ") else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{}:{}: expected `<sha256>  <filename>`",
-                    manifest_path.display(),
-                    idx + 1
+                    "{}:{lineno}: expected `<sha256>  <filename>`",
+                    manifest_path.display()
                 ),
             ));
         };
@@ -44,19 +140,44 @@ fn parse_manifest(manifest_path: &Path) -> io::Result<BTreeMap<String, String>> 
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{}:{}: invalid sha256 digest `{digest}`",
-                    manifest_path.display(),
-                    idx + 1
+                    "{}:{lineno}: invalid sha256 digest `{digest}`",
+                    manifest_path.display()
                 ),
             ));
         }
+        if let Err(reason) = validate_oracle_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}:{lineno}: {reason}", manifest_path.display()),
+            ));
+        }
+        if let Some(prev) = &prev_name {
+            if name == prev.as_str() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}:{lineno}: duplicate oracle entry `{name}`",
+                        manifest_path.display()
+                    ),
+                ));
+            }
+            if name < prev.as_str() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}:{lineno}: unsorted oracle entry `{name}` after `{prev}`",
+                        manifest_path.display()
+                    ),
+                ));
+            }
+        }
+        prev_name = Some(name.to_owned());
         if entries.insert(name.to_owned(), digest.to_owned()).is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{}:{}: duplicate oracle entry `{name}`",
-                    manifest_path.display(),
-                    idx + 1
+                    "{}:{lineno}: duplicate oracle entry `{name}`",
+                    manifest_path.display()
                 ),
             ));
         }
@@ -72,7 +193,19 @@ fn manifest_for(corpus_dir: &Path) -> io::Result<Option<BTreeMap<String, String>
     let manifest_path = corpus_dir.join(MANIFEST_NAME);
     let parsed = match parse_manifest(&manifest_path) {
         Ok(entries) => Some(entries),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if is_packed_corpus(corpus_dir) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "packed corpus `{}` is missing required manifest {}",
+                        corpus_label(corpus_dir),
+                        manifest_path.display()
+                    ),
+                ));
+            }
+            None
+        }
         Err(err) => return Err(err),
     };
     cache().lock().unwrap().insert(key, parsed.clone());
@@ -95,17 +228,33 @@ fn oracle_file_name(case_path: &Path, engine: &str) -> io::Result<String> {
 /// Reads raw bytes for `(corpus_dir, oracle_name)` from the corpus manifest store when
 /// present, or directly from `corpus_dir/oracle_name` in non-deduplicated directories.
 pub fn read_named_bytes(corpus_dir: &Path, oracle_name: &str) -> io::Result<Option<Vec<u8>>> {
+    let corpus = corpus_label(corpus_dir);
     if let Some(manifest) = manifest_for(corpus_dir)? {
         let Some(digest) = manifest.get(oracle_name) else {
             return Ok(None);
         };
         let blob_path = corpus_dir.join(BLOBS_DIR).join(format!("{digest}.ofn"));
-        return std::fs::read(blob_path).map(Some);
+        return std::fs::read(&blob_path).map(Some).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "corpus `{corpus}`: failed to read blob `{digest}` for oracle `{oracle_name}` ({}): {err}",
+                    blob_path.display()
+                ),
+            )
+        });
     }
-    match std::fs::read(corpus_dir.join(oracle_name)) {
+    let path = corpus_dir.join(oracle_name);
+    match std::fs::read(&path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!(
+                "corpus `{corpus}`: failed to read oracle `{oracle_name}` ({}): {err}",
+                path.display()
+            ),
+        )),
     }
 }
 
@@ -124,11 +273,29 @@ pub fn read_oracle_bytes(case_path: &Path, engine: &str) -> io::Result<Option<Ve
 /// Reads UTF-8 oracle text for `case_path` (`<stem>.ofn`) and `engine` (`"hermit"` or `"konclude"`).
 pub fn read_oracle_string(case_path: &Path, engine: &str) -> io::Result<Option<String>> {
     match read_oracle_bytes(case_path, engine)? {
-        Some(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
+        Some(bytes) => String::from_utf8(bytes).map(Some).map_err(|err| {
+            let corpus = case_path.parent().map(corpus_label).unwrap_or_default();
+            let name = oracle_file_name(case_path, engine).unwrap_or_default();
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corpus `{corpus}`: oracle `{name}` is not valid UTF-8: {err}"),
+            )
+        }),
         None => Ok(None),
     }
+}
+
+/// Reads required UTF-8 oracle text for `case_path` and `engine`, returning an error that
+/// names the corpus and virtual oracle filename if absent.
+pub fn require_oracle_string(case_path: &Path, engine: &str) -> io::Result<String> {
+    read_oracle_string(case_path, engine)?.ok_or_else(|| {
+        let corpus = case_path.parent().map(corpus_label).unwrap_or_default();
+        let name = oracle_file_name(case_path, engine).unwrap_or_default();
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("corpus `{corpus}`: missing required oracle `{name}`"),
+        )
+    })
 }
 
 /// Reads UTF-8 oracle text given a virtual or physical oracle file path (`.../<stem>.<engine>.ofn`).
@@ -149,11 +316,33 @@ pub fn read_oracle_file(oracle_path: &Path) -> io::Result<Option<String>> {
             )
         })?;
     match read_named_bytes(corpus_dir, name)? {
-        Some(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
+        Some(bytes) => String::from_utf8(bytes).map(Some).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corpus `{}`: oracle `{name}` is not valid UTF-8: {err}",
+                    corpus_label(corpus_dir)
+                ),
+            )
+        }),
         None => Ok(None),
     }
+}
+
+/// Reads required UTF-8 oracle text given a virtual or physical oracle file path, returning
+/// an error naming the corpus and virtual oracle filename if absent.
+pub fn require_oracle_file(oracle_path: &Path) -> io::Result<String> {
+    read_oracle_file(oracle_path)?.ok_or_else(|| {
+        let corpus = oracle_path.parent().map(corpus_label).unwrap_or_default();
+        let name = oracle_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("corpus `{corpus}`: missing required oracle `{name}`"),
+        )
+    })
 }
 
 /// Returns whether an oracle record exists for `case_path` and `engine`.
@@ -177,26 +366,40 @@ pub fn manifest_entries(corpus_dir: &Path) -> io::Result<Option<BTreeMap<String,
 }
 
 /// Deterministically expands a deduplicated corpus's oracle files back to their original
-/// `<case>.<engine>.ofn` filenames and exact bytes inside `dest_dir`, verifying every SHA-256.
+/// `<case>.<engine>.ofn` filenames and exact bytes inside `dest_dir`, validating the
+/// manifest and every SHA-256 digest before creating or writing any files.
 pub fn expand_corpus(corpus_dir: &Path, dest_dir: &Path) -> io::Result<usize> {
+    let corpus = corpus_label(corpus_dir);
     let manifest = parse_manifest(&corpus_dir.join(MANIFEST_NAME))?;
-    std::fs::create_dir_all(dest_dir)?;
     let blobs_dir = corpus_dir.join(BLOBS_DIR);
+    let mut payloads = Vec::with_capacity(manifest.len());
     for (name, digest) in &manifest {
-        let bytes = std::fs::read(blobs_dir.join(format!("{digest}.ofn")))?;
+        let blob_path = blobs_dir.join(format!("{digest}.ofn"));
+        let bytes = std::fs::read(&blob_path).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "corpus `{corpus}`: failed to read blob `{digest}` for oracle `{name}` ({}): {err}",
+                    blob_path.display()
+                ),
+            )
+        })?;
         let actual = sha256_hex(&bytes);
         if actual != *digest {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{}: digest mismatch for `{name}`: expected {digest}, got {actual}",
-                    corpus_dir.display()
+                    "corpus `{corpus}`: digest mismatch for oracle `{name}` (blob `{digest}`): got {actual}"
                 ),
             ));
         }
-        std::fs::write(dest_dir.join(name), &bytes)?;
+        payloads.push((name.as_str(), bytes));
     }
-    Ok(manifest.len())
+    std::fs::create_dir_all(dest_dir)?;
+    for (name, bytes) in &payloads {
+        std::fs::write(dest_dir.join(name), bytes)?;
+    }
+    Ok(payloads.len())
 }
 
 /// Computes lowercase hexadecimal SHA-256 (FIPS 180-4) without external crate dependencies.
@@ -267,7 +470,6 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
     let mut out = String::with_capacity(64);
     for word in h {
-        use std::fmt::Write;
         let _ = write!(&mut out, "{word:08x}");
     }
     out

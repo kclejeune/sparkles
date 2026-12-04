@@ -32,9 +32,7 @@ struct Run {
 }
 
 fn run(case: &Path, limits: &Limits) -> Run {
-    let want = super::oracle_store::read_oracle_string(case, "hermit")
-        .unwrap()
-        .unwrap();
+    let want = super::oracle_store::require_oracle_string(case, "hermit").unwrap();
     let doc = ofn_read::parse(&std::fs::read_to_string(case).unwrap()).unwrap();
     let mut classes: BTreeSet<String> = doc
         .axioms

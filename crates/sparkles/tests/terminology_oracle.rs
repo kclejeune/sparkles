@@ -362,9 +362,7 @@ fn check_terminology_shard(shard: usize) {
                 .collect();
             classes.insert(THING.to_string());
             classes.insert(NOTHING.to_string());
-            let reference = oracle_store::read_oracle_string(&case, "hermit")
-                .unwrap()
-                .unwrap();
+            let reference = oracle_store::require_oracle_string(&case, "hermit").unwrap();
             let want = hermit(&reference, &classes);
             let inconsistent = want.contains(&(THING.to_string(), NOTHING.to_string()));
             let stem = case

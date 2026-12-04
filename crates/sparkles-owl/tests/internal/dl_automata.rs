@@ -42,6 +42,20 @@ struct Case {
     want: Option<BTreeSet<(String, String)>>,
 }
 
+/// The ten `dl603` fixtures that intentionally have no Konclude reference output.
+const DL603_KONCLUDE_MISSING: &[&str] = &[
+    "data-017",
+    "data-028",
+    "data-048",
+    "horn-sroiq-028",
+    "horn-sroiq-033",
+    "mixed-044",
+    "shi-007",
+    "shoi-036",
+    "shq-013",
+    "sroiq-049",
+];
+
 fn case(path: &Path) -> Case {
     let doc = ofn_read::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
     let mut classes: BTreeSet<String> = doc
@@ -54,17 +68,42 @@ fn case(path: &Path) -> Case {
         .collect();
     classes.insert(THING.to_string());
     classes.insert(NOTHING.to_string());
-    // what either reasoner entails, since each misses subsumptions that the other finds
-    let want = ["hermit", "konclude"]
-        .iter()
-        .filter_map(|e| super::oracle_store::read_oracle_string(path, e).unwrap())
-        .map(|t| reference(&t, &classes))
-        .reduce(|a, b| &a | &b);
+    let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
+    let corpus = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    // what either reasoner entails, since each misses subsumptions that the other finds;
+    // require HermiT everywhere, require Konclude on all dl712 cases and on all dl603 cases
+    // outside the ten intentional Konclude omissions.
+    let hermit = super::oracle_store::require_oracle_string(path, "hermit").unwrap();
+    let konclude = match corpus {
+        "dl712" => Some(super::oracle_store::require_oracle_string(path, "konclude").unwrap()),
+        "dl603" => {
+            if DL603_KONCLUDE_MISSING.contains(&stem.as_str()) {
+                assert!(
+                    super::oracle_store::read_oracle_string(path, "konclude")
+                        .unwrap()
+                        .is_none(),
+                    "dl603/{stem}.konclude.ofn is listed in DL603_KONCLUDE_MISSING but is present"
+                );
+                None
+            } else {
+                Some(super::oracle_store::require_oracle_string(path, "konclude").unwrap())
+            }
+        }
+        _ => super::oracle_store::read_oracle_string(path, "konclude").unwrap(),
+    };
+    let mut want = reference(&hermit, &classes);
+    if let Some(konclude) = konclude {
+        want = &want | &reference(&konclude, &classes);
+    }
     Case {
-        stem: path.file_stem().unwrap().to_str().unwrap().to_string(),
+        stem,
         axioms: doc.axioms,
         classes,
-        want,
+        want: Some(want),
     }
 }
 

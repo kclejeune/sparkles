@@ -3,12 +3,19 @@
 
 Each corpus keeps its case inputs (`NAME.ofn`) at the corpus root and stores each distinct
 `NAME.hermit.ofn` / `NAME.konclude.ofn` byte string once under `oracles/<sha256>.ofn`,
-indexed by a deterministic `oracles.sha256` manifest (`<sha256>  <filename>`) sorted by
-filename. Missing case/engine outputs have no manifest entry, preserving the exact absence
-distinction of the unexpanded layout.
+indexed by a versioned `oracles.sha256` manifest:
+
+  # sparkles-oracle-store v1
+  <sha256>  <filename>
+
+Rows are sorted by filename and written as UTF-8 with explicit LF endings. Missing
+case/engine outputs have no manifest entry, preserving the exact absence distinction of
+the unexpanded layout. Partial repacks merge loose files into the existing validated
+manifest and publish the replacement manifest atomically before deleting loose files or
+pruning unreferenced blobs.
 
 Usage:
-  oracles.py pack CORPUS_DIR...
+  oracles.py pack [--remove NAME]... CORPUS_DIR...
   oracles.py expand CORPUS_DIR DEST_DIR
   oracles.py verify CORPUS_DIR...
 """
@@ -16,15 +23,33 @@ Usage:
 import hashlib
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 ORACLE_SUFFIXES = (".hermit.ofn", ".konclude.ofn")
 MANIFEST_NAME = "oracles.sha256"
+MANIFEST_HEADER = "# sparkles-oracle-store v1"
 BLOBS_DIR = "oracles"
 
 
+def validate_oracle_name(name: str) -> str | None:
+    if not name:
+        return "empty oracle filename"
+    if "/" in name or "\\" in name or "\0" in name or ":" in name:
+        return f"invalid path characters in oracle filename {name!r}"
+    if name in (".", ".."):
+        return f"invalid oracle filename {name!r}"
+    matched_suffix = next((s for s in ORACLE_SUFFIXES if name.endswith(s)), None)
+    if matched_suffix is None:
+        return f"unexpected oracle suffix in {name!r}"
+    stem = name[: -len(matched_suffix)]
+    if not stem or stem in (".", ".."):
+        return f"invalid case stem in oracle filename {name!r}"
+    return None
+
+
 def is_oracle_file(name: str) -> bool:
-    return name.endswith(ORACLE_SUFFIXES)
+    return validate_oracle_name(name) is None
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -32,69 +57,149 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def parse_manifest(manifest_path: Path) -> list[tuple[str, str]]:
+    raw_bytes = manifest_path.read_bytes()
+    if b"\r" in raw_bytes:
+        raise ValueError(f"{manifest_path}:1: CR byte found; manifest must use LF line endings")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{manifest_path}: invalid UTF-8: {exc}") from exc
+
+    lines = text.splitlines()
+    if not lines:
+        raise ValueError(f"{manifest_path}:1: empty manifest; missing version header `{MANIFEST_HEADER}`")
+    if lines[0] != MANIFEST_HEADER:
+        raise ValueError(
+            f"{manifest_path}:1: unsupported or missing oracle manifest version header "
+            f"{lines[0]!r} (expected {MANIFEST_HEADER!r})"
+        )
+
     entries: list[tuple[str, str]] = []
     seen: set[str] = set()
     prev_name: str | None = None
-    text = manifest_path.read_text(encoding="utf-8")
-    for lineno, raw in enumerate(text.splitlines(), start=1):
+    for lineno, raw in enumerate(lines[1:], start=2):
         if "  " not in raw:
             raise ValueError(f"{manifest_path}:{lineno}: expected '<sha256>  <filename>'")
         digest, name = raw.split("  ", 1)
         if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise ValueError(f"{manifest_path}:{lineno}: invalid sha256 digest {digest!r}")
-        if not is_oracle_file(name) or "/" in name or "\\" in name:
-            raise ValueError(f"{manifest_path}:{lineno}: invalid oracle filename {name!r}")
+        name_err = validate_oracle_name(name)
+        if name_err is not None:
+            raise ValueError(f"{manifest_path}:{lineno}: {name_err}")
         if name in seen:
             raise ValueError(f"{manifest_path}:{lineno}: duplicate entry {name!r}")
         if prev_name is not None and name < prev_name:
-            raise ValueError(f"{manifest_path}:{lineno}: unsorted entry {name!r} after {prev_name!r}")
+            raise ValueError(
+                f"{manifest_path}:{lineno}: unsorted entry {name!r} after {prev_name!r}"
+            )
         seen.add(name)
         prev_name = name
         entries.append((digest, name))
     return entries
 
 
-def pack_corpus(corpus_dir: Path) -> None:
-    oracle_names = sorted(
+def format_manifest(mapping: dict[str, str]) -> bytes:
+    lines = [MANIFEST_HEADER]
+    for name in sorted(mapping):
+        lines.append(f"{mapping[name]}  {name}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def write_bytes_atomic(dest: Path, data: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.tmp-")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, dest)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def pack_corpus(corpus_dir: Path, remove_names: list[str] | None = None) -> None:
+    remove_set: set[str] = set()
+    for name in remove_names or []:
+        name_err = validate_oracle_name(name)
+        if name_err is not None:
+            raise ValueError(f"--remove {name!r}: {name_err}")
+        remove_set.add(name)
+
+    manifest_path = corpus_dir / MANIFEST_NAME
+    blobs_dir = corpus_dir / BLOBS_DIR
+
+    mapping: dict[str, str] = {}
+    if manifest_path.exists():
+        for digest, name in parse_manifest(manifest_path):
+            mapping[name] = digest
+        # Verify untouched referenced blobs before mutating anything.
+        for name, digest in mapping.items():
+            if name in remove_set:
+                continue
+            blob_path = blobs_dir / f"{digest}.ofn"
+            if not blob_path.is_file():
+                raise RuntimeError(
+                    f"{corpus_dir}: existing manifest references missing blob {digest}.ofn for {name}"
+                )
+            if sha256_bytes(blob_path.read_bytes()) != digest:
+                raise RuntimeError(
+                    f"{corpus_dir}: existing blob {digest}.ofn for {name} failed digest check"
+                )
+
+    unknown_removes = sorted(remove_set - set(mapping))
+    if unknown_removes:
+        raise RuntimeError(
+            f"{corpus_dir}: --remove entry not in existing manifest: {unknown_removes[0]}"
+        )
+
+    loose_names = sorted(
         e.name for e in corpus_dir.iterdir() if e.is_file() and is_oracle_file(e.name)
     )
-    if not oracle_names:
-        raise RuntimeError(f"{corpus_dir}: no loose oracle files to pack")
+    if not loose_names and not remove_set:
+        raise RuntimeError(
+            f"{corpus_dir}: no loose oracle files to pack (pass --remove NAME to drop an entry)"
+        )
 
-    blobs_dir = corpus_dir / BLOBS_DIR
+    overlap = sorted(remove_set & set(loose_names))
+    if overlap:
+        raise RuntimeError(
+            f"{corpus_dir}: {overlap[0]} is both present as a loose file and passed to --remove"
+        )
+
     blobs_dir.mkdir(exist_ok=True)
 
-    manifest_lines: list[str] = []
-    used_blobs: set[str] = set()
-    for name in oracle_names:
-        src = corpus_dir / name
-        data = src.read_bytes()
+    # Stage all new blobs before touching the manifest or existing files.
+    for name in loose_names:
+        data = (corpus_dir / name).read_bytes()
         digest = sha256_bytes(data)
-        blob_name = f"{digest}.ofn"
-        blob_path = blobs_dir / blob_name
+        blob_path = blobs_dir / f"{digest}.ofn"
         if blob_path.exists():
             if blob_path.read_bytes() != data:
                 raise RuntimeError(f"{blob_path}: hash collision or corrupted blob")
         else:
-            blob_path.write_bytes(data)
-        used_blobs.add(blob_name)
-        manifest_lines.append(f"{digest}  {name}\n")
+            write_bytes_atomic(blob_path, data)
+        mapping[name] = digest
 
-    for existing in list(blobs_dir.iterdir()):
-        if existing.name not in used_blobs:
-            existing.unlink()
+    for name in remove_set:
+        del mapping[name]
 
-    manifest_path = corpus_dir / MANIFEST_NAME
-    manifest_path.write_text("".join(manifest_lines), encoding="utf-8")
+    # Publish the replacement manifest atomically before deleting loose files or old blobs.
+    manifest_bytes = format_manifest(mapping)
+    write_bytes_atomic(manifest_path, manifest_bytes)
 
-    for name in oracle_names:
+    for name in loose_names:
         (corpus_dir / name).unlink()
 
+    used_blobs = {f"{digest}.ofn" for digest in mapping.values()}
+    for existing in list(blobs_dir.iterdir()):
+        if existing.is_file() and existing.name not in used_blobs:
+            existing.unlink()
+
     verify_corpus(corpus_dir)
-    manifest_digest = sha256_bytes(manifest_path.read_bytes())
+    manifest_digest = sha256_bytes(manifest_bytes)
     print(
-        f"packed {corpus_dir}: {len(oracle_names)} records -> {len(used_blobs)} unique blobs "
-        f"(manifest sha256={manifest_digest})"
+        f"packed {corpus_dir}: {len(mapping)} records -> {len(used_blobs)} unique blobs "
+        f"(updated {len(loose_names)}, removed {len(remove_set)}, manifest sha256={manifest_digest})"
     )
 
 
@@ -102,11 +207,20 @@ def expand_corpus(corpus_dir: Path, dest_dir: Path) -> None:
     manifest_path = corpus_dir / MANIFEST_NAME
     blobs_dir = corpus_dir / BLOBS_DIR
     entries = parse_manifest(manifest_path)
-    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    # Verify all blobs exist and match digests before writing to dest_dir.
+    payloads: list[tuple[str, bytes]] = []
     for digest, name in entries:
-        data = (blobs_dir / f"{digest}.ofn").read_bytes()
+        blob_path = blobs_dir / f"{digest}.ofn"
+        if not blob_path.is_file():
+            raise RuntimeError(f"{corpus_dir}: missing blob {digest}.ofn for {name}")
+        data = blob_path.read_bytes()
         if sha256_bytes(data) != digest:
-            raise RuntimeError(f"{corpus_dir}: blob {digest}.ofn digest mismatch")
+            raise RuntimeError(f"{corpus_dir}: blob {digest}.ofn digest mismatch for {name}")
+        payloads.append((name, data))
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for name, data in payloads:
         (dest_dir / name).write_bytes(data)
     print(f"expanded {len(entries)} oracle files from {corpus_dir} into {dest_dir}")
 
@@ -118,7 +232,9 @@ def verify_corpus(corpus_dir: Path) -> None:
 
     loose = [e.name for e in corpus_dir.iterdir() if e.is_file() and is_oracle_file(e.name)]
     if loose:
-        raise RuntimeError(f"{corpus_dir}: found {len(loose)} unpacked oracle files (e.g. {loose[0]})")
+        raise RuntimeError(
+            f"{corpus_dir}: found {len(loose)} unpacked oracle files (e.g. {loose[0]})"
+        )
 
     referenced_blobs: set[str] = set()
     for digest, name in entries:
@@ -128,7 +244,7 @@ def verify_corpus(corpus_dir: Path) -> None:
             raise RuntimeError(f"{corpus_dir}: missing blob {blob_name} for {name}")
         data = blob_path.read_bytes()
         if sha256_bytes(data) != digest:
-            raise RuntimeError(f"{corpus_dir}: corrupted blob {blob_name}")
+            raise RuntimeError(f"{corpus_dir}: corrupted blob {blob_name} for {name}")
         referenced_blobs.add(blob_name)
 
     actual_blobs = {e.name for e in blobs_dir.iterdir() if e.is_file()}
@@ -143,8 +259,24 @@ def main(argv: list[str]) -> int:
         return 2
     cmd = argv[1]
     if cmd == "pack":
-        for raw in argv[2:]:
-            pack_corpus(Path(raw))
+        remove_names: list[str] = []
+        corpora: list[str] = []
+        i = 2
+        while i < len(argv):
+            if argv[i] == "--remove":
+                if i + 1 >= len(argv):
+                    print("Usage: oracles.py pack [--remove NAME]... CORPUS_DIR...", file=sys.stderr)
+                    return 2
+                remove_names.append(argv[i + 1])
+                i += 2
+            else:
+                corpora.append(argv[i])
+                i += 1
+        if not corpora:
+            print("Usage: oracles.py pack [--remove NAME]... CORPUS_DIR...", file=sys.stderr)
+            return 2
+        for raw in corpora:
+            pack_corpus(Path(raw), remove_names=remove_names)
     elif cmd == "expand":
         if len(argv) != 4:
             print("Usage: oracles.py expand CORPUS_DIR DEST_DIR", file=sys.stderr)

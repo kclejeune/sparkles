@@ -42,9 +42,7 @@ fn case(path: &Path) -> Case {
     classes.insert(THING.to_string());
     classes.insert(NOTHING.to_string());
     let want = reference(
-        &super::oracle_store::read_oracle_string(path, "hermit")
-            .unwrap()
-            .unwrap(),
+        &super::oracle_store::require_oracle_string(path, "hermit").unwrap(),
         &classes,
     );
     Case {
