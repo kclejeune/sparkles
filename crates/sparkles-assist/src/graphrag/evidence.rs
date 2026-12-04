@@ -310,6 +310,16 @@ impl Evidence {
 
     /// Charge `bytes` to the run's allowance before they are kept.
     pub fn charge(&mut self, bytes: u64) -> Result<(), RunError> {
+        self.charge_with_reclaim(bytes, &mut |_| {})
+    }
+
+    /// Charge `bytes` to the run's allowance, invoking `reclaim(remaining_bytes)` before
+    /// retaining new evidence bytes so optional caches sharing `limits.bytes` evict first.
+    fn charge_with_reclaim(
+        &mut self,
+        bytes: u64,
+        reclaim: &mut dyn FnMut(u64),
+    ) -> Result<(), RunError> {
         let spent = self.spent.saturating_add(bytes);
         if spent > self.limits.bytes {
             return Err(incomplete(format!(
@@ -317,6 +327,7 @@ impl Evidence {
                 self.limits.bytes
             )));
         }
+        reclaim(self.limits.bytes - spent);
         self.spent = spent;
         Ok(())
     }
@@ -326,6 +337,12 @@ impl Evidence {
         self.limits.bytes.saturating_sub(self.spent)
     }
 
+    /// Bytes currently spent in this run's allowance.
+    #[cfg(test)]
+    pub(super) fn spent_bytes(&self) -> u64 {
+        self.spent
+    }
+
     /// Charge `n` references to pairs.
     pub fn charge_refs(&mut self, n: usize) -> Result<(), RunError> {
         self.charge((n as u64).saturating_mul(REF_BYTES))
@@ -333,6 +350,15 @@ impl Evidence {
 
     /// The position of a pair, kept on first use.
     pub fn intern(&mut self, claim: &str, decision: &str) -> Result<u32, RunError> {
+        self.intern_with_reclaim(claim, decision, &mut |_| {})
+    }
+
+    fn intern_with_reclaim(
+        &mut self,
+        claim: &str,
+        decision: &str,
+        reclaim: &mut dyn FnMut(u64),
+    ) -> Result<u32, RunError> {
         if let Some(&i) = self.by_claim.get(claim)
             && self.pairs[i as usize].1 == decision
         {
@@ -344,7 +370,10 @@ impl Evidence {
                 self.limits.occurrences
             )));
         }
-        self.charge(claim.len() as u64 + decision.len() as u64 + 2 * ENTRY_BYTES)?;
+        self.charge_with_reclaim(
+            claim.len() as u64 + decision.len() as u64 + 2 * ENTRY_BYTES,
+            reclaim,
+        )?;
         let i = self.pairs.len() as u32;
         self.pairs.push((claim.to_string(), decision.to_string()));
         self.by_claim.insert(claim.to_string(), i);
@@ -369,6 +398,17 @@ impl Evidence {
     /// live acceptance supports that project it when the principal may see the claim's
     /// occurrence and it is accepted, with its current decision.
     pub fn read(&mut self, triples: &[TripleKey]) -> Result<(), RunError> {
+        self.read_with_reclaim(triples, &mut |_| {})
+    }
+
+    /// Like [`Evidence::read`], invoking `reclaim(remaining_bytes)` before every byte
+    /// charge so mandatory evidence takes priority over optional caches sharing
+    /// `limits.bytes`.
+    pub(super) fn read_with_reclaim(
+        &mut self,
+        triples: &[TripleKey],
+        reclaim: &mut dyn FnMut(u64),
+    ) -> Result<(), RunError> {
         let todo: Vec<(TripleKey, oxrdf::Triple)> = {
             let mut seen = BTreeSet::new();
             triples
@@ -423,14 +463,15 @@ impl Evidence {
                 )));
             }
             self.links += pairs.len();
-            self.charge(
+            self.charge_with_reclaim(
                 (k.0.len() + k.1.len() + k.2.len()) as u64
                     + ENTRY_BYTES
                     + pairs.len() as u64 * REF_BYTES,
+                reclaim,
             )?;
             let mut at = Vec::with_capacity(pairs.len());
             for (c, d) in &pairs {
-                at.push(self.intern(c, d)?);
+                at.push(self.intern_with_reclaim(c, d, reclaim)?);
             }
             at.sort_unstable();
             at.dedup();
@@ -442,11 +483,6 @@ impl Evidence {
     /// The pairs of a triple the run read, empty when it has no claim.
     pub fn claims(&self, k: &TripleKey) -> &[u32] {
         self.triples.get(k).map_or(&[], Vec::as_slice)
-    }
-
-    /// Whether the run has already read evidence claims for `k`.
-    pub(super) fn has_triple(&self, k: &TripleKey) -> bool {
-        self.triples.contains_key(k)
     }
 
     /// Refuse an input with more claim occurrences behind it than the bound allows.

@@ -4108,3 +4108,941 @@ fn prepare_populate_community_facts_handles_folded_nodes_and_zero_fact_subjects(
     assert!(tight_stats.peak_cache_bytes <= 900);
     assert!(tight_stats.evictions > 0 || tight_stats.skipped_for_budget > 0);
 }
+
+/// R1-1 teardown/clear test: verifies pre-admission of schedule bytes (including fallback
+/// when too small), monotonic `HashMap` backing-capacity retention across `remove_id`,
+/// drop-before-release on `clear_and_disable` and `Drop`, and exact `PoolGrant` accounting.
+#[test]
+fn subject_fact_cache_tracks_backing_capacity_and_drops_before_release() {
+    use sparkles::sparql::pool::QueryPool;
+
+    let pool = QueryPool::new(16 << 20);
+    let ok = || Ok(());
+    let mk_node = |depth: u32, members: Vec<&str>| Node {
+        iri: format!("urn:c:{depth}"),
+        depth,
+        parent: None,
+        children: Vec::new(),
+        members: members.into_iter().map(String::from).collect(),
+        inherited: None,
+        fact_count: 0,
+        facts: Vec::new(),
+        digests: Vec::new(),
+    };
+    let nodes = vec![
+        mk_node(
+            0,
+            vec![
+                "<http://ex/a>",
+                "<http://ex/b>",
+                "<http://ex/c>",
+                "<http://ex/one_shot>",
+            ],
+        ),
+        mk_node(1, vec!["<http://ex/a>", "<http://ex/b>", "<http://ex/c>"]),
+    ];
+    let order = vec![1, 0];
+
+    // 1. Schedule pre-admission fallback when budget cannot fit temporary/retained schedule.
+    {
+        let grant = Arc::new(pool.empty_grant());
+        let mut cache = SubjectFactCache::new(Some(grant.clone()), true);
+        cache.init_schedule(&nodes, &order, 16, &ok).unwrap();
+        assert!(!cache.is_active(), "tiny budget must fall back to uncached");
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(grant.used(), 0);
+    }
+    assert_eq!(pool.granted(), 0);
+
+    // 2. Single-level / no-reuse nodes skip schedule retention completely.
+    {
+        let single = vec![mk_node(0, vec!["<http://ex/a>", "<http://ex/b>"])];
+        let grant = Arc::new(pool.empty_grant());
+        let mut cache = SubjectFactCache::new(Some(grant.clone()), true);
+        cache.init_schedule(&single, &[0], 1 << 20, &ok).unwrap();
+        assert!(!cache.is_active(), "single-level hierarchy needs no cache");
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(grant.used(), 0);
+    }
+    assert_eq!(pool.granted(), 0);
+
+    // 3. Multi-level schedule skips one-shot subjects, charges monotonic HashMap backing
+    //    capacity across `remove_id`, and frees everything cleanly on `clear_and_disable`.
+    {
+        let grant = Arc::new(pool.empty_grant());
+        let mut cache = SubjectFactCache::new(Some(grant.clone()), true);
+        cache.init_schedule(&nodes, &order, 1 << 20, &ok).unwrap();
+        assert!(cache.is_active());
+        assert!(
+            cache.subject_id("<http://ex/one_shot>").is_none(),
+            "one-shot subjects must be omitted from the schedule"
+        );
+        assert!(cache.schedule_bytes > 0);
+        assert_eq!(grant.used(), cache.used_bytes());
+
+        let mk_fact = |s: &str, i: usize| Fact {
+            s: s.to_string(),
+            p: "<http://ex/p>".to_string(),
+            o: format!("\"val-{i}\""),
+            reifier: None,
+        };
+        for (idx, s) in ["<http://ex/a>", "<http://ex/b>", "<http://ex/c>"]
+            .iter()
+            .enumerate()
+        {
+            let id = cache.subject_id(s).unwrap();
+            cache
+                .admit_id(id, vec![mk_fact(s, idx)], 1, 1 << 20, &ok)
+                .unwrap();
+        }
+        assert!(cache.table_bytes > 0);
+        assert!(cache.payload_bytes > 0);
+        assert_eq!(
+            cache.used_bytes(),
+            cache.schedule_bytes + cache.table_bytes + cache.payload_bytes
+        );
+        assert_eq!(grant.used(), cache.used_bytes());
+
+        // Removing an entry drops its payload credit while keeping HashMap physical
+        // backing capacity charged monotonically.
+        let table_before = cache.table_bytes;
+        let payload_before = cache.payload_bytes;
+        let id_a = cache.subject_id("<http://ex/a>").unwrap();
+        cache.remove_id(id_a);
+        assert!(cache.payload_bytes < payload_before);
+        assert_eq!(
+            cache.table_bytes, table_before,
+            "HashMap physical backing capacity must remain charged on remove"
+        );
+        assert_eq!(grant.used(), cache.used_bytes());
+
+        // `clear_and_disable` replaces/drops containers and releases 100% of credit.
+        cache.clear_and_disable();
+        assert_eq!(cache.entries.capacity(), 0);
+        assert_eq!(cache.table_bytes, 0);
+        assert_eq!(cache.payload_bytes, 0);
+        assert_eq!(cache.schedule_bytes, 0);
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(grant.used(), 0);
+        assert_eq!(pool.granted(), 0);
+    }
+    assert_eq!(pool.granted(), 0);
+
+    // 4. `Drop` with live cached entries drops containers and releases all pool credit.
+    {
+        let grant = Arc::new(pool.empty_grant());
+        let mut cache = SubjectFactCache::new(Some(grant.clone()), true);
+        cache.init_schedule(&nodes, &order, 1 << 20, &ok).unwrap();
+        let id_a = cache.subject_id("<http://ex/a>").unwrap();
+        cache
+            .admit_id(
+                id_a,
+                vec![Fact {
+                    s: "<http://ex/a>".into(),
+                    p: "<http://ex/p>".into(),
+                    o: "\"v\"".into(),
+                    reifier: None,
+                }],
+                1,
+                1 << 20,
+                &ok,
+            )
+            .unwrap();
+        assert!(grant.used() > 0);
+        assert!(pool.granted() > 0);
+    }
+    assert_eq!(
+        pool.granted(),
+        0,
+        "dropping SubjectFactCache must release all pool grants"
+    );
+}
+
+/// R1-6 deterministic Belady + last-use retirement + actual pool refusal unit test:
+/// proves furthest-future eviction, O(1) skip with zero evictions when all cached entries
+/// are needed sooner, zero-fact entry retention + retirement on last use, and actual
+/// `PoolGrant` refusal while the cache holds a nonzero grant.
+#[test]
+fn subject_fact_cache_belady_eviction_and_last_use_retirement() {
+    use sparkles::sparql::pool::{GRANULE, QueryPool};
+
+    let ok = || Ok(());
+    let mk_fact = |s: &str, payload_len: usize| {
+        let mut o = String::with_capacity(payload_len + 2);
+        o.push('"');
+        for _ in 0..payload_len {
+            o.push('x');
+        }
+        o.push('"');
+        Fact {
+            s: s.to_string(),
+            p: "<http://ex/p>".to_string(),
+            o,
+            reifier: None,
+        }
+    };
+
+    // 1. Furthest-future Belady eviction + zero-eviction reject + zero-fact retirement.
+    let mut cache = SubjectFactCache::new(None, false);
+    cache.step_bytes = StepBytesTree::new(12);
+    // Admit 3 equal-sized entries at next_use = 2 (id 0), 5 (id 1), 9 (id 2).
+    let f0 = vec![mk_fact("<http://ex/0>", 200)];
+    let f1 = vec![mk_fact("<http://ex/1>", 200)];
+    let f2 = vec![mk_fact("<http://ex/2>", 200)];
+    cache.admit_id(0, f0, 2, 1 << 20, &ok).unwrap();
+    cache.admit_id(1, f1, 5, 1 << 20, &ok).unwrap();
+    cache.admit_id(2, f2, 9, 1 << 20, &ok).unwrap();
+    let cap_for_three = cache.used_bytes();
+
+    // Admit id 3 (next_use = 4) under `cap_for_three`: must evict specifically id 2 (step 9).
+    cache
+        .admit_id(
+            3,
+            vec![mk_fact("<http://ex/3>", 200)],
+            4,
+            cap_for_three,
+            &ok,
+        )
+        .unwrap();
+    assert!(
+        !cache.contains_id(2),
+        "furthest-future entry (step 9) must be evicted"
+    );
+    assert!(cache.contains_id(0) && cache.contains_id(1) && cache.contains_id(3));
+    assert_eq!(cache.stats.evictions, 1);
+
+    // Admit id 4 (next_use = 8): all cached entries are at steps {2, 4, 5} <= 8, so
+    // `reclaimable_after(8) == 0` skips immediately with ZERO additional evictions.
+    assert_eq!(cache.reclaimable_after(8), 0);
+    cache
+        .admit_id(
+            4,
+            vec![mk_fact("<http://ex/4>", 200)],
+            8,
+            cap_for_three,
+            &ok,
+        )
+        .unwrap();
+    assert!(!cache.contains_id(4));
+    assert_eq!(
+        cache.stats.evictions, 1,
+        "must not evict entries needed sooner than candidate"
+    );
+    assert_eq!(cache.stats.skipped_for_budget, 1);
+
+    // Zero-fact entry (id 5): retained across intermediate step, then retired on last use.
+    cache.admit_id(5, Vec::new(), 6, 1 << 20, &ok).unwrap();
+    assert!(cache.contains_id(5));
+    let payload_with_zero = cache.payload_bytes;
+    cache.advance_use_id(5, 6, Some(10));
+    assert!(
+        cache.contains_id(5),
+        "zero-fact entry must remain cached before last use"
+    );
+    cache.advance_use_id(5, 10, None);
+    assert!(
+        !cache.contains_id(5),
+        "zero-fact entry must retire on last use"
+    );
+    assert!(
+        cache.payload_bytes < payload_with_zero,
+        "retiring zero-fact entry must release its entry overhead"
+    );
+
+    // 2. Actual pool refusal while cache holds a nonzero grant: 8 MiB pool (2 granules),
+    //    cache occupies granule 1, hog takes granule 2, admitting a large entry that needs
+    //    granule 2 triggers a real `PoolGrant::charge` Err -> evicts further-future entry
+    //    or skips cleanly with `pool_refusals > 0` and zero leaked pool bytes on drop.
+    let pool = QueryPool::new(2 * GRANULE);
+    {
+        let grant = Arc::new(pool.empty_grant());
+        let mut pcache = SubjectFactCache::new(Some(grant.clone()), true);
+        pcache.step_bytes = StepBytesTree::new(10);
+        // Occupy ~2.5 MiB inside granule 1 (4 MiB) with a further-future entry (step 8).
+        pcache
+            .admit_id(
+                0,
+                vec![mk_fact("<http://ex/big0>", (5 << 19) as usize)],
+                8,
+                16 << 20,
+                &ok,
+            )
+            .unwrap();
+        assert_eq!(pool.granted(), GRANULE);
+        assert!(grant.used() > (2 << 20));
+
+        // Hog the remaining 4 MiB granule so the pool has zero free granules left.
+        let hog = pool.try_grant(GRANULE).expect("hog second granule");
+        assert_eq!(pool.granted(), 2 * GRANULE);
+
+        // Admit a ~2.5 MiB entry with sooner next_use (step 3): `grant.charge` fails
+        // on granule 2 -> real pool refusal -> evicts id 0 (step 8) -> fits inside granule 1!
+        pcache
+            .admit_id(
+                1,
+                vec![mk_fact("<http://ex/big1>", (5 << 19) as usize)],
+                3,
+                16 << 20,
+                &ok,
+            )
+            .unwrap();
+        assert!(
+            pcache.stats.pool_refusals > 0,
+            "expected actual pool refusal while cache held a nonzero grant: {:?}",
+            pcache.stats
+        );
+        assert!(
+            !pcache.contains_id(0),
+            "further-future entry must be evicted on pool refusal"
+        );
+        assert!(
+            pcache.contains_id(1),
+            "sooner entry must fit after evicting into granule 1"
+        );
+
+        // Now try admitting a ~2.5 MiB entry at step 7 (> step 3): `grant.charge` fails,
+        // cannot evict step 3, skips cleanly with another pool refusal.
+        let refusals_before = pcache.stats.pool_refusals;
+        pcache
+            .admit_id(
+                2,
+                vec![mk_fact("<http://ex/big2>", (5 << 19) as usize)],
+                7,
+                16 << 20,
+                &ok,
+            )
+            .unwrap();
+        assert!(pcache.stats.pool_refusals > refusals_before);
+        assert!(!pcache.contains_id(2));
+        assert!(pcache.contains_id(1));
+
+        drop(pcache);
+        drop(grant);
+        assert_eq!(pool.granted(), GRANULE);
+        drop(hog);
+    }
+    assert_eq!(pool.granted(), 0);
+}
+
+/// R1-2 mixed hit/miss review-policy test: mandatory `Evidence::read` takes priority at
+/// the actual charge boundary, evicting retained cache entries (including current-community
+/// hits, which are cleanly reread uncached) so `cache_bytes + evidence_bytes <= Run.limits.bytes`
+/// holds strictly at every charge point.
+#[test]
+fn prepare_review_policy_mixed_hit_miss_evicts_cache_at_evidence_charge_boundary() {
+    use oxrdf::{Literal, NamedNode, Triple};
+    use sparkles::access::GraphAccess;
+    use sparkles::evidence::{
+        self, ClaimInput, ClaimKind, ConflictMode, DecisionInput, Disposition, EvidenceInput,
+        Polarity, Policy, ProposeOptions, RecordKey, RecordRef, RecordVersion, ReviewOptions,
+        Settings, Sha256Digest, SourceContent, SourceRevisionInput,
+    };
+    use sparkles::task::Control;
+
+    const SOURCES: &str = "urn:ev:sources";
+    const CLAIMS: &str = "urn:ev:claims";
+    const DECISIONS: &str = "urn:ev:decisions";
+    const SUPPORTS: &str = "urn:ev:supports";
+    const ACCEPTED: &str = "urn:ev:accepted";
+
+    let iri = |s: &str| NamedNode::new(s).unwrap();
+    let ex = |local: &str| iri(&format!("http://ex/{local}"));
+    let sha = |t: &str| Sha256Digest::of_bytes(t.as_bytes(), &Control::none()).unwrap();
+    let all = || Some(Arc::new(GraphAccess::all()));
+
+    let st = Arc::new(
+        crate::configure_builder(crate::state::AppStateBuilder::standalone(
+            Default::default(),
+            Duration::from_secs(30),
+        ))
+        .build_standalone(),
+    );
+    let ds = st.attach("ev", DbType::Mem, None).unwrap();
+    let prep = sparkles::access::Preparation::new(Control::none(), 64 << 20).unwrap();
+    ds.dataset
+        .store()
+        .activate_memory_configuration_history(&prep)
+        .unwrap();
+    drop(prep);
+
+    let ev_settings = Settings {
+        enabled: true,
+        source_records: vec![SOURCES.into()],
+        proposals: vec![CLAIMS.into()],
+        decisions: vec![DECISIONS.into()],
+        supports: vec![SUPPORTS.into()],
+        projections: vec![ACCEPTED.into()],
+        policies: [(
+            "main".into(),
+            Policy {
+                version: 1,
+                admitted_kinds: vec![ClaimKind::Reported],
+                required_scope: vec![],
+                conflicts: ConflictMode::AdmitLabelled,
+                boundary: vec![SOURCES.into(), CLAIMS.into()],
+                decisions: DECISIONS.into(),
+                supports: SUPPORTS.into(),
+                output: ACCEPTED.into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    evidence::configure(&ds.dataset, &ev_settings, &Control::none()).unwrap();
+
+    // Load leaf subjects (`h0`, `h1`) with sizable literal payloads in ORG so caching them
+    // takes several KiB, while folded miss `f0` will introduce accepted output-graph claims
+    // at the parent community.
+    let mut trig = format!("<{ORG}> {{\n");
+    for s in ["h0", "h1"] {
+        for j in 0..8 {
+            trig.push_str(&format!(
+                "<http://ex/{s}> <http://ex/note> \"{s}-payload-{j}-{}\" .\n",
+                "v".repeat(120)
+            ));
+        }
+    }
+    trig.push_str("<http://ex/h0> <http://ex/knows> <http://ex/h1> .\n");
+    trig.push_str("<http://ex/h0> <http://ex/toFolded> <http://ex/f0> .\n");
+    trig.push_str("}\n");
+    ds.store
+        .load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+
+    // Propose & accept multiple claims for folded subject `f0` in ACCEPTED (only seen at
+    // parent community, which is a mixed hit/miss community with hits `h0, h1` and miss `f0`!).
+    for idx in 0..5 {
+        let rk = |k: &str| RecordKey::new(k).unwrap();
+        let tag = format!("folded-src-{idx}");
+        let input = EvidenceInput {
+            revisions: vec![SourceRevisionInput {
+                version: RecordVersion::V1,
+                key: rk("rev"),
+                source: iri(&format!("urn:source:{tag}")),
+                source_key: rk(&tag),
+                upstream_version: None,
+                content: SourceContent::MetadataOnly { digest: sha(&tag) },
+                metadata: Default::default(),
+                times: Default::default(),
+                lineage: Default::default(),
+                was_revision_of: None,
+            }],
+            claims: vec![ClaimInput {
+                version: RecordVersion::V1,
+                key: rk("claim"),
+                occurrence_key: rk(&format!("c{idx}")),
+                revision: RecordRef::Local(rk("rev")),
+                proposition: Triple::new(
+                    ex("f0"),
+                    ex(&format!("evProp{idx}")),
+                    Literal::new_simple_literal(format!("accepted-claim-{idx}")),
+                ),
+                kind: ClaimKind::Reported,
+                polarity: Polarity::Positive,
+                attributed_author: iri("urn:publisher"),
+                scope: Default::default(),
+                confidence: Default::default(),
+                validity: None,
+            }],
+            ..Default::default()
+        };
+        let mut po = ProposeOptions::new(iri("urn:principal:importer"));
+        po.proposal_graph = Some(iri(CLAIMS));
+        let proposed = evidence::propose(
+            None,
+            &ds.dataset,
+            &ds.dataset,
+            &input,
+            &po,
+            &mut |_, _| all(),
+            &Control::none(),
+        )
+        .unwrap();
+        let rec = proposed.records.iter().find(|r| r.key == "claim").unwrap();
+        let mut ro = ReviewOptions::new(iri("urn:principal:reviewer"));
+        ro.if_head = Some(ds.store.head_commit().seq);
+        evidence::review(
+            None,
+            &ds.dataset,
+            &ds.dataset,
+            "main",
+            1,
+            &[DecisionInput {
+                key: format!("d{idx}"),
+                target: rec.iri.clone(),
+                target_digest: rec.digest,
+                disposition: Disposition::Accepted,
+                supersedes: None,
+            }],
+            &ro,
+            &mut |_, _| all(),
+            &Control::none(),
+        )
+        .unwrap();
+    }
+
+    // 2-level hierarchy:
+    //   0 (depth 0, parent): children [1], members [f0 (folded miss), h0 (hit), h1 (hit)]
+    //   1 (depth 1, leaf): members [h0, h1]
+    let template = vec![
+        Node {
+            iri: "urn:c:parent".into(),
+            depth: 0,
+            parent: None,
+            children: vec![1],
+            members: vec![
+                "<http://ex/f0>".into(),
+                "<http://ex/h0>".into(),
+                "<http://ex/h1>".into(),
+            ],
+            inherited: None,
+            fact_count: 0,
+            facts: Vec::new(),
+            digests: Vec::new(),
+        },
+        Node {
+            iri: "urn:c:leaf".into(),
+            depth: 1,
+            parent: Some(0),
+            children: Vec::new(),
+            members: vec!["<http://ex/h0>".into(), "<http://ex/h1>".into()],
+            inherited: None,
+            fact_count: 0,
+            facts: Vec::new(),
+            digests: Vec::new(),
+        },
+    ];
+
+    let s = settings(json!({
+        "projection": { "graphs": [ORG] },
+        "reviewPolicy": "main",
+        "maxFactsPerCommunity": 20
+    }));
+    let opts = QueryOptions::default();
+    let graphs = vec![format!("<{ORG}>"), format!("<{ACCEPTED}>")];
+
+    // Measure exact mandatory evidence bytes and unconstrained leaf cache bytes first.
+    let mut ev_ref = Evidence::admit(
+        &ds,
+        Some("main"),
+        None,
+        Default::default(),
+        Limits::default(),
+        &opts,
+    )
+    .unwrap();
+    let view_ref = BuildView::Source {
+        source: ev_ref.as_ref().unwrap().read_source(),
+        commit: ev_ref.as_ref().unwrap().commit(),
+    };
+    let mut uncached_nodes = template.clone();
+    let run_unbounded = Run {
+        st: &st,
+        ds: ds.clone(),
+        settings: s.clone(),
+        mode: Mode::Build,
+        confirmed: true,
+        task: None,
+        task_id: "ev-ref".into(),
+        cancel: Default::default(),
+        limits: Limits::default(),
+    };
+    run_unbounded
+        .populate_community_facts_uncached_reference(
+            &view_ref,
+            &opts,
+            &graphs,
+            Some(ACCEPTED),
+            &mut ev_ref,
+            &mut uncached_nodes,
+            None,
+        )
+        .unwrap();
+    let mandatory_ev_bytes = ev_ref.as_ref().unwrap().spent_bytes();
+
+    // Measure full leaf cache peak (so we can pick a tight limit strictly between
+    // `max(mandatory_ev_bytes, leaf_cache_bytes)` and `mandatory_ev_bytes + leaf_cache_bytes`).
+    let mut ev_full = Evidence::admit(
+        &ds,
+        Some("main"),
+        None,
+        Default::default(),
+        Limits::default(),
+        &opts,
+    )
+    .unwrap();
+    let view_full = BuildView::Source {
+        source: ev_full.as_ref().unwrap().read_source(),
+        commit: ev_full.as_ref().unwrap().commit(),
+    };
+    let mut full_nodes = template.clone();
+    let mut full_stats = SubjectFactStats::default();
+    run_unbounded
+        .populate_community_facts(
+            &view_full,
+            &opts,
+            &graphs,
+            Some(ACCEPTED),
+            &mut ev_full,
+            &mut full_nodes,
+            None,
+            Some(&mut full_stats),
+        )
+        .unwrap();
+    assert!(full_stats.peak_cache_bytes > 0);
+    assert!(mandatory_ev_bytes > 0);
+
+    // Choose a tight `limits.bytes` that fits BOTH the leaf cache AND mandatory evidence
+    // individually, but is STRICTLY LESS than `leaf_cache + mandatory_ev_bytes`, forcing
+    // `Evidence::read_with_reclaim` to evict current-community cache hits (`h0`/`h1`) and
+    // reread them uncached!
+    let tight_limit = mandatory_ev_bytes.max(full_stats.peak_cache_bytes) + 256;
+    assert!(
+        tight_limit < mandatory_ev_bytes + full_stats.peak_cache_bytes,
+        "test setup must force contention between leaf cache ({}) and evidence ({})",
+        full_stats.peak_cache_bytes,
+        mandatory_ev_bytes
+    );
+    let tight_limits = Limits {
+        bytes: tight_limit,
+        ..Limits::default()
+    };
+    let mut ev_tight = Evidence::admit(
+        &ds,
+        Some("main"),
+        None,
+        Default::default(),
+        tight_limits,
+        &opts,
+    )
+    .unwrap();
+    let view_tight = BuildView::Source {
+        source: ev_tight.as_ref().unwrap().read_source(),
+        commit: ev_tight.as_ref().unwrap().commit(),
+    };
+    let mut tight_nodes = template;
+    let mut tight_stats = SubjectFactStats::default();
+    let run_tight = Run {
+        st: &st,
+        ds: ds.clone(),
+        settings: s,
+        mode: Mode::Build,
+        confirmed: true,
+        task: None,
+        task_id: "ev-tight".into(),
+        cancel: Default::default(),
+        limits: tight_limits,
+    };
+    run_tight
+        .populate_community_facts(
+            &view_tight,
+            &opts,
+            &graphs,
+            Some(ACCEPTED),
+            &mut ev_tight,
+            &mut tight_nodes,
+            None,
+            Some(&mut tight_stats),
+        )
+        .unwrap();
+
+    let snap = |nodes: &[Node]| -> Vec<NodeSnapshot> {
+        nodes
+            .iter()
+            .map(|n| NodeSnapshot {
+                depth: n.depth,
+                parent: n.parent,
+                children: n.children.clone(),
+                members: n.members.clone(),
+                fact_count: n.fact_count,
+                facts: n.facts.clone(),
+                digests: n.digests.clone(),
+            })
+            .collect()
+    };
+    assert_eq!(
+        snap(&tight_nodes),
+        snap(&uncached_nodes),
+        "evicted current-community hits must be reread uncached to preserve exact output"
+    );
+    assert!(
+        tight_stats.peak_combined_bytes <= tight_limit,
+        "combined evidence + cache bytes ({}) must never exceed Run.limits.bytes ({tight_limit})",
+        tight_stats.peak_combined_bytes
+    );
+    assert!(
+        tight_stats.evictions > 0,
+        "expected mandatory evidence charge boundary to evict cached hits: {tight_stats:?}"
+    );
+    assert_eq!(ev_tight.as_ref().unwrap().spent_bytes(), mandatory_ev_bytes);
+}
+
+/// R1-3 >400-member chunk-boundary differential test: when a parent community spans two
+/// original 400-member chunks and each chunk has an expensive cache miss, preserving
+/// original chunk boundaries keeps each SPARQL query within `max_rows`, whereas compacting
+/// misses across chunks into one query would fail with `BudgetExceeded(Rows)`.
+#[test]
+fn prepare_preserves_400_member_chunk_boundaries_under_row_budget() {
+    let st = Arc::new(
+        crate::configure_builder(crate::state::AppStateBuilder::standalone(
+            Default::default(),
+            Duration::from_secs(30),
+        ))
+        .build_standalone(),
+    );
+    let ds = st.attach("org", DbType::Mem, None).unwrap();
+
+    // 420 members (`m000..m419`):
+    //   - original chunk 0 (`m000..m399`): folded miss `m000` has 500 facts
+    //   - original chunk 1 (`m400..m419`): folded miss `m405` has 500 facts
+    //   - all other 418 members are leaf members with 0 facts (cached after leaves run)
+    // Measure exact `rows_produced` for a full original 400-member chunk vs compacting
+    // `m000` + `m405` across chunks into one query, then set `max_rows_produced` strictly
+    // between them so both uncached and chunk-preserving reused paths succeed while
+    // cross-chunk compaction fails with `RowsProduced`.
+    let mut trig = format!("<{ORG}> {{\n");
+    for j in 0..500 {
+        trig.push_str(&format!(
+            "<http://ex/m000> <http://ex/note> \"c0-{j:03}\" .\n"
+        ));
+        trig.push_str(&format!(
+            "<http://ex/m405> <http://ex/note> \"c1-{j:03}\" .\n"
+        ));
+    }
+    trig.push_str("}\n");
+    ds.store
+        .load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+
+    let all_members: Vec<String> = (0..420).map(|i| format!("<http://ex/m{i:03}>")).collect();
+    let leaf0_members: Vec<String> = (1..210).map(|i| format!("<http://ex/m{i:03}>")).collect();
+    let leaf1_members: Vec<String> = (210..420)
+        .filter(|&i| i != 405)
+        .map(|i| format!("<http://ex/m{i:03}>"))
+        .collect();
+    let template = vec![
+        Node {
+            iri: "urn:c:root".into(),
+            depth: 0,
+            parent: None,
+            children: vec![1, 2],
+            members: all_members.clone(),
+            inherited: None,
+            fact_count: 0,
+            facts: Vec::new(),
+            digests: Vec::new(),
+        },
+        Node {
+            iri: "urn:c:l0".into(),
+            depth: 1,
+            parent: Some(0),
+            children: Vec::new(),
+            members: leaf0_members,
+            inherited: None,
+            fact_count: 0,
+            facts: Vec::new(),
+            digests: Vec::new(),
+        },
+        Node {
+            iri: "urn:c:l1".into(),
+            depth: 1,
+            parent: Some(0),
+            children: Vec::new(),
+            members: leaf1_members,
+            inherited: None,
+            fact_count: 0,
+            facts: Vec::new(),
+            digests: Vec::new(),
+        },
+    ];
+
+    let s = settings(json!({
+        "projection": { "graphs": [ORG] },
+        "maxFactsPerCommunity": 40
+    }));
+    let run_ctx = Run {
+        st: &st,
+        ds: ds.clone(),
+        settings: s,
+        mode: Mode::Build,
+        confirmed: true,
+        task: None,
+        task_id: "chunk-boundary".into(),
+        cancel: Default::default(),
+        limits: Limits::default(),
+    };
+    let view = BuildView::Snapshot(ds.store.snapshot());
+    let graphs = vec![format!("<{ORG}>")];
+
+    let measure_work = |members: &[String]| -> u64 {
+        let work = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let probe_opts = QueryOptions {
+            work: Some(work.clone()),
+            ..Default::default()
+        };
+        run_ctx
+            .facts_of(&view, &probe_opts, &graphs, members, None)
+            .unwrap();
+        work.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let chunk0_work = measure_work(&all_members[..CHUNK]);
+    let chunk1_work = measure_work(&all_members[CHUNK..]);
+    let single_chunk_max = chunk0_work.max(chunk1_work);
+    let compacted_work = measure_work(&["<http://ex/m000>".into(), "<http://ex/m405>".into()]);
+    assert!(
+        compacted_work > single_chunk_max,
+        "compacting misses across chunks ({compacted_work}) must exceed single-chunk work ({single_chunk_max})"
+    );
+    let row_budget = single_chunk_max + (compacted_work - single_chunk_max) / 2;
+    let opts = QueryOptions {
+        max_rows_produced: Some(row_budget),
+        ..Default::default()
+    };
+
+    // Confirm compacting `m000` and `m405` across original chunks into one query fails
+    // `max_rows_produced` (proving chunk-boundary preservation is load-bearing here).
+    let compacted_err = run_ctx
+        .facts_of(
+            &view,
+            &opts,
+            &graphs,
+            &["<http://ex/m000>".into(), "<http://ex/m405>".into()],
+            None,
+        )
+        .expect_err("compacting misses from separate chunks must exceed max_rows_produced");
+    assert!(
+        matches!(compacted_err, RunError::Failed(ref m) if m.contains("rows")),
+        "unexpected error: {compacted_err:?}"
+    );
+
+    let mut uncached_nodes = template.clone();
+    let mut uncached_stats = SubjectFactStats::default();
+    run_ctx
+        .populate_community_facts_uncached_reference(
+            &view,
+            &opts,
+            &graphs,
+            None,
+            &mut None,
+            &mut uncached_nodes,
+            Some(&mut uncached_stats),
+        )
+        .unwrap();
+
+    let mut reused_nodes = template;
+    let mut reused_stats = SubjectFactStats::default();
+    run_ctx
+        .populate_community_facts(
+            &view,
+            &opts,
+            &graphs,
+            None,
+            &mut None,
+            &mut reused_nodes,
+            None,
+            Some(&mut reused_stats),
+        )
+        .unwrap();
+
+    let snap = |nodes: &[Node]| -> Vec<NodeSnapshot> {
+        nodes
+            .iter()
+            .map(|n| NodeSnapshot {
+                depth: n.depth,
+                parent: n.parent,
+                children: n.children.clone(),
+                members: n.members.clone(),
+                fact_count: n.fact_count,
+                facts: n.facts.clone(),
+                digests: n.digests.clone(),
+            })
+            .collect()
+    };
+    assert_eq!(snap(&reused_nodes), snap(&uncached_nodes));
+    // 2 leaves (1 chunk each) + root (2 separate 1-miss chunks for m000 and m405) = 4 chunks.
+    assert_eq!(reused_stats.query_chunks, 4, "{reused_stats:?}");
+    assert_eq!(reused_stats.subject_reads, 420, "{reused_stats:?}");
+    assert_eq!(reused_stats.cache_hits, 418, "{reused_stats:?}");
+    assert_eq!(uncached_stats.subject_reads, 838, "{uncached_stats:?}");
+}
+
+/// R1-4 mid-phase cancellation test with a live `QueryPool` grant: cancelling right after
+/// the first community populates the cache returns `RunError::Cancelled` and releases 100%
+/// of the `PoolGrant`.
+#[test]
+fn prepare_cancellation_mid_phase_releases_pool_grant() {
+    const EXTRA: &str = "urn:g:extra";
+    const UNPROJECTED: &str = "urn:g:background";
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = Arc::new(
+        crate::state::AppState::with_memory(
+            dir.path(),
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+            Some(16 << 20),
+        )
+        .unwrap(),
+    );
+    let pool = st.catalog.pool().expect("query pool configured").clone();
+    let ds = st.attach("org", DbType::Mem, None).unwrap();
+    ds.store
+        .load(&[Source::from_bytes(
+            multilevel_reifier_trig(EXTRA, UNPROJECTED).into_bytes(),
+            RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_cb = cancel.clone();
+    let pool_cb = pool.clone();
+    let observed_nonzero_grant = Arc::new(AtomicBool::new(false));
+    let observed_cb = observed_nonzero_grant.clone();
+    let _guard = set_build_hook(move |point, name| {
+        if point == BuildHookPoint::PrepareAfterCommunity && name == "org" {
+            if pool_cb.granted() > 0 {
+                observed_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            cancel_cb.store(true, std::sync::atomic::Ordering::Release);
+        }
+    });
+
+    let s = settings(json!({
+        "projection": { "graphs": [ORG, EXTRA] },
+        "levels": 3,
+        "resolution": 0.5,
+        "minCommunitySize": 2,
+        "maxFactsPerCommunity": 6
+    }));
+    let run_ctx = Run {
+        st: &st,
+        ds,
+        settings: s,
+        mode: Mode::Build,
+        confirmed: true,
+        task: None,
+        task_id: "cancel-mid-phase".into(),
+        cancel,
+        limits: Limits::default(),
+    };
+
+    let err = run_ctx
+        .prepare_with_cache(&Principal::local(), &BuildState::default(), None, None)
+        .err()
+        .expect("mid-phase cancellation must return Err(RunError::Cancelled)");
+    assert!(
+        matches!(err, RunError::Cancelled),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        observed_nonzero_grant.load(std::sync::atomic::Ordering::SeqCst),
+        "cache must hold a live nonzero pool grant before cancellation"
+    );
+    assert_eq!(
+        pool.granted(),
+        0,
+        "mid-phase cancellation must drop containers and release 100% of the pool grant"
+    );
+}
