@@ -307,8 +307,19 @@ impl<'a> Engine<'a> {
                         let next_map_bytes = hash_bytes_for_len::<(Id, Arc<FxHashSet<Id>>)>(
                             cached_classes.len() + 1,
                         );
-                        let map_delta = next_map_bytes.saturating_sub(cached_map_bytes);
-                        if remaining_class_bytes >= ARC_SET_ALLOC_BYTES.saturating_add(map_delta)
+                        // When hashbrown grows `cached_classes`, the new bucket buffer
+                        // (`next_map_bytes`) overlaps with the old buffer (`cached_map_bytes`,
+                        // already deducted from `remaining_class_bytes`) until `insert` frees
+                        // the old buffer. Require headroom for the full replacement buffer
+                        // during growth, then retain only the steady-state delta afterwards.
+                        let map_peak_needed = if next_map_bytes > cached_map_bytes {
+                            next_map_bytes
+                        } else {
+                            0
+                        };
+                        let map_retained_delta = next_map_bytes.saturating_sub(cached_map_bytes);
+                        if remaining_class_bytes
+                            >= ARC_SET_ALLOC_BYTES.saturating_add(map_peak_needed)
                             && is_stored(self.data.rdf_type)
                         {
                             let mut est = 0u64;
@@ -323,7 +334,7 @@ impl<'a> Engine<'a> {
                                     );
                                     if est > max_est
                                         || class_set_retained_bytes(est as usize)
-                                            .saturating_add(map_delta)
+                                            .saturating_add(map_peak_needed)
                                             > remaining_class_bytes
                                     {
                                         fits = false;
@@ -333,17 +344,19 @@ impl<'a> Engine<'a> {
                             }
                             if fits {
                                 let instances = self.data.instances_checked(cid, check)?;
-                                let est_charge = class_set_retained_bytes(instances.len())
-                                    .saturating_add(map_delta);
-                                if est_charge <= remaining_class_bytes {
+                                let est_peak = class_set_retained_bytes(instances.len())
+                                    .saturating_add(map_peak_needed);
+                                if est_peak <= remaining_class_bytes {
                                     let set: Arc<FxHashSet<Id>> =
                                         Arc::new(instances.into_iter().collect());
-                                    let actual_charge = class_set_retained_bytes(set.capacity())
-                                        .saturating_add(map_delta);
-                                    if actual_charge <= remaining_class_bytes {
-                                        remaining_class_bytes -= actual_charge;
-                                        cached_map_bytes = next_map_bytes;
+                                    let actual_set_bytes = class_set_retained_bytes(set.capacity());
+                                    let actual_peak =
+                                        actual_set_bytes.saturating_add(map_peak_needed);
+                                    if actual_peak <= remaining_class_bytes {
                                         cached_classes.insert(cid, Arc::clone(&set));
+                                        remaining_class_bytes -=
+                                            actual_set_bytes + map_retained_delta;
+                                        cached_map_bytes = next_map_bytes;
                                         PreparedClass::Instances(set)
                                     } else {
                                         PreparedClass::Subclasses(subs)
@@ -1413,11 +1426,43 @@ mod tests {
             retained_sets + aux_map <= budget,
             "retained Arc+set bytes ({retained_sets}) + cached_classes map ({aux_map}) exceeded budget {budget}"
         );
-        // Accounting for ArcInner + hashbrown buckets + cached_classes map must reject well
-        // before the old 292-singleton bucket-only limit.
+        // Verify peak memory across every map-resize boundary (including old + new buffer
+        // overlap during hashbrown grow) stays strictly within budget.
+        let one_singleton_bytes = prepared_class_bytes(&prepared[..1]);
+        let mut peak_with_overlap = 0usize;
+        for n in 1..=materialized {
+            let prev_map = hash_bytes_for_len::<(Id, Arc<FxHashSet<Id>>)>(n - 1);
+            let next_map = hash_bytes_for_len::<(Id, Arc<FxHashSet<Id>>)>(n);
+            let map_peak = if next_map > prev_map {
+                prev_map + next_map
+            } else {
+                next_map
+            };
+            let live_peak = n * one_singleton_bytes + map_peak;
+            peak_with_overlap = peak_with_overlap.max(live_peak);
+            assert!(
+                live_peak <= budget,
+                "insertion {n} resize overlap peak ({live_peak}) exceeded budget {budget}"
+            );
+        }
+        // Confirm the next insertion past `materialized` would have exceeded the budget
+        // (e.g. the 128 -> 256 bucket resize boundary at insertion 113).
+        let next_n = materialized + 1;
+        let prev_map = hash_bytes_for_len::<(Id, Arc<FxHashSet<Id>>)>(materialized);
+        let next_map = hash_bytes_for_len::<(Id, Arc<FxHashSet<Id>>)>(next_n);
+        let next_peak = next_n * one_singleton_bytes
+            + if next_map > prev_map {
+                prev_map + next_map
+            } else {
+                next_map
+            };
         assert!(
-            materialized > 0 && materialized < 200,
-            "expected bounded singleton materialization, got {materialized}"
+            next_peak > budget,
+            "expected insertion {next_n} peak ({next_peak}) to exceed budget {budget}"
+        );
+        assert!(
+            materialized > 0 && materialized <= 112,
+            "expected resize-bounded singleton materialization (<= 112), got {materialized}"
         );
 
         let report = crate::validate(&snap, &shapes, &opts).unwrap();

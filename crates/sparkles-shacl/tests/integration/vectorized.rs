@@ -1289,28 +1289,44 @@ fn deep_property_chain_discovery_is_iterative_and_polled_on_bounded_stack() {
     handle.join().unwrap();
 }
 
-fn bounded_memory_parent(
-    limit: u64,
-) -> (
-    sparkles_budget::ParentHandle,
-    Arc<std::sync::atomic::AtomicU64>,
-    Arc<std::sync::atomic::AtomicU64>,
-) {
+struct ParentMetrics {
+    live: Arc<std::sync::atomic::AtomicU64>,
+    peak: Arc<std::sync::atomic::AtomicU64>,
+    refusals: Arc<std::sync::atomic::AtomicU64>,
+    live_at_first_reserve_after_last_refusal: Arc<std::sync::atomic::AtomicU64>,
+    post_last_refusal_zero_starts: Arc<std::sync::atomic::AtomicU64>,
+}
+
+fn bounded_memory_parent(limit: u64) -> (sparkles_budget::ParentHandle, ParentMetrics) {
     use std::sync::atomic::{AtomicU64, Ordering};
     let live = Arc::new(AtomicU64::new(0));
     let peak = Arc::new(AtomicU64::new(0));
+    let refusals = Arc::new(AtomicU64::new(0));
+    let live_at_first_reserve_after_last_refusal = Arc::new(AtomicU64::new(u64::MAX));
+    let post_last_refusal_zero_starts = Arc::new(AtomicU64::new(0));
+
     let live_r = Arc::clone(&live);
     let peak_r = Arc::clone(&peak);
+    let refusals_r = Arc::clone(&refusals);
+    let first_after_last_r = Arc::clone(&live_at_first_reserve_after_last_refusal);
+    let zero_starts_r = Arc::clone(&post_last_refusal_zero_starts);
     let live_f = Arc::clone(&live);
+
     let domain = sparkles_budget::MemoryDomain::new();
     let handle = domain.parent(
         move |bytes| {
+            let had_refusal = refusals_r.load(Ordering::Relaxed) > 0;
             let mut cur = live_r.load(Ordering::Relaxed);
             loop {
                 let next = cur
                     .checked_add(bytes)
                     .ok_or(sparkles_budget::ParentRefused::Overflow)?;
                 if next > limit {
+                    refusals_r.fetch_add(1, Ordering::Relaxed);
+                    // Reset post-refusal trackers so speculative chunk-refill fallbacks
+                    // inside the same failing query don't mask the final fatal refusal.
+                    first_after_last_r.store(u64::MAX, Ordering::Relaxed);
+                    zero_starts_r.store(0, Ordering::Relaxed);
                     return Err(sparkles_budget::ParentRefused::Limit {
                         limit,
                         requested: bytes,
@@ -1320,6 +1336,17 @@ fn bounded_memory_parent(
                 match live_r.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
                 {
                     Ok(_) => {
+                        if had_refusal {
+                            let _ = first_after_last_r.compare_exchange(
+                                u64::MAX,
+                                cur,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            );
+                            if cur == 0 && bytes > 0 {
+                                zero_starts_r.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         peak_r.fetch_max(next, Ordering::Relaxed);
                         return Ok(());
                     }
@@ -1331,7 +1358,16 @@ fn bounded_memory_parent(
             live_f.fetch_sub(bytes, Ordering::Relaxed);
         },
     );
-    (handle, live, peak)
+    (
+        handle,
+        ParentMetrics {
+            live,
+            peak,
+            refusals,
+            live_at_first_reserve_after_last_refusal,
+            post_last_refusal_zero_starts,
+        },
+    )
 }
 
 #[test]
@@ -1382,17 +1418,17 @@ fn scalar_memory_retries_release_batch_parent_reservations_for_ask_and_later_sel
         )
         .unwrap();
 
-        let (scalar_parent, scalar_live, scalar_peak) = bounded_memory_parent(u64::MAX);
+        let (scalar_parent, scalar_m) = bounded_memory_parent(u64::MAX);
         let scalar_opts = ValidateOptions {
             parallel: false,
             query_memory_parent: Some(scalar_parent),
             ..Default::default()
         };
         let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &scalar_opts);
-        assert_eq!(scalar_live.load(Ordering::Relaxed), 0);
-        let s_peak = scalar_peak.load(Ordering::Relaxed);
+        assert_eq!(scalar_m.live.load(Ordering::Relaxed), 0);
+        let s_peak = scalar_m.peak.load(Ordering::Relaxed);
 
-        let (batch_parent, batch_live, batch_peak) = bounded_memory_parent(u64::MAX);
+        let (batch_parent, batch_m) = bounded_memory_parent(u64::MAX);
         let _ = validate(
             &snap,
             &shapes,
@@ -1403,8 +1439,8 @@ fn scalar_memory_retries_release_batch_parent_reservations_for_ask_and_later_sel
             },
         )
         .unwrap();
-        assert_eq!(batch_live.load(Ordering::Relaxed), 0);
-        let b_peak = batch_peak.load(Ordering::Relaxed);
+        assert_eq!(batch_m.live.load(Ordering::Relaxed), 0);
+        let b_peak = batch_m.peak.load(Ordering::Relaxed);
         assert!(
             b_peak > s_peak.saturating_mul(2),
             "expected batched ASK peak ({b_peak}) > 2 * scalar peak ({s_peak})"
@@ -1414,7 +1450,7 @@ fn scalar_memory_retries_release_batch_parent_reservations_for_ask_and_later_sel
         // failed batch context's parent reservation live during retry would refuse admission.
         let tight_limit = s_peak + (s_peak / 4).max(4096);
         assert!(tight_limit < b_peak);
-        let (tight_parent, tight_live, tight_peak) = bounded_memory_parent(tight_limit);
+        let (tight_parent, tight_m) = bounded_memory_parent(tight_limit);
         let actual = validate(
             &snap,
             &shapes,
@@ -1425,28 +1461,46 @@ fn scalar_memory_retries_release_batch_parent_reservations_for_ask_and_later_sel
             },
         )
         .expect("ASK scalar retry must succeed after releasing failed batch reservations");
-        assert_eq!(tight_live.load(Ordering::Relaxed), 0);
-        assert!(tight_peak.load(Ordering::Relaxed) <= tight_limit);
+        assert_eq!(tight_m.live.load(Ordering::Relaxed), 0);
+        assert!(tight_m.peak.load(Ordering::Relaxed) <= tight_limit);
+        // The batch path hit parent refusal, released 100% of its parent reservations
+        // (live == 0) before the first scalar preparation started, and all 110 focuses
+        // then ran in scalar mode with zero subsequent refusals.
+        assert!(tight_m.refusals.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            tight_m
+                .live_at_first_reserve_after_last_refusal
+                .load(Ordering::Relaxed),
+            0,
+            "failed ASK batch must release all parent reservations before scalar retry starts"
+        );
+        assert_eq!(
+            tight_m
+                .post_last_refusal_zero_starts
+                .load(Ordering::Relaxed),
+            110,
+            "expected all 110 focuses to execute as scalar retries after batch release"
+        );
         assert_eq!(normalize(&actual), normalize(&oracle));
     }
 
     // 2. Later-chunk SELECT retry under a tight query_memory_parent:
-    //    With query_memory = 256 KiB, chunk_size = 256. Chunk 0 (256 focuses, 1 row each)
-    //    succeeds and emits findings; chunk 1 (24 focuses, 600 rows each = 14,400 rows)
+    //    With query_memory = 512 KiB, chunk_size = 512. Chunk 0 (512 focuses, 1 row each)
+    //    succeeds and emits findings; chunk 1 (32 focuses, 500 rows each = 16,000 rows)
     //    exceeds the tight parent allowance in batched mode, drops the batch context/plan,
     //    and retries chunk 1 in scalar mode while preserving all chunk-0 findings.
     {
         let store = Store::in_memory(StoreOptions::default());
         let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
         let mut focus_iris = Vec::new();
-        for i in 0..256 {
+        for i in 0..512 {
             focus_iris.push(format!("http://ex.org/a{i:03}"));
-            writeln!(ttl, "ex:a{i:03} a ex:T ; ex:p \"c0_{i}\" .").unwrap();
+            writeln!(ttl, "ex:a{i:03} a ex:T , ex:Chunk0 ; ex:p \"c0_{i}\" .").unwrap();
         }
-        for i in 0..24 {
+        for i in 0..32 {
             focus_iris.push(format!("http://ex.org/z{i:03}"));
             writeln!(ttl, "ex:z{i:03} a ex:T .").unwrap();
-            for j in 0..600 {
+            for j in 0..500 {
                 writeln!(ttl, "ex:z{i:03} ex:p \"c1_{i}_{j}\" .").unwrap();
             }
         }
@@ -1472,53 +1526,114 @@ fn scalar_memory_retries_release_batch_parent_reservations_for_ask_and_later_sel
         )
         .unwrap();
 
-        let (scalar_parent, scalar_live, scalar_peak) = bounded_memory_parent(u64::MAX);
+        let chunk0_only_shapes = Shapes::parse(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .
+             @prefix ex: <http://ex.org/> .
+             ex:S0 a sh:NodeShape ;
+                 sh:targetClass ex:Chunk0 ;
+                 sh:sparql [
+                     sh:select 'PREFIX ex: <http://ex.org/> SELECT $this ?value WHERE { $this ex:p ?value }' ;
+                 ] .",
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+
+        let query_mem = Some(512 * 1024);
+
+        let (scalar_parent, scalar_m) = bounded_memory_parent(u64::MAX);
         let scalar_opts = ValidateOptions {
             parallel: false,
-            query_memory: Some(256 * 1024),
+            query_memory: query_mem,
             query_memory_parent: Some(scalar_parent),
             ..Default::default()
         };
         let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &scalar_opts);
-        assert_eq!(scalar_live.load(Ordering::Relaxed), 0);
-        let s_peak = scalar_peak.load(Ordering::Relaxed);
+        assert_eq!(scalar_m.live.load(Ordering::Relaxed), 0);
+        let s_peak = scalar_m.peak.load(Ordering::Relaxed);
 
-        let (batch_parent, batch_live, batch_peak) = bounded_memory_parent(u64::MAX);
+        let (c0_parent, c0_m) = bounded_memory_parent(u64::MAX);
+        let c0_rep = validate(
+            &snap,
+            &chunk0_only_shapes,
+            &ValidateOptions {
+                parallel: false,
+                query_memory: query_mem,
+                query_memory_parent: Some(c0_parent),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(c0_rep.results.len(), 512);
+        let c0_peak = c0_m.peak.load(Ordering::Relaxed);
+
+        let (batch_parent, batch_m) = bounded_memory_parent(u64::MAX);
         let _ = validate(
             &snap,
             &shapes,
             &ValidateOptions {
                 parallel: false,
-                query_memory: Some(256 * 1024),
+                query_memory: query_mem,
                 query_memory_parent: Some(batch_parent),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(batch_live.load(Ordering::Relaxed), 0);
-        let b_peak = batch_peak.load(Ordering::Relaxed);
+        assert_eq!(batch_m.live.load(Ordering::Relaxed), 0);
+        let b_peak = batch_m.peak.load(Ordering::Relaxed);
         assert!(
-            b_peak > s_peak.saturating_mul(2),
-            "expected batched chunk-1 SELECT peak ({b_peak}) > 2 * scalar peak ({s_peak})"
+            b_peak > s_peak.max(c0_peak) + 64 * 1024,
+            "expected batched chunk-1 SELECT peak ({b_peak}) well above max(scalar={s_peak}, chunk0={c0_peak})"
         );
 
-        let tight_limit = s_peak + (s_peak / 4).max(8192);
-        assert!(tight_limit < b_peak);
-        let (tight_parent, tight_live, tight_peak) = bounded_memory_parent(tight_limit);
+        let tight_limit = s_peak.max(c0_peak) + 8192;
+        assert!(
+            c0_peak <= tight_limit && tight_limit < b_peak,
+            "c0_peak={c0_peak}, s_peak={s_peak}, tight_limit={tight_limit}, b_peak={b_peak}"
+        );
+        let (tight_parent, tight_m) = bounded_memory_parent(tight_limit);
         let actual = validate(
             &snap,
             &shapes,
             &ValidateOptions {
                 parallel: false,
-                query_memory: Some(256 * 1024),
+                query_memory: query_mem,
                 query_memory_parent: Some(tight_parent),
                 ..Default::default()
             },
         )
-        .expect("later-chunk SELECT retry must release batch reservations and preserve chunk-0 findings");
-        assert_eq!(tight_live.load(Ordering::Relaxed), 0);
-        assert!(tight_peak.load(Ordering::Relaxed) <= tight_limit);
-        assert_eq!(actual.results.len(), 256 + 24 * 600);
+        .expect(
+            "later-chunk SELECT retry must release batch reservations and preserve chunk-0 findings",
+        );
+        assert_eq!(tight_m.live.load(Ordering::Relaxed), 0);
+        assert!(tight_m.peak.load(Ordering::Relaxed) <= tight_limit);
+        // Chunk 1 hit parent refusal after chunk 0 succeeded, the batch context released
+        // 100% of its parent reservations (live == 0) before the first scalar retry began,
+        // and ONLY chunk 1's 32 focuses ran in scalar mode (not all 544) with zero further
+        // refusals.
+        assert!(tight_m.refusals.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            tight_m
+                .live_at_first_reserve_after_last_refusal
+                .load(Ordering::Relaxed),
+            0,
+            "failed chunk-1 SELECT batch must release all parent reservations before scalar retry starts"
+        );
+        assert_eq!(
+            tight_m
+                .post_last_refusal_zero_starts
+                .load(Ordering::Relaxed),
+            32,
+            "expected chunk 0 to complete in batched mode and only the 32 chunk-1 focuses to retry in scalar mode"
+        );
+        assert_eq!(actual.results.len(), 512 + 32 * 500);
+        // The first 512 emitted results must be chunk 0's preserved batched findings.
+        assert!(
+            actual.results[..512]
+                .iter()
+                .all(|r| r.focus_node.to_string().contains("/a")),
+            "first 512 findings must come from chunk 0 emitted before chunk-1 refusal"
+        );
         assert_eq!(normalize(&actual), normalize(&oracle));
     }
 }

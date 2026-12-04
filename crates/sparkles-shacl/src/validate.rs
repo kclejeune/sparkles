@@ -755,37 +755,48 @@ impl<'a> Engine<'a> {
 
     fn shape_has_batchable_sparql(&self, si: ShapeId) -> Result<bool> {
         let mut visited = FxHashSet::default();
-        let mut worklist = vec![si];
+        let mut stack: Vec<(ShapeId, usize)> = Vec::new();
         let mut steps = 0usize;
-        while let Some(cur) = worklist.pop() {
+
+        let try_push =
+            |s: ShapeId, visited: &mut FxHashSet<ShapeId>, stack: &mut Vec<(ShapeId, usize)>| {
+                if !visited.insert(s) {
+                    return;
+                }
+                let shape = &self.shapes.shapes[s];
+                if shape.deactivated
+                    || shape.deactivated_expr.is_some()
+                    || (shape.path.is_some()
+                        && (shape.values.is_some() || shape.default_value.is_some()))
+                {
+                    return;
+                }
+                stack.push((s, 0));
+            };
+
+        try_push(si, &mut visited, &mut stack);
+        while let Some((cur, next_idx)) = stack.last_mut() {
             if steps.is_multiple_of(256) {
+                #[cfg(test)]
+                control_tests::observe_discovery_poll(steps);
                 self.check_limits()?;
             }
             steps += 1;
-            if !visited.insert(cur) {
-                continue;
-            }
+
+            let cur = *cur;
             let shape = &self.shapes.shapes[cur];
-            if shape.deactivated
-                || shape.deactivated_expr.is_some()
-                || (shape.path.is_some()
-                    && (shape.values.is_some() || shape.default_value.is_some()))
-            {
+            if *next_idx >= shape.constraints.len() {
+                stack.pop();
                 continue;
             }
-            if shape
-                .constraints
-                .iter()
-                .any(|c| matches!(c, Constraint::Sparql(_) | Constraint::Component(_)))
-            {
-                return Ok(true);
-            }
-            if shape.path.is_none() {
-                for c in &shape.constraints {
-                    if let Constraint::Property(ps) = c {
-                        worklist.push(*ps);
-                    }
+            let c = &shape.constraints[*next_idx];
+            *next_idx += 1;
+            match c {
+                Constraint::Sparql(_) | Constraint::Component(_) => return Ok(true),
+                Constraint::Property(ps) if shape.path.is_none() => {
+                    try_push(*ps, &mut visited, &mut stack);
                 }
+                _ => {}
             }
         }
         Ok(false)
@@ -2823,5 +2834,116 @@ mod control_tests {
                 }
             }
         }
+    }
+
+    type DiscoveryPollHook = Option<Box<dyn FnMut(usize)>>;
+
+    thread_local! {
+        static DISCOVERY_POLL_HOOK: std::cell::RefCell<DiscoveryPollHook> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn observe_discovery_poll(steps: usize) {
+        DISCOVERY_POLL_HOOK.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f(steps);
+            }
+        });
+    }
+
+    struct DiscoveryHookGuard;
+    impl Drop for DiscoveryHookGuard {
+        fn drop(&mut self) {
+            DISCOVERY_POLL_HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn discovery_polls_cancellation_inside_wide_constraint_list_and_deduplicates_shared_children() {
+        use std::fmt::Write;
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+
+        // 1. Wide single shape (2,048 constraints): cancel starts false so data-graph
+        //    preparation finishes cleanly, then trips at step 512 inside discovery.
+        let mut wide_ttl = String::from(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             @prefix ex: <http://ex.org/> .\n\
+             ex:Wide a sh:NodeShape ; sh:targetNode ex:x, ex:y ;\n",
+        );
+        for i in 0..2048 {
+            writeln!(wide_ttl, "  sh:minLength {i} ;").unwrap();
+        }
+        wide_ttl.push_str(".\n");
+        let wide_shapes = Shapes::parse(&wide_ttl, RdfFormat::Turtle, None).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let last_step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c_hook = Arc::clone(&cancel);
+        let s_hook = Arc::clone(&last_step);
+        let _guard = DiscoveryHookGuard;
+        DISCOVERY_POLL_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |steps| {
+                s_hook.store(steps, AtomicOrdering::Relaxed);
+                if steps >= 512 {
+                    c_hook.store(true, AtomicOrdering::Relaxed);
+                }
+            }));
+        });
+        let err = validate(
+            &snap,
+            &wide_shapes,
+            &ValidateOptions {
+                parallel: false,
+                cancel: Some(cancel),
+                ..Default::default()
+            },
+        )
+        .expect_err("cancellation triggered inside wide discovery must return Cancelled");
+        assert!(
+            matches!(
+                err.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::Cancelled)
+            ),
+            "expected Cancelled, got {err:#}"
+        );
+        assert_eq!(last_step.load(AtomicOrdering::Relaxed), 512);
+        drop(_guard);
+
+        // 2. Shared-children chain DAG: 100 chain shapes each referencing the same 40
+        //    shared children + next chain shape (4,100 edges, 140 distinct shapes).
+        //    Visitation on push guarantees each shared child is only expanded once.
+        let mut dag_ttl = String::from(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             @prefix ex: <http://ex.org/> .\n",
+        );
+        for s in 0..40 {
+            writeln!(dag_ttl, "ex:Shared{s} a sh:NodeShape ; sh:minLength 0 .").unwrap();
+        }
+        for i in 0..100 {
+            write!(dag_ttl, "ex:Chain{i} a sh:NodeShape ;").unwrap();
+            if i == 0 {
+                write!(dag_ttl, " sh:targetNode ex:x, ex:y ;").unwrap();
+            }
+            for s in 0..40 {
+                write!(dag_ttl, " sh:property ex:Shared{s} ;").unwrap();
+            }
+            if i + 1 < 100 {
+                writeln!(dag_ttl, " sh:property ex:Chain{} .", i + 1).unwrap();
+            } else {
+                writeln!(dag_ttl, " .").unwrap();
+            }
+        }
+        let dag_shapes = Shapes::parse(&dag_ttl, RdfFormat::Turtle, None).unwrap();
+        let report = validate(
+            &snap,
+            &dag_shapes,
+            &ValidateOptions {
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report.conforms);
     }
 }
