@@ -1458,17 +1458,28 @@ fn checked_mul_u64(count: usize, unit: usize) -> Result<u64> {
 ///   invalid structure or mismatches its slot flags, without modifying the file.
 /// - Returns `Err(Error::BudgetExceeded(_))` / pool refusal / `Error::Cancelled` /
 ///   `Error::Timeout` if memory limits or caller controls stop the reload.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn read_slot(
-    root: &Path,
-    slot: SlotKey,
-    bound_store_id: Uuid,
-    snap: &Snapshot,
-    head_commit: u64,
-    expected_input: &InputKey,
-    opts: &QueryOptions,
-    pool: Option<&Arc<QueryPool>>,
-) -> Result<LoadOutcome> {
+pub(crate) struct ReadSlotRequest<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) slot: SlotKey,
+    pub(crate) bound_store_id: Uuid,
+    pub(crate) snap: &'a Snapshot,
+    pub(crate) head_commit: u64,
+    pub(crate) expected_input: &'a InputKey,
+    pub(crate) opts: &'a QueryOptions,
+    pub(crate) pool: Option<&'a Arc<QueryPool>>,
+}
+
+pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
+    let ReadSlotRequest {
+        root,
+        slot,
+        bound_store_id,
+        snap,
+        head_commit,
+        expected_input,
+        opts,
+        pool,
+    } = req;
     check(opts)?;
     let path = slot.path_in(root);
     let mut file = match open_regular_nonblock(&path)? {

@@ -945,17 +945,19 @@ impl Run<'_> {
     /// The edges from the members or groups of a set to the class's other nodes, by the
     /// owner each such node has on the path, and to the other classes. `source` names the
     /// set's side of a row (`?s`), whose variable `side` the query binds.
-    #[allow(clippy::too_many_arguments)]
     fn outward_edges(
         &self,
         edges: &mut Edges,
-        class: &str,
-        path: &[Step],
-        head: &str,
-        side: &str,
-        new_level: Option<&Level>,
+        query: OutwardEdgeQuery<'_>,
         name: &dyn Fn(Option<&Term>) -> Option<String>,
     ) -> Result<()> {
+        let OutwardEdgeQuery {
+            class,
+            path,
+            head,
+            side,
+            new_level,
+        } = query;
         let l = path.len();
         let mut keys = String::new();
         let mut vars = Vec::new();
@@ -1084,11 +1086,13 @@ impl Run<'_> {
         };
         self.outward_edges(
             &mut edges,
-            class,
-            path,
-            &head,
-            "?ks",
-            Some(&part.level),
+            OutwardEdgeQuery {
+                class,
+                path,
+                head: &head,
+                side: "?ks",
+                new_level: Some(&part.level),
+            },
             &name,
         )?;
         let (edges, edges_truncated) = edges.json();
@@ -1156,7 +1160,17 @@ impl Run<'_> {
                 }
             }
             let name = |t: Option<&Term>| -> Option<String> { iri_of(t).map(|i| format!("m:{i}")) };
-            self.outward_edges(&mut edges, class, path, &values, "?s", None, &name)?;
+            self.outward_edges(
+                &mut edges,
+                OutwardEdgeQuery {
+                    class,
+                    path,
+                    head: &values,
+                    side: "?s",
+                    new_level: None,
+                },
+                &name,
+            )?;
         }
         let (edges, edges_truncated) = edges.json();
         let members: Vec<J> = members
@@ -1178,6 +1192,14 @@ impl Run<'_> {
             "truncated": truncated || edges_truncated,
         }))
     }
+}
+
+struct OutwardEdgeQuery<'a> {
+    class: &'a str,
+    path: &'a [Step],
+    head: &'a str,
+    side: &'a str,
+    new_level: Option<&'a Level>,
 }
 
 fn partition_predicate(level: &Level) -> &str {

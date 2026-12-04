@@ -2107,20 +2107,32 @@ struct DrainedPipes {
     aborted: bool,
 }
 
+#[cfg(any(not(unix), test))]
+struct PipeDrainConfig<'a> {
+    over: &'a AtomicBool,
+    deadline: Option<Instant>,
+    stop: Option<&'a AtomicBool>,
+    grace: Duration,
+    stopped: bool,
+    aborted: bool,
+}
+
 /// Drain the two reader-thread channels on non-Unix while observing `stop`, `over`, and
 /// `deadline`, entering a bounded `grace` period once killed.
 #[cfg(any(not(unix), test))]
-#[allow(clippy::too_many_arguments)]
 fn drain_pipe_channels(
     rx: &std::sync::mpsc::Receiver<(bool, std::io::Result<Vec<u8>>)>,
-    over: &AtomicBool,
-    deadline: Option<Instant>,
-    stop: Option<&AtomicBool>,
-    grace: Duration,
-    mut stopped: bool,
-    mut aborted: bool,
+    cfg: PipeDrainConfig<'_>,
     mut on_kill: impl FnMut(),
 ) -> DrainedPipes {
+    let PipeDrainConfig {
+        over,
+        deadline,
+        stop,
+        grace,
+        mut stopped,
+        mut aborted,
+    } = cfg;
     let mut out: Option<std::io::Result<Vec<u8>>> = None;
     let mut err: Option<std::io::Result<Vec<u8>>> = None;
     let mut grace_until: Option<Instant> = (stopped || aborted).then(|| Instant::now() + grace);
@@ -2218,12 +2230,14 @@ fn wait_bounded<S: OutputSink + 'static>(
         aborted,
     } = drain_pipe_channels(
         &rx,
-        &over,
-        deadline,
-        stop,
-        PIPE_GRACE,
-        stopped,
-        aborted,
+        PipeDrainConfig {
+            over: &over,
+            deadline,
+            stop,
+            grace: PIPE_GRACE,
+            stopped,
+            aborted,
+        },
         || group.kill(child),
     );
     let held_open = out.is_none() || err.is_none();
@@ -5184,12 +5198,14 @@ mod tests {
             aborted,
         } = drain_pipe_channels(
             &rx,
-            &over,
-            Some(Instant::now() + Duration::from_secs(30)),
-            Some(&stop),
-            Duration::from_millis(150),
-            false,
-            false,
+            PipeDrainConfig {
+                over: &over,
+                deadline: Some(Instant::now() + Duration::from_secs(30)),
+                stop: Some(&stop),
+                grace: Duration::from_millis(150),
+                stopped: false,
+                aborted: false,
+            },
             || kills += 1,
         );
         flip.join().unwrap();

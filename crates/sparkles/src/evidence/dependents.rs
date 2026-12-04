@@ -250,7 +250,6 @@ pub fn dependents_at(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dependents_in(
     settings: &Settings,
     nonce: &dyn Fn(&str) -> Option<Uuid>,
@@ -261,6 +260,31 @@ fn dependents_in(
     control: &Control,
 ) -> Result<Dependents> {
     dependents_in_with_budget(
+        DependentsQuery {
+            settings,
+            nonce,
+            head,
+            changed,
+            transitive,
+            access,
+            control,
+        },
+        READS_BYTES,
+    )
+}
+
+struct DependentsQuery<'a> {
+    settings: &'a Settings,
+    nonce: &'a dyn Fn(&str) -> Option<Uuid>,
+    head: DependentsHead<'a>,
+    changed: &'a [NamedNode],
+    transitive: bool,
+    access: Option<Arc<GraphAccess>>,
+    control: &'a Control,
+}
+
+fn dependents_in_with_budget(query: DependentsQuery<'_>, memory_bytes: u64) -> Result<Dependents> {
+    let DependentsQuery {
         settings,
         nonce,
         head,
@@ -268,21 +292,7 @@ fn dependents_in(
         transitive,
         access,
         control,
-        READS_BYTES,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dependents_in_with_budget(
-    settings: &Settings,
-    nonce: &dyn Fn(&str) -> Option<Uuid>,
-    head: DependentsHead<'_>,
-    changed: &[NamedNode],
-    transitive: bool,
-    access: Option<Arc<GraphAccess>>,
-    control: &Control,
-    memory_bytes: u64,
-) -> Result<Dependents> {
+    } = query;
     control.check()?;
     if !settings.enabled {
         return Err(ManagedError::error(
@@ -527,21 +537,27 @@ fn dependents_in_with_budget(
                 for rep in &rep_scan.items {
                     record_report_and_edits(
                         &mut state,
-                        &preparation,
-                        &mut result_held,
-                        rep,
-                        g,
-                        &on,
-                        depth,
-                        transitive,
-                        skip_masked,
-                        &report_type,
-                        &mut read,
-                        &mut found_reports,
-                        &mut asked,
-                        &mut queue,
-                        &mut expanded_edits,
-                        control,
+                        &ReportScanConfig {
+                            preparation: &preparation,
+                            transitive,
+                            skip_masked,
+                            report_type: &report_type,
+                            control,
+                        },
+                        ReportScanAcc {
+                            result_held: &mut result_held,
+                            read: &mut read,
+                            found_reports: &mut found_reports,
+                            asked: &mut asked,
+                            queue: &mut queue,
+                            expanded_edits: &mut expanded_edits,
+                        },
+                        ReportCandidate {
+                            report: rep,
+                            graph: g,
+                            on: &on,
+                            depth,
+                        },
                     )?;
                 }
             }
@@ -593,21 +609,27 @@ fn dependents_in_with_budget(
                 mark_expanded_edit(&mut expanded_edits, &mut result_held, &on, g)?;
                 record_report_and_edits(
                     &mut state,
-                    &preparation,
-                    &mut result_held,
-                    edit,
-                    g,
-                    &on,
-                    depth,
-                    transitive,
-                    skip_masked,
-                    &report_type,
-                    &mut read,
-                    &mut found_reports,
-                    &mut asked,
-                    &mut queue,
-                    &mut expanded_edits,
-                    control,
+                    &ReportScanConfig {
+                        preparation: &preparation,
+                        transitive,
+                        skip_masked,
+                        report_type: &report_type,
+                        control,
+                    },
+                    ReportScanAcc {
+                        result_held: &mut result_held,
+                        read: &mut read,
+                        found_reports: &mut found_reports,
+                        asked: &mut asked,
+                        queue: &mut queue,
+                        expanded_edits: &mut expanded_edits,
+                    },
+                    ReportCandidate {
+                        report: edit,
+                        graph: g,
+                        on: &on,
+                        depth,
+                    },
                 )?;
             }
             drop(edit_scan);
@@ -669,28 +691,60 @@ fn mark_expanded_edit(
     Ok(true)
 }
 
+struct ReportScanConfig<'a> {
+    preparation: &'a Preparation,
+    transitive: bool,
+    skip_masked: bool,
+    report_type: &'a Term,
+    control: &'a Control,
+}
+
+struct ReportScanAcc<'a> {
+    result_held: &'a mut Reservation,
+    read: &'a mut usize,
+    found_reports: &'a mut BTreeMap<NamedNode, ReportDependent>,
+    asked: &'a mut BTreeSet<Arc<NamedNode>>,
+    queue: &'a mut VecDeque<(Arc<NamedNode>, u32)>,
+    expanded_edits: &'a mut BTreeMap<Arc<NamedNode>, BTreeSet<SharedIri>>,
+}
+
+struct ReportCandidate<'a> {
+    report: &'a NamedNode,
+    graph: &'a Arc<NamedNode>,
+    on: &'a Arc<NamedNode>,
+    depth: u32,
+}
+
 /// Record `report` in `graph` when it is an unmasked `gr:Report`, and follow any
 /// `gr:editOf` chain of person-edited reports that inherit its activity at the same
 /// depth.
-#[allow(clippy::too_many_arguments)]
 fn record_report_and_edits(
     state: &mut State<'_>,
-    preparation: &Preparation,
-    result_held: &mut Reservation,
-    report: &NamedNode,
-    graph: &Arc<NamedNode>,
-    on: &Arc<NamedNode>,
-    depth: u32,
-    transitive: bool,
-    skip_masked: bool,
-    report_type: &Term,
-    read: &mut usize,
-    found_reports: &mut BTreeMap<NamedNode, ReportDependent>,
-    asked: &mut BTreeSet<Arc<NamedNode>>,
-    queue: &mut VecDeque<(Arc<NamedNode>, u32)>,
-    expanded_edits: &mut BTreeMap<Arc<NamedNode>, BTreeSet<SharedIri>>,
-    control: &Control,
+    cfg: &ReportScanConfig<'_>,
+    acc: ReportScanAcc<'_>,
+    candidate: ReportCandidate<'_>,
 ) -> Result<()> {
+    let ReportScanConfig {
+        preparation,
+        transitive,
+        skip_masked,
+        report_type,
+        control,
+    } = *cfg;
+    let ReportScanAcc {
+        result_held,
+        read,
+        found_reports,
+        asked,
+        queue,
+        expanded_edits,
+    } = acc;
+    let ReportCandidate {
+        report,
+        graph,
+        on,
+        depth,
+    } = candidate;
     if found_reports.contains_key(report) || state.masked(report, graph)? {
         return Ok(());
     }
@@ -846,13 +900,15 @@ mod tests {
         let changed = [NamedNode::new(long_input).unwrap()];
         let no_nonce = |_: &str| None;
         let err = dependents_in_with_budget(
-            &settings,
-            &no_nonce,
-            DependentsHead::Snapshot(&head),
-            &changed,
-            false,
-            None,
-            &Control::none(),
+            DependentsQuery {
+                settings: &settings,
+                nonce: &no_nonce,
+                head: DependentsHead::Snapshot(&head),
+                changed: &changed,
+                transitive: false,
+                access: None,
+                control: &Control::none(),
+            },
             128 << 10,
         )
         .unwrap_err();
@@ -868,13 +924,15 @@ mod tests {
         );
         // Adequate budget succeeds with all 20 reports.
         let ok = dependents_in_with_budget(
-            &settings,
-            &no_nonce,
-            DependentsHead::Snapshot(&head),
-            &changed,
-            false,
-            None,
-            &Control::none(),
+            DependentsQuery {
+                settings: &settings,
+                nonce: &no_nonce,
+                head: DependentsHead::Snapshot(&head),
+                changed: &changed,
+                transitive: false,
+                access: None,
+                control: &Control::none(),
+            },
             2 << 20,
         )
         .unwrap();
@@ -905,13 +963,15 @@ mod tests {
         let no_nonce = |_: &str| None;
         // Retaining all 80 x 2 KiB graphs (~165 KiB) would exceed this 64 KiB budget.
         let res = dependents_in_with_budget(
-            &settings,
-            &no_nonce,
-            DependentsHead::Snapshot(&head),
-            &changed,
-            false,
-            None,
-            &Control::none(),
+            DependentsQuery {
+                settings: &settings,
+                nonce: &no_nonce,
+                head: DependentsHead::Snapshot(&head),
+                changed: &changed,
+                transitive: false,
+                access: None,
+                control: &Control::none(),
+            },
             64 << 10,
         )
         .unwrap();

@@ -150,19 +150,30 @@ fn into_records(verified: Vec<VerifiedCandidate>) -> Vec<ReauthenticatedRecord> 
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn replay(
-    main: &Dataset,
-    operation_iri: &NamedNode,
-    principal: &NamedNode,
-    graph: &NamedNode,
-    other_record_graphs: &[NamedNode],
+struct ReplayRequest<'a> {
+    main: &'a Dataset,
+    operation_iri: &'a NamedNode,
+    principal: &'a NamedNode,
+    graph: &'a NamedNode,
+    other_record_graphs: &'a [NamedNode],
     current_nonce: Uuid,
     payload_digest: Sha256Digest,
-    requested: Option<&[RecordCheck]>,
+    requested: Option<&'a [RecordCheck]>,
     found: write::RecordedOperation,
-    reads: &mut Reads<'_>,
-) -> Result<Reauthenticated> {
+}
+
+fn replay(req: ReplayRequest<'_>, reads: &mut Reads<'_>) -> Result<Reauthenticated> {
+    let ReplayRequest {
+        main,
+        operation_iri,
+        principal,
+        graph,
+        other_record_graphs,
+        current_nonce,
+        payload_digest,
+        requested,
+        found,
+    } = req;
     let g = graph.as_str();
     let op = operation_iri.as_str();
     let label = format!("operation <{op}>");
@@ -637,15 +648,17 @@ fn reauthenticate_with_budget(
                 .map_err(|e| classify_error(&op_label, e))?
         {
             let res = replay(
-                main,
-                &op_iri,
-                &options.principal,
-                graph,
-                &other_record_graphs,
-                current_nonce,
-                p_digest,
-                options.records.as_deref(),
-                found,
+                ReplayRequest {
+                    main,
+                    operation_iri: &op_iri,
+                    principal: &options.principal,
+                    graph,
+                    other_record_graphs: &other_record_graphs,
+                    current_nonce,
+                    payload_digest: p_digest,
+                    requested: options.records.as_deref(),
+                    found,
+                },
                 &mut reads,
             )?;
             #[cfg(test)]
@@ -825,15 +838,17 @@ fn reauthenticate_with_budget(
                     .map_err(|e| classify_error(&op_label, e))?
                 {
                     let res = replay(
-                        main,
-                        &op_iri,
-                        &options.principal,
-                        graph,
-                        &other_record_graphs,
-                        current_nonce,
-                        p_digest,
-                        options.records.as_deref(),
-                        found,
+                        ReplayRequest {
+                            main,
+                            operation_iri: &op_iri,
+                            principal: &options.principal,
+                            graph,
+                            other_record_graphs: &other_record_graphs,
+                            current_nonce,
+                            payload_digest: p_digest,
+                            requested: options.records.as_deref(),
+                            found,
+                        },
                         &mut locked_reads,
                     )?;
                     #[cfg(test)]

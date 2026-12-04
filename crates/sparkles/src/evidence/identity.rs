@@ -29,10 +29,11 @@
 
 use super::{
     Changed, Decided, Evidence, G, MapChange, Options, PreparedReplayVisibility, ProjectionChange,
-    ReplayedOp, ReviewReceipt, Reviewed, State, caller_view, caller_view_evidence, capability,
-    check_identities, check_store, claim_graphs, hidden, incomplete, operation, policy_iri,
-    publish, readable, record_graph_nonces, replayed, resolve_replay_policy,
-    verify_replayed_matching_decisions, verify_replayed_review_decisions, writable,
+    PublishCommit, ReplayDecisionsRequest, ReplayPolicyQuery, ReplayedOp, ReviewReceipt, Reviewed,
+    State, caller_view, caller_view_evidence, capability, check_identities, check_store,
+    claim_graphs, hidden, incomplete, operation, policy_iri, publish, readable,
+    record_graph_nonces, replayed, resolve_replay_policy, verify_replayed_matching_decisions,
+    verify_replayed_review_decisions, writable,
 };
 use crate::access::GraphAccess;
 use crate::evidence::propose::{READS_BYTES, check_authority, managed, settings_of};
@@ -709,59 +710,73 @@ struct Pending {
 /// to every effective proposal of the clusters the operation reads, and an operation
 /// whose final decisions would join two entities that an effective separation keeps
 /// apart answers `identity-conflict`.
+pub(super) struct IdentityReviewInput<'a> {
+    pub(super) catalog: Option<&'a Catalog>,
+    pub(super) main: &'a Dataset,
+    pub(super) logical: &'a Dataset,
+    pub(super) request: Request<'a>,
+    pub(super) decisions: &'a [DecisionInput],
+    pub(super) options: &'a Options,
+    pub(super) control: &'a Control,
+}
+
+pub(super) struct IdentityReviewStamp<'a> {
+    pub(super) access: Option<Arc<GraphAccess>>,
+    pub(super) head: Arc<crate::store::Snapshot>,
+    pub(super) mask_preparation: &'a crate::access::Preparation,
+    pub(super) prepared_vis: Option<PreparedReplayVisibility<'a>>,
+    pub(super) uniform_policy_refusal: bool,
+}
+
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn review(
-    catalog: Option<&Catalog>,
-    main: &Dataset,
-    logical: &Dataset,
-    r: Request<'_>,
-    decisions: &[DecisionInput],
-    options: &Options,
+    input: IdentityReviewInput<'_>,
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
-    control: &Control,
 ) -> Result<Reviewed> {
-    let access = match super::branch_name(main, logical)? {
-        Some(b) => read(main, &b),
+    let access = match super::branch_name(input.main, input.logical)? {
+        Some(b) => read(input.main, &b),
         None => None,
     };
-    let head = logical.store().snapshot();
-    let mask_preparation =
-        crate::access::Preparation::new(control.clone(), super::super::resolve::MEMORY_BYTES)?;
+    let head = input.logical.store().snapshot();
+    let mask_preparation = crate::access::Preparation::new(
+        input.control.clone(),
+        super::super::resolve::MEMORY_BYTES,
+    )?;
     review_with_stamp(
-        catalog,
-        main,
-        logical,
-        r,
-        decisions,
-        options,
-        access,
-        head,
-        &mask_preparation,
-        None,
+        input,
+        IdentityReviewStamp {
+            access,
+            head,
+            mask_preparation: &mask_preparation,
+            prepared_vis: None,
+            uniform_policy_refusal: false,
+        },
         read,
-        control,
-        false,
     )
     .map(|receipt| receipt.reviewed)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn review_with_stamp(
-    catalog: Option<&Catalog>,
-    main: &Dataset,
-    logical: &Dataset,
-    r: Request<'_>,
-    decisions: &[DecisionInput],
-    options: &Options,
-    access: Option<Arc<GraphAccess>>,
-    head: Arc<crate::store::Snapshot>,
-    mask_preparation: &crate::access::Preparation,
-    prepared_vis: Option<PreparedReplayVisibility<'_>>,
+    input: IdentityReviewInput<'_>,
+    stamp: IdentityReviewStamp<'_>,
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
-    control: &Control,
-    uniform_policy_refusal: bool,
 ) -> Result<ReviewReceipt> {
+    let IdentityReviewInput {
+        catalog,
+        main,
+        logical,
+        request: r,
+        decisions,
+        options,
+        control,
+    } = input;
+    let IdentityReviewStamp {
+        access,
+        head,
+        mask_preparation,
+        prepared_vis,
+        uniform_policy_refusal,
+    } = stamp;
     debug_assert!(!decisions.is_empty() && decisions.len() <= MAX_DECISIONS);
     if r.policy.version != r.version {
         return Err(managed(
@@ -861,16 +876,16 @@ pub(super) fn review_with_stamp(
                 }
             }
             let replay_info = if let Some(vis) = prepared_vis.as_ref() {
-                resolve_replay_policy(
+                resolve_replay_policy(ReplayPolicyQuery {
                     main,
                     logical,
                     origin_branch,
                     commit,
-                    r.name,
-                    r.version,
-                    &preparation,
-                    vis,
-                )?
+                    policy_name: r.name,
+                    policy_version: r.version,
+                    preparation: &preparation,
+                    visibility: vis,
+                })?
             } else {
                 None
             };
@@ -885,21 +900,23 @@ pub(super) fn review_with_stamp(
                         .as_ref()
                         .map(|sup| (sup.clone(), capability.protection(sup.as_str())));
                     let out = verify_replayed_review_decisions(
-                        main,
-                        options,
-                        control,
                         &mut state,
-                        r.settings,
-                        &capability,
-                        &records,
-                        r.name,
-                        r.version,
-                        operation,
-                        &probe.operation_iri,
-                        decisions,
-                        Some(&dec_g),
+                        ReplayDecisionsRequest {
+                            main,
+                            options,
+                            control,
+                            settings: r.settings,
+                            capability: &capability,
+                            records: &records,
+                            policy_name: r.name,
+                            policy_version: r.version,
+                            operation,
+                            probe_operation_iri: &probe.operation_iri,
+                            decisions,
+                            expected_decisions: Some(&dec_g),
+                            visibility: prepared_vis.as_ref(),
+                        },
                         sup_g.as_ref(),
-                        prepared_vis.as_ref(),
                     )?;
                     (out, None)
                 }
@@ -911,44 +928,48 @@ pub(super) fn review_with_stamp(
                     let maps_node = info.maps.clone().unwrap_or_else(|| m.maps.0.clone());
                     let maps_g = (maps_node.clone(), capability.protection(maps_node.as_str()));
                     verify_replayed_matching_decisions(
-                        main,
-                        options,
-                        control,
                         &mut state,
-                        r.settings,
-                        &capability,
-                        &records,
-                        r.name,
-                        r.version,
-                        operation,
-                        &probe.operation_iri,
-                        decisions,
-                        Some(&dec_g),
+                        ReplayDecisionsRequest {
+                            main,
+                            options,
+                            control,
+                            settings: r.settings,
+                            capability: &capability,
+                            records: &records,
+                            policy_name: r.name,
+                            policy_version: r.version,
+                            operation,
+                            probe_operation_iri: &probe.operation_iri,
+                            decisions,
+                            expected_decisions: Some(&dec_g),
+                            visibility: prepared_vis.as_ref(),
+                        },
                         Some(&maps_g),
                         &preparation,
-                        prepared_vis.as_ref(),
                     )?
                 }
                 None => {
                     let expected_dec = (!uniform_policy_refusal).then_some(&m.decisions);
                     let expected_maps = (!uniform_policy_refusal).then_some(&m.maps);
                     verify_replayed_matching_decisions(
-                        main,
-                        options,
-                        control,
                         &mut state,
-                        r.settings,
-                        &capability,
-                        &records,
-                        r.name,
-                        r.version,
-                        operation,
-                        &probe.operation_iri,
-                        decisions,
-                        expected_dec,
+                        ReplayDecisionsRequest {
+                            main,
+                            options,
+                            control,
+                            settings: r.settings,
+                            capability: &capability,
+                            records: &records,
+                            policy_name: r.name,
+                            policy_version: r.version,
+                            operation,
+                            probe_operation_iri: &probe.operation_iri,
+                            decisions,
+                            expected_decisions: expected_dec,
+                            visibility: prepared_vis.as_ref(),
+                        },
                         expected_maps,
                         &preparation,
-                        prepared_vis.as_ref(),
                     )?
                 }
             };
@@ -1244,19 +1265,19 @@ pub(super) fn review_with_stamp(
     let skip = vec![false; batch.records.len()];
     check_identities(&mut state, &batch, &records, &skip)?;
     drop(state);
-    let committed = publish(
+    let committed = publish(PublishCommit {
         main,
         logical,
         capability,
-        r.if_head,
-        None,
-        &batch,
-        &skip,
-        &[],
-        &changes,
+        expected: r.if_head,
+        expected_generation: None,
+        batch: &batch,
+        skip: &skip,
+        raw_deletes: &[],
+        changes: &changes,
         options,
         control,
-    )?;
+    })?;
     Ok(ReviewReceipt {
         reviewed: Reviewed {
             operation: batch.operation_iri.clone(),
@@ -1738,16 +1759,27 @@ pub fn rebuild(
     options: &Options,
     control: &Control,
 ) -> Result<RebuiltMap> {
-    rebuild_bounded(
+    rebuild_bounded(RebuildRequest {
         main,
         logical,
         policy_name,
         policy_version,
         options,
         control,
-        READS_BYTES,
-        RETAINED_BYTES,
-    )
+        reads_bytes: READS_BYTES,
+        retained_limit: RETAINED_BYTES,
+    })
+}
+
+struct RebuildRequest<'a> {
+    main: &'a Dataset,
+    logical: &'a Dataset,
+    policy_name: &'a str,
+    policy_version: Option<u32>,
+    options: &'a Options,
+    control: &'a Control,
+    reads_bytes: u64,
+    retained_limit: usize,
 }
 
 #[cfg(test)]
@@ -1757,18 +1789,19 @@ struct RebuildHooks<'a> {
     on_before_publish: Option<&'a mut dyn FnMut()>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rebuild_bounded(
-    main: &Dataset,
-    logical: &Dataset,
-    policy_name: &str,
-    policy_version: Option<u32>,
-    options: &Options,
-    control: &Control,
-    reads_bytes: u64,
-    retained_limit: usize,
-) -> Result<RebuiltMap> {
+fn rebuild_bounded(req: RebuildRequest<'_>) -> Result<RebuiltMap> {
     rebuild_inner(
+        req,
+        #[cfg(test)]
+        RebuildHooks::default(),
+    )
+}
+
+fn rebuild_inner(
+    req: RebuildRequest<'_>,
+    #[cfg(test)] mut hooks: RebuildHooks<'_>,
+) -> Result<RebuiltMap> {
+    let RebuildRequest {
         main,
         logical,
         policy_name,
@@ -1777,23 +1810,7 @@ fn rebuild_bounded(
         control,
         reads_bytes,
         retained_limit,
-        #[cfg(test)]
-        RebuildHooks::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rebuild_inner(
-    main: &Dataset,
-    logical: &Dataset,
-    policy_name: &str,
-    policy_version: Option<u32>,
-    options: &Options,
-    control: &Control,
-    reads_bytes: u64,
-    retained_limit: usize,
-    #[cfg(test)] mut hooks: RebuildHooks<'_>,
-) -> Result<RebuiltMap> {
+    } = req;
     control.check()?;
     check_store(main, logical)?;
     let (settings, settings_bytes) = settings_of(main)?;
@@ -2366,19 +2383,19 @@ fn rebuild_inner(
         hook();
     }
     let skip = vec![false];
-    let committed = publish(
+    let committed = publish(PublishCommit {
         main,
         logical,
         capability,
-        head.commit,
-        (!plan.raw_deletes.is_empty()).then_some(head.generation.uid),
-        &plan.batch,
-        &skip,
-        &plan.raw_deletes,
-        &plan.changes,
+        expected: head.commit,
+        expected_generation: (!plan.raw_deletes.is_empty()).then_some(head.generation.uid),
+        batch: &plan.batch,
+        skip: &skip,
+        raw_deletes: &plan.raw_deletes,
+        changes: &plan.changes,
         options,
         control,
-    )?;
+    })?;
     drop(plan.raw_deletes);
     drop(plan.changes);
     drop(plan.output_held);
@@ -2489,18 +2506,18 @@ fn resolve_bounded(
         })
     };
     let head = logical.store().snapshot();
-    resolve_in(
-        &settings,
-        &nonce,
-        main.dataset_id(),
-        ResolveHead::Snapshot(&head),
+    resolve_in(ResolveEntitiesQuery {
+        settings: &settings,
+        nonce: &nonce,
+        dataset_id: main.dataset_id(),
+        head: ResolveHead::Snapshot(&head),
         policy,
         entities,
         access,
         control,
         decision_limit,
-        READS_BYTES,
-    )
+        reads_bytes: READS_BYTES,
+    })
 }
 
 #[cfg(test)]
@@ -2525,18 +2542,18 @@ fn resolve_with_reads_bytes(
         })
     };
     let head = logical.store().snapshot();
-    resolve_in(
-        &settings,
-        &nonce,
-        main.dataset_id(),
-        ResolveHead::Snapshot(&head),
+    resolve_in(ResolveEntitiesQuery {
+        settings: &settings,
+        nonce: &nonce,
+        dataset_id: main.dataset_id(),
+        head: ResolveHead::Snapshot(&head),
         policy,
         entities,
         access,
         control,
-        MAX_EVIDENCE,
+        decision_limit: MAX_EVIDENCE,
         reads_bytes,
-    )
+    })
 }
 
 /// What the resolution map of the matching policy `policy` selects for each of
@@ -2558,18 +2575,18 @@ pub fn resolve_at(
             .filter(|e| e.graphs.iter().any(|x| x == g))
             .and_then(|e| e.protections.get(g).copied())
     };
-    resolve_in(
-        &settings,
-        &nonce,
-        view.dataset_id(),
-        ResolveHead::Evidence(view),
+    resolve_in(ResolveEntitiesQuery {
+        settings: &settings,
+        nonce: &nonce,
+        dataset_id: view.dataset_id(),
+        head: ResolveHead::Evidence(view),
         policy,
         entities,
         access,
         control,
-        MAX_EVIDENCE,
-        READS_BYTES,
-    )
+        decision_limit: MAX_EVIDENCE,
+        reads_bytes: READS_BYTES,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2630,19 +2647,32 @@ pub(super) fn required_graphs(settings: &Settings, policy: &MatchingPolicy) -> V
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_in(
-    settings: &Settings,
-    nonce: &dyn Fn(&str) -> Option<Uuid>,
+struct ResolveEntitiesQuery<'a> {
+    settings: &'a Settings,
+    nonce: &'a dyn Fn(&str) -> Option<Uuid>,
     dataset_id: Uuid,
-    head: ResolveHead<'_>,
-    policy: &str,
-    entities: &[NamedNode],
+    head: ResolveHead<'a>,
+    policy: &'a str,
+    entities: &'a [NamedNode],
     access: Option<Arc<GraphAccess>>,
-    control: &Control,
+    control: &'a Control,
     decision_limit: usize,
     reads_bytes: u64,
-) -> Result<EntityResolution> {
+}
+
+fn resolve_in(query: ResolveEntitiesQuery<'_>) -> Result<EntityResolution> {
+    let ResolveEntitiesQuery {
+        settings,
+        nonce,
+        dataset_id,
+        head,
+        policy,
+        entities,
+        access,
+        control,
+        decision_limit,
+        reads_bytes,
+    } = query;
     if entities.len() > MAX_RESOLVE {
         return Err(Error::invalid(format!(
             "entities: a resolution names 1 to {MAX_RESOLVE} entities"
@@ -2901,28 +2931,30 @@ mod tests {
         let mut options = Options::new(n("urn:principal:reviewer"));
         options.if_head = Some(ds.store().head_commit().seq);
         review(
-            None,
-            ds,
-            ds,
-            Request {
-                name: "people",
-                policy: settings.matching_policies.get("people").unwrap(),
-                settings: &settings,
-                settings_bytes: &bytes,
-                version: 1,
-                if_head: ds.store().head_commit().seq,
-                candidates: MAX_EVIDENCE,
+            IdentityReviewInput {
+                catalog: None,
+                main: ds,
+                logical: ds,
+                request: Request {
+                    name: "people",
+                    policy: settings.matching_policies.get("people").unwrap(),
+                    settings: &settings,
+                    settings_bytes: &bytes,
+                    version: 1,
+                    if_head: ds.store().head_commit().seq,
+                    candidates: MAX_EVIDENCE,
+                },
+                decisions: &[DecisionInput {
+                    key: "x".into(),
+                    target: target.0.clone(),
+                    target_digest: target.1,
+                    disposition,
+                    supersedes: supersedes.cloned(),
+                }],
+                options: &options,
+                control: &Control::none(),
             },
-            &[DecisionInput {
-                key: "x".into(),
-                target: target.0.clone(),
-                target_digest: target.1,
-                disposition,
-                supersedes: supersedes.cloned(),
-            }],
-            &options,
             &mut |_, _| Some(Arc::new(GraphAccess::all())),
-            &Control::none(),
         )
         .unwrap()
         .decisions[0]
@@ -2973,28 +3005,30 @@ mod tests {
         let mut options = Options::new(n("urn:principal:reviewer"));
         options.if_head = Some(ds.store().head_commit().seq);
         review(
-            None,
-            ds,
-            ds,
-            Request {
-                name: "people",
-                policy: settings.matching_policies.get("people").unwrap(),
-                settings: &settings,
-                settings_bytes: &bytes,
-                version: 1,
-                if_head: ds.store().head_commit().seq,
-                candidates,
+            IdentityReviewInput {
+                catalog: None,
+                main: ds,
+                logical: ds,
+                request: Request {
+                    name: "people",
+                    policy: settings.matching_policies.get("people").unwrap(),
+                    settings: &settings,
+                    settings_bytes: &bytes,
+                    version: 1,
+                    if_head: ds.store().head_commit().seq,
+                    candidates,
+                },
+                decisions: &[DecisionInput {
+                    key: "x".into(),
+                    target: target.0.clone(),
+                    target_digest: target.1,
+                    disposition: Disposition::Accepted,
+                    supersedes: None,
+                }],
+                options: &options,
+                control: &Control::none(),
             },
-            &[DecisionInput {
-                key: "x".into(),
-                target: target.0.clone(),
-                target_digest: target.1,
-                disposition: Disposition::Accepted,
-                supersedes: None,
-            }],
-            &options,
             &mut |_, _| access.clone(),
-            &Control::none(),
         )
     }
 
@@ -3145,16 +3179,16 @@ mod tests {
 
         // Under a 16 KiB local preparation cap, decoding the 32 KiB literal refuses before
         // retaining it, returning `incomplete-evidence` (HTTP 422) and writing nothing.
-        let err = rebuild_bounded(
-            &ds,
-            &ds,
-            "people",
-            None,
-            &admin,
-            &Control::none(),
-            16 * 1024,
-            RETAINED_BYTES,
-        )
+        let err = rebuild_bounded(RebuildRequest {
+            main: &ds,
+            logical: &ds,
+            policy_name: "people",
+            policy_version: None,
+            options: &admin,
+            control: &Control::none(),
+            reads_bytes: 16 * 1024,
+            retained_limit: RETAINED_BYTES,
+        })
         .unwrap_err();
         assert_eq!(err.code(), "incomplete-evidence", "{err}");
         assert!(err.to_string().contains("memory allowance"), "{err}");
@@ -3163,16 +3197,16 @@ mod tests {
         // Pre-cancelled entry check returns Error::Cancelled with no commit.
         let cancelled = Control::none();
         cancelled.cancel.cancel();
-        let err = rebuild_bounded(
-            &ds,
-            &ds,
-            "people",
-            None,
-            &admin,
-            &cancelled,
-            READS_BYTES,
-            RETAINED_BYTES,
-        )
+        let err = rebuild_bounded(RebuildRequest {
+            main: &ds,
+            logical: &ds,
+            policy_name: "people",
+            policy_version: None,
+            options: &admin,
+            control: &cancelled,
+            reads_bytes: READS_BYTES,
+            retained_limit: RETAINED_BYTES,
+        })
         .unwrap_err();
         assert!(matches!(err, Error::Cancelled), "{err:?}");
         assert_eq!(ds.store().head_commit().seq, head);
@@ -3187,14 +3221,16 @@ mod tests {
             cancel_handle.cancel();
         };
         let err = rebuild_inner(
-            &ds,
-            &ds,
-            "people",
-            None,
-            &admin,
-            &mid_cancel,
-            READS_BYTES,
-            RETAINED_BYTES,
+            RebuildRequest {
+                main: &ds,
+                logical: &ds,
+                policy_name: "people",
+                policy_version: None,
+                options: &admin,
+                control: &mid_cancel,
+                reads_bytes: READS_BYTES,
+                retained_limit: RETAINED_BYTES,
+            },
             RebuildHooks {
                 on_after_diff: Some(&mut on_after_diff),
                 on_before_publish: None,
@@ -3209,16 +3245,16 @@ mod tests {
         assert_eq!(ds.store().head_commit().seq, head);
 
         // Under the normal allowance the rebuild succeeds and strips the large literal.
-        let ok = rebuild_bounded(
-            &ds,
-            &ds,
-            "people",
-            None,
-            &admin,
-            &Control::none(),
-            READS_BYTES,
-            RETAINED_BYTES,
-        )
+        let ok = rebuild_bounded(RebuildRequest {
+            main: &ds,
+            logical: &ds,
+            policy_name: "people",
+            policy_version: None,
+            options: &admin,
+            control: &Control::none(),
+            reads_bytes: READS_BYTES,
+            retained_limit: RETAINED_BYTES,
+        })
         .unwrap();
         assert!(ok.committed);
         assert_eq!(ok.changed.removed.len(), 1);
@@ -3279,14 +3315,16 @@ mod tests {
             compacted_at_same_commit = true;
         };
         let err = rebuild_inner(
-            &ds,
-            &ds,
-            "people",
-            None,
-            &admin,
-            &Control::none(),
-            READS_BYTES,
-            RETAINED_BYTES,
+            RebuildRequest {
+                main: &ds,
+                logical: &ds,
+                policy_name: "people",
+                policy_version: None,
+                options: &admin,
+                control: &Control::none(),
+                reads_bytes: READS_BYTES,
+                retained_limit: RETAINED_BYTES,
+            },
             RebuildHooks {
                 on_after_diff: None,
                 on_before_publish: Some(&mut on_before_publish),
@@ -3349,14 +3387,16 @@ mod tests {
                 diff_reached = true;
             };
             let res = rebuild_inner(
-                &ds,
-                &ds,
-                "people",
-                None,
-                &admin,
-                &Control::none(),
-                cap,
-                RETAINED_BYTES,
+                RebuildRequest {
+                    main: &ds,
+                    logical: &ds,
+                    policy_name: "people",
+                    policy_version: None,
+                    options: &admin,
+                    control: &Control::none(),
+                    reads_bytes: cap,
+                    retained_limit: RETAINED_BYTES,
+                },
                 RebuildHooks {
                     on_after_diff: Some(&mut on_after_diff),
                     on_before_publish: None,
@@ -3410,14 +3450,16 @@ mod tests {
                 diff_reached = true;
             };
             let res = rebuild_inner(
-                &ds2,
-                &ds2,
-                "people",
-                None,
-                &admin,
-                &Control::none(),
-                cap,
-                RETAINED_BYTES,
+                RebuildRequest {
+                    main: &ds2,
+                    logical: &ds2,
+                    policy_name: "people",
+                    policy_version: None,
+                    options: &admin,
+                    control: &Control::none(),
+                    reads_bytes: cap,
+                    retained_limit: RETAINED_BYTES,
+                },
                 RebuildHooks {
                     on_after_diff: Some(&mut on_after_diff),
                     on_before_publish: None,
@@ -3497,22 +3539,24 @@ mod tests {
         let mut opts = Options::new(n("urn:principal:reviewer"));
         opts.if_head = Some(ds.store().head_commit().seq);
         let reviewed = review(
-            None,
-            &ds,
-            &ds,
-            Request {
-                name: "people",
-                policy: settings.matching_policies.get("people").unwrap(),
-                settings: &settings,
-                settings_bytes: &settings_bytes,
-                version: 1,
-                if_head: ds.store().head_commit().seq,
-                candidates: MAX_EVIDENCE,
+            IdentityReviewInput {
+                catalog: None,
+                main: &ds,
+                logical: &ds,
+                request: Request {
+                    name: "people",
+                    policy: settings.matching_policies.get("people").unwrap(),
+                    settings: &settings,
+                    settings_bytes: &settings_bytes,
+                    version: 1,
+                    if_head: ds.store().head_commit().seq,
+                    candidates: MAX_EVIDENCE,
+                },
+                decisions: &batch_inputs,
+                options: &opts,
+                control: &Control::none(),
             },
-            &batch_inputs,
-            &opts,
             &mut |_, _| Some(Arc::new(GraphAccess::all())),
-            &Control::none(),
         )
         .unwrap();
         let rev4 = reviewed.map_revision.clone().unwrap();
@@ -3587,22 +3631,24 @@ mod tests {
         let mut opts5 = Options::new(n("urn:principal:reviewer"));
         opts5.if_head = Some(ds.store().head_commit().seq);
         let reviewed5 = review(
-            None,
-            &ds,
-            &ds,
-            Request {
-                name: "people",
-                policy: settings.matching_policies.get("people").unwrap(),
-                settings: &settings,
-                settings_bytes: &settings_bytes,
-                version: 1,
-                if_head: ds.store().head_commit().seq,
-                candidates: MAX_EVIDENCE,
+            IdentityReviewInput {
+                catalog: None,
+                main: &ds,
+                logical: &ds,
+                request: Request {
+                    name: "people",
+                    policy: settings.matching_policies.get("people").unwrap(),
+                    settings: &settings,
+                    settings_bytes: &settings_bytes,
+                    version: 1,
+                    if_head: ds.store().head_commit().seq,
+                    candidates: MAX_EVIDENCE,
+                },
+                decisions: &batch5,
+                options: &opts5,
+                control: &Control::none(),
             },
-            &batch5,
-            &opts5,
             &mut |_, _| Some(Arc::new(GraphAccess::all())),
-            &Control::none(),
         )
         .unwrap();
         let rev5 = reviewed5.map_revision.clone().unwrap();

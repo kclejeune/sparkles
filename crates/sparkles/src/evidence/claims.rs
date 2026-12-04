@@ -339,7 +339,6 @@ pub fn with_policy_claims<R>(
 /// bounded [`crate::access::PreparedView`], already-charged [`Settings`], and shared
 /// [`crate::access::Preparation`], without allocating a second preparation, reparsing
 /// settings, or rebuilding the permission mask (spec C29).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn with_policy_claims_prepared<R>(
     view: &BoundEvidenceView,
     settings: Arc<Settings>,

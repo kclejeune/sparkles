@@ -1056,13 +1056,15 @@ impl Ontologies {
             let staged = call_work.lock().bytes();
             let r = saturate(
                 s,
-                axioms,
-                changes,
-                par,
-                q.el_only,
-                call_opts,
-                call_work,
-                reused_credit,
+                super::classify::SaturateRun {
+                    axioms,
+                    changes,
+                    par,
+                    el_only: q.el_only,
+                    opts: call_opts,
+                    work: call_work,
+                    reused_credit,
+                },
             )?;
             call_work.lock().shrink_to(
                 staged.saturating_add((r.stats.memory as u64).saturating_sub(reused_credit)),
@@ -1112,31 +1114,41 @@ impl Ontologies {
                 // the next run over it lets the axiom go. A pinned run that the head passed
                 // while it waited for the flight runs on its own.
                 let kept = if keep {
-                    self.with_kept_flight(o, req, false, q.el_only, opts, "dlQuery", |flight| {
-                        // the threads come first: a wait that ends at the deadline leaves the
-                        // kept state as it was
-                        let par = admit(q.threads, opts)?;
-                        let pool = self.ds.pool();
-                        let e = flight.entry();
-                        e.bind_work(pool, opts, &work);
-                        let reused_credit = e.reused_credit();
-                        e.stage_input(o, 1, &work)?;
-                        stage_assertion(&work, ax)?;
-                        flight.begin_mutation();
-                        let e = flight.entry();
-                        let (c, d, ex, memory) =
-                            e.run_over(o, vec![ax.kind.clone()], |s, axioms, changes| {
-                                describe(s, axioms, changes, par, reused_credit, opts, &work)
-                            })?;
-                        let keep = super::kept::retain_dl(e, memory as usize)
-                            && e.reconcile(
-                                pool,
-                                opts,
-                                &work,
-                                memory + super::kept::entry_aux_bytes(e) as u64,
-                            );
-                        Ok(((c, d, ex), keep))
-                    })?
+                    self.with_kept_flight(
+                        super::classify::KeptFlightRequest {
+                            opened: o,
+                            req,
+                            assertions: false,
+                            el_only: q.el_only,
+                            opts,
+                            kind: "dlQuery",
+                        },
+                        |flight| {
+                            // the threads come first: a wait that ends at the deadline leaves the
+                            // kept state as it was
+                            let par = admit(q.threads, opts)?;
+                            let pool = self.ds.pool();
+                            let e = flight.entry();
+                            e.bind_work(pool, opts, &work);
+                            let reused_credit = e.reused_credit();
+                            e.stage_input(o, 1, &work)?;
+                            stage_assertion(&work, ax)?;
+                            flight.begin_mutation();
+                            let e = flight.entry();
+                            let (c, d, ex, memory) =
+                                e.run_over(o, vec![ax.kind.clone()], |s, axioms, changes| {
+                                    describe(s, axioms, changes, par, reused_credit, opts, &work)
+                                })?;
+                            let keep = super::kept::retain_dl(e, memory as usize)
+                                && e.reconcile(
+                                    pool,
+                                    opts,
+                                    &work,
+                                    memory + super::kept::entry_aux_bytes(e) as u64,
+                                );
+                            Ok(((c, d, ex), keep))
+                        },
+                    )?
                 } else {
                     None
                 };
@@ -1212,43 +1224,53 @@ impl Ontologies {
                 Ok(extra)
             };
             let kept = if keep {
-                self.with_kept_flight(o, req, true, q.el_only, &inst_opts, "dlQuery", |flight| {
-                    let par = admit(q.threads, &inst_opts)?;
-                    let pool = self.ds.pool();
-                    let e = flight.entry();
-                    e.bind_work(pool, &inst_opts, &inst_work);
-                    let reused_credit = e.reused_credit();
-                    let prepared = self.prepare_assertions(e, o, &inst_opts, &inst_work)?;
-                    let extra = declared_kinds(&inst_work)?;
-                    e.stage_input_assertions(o, &prepared, extra.len(), &inst_work)?;
-                    flight.begin_mutation();
-                    let e = flight.entry();
-                    let (c, d, ex, memory) = e.run_over_assertions(
-                        o,
-                        prepared,
-                        extra,
-                        &inst_opts,
-                        |s, axioms, changes| {
-                            describe(
-                                s,
-                                axioms,
-                                changes,
-                                par,
-                                reused_credit,
+                self.with_kept_flight(
+                    super::classify::KeptFlightRequest {
+                        opened: o,
+                        req,
+                        assertions: true,
+                        el_only: q.el_only,
+                        opts: &inst_opts,
+                        kind: "dlQuery",
+                    },
+                    |flight| {
+                        let par = admit(q.threads, &inst_opts)?;
+                        let pool = self.ds.pool();
+                        let e = flight.entry();
+                        e.bind_work(pool, &inst_opts, &inst_work);
+                        let reused_credit = e.reused_credit();
+                        let prepared = self.prepare_assertions(e, o, &inst_opts, &inst_work)?;
+                        let extra = declared_kinds(&inst_work)?;
+                        e.stage_input_assertions(o, &prepared, extra.len(), &inst_work)?;
+                        flight.begin_mutation();
+                        let e = flight.entry();
+                        let (c, d, ex, memory) = e.run_over_assertions(
+                            o,
+                            prepared,
+                            extra,
+                            &inst_opts,
+                            |s, axioms, changes| {
+                                describe(
+                                    s,
+                                    axioms,
+                                    changes,
+                                    par,
+                                    reused_credit,
+                                    &inst_opts,
+                                    &inst_work,
+                                )
+                            },
+                        )?;
+                        let keep = super::kept::retain_dl(e, memory as usize)
+                            && e.reconcile(
+                                pool,
                                 &inst_opts,
                                 &inst_work,
-                            )
-                        },
-                    )?;
-                    let keep = super::kept::retain_dl(e, memory as usize)
-                        && e.reconcile(
-                            pool,
-                            &inst_opts,
-                            &inst_work,
-                            memory + super::kept::entry_aux_bytes(e) as u64,
-                        );
-                    Ok(((c, d, ex), keep))
-                })?
+                                memory + super::kept::entry_aux_bytes(e) as u64,
+                            );
+                        Ok(((c, d, ex), keep))
+                    },
+                )?
             } else {
                 None
             };

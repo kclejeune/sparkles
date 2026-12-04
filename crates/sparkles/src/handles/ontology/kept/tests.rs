@@ -233,12 +233,22 @@ fn an_old_pin_stays_available_while_a_new_exact_flight_is_running() {
     let (end_tx, end_rx) = mpsc::channel();
     std::thread::scope(|scope| {
         let worker = scope.spawn(move || {
-            h.with_kept(&o, &req(), false, false, &opts(), "dlQuery", |e| {
-                start_tx.send(()).unwrap();
-                end_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                e.run_over(&o, vec![], |_, _, _| Ok(()))?;
-                Ok(((), true))
-            })
+            h.with_kept(
+                super::super::classify::KeptFlightRequest {
+                    opened: &o,
+                    req: &req(),
+                    assertions: false,
+                    el_only: false,
+                    opts: &opts(),
+                    kind: "dlQuery",
+                },
+                |e| {
+                    start_tx.send(()).unwrap();
+                    end_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    e.run_over(&o, vec![], |_, _, _| Ok(()))?;
+                    Ok(((), true))
+                },
+            )
         });
         start_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let r = OntologyRequest {
@@ -302,10 +312,20 @@ fn restricted_status_never_discloses_cache_or_flight() {
     assert_eq!(get(), before);
     let h = ds.ontology();
     let o = h.open(&req(), &opts()).unwrap();
-    h.with_kept(&o, &req(), false, false, &opts(), "classify", |_| {
-        assert_eq!(get(), before);
-        Ok(((), true))
-    })
+    h.with_kept(
+        super::super::classify::KeptFlightRequest {
+            opened: &o,
+            req: &req(),
+            assertions: false,
+            el_only: false,
+            opts: &opts(),
+            kind: "classify",
+        },
+        |_| {
+            assert_eq!(get(), before);
+            Ok(((), true))
+        },
+    )
     .unwrap();
     assert_eq!(before["reason"], "unsupportedScope");
     assert!(before["result"].is_null());
@@ -343,26 +363,38 @@ fn mutation_errors_and_unwinds_discard_both_owners_but_not_a_read_arc() {
         let h = ds.ontology();
         let o = h.open(&req(), &opts()).unwrap();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            h.with_kept(&o, &req(), false, false, &opts(), "dlQuery", |e| {
-                e.run_over(&o, vec![], |s, axioms, changes| {
-                    let par = super::super::classify::admit(1, &opts())?;
-                    super::super::classify::saturate(
-                        s,
-                        axioms,
-                        changes,
-                        par,
-                        false,
-                        &opts(),
-                        &super::super::classify::working(&opts(), &o),
-                        0,
-                    )?;
-                    if panic {
-                        panic!("controlled mutation unwind");
-                    }
-                    Err::<(), _>(Error::invalid("controlled mutation error"))
-                })?;
-                Ok(((), true))
-            })
+            h.with_kept(
+                super::super::classify::KeptFlightRequest {
+                    opened: &o,
+                    req: &req(),
+                    assertions: false,
+                    el_only: false,
+                    opts: &opts(),
+                    kind: "dlQuery",
+                },
+                |e| {
+                    e.run_over(&o, vec![], |s, axioms, changes| {
+                        let par = super::super::classify::admit(1, &opts())?;
+                        super::super::classify::saturate(
+                            s,
+                            super::super::classify::SaturateRun {
+                                axioms,
+                                changes,
+                                par,
+                                el_only: false,
+                                opts: &opts(),
+                                work: &super::super::classify::working(&opts(), &o),
+                                reused_credit: 0,
+                            },
+                        )?;
+                        if panic {
+                            panic!("controlled mutation unwind");
+                        }
+                        Err::<(), _>(Error::invalid("controlled mutation error"))
+                    })?;
+                    Ok(((), true))
+                },
+            )
         }));
         if panic {
             assert!(attempt.is_err());
@@ -384,39 +416,50 @@ fn retention_counts_auxiliary_bytes_once_and_taxonomy_eviction_releases_owners()
     let p = classify(&ds);
     let h = ds.ontology();
     let o = h.open(&req(), &opts()).unwrap();
-    h.with_kept(&o, &req(), false, false, &opts(), "dlQuery", |e| {
-        let base = p
-            .classification
-            .stats
-            .memory
-            .saturating_add(entry_aux_bytes(e));
-        let mut fake = KeptClassification {
-            id: p.id,
-            source: p.source.clone(),
-            pin: p.pin.clone(),
-            classification: p.classification.clone(),
-            excluded: p.excluded.clone(),
-            content_fingerprint: p.content_fingerprint.clone(),
-            auxiliary_bytes: CACHE_MAX_BYTES - base,
-            memory: None,
-            _lease: None,
-        };
-        assert_eq!(classification_retained_bytes(e, &fake), CACHE_MAX_BYTES);
-        fake.auxiliary_bytes += 1;
-        assert!(classification_retained_bytes(e, &fake) > CACHE_MAX_BYTES);
-        let tail = entry_aux_bytes(e) + p.classification.stats.taxonomy_memory + p.auxiliary_bytes;
-        assert!(retain_dl(e, CACHE_MAX_BYTES - tail));
-        assert!(e.result.is_some());
-        assert_eq!(e.retained_bytes, CACHE_MAX_BYTES);
-        assert!(retain_dl(e, CACHE_MAX_BYTES - tail + 1));
-        assert!(e.result.is_none());
-        assert_eq!(
-            e.retained_bytes,
-            dl_retained_bytes(e, CACHE_MAX_BYTES - tail + 1)
-        );
-        assert!(e.retained_bytes < CACHE_MAX_BYTES);
-        Ok(((), true))
-    })
+    h.with_kept(
+        super::super::classify::KeptFlightRequest {
+            opened: &o,
+            req: &req(),
+            assertions: false,
+            el_only: false,
+            opts: &opts(),
+            kind: "dlQuery",
+        },
+        |e| {
+            let base = p
+                .classification
+                .stats
+                .memory
+                .saturating_add(entry_aux_bytes(e));
+            let mut fake = KeptClassification {
+                id: p.id,
+                source: p.source.clone(),
+                pin: p.pin.clone(),
+                classification: p.classification.clone(),
+                excluded: p.excluded.clone(),
+                content_fingerprint: p.content_fingerprint.clone(),
+                auxiliary_bytes: CACHE_MAX_BYTES - base,
+                memory: None,
+                _lease: None,
+            };
+            assert_eq!(classification_retained_bytes(e, &fake), CACHE_MAX_BYTES);
+            fake.auxiliary_bytes += 1;
+            assert!(classification_retained_bytes(e, &fake) > CACHE_MAX_BYTES);
+            let tail =
+                entry_aux_bytes(e) + p.classification.stats.taxonomy_memory + p.auxiliary_bytes;
+            assert!(retain_dl(e, CACHE_MAX_BYTES - tail));
+            assert!(e.result.is_some());
+            assert_eq!(e.retained_bytes, CACHE_MAX_BYTES);
+            assert!(retain_dl(e, CACHE_MAX_BYTES - tail + 1));
+            assert!(e.result.is_none());
+            assert_eq!(
+                e.retained_bytes,
+                dl_retained_bytes(e, CACHE_MAX_BYTES - tail + 1)
+            );
+            assert!(e.retained_bytes < CACHE_MAX_BYTES);
+            Ok(((), true))
+        },
+    )
     .unwrap();
     assert!(result(&ds).is_none());
     assert!(
@@ -1145,9 +1188,17 @@ fn cancellation_while_waiting_for_flight_leaves_the_proven_pair_untouched() {
                 cancel: Some(flag),
                 ..opts()
             };
-            h.with_kept(&o, &req(), false, false, &options, "classify", |_| {
-                Ok(((), true))
-            })
+            h.with_kept(
+                super::super::classify::KeptFlightRequest {
+                    opened: &o,
+                    req: &req(),
+                    assertions: false,
+                    el_only: false,
+                    opts: &options,
+                    kind: "classify",
+                },
+                |_| Ok(((), true)),
+            )
         });
         let waiting = rx.recv_timeout(Duration::from_secs(5));
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2153,21 +2204,31 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
         .unwrap();
     let h = ds.ontology();
     let opened = h.open(&req(), &opts()).unwrap();
-    h.with_kept(&opened, &req(), false, true, &opts(), "classify", |_e| {
-        let el_status = read(
-            &ds,
-            &req(),
-            &KeptQuery {
-                el_only: true,
-                ..Default::default()
-            },
-        );
-        assert_eq!(el_status.status, Status::Running);
-        let full_status = read(&ds, &req(), &KeptQuery::default());
-        assert_eq!(full_status.status, Status::Mismatch);
-        assert!(full_status.activity.is_none());
-        Ok(((), true))
-    })
+    h.with_kept(
+        super::super::classify::KeptFlightRequest {
+            opened: &opened,
+            req: &req(),
+            assertions: false,
+            el_only: true,
+            opts: &opts(),
+            kind: "classify",
+        },
+        |_e| {
+            let el_status = read(
+                &ds,
+                &req(),
+                &KeptQuery {
+                    el_only: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(el_status.status, Status::Running);
+            let full_status = read(&ds, &req(), &KeptQuery::default());
+            assert_eq!(full_status.status, Status::Mismatch);
+            assert!(full_status.activity.is_none());
+            Ok(((), true))
+        },
+    )
     .unwrap();
 
     // DL refill under combined cap: start from an empty EL-only slot (retained_bytes == 0) while
@@ -2548,11 +2609,21 @@ fn a_waiter_reenters_only_after_classifier_flight_and_work_unlock() {
         );
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handle
-                .with_kept(&opened, &request, false, false, &opts(), "classify", |_| {
-                    work.lock().shrink_to(0);
-                    assert!(!unwind, "injected flight unwind");
-                    Ok(((), false))
-                })
+                .with_kept(
+                    super::super::classify::KeptFlightRequest {
+                        opened: &opened,
+                        req: &request,
+                        assertions: false,
+                        el_only: false,
+                        opts: &opts(),
+                        kind: "classify",
+                    },
+                    |_| {
+                        work.lock().shrink_to(0);
+                        assert!(!unwind, "injected flight unwind");
+                        Ok(((), false))
+                    },
+                )
                 .unwrap();
         }));
         assert_eq!(outcome.is_err(), unwind);

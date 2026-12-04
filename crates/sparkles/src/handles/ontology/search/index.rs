@@ -491,7 +491,15 @@ impl Index {
         self.live_entities += 1;
         let local = local_name(iri).to_string();
         if !local.is_empty() {
-            self.add_value(e, LOCAL_NAME, ANY_GRAPH, NO_NODE, &local, 0, 0);
+            self.add_value(ValueSpec {
+                entity: e,
+                prop: LOCAL_NAME,
+                graph: ANY_GRAPH,
+                node: NO_NODE,
+                text: &local,
+                lang: 0,
+                datatype: 0,
+            });
         }
         Ok((e, true))
     }
@@ -519,17 +527,16 @@ impl Index {
         self.live_entities -= 1;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn add_value(
-        &mut self,
-        e: u32,
-        prop: u8,
-        graph: u32,
-        node: u32,
-        text: &str,
-        lang: u16,
-        datatype: u16,
-    ) {
+    fn add_value(&mut self, spec: ValueSpec<'_>) {
+        let ValueSpec {
+            entity: e,
+            prop,
+            graph,
+            node,
+            text,
+            lang,
+            datatype,
+        } = spec;
         if text.is_empty() {
             return;
         }
@@ -613,17 +620,16 @@ impl Index {
     }
 
     /// Remove one value of entity `e` with these parts.
-    #[allow(clippy::too_many_arguments)]
-    fn remove_value(
-        &mut self,
-        e: u32,
-        prop: u8,
-        graph: u32,
-        node: u32,
-        text: &str,
-        lang: u16,
-        datatype: u16,
-    ) {
+    fn remove_value(&mut self, spec: ValueSpec<'_>) {
+        let ValueSpec {
+            entity: e,
+            prop,
+            graph,
+            node,
+            text,
+            lang,
+            datatype,
+        } = spec;
         let ent = &self.entities[e as usize];
         let found = ent.values.iter().position(|&v| {
             let x = &self.values[v as usize];
@@ -679,7 +685,15 @@ impl Index {
         self.nodes[n as usize].links.push((e, prop, graph));
         let forms = self.nodes[n as usize].forms.clone();
         for (text, lang, dt, _) in forms {
-            self.add_value(e, prop, graph, n, &text, lang, dt);
+            self.add_value(ValueSpec {
+                entity: e,
+                prop,
+                graph,
+                node: n,
+                text: &text,
+                lang,
+                datatype: dt,
+            });
         }
     }
 
@@ -752,24 +766,37 @@ impl Index {
             let Some(w) = voc.preds.get(&q[1]).copied() else {
                 continue;
             };
-            self.fact(snap, g, voc, &q, w, e, true, fresh_nodes);
+            self.fact(
+                snap,
+                g,
+                voc,
+                FactUpdate {
+                    quad: &q,
+                    watch: w,
+                    entity: e,
+                    add: true,
+                },
+                fresh_nodes,
+            );
         }
         Ok(())
     }
 
     /// Add (`add`) or remove fact `q` of entity `e`.
-    #[allow(clippy::too_many_arguments)]
     fn fact(
         &mut self,
         snap: &Snapshot,
         g: &mut Graphs<'_>,
         voc: &Vocab,
-        q: &[Id; 4],
-        w: Watch,
-        e: u32,
-        add: bool,
+        update: FactUpdate<'_>,
         fresh_nodes: &mut FxHashSet<u32>,
     ) {
+        let FactUpdate {
+            quad: q,
+            watch: w,
+            entity: e,
+            add,
+        } = update;
         let Some(graph) = self.graph(g, q[3]) else {
             return;
         };
@@ -819,10 +846,19 @@ impl Index {
                 };
                 let lang = self.lang(&l.lang);
                 let dt = self.datatype(&l.datatype);
+                let spec = ValueSpec {
+                    entity: e,
+                    prop: p,
+                    graph,
+                    node: NO_NODE,
+                    text: &l.text,
+                    lang,
+                    datatype: dt,
+                };
                 if add {
-                    self.add_value(e, p, graph, NO_NODE, &l.text, lang, dt);
+                    self.add_value(spec);
                 } else {
-                    self.remove_value(e, p, graph, NO_NODE, &l.text, lang, dt);
+                    self.remove_value(spec);
                 }
             }
             Watch::LiteralForm => {}
@@ -848,7 +884,15 @@ impl Index {
                 .forms
                 .push((l.text.as_str().into(), lang, dt, graph));
             for (e, p, lg) in links {
-                self.add_value(e, p, lg, n, &l.text, lang, dt);
+                self.add_value(ValueSpec {
+                    entity: e,
+                    prop: p,
+                    graph: lg,
+                    node: n,
+                    text: &l.text,
+                    lang,
+                    datatype: dt,
+                });
             }
         } else {
             let forms = &mut self.nodes[n as usize].forms;
@@ -860,7 +904,15 @@ impl Index {
             };
             forms.remove(i);
             for (e, p, lg) in links {
-                self.remove_value(e, p, lg, n, &l.text, lang, dt);
+                self.remove_value(ValueSpec {
+                    entity: e,
+                    prop: p,
+                    graph: lg,
+                    node: n,
+                    text: &l.text,
+                    lang,
+                    datatype: dt,
+                });
             }
         }
     }
@@ -952,7 +1004,18 @@ impl Index {
                     check()?;
                 }
                 if let Some(&e) = ids.get(&q[0]) {
-                    ix.fact(snap, &mut g, &voc, q, w, e, true, &mut fresh);
+                    ix.fact(
+                        snap,
+                        &mut g,
+                        &voc,
+                        FactUpdate {
+                            quad: q,
+                            watch: w,
+                            entity: e,
+                            add: true,
+                        },
+                        &mut fresh,
+                    );
                 }
             }
         }
@@ -997,10 +1060,12 @@ impl Index {
                 snap,
                 &mut g,
                 &voc,
-                q,
-                Watch::Type,
-                e,
-                false,
+                FactUpdate {
+                    quad: q,
+                    watch: Watch::Type,
+                    entity: e,
+                    add: false,
+                },
                 &mut fresh_nodes,
             );
             if self.entities[e as usize].types.is_empty() {
@@ -1014,7 +1079,18 @@ impl Index {
                 w => {
                     let Some(s) = iri(snap, q[0]) else { continue };
                     if let Some(&e) = self.by_iri.get(s.as_str()) {
-                        self.fact(snap, &mut g, &voc, q, w, e, false, &mut fresh_nodes);
+                        self.fact(
+                            snap,
+                            &mut g,
+                            &voc,
+                            FactUpdate {
+                                quad: q,
+                                watch: w,
+                                entity: e,
+                                add: false,
+                            },
+                            &mut fresh_nodes,
+                        );
                     }
                 }
             }
@@ -1040,10 +1116,12 @@ impl Index {
                     snap,
                     &mut g,
                     &voc,
-                    q,
-                    Watch::Type,
-                    e,
-                    true,
+                    FactUpdate {
+                        quad: q,
+                        watch: Watch::Type,
+                        entity: e,
+                        add: true,
+                    },
                     &mut fresh_nodes,
                 );
             }
@@ -1076,7 +1154,18 @@ impl Index {
                 continue;
             };
             if !fresh.contains(&e) {
-                self.fact(snap, &mut g, &voc, q, w, e, true, &mut fresh_nodes);
+                self.fact(
+                    snap,
+                    &mut g,
+                    &voc,
+                    FactUpdate {
+                        quad: q,
+                        watch: w,
+                        entity: e,
+                        add: true,
+                    },
+                    &mut fresh_nodes,
+                );
             }
         }
         self.seq = snap.commit;
@@ -1127,7 +1216,15 @@ impl Index {
                 } else {
                     node_map[&x.node]
                 };
-                ix.add_value(e, x.prop, x.graph, node, &x.text, x.lang, x.datatype);
+                ix.add_value(ValueSpec {
+                    entity: e,
+                    prop: x.prop,
+                    graph: x.graph,
+                    node,
+                    text: &x.text,
+                    lang: x.lang,
+                    datatype: x.datatype,
+                });
             }
             for &(p, gr, n) in &ent.links {
                 let n = node_map[&n];
@@ -1180,6 +1277,23 @@ impl Index {
         b += self.node_ids.capacity() * 24;
         b
     }
+}
+
+struct ValueSpec<'a> {
+    entity: u32,
+    prop: u8,
+    graph: u32,
+    node: u32,
+    text: &'a str,
+    lang: u16,
+    datatype: u16,
+}
+
+struct FactUpdate<'a> {
+    quad: &'a [Id; 4],
+    watch: Watch,
+    entity: u32,
+    add: bool,
 }
 
 #[cfg(test)]

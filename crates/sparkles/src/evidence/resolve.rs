@@ -158,27 +158,22 @@ impl Resolution {
     /// Probe a record reference and its selection-target availability without
     /// reconstructing a compatible retained literal (`ev:normalizedText` or
     /// `ev:retainedBytes`) when a single `Vocab`/`Delta` object ID is present.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn probe_record_with_selection_at(
         &mut self,
-        key: &str,
         main: &Dataset,
         logical: &Dataset,
         access: Option<Arc<GraphAccess>>,
-        iri: &NamedNode,
-        kinds: &[RecordKind],
-        selection: SelectionRequirements,
-        req_idx: usize,
+        probe: SelectionProbeRequest<'_>,
     ) -> Result<SelectionProbe> {
         self.resolver.probe_record_with_selection_at(
-            key,
+            probe.key,
             main.store(),
             logical.store(),
             access.as_ref(),
-            iri,
-            kinds,
-            selection,
-            req_idx,
+            probe.iri,
+            probe.kinds,
+            probe.selection,
+            probe.req_idx,
         )
     }
 
@@ -201,7 +196,6 @@ impl Resolution {
 
     /// Verify the exact vocabulary literal shape of a selected target whose single
     /// `Vocab`/`Delta` object ID was deferred by `probe_record_with_selection_at`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_selection_literal_shape(
         &mut self,
         key: &str,
@@ -539,4 +533,12 @@ impl Resolution {
         }
         Ok(out)
     }
+}
+
+pub(crate) struct SelectionProbeRequest<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) iri: &'a NamedNode,
+    pub(crate) kinds: &'a [RecordKind],
+    pub(crate) selection: SelectionRequirements,
+    pub(crate) req_idx: usize,
 }

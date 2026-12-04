@@ -1369,15 +1369,17 @@ pub fn execute_review(
     }
     let opts = req.to_review_options();
     let receipt = review::review_for_contract(
-        catalog,
-        main,
-        logical,
-        &target.name,
-        version,
-        decisions,
-        &opts,
+        review::ReviewRequest {
+            catalog,
+            main,
+            logical,
+            policy_name: &target.name,
+            policy_version: version,
+            decisions,
+            options: &opts,
+            control: &req.control,
+        },
         read,
-        &req.control,
     )?;
     let coordinates = write_coordinates(
         main,

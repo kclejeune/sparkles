@@ -565,33 +565,25 @@ impl<K: Ord, V> AdmittedMap<K, V> {
     }
 }
 
+struct VerifyRequirementsRequest<'a> {
+    catalog: Option<&'a Catalog>,
+    main: &'a Dataset,
+    logical: &'a Dataset,
+    input: &'a EvidenceInput,
+    plan: &'a Plan,
+    requirements: &'a [ResolutionRequirement],
+    control: &'a Control,
+    if_head: Option<u64>,
+}
+
 /// Verify every requirement of a proposal under one shared [`Resolution`] (64 MiB
 /// preparation allowance, request deadline and cancellation) through the caller's read
 /// access before any source hold is acquired or commit is written.
-#[allow(clippy::too_many_arguments)]
 fn verify_requirements(
-    catalog: Option<&Catalog>,
-    main: &Dataset,
-    logical: &Dataset,
-    input: &EvidenceInput,
-    plan: &Plan,
-    requirements: &[ResolutionRequirement],
+    req: VerifyRequirementsRequest<'_>,
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
-    control: &Control,
-    if_head: Option<u64>,
 ) -> Result<()> {
-    verify_requirements_with_memory(
-        catalog,
-        main,
-        logical,
-        input,
-        plan,
-        requirements,
-        read,
-        control,
-        MEMORY_BYTES,
-        if_head,
-    )
+    verify_requirements_with_memory(req, read, MEMORY_BYTES)
 }
 
 enum GenericReq<'a> {
@@ -602,17 +594,27 @@ enum GenericReq<'a> {
 type PassageGroup<'a> = (usize, &'a NamedNode, AdmittedVec<ProposedPassage<'a>>);
 type StructuredGroup<'a> = (usize, &'a NamedNode, AdmittedVec<ProposedStructured<'a>>);
 
-#[allow(clippy::too_many_arguments)]
+struct DeferredShapeContext<'a> {
+    main: &'a Dataset,
+    logical: &'a Dataset,
+    access: Option<Arc<GraphAccess>>,
+    limit_req_idx: usize,
+    control: &'a Control,
+}
+
 fn check_deferred_literal_shapes(
     resolution: &mut Resolution,
-    main: &Dataset,
-    logical: &Dataset,
-    access: Option<Arc<GraphAccess>>,
+    ctx: DeferredShapeContext<'_>,
     passages: &mut [PassageGroup<'_>],
     structured: &mut [StructuredGroup<'_>],
-    limit_req_idx: usize,
-    control: &Control,
 ) -> Result<()> {
+    let DeferredShapeContext {
+        main,
+        logical,
+        access,
+        limit_req_idx,
+        control,
+    } = ctx;
     passages.sort_unstable_by_key(|(req_idx, _, _)| *req_idx);
     structured.sort_unstable_by_key(|(req_idx, _, _)| *req_idx);
     let mut pi = 0usize;
@@ -664,19 +666,21 @@ fn check_deferred_literal_shapes(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn verify_requirements_with_memory(
-    catalog: Option<&Catalog>,
-    main: &Dataset,
-    logical: &Dataset,
-    input: &EvidenceInput,
-    plan: &Plan,
-    requirements: &[ResolutionRequirement],
+    req: VerifyRequirementsRequest<'_>,
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
-    control: &Control,
     memory_bytes: u64,
-    if_head: Option<u64>,
 ) -> Result<()> {
+    let VerifyRequirementsRequest {
+        catalog,
+        main,
+        logical,
+        input,
+        plan,
+        requirements,
+        control,
+        if_head,
+    } = req;
     if requirements.is_empty() {
         return Ok(());
     }
@@ -1104,14 +1108,16 @@ fn verify_requirements_with_memory(
                     }
                 };
                 resolution.probe_record_with_selection_at(
-                    iri.as_str(),
                     main,
                     logical,
                     granted,
-                    iri,
-                    kinds,
-                    *selection,
-                    req_idx,
+                    super::resolve::SelectionProbeRequest {
+                        key: iri.as_str(),
+                        iri,
+                        kinds,
+                        selection: *selection,
+                        req_idx,
+                    },
                 )
             }
         };
@@ -1135,13 +1141,15 @@ fn verify_requirements_with_memory(
         };
         check_deferred_literal_shapes(
             &mut resolution,
-            main,
-            logical,
-            access,
+            DeferredShapeContext {
+                main,
+                logical,
+                access,
+                limit_req_idx: err_idx,
+                control,
+            },
             passage_groups.as_mut_slice(),
             structured_groups.as_mut_slice(),
-            err_idx,
-            control,
         )?;
         return Err(err);
     }
@@ -1191,13 +1199,15 @@ fn verify_requirements_with_memory(
                 if let Some(limit) = limit {
                     check_deferred_literal_shapes(
                         &mut resolution,
-                        main,
-                        logical,
-                        access,
+                        DeferredShapeContext {
+                            main,
+                            logical,
+                            access,
+                            limit_req_idx: limit,
+                            control,
+                        },
                         &mut passage_groups.as_mut_slice()[idx + 1..],
                         structured_groups.as_mut_slice(),
-                        limit,
-                        control,
                     )?;
                 }
                 return Err(e);
@@ -1232,13 +1242,15 @@ fn verify_requirements_with_memory(
                 if let Some(limit) = limit {
                     check_deferred_literal_shapes(
                         &mut resolution,
-                        main,
-                        logical,
-                        access,
+                        DeferredShapeContext {
+                            main,
+                            logical,
+                            access,
+                            limit_req_idx: limit,
+                            control,
+                        },
                         &mut [],
                         structured_groups.as_mut_slice(),
-                        limit,
-                        control,
                     )?;
                 }
                 return Err(e);
@@ -1260,13 +1272,15 @@ fn verify_requirements_with_memory(
                 Err(e) => {
                     check_deferred_literal_shapes(
                         &mut resolution,
-                        main,
-                        logical,
-                        access,
+                        DeferredShapeContext {
+                            main,
+                            logical,
+                            access,
+                            limit_req_idx: usize::MAX,
+                            control,
+                        },
                         &mut [],
                         structured_groups.as_mut_slice(),
-                        usize::MAX,
-                        control,
                     )?;
                     return Err(e);
                 }
@@ -1281,13 +1295,15 @@ fn verify_requirements_with_memory(
                     drop(checked_passage_refs);
                     check_deferred_literal_shapes(
                         &mut resolution,
-                        main,
-                        logical,
-                        access,
+                        DeferredShapeContext {
+                            main,
+                            logical,
+                            access,
+                            limit_req_idx: usize::MAX,
+                            control,
+                        },
                         &mut [],
                         structured_groups.as_mut_slice(),
-                        usize::MAX,
-                        control,
                     )?;
                     return Err(e);
                 }
@@ -1313,13 +1329,15 @@ fn verify_requirements_with_memory(
                     drop(checked_passage_refs);
                     check_deferred_literal_shapes(
                         &mut resolution,
-                        main,
-                        logical,
-                        access,
+                        DeferredShapeContext {
+                            main,
+                            logical,
+                            access,
+                            limit_req_idx: usize::MAX,
+                            control,
+                        },
                         &mut [],
                         structured_groups.as_mut_slice(),
-                        usize::MAX,
-                        control,
                     )?;
                 }
                 return Err(e);
@@ -1362,13 +1380,15 @@ fn verify_requirements_with_memory(
                 if let Some(limit) = limit {
                     check_deferred_literal_shapes(
                         &mut resolution,
-                        main,
-                        logical,
-                        access,
+                        DeferredShapeContext {
+                            main,
+                            logical,
+                            access,
+                            limit_req_idx: limit,
+                            control,
+                        },
                         &mut [],
                         &mut structured_groups.as_mut_slice()[idx + 1..],
-                        limit,
-                        control,
                     )?;
                 }
                 return Err(e);
@@ -1566,12 +1586,16 @@ pub fn propose(
         check_expected_head()?;
     }
     let verified = verify_requirements(
-        catalog,
-        main,
-        logical,
-        input,
-        &plan,
-        requirements,
+        VerifyRequirementsRequest {
+            catalog,
+            main,
+            logical,
+            input,
+            plan: &plan,
+            requirements,
+            control,
+            if_head: options.if_head,
+        },
         &mut |ds, branch| {
             let granted = read(ds, branch)?;
             if ds.dataset_id() != main.dataset_id() {
@@ -1584,8 +1608,6 @@ pub fn propose(
             }
             Some(granted)
         },
-        control,
-        options.if_head,
     );
     if let Err(e) = verified {
         if matches!(
@@ -2490,19 +2512,21 @@ mod tests {
 
         let reads = AtomicUsize::new(0);
         let err = verify_requirements_with_memory(
-            None,
-            &ds,
-            &ds,
-            &input,
-            &plan,
-            prepared.requirements(),
+            VerifyRequirementsRequest {
+                catalog: None,
+                main: &ds,
+                logical: &ds,
+                input: &input,
+                plan: &plan,
+                requirements: prepared.requirements(),
+                control: &Control::none(),
+                if_head: None,
+            },
             &mut |_, _| {
                 reads.fetch_add(1, Ordering::Relaxed);
                 None
             },
-            &Control::none(),
             exact_classified_bytes - 1,
-            None,
         )
         .unwrap_err();
         assert_eq!(err.code(), "incomplete-evidence");
@@ -2512,19 +2536,21 @@ mod tests {
         // and enters Phase 1 (invoking `read` once before refusing with unavailable).
         let exact_reads = AtomicUsize::new(0);
         let exact_err = verify_requirements_with_memory(
-            None,
-            &ds,
-            &ds,
-            &input,
-            &plan,
-            prepared.requirements(),
+            VerifyRequirementsRequest {
+                catalog: None,
+                main: &ds,
+                logical: &ds,
+                input: &input,
+                plan: &plan,
+                requirements: prepared.requirements(),
+                control: &Control::none(),
+                if_head: None,
+            },
             &mut |_, _| {
                 exact_reads.fetch_add(1, Ordering::Relaxed);
                 None
             },
-            &Control::none(),
             exact_classified_bytes,
-            None,
         )
         .unwrap_err();
         assert_eq!(exact_err.code(), "evidence-unavailable");
@@ -2565,19 +2591,21 @@ mod tests {
         .unwrap();
         let long_reads = AtomicUsize::new(0);
         let long_err = verify_requirements_with_memory(
-            None,
-            &ds,
-            &ds,
-            &long_input,
-            &long_plan,
-            long_prepared.requirements(),
+            VerifyRequirementsRequest {
+                catalog: None,
+                main: &ds,
+                logical: &ds,
+                input: &long_input,
+                plan: &long_plan,
+                requirements: long_prepared.requirements(),
+                control: &Control::none(),
+                if_head: None,
+            },
             &mut |_, _| {
                 long_reads.fetch_add(1, Ordering::Relaxed);
                 Some(Arc::new(GraphAccess::all()))
             },
-            &Control::none(),
             4 * 1024,
-            None,
         )
         .unwrap_err();
         assert_eq!(long_err.code(), "incomplete-evidence");
@@ -2647,16 +2675,18 @@ mod tests {
         )
         .unwrap();
         verify_requirements_with_memory(
-            None,
-            ds,
-            ds,
-            input,
-            &plan,
-            prepared.requirements(),
+            VerifyRequirementsRequest {
+                catalog: None,
+                main: ds,
+                logical: ds,
+                input,
+                plan: &plan,
+                requirements: prepared.requirements(),
+                control: &Control::none(),
+                if_head: None,
+            },
             &mut |_, _| Some(Arc::new(GraphAccess::all())),
-            &Control::none(),
             memory_bytes,
-            None,
         )
     }
 

@@ -1218,23 +1218,37 @@ struct Commit {
     preview: Option<Box<crate::preview::Preview>>,
 }
 
-/// Publish `batch`, `raw_deletes` (physical quad IDs from the snapshot at `expected` in
-/// `expected_generation`) and `changes` as one commit of the evidence owner, from the
-/// head `expected` that the operation read.
-#[allow(clippy::too_many_arguments)]
-fn publish(
-    main: &Dataset,
-    logical: &Dataset,
+struct PublishCommit<'a> {
+    main: &'a Dataset,
+    logical: &'a Dataset,
     capability: ManagedWrite,
     expected: u64,
     expected_generation: Option<u64>,
-    batch: &Batch,
-    skip: &[bool],
-    raw_deletes: &[[sparkles_core::id::Id; 4]],
-    changes: &[(Quad, bool)],
-    options: &Options,
-    control: &Control,
-) -> Result<Commit> {
+    batch: &'a Batch,
+    skip: &'a [bool],
+    raw_deletes: &'a [[sparkles_core::id::Id; 4]],
+    changes: &'a [(Quad, bool)],
+    options: &'a Options,
+    control: &'a Control,
+}
+
+/// Publish `batch`, `raw_deletes` (physical quad IDs from the snapshot at `expected` in
+/// `expected_generation`) and `changes` as one commit of the evidence owner, from the
+/// head `expected` that the operation read.
+fn publish(req: PublishCommit<'_>) -> Result<Commit> {
+    let PublishCommit {
+        main,
+        logical,
+        capability,
+        expected,
+        expected_generation,
+        batch,
+        skip,
+        raw_deletes,
+        changes,
+        options,
+        control,
+    } = req;
     debug_assert!(
         raw_deletes.is_empty() || expected_generation.is_some(),
         "physical raw_deletes require fencing expected_generation"
@@ -1519,17 +1533,28 @@ struct ReplayPolicyInfo {
 /// `LegacyUnbound` pre-activation commit, or foreign lineage), omits the optional policy
 /// reference (`Ok(None)`) rather than returning unproved metadata or reading unmasked
 /// records, while preserving the authenticated replay itself.
-#[allow(clippy::too_many_arguments)]
-fn resolve_replay_policy(
-    main: &Dataset,
-    logical: &Dataset,
+struct ReplayPolicyQuery<'a> {
+    main: &'a Dataset,
+    logical: &'a Dataset,
     origin_branch: Uuid,
     commit: u64,
-    policy_name: &str,
+    policy_name: &'a str,
     policy_version: u32,
-    preparation: &crate::access::Preparation,
-    visibility: &PreparedReplayVisibility<'_>,
-) -> Result<Option<ReplayPolicyInfo>> {
+    preparation: &'a crate::access::Preparation,
+    visibility: &'a PreparedReplayVisibility<'a>,
+}
+
+fn resolve_replay_policy(query: ReplayPolicyQuery<'_>) -> Result<Option<ReplayPolicyInfo>> {
+    let ReplayPolicyQuery {
+        main,
+        logical,
+        origin_branch,
+        commit,
+        policy_name,
+        policy_version,
+        preparation,
+        visibility,
+    } = query;
     let origin_store = if origin_branch == logical.store().branch_id() {
         Some(logical.store())
     } else if origin_branch == main.dataset_id() {
@@ -1741,24 +1766,42 @@ fn triple_visible_in_views(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_replayed_review_decisions(
-    main: &Dataset,
-    options: &Options,
-    control: &Control,
-    state: &mut State<'_>,
-    settings: &Settings,
-    capability: &ManagedWrite,
-    records: &[G],
-    policy_name: &str,
+struct ReplayDecisionsRequest<'a> {
+    main: &'a Dataset,
+    options: &'a Options,
+    control: &'a Control,
+    settings: &'a Settings,
+    capability: &'a ManagedWrite,
+    records: &'a [G],
+    policy_name: &'a str,
     policy_version: u32,
     operation: Uuid,
-    probe_operation_iri: &NamedNode,
-    decisions: &[DecisionInput],
-    expected_decisions: Option<&G>,
+    probe_operation_iri: &'a NamedNode,
+    decisions: &'a [DecisionInput],
+    expected_decisions: Option<&'a G>,
+    visibility: Option<&'a PreparedReplayVisibility<'a>>,
+}
+
+fn verify_replayed_review_decisions(
+    state: &mut State<'_>,
+    req: ReplayDecisionsRequest<'_>,
     expected_supports: Option<&G>,
-    visibility: Option<&PreparedReplayVisibility<'_>>,
 ) -> Result<Vec<Decided>> {
+    let ReplayDecisionsRequest {
+        main,
+        options,
+        control,
+        settings,
+        capability,
+        records,
+        policy_name,
+        policy_version,
+        operation,
+        probe_operation_iri,
+        decisions,
+        expected_decisions,
+        visibility,
+    } = req;
     let (mut read_seen, mut write_seen) = visibility
         .map(PreparedReplayVisibility::masked_reads)
         .unwrap_or((None, None));
@@ -2046,25 +2089,27 @@ fn verify_replayed_review_decisions(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn verify_replayed_matching_decisions(
-    main: &Dataset,
-    options: &Options,
-    control: &Control,
     state: &mut State<'_>,
-    settings: &Settings,
-    capability: &ManagedWrite,
-    records: &[G],
-    policy_name: &str,
-    policy_version: u32,
-    operation: Uuid,
-    probe_operation_iri: &NamedNode,
-    decisions: &[DecisionInput],
-    expected_decisions: Option<&G>,
+    req: ReplayDecisionsRequest<'_>,
     expected_maps: Option<&G>,
     preparation: &crate::access::Preparation,
-    visibility: Option<&PreparedReplayVisibility<'_>>,
 ) -> Result<(Vec<Decided>, Option<NamedNode>)> {
+    let ReplayDecisionsRequest {
+        main,
+        options,
+        control,
+        settings,
+        capability,
+        records,
+        policy_name,
+        policy_version,
+        operation,
+        probe_operation_iri,
+        decisions,
+        expected_decisions,
+        visibility,
+    } = req;
     let (mut read_seen, mut write_seen) = visibility
         .map(PreparedReplayVisibility::masked_reads)
         .unwrap_or((None, None));
@@ -2385,6 +2430,17 @@ fn verify_replayed_matching_decisions(
     Ok((out, map_revision))
 }
 
+pub(super) struct ReviewRequest<'a> {
+    pub(super) catalog: Option<&'a Catalog>,
+    pub(super) main: &'a Dataset,
+    pub(super) logical: &'a Dataset,
+    pub(super) policy_name: &'a str,
+    pub(super) policy_version: u32,
+    pub(super) decisions: &'a [DecisionInput],
+    pub(super) options: &'a Options,
+    pub(super) control: &'a Control,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn review(
     catalog: Option<&Catalog>,
@@ -2398,33 +2454,35 @@ pub fn review(
     control: &Control,
 ) -> Result<Reviewed> {
     review_inner(
-        catalog,
-        main,
-        logical,
-        policy_name,
-        policy_version,
-        decisions,
-        options,
+        ReviewRequest {
+            catalog,
+            main,
+            logical,
+            policy_name,
+            policy_version,
+            decisions,
+            options,
+            control,
+        },
         read,
-        control,
         false,
     )
     .map(|r| r.reviewed)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn review_for_contract(
-    catalog: Option<&Catalog>,
-    main: &Dataset,
-    logical: &Dataset,
-    policy_name: &str,
-    policy_version: u32,
-    decisions: &[DecisionInput],
-    options: &Options,
+    req: ReviewRequest<'_>,
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
-    control: &Control,
 ) -> Result<ReviewReceipt> {
-    review_inner(
+    review_inner(req, read, true)
+}
+
+fn review_inner(
+    req: ReviewRequest<'_>,
+    read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
+    uniform_policy_refusal: bool,
+) -> Result<ReviewReceipt> {
+    let ReviewRequest {
         catalog,
         main,
         logical,
@@ -2432,25 +2490,8 @@ pub(super) fn review_for_contract(
         policy_version,
         decisions,
         options,
-        read,
         control,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn review_inner(
-    catalog: Option<&Catalog>,
-    main: &Dataset,
-    logical: &Dataset,
-    policy_name: &str,
-    policy_version: u32,
-    decisions: &[DecisionInput],
-    options: &Options,
-    read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
-    control: &Control,
-    uniform_policy_refusal: bool,
-) -> Result<ReviewReceipt> {
+    } = req;
     control.check()?;
     check_store(main, logical)?;
     let Some(if_head) = options.if_head else {
@@ -2507,27 +2548,31 @@ fn review_inner(
             }
         }
         return identity::review_with_stamp(
-            catalog,
-            main,
-            logical,
-            identity::Request {
-                name: policy_name,
-                policy: matching,
-                settings: &settings,
-                settings_bytes: &settings_bytes,
-                version: policy_version,
-                if_head,
-                candidates: MAX_EVIDENCE,
+            identity::IdentityReviewInput {
+                catalog,
+                main,
+                logical,
+                request: identity::Request {
+                    name: policy_name,
+                    policy: matching,
+                    settings: &settings,
+                    settings_bytes: &settings_bytes,
+                    version: policy_version,
+                    if_head,
+                    candidates: MAX_EVIDENCE,
+                },
+                decisions,
+                options,
+                control,
             },
-            decisions,
-            options,
-            access,
-            head,
-            &mask_preparation,
-            prepared_vis,
+            identity::IdentityReviewStamp {
+                access,
+                head,
+                mask_preparation: &mask_preparation,
+                prepared_vis,
+                uniform_policy_refusal,
+            },
             read,
-            control,
-            uniform_policy_refusal,
         );
     }
     let Some(policy) = settings.policies.get(policy_name) else {
@@ -2620,16 +2665,16 @@ fn review_inner(
                 }
             }
             let replay_info = if let Some(vis) = prepared_vis.as_ref() {
-                resolve_replay_policy(
+                resolve_replay_policy(ReplayPolicyQuery {
                     main,
                     logical,
                     origin_branch,
                     commit,
                     policy_name,
                     policy_version,
-                    &preparation,
-                    vis,
-                )?
+                    preparation: &preparation,
+                    visibility: vis,
+                })?
             } else {
                 None
             };
@@ -2642,22 +2687,24 @@ fn review_inner(
                     let maps_node = info.maps.clone().unwrap_or_else(|| p.supports.0.clone());
                     let maps_g = (maps_node.clone(), capability.protection(maps_node.as_str()));
                     verify_replayed_matching_decisions(
-                        main,
-                        options,
-                        control,
                         &mut state,
-                        &settings,
-                        &capability,
-                        &records,
-                        policy_name,
-                        policy_version,
-                        operation,
-                        &probe.operation_iri,
-                        decisions,
-                        Some(&dec_g),
+                        ReplayDecisionsRequest {
+                            main,
+                            options,
+                            control,
+                            settings: &settings,
+                            capability: &capability,
+                            records: &records,
+                            policy_name,
+                            policy_version,
+                            operation,
+                            probe_operation_iri: &probe.operation_iri,
+                            decisions,
+                            expected_decisions: Some(&dec_g),
+                            visibility: prepared_vis.as_ref(),
+                        },
                         Some(&maps_g),
                         &preparation,
-                        prepared_vis.as_ref(),
                     )?
                 }
                 Some(info) => {
@@ -2670,21 +2717,23 @@ fn review_inner(
                         .as_ref()
                         .map(|sup| (sup.clone(), capability.protection(sup.as_str())));
                     let out = verify_replayed_review_decisions(
-                        main,
-                        options,
-                        control,
                         &mut state,
-                        &settings,
-                        &capability,
-                        &records,
-                        policy_name,
-                        policy_version,
-                        operation,
-                        &probe.operation_iri,
-                        decisions,
-                        Some(&dec_g),
+                        ReplayDecisionsRequest {
+                            main,
+                            options,
+                            control,
+                            settings: &settings,
+                            capability: &capability,
+                            records: &records,
+                            policy_name,
+                            policy_version,
+                            operation,
+                            probe_operation_iri: &probe.operation_iri,
+                            decisions,
+                            expected_decisions: Some(&dec_g),
+                            visibility: prepared_vis.as_ref(),
+                        },
                         sup_g.as_ref().or(Some(&p.supports)),
-                        prepared_vis.as_ref(),
                     )?;
                     (out, None)
                 }
@@ -2692,21 +2741,23 @@ fn review_inner(
                     let expected_dec = (!uniform_policy_refusal).then_some(&p.decisions);
                     let expected_sup = (!uniform_policy_refusal).then_some(&p.supports);
                     let out = verify_replayed_review_decisions(
-                        main,
-                        options,
-                        control,
                         &mut state,
-                        &settings,
-                        &capability,
-                        &records,
-                        policy_name,
-                        policy_version,
-                        operation,
-                        &probe.operation_iri,
-                        decisions,
-                        expected_dec,
+                        ReplayDecisionsRequest {
+                            main,
+                            options,
+                            control,
+                            settings: &settings,
+                            capability: &capability,
+                            records: &records,
+                            policy_name,
+                            policy_version,
+                            operation,
+                            probe_operation_iri: &probe.operation_iri,
+                            decisions,
+                            expected_decisions: expected_dec,
+                            visibility: prepared_vis.as_ref(),
+                        },
                         expected_sup,
-                        prepared_vis.as_ref(),
                     )?;
                     (out, None)
                 }
@@ -3061,19 +3112,19 @@ fn review_inner(
     let changes = output_changes(&mut state, &p, touched, &owned_now, &mut changed)?;
     check_identities(&mut state, &batch, &records, &skip)?;
     drop(state);
-    let committed = publish(
+    let committed = publish(PublishCommit {
         main,
         logical,
         capability,
-        if_head,
-        None,
-        &batch,
-        &skip,
-        &[],
-        &changes,
+        expected: if_head,
+        expected_generation: None,
+        batch: &batch,
+        skip: &skip,
+        raw_deletes: &[],
+        changes: &changes,
         options,
         control,
-    )?;
+    })?;
     drop(held);
     Ok(ReviewReceipt {
         reviewed: Reviewed {
@@ -3560,19 +3611,19 @@ pub(super) fn withdraw_for_contract(
     let skip = vec![false; batch.records.len()];
     check_identities(&mut state, &batch, &records, &skip)?;
     drop(state);
-    let committed = publish(
+    let committed = publish(PublishCommit {
         main,
         logical,
         capability,
-        head.commit,
-        None,
-        &batch,
-        &skip,
-        &[],
-        &changes,
+        expected: head.commit,
+        expected_generation: None,
+        batch: &batch,
+        skip: &skip,
+        raw_deletes: &[],
+        changes: &changes,
         options,
         control,
-    )?;
+    })?;
     Ok(WithdrawReceipt {
         withdrawn: Withdrawn {
             operation: batch.operation_iri.clone(),
@@ -3700,7 +3751,7 @@ pub fn reconcile_projection(
     access: Option<Arc<GraphAccess>>,
     control: &Control,
 ) -> Result<ReconciledProjection> {
-    reconcile_projection_with_budget(
+    reconcile_projection_with_budget(ReconcileBudgetRequest {
         main,
         logical,
         policy_name,
@@ -3708,21 +3759,34 @@ pub fn reconcile_projection(
         options,
         access,
         control,
-        super::resolve::MEMORY_BYTES,
-    )
+        memory_bytes: super::resolve::MEMORY_BYTES,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn reconcile_projection_with_budget(
-    main: &Dataset,
-    logical: &Dataset,
-    policy_name: &str,
+struct ReconcileBudgetRequest<'a> {
+    main: &'a Dataset,
+    logical: &'a Dataset,
+    policy_name: &'a str,
     policy_version: Option<u32>,
-    options: &Options,
+    options: &'a Options,
     access: Option<Arc<GraphAccess>>,
-    control: &Control,
+    control: &'a Control,
     memory_bytes: u64,
+}
+
+fn reconcile_projection_with_budget(
+    req: ReconcileBudgetRequest<'_>,
 ) -> Result<ReconciledProjection> {
+    let ReconcileBudgetRequest {
+        main,
+        logical,
+        policy_name,
+        policy_version,
+        options,
+        access,
+        control,
+        memory_bytes,
+    } = req;
     control.check()?;
     let preparation = crate::access::Preparation::new(control.clone(), memory_bytes)
         .map_err(budget_to_incomplete)?;
@@ -4314,19 +4378,19 @@ pub fn reconcile_projection_prepared(
     logical
         .store()
         .failpoint("evidence-reconcile-before-publish");
-    let committed = publish(
+    let committed = publish(PublishCommit {
         main,
         logical,
         capability,
-        head.commit,
-        Some(head.generation.uid),
-        &batch,
-        &skip,
-        &delete_ids,
-        &insert_quads,
+        expected: head.commit,
+        expected_generation: Some(head.generation.uid),
+        batch: &batch,
+        skip: &skip,
+        raw_deletes: &delete_ids,
+        changes: &insert_quads,
         options,
         control,
-    )?;
+    })?;
     logical
         .store()
         .failpoint("evidence-reconcile-after-publish");
@@ -4406,16 +4470,16 @@ mod tests {
             "test budget must admit the Preparation constructor so State reads hit it"
         );
         let opts = Options::new(NamedNode::new("urn:reviewer").unwrap());
-        let err = reconcile_projection_with_budget(
-            &ds,
-            &ds,
-            "main",
-            Some(1),
-            &opts,
-            None,
-            &Control::none(),
-            budget,
-        )
+        let err = reconcile_projection_with_budget(ReconcileBudgetRequest {
+            main: &ds,
+            logical: &ds,
+            policy_name: "main",
+            policy_version: Some(1),
+            options: &opts,
+            access: None,
+            control: &Control::none(),
+            memory_bytes: budget,
+        })
         .unwrap_err();
         assert_eq!(err.code(), "incomplete-evidence", "{err}");
     }
@@ -4489,31 +4553,31 @@ mod tests {
 
         let head = ds.store().head_commit().seq;
         let opts = Options::new(NamedNode::new("urn:reviewer").unwrap());
-        let err = reconcile_projection_with_budget(
-            &ds,
-            &ds,
-            "main",
-            Some(1),
-            &opts,
-            None,
-            &Control::none(),
-            tight,
-        )
+        let err = reconcile_projection_with_budget(ReconcileBudgetRequest {
+            main: &ds,
+            logical: &ds,
+            policy_name: "main",
+            policy_version: Some(1),
+            options: &opts,
+            access: None,
+            control: &Control::none(),
+            memory_bytes: tight,
+        })
         .unwrap_err();
         assert_eq!(err.code(), "incomplete-evidence", "{err}");
         assert_eq!(ds.store().head_commit().seq, head);
 
         // With enough allowance, reconciliation succeeds and supersedes all 100 predecessors.
-        let rec = reconcile_projection_with_budget(
-            &ds,
-            &ds,
-            "main",
-            Some(1),
-            &opts,
-            None,
-            &Control::none(),
-            2 << 20,
-        )
+        let rec = reconcile_projection_with_budget(ReconcileBudgetRequest {
+            main: &ds,
+            logical: &ds,
+            policy_name: "main",
+            policy_version: Some(1),
+            options: &opts,
+            access: None,
+            control: &Control::none(),
+            memory_bytes: 2 << 20,
+        })
         .unwrap();
         assert!(rec.committed);
     }
