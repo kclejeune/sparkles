@@ -533,6 +533,7 @@ impl PreparedCache {
 
     /// Fetch or prepare both geometries for a candidate pair, admitting growth (and
     /// releasing evictions) against a scoped [`Charge`].
+    #[cfg(test)]
     pub(crate) fn get_pair_scoped(
         &mut self,
         charge: &Charge<'_>,
@@ -542,28 +543,30 @@ impl PreparedCache {
         id_b: Id,
         geom_b: &GeomRef,
     ) -> (Option<&Prepared>, Option<&Prepared>) {
-        self.get_pair_scoped_hint(
+        self.get_pair_scoped_opt(
             charge,
             charged,
-            (id_a, geom_a, false),
-            (id_b, geom_b, false),
+            Some((id_a, geom_a, false)),
+            Some((id_b, geom_b, false)),
         )
     }
 
-    /// Like [`Self::get_pair_scoped`], with optional per-side hints to prepare immediately
-    /// (for outer probe items known to have at least `PREPARE_ABOVE` candidates).
-    pub(crate) fn get_pair_scoped_hint(
+    /// Fetch or prepare up to two geometries for a candidate pair, admitting growth (and
+    /// releasing evictions) against a scoped [`Charge`]. Either side may pass `None` to opt
+    /// out of caching — e.g. when a geometry comes from a query-leased [`ColumnEntry`] that
+    /// may drop its lease before this pull-local cache is cleared.
+    pub(crate) fn get_pair_scoped_opt(
         &mut self,
         charge: &Charge<'_>,
         charged: &mut u64,
-        (id_a, geom_a, force_a): (Id, &GeomRef, bool),
-        (id_b, geom_b, force_b): (Id, &GeomRef, bool),
+        a: Option<(Id, &GeomRef, bool)>,
+        b: Option<(Id, &GeomRef, bool)>,
     ) -> (Option<&Prepared>, Option<&Prepared>) {
-        if self.budget == 0 {
+        if self.budget == 0 || (a.is_none() && b.is_none()) {
             return (None, None);
         }
-        let ka = PrepKey::of(id_a, geom_a);
-        let kb = PrepKey::of(id_b, geom_b);
+        let ka = a.map(|(id_a, geom_a, _)| PrepKey::of(id_a, geom_a));
+        let kb = b.map(|(id_b, geom_b, _)| PrepKey::of(id_b, geom_b));
         let mut admit = |target: u64| {
             if target == *charged {
                 return true;
@@ -575,11 +578,21 @@ impl PreparedCache {
                 false
             }
         };
-        let ia = self.ensure(ka, geom_a, None, force_a, &mut admit);
-        let ib = if ka == kb {
-            ia
-        } else {
-            self.ensure(kb, geom_b, ia, force_b, &mut admit)
+        let ia = match (ka, a) {
+            (Some(k), Some((_, geom_a, force_a))) => {
+                self.ensure(k, geom_a, None, force_a, &mut admit)
+            }
+            _ => None,
+        };
+        let ib = match (kb, b) {
+            (Some(k), Some((_, geom_b, force_b))) => {
+                if ka == Some(k) {
+                    ia
+                } else {
+                    self.ensure(k, geom_b, ia, force_b, &mut admit)
+                }
+            }
+            _ => None,
         };
         (
             ia.and_then(|i| self.slots[i].prep.as_ref()),
@@ -773,13 +786,35 @@ impl<'a> Exact<'a> {
         (id_a, a, force_a): (Id, &GeomRef, bool),
         (id_b, b, force_b): (Id, &GeomRef, bool),
     ) -> (bool, bool) {
+        self.holds_cached_opts(
+            cache,
+            charge,
+            charged,
+            (id_a, a, force_a, true),
+            (id_b, b, force_b, true),
+        )
+    }
+
+    fn holds_cached_opts(
+        &self,
+        cache: &mut PreparedCache,
+        charge: &Charge<'_>,
+        charged: &mut u64,
+        (id_a, a, force_a, allow_a): (Id, &GeomRef, bool, bool),
+        (id_b, b, force_b, allow_b): (Id, &GeomRef, bool, bool),
+    ) -> (bool, bool) {
         if !self.sized(a, b) {
             return (false, true);
         }
         if !self.prepares() {
             return self.holds(a, b);
         }
-        match cache.get_pair_scoped_hint(charge, charged, (id_a, a, force_a), (id_b, b, force_b)) {
+        match cache.get_pair_scoped_opt(
+            charge,
+            charged,
+            allow_a.then_some((id_a, a, force_a)),
+            allow_b.then_some((id_b, b, force_b)),
+        ) {
             (Some(pa), Some(pb)) => self.holds_both(pa, pb),
             (Some(pa), None) => self.holds_left(pa, b),
             (None, Some(pb)) => self.holds_right(a, pb),
@@ -1629,21 +1664,22 @@ fn probe<'c>(
                         let Ok(geom) = super::memo::noted(ctx, g[0].entry.geom(&ctx.snap)) else {
                             continue;
                         };
+                        let allow_inner = !g[0].entry.has_query_lease();
                         let (ok, skipped) = if outer_is_left {
-                            exact.holds_cached_hint(
+                            exact.holds_cached_opts(
                                 &mut cache,
                                 &prep_charge,
                                 &mut prep_charged,
-                                (it.id, &it.geom, hint_outer),
-                                (g[0].o, &geom, false),
+                                (it.id, &it.geom, hint_outer, true),
+                                (g[0].o, &geom, false, allow_inner),
                             )
                         } else {
-                            exact.holds_cached_hint(
+                            exact.holds_cached_opts(
                                 &mut cache,
                                 &prep_charge,
                                 &mut prep_charged,
-                                (g[0].o, &geom, false),
-                                (it.id, &it.geom, hint_outer),
+                                (g[0].o, &geom, false, allow_inner),
+                                (it.id, &it.geom, hint_outer, true),
                             )
                         };
                         st.approx_skipped += u64::from(skipped);

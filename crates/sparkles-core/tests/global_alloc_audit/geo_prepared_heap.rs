@@ -451,3 +451,82 @@ fn pos_outer_recheck_refuses_foreign_array_geojson_within_memory_cap() {
         "physical peak heap delta {peak_delta} must stay under query cap {cap_bytes}"
     );
 }
+
+/// Review r5 P1.1: Pre-admission `Prepared` sizing (`estimate_retained_mem_size` /
+/// `estimate_mem_size` -> `max_self_crossings` / `cross_ring_pairs`) must allocate zero
+/// heap bytes even on a 256-part MultiPolygon (or 256-part closed MultiLineString /
+/// multi-hole Polygon) whose insertion is rejected by the cache budget.
+#[test]
+fn rejected_multiring_estimation_allocates_zero_heap_bytes() {
+    let _serial = serial();
+    let polygons: Vec<String> = (0..256)
+        .map(|i| {
+            let x = 3 * (i % 16);
+            let y = 3 * (i / 16);
+            format!(
+                "(({x} {y},{} {y},{} {},{x} {},{x} {y}))",
+                x + 1,
+                x + 1,
+                y + 1,
+                y + 1
+            )
+        })
+        .collect();
+    let mp_geom = Arc::new(
+        parse(
+            &format!("MULTIPOLYGON({})", polygons.join(",")),
+            WKT_LITERAL,
+        )
+        .unwrap(),
+    );
+
+    let closed_lines: Vec<String> = (0..256)
+        .map(|i| {
+            let x = 3 * (i % 16);
+            let y = 3 * (i / 16);
+            format!(
+                "({x} {y},{} {y},{} {},{x} {},{x} {y})",
+                x + 1,
+                x + 1,
+                y + 1,
+                y + 1
+            )
+        })
+        .collect();
+    let mls_geom = Arc::new(
+        parse(
+            &format!("MULTILINESTRING({})", closed_lines.join(",")),
+            WKT_LITERAL,
+        )
+        .unwrap(),
+    );
+
+    let store = Store::in_memory(StoreOptions::default());
+    for (label, geom) in [
+        ("multipolygon_256", mp_geom),
+        ("closed_multilinestring_256", mls_geom),
+    ] {
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = 4096;
+        assert!(ctx.charge(4097).is_err());
+        let ops = [(Id::vocab(1), geom, true)];
+        let mut credited = 0u64;
+        let mut settled = 0u64;
+        let base = reset_thread_peak();
+        audit_prepared_cache_ops(&ctx, 512, &ops, |step, peak, live, _| {
+            if step == 0 {
+                credited = peak;
+                settled = live;
+            }
+        });
+        let physical_peak = (thread_peak() - base).max(0) as u64;
+        let final_live = thread_live() - base;
+        assert_eq!(credited, 0, "{label}: rejected op should admit 0 bytes");
+        assert_eq!(settled, 0, "{label}: rejected op should settle at 0 bytes");
+        assert_eq!(
+            physical_peak, 0,
+            "{label}: pre-admission sizing allocated {physical_peak} heap bytes on rejected op"
+        );
+        assert_eq!(final_live, 0, "{label}: leaked {final_live} bytes");
+    }
+}

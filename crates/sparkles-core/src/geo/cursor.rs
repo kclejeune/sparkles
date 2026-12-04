@@ -3473,13 +3473,29 @@ impl ExactTest {
         (id_a, a): (Id, &GeomRef),
         (id_b, b): (Id, &GeomRef),
     ) -> (bool, bool) {
+        self.holds_cached_opts(cache, charge, charged, (id_a, a, true), (id_b, b, true))
+    }
+
+    fn holds_cached_opts(
+        &self,
+        cache: &mut PreparedCache,
+        charge: &Charge<'_>,
+        charged: &mut u64,
+        (id_a, a, allow_a): (Id, &GeomRef, bool),
+        (id_b, b, allow_b): (Id, &GeomRef, bool),
+    ) -> (bool, bool) {
         if !self.sized(a, b) {
             return (false, true);
         }
         if !self.prepares() {
             return self.holds(a, b);
         }
-        match cache.get_pair_scoped(charge, charged, id_a, a, id_b, b) {
+        match cache.get_pair_scoped_opt(
+            charge,
+            charged,
+            allow_a.then_some((id_a, a, false)),
+            allow_b.then_some((id_b, b, false)),
+        ) {
             (Some(pa), Some(pb)) => self.holds_both(pa, pb),
             (Some(pa), None) => self.holds_left(pa, b),
             (None, Some(pb)) => self.holds_right(a, pb),
@@ -4043,13 +4059,21 @@ impl ProbeSink<'_, '_> {
     }
 
     fn holds_pair(&mut self, id_a: Id, a: &GeomRef, id_b: Id, b: &GeomRef) -> (bool, bool) {
+        self.holds_pair_opts((id_a, a, true), (id_b, b, true))
+    }
+
+    fn holds_pair_opts(
+        &mut self,
+        (id_a, a, allow_a): (Id, &GeomRef, bool),
+        (id_b, b, allow_b): (Id, &GeomRef, bool),
+    ) -> (bool, bool) {
         if let Some(charge) = self.prep_charge.as_ref() {
-            self.exact.holds_cached(
+            self.exact.holds_cached_opts(
                 self.prep_cache,
                 charge,
                 self.prep_charged,
-                (id_a, a),
-                (id_b, b),
+                (id_a, a, allow_a),
+                (id_b, b, allow_b),
             )
         } else {
             self.exact.holds(a, b)
@@ -5252,10 +5276,17 @@ impl SpatialJoinEngine {
                     }
                     let pass = match noted(sink.ctx, h.entry.geom(&sink.ctx.snap)) {
                         Ok(geom) => {
+                            let allow_inner = !h.entry.has_query_lease();
                             let (ok, skipped) = if outer_is_left {
-                                sink.holds_pair(it.id, &it.geom, h.o, &geom)
+                                sink.holds_pair_opts(
+                                    (it.id, &it.geom, true),
+                                    (h.o, &geom, allow_inner),
+                                )
                             } else {
-                                sink.holds_pair(h.o, &geom, it.id, &it.geom)
+                                sink.holds_pair_opts(
+                                    (h.o, &geom, allow_inner),
+                                    (it.id, &it.geom, true),
+                                )
                             };
                             sink.st.approx_skipped += u64::from(skipped);
                             ok
@@ -5604,10 +5635,21 @@ impl SpatialJoinEngine {
                     }
                     let pass = match noted(sink.ctx, h.entry.geom(&sink.ctx.snap)) {
                         Ok(geom) => {
+                            // Never cache query-leased recheck entries in the pull-local
+                            // `PreparedCache`, since the cache outlives `ActivePosProbe`
+                            // and `h.entry` within a single `next()` pull.
+                            let allow_outer = !active._entry.has_query_lease();
+                            let allow_inner = !h.entry.has_query_lease();
                             let (ok, skipped) = if outer_is_left {
-                                sink.holds_pair(active.o, &active.geom, h.o, &geom)
+                                sink.holds_pair_opts(
+                                    (active.o, &active.geom, allow_outer),
+                                    (h.o, &geom, allow_inner),
+                                )
                             } else {
-                                sink.holds_pair(h.o, &geom, active.o, &active.geom)
+                                sink.holds_pair_opts(
+                                    (h.o, &geom, allow_inner),
+                                    (active.o, &active.geom, allow_outer),
+                                )
                             };
                             sink.st.approx_skipped += u64::from(skipped);
                             ok
@@ -7684,5 +7726,137 @@ mod tests {
             total += batch.len();
         }
         assert_eq!(total, 40);
+    }
+
+    /// Review r5 P1.2: Pull-local `PreparedCache` must not retain a query-leased rechecked
+    /// outer polygon (`>= 16` vertices) after `ActivePosProbe` finishes and drops its
+    /// `ColumnEntry` lease within the same `next()` pull.
+    #[test]
+    fn pos_outer_recheck_does_not_retain_leased_polygon_in_pull_prep_cache() {
+        use crate::io::{RdfFormat, Source};
+        use crate::sparql::{CursorOptions, FallbackPolicy, QueryOptions, select_cursor};
+
+        // Two distinct >= 16-vertex polygons (each > 64 bytes WKT -> skipped -> rechecked
+        // with a `QueryMemoryLease` attached to `ColumnEntry`) and 80 matching inner points
+        // so `open_no_children` enters `IndexIndexProbe` directly (ratio 2:80 > 32).
+        let circle = |cx: f64, cy: f64, r: f64, n: usize| -> String {
+            let mut pts = Vec::with_capacity(n + 1);
+            for i in 0..=n {
+                let a = std::f64::consts::TAU * (i % n) as f64 / n as f64;
+                pts.push(format!("{:.4} {:.4}", cx + r * a.cos(), cy + r * a.sin()));
+            }
+            format!("POLYGON(({}))", pts.join(", "))
+        };
+        let poly_a = circle(0.0, 0.0, 5.0, 20);
+        let poly_b = circle(20.0, 0.0, 5.0, 20);
+        assert!(poly_a.len() > 64 && poly_b.len() > 64);
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut nq = String::new();
+        nq.push_str(&format!(
+            "<urn:outer:a> <urn:l> \"{poly_a}\"^^<{}> .\n\
+             <urn:outer:b> <urn:l> \"{poly_b}\"^^<{}> .\n",
+            vocab::WKT_LITERAL,
+            vocab::WKT_LITERAL
+        ));
+        for i in 0..40usize {
+            nq.push_str(&format!(
+                "<urn:r:a:{i}> <urn:r> \"POINT(0.0 0.0)\"^^<{}> .\n\
+                 <urn:r:b:{i}> <urn:r> \"POINT(20.0 0.0)\"^^<{}> .\n",
+                vocab::WKT_LITERAL,
+                vocab::WKT_LITERAL
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        let cfg = super::super::GeoConfig {
+            predicates: vec!["urn:l".into(), "urn:r".into()],
+            max_geometry_bytes: 64,
+            ..Default::default()
+        };
+        store.enable_geo(cfg.clone()).unwrap();
+        store.wait_geo();
+
+        // 1. Direct ownership check: a rechecked `ColumnEntry` carries a query lease, so
+        //    `ProbeSink::holds_pair_opts` skips inserting it into the pull-local `PreparedCache`
+        //    and dropping the `ColumnEntry` immediately frees the geometry (`strong_count == 1`).
+        let snap = store.snapshot();
+        let pred_l = snap.lookup_iri("urn:l").unwrap();
+        let ctx = Ctx::new(snap.clone());
+        let mut scan_l = PrefixScan::new(Perm::Pos, &[pred_l.0]);
+        let mut raw = Vec::new();
+        scan_l
+            .next_chunk(&ctx, &mut raw, 8, &mut |_| Ok(()))
+            .unwrap();
+        assert_eq!(raw.len(), 2);
+        let o_a = Id(raw[0][1]);
+        let entry_a = search::recheck_controlled(&ctx, o_a, &cfg)
+            .unwrap()
+            .expect("rechecked polygon entry");
+        assert!(
+            entry_a.has_query_lease(),
+            "rechecked entry must own a QueryMemoryLease"
+        );
+        let geom_a = entry_a.geom(&ctx.snap).unwrap();
+        assert_eq!(geom_a.vertices, 21);
+        let pt_a = Arc::new(super::super::parse("POINT(0 0)", vocab::WKT_LITERAL).unwrap());
+        let pt_b = Arc::new(super::super::parse("POINT(20 0)", vocab::WKT_LITERAL).unwrap());
+        let exact = ExactTest::new(&ctx, &JoinTest::Relation(Relation::SfIntersects));
+        let mut cache = PreparedCache::new_budget(256 * 1024);
+        let prep_charge = ctx.charge(0).unwrap();
+        let mut prep_charged = 0u64;
+        let (ok_a, _) = exact.holds_cached_opts(
+            &mut cache,
+            &prep_charge,
+            &mut prep_charged,
+            (o_a, &geom_a, !entry_a.has_query_lease()),
+            (Id::vocab(998), &pt_a, true),
+        );
+        let (ok_b, _) = exact.holds_cached_opts(
+            &mut cache,
+            &prep_charge,
+            &mut prep_charged,
+            (o_a, &geom_a, !entry_a.has_query_lease()),
+            (Id::vocab(999), &pt_b, true),
+        );
+        assert!(ok_a ^ ok_b);
+        assert_eq!(
+            cache.len(),
+            0,
+            "query-leased outer geometry must not be retained in pull-local PreparedCache"
+        );
+        // Dropping `entry_a` leaves only our local `geom_a` (no hidden owner in `cache`).
+        drop(entry_a);
+        assert_eq!(Arc::strong_count(&geom_a), 1);
+        drop(geom_a);
+        drop(prep_charge);
+
+        // 2. End-to-end single-pull check across BOTH skipped >=16-vertex outer polygon groups
+        //    (`batch_rows = 256` pulls both groups inside one `next()` call).
+        let query = "SELECT ?a ?b WHERE { \
+            ?a <urn:l> ?x . ?b <urn:r> ?y . \
+            FILTER(<http://www.opengis.net/def/function/geosparql/sfIntersects>(?x, ?y)) \
+        }";
+        let mut cur = select_cursor(
+            snap,
+            query,
+            &QueryOptions {
+                max_memory_bytes: Some(2 * 1024 * 1024),
+                no_cache: true,
+                ..Default::default()
+            },
+            &CursorOptions {
+                fallback: FallbackPolicy::RejectMaterialization,
+                batch_rows: 256,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut rows = 0usize;
+        while let Some(batch) = cur.next_batch().unwrap() {
+            rows += batch.len();
+        }
+        assert_eq!(rows, 80);
     }
 }

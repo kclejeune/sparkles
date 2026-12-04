@@ -370,6 +370,19 @@ impl ColumnEntry {
         self.bbox.map(f64::from)
     }
 
+    /// Whether this entry owns a query-scoped memory lease (`Source::Parsed { _charge: Some(_) }`)
+    /// that must not be outlived by an unleased `GeomRef` clone in a pull-local `PreparedCache`.
+    #[inline]
+    pub(crate) fn has_query_lease(&self) -> bool {
+        matches!(
+            self.geom,
+            Source::Parsed {
+                _charge: Some(_),
+                ..
+            }
+        )
+    }
+
     /// The envelope as the trees hold it.
     pub(crate) fn bbox(&self) -> [f32; 4] {
         self.bbox

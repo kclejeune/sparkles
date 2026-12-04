@@ -217,35 +217,43 @@ impl Prepared {
     }
 
     /// Sum of `s_i * s_j` across distinct rings `(i < j)` whose bounding boxes intersect
-    /// (falling back to the O(N) closed-form upper bound when there are more than 256 rings).
-    fn cross_ring_pairs(rings: &[&georust::LineString<f64>]) -> usize {
-        if rings.len() <= 1 {
-            return 0;
-        }
-        if rings.len() > 256 {
-            let mut sum = 0usize;
-            let mut sum_sq = 0usize;
-            for r in rings {
-                let s = r.0.len().saturating_sub(1);
-                sum = sum.saturating_add(s);
-                sum_sq = sum_sq.saturating_add(s.saturating_mul(s));
-            }
-            return sum.saturating_mul(sum).saturating_sub(sum_sq) / 2;
-        }
-        let mut rects = Vec::with_capacity(rings.len());
+    /// without allocating on the heap (uses a fixed 256-entry stack array, falling back to
+    /// the O(N) closed-form upper bound when there are more than 256 rings).
+    fn cross_ring_pairs<'a>(rings: impl Iterator<Item = &'a georust::LineString<f64>>) -> usize {
+        const STACK_CAP: usize = 256;
+        let mut rects = [([0.0f64; 4], 0usize); STACK_CAP];
+        let mut count = 0usize;
+        let mut sum = 0usize;
+        let mut sum_sq = 0usize;
+        let mut overflow = false;
         for r in rings {
             let s = r.0.len().saturating_sub(1);
-            if s > 0
-                && let Some(rect) = r.bounding_rect()
-            {
-                rects.push((rect, s));
+            if s == 0 {
+                continue;
+            }
+            sum = sum.saturating_add(s);
+            sum_sq = sum_sq.saturating_add(s.saturating_mul(s));
+            if !overflow {
+                if count >= STACK_CAP {
+                    overflow = true;
+                } else if let Some(rect) = r.bounding_rect() {
+                    let (min, max) = (rect.min(), rect.max());
+                    rects[count] = ([min.x, min.y, max.x, max.y], s);
+                    count += 1;
+                }
             }
         }
+        if count <= 1 && !overflow {
+            return 0;
+        }
+        if overflow {
+            return sum.saturating_mul(sum).saturating_sub(sum_sq) / 2;
+        }
         let mut pairs = 0usize;
-        for i in 0..rects.len() {
+        for i in 0..count {
             let (ra, sa) = rects[i];
-            for &(rb, sb) in &rects[i + 1..] {
-                if ra.intersects(&rb) {
+            for &(rb, sb) in &rects[i + 1..count] {
+                if ra[0] <= rb[2] && rb[0] <= ra[2] && ra[1] <= rb[3] && rb[1] <= ra[3] {
                     pairs = pairs.saturating_add(sa.saturating_mul(sb));
                 }
             }
@@ -256,9 +264,9 @@ impl Prepared {
     /// Upper bound on self-intersection pairs that `geo` 0.33.1's `GeometryGraph::compute_self_nodes`
     /// (`RStarEdgeSetIntersector::compute_intersections_within_set`) can record while preparing `g`.
     ///
-    /// Single-ring polygons, closed single linestrings, and disjoint multipolygons have 0 pairs.
-    /// Open linestrings, open multilinestrings, geometry collections, and overlapping multi-ring
-    /// geometries can produce quadratically many edge intersections and `NodeMap` entries.
+    /// Runs completely without heap allocation so sizing passes never allocate before memory
+    /// admission. Single-ring polygons, closed single linestrings, and disjoint multipolygons
+    /// have 0 pairs.
     fn max_self_crossings(g: &Geometry<f64>) -> usize {
         match g {
             Geometry::Point(_)
@@ -278,24 +286,18 @@ impl Prepared {
                 if p.interiors().is_empty() {
                     0
                 } else {
-                    let mut rings = Vec::with_capacity(1 + p.interiors().len());
-                    rings.push(p.exterior());
-                    rings.extend(p.interiors().iter());
-                    Self::cross_ring_pairs(&rings)
+                    Self::cross_ring_pairs(
+                        std::iter::once(p.exterior()).chain(p.interiors().iter()),
+                    )
                 }
             }
-            Geometry::MultiPolygon(mp) => {
-                let mut rings = Vec::new();
-                for p in &mp.0 {
-                    rings.push(p.exterior());
-                    rings.extend(p.interiors().iter());
-                }
-                Self::cross_ring_pairs(&rings)
-            }
+            Geometry::MultiPolygon(mp) => Self::cross_ring_pairs(
+                mp.0.iter()
+                    .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors().iter())),
+            ),
             Geometry::MultiLineString(mls) => {
                 if mls.is_closed() {
-                    let rings: Vec<&georust::LineString<f64>> = mls.0.iter().collect();
-                    Self::cross_ring_pairs(&rings)
+                    Self::cross_ring_pairs(mls.0.iter())
                 } else {
                     let s = Self::total_segments(g);
                     s.saturating_mul(s.saturating_sub(1)) / 2
