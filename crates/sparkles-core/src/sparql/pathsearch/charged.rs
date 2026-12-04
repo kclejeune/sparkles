@@ -774,7 +774,7 @@ impl TreePathIter {
                 let mut edges = Vec::with_capacity(self.links.len());
                 if self.forward {
                     for (idx, (node, q)) in self.links.iter().rev().enumerate() {
-                        if idx.is_multiple_of(4096) {
+                        if C::CHARGED && idx.is_multiple_of(4096) {
                             ctx.check()?;
                         }
                         edges.push(Edge {
@@ -786,7 +786,7 @@ impl TreePathIter {
                     }
                 } else {
                     for (idx, (node, q)) in self.links.iter().enumerate() {
-                        if idx.is_multiple_of(4096) {
+                        if C::CHARGED && idx.is_multiple_of(4096) {
                             ctx.check()?;
                         }
                         edges.push(Edge {
@@ -1033,6 +1033,43 @@ pub(super) fn scan_lane_charged<O: ChargedSink, C: ByteCharge>(
     skip_self: bool,
     out: &mut O,
     cap: usize,
+    charge: Option<(&mut C, u64)>,
+) -> Result<()> {
+    scan_lane_impl::<O, C, true>(
+        dedup, sweeps, ctx, spec, lane, frontier, rev, skip_self, out, cap, charge,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_lane_eager<O: ChargedSink>(
+    dedup: bool,
+    sweeps: &mut u64,
+    ctx: &Ctx,
+    spec: &PathSearchSpec,
+    lane: &Lane,
+    frontier: &[u64],
+    rev: bool,
+    skip_self: bool,
+    out: &mut O,
+    cap: usize,
+) -> Result<()> {
+    scan_lane_impl::<O, NoopCharge, false>(
+        dedup, sweeps, ctx, spec, lane, frontier, rev, skip_self, out, cap, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_lane_impl<O: ChargedSink, C: ByteCharge, const POLL: bool>(
+    dedup: bool,
+    sweeps: &mut u64,
+    ctx: &Ctx,
+    spec: &PathSearchSpec,
+    lane: &Lane,
+    frontier: &[u64],
+    rev: bool,
+    skip_self: bool,
+    out: &mut O,
+    cap: usize,
     mut charge: Option<(&mut C, u64)>,
 ) -> Result<()> {
     let snap = &ctx.snap;
@@ -1075,41 +1112,50 @@ pub(super) fn scan_lane_charged<O: ChargedSink, C: ByteCharge>(
                 }
                 None => std::slice::from_ref(&x),
             };
-            snap.scan_between_cols_checked(
-                lane.perm,
-                pad(key, 0),
-                pad(key, u64::MAX),
-                mask,
-                || ctx.check(),
-                |c| {
-                    match c {
-                        Chunk::Block(b, s, e) => {
-                            for i in s..e {
+            let on_chunk = |c: Chunk<'_>| -> Result<bool> {
+                match c {
+                    Chunk::Block(b, s, e) => {
+                        for i in s..e {
+                            if POLL {
                                 scanned += 1;
                                 if scanned.is_multiple_of(4096) {
                                     ctx.check()?;
                                 }
-                                let p = pc.map_or(fixed_p, |c| b.cols[c][i]);
-                                emit(x, b.cols[nc][i], p, b.cols[gc][i], out)?;
-                                if out.len() >= cap {
-                                    return Ok(false);
-                                }
+                            }
+                            let p = pc.map_or(fixed_p, |c| b.cols[c][i]);
+                            emit(x, b.cols[nc][i], p, b.cols[gc][i], out)?;
+                            if POLL && out.len() >= cap {
+                                return Ok(false);
                             }
                         }
-                        Chunk::Row(k) => {
+                    }
+                    Chunk::Row(k) => {
+                        if POLL {
                             scanned += 1;
                             if scanned.is_multiple_of(4096) {
                                 ctx.check()?;
                             }
-                            emit(x, k[nc], pc.map_or(fixed_p, |c| k[c]), k[gc], out)?;
                         }
+                        emit(x, k[nc], pc.map_or(fixed_p, |c| k[c]), k[gc], out)?;
                     }
-                    if O::CHECKS {
-                        ctx.check()?;
-                    }
-                    Ok(out.len() < cap)
-                },
-            )?;
+                }
+                if O::CHECKS {
+                    ctx.check()?;
+                }
+                Ok(out.len() < cap)
+            };
+            if POLL {
+                snap.scan_between_cols_checked(
+                    lane.perm,
+                    pad(key, 0),
+                    pad(key, u64::MAX),
+                    mask,
+                    || ctx.check(),
+                    on_chunk,
+                )?;
+            } else {
+                snap.scan_between_cols(lane.perm, pad(key, 0), pad(key, u64::MAX), mask, on_chunk)?;
+            }
         }
         return Ok(());
     }
@@ -1129,55 +1175,68 @@ pub(super) fn scan_lane_charged<O: ChargedSink, C: ByteCharge>(
     };
     let mut j = 0;
     let mut scanned = 0usize;
-    snap.scan_between_cols_checked(
-        lane.perm,
-        pad(lo, 0),
-        pad(hi, u64::MAX),
-        mask,
-        || ctx.check(),
-        |c| {
+    let on_chunk = |c: Chunk<'_>| -> Result<bool> {
+        if POLL {
             ctx.check()?;
-            match c {
-                Chunk::Block(b, s, e) => {
-                    let keys = &b.cols[kc][s..e];
-                    let mut i = 0;
-                    while i < keys.len() && j < frontier.len() {
+        }
+        match c {
+            Chunk::Block(b, s, e) => {
+                let keys = &b.cols[kc][s..e];
+                let mut i = 0;
+                while i < keys.len() && j < frontier.len() {
+                    if POLL {
                         scanned += 1;
                         if scanned.is_multiple_of(4096) {
                             ctx.check()?;
                         }
-                        let (k, f) = (keys[i], frontier[j]);
-                        if k < f {
-                            i += keys[i..].partition_point(|&x| x < f);
-                        } else if k > f {
-                            j += frontier[j..].partition_point(|&x| x < k);
-                        } else {
-                            while i < keys.len() && keys[i] == f {
+                    }
+                    let (k, f) = (keys[i], frontier[j]);
+                    if k < f {
+                        i += keys[i..].partition_point(|&x| x < f);
+                    } else if k > f {
+                        j += frontier[j..].partition_point(|&x| x < k);
+                    } else {
+                        while i < keys.len() && keys[i] == f {
+                            if POLL {
                                 scanned += 1;
                                 if scanned.is_multiple_of(4096) {
                                     ctx.check()?;
                                 }
-                                let r = s + i;
-                                let p = pc.map_or(fixed_p, |c| b.cols[c][r]);
-                                emit(f, b.cols[nc][r], p, b.cols[gc][r], out)?;
-                                i += 1;
                             }
+                            let r = s + i;
+                            let p = pc.map_or(fixed_p, |c| b.cols[c][r]);
+                            emit(f, b.cols[nc][r], p, b.cols[gc][r], out)?;
+                            i += 1;
                         }
                     }
                 }
-                Chunk::Row(k) => {
+            }
+            Chunk::Row(k) => {
+                if POLL {
                     scanned += 1;
                     if scanned.is_multiple_of(4096) {
                         ctx.check()?;
                     }
-                    j += frontier[j..].partition_point(|&x| x < k[kc]);
-                    if j < frontier.len() && frontier[j] == k[kc] {
-                        emit(k[kc], k[nc], pc.map_or(fixed_p, |c| k[c]), k[gc], out)?;
-                    }
+                }
+                j += frontier[j..].partition_point(|&x| x < k[kc]);
+                if j < frontier.len() && frontier[j] == k[kc] {
+                    emit(k[kc], k[nc], pc.map_or(fixed_p, |c| k[c]), k[gc], out)?;
                 }
             }
-            Ok(j < frontier.len())
-        },
-    )?;
+        }
+        Ok(j < frontier.len())
+    };
+    if POLL {
+        snap.scan_between_cols_checked(
+            lane.perm,
+            pad(lo, 0),
+            pad(hi, u64::MAX),
+            mask,
+            || ctx.check(),
+            on_chunk,
+        )?;
+    } else {
+        snap.scan_between_cols(lane.perm, pad(lo, 0), pad(hi, u64::MAX), mask, on_chunk)?;
+    }
     Ok(())
 }

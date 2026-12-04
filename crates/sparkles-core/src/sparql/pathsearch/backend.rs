@@ -3,7 +3,7 @@
 
 use super::{
     Bans, ByteCharge, Count, DegreeCount, Direction, Edge, HbSet, Lane, NoopCharge, PathSearchSpec,
-    Side, Step, TreePathIter, VIRT, bad, scan_lane_charged, vec_bytes,
+    Side, Step, TreePathIter, VIRT, bad, scan_lane_charged, scan_lane_eager, vec_bytes,
 };
 use crate::error::Result;
 use crate::id::Id;
@@ -38,6 +38,10 @@ impl<K: Eq + std::hash::Hash> ContainsKey<K> for HbSet<K> {
 pub(super) trait SearchBackend {
     type Charge: ByteCharge;
     type Steps: Deref<Target = [Step]>;
+    /// Whether this backend polls cancellation on fine-grained inner loops, stale heap
+    /// pops, finalization pruning, and checked sorts (true for streaming `SearchContext`
+    /// and charged bounded searches; false for eager unbounded `Engine` paths).
+    const FINE_POLLS: bool;
 
     fn ctx(&self) -> &Ctx;
     fn spec(&self) -> &PathSearchSpec;
@@ -89,13 +93,14 @@ pub(super) trait SearchBackend {
     }
 }
 
-/// Build the successor and predecessor lane lists from `spec`, polling cancellation when
-/// iterating large predicate lists.
+/// Build the successor and predecessor lane lists from `spec`, polling cancellation on
+/// large predicate lists when `poll` is true (streaming `SearchContext`).
 pub(super) fn populate_lanes(
     ctx: &Ctx,
     spec: &PathSearchSpec,
     succ: &mut Vec<Side>,
     pred: &mut Vec<Side>,
+    poll: bool,
 ) -> Result<bool> {
     let lane = |p: Option<u64>, subject_side: bool, is_pattern: bool| Lane {
         perm: match (p.is_some(), subject_side) {
@@ -143,7 +148,7 @@ pub(super) fn populate_lanes(
         }
         (None, Some(ps)) => {
             for (idx, (&p, &d)) in ps.iter().zip(&spec.directions).enumerate() {
-                if idx.is_multiple_of(4096) {
+                if poll && idx.is_multiple_of(4096) {
                     ctx.check()?;
                 }
                 push_primary(
@@ -155,7 +160,7 @@ pub(super) fn populate_lanes(
                 );
             }
             for (idx, (&p, &d)) in ps.iter().zip(&spec.directions).enumerate() {
-                if idx.is_multiple_of(4096) {
+                if poll && idx.is_multiple_of(4096) {
                     ctx.check()?;
                 }
                 push_reverse(
@@ -192,11 +197,12 @@ pub(super) fn filter_non_literal_predecessors(
     ctx: &Ctx,
     out: &mut Vec<(u64, Step)>,
     start: usize,
+    poll: bool,
 ) -> Result<()> {
     let snap = &ctx.snap;
     let mut w = start;
     for r in start..out.len() {
-        if r.is_multiple_of(4096) {
+        if poll && r.is_multiple_of(4096) {
             ctx.check()?;
         }
         if snap.term_kind(Id(out[r].1.node)) != crate::store::TermKind::Literal {
@@ -220,6 +226,7 @@ pub(super) fn degree_above_shared(
     pattern_degree: impl Fn(&Side, u64) -> u64,
     x: u64,
     limit: u64,
+    poll: bool,
 ) -> Result<bool> {
     if degree == DegreeCount::Zero {
         return Ok(false);
@@ -284,7 +291,7 @@ pub(super) fn degree_above_shared(
     for s in succ {
         if s.lane.pattern {
             out.0 = out.0.saturating_add(pattern_degree(s, x) as usize);
-        } else {
+        } else if poll {
             scan_lane_charged(
                 dedup,
                 sweeps,
@@ -297,6 +304,19 @@ pub(super) fn degree_above_shared(
                 &mut out,
                 cap,
                 None::<(&mut NoopCharge, u64)>,
+            )?;
+        } else {
+            scan_lane_eager(
+                dedup,
+                sweeps,
+                ctx,
+                spec,
+                &s.lane,
+                &[x],
+                s.rev,
+                s.skip_self,
+                &mut out,
+                cap,
             )?;
         }
         if out.0 >= cap {
@@ -542,7 +562,7 @@ where
             backend,
             from,
             true,
-            Some(&[target_id]),
+            Some([target_id]),
             false,
             close,
             Some(banned_nodes),
@@ -624,7 +644,7 @@ where
     )?;
     let mut p = Vec::with_capacity(combined_len);
     for (idx, edge) in a.into_iter().chain(z).enumerate() {
-        if idx.is_multiple_of(4096) {
+        if B::FINE_POLLS && idx.is_multiple_of(4096) {
             backend.ctx().check()?;
         }
         p.push(edge);

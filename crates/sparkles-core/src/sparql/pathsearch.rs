@@ -57,8 +57,9 @@ pub(crate) use reader::Reader;
 use charged::{
     ByteCharge, ChargedBoundedTree, ChargedTree, HbMap, HbSet, NoopCharge, TreePathIter,
     hb_growth_for_one, insert_hb_map, insert_hb_set, map_bytes, pareto_insert_charged,
-    push_hb_map_vec, push_heap, push_vec, retain_hb_map_checked, scan_lane_charged, set_bytes,
-    sort_checked_by_key, sort_dedup_u64_checked, vec_bytes, without_loops_charged,
+    push_hb_map_vec, push_heap, push_vec, retain_hb_map_checked, scan_lane_charged,
+    scan_lane_eager, set_bytes, sort_checked_by_key, sort_dedup_u64_checked, vec_bytes,
+    without_loops_charged,
 };
 use context::{BidiWeightedOutcome, SearchContext};
 use jobs::{
@@ -70,7 +71,7 @@ use types::{
     Bans, BoundedHeap, BoundedTreeOutcome, Budget, Cost, Count, DegreeCount, Edge, Found, Lane,
     Neighbours, Parent, PatternEdges, PrefixCost, Side, SpurPath, Step, bounded_weights_too_wide,
     degree_count, join_halves, opt_cost_add, opt_cost_min, pareto_best_within, pareto_locate,
-    reconstruct_bounded, reconstruct_bounded_pair, reconstruct_bounded_raw,
+    reconstruct_bounded, reconstruct_bounded_pair, reconstruct_bounded_raw, without_loops,
 };
 
 #[cfg(test)]
@@ -100,7 +101,7 @@ use rustc_hash::FxHashMap;
 #[cfg(test)]
 use std::cell::Cell;
 #[cfg(test)]
-use types::{Prune, Tree, pareto_insert, without_loops};
+use types::{Prune, Tree, pareto_insert};
 
 /// The namespace of the parameters (`PREFIX path: <urn:x-sparkles:path#>`).
 pub const NS: &str = "urn:x-sparkles:path#";

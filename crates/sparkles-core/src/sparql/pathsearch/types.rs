@@ -406,7 +406,6 @@ pub(super) fn join_halves(
 /// A path from `s` with every cycle cut out, so each node appears once. Two halves of a
 /// bidirectional search can share a node only through edges of weight zero, so the cut
 /// path costs the same.
-#[cfg(test)]
 pub(super) fn without_loops(s: u64, edges: Vec<Edge>) -> Vec<Edge> {
     let mut out: Vec<Edge> = Vec::with_capacity(edges.len());
     // the position in `out` after which each node is reached

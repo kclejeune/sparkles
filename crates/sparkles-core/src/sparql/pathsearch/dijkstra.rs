@@ -5,7 +5,8 @@ use super::backend::{ContainsKey, SearchBackend, expand_or_neighbours};
 use super::{
     ByteCharge, ChargedTree, Cost, Edge, HbMap, HbSet, Parent, Step, TreePathIter, VIRT,
     WIDE_WEIGHTS, insert_hb_map, insert_hb_set, map_bytes, push_heap, push_vec,
-    retain_hb_map_checked, set_bytes, sort_checked_by_key, vec_bytes, without_loops_charged,
+    retain_hb_map_checked, set_bytes, sort_checked_by_key, vec_bytes, without_loops,
+    without_loops_charged,
 };
 use crate::error::Result;
 use std::cmp::Reverse;
@@ -19,7 +20,7 @@ pub(super) fn dijkstra_core<B, BN, BE>(
     backend: &mut B,
     root: u64,
     forward: bool,
-    targets: Option<&[u64]>,
+    targets: Option<impl IntoIterator<Item = u64>>,
     all: bool,
     close: bool,
     banned_nodes: Option<&BN>,
@@ -44,9 +45,10 @@ where
     let mut heap: BinaryHeap<Reverse<(Cost, u64)>> = BinaryHeap::new();
     let mut missing: HbSet<u64> = HbSet::default();
     let mut base = backend.base_bytes(outer_bytes);
+    let has_targets = targets.is_some();
     if let Some(ts) = targets {
-        for (i, &x) in ts.iter().enumerate() {
-            if i.is_multiple_of(4096) {
+        for (i, x) in ts.into_iter().enumerate() {
+            if B::FINE_POLLS && i.is_multiple_of(4096) {
                 backend.ctx().check()?;
             }
             let key = if close && x == virt { VIRT } else { x };
@@ -58,9 +60,11 @@ where
     let mut n = 0u64;
     let mut last_cost: Option<Cost> = None;
     while let Some(Reverse((d, u))) = heap.pop() {
-        n += 1;
-        if n.is_multiple_of(4096) {
-            backend.ctx().check()?;
+        if B::FINE_POLLS {
+            n += 1;
+            if n.is_multiple_of(4096) {
+                backend.ctx().check()?;
+            }
         }
         if last_cost.is_some_and(|c| d > c) {
             break;
@@ -74,7 +78,13 @@ where
             base = tree.push_order((u, 0), charge, base)?;
         }
         backend.visit(1)?;
-        if targets.is_some() {
+        if !B::FINE_POLLS {
+            n += 1;
+            if n.is_multiple_of(4096) {
+                backend.ctx().check()?;
+            }
+        }
+        if has_targets {
             missing.remove(&u);
             if missing.is_empty() {
                 if !all {
@@ -104,7 +114,7 @@ where
         let out_bytes = steps_buf.out_bytes();
         let step_count = steps_buf.len();
         for idx in 0..step_count {
-            if idx.is_multiple_of(4096) {
+            if B::FINE_POLLS && idx.is_multiple_of(4096) {
                 backend.ctx().check()?;
             }
             let st = steps_buf.get(idx);
@@ -171,8 +181,13 @@ where
         charge.resize(base)?;
     }
     if settled.len() < dist.len() {
-        tree.retain_settled(backend.ctx(), &settled)?;
-        retain_hb_map_checked(&mut dist, backend.ctx(), |k| settled.contains(k))?;
+        if B::FINE_POLLS {
+            tree.retain_settled(backend.ctx(), &settled)?;
+            retain_hb_map_checked(&mut dist, backend.ctx(), |k| settled.contains(k))?;
+        } else {
+            tree.first.retain(|k, _| settled.contains(k));
+            dist.retain(|k, _| settled.contains(k));
+        }
     }
     drop(settled);
     drop(heap);
@@ -238,9 +253,11 @@ where
                     break;
                 }
                 heaps[i].pop();
-                n += 1;
-                if n.is_multiple_of(4096) {
-                    backend.ctx().check()?;
+                if B::FINE_POLLS {
+                    n += 1;
+                    if n.is_multiple_of(4096) {
+                        backend.ctx().check()?;
+                    }
                 }
             }
         }
@@ -272,7 +289,7 @@ where
         let out_bytes = steps_buf.out_bytes();
         let step_count = steps_buf.len();
         for idx in 0..step_count {
-            if idx.is_multiple_of(4096) {
+            if B::FINE_POLLS && idx.is_multiple_of(4096) {
                 backend.ctx().check()?;
             }
             let st = steps_buf.get(idx);
@@ -365,12 +382,16 @@ where
     )?;
     let mut combined = Vec::with_capacity(combined_len);
     for (idx, edge) in a.into_iter().chain(z).enumerate() {
-        if idx.is_multiple_of(4096) {
+        if B::FINE_POLLS && idx.is_multiple_of(4096) {
             backend.ctx().check()?;
         }
         combined.push(edge);
     }
-    let path = without_loops_charged(backend.ctx(), s, combined, charge, base_no_trees)?;
+    let path = if B::FINE_POLLS {
+        without_loops_charged(backend.ctx(), s, combined, charge, base_no_trees)?
+    } else {
+        without_loops(s, combined)
+    };
     let path_outer = outer_bytes.saturating_add(vec_bytes::<Edge>(path.capacity()));
     let cost = backend.path_cost(&path, charge, path_outer)?;
     Ok(Some((path, cost)))
@@ -449,9 +470,11 @@ pub(super) fn dijkstra_pair_all_core<B: SearchBackend>(
                     break;
                 }
                 heaps[i].pop();
-                n += 1;
-                if n.is_multiple_of(4096) {
-                    backend.ctx().check()?;
+                if B::FINE_POLLS {
+                    n += 1;
+                    if n.is_multiple_of(4096) {
+                        backend.ctx().check()?;
+                    }
                 }
             }
             tops[i] = heaps[i].peek().map_or(Cost::INFINITE, |r| r.0.0);
@@ -497,7 +520,7 @@ pub(super) fn dijkstra_pair_all_core<B: SearchBackend>(
         backend.expand(&[scan], forward, &mut out_steps, charge, loc)?;
         let out_bytes = vec_bytes::<(u64, Step)>(out_steps.capacity());
         for (idx, (_, st)) in out_steps.iter().copied().enumerate() {
-            if idx.is_multiple_of(4096) {
+            if B::FINE_POLLS && idx.is_multiple_of(4096) {
                 backend.ctx().check()?;
             }
             let y = if forward && cycle && st.node == s {
@@ -643,14 +666,18 @@ pub(super) fn dijkstra_pair_all_core<B: SearchBackend>(
         )?;
         let mut p = Vec::with_capacity(combined_len);
         for (idx, edge) in a.into_iter().chain(std::iter::once(e)).chain(z).enumerate() {
-            if idx.is_multiple_of(4096) {
+            if B::FINE_POLLS && idx.is_multiple_of(4096) {
                 backend.ctx().check()?;
             }
             p.push(edge);
         }
-        let mut p = without_loops_charged(backend.ctx(), s, p, charge, base_no_trees)?;
+        let mut p = if B::FINE_POLLS {
+            without_loops_charged(backend.ctx(), s, p, charge, base_no_trees)?
+        } else {
+            without_loops(s, p)
+        };
         for (idx, edge) in p.iter_mut().enumerate() {
-            if idx.is_multiple_of(4096) {
+            if B::FINE_POLLS && idx.is_multiple_of(4096) {
                 backend.ctx().check()?;
             }
             *edge = edge.map(real);
@@ -660,8 +687,13 @@ pub(super) fn dijkstra_pair_all_core<B: SearchBackend>(
     // `all == true`: retain settled nodes and compute optimal join edges.
     for i in 0..2 {
         if settled[i].len() < dist[i].len() {
-            trees[i].retain_settled(backend.ctx(), &settled[i])?;
-            retain_hb_map_checked(&mut dist[i], backend.ctx(), |k| settled[i].contains(k))?;
+            if B::FINE_POLLS {
+                trees[i].retain_settled(backend.ctx(), &settled[i])?;
+                retain_hb_map_checked(&mut dist[i], backend.ctx(), |k| settled[i].contains(k))?;
+            } else {
+                trees[i].first.retain(|k, _| settled[i].contains(k));
+                dist[i].retain(|k, _| settled[i].contains(k));
+            }
         }
     }
     drop(settled);
@@ -678,7 +710,7 @@ pub(super) fn dijkstra_pair_all_core<B: SearchBackend>(
         .saturating_add(set_bytes(&meets));
     charge.resize(jbase)?;
     for (idx, &e) in meets.iter().enumerate() {
-        if idx.is_multiple_of(4096) {
+        if B::FINE_POLLS && idx.is_multiple_of(4096) {
             backend.ctx().check()?;
         }
         let in_r0_from = dist[0].get(&e.from).is_some_and(|&c| c < tops[0]);
@@ -715,22 +747,27 @@ pub(super) fn dijkstra_pair_all_core<B: SearchBackend>(
         charge.resize(backend.base_bytes(outer_bytes))?;
         return Ok(BidiWeightedSearch::FallbackSingleSource);
     }
-    let mut keep = 0usize;
-    for idx in 0..joins.len() {
-        if idx.is_multiple_of(4096) {
-            backend.ctx().check()?;
-        }
-        if joins[idx].1 == mu {
-            if keep != idx {
-                joins[keep] = joins[idx];
+    if B::FINE_POLLS {
+        let mut keep = 0usize;
+        for idx in 0..joins.len() {
+            if idx.is_multiple_of(4096) {
+                backend.ctx().check()?;
             }
-            keep += 1;
+            if joins[idx].1 == mu {
+                if keep != idx {
+                    joins[keep] = joins[idx];
+                }
+                keep += 1;
+            }
         }
+        joins.truncate(keep);
+        sort_checked_by_key(&mut joins, backend.ctx(), |(e, _)| {
+            (e.from, e.to, e.p, e.rev)
+        })?;
+    } else {
+        joins.retain(|j| j.1 == mu);
+        joins.sort_unstable_by_key(|(e, _)| (e.from, e.to, e.p, e.rev));
     }
-    joins.truncate(keep);
-    sort_checked_by_key(&mut joins, backend.ctx(), |(e, _)| {
-        (e.from, e.to, e.p, e.rev)
-    })?;
     Ok(BidiWeightedSearch::All {
         tt,
         trees,

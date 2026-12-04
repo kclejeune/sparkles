@@ -1,5 +1,6 @@
 //! Owned, `Send` streaming graph-reading context (`SearchContext`) and its
-//! [`SearchBackend`] adapter delegating to [`super::algorithms`].
+//! [`SearchBackend`] adapter delegating to [`super::bfs`], [`super::dijkstra`], and
+//! [`super::bounded`].
 
 use super::backend::{
     SearchBackend, degree_above_shared, filter_non_literal_predecessors, lookup_weight_shared,
@@ -61,6 +62,7 @@ struct StreamBackend<'a, 's> {
 impl SearchBackend for StreamBackend<'_, '_> {
     type Charge = OwnedCharge;
     type Steps = std::sync::Arc<[Step]>;
+    const FINE_POLLS: bool = true;
 
     #[inline]
     fn ctx(&self) -> &Ctx {
@@ -186,7 +188,7 @@ impl SearchContext {
         let mut succ = Vec::with_capacity(side_len);
         let mut pred = Vec::with_capacity(side_len);
         let empty_steps: std::sync::Arc<[Step]> = std::sync::Arc::from([]);
-        let sinks = populate_lanes(ctx, spec, &mut succ, &mut pred)?;
+        let sinks = populate_lanes(ctx, spec, &mut succ, &mut pred, true)?;
         let degree = match spec.max_degree {
             None => DegreeCount::Scan,
             Some(_) => degree_count(ctx, &spec.graph)?,
@@ -320,6 +322,7 @@ impl SearchContext {
             },
             x,
             limit,
+            true,
         )?;
         let base = outer_bytes.saturating_add(self.retained_bytes());
         let _ = insert_hb_map(&mut self.hubs, x, h, charge, base)?;
@@ -484,7 +487,7 @@ impl SearchContext {
                 )?;
             }
             if !succ && (s.lane.pattern || s.lane.subject_side) {
-                filter_non_literal_predecessors(ctx, out, start)?;
+                filter_non_literal_predecessors(ctx, out, start, true)?;
             }
         }
         ctx.check()
@@ -621,7 +624,7 @@ impl SearchContext {
             &mut backend,
             root,
             forward,
-            targets,
+            targets.map(|ts| ts.iter().copied()),
             all,
             close,
             charge,
@@ -686,7 +689,7 @@ impl SearchContext {
             &mut backend,
             root,
             forward,
-            targets,
+            targets.map(|ts| ts.iter().copied()),
             all,
             close,
             banned_nodes,

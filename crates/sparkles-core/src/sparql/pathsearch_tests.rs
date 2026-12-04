@@ -2677,3 +2677,121 @@ fn eager_reverse_wide_direct_reconstruction_does_not_double_charge_edge_buffer()
     drop(pooled_res);
     assert_eq!(pool.granted(), 0);
 }
+
+#[test]
+fn eager_unbounded_preserves_polling_and_visit_budget_precedence() {
+    use crate::io::Source;
+    use crate::store::{Store, StoreOptions};
+    use oxrdfio::RdfFormat;
+    use rustc_hash::FxHashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let store = Store::in_memory(StoreOptions::default());
+    let data = "<urn:s> <urn:p> <urn:t> .\n";
+    store
+        .load(&[Source::from_bytes(
+            data.as_bytes().to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let find = |iri| snap.lookup_iri(iri).unwrap();
+    let (s, p, t) = (find("urn:s"), find("urn:p"), find("urn:t"));
+
+    let spec = PathSearchSpec {
+        algorithm: Algorithm::Shortest,
+        source: PathEnd::Const(s),
+        target: PathEnd::Const(t),
+        predicates: Some(vec![p.0]),
+        directions: vec![Direction::Forward],
+        direction: Direction::Forward,
+        exclude: Vec::new(),
+        max_degree: None,
+        edge_pattern: None,
+        min_len: 1,
+        max_len: None,
+        k: 1,
+        limit: Some(1),
+        max_visited: 0,
+        weight: Some(None),
+        default_weight: 1.0,
+        reifies: None,
+        path_index: None,
+        edge_index: None,
+        edge_s: None,
+        edge_p: None,
+        edge_o: None,
+        edge: None,
+        length: None,
+        cost: None,
+        graph: GraphFilter::Default,
+    };
+
+    // Pre-cancelled context: eager setup (`populate_lanes`) does not poll cancellation,
+    // and eager unbounded `Engine::dijkstra` reports the `max_visited` error on the first
+    // settled node before any `ctx.check()` runs.
+    let cancelled_ctx = Arc::new(Ctx::new(snap.clone()));
+    cancelled_ctx.cancel.store(true, Ordering::Relaxed);
+    let eng = Engine::new(&cancelled_ctx, &spec, None)
+        .expect("eager Engine::new must not poll during lane setup");
+    let targets: FxHashSet<u64> = [t.0].into_iter().collect();
+    let eager_err = eng
+        .dijkstra(s.0, true, Some(&targets), false, false, None, None, s.0)
+        .err()
+        .expect("max_visited = 0 must fail");
+    assert!(
+        matches!(eager_err, Error::Invalid(ref msg) if msg.contains("maxVisited")),
+        "eager unbounded Dijkstra must preserve visit-budget precedence over cancellation: {eager_err:?}"
+    );
+
+    // Streaming `SearchContext::open` polls during `populate_lanes` setup and reports
+    // cancellation immediately.
+    let mut charge = super::super::ctx::OwnedCharge::new(&cancelled_ctx, 0).unwrap();
+    let stream_open_err = SearchContext::open(
+        &cancelled_ctx,
+        &spec,
+        ChargedPatternEdges::new(),
+        &mut charge,
+    )
+    .err()
+    .expect("streaming SearchContext::open must poll cancellation during lane setup");
+    assert!(
+        matches!(stream_open_err, Error::Cancelled),
+        "expected Error::Cancelled from streaming SearchContext::open, got {stream_open_err:?}"
+    );
+
+    // When opened before cancellation, streaming `run_dijkstra` polls on target setup
+    // and reports `Error::Cancelled` before reaching `visit(1)`.
+    cancelled_ctx.cancel.store(false, Ordering::Relaxed);
+    let mut search = SearchContext::open(
+        &cancelled_ctx,
+        &spec,
+        ChargedPatternEdges::new(),
+        &mut charge,
+    )
+    .unwrap();
+    cancelled_ctx.cancel.store(true, Ordering::Relaxed);
+    let stream_err = search
+        .run_dijkstra(
+            &cancelled_ctx,
+            &spec,
+            s.0,
+            true,
+            Some(&[t.0]),
+            false,
+            false,
+            None,
+            None,
+            s.0,
+            &mut charge,
+            0,
+        )
+        .err()
+        .expect("streaming run_dijkstra must fail when cancelled");
+    assert!(
+        matches!(stream_err, Error::Cancelled),
+        "expected Error::Cancelled from streaming run_dijkstra, got {stream_err:?}"
+    );
+}

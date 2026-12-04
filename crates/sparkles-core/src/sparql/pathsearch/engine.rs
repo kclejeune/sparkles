@@ -1,6 +1,7 @@
 //! Eager/batch path-search engine (`Engine<'a>`) and `pub fn run(...)` entrypoint
 //! (used for `path:limit` searches and direct callers). Delegates BFS, Dijkstra, and
-//! length-bounded Dijkstra cores to [`super::algorithms`].
+//! length-bounded Dijkstra cores to [`super::bfs`], [`super::dijkstra`], and
+//! [`super::bounded`].
 
 use super::backend::{
     SearchBackend, degree_above_shared, filter_non_literal_predecessors, lookup_weight_shared,
@@ -17,7 +18,8 @@ use super::{
     Algorithm, Bans, BoundedTreeOutcome, Budget, ChargedTree, Cost, DegreeCount, Edge, Found,
     HUB_BYTES, HbMap, Lane, NODE_BYTES, Neighbours, NoopCharge, PathSearchSpec, PatternEdges,
     PrefixCost, RANK_BYTES, ReverseHopTree, STEP_BYTES, Side, SpurPath, Step, VIRT, bad,
-    degree_count, join_halves, push_vec, reconstruct_bounded, scan_lane_charged, vec_bytes,
+    degree_count, join_halves, push_vec, reconstruct_bounded, scan_lane_charged, scan_lane_eager,
+    vec_bytes,
 };
 use crate::error::Result;
 use crate::id::Id;
@@ -70,6 +72,7 @@ struct EngineUnboundedBackend<'a, 'e>(&'e Engine<'a>);
 impl SearchBackend for EngineUnboundedBackend<'_, '_> {
     type Charge = NoopCharge;
     type Steps = Rc<[Step]>;
+    const FINE_POLLS: bool = false;
 
     #[inline]
     fn ctx(&self) -> &Ctx {
@@ -153,6 +156,7 @@ struct EngineChargedBackend<'a, 'e>(&'e Engine<'a>);
 impl<'a> SearchBackend for EngineChargedBackend<'a, '_> {
     type Charge = Charge<'a>;
     type Steps = Rc<[Step]>;
+    const FINE_POLLS: bool = true;
 
     #[inline]
     fn ctx(&self) -> &Ctx {
@@ -235,7 +239,7 @@ impl<'a> Engine<'a> {
         edges: Option<&Table>,
     ) -> Result<Engine<'a>> {
         let (mut succ, mut pred) = (Vec::new(), Vec::new());
-        let sinks = populate_lanes(ctx, spec, &mut succ, &mut pred)?;
+        let sinks = populate_lanes(ctx, spec, &mut succ, &mut pred, false)?;
         let pattern = match (edges, spec.edge_pattern) {
             (Some(t), Some(vars)) => PatternEdges::of(t, vars),
             _ => PatternEdges::default(),
@@ -306,6 +310,7 @@ impl<'a> Engine<'a> {
             |s, node| self.pattern_degree(s, node),
             x,
             limit,
+            false,
         )?;
         self.sweeps.set(sweeps);
         self.charge.add(HUB_BYTES)?;
@@ -401,7 +406,7 @@ impl<'a> Engine<'a> {
             if s.lane.pattern {
                 self.pattern_lane(&s.lane, frontier, s.rev, s.skip_self, out);
             } else {
-                scan_lane_charged(
+                scan_lane_eager(
                     self.dedup,
                     &mut sweeps,
                     self.ctx,
@@ -412,11 +417,10 @@ impl<'a> Engine<'a> {
                     s.skip_self,
                     out,
                     usize::MAX,
-                    None::<(&mut NoopCharge, u64)>,
                 )?;
             }
             if !succ && (s.lane.pattern || s.lane.subject_side) {
-                filter_non_literal_predecessors(self.ctx, out, start)?;
+                filter_non_literal_predecessors(self.ctx, out, start, false)?;
             }
         }
         self.sweeps.set(sweeps);
@@ -501,7 +505,7 @@ impl<'a> Engine<'a> {
                 )?;
             }
             if !succ && (s.lane.pattern || s.lane.subject_side) {
-                filter_non_literal_predecessors(self.ctx, out, start)?;
+                filter_non_literal_predecessors(self.ctx, out, start, true)?;
             }
         }
         self.sweeps.set(sweeps);
@@ -654,7 +658,7 @@ impl<'a> Engine<'a> {
         &self,
         root: u64,
         forward: bool,
-        targets: Option<&[u64]>,
+        targets: Option<&FxHashSet<u64>>,
         all: bool,
         close: bool,
     ) -> Result<ChargedTree> {
@@ -664,7 +668,7 @@ impl<'a> Engine<'a> {
             &mut backend,
             root,
             forward,
-            targets,
+            targets.map(|ts| ts.iter().copied()),
             all,
             close,
             &mut noop,
@@ -673,11 +677,11 @@ impl<'a> Engine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dijkstra(
+    pub(super) fn dijkstra(
         &self,
         root: u64,
         forward: bool,
-        targets: Option<&[u64]>,
+        targets: Option<&FxHashSet<u64>>,
         all: bool,
         close: bool,
         banned_nodes: Option<&FxHashSet<u64>>,
@@ -690,7 +694,7 @@ impl<'a> Engine<'a> {
             &mut backend,
             root,
             forward,
-            targets,
+            targets.map(|ts| ts.iter().copied()),
             all,
             close,
             banned_nodes,
@@ -1262,7 +1266,6 @@ pub fn run(
             break;
         }
         let tset: FxHashSet<u64> = targets.set.iter().copied().collect();
-        let tvec: Vec<u64> = targets.set.iter().copied().collect();
         want_pairs.set(!targets.set.is_empty());
         want_sources.set(targets.any);
         match spec.algorithm {
@@ -1429,7 +1432,7 @@ pub fn run(
                     let (tree, cost) = eng.dijkstra(
                         s,
                         true,
-                        (!targets.any).then_some(tvec.as_slice()),
+                        (!targets.any).then_some(&tset),
                         all,
                         close,
                         None,
@@ -1438,13 +1441,7 @@ pub fn run(
                     )?;
                     (tree, Some(cost))
                 } else {
-                    let tree = eng.bfs(
-                        s,
-                        true,
-                        (!targets.any).then_some(tvec.as_slice()),
-                        all,
-                        close,
-                    )?;
+                    let tree = eng.bfs(s, true, (!targets.any).then_some(&tset), all, close)?;
                     (tree, None)
                 };
                 let rank = eng.prune_ranks(&tree, cost.is_some(), all)?;

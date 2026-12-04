@@ -41,7 +41,7 @@ where
         scan.reserve_exact(frontier.len());
     }
     for (i, &x) in frontier.iter().enumerate() {
-        if i.is_multiple_of(4096) {
+        if B::FINE_POLLS && i.is_multiple_of(4096) {
             backend.ctx().check()?;
         }
         if x == VIRT {
@@ -82,7 +82,7 @@ where
             .saturating_add(found_bytes)
             .saturating_add(vec_bytes::<(u64, Step)>(more.capacity()));
         for (idx, (_, s)) in more.into_iter().enumerate() {
-            if idx.is_multiple_of(4096) {
+            if B::FINE_POLLS && idx.is_multiple_of(4096) {
                 backend.ctx().check()?;
             }
             base = push_vec(&mut found, (VIRT, s), charge, base)?;
@@ -96,7 +96,7 @@ where
         .saturating_add(found_bytes);
     charge.resize(base)?;
     for (edge_idx, (x, st)) in found.into_iter().enumerate() {
-        if edge_idx.is_multiple_of(4096) {
+        if B::FINE_POLLS && edge_idx.is_multiple_of(4096) {
             backend.ctx().check()?;
         }
         let y = if close && st.node == virt {
@@ -134,9 +134,13 @@ where
         .saturating_add(vec_bytes::<u64>(next.capacity()));
     charge.resize(base)?;
     backend.visit(next.len() as u64)?;
-    sort_checked_by_key(&mut next, backend.ctx(), |&y| y)?;
+    if B::FINE_POLLS {
+        sort_checked_by_key(&mut next, backend.ctx(), |&y| y)?;
+    } else {
+        next.sort_unstable();
+    }
     for (i, &y) in next.iter().enumerate() {
-        if i.is_multiple_of(4096) {
+        if B::FINE_POLLS && i.is_multiple_of(4096) {
             backend.ctx().check()?;
         }
         base = tree.push_order((y, depth + 1), charge, base)?;
@@ -157,7 +161,7 @@ pub(super) fn bfs_core<B: SearchBackend>(
     backend: &mut B,
     root: u64,
     forward: bool,
-    targets: Option<&[u64]>,
+    targets: Option<impl IntoIterator<Item = u64>>,
     all: bool,
     close: bool,
     charge: &mut B::Charge,
@@ -169,9 +173,10 @@ pub(super) fn bfs_core<B: SearchBackend>(
     let mut missing: HbSet<u64> = HbSet::default();
     let mut base = backend.base_bytes(outer_bytes);
     base = push_vec(&mut frontier, root, charge, base)?;
+    let has_targets = targets.is_some();
     if let Some(ts) = targets {
-        for (i, &x) in ts.iter().enumerate() {
-            if i.is_multiple_of(4096) {
+        for (i, x) in ts.into_iter().enumerate() {
+            if B::FINE_POLLS && i.is_multiple_of(4096) {
                 backend.ctx().check()?;
             }
             let key = if close && x == root { VIRT } else { x };
@@ -198,9 +203,9 @@ pub(super) fn bfs_core<B: SearchBackend>(
         )?;
         frontier = next;
         depth += 1;
-        if targets.is_some() {
+        if has_targets {
             for (idx, y) in frontier.iter().enumerate() {
-                if idx.is_multiple_of(4096) {
+                if B::FINE_POLLS && idx.is_multiple_of(4096) {
                     backend.ctx().check()?;
                 }
                 missing.remove(y);
@@ -297,7 +302,7 @@ where
         charge.resize(mbase)?;
         if forward {
             for (i, &y) in ff.iter().enumerate() {
-                if i.is_multiple_of(4096) {
+                if B::FINE_POLLS && i.is_multiple_of(4096) {
                     backend.ctx().check()?;
                 }
                 if b.contains(y) {
@@ -306,7 +311,7 @@ where
             }
         } else {
             for (i, &y) in bf.iter().enumerate() {
-                if i.is_multiple_of(4096) {
+                if B::FINE_POLLS && i.is_multiple_of(4096) {
                     backend.ctx().check()?;
                 }
                 if f.contains(y) {
@@ -317,7 +322,7 @@ where
         if backend.has_hub_or_sink_filter() {
             let mut w = 0usize;
             for r in 0..meet.len() {
-                if r.is_multiple_of(4096) {
+                if B::FINE_POLLS && r.is_multiple_of(4096) {
                     backend.ctx().check()?;
                 }
                 let m = meet[r];
