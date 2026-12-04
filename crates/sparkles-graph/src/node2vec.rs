@@ -518,28 +518,81 @@ impl<T> std::ops::DerefMut for Buffer<'_, T> {
     }
 }
 
-/// Bernoulli(`p`) coin flip using a single 64-bit SplitMix64 draw, quantized to the
-/// 64-bit uniform grid `floor(p * 2^64) / 2^64`.
+/// Convert a Bernoulli probability `p` into a 64-bit coin threshold in `0..=2^64`,
+/// quantized to `floor(p * 2^64) / 2^64`.
 ///
-/// Supported positive probability range is `[2^-64, 1.0]`: every `p >= 2^-64` maps to a
-/// non-zero `u64` threshold (`>= 1`) and is reachable under [`Rng`], while off-grid
-/// values round down to the nearest multiple of `2^-64` and positive probabilities below
-/// `2^-64` round to `0`.
+/// Returns `1u128 << 64` for `p >= 1.0` (unconditionally accept), and `0` for
+/// `p <= 0.0`, `p.is_nan()`, or `0 < p < 2^-64` (unconditionally reject, including
+/// on a zero raw draw).
 #[inline]
-fn flip_prob(rng: &mut Rng, p: f64) -> bool {
+fn prob_threshold_u128(p: f64) -> u128 {
     if p >= 1.0 {
-        return true;
+        return 1u128 << 64;
     }
     if p <= 0.0 || p.is_nan() {
-        return false;
+        return 0;
     }
     // `2^64` is exact in `f64`, so `p * 2^64` shifts only the exponent with no mantissa rounding.
     const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
     let scaled = p * TWO_POW_64;
     if scaled >= TWO_POW_64 {
+        1u128 << 64
+    } else {
+        scaled as u64 as u128
+    }
+}
+
+/// Bernoulli(`p`) coin flip using a single 64-bit SplitMix64 draw, quantized to the
+/// 64-bit uniform grid `floor(p * 2^64) / 2^64`.
+///
+/// Supported positive probability range is `[2^-64, 1.0]`: every `p >= 2^-64` maps to a
+/// non-zero threshold (`>= 1`) and is reachable under [`Rng`], while off-grid values round
+/// down to the nearest multiple of `2^-64` and positive probabilities below `2^-64` map to
+/// `0` and never accept (even on a zero raw draw).
+#[inline]
+fn flip_prob(rng: &mut Rng, p: f64) -> bool {
+    let thresh = prob_threshold_u128(p);
+    if thresh == 0 {
+        return false;
+    }
+    if thresh == (1u128 << 64) {
         return true;
     }
-    rng.next_u64() < (scaled as u64)
+    (rng.next_u64() as u128) < thresh
+}
+
+/// Sample one index from a non-empty Vose alias slice using a single 64-bit SplitMix64 draw.
+///
+/// Computes `prod = (rng.next_u64() as u128) * (len as u128)`, selecting column
+/// `j = (prod >> 64) as usize` and accepting `j` when the 64-bit fractional residue
+/// `frac = prod as u64` is below `prob_threshold_u128(prob[j])` (else `alias[j]`).
+///
+/// Within every column `j in 0..len`, `frac` visits residues spaced by `len` starting at
+/// `frac_min(j) in 0..len`, so the number of accepting 64-bit states for column `j` is within
+/// `±1` of `(prob[j] / len) * 2^64`:
+/// - Any column with `floor(prob[j] * 2^64) >= len` (i.e., `prob[j] >= len * 2^-64`, which
+///   holds for every rare item whose Vose-scaled probability reflects `w_j / total >= 2^-64`)
+///   is guaranteed reachable across [`Rng`] for every degree `len` and column `j`.
+/// - For power-of-two degrees (`len` dividing `2^64`, including `len = 2`), `frac_min(j) == 0`
+///   for every column, so even threshold `1` (`prob[j] >= 2^-64`) is reachable for every column.
+/// - For non-power-of-two degrees, thresholds below `len` represent item probabilities strictly
+///   below `2^-64` (finer than one state of the 64-bit generator) and may have zero accepting
+///   states in columns whose `frac_min(j) >= thresh`.
+#[inline]
+fn sample_alias_column(prob: &[f64], alias: &[u32], rng: &mut Rng) -> usize {
+    let len = prob.len();
+    debug_assert!(len > 0 && alias.len() == len);
+    if len == 1 {
+        return 0;
+    }
+    let prod = (rng.next_u64() as u128) * (len as u128);
+    let j = (prod >> 64) as usize;
+    let frac = (prod as u64) as u128;
+    if frac < prob_threshold_u128(prob[j]) {
+        j
+    } else {
+        alias[j] as usize
+    }
 }
 
 /// Transform raw non-negative weights in `prob[..k]` (with sum `total > 0`) in place into
@@ -654,12 +707,7 @@ impl<'a> AliasTable<'a> {
 
     #[inline]
     fn sample(&self, rng: &mut Rng) -> usize {
-        let i = rng.below(self.prob.len());
-        if flip_prob(rng, self.prob[i]) {
-            i
-        } else {
-            self.alias[i] as usize
-        }
+        sample_alias_column(&self.prob, &self.alias, rng)
     }
 }
 
@@ -737,36 +785,32 @@ impl<'a> EdgeAlias<'a> {
 
     #[inline]
     fn sample_nonempty(&self, start: usize, len: usize, rng: &mut Rng) -> usize {
-        if len == 1 {
-            return 0;
-        }
-        let j = rng.below(len);
-        let idx = start + j;
-        if flip_prob(rng, self.prob[idx]) {
-            j
-        } else {
-            self.alias[idx] as usize
-        }
+        sample_alias_column(
+            &self.prob[start..start + len],
+            &self.alias[start..start + len],
+            rng,
+        )
     }
 }
 
-/// Normalized second-order bias factors in `[0.0, 1.0]`, avoiding reciprocal overflow
-/// for arbitrarily small finite `return_factor` (`p`) or `in_out_factor` (`q`).
+/// Normalized second-order bias acceptance thresholds in `0..=2^64`, avoiding reciprocal
+/// overflow for arbitrarily small finite `return_factor` (`p`) or `in_out_factor` (`q`).
+///
+/// The dominant bias class always normalizes to `1.0` (`1u128 << 64`), while any positive
+/// factor below the 64-bit proposal coin's precision (`2^-64`, including all subnormals)
+/// quantizes to `0` so it cannot spuriously accept on a zero raw draw.
 #[derive(Clone, Copy)]
 struct Bias {
     return_factor: f64,
     in_out_factor: f64,
-    /// `min(1, p, q) / p` in `[0.0, 1.0]`
-    norm_return: f64,
-    /// `min(1, p, q)` in `(0.0, 1.0]`
-    norm_common: f64,
-    /// `min(1, p, q) / q` in `[0.0, 1.0]`
-    norm_out: f64,
-    min_non_return: f64,
-    max_non_return: f64,
-    /// True when any normalized factor falls into the subnormal/underflow regime where
-    /// global normalization against an absent class would distort active class ratios.
-    subnormal_risk: bool,
+    /// `prob_threshold_u128(min(1, p, q) / p)` in `0..=2^64`
+    thresh_return: u128,
+    /// `prob_threshold_u128(min(1, p, q))` in `0..=2^64`
+    thresh_common: u128,
+    /// `prob_threshold_u128(min(1, p, q) / q)` in `0..=2^64`
+    thresh_out: u128,
+    min_non_return_thresh: u128,
+    max_non_return_thresh: u128,
     unbiased: bool,
     q_is_one: bool,
 }
@@ -777,18 +821,17 @@ impl Bias {
         let norm_return = (m / p.return_factor).clamp(0.0, 1.0);
         let norm_common = m.clamp(0.0, 1.0);
         let norm_out = (m / p.in_out_factor).clamp(0.0, 1.0);
-        let min_safe = 1e-290;
-        let subnormal_risk =
-            norm_return < min_safe || norm_common < min_safe || norm_out < min_safe;
+        let thresh_return = prob_threshold_u128(norm_return);
+        let thresh_common = prob_threshold_u128(norm_common);
+        let thresh_out = prob_threshold_u128(norm_out);
         Self {
             return_factor: p.return_factor,
             in_out_factor: p.in_out_factor,
-            norm_return,
-            norm_common,
-            norm_out,
-            min_non_return: norm_common.min(norm_out),
-            max_non_return: norm_common.max(norm_out),
-            subnormal_risk,
+            thresh_return,
+            thresh_common,
+            thresh_out,
+            min_non_return_thresh: thresh_common.min(thresh_out),
+            max_non_return_thresh: thresh_common.max(thresh_out),
             unbiased: p.return_factor == 1.0 && p.in_out_factor == 1.0,
             q_is_one: p.in_out_factor == 1.0,
         }
@@ -797,11 +840,13 @@ impl Bias {
 
 /// One step of a walk from `cur`, which it reached from `prev` (`None` at the start).
 ///
-/// Uses O(1) acceptance-rejection sampling with normalized acceptance probabilities in
-/// `[0, 1]` and uniform proposals (unweighted) or Vose alias proposals (weighted),
-/// falling back after `deg(cur).min(64)` rejections (or directly when subnormal scaling
-/// would distort absent/active bias classes) to a single-pass class-stratified reservoir
-/// scan normalized strictly over active classes with positive outgoing mass.
+/// Uses O(1) acceptance-rejection sampling with 64-bit quantized acceptance thresholds in
+/// `0..=2^64` and uniform proposals (unweighted) or Vose alias proposals (weighted).
+/// Because the dominant class always has threshold `2^64` and factors below `2^-64` have
+/// threshold `0` (cannot spuriously accept on a zero draw), bounded proposals accept
+/// immediately whenever the dominant class is present, and fall back after `deg(cur).min(64)`
+/// rejections to a single-pass class-stratified reservoir scan normalized strictly over
+/// active classes in log-space.
 fn step(
     g: super::graph::GraphView<'_>,
     bias: &Bias,
@@ -851,31 +896,29 @@ fn step(
         };
         return Ok(Some(row[j]));
     }
-    if !bias.subnormal_risk {
-        let max_trials = k.min(64);
-        for _ in 0..max_trials {
-            work.tick("neighbor")?;
-            let j = match edge_alias {
-                Some(ea) => ea.sample_nonempty(range.start, k, rng),
-                None => rng.below(k),
-            };
-            let x = row[j];
-            let r = rng.next_f64();
-            if x == t {
-                if r < bias.norm_return {
-                    return Ok(Some(x));
-                }
-            } else if r < bias.min_non_return {
+    let max_trials = k.min(64);
+    for _ in 0..max_trials {
+        work.tick("neighbor")?;
+        let j = match edge_alias {
+            Some(ea) => ea.sample_nonempty(range.start, k, rng),
+            None => rng.below(k),
+        };
+        let x = row[j];
+        let u = rng.next_u64() as u128;
+        if x == t {
+            if u < bias.thresh_return {
                 return Ok(Some(x));
-            } else if r < bias.max_non_return {
-                let alpha = if g.out.has(t, x) {
-                    bias.norm_common
-                } else {
-                    bias.norm_out
-                };
-                if r < alpha {
-                    return Ok(Some(x));
-                }
+            }
+        } else if u < bias.min_non_return_thresh {
+            return Ok(Some(x));
+        } else if u < bias.max_non_return_thresh {
+            let alpha = if g.out.has(t, x) {
+                bias.thresh_common
+            } else {
+                bias.thresh_out
+            };
+            if u < alpha {
+                return Ok(Some(x));
             }
         }
     }
@@ -2776,18 +2819,41 @@ mod tests {
     #[test]
     fn edge_alias_preserves_tiny_positive_edge_probabilities() {
         const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+        let seed_for_first_u64 =
+            |target: u64| -> u64 { invert_splitmix_mixer(target).wrapping_sub(GAMMA) ^ GAMMA };
         let ctl = Control::unlimited();
         let mut work = Work::new(&ctl).unwrap();
-        // Exact reviewer reproduction: 0 -> 1 (w = 1.0) and 0 -> 2 (w = 2^-35), plus `2^-63`
-        // at the supported 64-bit lower end (`prob[1] = 2^-62`, threshold = 4).
-        for exp in [-35i32, -63i32] {
-            let tiny = 2.0f32.powi(exp);
+        let bias = Bias::new(&Params::default());
+
+        // Reviewer cases for degree 2:
+        // - `w = 2^-35` (round-1 reproduction),
+        // - `w = 2^-63` (`prob = 2^-62`, threshold 4),
+        // - `w = 3 * 2^-66` (round-3 reproduction: `prob = 3 * 2^-65`, threshold 1).
+        // Check both column placements (rare edge in column 1 and column 0) through the
+        // combined single-draw alias sampler inside `step()`.
+        let cases: [(&str, [f32; 2], usize, u32); 4] = [
+            ("2^-35 col1", [1.0, 2.0f32.powi(-35)], 1, 2),
+            ("2^-63 col1", [1.0, 2.0f32.powi(-63)], 1, 2),
+            (
+                "3*2^-66 col1 (thresh=1)",
+                [1.0, 3.0 * 2.0f32.powi(-66)],
+                1,
+                2,
+            ),
+            (
+                "3*2^-66 col0 (thresh=1)",
+                [3.0 * 2.0f32.powi(-66), 1.0],
+                0,
+                1,
+            ),
+        ];
+        for (label, ws, rare_col, rare_dst) in cases {
             let g = Graph::build(
                 super::super::RawEdges {
                     nodes: vec![0, 1, 2],
                     src: vec![0, 0],
                     dst: vec![1, 2],
-                    w: Some(vec![1.0f32, tiny]),
+                    w: Some(ws.to_vec()),
                     symmetric: false,
                 },
                 super::super::Aggregate::None,
@@ -2796,59 +2862,255 @@ mod tests {
             )
             .unwrap();
             let ea = EdgeAlias::build(g.as_view(), 2, &ctl, &mut work).unwrap();
-            let mut p_edge1 = 0.0f64;
+            let mut p_rare = 0.0f64;
             for j in 0..2 {
-                if j == 1 {
-                    p_edge1 += ea.prob[j];
+                if j == rare_col {
+                    p_rare += ea.prob[j];
                 }
-                if ea.alias[j] == 1 {
-                    p_edge1 += 1.0 - ea.prob[j];
+                if ea.alias[j] as usize == rare_col {
+                    p_rare += 1.0 - ea.prob[j];
                 }
             }
-            p_edge1 /= 2.0;
-            let expected = (tiny as f64) / (1.0 + tiny as f64);
+            p_rare /= 2.0;
+            let expected = (ws[rare_col] as f64) / (ws[0] as f64 + ws[1] as f64);
             assert!(
-                p_edge1 > 0.0 && ((p_edge1 - expected).abs() / expected) < 1e-12,
-                "exp={exp}: lost rare edge probability: got {p_edge1:e}, expected {expected:e}"
+                p_rare > 0.0 && ((p_rare - expected).abs() / expected) < 1e-12,
+                "{label}: lost rare edge probability: got {p_rare:e}, expected {expected:e}"
             );
 
-            // Prove actual reachability of vertex 2 on the first hop through `step()` under
-            // the real SplitMix64 `Rng`: find a concrete pre-state whose first draw picks
-            // column 1 (`below(2) == 1`) and whose second draw falls below `ea.prob[1] * 2^64`.
-            let thresh = (ea.prob[1] * 18_446_744_073_709_551_616.0) as u64;
-            assert!(thresh >= 1, "exp={exp}: threshold vanished");
-            let mut witness_seed = None;
-            for target_out in 0..thresh.min(64) {
-                let s2 = invert_splitmix_mixer(target_out);
-                let s0 = s2.wrapping_sub(GAMMA.wrapping_mul(2));
-                let seed = s0 ^ GAMMA;
-                let mut probe_rng = Rng::new(seed);
-                if probe_rng.below(2) == 1 {
-                    assert_eq!(probe_rng.next_u64(), target_out);
-                    witness_seed = Some(seed);
-                    break;
-                }
+            let thresh = prob_threshold_u128(ea.prob[rare_col]);
+            if label.contains("thresh=1") {
+                assert_eq!(thresh, 1, "{label}: expected threshold 1");
+            } else {
+                assert!(thresh >= 1, "{label}: threshold vanished");
             }
-            let seed = witness_seed.expect("expected reachable SplitMix64 state for rare column");
+            let x = (((rare_col as u128) << 64).div_ceil(2)) as u64;
+            let seed = seed_for_first_u64(x);
             let mut rng = Rng::new(seed);
-            let bias = Bias::new(&Params::default());
             assert_eq!(
                 step(g.as_view(), &bias, Some(&ea), None, 0, &mut rng, &mut work).unwrap(),
-                Some(2),
-                "exp={exp}: rare edge to vertex 2 was not reached"
+                Some(rare_dst),
+                "{label}: combined alias draw failed to reach rare vertex {rare_dst}"
             );
         }
 
-        // Verify `flip_prob` boundary behavior at `0.0`, `1.0`, and the supported lower bound
-        // `2^-64`: exact state producing `next_u64() == 0` flips true; non-zero flips false.
-        let zero_seed = 0u64.wrapping_sub(GAMMA) ^ GAMMA;
+        // Non-power-of-two degree (`len = 3`) at the exact documented combined floor
+        // `w_rare / total = 2^-64` (`prob[rare] = 3 * 2^-64`, `thresh == 3 == len`) across
+        // every column placement (`frac_min(0) = 0`, `frac_min(1) = 2`, `frac_min(2) = 1`).
+        let tiny_deg3 = 2.0f32.powi(-63);
+        let deg3_cases: [([f32; 3], usize, u32); 3] = [
+            ([tiny_deg3, 1.0, 1.0], 0, 1),
+            ([1.0, tiny_deg3, 1.0], 1, 2),
+            ([1.0, 1.0, tiny_deg3], 2, 3),
+        ];
+        for (ws, rare_col, rare_dst) in deg3_cases {
+            let g = Graph::build(
+                super::super::RawEdges {
+                    nodes: vec![0, 1, 2, 3],
+                    src: vec![0, 0, 0],
+                    dst: vec![1, 2, 3],
+                    w: Some(ws.to_vec()),
+                    symmetric: false,
+                },
+                super::super::Aggregate::None,
+                &Par::single(),
+                &ctl,
+            )
+            .unwrap();
+            let ea = EdgeAlias::build(g.as_view(), 3, &ctl, &mut work).unwrap();
+            assert_eq!(
+                prob_threshold_u128(ea.prob[rare_col]),
+                3,
+                "deg3 col={rare_col}: expected threshold == len (3)"
+            );
+            let x = (((rare_col as u128) << 64).div_ceil(3)) as u64;
+            let mut rng = Rng::new(seed_for_first_u64(x));
+            assert_eq!(
+                step(g.as_view(), &bias, Some(&ea), None, 0, &mut rng, &mut work).unwrap(),
+                Some(rare_dst),
+                "deg3 col={rare_col}: combined alias draw failed to reach rare vertex {rare_dst}"
+            );
+        }
+
+        // Verify `flip_prob` boundary behavior at `0.0`, `1.0`, `2^-64`, and below `2^-64`
+        // (sub-precision positive values must never accept even when the raw draw is 0).
+        let zero_seed = seed_for_first_u64(0);
         let mut rng_zero = Rng::new(zero_seed);
         assert!(flip_prob(&mut rng_zero, 2.0f64.powi(-64)));
+        let mut rng_zero_sub = Rng::new(zero_seed);
+        assert!(!flip_prob(&mut rng_zero_sub, 2.0f64.powi(-65)));
+        assert!(!flip_prob(&mut rng_zero_sub, f64::from_bits(1)));
         let mut rng_nonzero = Rng::new(7);
         assert!(!flip_prob(&mut rng_nonzero, 2.0f64.powi(-64)));
         assert!(!flip_prob(&mut rng_nonzero, 0.0));
         assert!(flip_prob(&mut rng_nonzero, 1.0));
         assert!(!flip_prob(&mut rng_nonzero, f64::NAN));
+    }
+
+    #[test]
+    fn extreme_bias_star_hub_accepts_via_bounded_rejection_and_rejects_zero_draw_subprecision() {
+        use std::{cell::Cell, rc::Rc};
+
+        const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+        let ctl = Control::unlimited();
+        let mut work = Work::new(&ctl).unwrap();
+
+        // Exact round-3 reviewer reproduction: unweighted bidirectional star with 100,000 leaves,
+        // `p = 1.0`, `q = f64::from_bits(1)`. Stepping from leaf 1 to hub 0 gives every other
+        // leaf normalized outward acceptance 1.0, so bounded rejection accepts immediately
+        // without scanning all 100,000 hub neighbors.
+        let leaves = 100_000usize;
+        let mut src = Vec::with_capacity(leaves);
+        let mut dst = Vec::with_capacity(leaves);
+        for leaf in 1..=leaves as u64 {
+            src.push(0);
+            dst.push(leaf);
+        }
+        let star = Graph::build(
+            super::super::RawEdges {
+                nodes: (0..=leaves as u64).collect(),
+                src,
+                dst,
+                w: None,
+                symmetric: true,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &ctl,
+        )
+        .unwrap();
+        let bias_out = Bias::new(&Params {
+            return_factor: 1.0,
+            in_out_factor: f64::from_bits(1),
+            ..Params::default()
+        });
+        let ticks = Rc::new(Cell::new(0usize));
+        let obs = ticks.clone();
+        let _hook = probe::install(move |point| {
+            if let probe::Point::Work("neighbor") = point {
+                obs.set(obs.get() + 1);
+            }
+        });
+
+        // First deterministic departure with seed 42 accepts on trial 1 (1 tick vs 100,000 scan).
+        let mut rng = Rng::new(42);
+        let next = step(
+            star.as_view(),
+            &bias_out,
+            None,
+            Some(1),
+            0,
+            &mut rng,
+            &mut work,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            next != 1 && (1..=leaves as u32).contains(&next),
+            "expected outward leaf from star hub, got {next}"
+        );
+        assert_eq!(
+            ticks.get(),
+            1,
+            "star hub departure with dominant outward bias scanned instead of accepting trial 1"
+        );
+
+        // Repeated hub departures stay O(1) per step rather than scanning 100,000 neighbors.
+        ticks.set(0);
+        for _ in 0..500 {
+            let x = step(
+                star.as_view(),
+                &bias_out,
+                None,
+                Some(1),
+                0,
+                &mut rng,
+                &mut work,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(x != 1 && (1..=leaves as u32).contains(&x));
+        }
+        assert!(
+            ticks.get() <= 550,
+            "500 hub departures used {} neighbor ticks (expected ~500, not 50_000_000)",
+            ticks.get()
+        );
+
+        // Weighted star variant (`EdgeAlias`) also accepts via bounded rejection without scanning.
+        let w_leaves = 10_000usize;
+        let w_star = Graph::build(
+            super::super::RawEdges {
+                nodes: (0..=w_leaves as u64).collect(),
+                src: vec![0; w_leaves],
+                dst: (1..=w_leaves as u64).collect(),
+                w: Some(vec![1.0f32; w_leaves]),
+                symmetric: true,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &ctl,
+        )
+        .unwrap();
+        let ea_star = EdgeAlias::build(w_star.as_view(), w_leaves, &ctl, &mut work).unwrap();
+        ticks.set(0);
+        let mut wrng = Rng::new(42);
+        let wnext = step(
+            w_star.as_view(),
+            &bias_out,
+            Some(&ea_star),
+            Some(1),
+            0,
+            &mut wrng,
+            &mut work,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(wnext != 1 && (1..=w_leaves as u32).contains(&wnext));
+        assert!(
+            ticks.get() <= 64,
+            "weighted star hub fell back to full scan: {} neighbor ticks",
+            ticks.get()
+        );
+
+        // Positive bias factors below the 64-bit proposal coin precision (`< 2^-64`) must
+        // never spuriously accept on a raw `0` proposal coin draw: force draw #2 (the first
+        // proposal acceptance coin) to return `0` on `0 -> 1, 0 -> 2, 1 -> 2, 1 -> 3` with
+        // `p = f64::from_bits(1), q = 0.75` (absent return class) and verify both bounded
+        // trials reject and `step()` enters the 2-edge class-stratified fallback (4 ticks).
+        let g_absent_ret = digraph(4, &[(0, 1), (0, 2), (1, 2), (1, 3)]);
+        let bias_sub = Bias::new(&Params {
+            return_factor: f64::from_bits(1),
+            in_out_factor: 0.75,
+            ..Params::default()
+        });
+        assert_eq!(bias_sub.thresh_common, 0);
+        assert_eq!(bias_sub.thresh_out, 0);
+        let seed_zero_coin = invert_splitmix_mixer(0).wrapping_sub(GAMMA.wrapping_mul(2)) ^ GAMMA;
+        let mut check_rng = Rng::new(seed_zero_coin);
+        let _ = check_rng.below(2);
+        assert_eq!(check_rng.next_u64(), 0);
+
+        ticks.set(0);
+        let mut zrng = Rng::new(seed_zero_coin);
+        let picked = step(
+            g_absent_ret.as_view(),
+            &bias_sub,
+            None,
+            Some(0),
+            1,
+            &mut zrng,
+            &mut work,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(picked == 2 || picked == 3);
+        assert_eq!(
+            ticks.get(),
+            4,
+            "expected 2 rejected proposals + 2 fallback scan ticks (got {}), zero coin draw spuriously accepted",
+            ticks.get()
+        );
     }
 
     #[test]
