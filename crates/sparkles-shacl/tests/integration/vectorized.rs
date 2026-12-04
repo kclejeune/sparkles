@@ -1210,3 +1210,315 @@ fn max_results_preserves_scalar_error_precedence_over_sparql_failure() {
         "expected TooManyResults matching scalar precedence, got {err:#}"
     );
 }
+
+#[test]
+fn deep_property_chain_discovery_is_iterative_and_polled_on_bounded_stack() {
+    // Reproducer from Sol r2 P1: a pathless root with two targetNode focuses, a deep
+    // chain of distinct pathless sh:property children (no SPARQL), and an sh:node whose
+    // sh:defaultValue triggers BudgetKind::ValidationWork under max_expr_nodes = 0.
+    let store = Store::in_memory(StoreOptions::default());
+    let snap = store.snapshot();
+
+    let depth = 8_000usize;
+    let mut ttl = String::with_capacity(depth * 48 + 512);
+    ttl.push_str(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         ex:B a sh:PropertyShape ;
+             sh:path ex:absent ;
+             sh:defaultValue ex:fallback .
+         ex:S0 a sh:NodeShape ;
+             sh:targetNode ex:x, ex:y ;
+             sh:node ex:B ;
+             sh:property ex:S1 .\n",
+    );
+    for i in 1..depth {
+        writeln!(ttl, "ex:S{i} a sh:NodeShape ; sh:property ex:S{} .", i + 1).unwrap();
+    }
+    writeln!(ttl, "ex:S{depth} a sh:NodeShape .").unwrap();
+    let shapes = Arc::new(Shapes::parse(&ttl, RdfFormat::Turtle, None).unwrap());
+
+    // Run on a tightly bounded 512 KiB stack so an O(depth) recursive discovery walk
+    // would overflow the stack.
+    let snap_c = Arc::clone(&snap);
+    let shapes_c = Arc::clone(&shapes);
+    let handle = std::thread::Builder::new()
+        .name("shacl-deep-discovery".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let err = validate(
+                &snap_c,
+                &shapes_c,
+                &ValidateOptions {
+                    parallel: false,
+                    max_expr_nodes: 0,
+                    ..Default::default()
+                },
+            )
+            .expect_err("root sh:node ex:B defaultValue must fail with ValidationWork");
+            assert!(
+                matches!(
+                    err.downcast_ref::<sparkles_core::Error>(),
+                    Some(sparkles_core::Error::BudgetExceeded(b))
+                        if b.kind == sparkles_core::BudgetKind::ValidationWork
+                ),
+                "expected ValidationWork BudgetExceeded, got {err:#}"
+            );
+
+            // Verify cancellation is polled during iterative discovery.
+            let cancel = Arc::new(AtomicBool::new(true));
+            let err = validate(
+                &snap_c,
+                &shapes_c,
+                &ValidateOptions {
+                    parallel: false,
+                    cancel: Some(cancel),
+                    ..Default::default()
+                },
+            )
+            .expect_err("cancelled discovery must return Cancelled");
+            assert!(
+                matches!(
+                    err.downcast_ref::<sparkles_core::Error>(),
+                    Some(sparkles_core::Error::Cancelled)
+                ),
+                "expected Cancelled, got {err:#}"
+            );
+        })
+        .unwrap();
+    handle.join().unwrap();
+}
+
+fn bounded_memory_parent(
+    limit: u64,
+) -> (
+    sparkles_budget::ParentHandle,
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let live = Arc::new(AtomicU64::new(0));
+    let peak = Arc::new(AtomicU64::new(0));
+    let live_r = Arc::clone(&live);
+    let peak_r = Arc::clone(&peak);
+    let live_f = Arc::clone(&live);
+    let domain = sparkles_budget::MemoryDomain::new();
+    let handle = domain.parent(
+        move |bytes| {
+            let mut cur = live_r.load(Ordering::Relaxed);
+            loop {
+                let next = cur
+                    .checked_add(bytes)
+                    .ok_or(sparkles_budget::ParentRefused::Overflow)?;
+                if next > limit {
+                    return Err(sparkles_budget::ParentRefused::Limit {
+                        limit,
+                        requested: bytes,
+                        scope: sparkles_budget::Scope::Work,
+                    });
+                }
+                match live_r.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    Ok(_) => {
+                        peak_r.fetch_max(next, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        },
+        move |bytes| {
+            live_f.fetch_sub(bytes, Ordering::Relaxed);
+        },
+    );
+    (handle, live, peak)
+}
+
+#[test]
+fn scalar_memory_retries_release_batch_parent_reservations_for_ask_and_later_select_chunks() {
+    use std::sync::atomic::Ordering;
+
+    // 1. ASK retry under a tight query_memory_parent:
+    //    Each passing target has 250 distinct ex:p matches, so scalar ASK (LIMIT 1) needs
+    //    only a tiny parent reservation while batched DISTINCT ASK materializes all 25,000
+    //    join rows and exceeds the tight parent allowance.
+    {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        let mut focus_iris = Vec::new();
+        for i in 0..100 {
+            focus_iris.push(format!("http://ex.org/ok{i}"));
+            writeln!(ttl, "ex:ok{i} a ex:T .").unwrap();
+            for j in 0..250 {
+                writeln!(ttl, "ex:ok{i} ex:p ex:o{j} .").unwrap();
+            }
+        }
+        for i in 0..10 {
+            focus_iris.push(format!("http://ex.org/bad{i}"));
+            writeln!(ttl, "ex:bad{i} a ex:T .").unwrap();
+        }
+        store
+            .load(&[Source::from_bytes(
+                ttl.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+
+        let shapes = Shapes::parse(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .
+             @prefix ex: <http://ex.org/> .
+             ex:HasP a sh:ConstraintComponent ;
+                 sh:parameter [ sh:path ex:flag ] ;
+                 sh:validator [
+                     sh:ask 'PREFIX ex: <http://ex.org/> ASK { $this ex:p ?o }' ;
+                 ] .
+             ex:S a sh:NodeShape ;
+                 sh:targetClass ex:T ;
+                 ex:flag true .",
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+
+        let (scalar_parent, scalar_live, scalar_peak) = bounded_memory_parent(u64::MAX);
+        let scalar_opts = ValidateOptions {
+            parallel: false,
+            query_memory_parent: Some(scalar_parent),
+            ..Default::default()
+        };
+        let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &scalar_opts);
+        assert_eq!(scalar_live.load(Ordering::Relaxed), 0);
+        let s_peak = scalar_peak.load(Ordering::Relaxed);
+
+        let (batch_parent, batch_live, batch_peak) = bounded_memory_parent(u64::MAX);
+        let _ = validate(
+            &snap,
+            &shapes,
+            &ValidateOptions {
+                parallel: false,
+                query_memory_parent: Some(batch_parent),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(batch_live.load(Ordering::Relaxed), 0);
+        let b_peak = batch_peak.load(Ordering::Relaxed);
+        assert!(
+            b_peak > s_peak.saturating_mul(2),
+            "expected batched ASK peak ({b_peak}) > 2 * scalar peak ({s_peak})"
+        );
+
+        // Cap strictly below 2x scalar peak (and well below batched peak) so keeping the
+        // failed batch context's parent reservation live during retry would refuse admission.
+        let tight_limit = s_peak + (s_peak / 4).max(4096);
+        assert!(tight_limit < b_peak);
+        let (tight_parent, tight_live, tight_peak) = bounded_memory_parent(tight_limit);
+        let actual = validate(
+            &snap,
+            &shapes,
+            &ValidateOptions {
+                parallel: false,
+                query_memory_parent: Some(tight_parent),
+                ..Default::default()
+            },
+        )
+        .expect("ASK scalar retry must succeed after releasing failed batch reservations");
+        assert_eq!(tight_live.load(Ordering::Relaxed), 0);
+        assert!(tight_peak.load(Ordering::Relaxed) <= tight_limit);
+        assert_eq!(normalize(&actual), normalize(&oracle));
+    }
+
+    // 2. Later-chunk SELECT retry under a tight query_memory_parent:
+    //    With query_memory = 256 KiB, chunk_size = 256. Chunk 0 (256 focuses, 1 row each)
+    //    succeeds and emits findings; chunk 1 (24 focuses, 600 rows each = 14,400 rows)
+    //    exceeds the tight parent allowance in batched mode, drops the batch context/plan,
+    //    and retries chunk 1 in scalar mode while preserving all chunk-0 findings.
+    {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        let mut focus_iris = Vec::new();
+        for i in 0..256 {
+            focus_iris.push(format!("http://ex.org/a{i:03}"));
+            writeln!(ttl, "ex:a{i:03} a ex:T ; ex:p \"c0_{i}\" .").unwrap();
+        }
+        for i in 0..24 {
+            focus_iris.push(format!("http://ex.org/z{i:03}"));
+            writeln!(ttl, "ex:z{i:03} a ex:T .").unwrap();
+            for j in 0..600 {
+                writeln!(ttl, "ex:z{i:03} ex:p \"c1_{i}_{j}\" .").unwrap();
+            }
+        }
+        store
+            .load(&[Source::from_bytes(
+                ttl.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+
+        let shapes = Shapes::parse(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .
+             @prefix ex: <http://ex.org/> .
+             ex:S a sh:NodeShape ;
+                 sh:targetClass ex:T ;
+                 sh:sparql [
+                     sh:select 'PREFIX ex: <http://ex.org/> SELECT $this ?value WHERE { $this ex:p ?value }' ;
+                 ] .",
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+
+        let (scalar_parent, scalar_live, scalar_peak) = bounded_memory_parent(u64::MAX);
+        let scalar_opts = ValidateOptions {
+            parallel: false,
+            query_memory: Some(256 * 1024),
+            query_memory_parent: Some(scalar_parent),
+            ..Default::default()
+        };
+        let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &scalar_opts);
+        assert_eq!(scalar_live.load(Ordering::Relaxed), 0);
+        let s_peak = scalar_peak.load(Ordering::Relaxed);
+
+        let (batch_parent, batch_live, batch_peak) = bounded_memory_parent(u64::MAX);
+        let _ = validate(
+            &snap,
+            &shapes,
+            &ValidateOptions {
+                parallel: false,
+                query_memory: Some(256 * 1024),
+                query_memory_parent: Some(batch_parent),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(batch_live.load(Ordering::Relaxed), 0);
+        let b_peak = batch_peak.load(Ordering::Relaxed);
+        assert!(
+            b_peak > s_peak.saturating_mul(2),
+            "expected batched chunk-1 SELECT peak ({b_peak}) > 2 * scalar peak ({s_peak})"
+        );
+
+        let tight_limit = s_peak + (s_peak / 4).max(8192);
+        assert!(tight_limit < b_peak);
+        let (tight_parent, tight_live, tight_peak) = bounded_memory_parent(tight_limit);
+        let actual = validate(
+            &snap,
+            &shapes,
+            &ValidateOptions {
+                parallel: false,
+                query_memory: Some(256 * 1024),
+                query_memory_parent: Some(tight_parent),
+                ..Default::default()
+            },
+        )
+        .expect("later-chunk SELECT retry must release batch reservations and preserve chunk-0 findings");
+        assert_eq!(tight_live.load(Ordering::Relaxed), 0);
+        assert!(tight_peak.load(Ordering::Relaxed) <= tight_limit);
+        assert_eq!(actual.results.len(), 256 + 24 * 600);
+        assert_eq!(normalize(&actual), normalize(&oracle));
+    }
+}

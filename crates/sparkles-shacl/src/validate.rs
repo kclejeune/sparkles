@@ -667,7 +667,7 @@ impl<'a> Engine<'a> {
             run.focus = focus.len();
             if !self.has_result_cap()
                 && (focus.len() >= crate::sweep::SWEEP_MIN_FOCUS
-                    || (focus.len() >= 2 && self.shape_has_batchable_sparql(si)))
+                    || (focus.len() >= 2 && self.shape_has_batchable_sparql(si)?))
             {
                 let mut sorted_focus = focus;
                 sorted_focus.sort_unstable();
@@ -753,43 +753,42 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn shape_has_batchable_sparql(&self, si: ShapeId) -> bool {
+    fn shape_has_batchable_sparql(&self, si: ShapeId) -> Result<bool> {
         let mut visited = FxHashSet::default();
-        self.shape_has_batchable_sparql_rec(si, &mut visited)
-    }
-
-    fn shape_has_batchable_sparql_rec(
-        &self,
-        si: ShapeId,
-        visited: &mut FxHashSet<ShapeId>,
-    ) -> bool {
-        if !visited.insert(si) {
-            return false;
-        }
-        let shape = &self.shapes.shapes[si];
-        if shape.deactivated
-            || shape.deactivated_expr.is_some()
-            || (shape.path.is_some() && (shape.values.is_some() || shape.default_value.is_some()))
-        {
-            return false;
-        }
-        if shape
-            .constraints
-            .iter()
-            .any(|c| matches!(c, Constraint::Sparql(_) | Constraint::Component(_)))
-        {
-            return true;
-        }
-        if shape.path.is_none() {
-            for c in &shape.constraints {
-                if let Constraint::Property(ps) = c
-                    && self.shape_has_batchable_sparql_rec(*ps, visited)
-                {
-                    return true;
+        let mut worklist = vec![si];
+        let mut steps = 0usize;
+        while let Some(cur) = worklist.pop() {
+            if steps.is_multiple_of(256) {
+                self.check_limits()?;
+            }
+            steps += 1;
+            if !visited.insert(cur) {
+                continue;
+            }
+            let shape = &self.shapes.shapes[cur];
+            if shape.deactivated
+                || shape.deactivated_expr.is_some()
+                || (shape.path.is_some()
+                    && (shape.values.is_some() || shape.default_value.is_some()))
+            {
+                continue;
+            }
+            if shape
+                .constraints
+                .iter()
+                .any(|c| matches!(c, Constraint::Sparql(_) | Constraint::Component(_)))
+            {
+                return Ok(true);
+            }
+            if shape.path.is_none() {
+                for c in &shape.constraints {
+                    if let Constraint::Property(ps) = c {
+                        worklist.push(*ps);
+                    }
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     fn validate_shape_batch(
@@ -899,7 +898,7 @@ impl<'a> Engine<'a> {
                         && !child.deactivated
                         && child.deactivated_expr.is_none()
                         && !child_has_computed_values
-                        && (sweep_eligible || self.shape_has_batchable_sparql(*ps))
+                        && (sweep_eligible || self.shape_has_batchable_sparql(*ps)?)
                     {
                         let mut next_frames = Vec::with_capacity(stack_frames.len() + 1);
                         next_frames.extend_from_slice(stack_frames);

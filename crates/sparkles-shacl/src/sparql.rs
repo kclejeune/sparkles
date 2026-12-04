@@ -1596,84 +1596,99 @@ impl Engine<'_> {
         };
         let depth = depth::check_query(q)?;
         depth::with_stack(depth, || {
-            let ctx = self.build_query_ctx()?;
-            let v_this = ctx.var("this");
-            let mut chunks = sorted_focus.chunks(chunk_size);
-            let first_chunk = chunks.next().expect("sorted_focus.len() >= 2");
-            let table0 = Arc::new(self.build_this_table(&ctx, v_this, first_chunk)?);
-            let mut node = {
-                let mut planner = Planner::new(&ctx);
-                self.bind_shape_constants(si, &ctx, &mut planner, params);
-                match planner.plan_with_input_table(&batched_pat, &ActiveGraph::Default, table0) {
-                    Ok(n) => n,
+            let mut fallback_from: Option<usize> = None;
+            {
+                let ctx = self.build_query_ctx()?;
+                let v_this = ctx.var("this");
+                let first_end = chunk_size.min(sorted_focus.len());
+                let first_chunk = &sorted_focus[..first_end];
+                let table0 = Arc::new(self.build_this_table(&ctx, v_this, first_chunk)?);
+                let mut node = {
+                    let mut planner = Planner::new(&ctx);
+                    self.bind_shape_constants(si, &ctx, &mut planner, params);
+                    match planner.plan_with_input_table(&batched_pat, &ActiveGraph::Default, table0)
+                    {
+                        Ok(n) => n,
+                        Err(e) if is_recoverable_core_budget(&e) => return Ok(false),
+                        Err(e) => return Err(e.into()),
+                    }
+                };
+                #[cfg(test)]
+                EMBEDDED_PLANS.with(|plans| plans.set(plans.get() + 1));
+                let ctx = ctx.into_shared();
+
+                // Chunk 0 — if batching itself hits a row/memory budget before emitting anything,
+                // drop the batch context/plan and fall back cleanly to scalar per-focus execution.
+                self.check_limits()?;
+                let table = match exec::execute(&ctx, &node) {
+                    Ok((table, _)) => table,
                     Err(e) if is_recoverable_core_budget(&e) => return Ok(false),
                     Err(e) => return Err(e.into()),
-                }
-            };
-            #[cfg(test)]
-            EMBEDDED_PLANS.with(|plans| plans.set(plans.get() + 1));
-            let ctx = ctx.into_shared();
-
-            // Chunk 0 — if batching itself hits a row/memory budget before emitting anything,
-            // fall back cleanly to scalar per-focus execution for this constraint.
-            self.check_limits()?;
-            let table = match exec::execute(&ctx, &node) {
-                Ok((table, _)) => table,
-                Err(e) if is_recoverable_core_budget(&e) => return Ok(false),
-                Err(e) => return Err(e.into()),
-            };
-            self.select_results_batch(
-                si,
-                &table,
-                &ctx,
-                this_projected,
-                messages,
-                source_constraint,
-                &component,
-                params,
-                out,
-            )?;
-            if out.stop() {
-                return Ok(true);
-            }
-
-            // Remaining chunks reuse the compiled plan without re-planning.
-            for chunk in chunks {
-                self.check_limits()?;
-                ctx.reset_rows_produced();
-                let next_table = Arc::new(self.build_this_table(&ctx, v_this, chunk)?);
-                node.replace_input_table(next_table);
-                match exec::execute(&ctx, &node) {
-                    Ok((table, _)) => {
-                        self.select_results_batch(
-                            si,
-                            &table,
-                            &ctx,
-                            this_projected,
-                            messages,
-                            source_constraint,
-                            &component,
-                            params,
-                            out,
-                        )?;
-                    }
-                    Err(e) if is_recoverable_core_budget(&e) => {
-                        self.run_select_scalar_chunk(
-                            si,
-                            q,
-                            chunk,
-                            messages,
-                            source_constraint,
-                            &component,
-                            params,
-                            out,
-                        )?;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+                };
+                self.select_results_batch(
+                    si,
+                    &table,
+                    &ctx,
+                    this_projected,
+                    messages,
+                    source_constraint,
+                    &component,
+                    params,
+                    out,
+                )?;
+                drop(table);
                 if out.stop() {
                     return Ok(true);
                 }
+
+                // Remaining chunks reuse the compiled plan without re-planning.
+                let mut offset = first_end;
+                while offset < sorted_focus.len() {
+                    self.check_limits()?;
+                    ctx.reset_rows_produced();
+                    let end = (offset + chunk_size).min(sorted_focus.len());
+                    let chunk = &sorted_focus[offset..end];
+                    let next_table = Arc::new(self.build_this_table(&ctx, v_this, chunk)?);
+                    node.replace_input_table(next_table);
+                    match exec::execute(&ctx, &node) {
+                        Ok((table, _)) => {
+                            self.select_results_batch(
+                                si,
+                                &table,
+                                &ctx,
+                                this_projected,
+                                messages,
+                                source_constraint,
+                                &component,
+                                params,
+                                out,
+                            )?;
+                        }
+                        Err(e) if is_recoverable_core_budget(&e) => {
+                            // Break out so `node` and `ctx` drop and release all parent-memory
+                            // reservations before scalar retries run on the remaining focuses.
+                            fallback_from = Some(offset);
+                            break;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                    if out.stop() {
+                        return Ok(true);
+                    }
+                    offset = end;
+                }
+            }
+            if let Some(start) = fallback_from {
+                self.run_select_scalar_chunk(
+                    si,
+                    q,
+                    &sorted_focus[start..],
+                    messages,
+                    source_constraint,
+                    &component,
+                    params,
+                    out,
+                )?;
             }
             Ok(true)
         })
@@ -1876,6 +1891,7 @@ impl Engine<'_> {
             v_value,
             ctx_slot: Some(ctx),
             compiled: None,
+            scalar_only: false,
         }))
     }
 }
@@ -1894,6 +1910,7 @@ pub(crate) struct AskBatchSession<'c> {
     v_value: sparkles_core::sparql::table::VarId,
     ctx_slot: Option<Ctx>,
     compiled: Option<(sparkles_core::sparql::plan::Node, Arc<Ctx>)>,
+    scalar_only: bool,
 }
 
 fn is_recoverable_core_budget(err: &sparkles_core::Error) -> bool {
@@ -1910,6 +1927,12 @@ fn is_recoverable_core_budget(err: &sparkles_core::Error) -> bool {
 }
 
 impl AskBatchSession<'_> {
+    fn release_batch_state(&mut self) {
+        self.compiled = None;
+        self.ctx_slot = None;
+        self.scalar_only = true;
+    }
+
     pub(crate) fn run_chunk(
         &mut self,
         engine: &Engine<'_>,
@@ -1938,8 +1961,15 @@ impl AskBatchSession<'_> {
                 .map(|(_, t)| display(t))
         };
 
-        for chunk in pairs.chunks(self.chunk_size) {
+        if self.scalar_only {
+            return self.run_scalar_chunk(engine, shape, comp, &param, pairs, out);
+        }
+
+        let mut offset = 0usize;
+        while offset < pairs.len() {
             engine.check_limits()?;
+            let end = (offset + self.chunk_size).min(pairs.len());
+            let chunk = &pairs[offset..end];
             if self.uses_this {
                 let mut mapped: Vec<(Id, Id)> = Vec::with_capacity(chunk.len());
                 for (i, &(f, v)) in chunk.iter().enumerate() {
@@ -1974,11 +2004,20 @@ impl AskBatchSession<'_> {
                 let res = match self.exec_batch(engine, input_table) {
                     Ok(t) => t,
                     Err(e) if is_recoverable_core_budget(&e) => {
-                        self.run_scalar_chunk(engine, shape, comp, &param, chunk, out)?;
-                        if out.stop() {
-                            return Ok(());
-                        }
-                        continue;
+                        drop(mapped);
+                        // Drop the batch context and compiled plan before running scalar
+                        // retries so parent-memory reservations are released first and
+                        // later chunks stay in scalar mode without re-entering a latched
+                        // batch context.
+                        self.release_batch_state();
+                        return self.run_scalar_chunk(
+                            engine,
+                            shape,
+                            comp,
+                            &param,
+                            &pairs[offset..],
+                            out,
+                        );
                     }
                     Err(e) => return Err(e.into()),
                 };
@@ -2032,11 +2071,16 @@ impl AskBatchSession<'_> {
                 let res = match self.exec_batch(engine, input_table) {
                     Ok(t) => t,
                     Err(e) if is_recoverable_core_budget(&e) => {
-                        self.run_scalar_chunk(engine, shape, comp, &param, chunk, out)?;
-                        if out.stop() {
-                            return Ok(());
-                        }
-                        continue;
+                        drop(mapped_vals);
+                        self.release_batch_state();
+                        return self.run_scalar_chunk(
+                            engine,
+                            shape,
+                            comp,
+                            &param,
+                            &pairs[offset..],
+                            out,
+                        );
                     }
                     Err(e) => return Err(e.into()),
                 };
@@ -2059,6 +2103,7 @@ impl AskBatchSession<'_> {
                     }
                 }
             }
+            offset = end;
         }
         Ok(())
     }

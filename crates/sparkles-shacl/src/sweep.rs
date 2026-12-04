@@ -249,6 +249,23 @@ impl PreparedConstraint<'_> {
     }
 }
 
+/// Heap allocation size of `ArcInner<FxHashSet<Id>>` (strong/weak atomic counts plus the
+/// `FxHashSet<Id>` header, excluding its hashbrown bucket buffer).
+const ARC_SET_ALLOC_BYTES: usize = {
+    let raw = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<FxHashSet<Id>>();
+    let align = if std::mem::align_of::<FxHashSet<Id>>() > std::mem::align_of::<usize>() {
+        std::mem::align_of::<FxHashSet<Id>>()
+    } else {
+        std::mem::align_of::<usize>()
+    };
+    (raw + align - 1) & !(align - 1)
+};
+
+#[inline]
+const fn class_set_retained_bytes(len_or_cap: usize) -> usize {
+    ARC_SET_ALLOC_BYTES + hash_bytes_for_len::<Id>(len_or_cap)
+}
+
 impl<'a> Engine<'a> {
     pub(crate) fn class_instance_budget_bytes(&self) -> usize {
         let mem = self
@@ -273,6 +290,7 @@ impl<'a> Engine<'a> {
         let mut out = Vec::with_capacity(indices.len());
         let mut remaining_class_bytes = self.class_instance_budget_bytes();
         let mut cached_classes: FxHashMap<Id, Arc<FxHashSet<Id>>> = FxHashMap::default();
+        let mut cached_map_bytes = 0usize;
         let check = || self.check_data_scan();
 
         for &idx in indices {
@@ -286,7 +304,13 @@ impl<'a> Engine<'a> {
                         PreparedClass::Instances(Arc::clone(existing))
                     } else {
                         let subs = self.data.subclasses_checked(cid, check)?;
-                        if remaining_class_bytes > 0 && is_stored(self.data.rdf_type) {
+                        let next_map_bytes = hash_bytes_for_len::<(Id, Arc<FxHashSet<Id>>)>(
+                            cached_classes.len() + 1,
+                        );
+                        let map_delta = next_map_bytes.saturating_sub(cached_map_bytes);
+                        if remaining_class_bytes >= ARC_SET_ALLOC_BYTES.saturating_add(map_delta)
+                            && is_stored(self.data.rdf_type)
+                        {
                             let mut est = 0u64;
                             let max_est = (focus_len as u64).saturating_mul(8).max(65_536);
                             let mut fits = true;
@@ -298,7 +322,8 @@ impl<'a> Engine<'a> {
                                             .count(Perm::Pos, &[self.data.rdf_type.0, sub.0])?,
                                     );
                                     if est > max_est
-                                        || hash_bytes_for_len::<Id>(est as usize)
+                                        || class_set_retained_bytes(est as usize)
+                                            .saturating_add(map_delta)
                                             > remaining_class_bytes
                                     {
                                         fits = false;
@@ -308,13 +333,16 @@ impl<'a> Engine<'a> {
                             }
                             if fits {
                                 let instances = self.data.instances_checked(cid, check)?;
-                                let set_bytes = hash_bytes_for_len::<Id>(instances.len());
-                                if set_bytes <= remaining_class_bytes {
+                                let est_charge = class_set_retained_bytes(instances.len())
+                                    .saturating_add(map_delta);
+                                if est_charge <= remaining_class_bytes {
                                     let set: Arc<FxHashSet<Id>> =
                                         Arc::new(instances.into_iter().collect());
-                                    let actual_bytes = hash_bytes_for_len::<Id>(set.capacity());
-                                    if actual_bytes <= remaining_class_bytes {
-                                        remaining_class_bytes -= actual_bytes;
+                                    let actual_charge = class_set_retained_bytes(set.capacity())
+                                        .saturating_add(map_delta);
+                                    if actual_charge <= remaining_class_bytes {
+                                        remaining_class_bytes -= actual_charge;
+                                        cached_map_bytes = next_map_bytes;
                                         cached_classes.insert(cid, Arc::clone(&set));
                                         PreparedClass::Instances(set)
                                     } else {
@@ -1226,7 +1254,7 @@ pub(crate) fn prepared_class_bytes(prepared: &[PreparedConstraint<'_>]) -> usize
         {
             let ptr = Arc::as_ptr(set) as usize;
             if seen.insert(ptr) {
-                total += hash_bytes_for_len::<Id>(set.capacity());
+                total += class_set_retained_bytes(set.capacity());
             }
         }
     }
@@ -1318,6 +1346,79 @@ mod tests {
             })
             .count();
         assert!(materialized > 0 && materialized < 80);
+
+        let report = crate::validate(&snap, &shapes, &opts).unwrap();
+        assert!(report.conforms);
+    }
+
+    #[test]
+    fn aggregate_class_instance_budget_caps_many_singleton_classes_including_arc_and_map() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..256 {
+            writeln!(ttl, "ex:x{i} a ex:Target ; ex:v ex:only .").unwrap();
+        }
+        for c in 0..300 {
+            writeln!(ttl, "ex:only a ex:C{c} .").unwrap();
+        }
+        store
+            .load(&[Source::from_bytes(
+                ttl.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+
+        let mut shape_ttl = format!(
+            "@prefix sh: <{SH_NS}> .\n@prefix ex: <http://ex.org/> .\n\
+             ex:S a sh:NodeShape ; sh:targetClass ex:Target ; sh:property [\n  sh:path ex:v ;\n"
+        );
+        for c in 0..300 {
+            writeln!(shape_ttl, "  sh:class ex:C{c} ;").unwrap();
+        }
+        shape_ttl.push_str("] .\n");
+        let shapes = Shapes::parse(&shape_ttl, RdfFormat::Turtle, None).unwrap();
+
+        let opts = ValidateOptions {
+            parallel: false,
+            query_memory: Some(256 * 1024),
+            ..Default::default()
+        };
+        let (dg, ids) = DataGraph::new(snap.clone(), None, &[], &[], &shapes).unwrap();
+        let engine = Engine::new(&shapes, &dg, ids, &opts).unwrap();
+        let prop_si = shapes
+            .shapes
+            .iter()
+            .position(|s| s.path.is_some())
+            .expect("property shape");
+        let indices: Vec<usize> = (0..shapes.shapes[prop_si].constraints.len()).collect();
+        let prepared = engine.prepare_constraints(prop_si, &indices, 256).unwrap();
+        let budget = engine.class_instance_budget_bytes();
+        let materialized = prepared
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    PreparedConstraint::Class {
+                        checker: PreparedClass::Instances(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        let retained_sets = prepared_class_bytes(&prepared);
+        let aux_map = hash_bytes_for_len::<(Id, Arc<FxHashSet<Id>>)>(materialized);
+        assert!(
+            retained_sets + aux_map <= budget,
+            "retained Arc+set bytes ({retained_sets}) + cached_classes map ({aux_map}) exceeded budget {budget}"
+        );
+        // Accounting for ArcInner + hashbrown buckets + cached_classes map must reject well
+        // before the old 292-singleton bucket-only limit.
+        assert!(
+            materialized > 0 && materialized < 200,
+            "expected bounded singleton materialization, got {materialized}"
+        );
 
         let report = crate::validate(&snap, &shapes, &opts).unwrap();
         assert!(report.conforms);
