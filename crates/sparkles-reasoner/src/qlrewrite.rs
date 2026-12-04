@@ -1137,7 +1137,7 @@ fn role_closure_bytes(rc: &RoleClosure) -> usize {
         + rc.inv_named.capacity() * std::mem::size_of::<u32>()
         + rc.aux.capacity() * std::mem::size_of::<Role>()
         + rc.witness_subroles.capacity() * std::mem::size_of::<Role>()
-        + rc.all.capacity() * (std::mem::size_of::<Role>() + 8)
+        + sparkles_budget::sizes::table_bytes_for::<Role>(rc.all.capacity())
 }
 
 /// Closure of a basic concept under concept and role inclusions.
@@ -1160,8 +1160,9 @@ fn basic_closure_bytes(bc: &BasicClosure) -> usize {
         + bc.exists_named.capacity() * std::mem::size_of::<Role>()
 }
 
-/// Admit `FxHashSet` growth against `held` before allocating, tracking exact held bytes
-/// in `charged`. Returns `Ok(false)` without allocating when `value` is already present.
+/// Admit `FxHashSet` growth against `held` before allocating, using exact `hashbrown`
+/// table sizing (`table_grown` + `table_bytes_for`) and tracking exact held bytes in
+/// `charged`. Returns `Ok(false)` without allocating when `value` is already present.
 fn admit_hashset_insert<T: Eq + std::hash::Hash>(
     set: &mut FxHashSet<T>,
     value: T,
@@ -1171,23 +1172,23 @@ fn admit_hashset_insert<T: Eq + std::hash::Hash>(
     if set.contains(&value) {
         return Ok(false);
     }
-    let slot = size_of::<T>() + 8;
-    if set.len() >= set.capacity() {
-        let old_cap = set.capacity();
-        let next_cap = old_cap.saturating_mul(2).max(8);
-        let add = next_cap.saturating_mul(slot);
-        held.try_grow(add)
+    let old_cap = set.capacity();
+    if set.len() >= old_cap {
+        let add_items = if old_cap == 0 { 8 } else { 1 };
+        let next_cap = sparkles_budget::sizes::table_grown(old_cap, set.len(), add_items);
+        let add_bytes = sparkles_budget::sizes::table_bytes_for::<T>(next_cap);
+        held.try_grow(add_bytes)
             .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-        set.reserve(next_cap - set.len());
-        let new_bytes = set.capacity().saturating_mul(slot);
-        let total = charged.saturating_add(add);
-        if new_bytes > total {
-            held.try_grow(new_bytes - total)
+        set.reserve(add_items);
+        let actual_bytes = sparkles_budget::sizes::table_bytes_for::<T>(set.capacity());
+        let total = charged.saturating_add(add_bytes);
+        if actual_bytes > total {
+            held.try_grow(actual_bytes - total)
                 .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
         } else {
-            held.shrink(total - new_bytes);
+            held.shrink(total - actual_bytes);
         }
-        *charged = new_bytes;
+        *charged = actual_bytes;
     }
     set.insert(value);
     Ok(true)
@@ -1226,17 +1227,35 @@ struct ExpandedBasics {
 
 /// Stream seed basics into an admitted, deduplicating BFS over `tbox.concepts` and
 /// `tbox.roles`, returning the three output vectors already admitted and charged in `held`.
-fn expand_basics_iter(
+/// `feed_seeds` may perform its own outer polling (for empty lookups) before pushing each
+/// discovered seed.
+fn expand_basics_with<F>(
     tbox: &Tbox,
-    seeds: impl IntoIterator<Item = Basic>,
+    feed_seeds: F,
     stop: &dyn Fn() -> Result<()>,
     held: &mut crate::budget::Held,
-) -> Result<ExpandedBasics> {
+) -> Result<ExpandedBasics>
+where
+    F: FnOnce(&mut dyn FnMut(Basic) -> Result<()>) -> Result<()>,
+{
     let mut all: FxHashSet<Basic> = FxHashSet::default();
     let mut queue: Vec<Basic> = Vec::new();
     let mut all_charged = 0usize;
     let mut queue_charged = 0usize;
     let mut steps = 0usize;
+    {
+        let mut push_seed = |s: Basic| -> Result<()> {
+            steps += 1;
+            if steps.is_multiple_of(256) {
+                stop()?;
+            }
+            if admit_hashset_insert(&mut all, s, held, &mut all_charged)? {
+                admit_vec_push(&mut queue, s, held, &mut queue_charged)?;
+            }
+            Ok(())
+        };
+        feed_seeds(&mut push_seed)?;
+    }
     let mut poll = || -> Result<()> {
         steps += 1;
         if steps.is_multiple_of(256) {
@@ -1244,12 +1263,6 @@ fn expand_basics_iter(
         }
         Ok(())
     };
-    for s in seeds {
-        poll()?;
-        if admit_hashset_insert(&mut all, s, held, &mut all_charged)? {
-            admit_vec_push(&mut queue, s, held, &mut queue_charged)?;
-        }
-    }
     if all.is_empty() {
         return Ok(ExpandedBasics {
             classes: Vec::new(),
@@ -1338,6 +1351,25 @@ fn expand_basics_iter(
         exists_named,
         charged: actual_result,
     })
+}
+
+fn expand_basics_iter(
+    tbox: &Tbox,
+    seeds: impl IntoIterator<Item = Basic>,
+    stop: &dyn Fn() -> Result<()>,
+    held: &mut crate::budget::Held,
+) -> Result<ExpandedBasics> {
+    expand_basics_with(
+        tbox,
+        |push_seed| {
+            for s in seeds {
+                push_seed(s)?;
+            }
+            Ok(())
+        },
+        stop,
+        held,
+    )
 }
 
 /// Lazily memoized, budget-charged TBox hierarchy closures for one BGP rewriting.
@@ -1717,14 +1749,25 @@ impl<'a> Hierarchy<'a> {
             charged: mut result_charged,
         } = {
             let rc = &self.roles[&r0.p];
-            let seeds = rc.all.iter().flat_map(|&r| {
-                let sub = if r0.inv { r.inverse() } else { r };
-                tbox.concepts
-                    .get(&Basic::Exists(sub))
-                    .into_iter()
-                    .flat_map(|cs| cs.iter().copied())
-            });
-            expand_basics_iter(tbox, seeds, stop, held)?
+            expand_basics_with(
+                tbox,
+                |push_seed| {
+                    for (i, &r) in rc.all.iter().enumerate() {
+                        if i.is_multiple_of(256) {
+                            stop()?;
+                        }
+                        let sub = if r0.inv { r.inverse() } else { r };
+                        if let Some(cs) = tbox.concepts.get(&Basic::Exists(sub)) {
+                            for &b in cs {
+                                push_seed(b)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+                stop,
+                held,
+            )?
         };
         let classes = self.maximal_classes(all_classes, &mut result_charged, stop, held)?;
         let exists_named = self.maximal_roles(all_exists_named, &mut result_charged, stop, held)?;
@@ -2603,7 +2646,8 @@ struct Rewriter<'a> {
 }
 
 impl Rewriter<'_> {
-    /// Whether `iri` names a built-in ARQ/Sparkles property function or a registered
+    /// Whether `iri` names a built-in ARQ/Sparkles property function (including legacy
+    /// pre-Apache HPL ARQ namespaces recognized by `arqpf::PfKind::of`) or a registered
     /// application property function, which must remain a constant predicate for the
     /// planner to recognize it.
     fn is_property_function(&self, iri: &str) -> bool {
@@ -2613,7 +2657,8 @@ impl Rewriter<'_> {
                 .into_iter()
                 .collect()
         });
-        builtins.contains(iri)
+        sparkles_core::sparql::arqpf::PfKind::of(iri).is_some()
+            || builtins.contains(iri)
             || self
                 .extensions
                 .is_some_and(|ext| ext.property(iri).is_some())
@@ -3115,20 +3160,29 @@ impl Rewriter<'_> {
                     (self.stop)()?;
                     // Keep built-in ARQ/Sparkles and registered extension property function
                     // IRIs as constant predicates so the planner recognizes them as calls.
-                    let has_pf_in_values = q.atoms.iter().any(|a| match *a {
-                        FAtom::R(p, ..) => {
-                            let vals = hier.fwd_values(p);
-                            vals.len() > 1
-                                && vals.iter().any(|&s| self.is_property_function(iri(s)))
+                    let mut has_pf_in_values = false;
+                    let mut pf_checks = 0usize;
+                    'pf_scan: for a in &q.atoms {
+                        let vals = match *a {
+                            FAtom::R(p, ..) => hier.fwd_values(p),
+                            FAtom::InvR(p, ..) => hier.inv_values(p),
+                            FAtom::C(..) => continue,
+                            FAtom::AuxR(..) => unreachable!("aux atoms dropped"),
+                        };
+                        if vals.len() <= 1 {
+                            continue;
                         }
-                        FAtom::InvR(p, ..) => {
-                            let vals = hier.inv_values(p);
-                            vals.len() > 1
-                                && vals.iter().any(|&s| self.is_property_function(iri(s)))
+                        for &s in vals {
+                            pf_checks += 1;
+                            if pf_checks.is_multiple_of(256) {
+                                (self.stop)()?;
+                            }
+                            if self.is_property_function(iri(s)) {
+                                has_pf_in_values = true;
+                                break 'pf_scan;
+                            }
                         }
-                        FAtom::C(..) => false,
-                        FAtom::AuxR(..) => unreachable!("aux atoms dropped"),
-                    });
+                    }
                     if !has_pf_in_values {
                         rendered_count = rendered_count.saturating_add(1);
                         if rendered_count > self.max_union {
@@ -3269,7 +3323,10 @@ impl Rewriter<'_> {
                                     _ => unreachable!(),
                                 };
                                 let mut normal: Vec<u32> = Vec::new();
-                                for &sym in vals {
+                                for (idx, &sym) in vals.iter().enumerate() {
+                                    if idx.is_multiple_of(256) {
+                                        (self.stop)()?;
+                                    }
                                     if self.is_property_function(iri(sym)) {
                                         admit_vec_push(
                                             &mut atom_choices,

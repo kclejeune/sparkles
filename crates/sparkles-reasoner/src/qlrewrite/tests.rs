@@ -1178,20 +1178,52 @@ fn exists_closure_streams_duplicate_heavy_seeds_with_pre_allocation_admission() 
     drop(budget);
     assert_eq!(pool.granted(), 0);
 
-    // 2. Pre-allocation admission: stream 100 duplicate copies each of 16 distinct classes
-    //    into `expand_basics_iter` under a tight parent pool that admits the initial 8-slot
-    //    set + queue (~300 B) and refuses growth on the 9th distinct class BEFORE pulling
-    //    subsequent distinct items or allocating the grown table.
+    // 2. Initial hash-table allocation admission (exact hashbrown sizing):
+    //    `reserve(8)` for 8-byte `Basic`/`Role` allocates 16 buckets (14 usable = 160 B).
+    //    A 144-byte tight budget MUST refuse BEFORE calling `reserve(8)` so `set.capacity() == 0`.
     let c_syms: Vec<Basic> = (0..16)
         .map(|m| Basic::Class(t.lookup(&format!("{EX}C{m}")).unwrap()))
         .collect();
+    {
+        let tight144 = sparkles_core::sparql::pool::QueryPool::new(144);
+        let b144 = crate::budget::Budget::with_parent(Some(4096), Some(tight144.work_parent()));
+        let mut h144 = crate::budget::Held::new(&b144);
+        let mut set: FxHashSet<Basic> = FxHashSet::default();
+        let mut charged = 0usize;
+        let err = admit_hashset_insert(&mut set, c_syms[0], &mut h144, &mut charged).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
+                    kind: sparkles_core::BudgetKind::ServerMemory,
+                    ..
+                })
+            ),
+            "expected ServerMemory refusal under 144 B cap, got {err:?}"
+        );
+        assert_eq!(
+            set.capacity(),
+            0,
+            "hashbrown reserve(8) must not allocate before admission succeeds"
+        );
+        assert_eq!(charged, 0);
+        drop(h144);
+        drop(b144);
+        assert_eq!(tight144.granted(), 0);
+    }
+
+    // 3. Duplicate-heavy streaming admission: stream 100 duplicate copies each of 16 distinct
+    //    classes into `expand_basics_iter` under a 380 B parent pool that admits the initial
+    //    14-usable table (160 B) + 16-elem queue (128 B) = 288 B, deduplicates all 1,400
+    //    copies of C0..C13 with zero growth, and refuses growth on C14 (160 + 304 = 464 B > 380 B)
+    //    BEFORE pulling C15 or allocating the grown table.
     let pulled = AtomicUsize::new(0);
     let stream = c_syms.iter().flat_map(|&b| {
         std::iter::repeat_n(b, 100).inspect(|_| {
             pulled.fetch_add(1, Ordering::Relaxed);
         })
     });
-    let tight_pool = sparkles_core::sparql::pool::QueryPool::new(320);
+    let tight_pool = sparkles_core::sparql::pool::QueryPool::new(380);
     let tight_budget =
         crate::budget::Budget::with_parent(Some(4096), Some(tight_pool.work_parent()));
     let mut tight_held = crate::budget::Held::new(&tight_budget);
@@ -1206,8 +1238,6 @@ fn exists_closure_streams_duplicate_heavy_seeds_with_pre_allocation_admission() 
         ),
         "expected ServerMemory refusal, got {err:?}"
     );
-    // All 800 duplicates of the first 8 distinct classes were deduplicated without growth,
-    // and refusal triggered on the 9th distinct class (item 801) BEFORE pulling items 802..1600.
     let n_pulled = pulled.load(Ordering::Relaxed);
     assert!(
         n_pulled < 1600,
@@ -1277,8 +1307,9 @@ fn values_factoring_preflight_detects_domain_range_role_hierarchies_under_high_m
 fn values_factoring_disjoint_witness_merge_polls_stop_boundedly() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // 300 witness subproperties under ex:p and 300 DISJOINT witness subproperties under ex:q:
-    // sorted O(N+M) merge-join must poll `stop` while scanning disjoint IDs and cancel cleanly.
+    // 300 witness subproperties under ex:p and 300 DISJOINT witness subproperties under ex:q.
+    // Warm the hierarchy first so `factored_perfect_ref_charged` executes ONLY the disjoint
+    // sorted merge-join (no closure expansion, no unbound variables, no implied atoms).
     let mut onto = String::from(
         "@prefix ex: <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
          @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . \
@@ -1295,44 +1326,162 @@ fn values_factoring_disjoint_witness_merge_polls_stop_boundedly() {
         ));
     }
     let t = tbox(&onto);
-    let q = parse(&format!(
-        "PREFIX ex: <{EX}> SELECT ?x ?z {{ ?x ex:p ?y . ?y ex:q ?z }}"
-    ));
+    let p_sym = t.lookup(&format!("{EX}p")).unwrap();
+    let q_sym = t.lookup(&format!("{EX}q")).unwrap();
+    let base = t.names.len() as u32;
+    let bgp = Bgp {
+        tbox: &t,
+        vars: vec![
+            (TermPattern::Variable(Variable::new_unchecked("x")), true),
+            (TermPattern::Variable(Variable::new_unchecked("y")), false),
+            (TermPattern::Variable(Variable::new_unchecked("z")), true),
+        ],
+        consts: Vec::new(),
+        values: FxHashMap::default(),
+    };
+    let fq0 = FCq {
+        atoms: vec![
+            FAtom::R(p_sym, T::Var(0), T::Var(1)),
+            FAtom::R(q_sym, T::Var(1), T::Var(2)),
+        ],
+        binds: Vec::new(),
+    };
 
-    // Count total stop polls on a completed run, then cancel strictly mid-run and assert zero leak.
-    let total_polls = AtomicUsize::new(0);
-    let rw = rewrite_query(&q, &[], &t, 128, None, &|| {
-        total_polls.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    })
-    .unwrap()
-    .unwrap();
-    assert!(rw.derive.is_empty());
-    let full_polls = total_polls.load(Ordering::Relaxed);
+    // Warm closures with a no-op stop function so every poll counted below comes strictly
+    // from `factored_perfect_ref_charged` (1 at next==0 + polls inside the 300+300 merge).
+    let pool = sparkles_core::sparql::pool::QueryPool::new(16 << 20);
+    let budget = crate::budget::Budget::with_parent(Some(16 << 20), Some(pool.work_parent()));
+    let mut hier_held = crate::budget::Held::new(&budget);
+    let mut hier = Hierarchy::new(&t, base, &|| Ok(()), &mut hier_held).unwrap();
+    hier.role_closure(p_sym, &|| Ok(()), &mut hier_held)
+        .unwrap();
+    hier.role_closure(q_sym, &|| Ok(()), &mut hier_held)
+        .unwrap();
+
+    let merge_polls = AtomicUsize::new(0);
+    let mut ref_held = crate::budget::Held::new(&budget);
+    let out = bgp
+        .factored_perfect_ref_charged(
+            fq0.clone(),
+            128,
+            &mut hier,
+            &mut hier_held,
+            &|| {
+                merge_polls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            &mut ref_held,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    drop(out);
+    drop(ref_held);
+    // 1 poll at `next == 0`, plus at least 1 poll during the 300+-step disjoint merge
+    // (at step 256). Removing merge polling drops this to 1 and fails this assertion.
+    let polls = merge_polls.load(Ordering::Relaxed);
     assert!(
-        full_polls >= 10,
-        "expected bounded stop polling across closures and witness merge, got {full_polls}"
+        polls >= 2,
+        "expected >= 2 stop polls during warmed disjoint witness merge, got {polls}"
     );
 
-    let pool = sparkles_core::sparql::pool::QueryPool::new(16 << 20);
+    // Cancel strictly inside the merge-join (poll #2) and verify clean cancellation + 0 leak.
     let seen = AtomicUsize::new(0);
-    let cutoff = full_polls / 2;
-    let err = rewrite_query_guarded_with_parent(
-        &q,
-        &[],
-        &t,
-        128,
-        None,
-        Some(pool.work_parent()),
-        &|| {
-            if seen.fetch_add(1, Ordering::Relaxed) >= cutoff {
-                return Err(sparkles_core::Error::Cancelled);
-            }
-            Ok(())
-        },
-    )
-    .unwrap_err();
+    let mut cancel_held = crate::budget::Held::new(&budget);
+    let err = bgp
+        .factored_perfect_ref_charged(
+            fq0,
+            128,
+            &mut hier,
+            &mut hier_held,
+            &|| {
+                if seen.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    return Err(sparkles_core::Error::Cancelled);
+                }
+                Ok(())
+            },
+            &mut cancel_held,
+        )
+        .unwrap_err();
     assert!(matches!(err, sparkles_core::Error::Cancelled), "{err:?}");
+    drop(cancel_held);
+    drop(hier);
+    drop(hier_held);
+    assert_eq!(budget.used(), 0);
+    drop(budget);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn exists_closure_empty_role_lookups_poll_stop_boundedly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Wide pure subproperty hierarchy (600 subproperties) with ZERO existential predecessors:
+    // outer role lookups in `exists_closure` must still poll `stop` on a bounded cadence.
+    let mut onto = String::from(
+        "@prefix ex: <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . ex:p a owl:ObjectProperty . ",
+    );
+    for i in 0..600 {
+        onto.push_str(&format!(
+            "ex:sub{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:p . "
+        ));
+    }
+    let t = tbox(&onto);
+    let p_sym = t.lookup(&format!("{EX}p")).unwrap();
+    let base = t.names.len() as u32;
+
+    let pool = sparkles_core::sparql::pool::QueryPool::new(4 << 20);
+    let budget = crate::budget::Budget::with_parent(Some(4 << 20), Some(pool.work_parent()));
+    let mut held = crate::budget::Held::new(&budget);
+    let mut hier = Hierarchy::new(&t, base, &|| Ok(()), &mut held).unwrap();
+    // Warm `role_closure` first so polls come strictly from `exists_closure`'s empty lookup scan.
+    hier.role_closure(p_sym, &|| Ok(()), &mut held).unwrap();
+
+    let polls = AtomicUsize::new(0);
+    let ec = hier
+        .exists_closure(
+            Role {
+                p: p_sym,
+                inv: false,
+            },
+            &|| {
+                polls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            &mut held,
+        )
+        .unwrap();
+    assert!(ec.classes.is_empty());
+    assert!(
+        polls.load(Ordering::Relaxed) >= 3,
+        "expected >= 3 stop polls across 601 empty role lookups, got {}",
+        polls.load(Ordering::Relaxed)
+    );
+
+    // Now test mid-scan cancellation on the inverse role (not cached yet).
+    let seen = AtomicUsize::new(0);
+    let err = hier
+        .exists_closure(
+            Role {
+                p: p_sym,
+                inv: true,
+            },
+            &|| {
+                if seen.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    return Err(sparkles_core::Error::Cancelled);
+                }
+                Ok(())
+            },
+            &mut held,
+        )
+        .err()
+        .expect("empty role lookup scan must cancel cleanly");
+    assert!(matches!(err, sparkles_core::Error::Cancelled), "{err:?}");
+    drop(hier);
+    drop(held);
+    assert_eq!(budget.used(), 0);
+    drop(budget);
     assert_eq!(pool.granted(), 0);
 }
 
@@ -1344,66 +1493,70 @@ fn values_factoring_preserves_builtin_and_registered_property_functions_as_const
     };
 
     const APF_STR: &str = "http://jena.apache.org/ARQ/property#str";
+    const APF_STR_LEGACY: &str = "http://jena.hpl.hp.com/ARQ/property#str";
     const CUSTOM_PF: &str = "http://ex.org/customPf";
 
-    // 1. Built-in ARQ `apf:str` both as the queried predicate (with subproperties) AND as a
-    //    subproperty alternative of `ex:labelProp`, alongside a class hierarchy forcing factoring.
-    let mut ttl = String::new();
-    ttl.push_str(&deep_class_tree("A", 2, 1, 1));
-    ttl.push_str(&format!(
-        "<{APF_STR}> a owl:ObjectProperty .\n\
-         ex:labelProp a owl:ObjectProperty .\n\
-         <{APF_STR}> rdfs:subPropertyOf ex:labelProp .\n"
-    ));
-    for i in 0..8 {
+    // 1. Built-in ARQ `apf:str` (both Apache AND legacy pre-Apache HPL namespaces) as the
+    //    queried predicate (with subproperties) AND as a subproperty alternative of
+    //    `ex:labelProp`, alongside a class hierarchy forcing factoring.
+    for pf_iri in [APF_STR, APF_STR_LEGACY] {
+        let mut ttl = String::new();
+        ttl.push_str(&deep_class_tree("A", 2, 1, 1));
         ttl.push_str(&format!(
-            "ex:strSub{i} a owl:ObjectProperty ; rdfs:subPropertyOf <{APF_STR}> .\n\
-             ex:lpSub{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:labelProp .\n"
+            "<{pf_iri}> a owl:ObjectProperty .\n\
+             ex:labelProp a owl:ObjectProperty .\n\
+             <{pf_iri}> rdfs:subPropertyOf ex:labelProp .\n"
         ));
-    }
-    ttl.push_str(
-        "ex:alice a ex:A_l3_0_0_0 ; ex:strSub3 \"stored-str\" ; ex:lpSub5 \"stored-lp\" .\n",
-    );
-    let s = test_store(&ttl);
+        for i in 0..8 {
+            ttl.push_str(&format!(
+                "ex:strSub{i} a owl:ObjectProperty ; rdfs:subPropertyOf <{pf_iri}> .\n\
+                 ex:lpSub{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:labelProp .\n"
+            ));
+        }
+        ttl.push_str(
+            "ex:alice a ex:A_l3_0_0_0 ; ex:strSub3 \"stored-str\" ; ex:lpSub5 \"stored-lp\" .\n",
+        );
+        let s = test_store(&ttl);
 
-    for q in [
-        format!("SELECT ?s {{ ?x a ex:A . ?s <{APF_STR}> ?x }}"),
-        "SELECT ?s { ?x a ex:A . ?s ex:labelProp ?x }".to_string(),
-    ] {
-        // Verify rewritten algebra never places apf:str inside a VALUES table.
-        let t = tbox(&format!(
-            "@prefix ex: <{EX}> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
-             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . {ttl}"
-        ));
-        let rw = rewrite_query(
-            &parse(&format!("PREFIX ex: <{EX}> {q}")),
-            &[],
-            &t,
-            64,
-            None,
-            &|| Ok(()),
-        )
-        .unwrap()
-        .unwrap();
-        let sse = rw.query.to_sse();
-        assert!(
-            sse.contains(&format!("(triple ?s <{APF_STR}> ?x)")),
-            "apf:str must remain a constant predicate: {sse}"
-        );
-        assert!(
-            sse.contains("(table "),
-            "non-call alternatives still factored: {sse}"
-        );
+        for q in [
+            format!("SELECT ?s {{ ?x a ex:A . ?s <{pf_iri}> ?x }}"),
+            "SELECT ?s { ?x a ex:A . ?s ex:labelProp ?x }".to_string(),
+        ] {
+            // Verify rewritten algebra never places apf:str inside a VALUES table.
+            let t = tbox(&format!(
+                "@prefix ex: <{EX}> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+                 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . {ttl}"
+            ));
+            let rw = rewrite_query(
+                &parse(&format!("PREFIX ex: <{EX}> {q}")),
+                &[],
+                &t,
+                64,
+                None,
+                &|| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            let sse = rw.query.to_sse();
+            assert!(
+                sse.contains(&format!("(triple ?s <{pf_iri}> ?x)")),
+                "{pf_iri} must remain a constant predicate: {sse}"
+            );
+            assert!(
+                sse.contains("(table "),
+                "non-call alternatives still factored: {sse}"
+            );
 
-        let factored = run_sparql(&s, &q, &ql_opts(64));
-        let flat = run_flat_ql(&s, &q, 4_096, vec![]);
-        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
-        let got = sorted_rows(&factored);
-        assert!(
-            got.contains(&format!("\"{EX}alice\"")),
-            "apf:str must execute and yield string form of ex:alice: {got:?}"
-        );
-        assert_eq!(got, sorted_rows(&flat), "{q} vs flat");
+            let factored = run_sparql(&s, &q, &ql_opts(64));
+            let flat = run_flat_ql(&s, &q, 4_096, vec![]);
+            assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+            let got = sorted_rows(&factored);
+            assert!(
+                got.contains(&format!("\"{EX}alice\"")),
+                "{pf_iri} must execute and yield string form of ex:alice: {got:?}"
+            );
+            assert_eq!(got, sorted_rows(&flat), "{q} vs flat");
+        }
     }
 
     // 2. Registered application property function as a subproperty alternative of `ex:rel`.
