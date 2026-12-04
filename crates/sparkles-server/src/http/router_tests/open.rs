@@ -7,20 +7,15 @@ use axum::http::HeaderMap;
 
 /// An open server with `--cors-origin` and `--public-host` values.
 fn open_server(cors: &[&str], public_hosts: &[&str]) -> Server {
-    let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.cors_origins = cors.iter().map(|s| s.to_string()).collect();
-    let public: Vec<String> = public_hosts.iter().map(|s| s.to_string()).collect();
-    st.hosts = crate::exposure::Hosts::new("127.0.0.1", &public).unwrap();
-    let state = Arc::new(st);
-    state.attach("ds", DbType::Mem, None).unwrap();
-    let app = router(state.clone());
-    Server {
-        _dir: dir,
-        state,
-        app,
-    }
+    server_with(
+        StoreOptions::default(),
+        |st| {
+            st.cors_origins = cors.iter().map(|s| s.to_string()).collect();
+            let public: Vec<String> = public_hosts.iter().map(|s| s.to_string()).collect();
+            st.hosts = crate::exposure::Hosts::new("127.0.0.1", &public).unwrap();
+        },
+        Some(("ds", DbType::Mem)),
+    )
 }
 
 async fn call(
@@ -30,11 +25,7 @@ async fn call(
     headers: &[(&str, &str)],
     body: &str,
 ) -> (Resp, HeaderMap) {
-    let mut req = Request::builder().method(method).uri(uri);
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    send_h(app, req.body(Body::from(body.to_string())).unwrap()).await
+    send_with_headers(app, method, uri, headers, body).await
 }
 
 /// The dataset's head commit.

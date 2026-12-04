@@ -4,10 +4,7 @@
 use super::*;
 
 fn convert(body: &str) -> Request<Body> {
-    Request::post("/$/geo/convert")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap()
+    json_req("POST", "/$/geo/convert", body)
 }
 
 #[tokio::test]

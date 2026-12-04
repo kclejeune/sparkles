@@ -12,22 +12,18 @@ const EX: &str = "@prefix ex: <http://ex.org/> .
 ";
 
 fn open(dir: &Path, auto: Option<AutoReason>, read_only: bool) -> Arc<AppState> {
-    let mut st = AppState::new(dir, StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.auto_reason = auto;
-    st.read_only = read_only;
-    Arc::new(st)
+    open_app_state(dir, StoreOptions::default(), |st| {
+        st.auto_reason = auto;
+        st.read_only = read_only;
+    })
 }
 
 fn load(st: &AppState, ds: &str, ttl: &str) {
-    st.get(ds)
-        .unwrap()
-        .store
-        .load(&[Source::from_bytes(
-            format!("{EX}{ttl}").into_bytes(),
-            oxrdfio::RdfFormat::Turtle,
-            None,
-        )])
-        .unwrap();
+    load_rdf(
+        &st.get(ds).unwrap().store,
+        &format!("{EX}{ttl}"),
+        oxrdfio::RdfFormat::Turtle,
+    );
 }
 
 async fn wait_tasks(st: &AppState) {
@@ -44,21 +40,8 @@ async fn wait_tasks(st: &AppState) {
     }
 }
 
-async fn get_json(app: &Router, path: &str) -> J {
-    let r = send(app, Request::get(path).body(Body::empty()).unwrap()).await;
-    assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
-    r.json()
-}
-
 async fn post_json(app: &Router, path: &str, body: &str) -> Resp {
-    send(
-        app,
-        Request::post(path)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await
+    post_json_body(app, path, body).await
 }
 
 async fn update(app: &Router, ds: &str, text: &str) {

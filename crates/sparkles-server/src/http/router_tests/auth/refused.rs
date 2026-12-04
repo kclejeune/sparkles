@@ -24,10 +24,7 @@ datasets = {{ b = "read" }}
         token_hash(&tok(READER_A)),
         token_hash(&tok(READER_B))
     );
-    let s = build(Fixture {
-        extra: tokens,
-        ..Default::default()
-    });
+    let s = build_extra(tokens);
     let ds = s.state.create("b", DbType::Persistent).unwrap();
     let db = ds.store.root().unwrap().to_path_buf();
     drop(ds);

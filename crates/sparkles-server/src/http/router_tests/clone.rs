@@ -2,7 +2,6 @@
 
 use super::*;
 use std::path::Path;
-use std::time::Instant;
 
 const DATA: &str = "@prefix ex: <http://ex.org/> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -11,58 +10,27 @@ GRAPH ex:g { _:b ex:q 1 . ex:y ex:q 2 }
 ";
 
 fn open(dir: &Path, read_only: bool) -> Arc<AppState> {
-    let mut st = AppState::new(dir, StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.read_only = read_only;
-    Arc::new(st)
+    open_app_state(dir, StoreOptions::default(), |st| st.read_only = read_only)
 }
 
 /// A server with the persistent dataset `prod` (5 quads).
 fn prod(dir: &Path) -> Arc<AppState> {
     let st = open(dir, false);
     let ds = st.create("prod", DbType::Persistent).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
+    load_rdf(&ds.store, DATA, oxrdfio::RdfFormat::TriG);
     st
 }
 
 async fn wait_task(st: &AppState, id: &str) -> crate::state::Task {
-    let t0 = Instant::now();
-    loop {
-        let t = st
-            .tasks
-            .lock()
-            .iter()
-            .find(|t| t.id == id)
-            .cloned()
-            .unwrap();
-        if t.state != "running" && t.state != "queued" {
-            return t;
-        }
-        assert!(
-            t0.elapsed() < Duration::from_secs(60),
-            "task {id} did not finish"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_task_done(st, id, Duration::from_secs(60), Duration::from_millis(20)).await
 }
 
 async fn post(app: &Router, path: &str) -> (Resp, axum::http::HeaderMap) {
-    send_h(app, Request::post(path).body(Body::empty()).unwrap()).await
+    send_h(app, empty_req("POST", path)).await
 }
 
 async fn info(app: &Router, name: &str) -> Resp {
-    send(
-        app,
-        Request::get(format!("/$/datasets/{name}"))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await
+    get_uri(app, &format!("/$/datasets/{name}")).await
 }
 
 /// `COUNT(*)` of a pattern; `ds` may carry protocol parameters (`ds?reasoning=false`).

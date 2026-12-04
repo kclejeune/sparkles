@@ -1,43 +1,15 @@
 //! CSV and TSV tables in `POST /{ds}/upload` (spec C05 §7).
 
-use super::{Server, select_rows, send, server};
-use crate::state::{AppState, DbType};
+use super::{multipart, req, select_rows, send, server, server_with};
+use crate::state::DbType;
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{Request, StatusCode};
 use sparkles::store::StoreOptions;
-use std::sync::Arc;
-use std::time::Duration;
 
 const PEOPLE: &str = "id,name\n7,Ann\n8,Bob\n";
 
 fn plain(uri: &str, ct: &str, body: &str) -> Request<Body> {
-    Request::post(uri)
-        .header(header::CONTENT_TYPE, ct)
-        .body(Body::from(body.to_string()))
-        .unwrap()
-}
-
-/// A multipart body: `(field name, file name, content)`.
-fn multipart(uri: &str, parts: &[(&str, Option<&str>, &str)]) -> Request<Body> {
-    let b = "sparkles-test-boundary";
-    let mut body = String::new();
-    for (name, file, content) in parts {
-        body.push_str(&format!(
-            "--{b}\r\nContent-Disposition: form-data; name=\"{name}\""
-        ));
-        if let Some(f) = file {
-            body.push_str(&format!("; filename=\"{f}\""));
-        }
-        body.push_str(&format!("\r\n\r\n{content}\r\n"));
-    }
-    body.push_str(&format!("--{b}--\r\n"));
-    Request::post(uri)
-        .header(
-            header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={b}"),
-        )
-        .body(Body::from(body))
-        .unwrap()
+    req("POST", uri, Some(ct), body)
 }
 
 #[tokio::test]
@@ -209,17 +181,11 @@ async fn bad_tables_commit_nothing() {
 
 #[tokio::test]
 async fn converted_tables_count_against_the_decompressed_limit() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.limits.max_decompressed_bytes = Some(200);
-    let state = Arc::new(st);
-    state.attach("ds", DbType::Mem, None).unwrap();
-    let s = Server {
-        app: super::super::router(state.clone()),
-        state,
-        _dir: dir,
-    };
+    let s = server_with(
+        StoreOptions::default(),
+        |st| st.limits.max_decompressed_bytes = Some(200),
+        Some(("ds", DbType::Mem)),
+    );
     let mut big = String::from("id,name\n");
     for i in 0..100 {
         big.push_str(&format!("{i},name {i}\n"));

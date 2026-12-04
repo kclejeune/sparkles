@@ -10,10 +10,7 @@ logout_url = "https://auth.example.org/logout"
 "#;
 
 fn proxy_server() -> AuthServer {
-    build(Fixture {
-        extra: PROXY.into(),
-        ..Default::default()
-    })
+    build_extra(PROXY)
 }
 
 fn trusted() -> Peer {

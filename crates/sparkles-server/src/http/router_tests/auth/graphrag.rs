@@ -30,7 +30,6 @@ const DATA: &str = r#"@prefix ex: <http://ex/> .
 /// The change feed refuses callers whose protections depend on the data, so its tests
 /// use the protection without its pattern.
 fn users(tua_graphs: &str, pattern: bool) -> String {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     format!(
         r#"
 [[protections]]
@@ -126,16 +125,16 @@ branches = ["main"]
         } else {
             ""
         },
-        tadmin = h("tadmin-pw"),
-        tua = h("tua-pw"),
-        tub = h("tub-pw"),
-        tlift = h("tlift-pw"),
-        tpart = h("tpart-pw"),
-        tnarrow = h("tnarrow-pw"),
-        tzero = h("tzero-pw"),
-        twrite = h("twrite-pw"),
-        tmixed = h("tmixed-pw"),
-        tmain = h("tmain-pw"),
+        tadmin = user_pw("tadmin"),
+        tua = user_pw("tua"),
+        tub = user_pw("tub"),
+        tlift = user_pw("tlift"),
+        tpart = user_pw("tpart"),
+        tnarrow = user_pw("tnarrow"),
+        tzero = user_pw("tzero"),
+        twrite = user_pw("twrite"),
+        tmixed = user_pw("tmixed"),
+        tmain = user_pw("tmain"),
     )
 }
 
@@ -151,18 +150,14 @@ fn server() -> AuthServer {
 }
 
 fn server_with(pattern: bool) -> AuthServer {
-    let s = build(Fixture {
-        extra: users(&all_graphs(), pattern),
-        ..Default::default()
-    });
-    let ds = s.state.attach("rag", DbType::Persistent, None).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
+    let s = build_with_dataset(
+        users(&all_graphs(), pattern),
+        "rag",
+        DbType::Persistent,
+        DATA,
+        oxrdfio::RdfFormat::TriG,
+    );
+    let ds = s.state.get("rag").unwrap();
     let p = s.auth().user_principal("tua").unwrap();
     let view = p.view("rag", Endpoint::Query);
     let graphs: Vec<String> = ["urn:g:a", "urn:g:b", "urn:g:c"]
@@ -194,13 +189,7 @@ fn server_with(pattern: bool) -> AuthServer {
             q.graph_name, q.subject, q.predicate, q.object
         ));
     }
-    ds.store
-        .load(&[Source::from_bytes(
-            trig.into_bytes(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
+    load_rdf(&ds.store, &trig, oxrdfio::RdfFormat::TriG);
     s
 }
 
@@ -211,10 +200,6 @@ async fn footprint_iri(s: &AuthServer) -> String {
         gr("disclosure")
     );
     column(&s.app, "tadmin", &q(&text)).await[0].clone()
-}
-
-fn enc(s: &str) -> String {
-    form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
 async fn get(app: &Router, user: &str, uri: &str, accept: &str) -> R {
@@ -632,13 +617,7 @@ async fn with_community(s: &AuthServer) {
         order = gr("order"),
         text = gr("text"),
     );
-    ds.store
-        .load(&[Source::from_bytes(
-            trig.into_bytes(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
+    load_rdf(&ds.store, &trig, oxrdfio::RdfFormat::TriG);
     crate::settings::store_runtime(
         &s.state,
         &ds,
@@ -755,22 +734,12 @@ async fn a5_unproven_callers_answer_locally() {
         };
         (200, mock::openai(&text))
     });
-    let pair = serde_json::json!({ "provider": "p", "model": "m" });
-    let cfg = serde_json::json!({
-        "providers": { "p": { "kind": "openai", "endpoint": mock.url(), "requestTimeoutSecs": 5,
-                              "allowedModels": ["m"], "structuredOutput": "json-schema" } },
-        "roles": { "draft": [pair], "summarize": [pair] }
-    });
-    s.state
-        .models
-        .store(Some(std::sync::Arc::new(crate::models::Models::new(
-            crate::models::ModelsConfig::parse(&cfg.to_string()).unwrap(),
-            Default::default(),
-            sparkles::outbound::OutboundPolicy {
-                allow_private: true,
-                ..Default::default()
-            },
-        ))));
+    s.state.models.store(Some(mock_models(
+        &mock.url(),
+        "p",
+        &["draft", "summarize"],
+        true,
+    )));
     let s = std::sync::Arc::new(s);
     let s2 = s.clone();
     tokio::task::spawn_blocking(move || {
@@ -887,28 +856,12 @@ const COMMUNITIES: &str = r#"@prefix ex: <http://ex/> .
 fn with_communities() -> AuthServer {
     let s = server();
     let ds = s.state.datasets().get("rag").cloned().unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            COMMUNITIES.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
+    load_rdf(&ds.store, COMMUNITIES, oxrdfio::RdfFormat::TriG);
     s
 }
 
 async fn groups(s: &AuthServer, user: &str, uri: &str, body: serde_json::Value) -> R {
-    call(
-        &s.app,
-        "POST",
-        uri,
-        &[
-            ("authorization", &b(user)),
-            ("content-type", "application/json"),
-        ],
-        &body.to_string(),
-    )
-    .await
+    post_json_user(&s.app, user, uri, &body.to_string()).await
 }
 
 /// U06 with C22 §6.4: the overview's GraphRAG grouping reads the reports graph under the
@@ -1171,37 +1124,27 @@ async fn stored_answers_need_the_askers_view() {
     }
 }
 
-/// The internal F13 refresh accumulator respects the GraphRAG principal's graph grants
-/// and predicate protections, stays hidden from `/$/views`, and falls back cleanly when
-/// the principal's view has data-dependent protections.
 #[cfg(feature = "mcp")]
-#[tokio::test(flavor = "multi_thread")]
-async fn circuit_refresh_respects_principal_visibility_and_protections() {
-    use crate::graphrag::build::{self, Mode, Run};
-    use crate::graphrag::refresh::{Watch, tick_once};
+fn circuit_refresh_server(
+    pattern: bool,
+) -> (
+    AuthServer,
+    Arc<crate::state::Dataset>,
+    crate::models::mock::MockModel,
+    crate::graphrag::settings::GraphragSettings,
+) {
     use crate::graphrag::settings::GraphragSettings;
     use crate::models::mock;
 
-    // 1. Graph grants + state-independent predicate protection (`own` without pattern).
-    let s = build(Fixture {
-        extra: users(r#""urn:g:a", "urn:x-sparkles:graphrag:reports""#, false),
-        ..Default::default()
-    });
+    let s = build_extra(users(
+        r#""urn:g:a", "urn:x-sparkles:graphrag:reports""#,
+        pattern,
+    ));
     let ds = s.state.attach("rag", DbType::Persistent, None).unwrap();
-    let mock = mock::MockModel::start(|r, _| {
-        (
-            200,
-            mock::openai(&super::graphrag::build_helpers::answer(r)),
-        )
-    });
-    let pair = serde_json::json!({ "provider": "p", "model": "m" });
+    let mock = mock::MockModel::start(|r, _| (200, mock::openai(&build_helpers::answer(r))));
     s.state
         .models
-        .store(Some(Arc::new(super::graphrag::build_helpers::models_for(
-            &mock.url(),
-            &pair,
-        ))));
-    // Load a small cluster into urn:g:a (visible to tua) and extra data into urn:g:b (hidden).
+        .store(Some(mock_models(&mock.url(), "p", &["community"], true)));
     let mut cluster = String::from("<urn:g:a> {\n");
     for i in 0..4 {
         cluster.push_str(&format!(
@@ -1214,14 +1157,7 @@ async fn circuit_refresh_respects_principal_visibility_and_protections() {
         }
     }
     cluster.push_str("}\n");
-    ds.store
-        .load(&[sparkles::io::Source::from_bytes(
-            cluster.clone().into_bytes(),
-            sparkles::io::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
-
+    load_rdf(&ds.store, &cluster, oxrdfio::RdfFormat::TriG);
     let mut assistant: crate::assistant::AssistantSettings =
         crate::settings::effective(&s.state, &ds, &crate::settings::ASSISTANT);
     assistant.send = crate::assistant::Send::Rows;
@@ -1232,7 +1168,6 @@ async fn circuit_refresh_respects_principal_visibility_and_protections() {
         &serde_json::to_value(assistant).unwrap(),
     )
     .unwrap();
-
     let gr_settings: GraphragSettings = serde_json::from_value(serde_json::json!({
         "enabled": true,
         "principal": "tua",
@@ -1248,6 +1183,20 @@ async fn circuit_refresh_respects_principal_visibility_and_protections() {
         &serde_json::to_value(&gr_settings).unwrap(),
     )
     .unwrap();
+    (s, ds, mock, gr_settings)
+}
+
+/// The internal F13 refresh accumulator respects the GraphRAG principal's graph grants
+/// and predicate protections, stays hidden from `/$/views`, and falls back cleanly when
+/// the principal's view has data-dependent protections.
+#[cfg(feature = "mcp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn circuit_refresh_respects_principal_visibility_and_protections() {
+    use crate::graphrag::build::{self, Mode, Run};
+    use crate::graphrag::refresh::{Watch, tick_once};
+
+    // 1. Graph grants + state-independent predicate protection (`own` without pattern).
+    let (s, ds, _mock, gr_settings) = circuit_refresh_server(false);
 
     let st = s.state.clone();
     let ds2 = ds.clone();
@@ -1340,48 +1289,7 @@ async fn circuit_refresh_respects_principal_visibility_and_protections() {
 
     // 2. Data-dependent protection (`own` with caller-bound pattern): detaches the
     // circuit and falls back cleanly without failing.
-    let s2 = build(Fixture {
-        extra: users(r#""urn:g:a", "urn:x-sparkles:graphrag:reports""#, true),
-        ..Default::default()
-    });
-    let ds_pat = s2.state.attach("rag", DbType::Persistent, None).unwrap();
-    let mock2 = mock::MockModel::start(|r, _| {
-        (
-            200,
-            mock::openai(&super::graphrag::build_helpers::answer(r)),
-        )
-    });
-    s2.state
-        .models
-        .store(Some(Arc::new(super::graphrag::build_helpers::models_for(
-            &mock2.url(),
-            &pair,
-        ))));
-    ds_pat
-        .store
-        .load(&[sparkles::io::Source::from_bytes(
-            cluster.into_bytes(),
-            sparkles::io::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
-    let mut assistant2: crate::assistant::AssistantSettings =
-        crate::settings::effective(&s2.state, &ds_pat, &crate::settings::ASSISTANT);
-    assistant2.send = crate::assistant::Send::Rows;
-    crate::settings::store_runtime(
-        &s2.state,
-        &ds_pat,
-        &crate::settings::ASSISTANT,
-        &serde_json::to_value(assistant2).unwrap(),
-    )
-    .unwrap();
-    crate::settings::store_runtime(
-        &s2.state,
-        &ds_pat,
-        &crate::settings::GRAPHRAG,
-        &serde_json::to_value(&gr_settings).unwrap(),
-    )
-    .unwrap();
+    let (s2, ds_pat, _mock2, _) = circuit_refresh_server(true);
     let st2 = s2.state.clone();
     tokio::task::spawn_blocking(move || {
         build::run(&Run {
@@ -1433,73 +1341,8 @@ async fn circuit_refresh_respects_principal_visibility_and_protections() {
 async fn circuit_refresh_detaches_on_principal_revocation_and_protection_reload() {
     use crate::graphrag::build::{self, Mode, Run};
     use crate::graphrag::refresh::{Watch, tick_once};
-    use crate::graphrag::settings::GraphragSettings;
-    use crate::models::mock;
 
-    let s = build(Fixture {
-        extra: users(r#""urn:g:a", "urn:x-sparkles:graphrag:reports""#, false),
-        ..Default::default()
-    });
-    let ds = s.state.attach("rag", DbType::Persistent, None).unwrap();
-    let mock = mock::MockModel::start(|r, _| {
-        (
-            200,
-            mock::openai(&super::graphrag::build_helpers::answer(r)),
-        )
-    });
-    let pair = serde_json::json!({ "provider": "p", "model": "m" });
-    s.state
-        .models
-        .store(Some(Arc::new(super::graphrag::build_helpers::models_for(
-            &mock.url(),
-            &pair,
-        ))));
-    let mut cluster = String::from("<urn:g:a> {\n");
-    for i in 0..4 {
-        cluster.push_str(&format!(
-            "<http://ex/a{i}> <http://www.w3.org/2000/01/rdf-schema#label> \"a{i}\" .\n"
-        ));
-        for j in (i + 1)..4 {
-            cluster.push_str(&format!(
-                "<http://ex/a{i}> <http://ex/knows> <http://ex/a{j}> .\n"
-            ));
-        }
-    }
-    cluster.push_str("}\n");
-    ds.store
-        .load(&[sparkles::io::Source::from_bytes(
-            cluster.into_bytes(),
-            sparkles::io::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
-
-    let mut assistant: crate::assistant::AssistantSettings =
-        crate::settings::effective(&s.state, &ds, &crate::settings::ASSISTANT);
-    assistant.send = crate::assistant::Send::Rows;
-    crate::settings::store_runtime(
-        &s.state,
-        &ds,
-        &crate::settings::ASSISTANT,
-        &serde_json::to_value(assistant).unwrap(),
-    )
-    .unwrap();
-
-    let gr_settings: GraphragSettings = serde_json::from_value(serde_json::json!({
-        "enabled": true,
-        "principal": "tua",
-        "projection": { "graphs": ["urn:g:*"] },
-        "minCommunitySize": 3,
-        "refresh": { "mode": "auto", "debounceSeconds": 1, "minChangedFraction": 0.25 }
-    }))
-    .unwrap();
-    crate::settings::store_runtime(
-        &s.state,
-        &ds,
-        &crate::settings::GRAPHRAG,
-        &serde_json::to_value(&gr_settings).unwrap(),
-    )
-    .unwrap();
+    let (s, ds, _mock, gr_settings) = circuit_refresh_server(false);
 
     let st = s.state.clone();
     let ds2 = ds.clone();
@@ -1610,8 +1453,7 @@ async fn circuit_refresh_detaches_on_principal_revocation_and_protection_reload(
 #[cfg(feature = "mcp")]
 pub(super) mod build_helpers {
     use crate::models::mock::{self, Received};
-    use crate::models::{Models, ModelsConfig};
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     pub fn answer(r: &Received) -> String {
         let prompt = mock::prompt_of(r);
@@ -1635,21 +1477,5 @@ pub(super) mod build_helpers {
             "rating": 5
         })
         .to_string()
-    }
-
-    pub fn models_for(url: &str, pair: &Value) -> Models {
-        let cfg = json!({
-            "providers": { "p": { "kind": "openai", "endpoint": url, "requestTimeoutSecs": 5,
-                                  "allowedModels": ["m"], "structuredOutput": "json-schema" } },
-            "roles": { "community": [pair] }
-        });
-        Models::new(
-            ModelsConfig::parse(&cfg.to_string()).unwrap(),
-            Default::default(),
-            sparkles::outbound::OutboundPolicy {
-                allow_private: true,
-                ..Default::default()
-            },
-        )
     }
 }

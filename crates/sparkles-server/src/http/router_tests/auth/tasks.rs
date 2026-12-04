@@ -15,10 +15,6 @@ fn ids(r: &R) -> Vec<String> {
         .collect()
 }
 
-async fn delete_as(app: &Router, uri: &str, auth: &str) -> R {
-    call(app, "DELETE", uri, &[("authorization", auth)], "").await
-}
-
 #[tokio::test]
 async fn cancel_needs_admin_on_the_task_dataset() {
     let s = auth_server();

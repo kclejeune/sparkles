@@ -29,32 +29,15 @@ pub(super) fn spin(
 }
 
 pub(super) async fn wait_done(st: &AppState, id: &str) -> crate::state::Task {
-    let t0 = Instant::now();
-    loop {
-        let t = st
-            .tasks
-            .lock()
-            .iter()
-            .find(|t| t.id == id)
-            .cloned()
-            .unwrap();
-        if !t.active() {
-            return t;
-        }
-        assert!(
-            t0.elapsed() < Duration::from_secs(30),
-            "task {id} did not end"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_task_done(st, id, Duration::from_secs(30), Duration::from_millis(5)).await
 }
 
 async fn delete(app: &Router, path: &str) -> Resp {
-    send(app, Request::delete(path).body(Body::empty()).unwrap()).await
+    send(app, empty_req("DELETE", path)).await
 }
 
 async fn get(app: &Router, path: &str) -> Resp {
-    send(app, Request::get(path).body(Body::empty()).unwrap()).await
+    get_uri(app, path).await
 }
 
 #[tokio::test]

@@ -9,10 +9,7 @@ use sparkles::vector::embed::{EmbeddingConfig, Environment, SecretSource};
 const DIM: usize = 8;
 
 fn put(name: &str, body: &J) -> Request<Body> {
-    Request::put(format!("/$/vector/ds/{name}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap()
+    json_req("PUT", &format!("/$/vector/ds/{name}"), body.to_string())
 }
 
 /// Poll the index's status until its embedding is idle and caught up.

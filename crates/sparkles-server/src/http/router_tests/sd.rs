@@ -5,11 +5,7 @@ use super::*;
 const SD: &str = "http://www.w3.org/ns/sparql-service-description#";
 
 async fn get(app: &Router, uri: &str, accept: Option<&str>) -> Resp {
-    let mut req = Request::get(uri);
-    if let Some(a) = accept {
-        req = req.header(header::ACCEPT, a);
-    }
-    send(app, req.body(Body::empty()).unwrap()).await
+    get_accept(app, uri, accept).await
 }
 
 #[tokio::test]

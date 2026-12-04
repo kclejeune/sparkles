@@ -13,63 +13,46 @@ const TTL: &str = "text/turtle";
 const UPDATE: &str = "application/sparql-update";
 
 fn post(uri: &str, ct: &str, body: &str) -> Request<Body> {
-    Request::post(uri)
-        .header(header::CONTENT_TYPE, ct)
-        .body(Body::from(body.to_string()))
-        .unwrap()
+    req("POST", uri, Some(ct), body)
 }
 
 fn put(uri: &str, ct: &str, body: &str) -> Request<Body> {
-    Request::put(uri)
-        .header(header::CONTENT_TYPE, ct)
-        .body(Body::from(body.to_string()))
-        .unwrap()
+    req("PUT", uri, Some(ct), body)
 }
 
 /// A server whose requests go through the rate limiter configured by `flags`, with its
 /// state adjusted by `tune`.
 fn limited(flags: &[&str], tune: impl FnOnce(&mut AppState)) -> Server {
-    let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    tune(&mut st);
-    if !flags.is_empty() {
-        let mut cfg = Config::default();
-        for f in flags {
-            cfg.apply_flag(f).unwrap();
-        }
-        st.rate_limit = Some(Arc::new(RateLimiter::new(&cfg).unwrap()));
-    }
-    let state = Arc::new(st);
-    let ds = state.attach("ds", DbType::Mem, None).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
-    let app = router(state.clone());
-    Server {
-        _dir: dir,
-        state,
-        app,
-    }
+    let s = server_with(
+        StoreOptions::default(),
+        |st| {
+            tune(st);
+            if !flags.is_empty() {
+                let mut cfg = Config::default();
+                for f in flags {
+                    cfg.apply_flag(f).unwrap();
+                }
+                st.rate_limit = Some(Arc::new(RateLimiter::new(&cfg).unwrap()));
+            }
+        },
+        Some(("ds", DbType::Mem)),
+    );
+    load_rdf(
+        &s.state.get("ds").unwrap().store,
+        DATA,
+        oxrdfio::RdfFormat::TriG,
+    );
+    s
 }
 
 async fn ask(app: &Router, pattern: &str) -> bool {
-    let q = form_urlencoded::byte_serialize(format!("ASK {{ {pattern} }}").as_bytes())
-        .collect::<String>();
-    let r = send(
+    let q = enc(&format!("ASK {{ {pattern} }}"));
+    ask_bool(
         app,
-        Request::get(format!("/ds/sparql?query={q}"))
-            .header(header::ACCEPT, "application/sparql-results+json")
-            .body(Body::empty())
-            .unwrap(),
+        &format!("/ds/sparql?query={q}"),
+        Some("application/sparql-results+json"),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    r.json()["boolean"].as_bool().unwrap()
+    .await
 }
 
 #[tokio::test]

@@ -2,15 +2,11 @@
 //! of the two names.
 use super::*;
 async fn rename(s: &AuthServer, source: &str, target: &str, user: &str) -> R {
-    call(
+    post_json_user(
         &s.app,
-        "POST",
+        user,
         &format!("/$/datasets/{source}/rename"),
-        &[
-            ("authorization", &b(user)),
-            ("content-type", "application/json"),
-        ],
-        &serde_json::json!({"name":target}).to_string(),
+        &serde_json::json!({"name": target}).to_string(),
     )
     .await
 }

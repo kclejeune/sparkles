@@ -25,7 +25,6 @@ ex:k ex:hidden ex:z1 , ex:z2 , ex:z3 , ex:z4 , ex:z5 .
 /// `padmin` sees everything. `preader` reads the default graph and `http://ex/open`,
 /// under the protection of `ex:hidden`.
 fn users() -> String {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     format!(
         r#"
 [[protections]]
@@ -46,29 +45,19 @@ dataset = "paths"
 level = "read"
 graphs = ["urn:x-arq:DefaultGraph", "http://ex/open"]
 "#,
-        padmin = h("padmin-pw"),
-        preader = h("preader-pw"),
+        padmin = user_pw("padmin"),
+        preader = user_pw("preader"),
     )
 }
 
 fn server() -> AuthServer {
-    let s = build(Fixture {
-        extra: users(),
-        ..Default::default()
-    });
-    let ds = s.state.attach("paths", DbType::Persistent, None).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
-    s
-}
-
-fn enc(s: &str) -> String {
-    form_urlencoded::byte_serialize(s.as_bytes()).collect()
+    build_with_dataset(
+        users(),
+        "paths",
+        DbType::Persistent,
+        DATA,
+        oxrdfio::RdfFormat::TriG,
+    )
 }
 
 /// The path lengths a search returns, sorted, or the status and body of a failure.
@@ -88,20 +77,7 @@ async fn lengths(
     let q = format!(
         "PREFIX ex: <http://ex/> PREFIX path: <urn:x-sparkles:path#> SELECT ?len WHERE {{ {pattern} }}"
     );
-    let r = call(
-        app,
-        "GET",
-        &format!("/paths/sparql?query={}", enc(&q)),
-        &[("authorization", &b(user)), ("accept", "text/csv")],
-        "",
-    )
-    .await;
-    if r.status != StatusCode::OK {
-        return Err((r.status, r.text()));
-    }
-    let mut v: Vec<String> = r.text().lines().skip(1).map(str::to_string).collect();
-    v.sort();
-    Ok(v)
+    sparql_csv_rows(app, "paths", user, &q).await
 }
 
 const UNION: &str = "urn:x-arq:UnionGraph";

@@ -7,23 +7,16 @@ use serde_json::json;
 use sparkles_fmt::Language;
 
 fn fmt_server(conf: impl FnOnce(&mut AppState)) -> (tempfile::TempDir, Router) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    conf(&mut st);
-    (dir, router(Arc::new(st)))
+    let s = server_with(StoreOptions::default(), conf, None);
+    (s._dir, s.app)
 }
 
 async fn post_as(app: &Router, uri: &str, content_type: &str, body: &str) -> Resp {
-    let req = Request::post(uri)
-        .header(header::CONTENT_TYPE, content_type)
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    send(app, req).await
+    send_req(app, "POST", uri, Some(content_type), body).await
 }
 
 async fn post_json(app: &Router, uri: &str, body: J) -> Resp {
-    post_as(app, uri, "application/json", &body.to_string()).await
+    post_json_body(app, uri, body.to_string()).await
 }
 
 #[tokio::test]

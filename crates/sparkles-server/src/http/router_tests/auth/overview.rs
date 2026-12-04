@@ -22,7 +22,6 @@ const DATA: &str = r#"@prefix ex: <http://ex/> .
 "#;
 
 fn users() -> String {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     format!(
         r#"
 [[protections]]
@@ -78,54 +77,25 @@ dataset = "ov"
 level = "read"
 endpoints = ["info"]
 "#,
-        ofull = h("ofull-pw"),
-        oga = h("oga-pw"),
-        oprot = h("oprot-pw"),
-        olift = h("olift-pw"),
-        oinfo = h("oinfo-pw"),
+        ofull = user_pw("ofull"),
+        oga = user_pw("oga"),
+        oprot = user_pw("oprot"),
+        olift = user_pw("olift"),
+        oinfo = user_pw("oinfo"),
     )
 }
 
 fn server() -> (tempfile::TempDir, Router) {
-    let dir = tempfile::tempdir().unwrap();
-    let f = Fixture {
-        extra: users(),
-        ..Default::default()
-    };
-    let config = dir.path().join("auth.toml");
-    std::fs::write(&config, config_text(&f)).unwrap();
     let opts = StoreOptions {
         union_default_graph: true,
         ..Default::default()
     };
-    let mut st = AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap();
-    st.auth = Some(Arc::new(Auth::open(&config, dir.path()).unwrap().0));
-    let st = Arc::new(st);
-    let ds = st.attach("ov", DbType::Mem, None).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
-    st.set_phase(crate::obs::Phase::Ready);
-    let app = router(st);
+    let (dir, _st, app) = build_custom_auth(users(), opts, "ov", DATA, oxrdfio::RdfFormat::TriG);
     (dir, app)
 }
 
 async fn groups(app: &Router, user: &str, body: J) -> R {
-    call(
-        app,
-        "POST",
-        "/$/graph/ov/groups",
-        &[
-            ("authorization", &b(user)),
-            ("content-type", "application/json"),
-        ],
-        &body.to_string(),
-    )
-    .await
+    post_json_user(app, user, "/$/graph/ov/groups", &body.to_string()).await
 }
 
 fn sizes(a: &J) -> Vec<(String, u64)> {

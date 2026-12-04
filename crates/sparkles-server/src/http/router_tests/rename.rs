@@ -22,12 +22,10 @@ fn create_without_background_views(st: &AppState, name: &str) -> Arc<crate::stat
 }
 
 async fn rename(app: &Router, source: &str, target: &str) -> Resp {
-    send(
+    post_json_body(
         app,
-        Request::post(format!("/$/datasets/{source}/rename"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(serde_json::json!({"name":target}).to_string()))
-            .unwrap(),
+        &format!("/$/datasets/{source}/rename"),
+        serde_json::json!({"name": target}).to_string(),
     )
     .await
 }

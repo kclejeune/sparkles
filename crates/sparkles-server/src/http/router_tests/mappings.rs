@@ -3,9 +3,8 @@
 //! checks, template lookups, CSV bodies in the Graph Store protocol, and the
 //! `connections` settings kind.
 
-use super::{select_rows, send, server};
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use super::{multipart, req, select_rows, send, server};
+use axum::http::{StatusCode, header};
 
 const PEOPLE: &str = "id,name,city\n1,Ann,b\n2,Bo,p\n";
 const CITIES: &str = "id,label\nb,Berlin\np,Paris\n";
@@ -48,37 +47,6 @@ mappings:
     po:
       - [ex:name, $(name)]
 "#;
-
-fn req(method: &str, uri: &str, ct: Option<&str>, body: &str) -> Request<Body> {
-    let mut b = Request::builder().method(method).uri(uri);
-    if let Some(ct) = ct {
-        b = b.header(header::CONTENT_TYPE, ct);
-    }
-    b.body(Body::from(body.to_string())).unwrap()
-}
-
-/// A multipart body: `(field name, file name, content)`.
-fn multipart(uri: &str, parts: &[(&str, Option<&str>, &str)]) -> Request<Body> {
-    let b = "sparkles-test-boundary";
-    let mut body = String::new();
-    for (name, file, content) in parts {
-        body.push_str(&format!(
-            "--{b}\r\nContent-Disposition: form-data; name=\"{name}\""
-        ));
-        if let Some(f) = file {
-            body.push_str(&format!("; filename=\"{f}\""));
-        }
-        body.push_str(&format!("\r\n\r\n{content}\r\n"));
-    }
-    body.push_str(&format!("--{b}--\r\n"));
-    Request::post(uri)
-        .header(
-            header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={b}"),
-        )
-        .body(Body::from(body))
-        .unwrap()
-}
 
 async fn count_graph(app: &axum::Router, g: &str) -> usize {
     select_rows(app, &format!("SELECT * {{ GRAPH <{g}> {{ ?s ?p ?o }} }}")).await
@@ -620,7 +588,7 @@ async fn r2rml_mappings_read_the_servers_connections() {
             "PATCH",
             "/$/server/settings/connections",
             Some("application/json"),
-            &bad.to_string(),
+            bad.to_string(),
         ),
     )
     .await;
@@ -632,7 +600,7 @@ async fn r2rml_mappings_read_the_servers_connections() {
             "PATCH",
             "/$/server/settings/connections",
             Some("application/json"),
-            &ok.to_string(),
+            ok.to_string(),
         ),
     )
     .await;

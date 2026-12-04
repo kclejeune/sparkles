@@ -7,7 +7,6 @@ use super::*;
 /// The fixture with `dave`, who reads `wiki`, and `upd`, whose write grant on `wiki`
 /// covers the update endpoint only.
 fn server_with(rate_limits: Vec<&'static str>) -> AuthServer {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     build(Fixture {
         extra: format!(
             r#"
@@ -32,9 +31,9 @@ dataset = "wiki"
 level = "write"
 branches = ["dev"]
 "#,
-            dave = h("dave-pw"),
-            upd = h("upd-pw"),
-            devw = h("devw-pw"),
+            dave = user_pw("dave"),
+            upd = user_pw("upd"),
+            devw = user_pw("devw"),
         ),
         rate_limits,
         ..Default::default()

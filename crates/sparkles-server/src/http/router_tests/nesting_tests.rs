@@ -2,8 +2,9 @@
 //! aborts the server). The test runtime's threads have tokio's default 2 MiB stack, a
 //! quarter of what the server gives its own.
 
+use super::{Resp, load_rdf, req, send, server_with};
 use crate::http::*;
-use crate::state::{AppState, DbType};
+use crate::state::DbType;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
@@ -11,51 +12,19 @@ use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use serde_json::json;
 use sparkles::store::StoreOptions;
-use std::sync::Arc;
-use std::time::Duration;
-use tower::ServiceExt;
-
-struct Resp {
-    status: StatusCode,
-    body: Vec<u8>,
-}
-
-impl Resp {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
-    }
-}
-
-async fn send(app: &Router, req: Request<Body>) -> Resp {
-    let res = app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
-        .await
-        .unwrap()
-        .to_vec();
-    Resp { status, body }
-}
 
 fn server() -> (tempfile::TempDir, Router) {
-    let dir = tempfile::tempdir().unwrap();
-    let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    let st = Arc::new(st);
-    let ds = st.attach("c", DbType::Mem, None).unwrap();
-    ds.store
-        .load(&[sparkles::io::Source::from_bytes(
-            b"<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> .".to_vec(),
-            sparkles::io::RdfFormat::Turtle,
-            None,
-        )])
-        .unwrap();
-    (dir, router(st))
+    let s = server_with(StoreOptions::default(), |_| {}, Some(("c", DbType::Mem)));
+    load_rdf(
+        &s.state.get("c").unwrap().store,
+        "<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> .",
+        oxrdfio::RdfFormat::Turtle,
+    );
+    (s._dir, s.app)
 }
 
 fn post(uri: &str, ct: &str, body: String) -> Request<Body> {
-    Request::post(uri)
-        .header(header::CONTENT_TYPE, ct)
-        .body(Body::from(body))
-        .unwrap()
+    req("POST", uri, Some(ct), body)
 }
 
 /// A query whose groups nest `n` levels.

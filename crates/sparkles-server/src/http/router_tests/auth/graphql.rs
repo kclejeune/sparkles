@@ -19,7 +19,6 @@ type T { p: String q: [T!]! qOf: [T!]! @rdf(iri: "ex:q", inverse: true) }
 const QUERY: &str = "{ allT(filter: { or: [{ p: { startsWith: \"a\" } }, { q: {} }, { p: { eq: \"default\" } }] }) { totalCount nodes { id p q { id p } qOf { id } } } }";
 
 fn users() -> String {
-    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
     format!(
         r#"
 [[users]]
@@ -51,10 +50,10 @@ dataset = "gq"
 level = "read"
 endpoints = ["query"]
 "#,
-        qfull = h("qfull-pw"),
-        qa = h("qa-pw"),
-        qgql = h("qgql-pw"),
-        qquery = h("qquery-pw"),
+        qfull = user_pw("qfull"),
+        qa = user_pw("qa"),
+        qgql = user_pw("qgql"),
+        qquery = user_pw("qquery"),
     )
 }
 
@@ -67,27 +66,12 @@ fn install(ds: &crate::state::Dataset, sdl: &str, data_graph: &str) {
 }
 
 fn server() -> AuthServer {
-    let s = build(Fixture {
-        extra: format!("{}\n{}", users(), super::triples::users()),
-        ..Default::default()
-    });
+    let s = build_extra(format!("{}\n{}", users(), super::triples::users()));
     let ds = s.state.attach("gq", DbType::Mem, None).unwrap();
-    ds.store
-        .load(&[Source::from_bytes(
-            DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::TriG,
-            None,
-        )])
-        .unwrap();
+    load_rdf(&ds.store, DATA, oxrdfio::RdfFormat::TriG);
     install(&ds, SDL, "union");
     let hr = s.state.attach("hr", DbType::Mem, None).unwrap();
-    hr.store
-        .load(&[Source::from_bytes(
-            super::triples::DATA.as_bytes().to_vec(),
-            oxrdfio::RdfFormat::Turtle,
-            None,
-        )])
-        .unwrap();
+    load_rdf(&hr.store, super::triples::DATA, oxrdfio::RdfFormat::Turtle);
     install(
         &hr,
         r#"extend schema @rdf(vocab: "http://ex/") @prefix(name: "ex", iri: "http://ex/")
@@ -100,14 +84,10 @@ type Patient { name: String }
 }
 
 async fn gql(app: &Router, ds: &str, user: &str, q: &str) -> R {
-    call(
+    post_json_user(
         app,
-        "POST",
+        user,
         &format!("/{ds}/graphql"),
-        &[
-            ("authorization", &b(user)),
-            ("content-type", "application/json"),
-        ],
         &json!({ "query": q }).to_string(),
     )
     .await

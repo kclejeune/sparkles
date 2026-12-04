@@ -1,28 +1,19 @@
 //! `LOAD <file:…>` under `--load-dir`, and the prefix cap, over HTTP.
 
-use super::{Server, get_json, send, server, sparql_update};
-use crate::state::{AppState, DbType};
+use super::{Server, get_json, send, server, server_with, sparql_update};
+use crate::state::DbType;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use sparkles::sparql::FileLoads;
 use sparkles::store::StoreOptions;
-use std::sync::Arc;
-use std::time::Duration;
 
 /// A server with an empty in-memory dataset `ds` whose file loads are `files`.
 fn with_file_loads(files: FileLoads) -> Server {
-    let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.file_loads = files;
-    let state = Arc::new(st);
-    state.attach("ds", DbType::Mem, None).unwrap();
-    let app = super::router(state.clone());
-    Server {
-        _dir: dir,
-        state,
-        app,
-    }
+    server_with(
+        StoreOptions::default(),
+        |st| st.file_loads = files,
+        Some(("ds", DbType::Mem)),
+    )
 }
 
 #[tokio::test]
@@ -159,21 +150,15 @@ async fn sparql_load_uses_bulk_plan_over_http_update() {
     std::fs::write(&broken, bad).unwrap();
 
     let server_with_threshold = || -> Server {
-        let dir = tempfile::tempdir().unwrap();
         let store_opts = StoreOptions {
             bulk_threshold: THRESHOLD,
             ..StoreOptions::default()
         };
-        let mut st = AppState::new(dir.path(), store_opts, Duration::from_secs(30)).unwrap();
-        st.file_loads = FileLoads::under(files.path()).unwrap();
-        let state = Arc::new(st);
-        state.attach("ds", DbType::Mem, None).unwrap();
-        let app = super::router(state.clone());
-        Server {
-            _dir: dir,
-            state,
-            app,
-        }
+        server_with(
+            store_opts,
+            |st| st.file_loads = FileLoads::under(files.path()).unwrap(),
+            Some(("ds", DbType::Mem)),
+        )
     };
 
     // Single-op small LOAD stays transactional.
