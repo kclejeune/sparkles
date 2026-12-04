@@ -47,7 +47,12 @@ fn limited(flags: &[&str], tune: impl FnOnce(&mut AppState)) -> Server {
 
 async fn ask(app: &Router, pattern: &str) -> bool {
     let q = enc(&format!("ASK {{ {pattern} }}"));
-    ask_bool(app, &format!("/ds/sparql?query={q}")).await
+    ask_bool(
+        app,
+        &format!("/ds/sparql?query={q}"),
+        Some("application/sparql-results+json"),
+    )
+    .await
 }
 
 #[tokio::test]

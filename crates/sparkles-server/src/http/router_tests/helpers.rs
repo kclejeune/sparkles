@@ -149,9 +149,10 @@ pub(super) async fn get_accept(app: &Router, uri: &str, accept: Option<&str>) ->
     send(app, builder.body(Body::empty()).unwrap()).await
 }
 
-/// Send a `GET` SPARQL `ASK` request and return its boolean answer.
-pub(super) async fn ask_bool(app: &Router, uri: &str) -> bool {
-    let r = get_accept(app, uri, Some("application/sparql-results+json")).await;
+/// Send a `GET` SPARQL `ASK` request with an optional `Accept` header and return its boolean
+/// answer.
+pub(super) async fn ask_bool(app: &Router, uri: &str, accept: Option<&str>) -> bool {
+    let r = get_accept(app, uri, accept).await;
     assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
     r.json()["boolean"].as_bool().unwrap()
 }
