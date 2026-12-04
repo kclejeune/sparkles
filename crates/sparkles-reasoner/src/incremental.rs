@@ -517,32 +517,34 @@ impl Closure {
         self.graph.try_settle()
     }
 
-    /// Install `defaults` on this closure. When `replacement_held` holds the pre-admitted
-    /// reservation for a newly constructed or rebuilt table, transfer it directly into
-    /// `flags_held` before releasing the prior table's charge so there is no drop-then-
-    /// re-charge gap.
+    /// Install `defaults` on this closure atomically: all budget checks and graph
+    /// settlements succeed before `self.defaults` or `self.flags_held` is modified.
+    /// When `replacement_held` holds the pre-admitted reservation for a newly constructed
+    /// or rebuilt table, transfer it directly into `flags_held` before releasing the prior
+    /// table's charge so there is no drop-then-re-charge gap.
     pub fn install_defaults(
         &mut self,
         defaults: Defaults,
         replacement_held: Option<Held>,
     ) -> Result<(), BudgetFailure> {
-        self.defaults = Some(defaults);
-        let target = self.own_bytes();
+        let target = defaults.heap_bytes();
+        self.graph.try_settle()?;
         if let Some(mut held) = replacement_held {
             debug_assert!(Arc::ptr_eq(held.budget(), self.flags_held.budget()));
-            if held.bytes() >= target {
-                held.shrink(held.bytes() - target);
-                let old = std::mem::replace(&mut self.flags_held, held);
-                drop(old);
-            } else {
-                self.flags_held.try_merge(&mut held)?;
-                drop(held);
-                self.flags_held.try_set(target)?;
+            if held.bytes() < target {
+                held.try_grow(target - held.bytes())?;
             }
+            if held.bytes() > target {
+                held.shrink(held.bytes() - target);
+            }
+            self.defaults = Some(defaults);
+            let old = std::mem::replace(&mut self.flags_held, held);
+            drop(old);
         } else {
             self.flags_held.try_set(target)?;
+            self.defaults = Some(defaults);
         }
-        self.graph.try_settle()
+        Ok(())
     }
 
     /// Replace the base tier by the input graphs `graphs` of `snap`, a later snapshot of
