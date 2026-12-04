@@ -35,6 +35,9 @@ pub(super) fn eligible(node: &Node) -> bool {
         Kind::AlgoCall(_) => !node.children.is_empty(),
         // A count over a merge join on two or more variables has one row.
         Kind::CountJoin { .. } => super::countjoin::eager_kernel(node),
+        // Per-row k-NN join reads left and right inputs whole, packs the right tree once,
+        // and runs bounded k-NN searches per distinct left geometry.
+        Kind::SpatialKnnJoin(_) => cfg!(feature = "geo") && node.children.len() == 2,
         _ => false,
     }
 }
@@ -64,6 +67,7 @@ pub(super) fn bound(node: &Node) -> Option<String> {
             spec.limit
         )),
         Kind::PathSearch(spec) => spec.limit.map(|k| per_query(false, k)),
+        Kind::SpatialKnnJoin(spec) => Some(per_query(true, spec.limit)),
         _ => None,
     }
 }
@@ -206,6 +210,12 @@ impl Whole {
                 let mut t = Table::new(vec![*var]);
                 t.push_row(&[crate::id::Id::from_i64(c as i64).unwrap_or(crate::id::Id::UNDEF)]);
                 (t, serde_json::Map::new(), None)
+            }
+            #[cfg(feature = "geo")]
+            Kind::SpatialKnnJoin(spec) => {
+                let (l, r) = (take(0), take(1));
+                let (t, c) = crate::geo::knn::spatial_knn_join(ctx, spec, &l, &r, vars)?;
+                (t, c, None)
             }
             _ => unreachable!("{} is not a whole-input operator", self.node.operator()),
         };

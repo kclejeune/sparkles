@@ -478,15 +478,21 @@ impl Head {
                                 let mut table = crate::sparql::table::Table::new(vars.clone());
                                 table.cols = columns.take().expect("frame columns");
                                 table.len = len;
-                                let mut admit = |payload: u64| {
+                                let mut admit = |payload: u64,
+                                                 expr_charge: &mut Option<
+                                    crate::sparql::ctx::Charge<'_>,
+                                >| {
                                     bytes = bytes.saturating_add(payload);
                                     if bytes > charge.bytes()
                                         && (key_step == 0
                                             || charge
-                                                .resize(bytes.saturating_add(key_step))
+                                                .resize_with(
+                                                    bytes.saturating_add(key_step),
+                                                    expr_charge,
+                                                )
                                                 .is_err())
                                     {
-                                        charge.resize(bytes)?;
+                                        charge.resize_with(bytes, expr_charge)?;
                                     }
                                     Ok(())
                                 };

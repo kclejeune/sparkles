@@ -42,8 +42,17 @@ pub fn buffer(g: &Geom, radius: f64, u: &Unit) -> Result<Geom, OpError> {
     }
     match (u.kind, geographic) {
         (UnitKind::Length, true) => metric_buffer(g, radius * u.factor),
-        (UnitKind::Angle, true) => planar_buffer(g, (radius * u.factor).to_degrees()),
-        (UnitKind::Length, false) => planar_buffer(g, radius * u.factor),
+        (UnitKind::Angle, true) => {
+            let rad_per_unit = g
+                .crs
+                .known()
+                .map_or(std::f64::consts::PI / 180.0, |c| c.angular_unit_rad());
+            planar_buffer(g, (radius * u.factor) / rad_per_unit)
+        }
+        (UnitKind::Length, false) => {
+            let m_per_unit = g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
+            planar_buffer(g, (radius * u.factor) / m_per_unit)
+        }
         (UnitKind::Angle, false) => Err(type_error("buffer: an angle unit needs a geographic CRS")),
         (UnitKind::Area, _) => Err(type_error("buffer: an area unit is not a length")),
     }
@@ -64,17 +73,27 @@ fn planar_buffer(g: &Geom, d: f64) -> Result<Geom, OpError> {
 }
 
 /// Buffer by `r` metres on the ellipsoid: project around the envelope's centre, buffer
-/// in the plane, project back.
+/// in the plane, project back. Non-WGS84 geographic CRSs shift to WGS 84 first and back
+/// afterward.
 fn metric_buffer(g: &Geom, r: f64) -> Result<Geom, OpError> {
-    let Some(rect) = g.g.bounding_rect() else {
+    let shifted = match g.crs.known() {
+        Some(id) if id.is_geographic() && !id.is_wgs84() => Some(
+            g.transformed(crate::crs::CRS84)
+                .ok_or_else(|| type_error("buffer: cannot shift CRS to WGS 84"))?,
+        ),
+        _ => None,
+    };
+    let work = shifted.as_ref().unwrap_or(g);
+    let Some(rect) = work.g.bounding_rect() else {
         return Ok(Geom::empty(g.crs.clone(), GeomType::Polygon));
     };
     let c = rect.center();
     let proj = Aeqd::ellipsoid(c.x, c.y);
-    let extent =
-        g.g.coords_iter()
-            .map(|p| geodesic(c, p))
-            .fold(0.0_f64, f64::max);
+    let extent = work
+        .g
+        .coords_iter()
+        .map(|p| geodesic(c, p))
+        .fold(0.0_f64, f64::max);
     if extent + r.abs() > METRIC_BUFFER_LIMIT_M {
         return Err(type_error(
             "buffer: geometry too large for a metric buffer (extent + radius > 1000 km)",
@@ -86,7 +105,7 @@ fn metric_buffer(g: &Geom, r: f64) -> Result<Geom, OpError> {
             return Err(type_error("buffer: a metric buffer must not cover a pole"));
         }
     }
-    let planar_g = g.g.map_coords(|p| {
+    let planar_g = work.g.map_coords(|p| {
         let (x, y) = proj.forward(p.x, p.y);
         Coord { x, y }
     });
@@ -94,7 +113,16 @@ fn metric_buffer(g: &Geom, r: f64) -> Result<Geom, OpError> {
         let (x, y) = proj.inverse(p.x, p.y);
         Coord { x, y }
     });
-    Ok(made(g, polygonal(out)))
+    let poly = polygonal(out);
+    if shifted.is_some()
+        && let Some(orig) = g.crs.known()
+    {
+        let on84 = Geom::from_geometry(crate::crs::CrsRef::Known(crate::crs::CRS84), poly);
+        return on84
+            .transformed(orig)
+            .ok_or_else(|| type_error("buffer: cannot shift result back to input CRS"));
+    }
+    Ok(made(g, poly))
 }
 
 /// A multipolygon as the simplest areal geometry (`POLYGON EMPTY` when empty).

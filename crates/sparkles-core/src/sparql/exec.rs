@@ -2007,6 +2007,13 @@ fn run_node<'ctx>(
             counters = Some(c);
             t
         }
+        Kind::SpatialKnnJoin(spec) => {
+            let left = child(0, infos)?;
+            let right = child(1, infos)?;
+            let (t, c) = spatial_knn_join(ctx, spec, &left, &right, &n.vars)?;
+            counters = Some(c);
+            t
+        }
         Kind::SpatialRelate(spec) => {
             let (t, c) = spatial_relate(ctx, spec, &n.vars)?;
             counters = Some(c);
@@ -4210,7 +4217,12 @@ impl HeapRows<u32> for RestOffer<'_> {
         unreachable!("ordered top-k only offers a single key")
     }
 
-    fn keep(&mut self, i: usize, keys: &[SortKey]) -> Result<u32> {
+    fn keep(
+        &mut self,
+        i: usize,
+        keys: &[SortKey],
+        _credit: &mut Option<super::ctx::Charge<'_>>,
+    ) -> Result<u32> {
         let s = &mut *self.slots;
         let slot = match s.free.pop() {
             Some(slot) => slot,
@@ -7859,8 +7871,15 @@ fn id_key(ctx: &Ctx, id: Id) -> Result<SortKey> {
 pub(super) trait HeapRows<P> {
     /// Make room for the candidate's key vector before allocating it.
     fn reserve_key_slots(&mut self, bytes: u64) -> Result<()>;
-    /// Keep row `i` of the input for an entry with these keys.
-    fn keep(&mut self, i: usize, keys: &[SortKey]) -> Result<P>;
+    /// Keep row `i` of the input for an entry with these keys, transferring any
+    /// already-admitted candidate key credit into the heap's reservation before
+    /// dropping scratch.
+    fn keep(
+        &mut self,
+        i: usize,
+        keys: &[SortKey],
+        credit: &mut Option<super::ctx::Charge<'_>>,
+    ) -> Result<P>;
     /// An entry left the heap, or an offered row did not enter.
     fn release(&mut self, entry: Entry<P>) -> Result<()>;
 }
@@ -7902,10 +7921,16 @@ impl HeapRows<usize> for EagerHeapRows<'_> {
         Ok(())
     }
 
-    fn keep(&mut self, i: usize, keys: &[SortKey]) -> Result<usize> {
+    fn keep(
+        &mut self,
+        i: usize,
+        keys: &[SortKey],
+        credit: &mut Option<super::ctx::Charge<'_>>,
+    ) -> Result<usize> {
         let added = Self::entry_bytes(keys);
         let next = self.bytes.saturating_add(added);
-        self.charge.cover(next, self.step.min(next / 4))?;
+        self.charge
+            .cover_with(next, self.step.min(next / 4), credit)?;
         self.bytes = next;
         Ok(i)
     }
@@ -7949,40 +7974,38 @@ pub(super) fn offer_rows<P>(
     let nested = super::exists::nested(ctx, t, &later)?;
     let exists = nested.as_ref().map(|n| &n.answers);
     let map = t.var_map(ctx.nvars());
-    let key_of = |i: usize, k: usize| -> Result<SortKey> {
+    let key_of = |i: usize, k: usize| -> Result<(SortKey, Option<super::ctx::Charge<'_>>)> {
         match &sources[k] {
-            HeapKey::Var(Some(col)) => id_key(ctx, col[i]),
-            HeapKey::Var(None) => Ok(SortKey::NULL),
-            HeapKey::Column(c) => Ok(c.get(i).clone()),
-            HeapKey::Expr(e) => {
-                let val = match eval(
-                    e,
-                    &Row {
-                        table: t,
-                        i,
-                        map: &map,
-                        dec: None,
-                        exists,
-                    },
-                    ctx,
-                ) {
-                    Ok(Val::Id(id)) => {
-                        let v = ctx.value(id);
-                        if v.is_none() && ctx.has_memory_failure() {
-                            ctx.check()?;
-                        }
-                        v
+            HeapKey::Var(Some(col)) => Ok((id_key(ctx, col[i])?, None)),
+            HeapKey::Var(None) => Ok((SortKey::NULL, None)),
+            HeapKey::Column(c) => Ok((c.get(i).clone(), None)),
+            HeapKey::Expr(e) => match super::expr::eval_charged(
+                e,
+                &Row {
+                    table: t,
+                    i,
+                    map: &map,
+                    dec: None,
+                    exists,
+                },
+                ctx,
+            ) {
+                Ok(charged) => match charged.val {
+                    Val::Id(id) => {
+                        let decode = ctx.charge(0)?;
+                        let val = ctx.value_checked_into(id, &decode)?;
+                        let keep = (decode.bytes() > 0).then_some(decode);
+                        Ok((SortKey::new(val), keep))
                     }
-                    Ok(Val::V(v) | Val::Dec(_, v)) => Some(v),
-                    Err(_) => {
-                        if ctx.has_memory_failure() {
-                            ctx.check()?;
-                        }
-                        None
+                    Val::V(v) | Val::Dec(_, v) => Ok((SortKey::new(Some(v)), charged.charge)),
+                },
+                Err(_) => {
+                    if ctx.has_memory_failure() {
+                        ctx.check()?;
                     }
-                };
-                Ok(SortKey::new(val))
-            }
+                    Ok((SortKey::new(None), None))
+                }
+            },
         }
     };
     let mut ranked = 0;
@@ -8036,9 +8059,22 @@ pub(super) fn offer_rows<P>(
                 c.get(i).clone()
             }
             _ => {
-                let first = key_of(i, 0)?;
+                let (first, first_charge) = key_of(i, 0)?;
                 if heap.screen(&first) == Screen::Reject {
+                    drop(first_charge);
                     heap.skip();
+                    continue;
+                }
+                if keys.len() == 1 {
+                    let row = [first];
+                    let mut credit = first_charge;
+                    let payload = rows.keep(i, &row, &mut credit)?;
+                    let evicted = heap.offer(Vec::from(row), payload);
+                    drop(credit);
+                    if let Some(out) = evicted {
+                        rows.release(out)?;
+                    }
+                    ranked += 1;
                     continue;
                 }
                 first
@@ -8048,7 +8084,7 @@ pub(super) fn offer_rows<P>(
             // The heap can admit a single key from the stack before allocating
             // its vector, without a separate scratch reservation for the slot.
             let row = [first];
-            let payload = rows.keep(i, &row)?;
+            let payload = rows.keep(i, &row, &mut None)?;
             if let Some(out) = heap.offer(Vec::from(row), payload) {
                 rows.release(out)?;
             }
@@ -8084,20 +8120,23 @@ pub(super) fn offer_rows<P>(
                     }
                 }
                 _ => {
-                    let sk = key_of(i, k)?;
+                    let (sk, mut expr_charge) = key_of(i, k)?;
                     let p = sk.payload_bytes();
                     if p > 0 {
-                        row_decode.add(p)?;
+                        row_decode
+                            .resize_with(row_decode.bytes().saturating_add(p), &mut expr_charge)?;
                     }
+                    drop(expr_charge);
                     sk
                 }
             };
             row.push(sk);
         }
         ranked += 1;
-        let payload = rows.keep(i, &row)?;
+        let mut credit = Some(row_decode);
+        let payload = rows.keep(i, &row, &mut credit)?;
         let evicted = heap.offer(row, payload);
-        drop(row_decode);
+        drop(credit);
         if let Some(out) = evicted {
             rows.release(out)?;
         }
@@ -8311,8 +8350,13 @@ fn topk_polls_cancellation_before_skipping_a_base_iri_tie() {
             self.inner.reserve_key_slots(bytes)
         }
 
-        fn keep(&mut self, i: usize, keys: &[SortKey]) -> Result<usize> {
-            let kept = self.inner.keep(i, keys)?;
+        fn keep(
+            &mut self,
+            i: usize,
+            keys: &[SortKey],
+            credit: &mut Option<super::ctx::Charge<'_>>,
+        ) -> Result<usize> {
+            let kept = self.inner.keep(i, keys, credit)?;
             self.cancel.store(true, AtomicOrdering::Relaxed);
             Ok(kept)
         }
@@ -8354,6 +8398,64 @@ fn topk_polls_cancellation_before_skipping_a_base_iri_tie() {
     // would already have advanced the sequence past the rejected row.
     assert!(heap.offer(vec![SortKey::NULL; 2], 0).is_some());
     assert_eq!(heap.into_sorted()[0].seq, 1);
+}
+
+#[cfg(test)]
+#[test]
+fn topk_transfers_secondary_expr_credit_without_double_charging() {
+    use super::expr::Func;
+    use spargebra::algebra::Function;
+
+    let store = crate::store::Store::in_memory(Default::default());
+    let mut ctx = Ctx::new(store.snapshot());
+    ctx.mem_limit = 512 << 10;
+    let row_id = ctx.var("id");
+    let big_src = format!("{}|", "a".repeat(300 << 10));
+    let secondary = Expr::If(
+        Box::new(Expr::SameTerm(
+            Box::new(Expr::Var(row_id)),
+            Box::new(Expr::Const(Id::from_i64(2).unwrap())),
+        )),
+        Box::new(Expr::Call(
+            Func::Builtin(Function::StrBefore),
+            vec![
+                Expr::Lit(Id::UNDEF, Value::Str(big_src.into())),
+                Expr::Lit(Id::UNDEF, Value::Str("|".into())),
+            ],
+        )),
+        Box::new(Expr::Lit(Id::UNDEF, Value::Str("z".into()))),
+    );
+    let keys = [
+        (Expr::Const(Id::from_i64(1).unwrap()), true),
+        (secondary, true),
+    ];
+    let mut table = Table::new(vec![row_id]);
+    table.push_row(&[Id::from_i64(1).unwrap()]);
+    table.push_row(&[Id::from_i64(2).unwrap()]);
+
+    let mut rows = EagerHeapRows::new(&ctx).unwrap();
+    let mut heap = TopK::new(1, vec![true, true]);
+    let ranked = offer_rows(
+        &ctx,
+        &mut heap,
+        &table,
+        &keys,
+        &mut ExprReport::default(),
+        &mut rows,
+    )
+    .expect("single 300 KiB secondary STRBEFORE candidate must fit 512 KiB without double-charge");
+    assert_eq!(ranked, 2);
+    let kept = heap.into_sorted();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].payload, 1);
+    assert!(
+        ctx.live_bytes() >= (300 << 10),
+        "kept 300 KiB secondary key must stay charged in EagerHeapRows (live={})",
+        ctx.live_bytes()
+    );
+    drop(kept);
+    drop(rows);
+    assert_eq!(ctx.live_bytes(), 0);
 }
 
 /// Candidates for `ORDER BY k1 k2 … LIMIT k`: a row whose first key is worse than the
@@ -8411,19 +8513,24 @@ fn first_key_candidates(
     Ok((cand.len() < t.len()).then_some(cand))
 }
 
-/// Evaluate a column with one variable map and one set of EXISTS answers.
-fn with_key_evaluator<T>(
-    ctx: &Ctx,
+/// Evaluate a column with one variable map and one set of EXISTS answers, returning
+/// each freshly computed value together with its live expression memory charge so
+/// callers can transfer credit into retained or spill sort accounts without uncovering
+/// the payload.
+fn with_key_evaluator<'c, T>(
+    ctx: &'c Ctx,
     t: &Table,
     e: &Expr,
     dec: Option<&super::expr::DecodedCols>,
-    run: impl FnOnce(&(dyn Fn(usize) -> Result<Option<Value>> + Sync)) -> Result<T>,
+    run: impl FnOnce(
+        &(dyn Fn(usize) -> Result<(Option<Value>, Option<super::ctx::Charge<'c>>)> + Sync),
+    ) -> Result<T>,
 ) -> Result<T> {
     let _map_charge = ctx.charge(ctx.nvars() as u64 * 16 + 128)?;
     let nested = super::exists::nested(ctx, t, &[e])?;
     let exists = nested.as_ref().map(|n| &n.answers);
     let map = t.var_map(ctx.nvars());
-    let result = run(&|i| match eval(
+    let result = run(&|i| match super::expr::eval_charged(
         e,
         &Row {
             table: t,
@@ -8434,25 +8541,28 @@ fn with_key_evaluator<T>(
         },
         ctx,
     ) {
-        Ok(Val::Id(id)) => ctx.cursor_value_checked(id),
-        Ok(Val::V(v) | Val::Dec(_, v)) => Ok(Some(v)),
+        Ok(charged) => match charged.val {
+            Val::Id(id) => Ok((ctx.cursor_value_checked(id)?, None)),
+            Val::V(v) | Val::Dec(_, v) => Ok((Some(v), charged.charge)),
+        },
         Err(_) => {
             if ctx.has_memory_failure() {
                 ctx.check()?;
             }
-            Ok(None)
+            Ok((None, None))
         }
     })?;
     ctx.check()?;
     Ok(result)
 }
 
-/// Classify each spill merge key after admitting its owned payload.
-pub(super) fn spill_order_keys(
-    ctx: &Ctx,
+/// Classify each spill merge key after admitting its owned payload while transferring
+/// any live expression charge into the caller's sort account.
+pub(super) fn spill_order_keys<'c>(
+    ctx: &'c Ctx,
     t: &Table,
     e: &Expr,
-    mut admit: impl FnMut(u64) -> Result<()>,
+    mut admit: impl FnMut(u64, &mut Option<super::ctx::Charge<'c>>) -> Result<()>,
 ) -> Result<Vec<super::sortkey::SortKey>> {
     with_key_evaluator(ctx, t, e, None, |eval| {
         let mut values = Vec::with_capacity(t.len());
@@ -8460,8 +8570,9 @@ pub(super) fn spill_order_keys(
             if i.is_multiple_of(MAP_POLL_ROWS) {
                 ctx.check()?;
             }
-            let value = eval(i)?;
-            admit(key_payload(&value))?;
+            let (value, mut expr_charge) = eval(i)?;
+            admit(key_payload(&value), &mut expr_charge)?;
+            drop(expr_charge);
             values.push(super::sortkey::SortKey::new(value));
         }
         Ok(values)
@@ -8523,11 +8634,12 @@ fn key_rows_retained(
                 if i.is_multiple_of(MAP_POLL_ROWS) {
                     ctx.check()?;
                 }
-                let value = eval(i)?;
+                let (value, mut expr_charge) = eval(i)?;
                 *bytes = bytes.saturating_add(key_payload(&value));
                 if let Some(charge) = charge {
-                    charge.cover(*bytes, step)?;
+                    charge.cover_with(*bytes, step, &mut expr_charge)?;
                 }
+                drop(expr_charge);
                 Ok::<_, Error>(value)
             };
         // Fill the final slots directly. Bound the number of pieces so each can
@@ -8558,6 +8670,7 @@ fn key_rows_retained(
         if pieces > 1
             && let Ok(scratch) = reserve_scratch()
         {
+            let repeatable = super::exprcache::repeatable(e);
             let mut values = vec![None; t.len()];
             let part_owner = charge.as_ref();
             let mut parts: Vec<_> = values
@@ -8572,14 +8685,29 @@ fn key_rows_retained(
                             if offset.is_multiple_of(MAP_POLL_ROWS) {
                                 ctx.check()?;
                             }
-                            let value = eval(start + offset)?;
+                            let (value, mut expr_charge) = if repeatable {
+                                // Parallel scratch and sibling piece reservations can
+                                // make a transient expression charge fail before the
+                                // serial suffix releases them. Keep the refusal scoped
+                                // so this piece hands off cleanly instead of latching
+                                // the query's memory failure.
+                                let (value, refused) = ctx.optional_eval(|| eval(start + offset));
+                                if refused || matches!(value, Err(Error::BudgetExceeded(_))) {
+                                    return Ok((offset, 0));
+                                }
+                                value?
+                            } else {
+                                eval(start + offset)?
+                            };
                             let key_bytes = key_payload(&value);
                             let needed = payload.saturating_add(key_bytes);
                             if let Some(part) = &part
                                 && needed > part.bytes()
-                                && part.resize(needed.saturating_add(step)).is_err()
+                                && part
+                                    .resize_with(needed.saturating_add(step), &mut expr_charge)
+                                    .is_err()
                             {
-                                match part.resize(needed) {
+                                match part.resize_with(needed, &mut expr_charge) {
                                     Ok(()) => {}
                                     Err(Error::BudgetExceeded(_)) if key_bytes <= TRANSIENT => {
                                         *slot = value;
@@ -8587,14 +8715,13 @@ fn key_rows_retained(
                                     }
                                     // A wider result cannot stay in scratch.
                                     // Retry this row only if evaluation is repeatable.
-                                    Err(Error::BudgetExceeded(_))
-                                        if super::exprcache::repeatable(e) =>
-                                    {
+                                    Err(Error::BudgetExceeded(_)) if repeatable => {
                                         return Ok((offset, 0));
                                     }
                                     Err(error) => return Err(error),
                                 }
                             }
+                            drop(expr_charge);
                             payload = needed;
                             *slot = value;
                         }
@@ -12301,7 +12428,7 @@ use crate::geo::exec::{spatial_pf, spatial_scan};
 #[cfg(feature = "geo")]
 use crate::geo::join::spatial_join;
 #[cfg(feature = "geo")]
-use crate::geo::knn::spatial_knn_materialized as spatial_knn;
+use crate::geo::knn::{spatial_knn_join, spatial_knn_materialized as spatial_knn};
 #[cfg(feature = "geo")]
 use crate::geo::rewrite::spatial_relate;
 
@@ -12343,6 +12470,17 @@ fn spatial_knn<'ctx>(
     _: &Node,
     _: &[VarId],
 ) -> Result<(Materialized<'ctx>, Counters, Vec<PlanInfo>)> {
+    Err(crate::geo::not_built())
+}
+
+#[cfg(not(feature = "geo"))]
+fn spatial_knn_join(
+    _: &Ctx,
+    _: &super::geojoin::SpatialKnnJoinSpec,
+    _: &Table,
+    _: &Table,
+    _: &[VarId],
+) -> Result<(Table, Counters)> {
     Err(crate::geo::not_built())
 }
 
@@ -18909,7 +19047,7 @@ fn parallel_full_sort_fits_without_a_second_key_column() {
         ArithOp::Mul,
     );
     let payload = with_key_evaluator(&ctx, &table, &expr, None, |eval| {
-        (0..rows).try_fold(0, |bytes, i| Ok(bytes + key_payload(&eval(i)?)))
+        (0..rows).try_fold(0, |bytes, i| Ok(bytes + key_payload(&eval(i)?.0)))
     })
     .unwrap();
     let slots = (rows * size_of::<Option<Value>>()) as u64;
@@ -18954,7 +19092,7 @@ fn parallel_full_sort_fits_without_a_second_key_column() {
     with_key_evaluator(&ctx, &table, &expr, None, |eval| {
         for i in 0..rows {
             assert_eq!(
-                order_cmp(keys.get(i).as_ref(), eval(i)?.as_ref()),
+                order_cmp(keys.get(i).as_ref(), eval(i)?.0.as_ref()),
                 Ordering::Equal
             );
         }
@@ -18980,11 +19118,12 @@ fn parallel_full_sort_hands_off_wide_string_keys() {
             Expr::Lit(Id::UNDEF, Value::Str("#".repeat(4096).into())),
         ],
     );
-    // The final column fits with room for the old piece metadata, but a
-    // worker that runs out of room cannot stash its string in the transient.
+    // The final column fits with room for the old piece metadata and one last
+    // `CONCAT` buffer-to-`Arc<str>` conversion (~4 KiB), while remaining well
+    // below 4 workers' transient scratch so parallel workers still hand off.
     let mut expected: Vec<_> = (1..=table.len() as i64).collect();
     expected.sort_by_cached_key(i64::to_string);
-    assert_parallel_full_sort_at_budget(ctx, table, expr, 4 * 128, expected);
+    assert_parallel_full_sort_at_budget(ctx, table, expr, 4 * 128 + 4096, expected);
 }
 
 #[cfg(test)]
@@ -19332,7 +19471,7 @@ fn assert_parallel_full_sort_at_budget(
 ) {
     let rows = table.len();
     let payload = with_key_evaluator(&ctx, &table, &expr, None, |eval| {
-        (0..rows).try_fold(0, |bytes, i| Ok(bytes + key_payload(&eval(i)?)))
+        (0..rows).try_fold(0, |bytes, i| Ok(bytes + key_payload(&eval(i)?.0)))
     })
     .unwrap();
     let slots = (rows * size_of::<Option<Value>>()) as u64;

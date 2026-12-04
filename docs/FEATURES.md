@@ -192,7 +192,7 @@ instruction counts, and the limits of attributing them to layout.
 |---|---|---|
 | [Full-text and vector search](search/README.md#search) | Core complete | BM25 full-text search supports 29 Lucene-compatible analyzers, CJK dictionary segmentation with modes and user dictionaries, online configuration, transactional reads and supported historical reads. Vector search supports HNSW indexes, hybrid ranking and embeddings on write. |
 | [Paths and graph algorithms](search/README.md#search) | Core complete | Shortest, k-shortest, length-bounded weighted and bounded all-paths search run beside community detection, centrality, similarity and graph embeddings. Background progress, control-cost follow-up and Graphalytics acceptance remain under items 8 and 276. |
-| [GeoSPARQL](search/README.md#geosparql) | Core complete | OGC GeoSPARQL 1.1 functions, spatial indexes, joins, constant-geometry nearest-neighbour ordering, custom CRSs and map views are available. Per-row nearest-neighbour joins, polygon approximations, datum shifts and extra syntax remain under item 24. |
+| [GeoSPARQL](search/README.md#geosparql) | Core complete | OGC GeoSPARQL 1.1 functions, spatial indexes, polygon approximations, per-row k-NN joins, `spatialSearch:`, metric-property rewrites, datum shifts, densified GML arcs and map views are available. Exposing `--geo-grids` in the server CLI remains under item 24. |
 
 ### Reasoning and validation
 
@@ -293,7 +293,7 @@ and links each item to its design spec.
 | [Versioning and history](storage/README.md#versioning-and-history-1) | Historical search and further branch administration remain. |
 | [SPARQL and formats](querying/README.md#sparql-and-formats) | Additional query surfaces, execution coverage, formats and editor support remain. |
 | [Search and graph algorithms](search/README.md#search-and-graph-algorithms) | Multi-field search, quantization and further algorithm surfaces remain. |
-| [GeoSPARQL](search/README.md#geosparql-1) | Item 24 adds per-row nearest-neighbour joins, spatial syntax, polygon approximations and further CRS support. |
+| [GeoSPARQL](search/README.md#geosparql-1) | Server CLI exposure for operator-supplied datum shift grids (`--geo-grids`) remains under item 24. |
 | [Reasoning and validation](reasoning/README.md#reasoning-and-validation) | A separate derived layer, canonical equality, per-pattern `auto` selection, complete OWL 2 DL classification, and remaining validation and form work remain. |
 | [Server, access control and operations](server/README.md#server-access-control-and-operations) | Further Fuseki integration, derived visibility and operational controls remain. |
 | [AI and agents](ai/README.md#ai-and-agents-1) | Ask accuracy, contextual linking, ingestion formats and configurable reports remain. |

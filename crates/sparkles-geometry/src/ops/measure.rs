@@ -30,38 +30,63 @@ fn metric(g: &Geom, m: DistanceModel, what: &str) -> Result<Metric, OpError> {
     }
 }
 
-/// Area in square metres (square CRS units for projected CRSs): the union of the areal
-/// parts (overlapping members count once); 0 for points and curves.
+fn wgs84_if_needed<'a>(g: &'a Geom, what: &str) -> Result<std::borrow::Cow<'a, Geom>, OpError> {
+    match g.crs.known() {
+        Some(id) if id.is_geographic() && !id.is_wgs84() => g
+            .transformed(crate::crs::CRS84)
+            .map(std::borrow::Cow::Owned)
+            .ok_or_else(|| type_error(format!("{what}: cannot shift CRS to WGS 84"))),
+        _ => Ok(std::borrow::Cow::Borrowed(g)),
+    }
+}
+
+/// Area in square metres: the union of the areal parts (overlapping members count once);
+/// 0 for points and curves. Projected CRSs scale by their linear unit squared.
 pub fn area_m2(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
     let metric = metric(g, m, "area")?;
+    let g = wgs84_if_needed(g, "area")?;
     let polys = areal_union(&g.g)?;
     Ok(match metric {
-        Metric::Planar => polys.unsigned_area(),
+        Metric::Planar => {
+            let u = g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
+            polys.unsigned_area() * u * u
+        }
         Metric::Geodesic => rings_area(&polys, geodesic_ring_area),
         Metric::Sphere => rings_area(&polys, sphere_ring_area),
     })
 }
 
 /// Length in metres: curves, the rings of areal parts, the sum over members; 0 for
-/// points.
+/// points. Projected CRSs scale by their linear unit.
 pub fn length_m(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
     let metric = metric(g, m, "length")?;
+    let g = wgs84_if_needed(g, "length")?;
     let mut total = 0.0;
     lines(&g.g, &mut |l| total += line_length(l, metric));
+    if metric == Metric::Planar {
+        let u = g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
+        total *= u;
+    }
     Ok(total)
 }
 
 /// Perimeter in metres: the boundary length of the areal parts (of their union); 0 for
-/// points and curves.
+/// points and curves. Projected CRSs scale by their linear unit.
 pub fn perimeter_m(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
     let metric = metric(g, m, "perimeter")?;
+    let g = wgs84_if_needed(g, "perimeter")?;
     let polys = areal_union(&g.g)?;
-    Ok(polys
+    let mut total: f64 = polys
         .0
         .iter()
         .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
         .map(|r| line_length(r, metric))
-        .sum())
+        .sum();
+    if metric == Metric::Planar {
+        let u = g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
+        total *= u;
+    }
+    Ok(total)
 }
 
 /// [`area_m2`] in an area unit.
@@ -86,6 +111,37 @@ pub fn perimeter(g: &Geom, u: &Unit, m: DistanceModel) -> Result<f64, OpError> {
         return Err(type_error("perimeter: the unit is not a length unit"));
     }
     Ok(perimeter_m(g, m)? / u.factor)
+}
+
+/// GeoSPARQL 1.1 `geo:hasMetricSize`: metric area for 2D geometries, metric length for
+/// 1D geometries, and 0 for 0D or empty geometries.
+pub fn metric_size(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
+    if g.empty {
+        let _ = metric(g, m, "size")?;
+        return Ok(0.0);
+    }
+    match g.dim() {
+        2 => area_m2(g, m),
+        1 => length_m(g, m),
+        _ => {
+            let _ = metric(g, m, "size")?;
+            Ok(0.0)
+        }
+    }
+}
+
+/// Evaluate one of the GeoSPARQL 1.1 metric properties in SI metric units (`m²` or `m`).
+pub fn metric_property(
+    prop: crate::vocab::MetricProperty,
+    g: &Geom,
+    m: DistanceModel,
+) -> Result<f64, OpError> {
+    match prop {
+        crate::vocab::MetricProperty::HasMetricArea => area_m2(g, m),
+        crate::vocab::MetricProperty::HasMetricLength => length_m(g, m),
+        crate::vocab::MetricProperty::HasMetricPerimeterLength => perimeter_m(g, m),
+        crate::vocab::MetricProperty::HasMetricSize => metric_size(g, m),
+    }
 }
 
 /// The polygons of a geometry, unioned when there are several (so overlaps count once).

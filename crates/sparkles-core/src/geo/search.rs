@@ -57,8 +57,10 @@ impl Hit {
 pub struct SearchStats {
     /// rows whose envelope matched
     pub candidates: u64,
-    /// exact tests run
+    /// exact tests run (or evaluated by refinement)
     pub refined: u64,
+    /// refinement pairs whose exact DE-9IM test was skipped by polygon approximations
+    pub approx_skipped: u64,
     /// rows that passed the exact test
     pub matched: u64,
     /// tree nodes visited

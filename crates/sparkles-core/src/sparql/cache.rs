@@ -675,6 +675,33 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
             );
             true
         }
+        Kind::SpatialKnnJoin(sp) => {
+            let (epoch, config) = geo_view_key(ctx);
+            let _ = write!(
+                s,
+                "kj{:x}e{epoch}h{config:x}l?{}r?{}",
+                sp.key,
+                ctx.var_name(sp.left_geom_var),
+                ctx.var_name(sp.right_geom_var),
+            );
+            if let Some(dv) = sp.bind_dist_var {
+                let _ = write!(s, "d?{}", ctx.var_name(dv));
+            }
+            if let Some(proj) = &sp.right_project {
+                let _ = write!(s, "p[{}]", names(proj));
+            }
+            if let Some((u, inc)) = sp.max_units {
+                let _ = write!(s, "u{:x}{}", u.to_bits(), u8::from(inc));
+            }
+            for f in &sp.post_filters {
+                let _ = write!(s, "f({})", f.cache_key(ctx));
+            }
+            for (e, asc) in &sp.rest_order {
+                let _ = write!(s, "o{}({})", if *asc { '+' } else { '-' }, e.cache_key(ctx));
+            }
+            sp.post_filters.iter().all(deterministic)
+                && sp.rest_order.iter().all(|(e, _)| deterministic(e))
+        }
         Kind::SpatialRelate(sp) => {
             let (epoch, config) = geo_view_key(ctx);
             let _ = write!(

@@ -310,6 +310,43 @@ impl SpatialPfKind {
     }
 }
 
+/// The GeoSPARQL 1.1 metric properties rewritten from geometry serializations when
+/// `queryRewrite` is enabled (`geo:hasMetricArea`, `geo:hasMetricLength`,
+/// `geo:hasMetricPerimeterLength`, `geo:hasMetricSize`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MetricProperty {
+    HasMetricArea,
+    HasMetricLength,
+    HasMetricPerimeterLength,
+    HasMetricSize,
+}
+
+impl MetricProperty {
+    pub const ALL: [MetricProperty; 4] = [
+        MetricProperty::HasMetricArea,
+        MetricProperty::HasMetricLength,
+        MetricProperty::HasMetricPerimeterLength,
+        MetricProperty::HasMetricSize,
+    ];
+
+    pub fn from_local(name: &str) -> Option<MetricProperty> {
+        MetricProperty::ALL.into_iter().find(|m| m.local() == name)
+    }
+
+    pub fn from_property(iri: &str) -> Option<MetricProperty> {
+        MetricProperty::from_local(iri.strip_prefix(GEO)?)
+    }
+
+    pub fn local(self) -> &'static str {
+        match self {
+            MetricProperty::HasMetricArea => "hasMetricArea",
+            MetricProperty::HasMetricLength => "hasMetricLength",
+            MetricProperty::HasMetricPerimeterLength => "hasMetricPerimeterLength",
+            MetricProperty::HasMetricSize => "hasMetricSize",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

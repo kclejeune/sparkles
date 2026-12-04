@@ -105,6 +105,46 @@ pub struct SpatialKnnSpec {
     pub w_first: bool,
 }
 
+/// Per-row k-nearest-neighbour join (`LATERAL { SELECT ... ORDER BY dist LIMIT k }` or
+/// `SERVICE spatialSearch:` with `numNearestNeighbors`): child 0 is the left input and
+/// child 1 is the right base input, evaluated once and packed into an R-tree searched in
+/// parallel for every distinct left geometry.
+#[derive(Clone)]
+pub struct SpatialKnnJoinSpec {
+    pub left_geom_var: VarId,
+    pub right_geom_var: VarId,
+    /// True when `left_geom_var` is the first argument of the distance call (its CRS
+    /// decides the measurement frame).
+    pub left_first: bool,
+    /// Metres in one unit of the distance expression (`1.0` for `geof:metricDistance`).
+    pub metres_per_unit: f64,
+    /// Variable bound to the distance inside the LATERAL body, if any.
+    pub bind_dist_var: Option<VarId>,
+    /// Optional upper bound on distance in metres `(metres, inclusive)`. When derived
+    /// from a non-metre distance filter, this holds a conservative pruning envelope while
+    /// [`Self::max_units`] enforces the exact original-unit comparison.
+    pub max_metres: Option<(f64, bool)>,
+    /// Optional exact upper bound in the distance expression's own unit `(units, inclusive)`
+    /// for non-metre distance filters, preserving bit-for-bit IEEE-754 boundary parity.
+    pub max_units: Option<(f64, bool)>,
+    /// Whether rows whose distance is an error are dropped (e.g. `FILTER(BOUND(?d))` or
+    /// a comparison on `?d`).
+    pub drop_errors: bool,
+    /// Residual filters over right-side variables + `bind_dist_var`.
+    pub post_filters: Vec<Expr>,
+    /// Secondary `ORDER BY` keys after `ASC(dist)` over right-side variables +
+    /// `bind_dist_var`.
+    pub rest_order: Vec<(Expr, bool)>,
+    /// `OFFSET` of the per-row slice.
+    pub offset: usize,
+    /// `LIMIT` of the per-row slice.
+    pub limit: usize,
+    /// Right-side projection variables (`None` when the subquery has no `Project`).
+    pub right_project: Option<Vec<VarId>>,
+    /// Result-cache key of the per-row k-NN parameters.
+    pub key: u64,
+}
+
 /// Join components of one group that a spatial conjunct of `filters` connects (the
 /// conjunct moves into the join).
 pub(super) fn spatial_joins(
@@ -131,6 +171,23 @@ pub(super) fn spatial_knn(n: Node, ctx: &Ctx) -> crate::error::Result<Node> {
     }
     #[cfg(feature = "geo")]
     on::spatial_knn(n, ctx)
+}
+
+/// A `LATERAL` whose right side ranks an independent pattern by ascending distance to a
+/// geometry variable of `left` under `LIMIT k`, planned as a per-row [`SpatialKnnJoinSpec`].
+pub(super) fn lateral_knn(
+    p: &mut super::plan::Planner<'_>,
+    left: &Node,
+    right: &spargebra::algebra::GraphPattern,
+    g: &super::plan::ActiveGraph,
+) -> crate::error::Result<Option<Node>> {
+    #[cfg(not(feature = "geo"))]
+    {
+        let _ = (p, left, right, g);
+        Ok(None)
+    }
+    #[cfg(feature = "geo")]
+    on::lateral_knn(p, left, right, g)
 }
 
 #[cfg(feature = "geo")]
@@ -1069,6 +1126,519 @@ mod on {
             path.pop();
         }
         false
+    }
+
+    fn split_ast_and(
+        e: &spargebra::algebra::Expression,
+        out: &mut Vec<spargebra::algebra::Expression>,
+    ) {
+        if let spargebra::algebra::Expression::And(a, b) = e {
+            split_ast_and(a, out);
+            split_ast_and(b, out);
+        } else {
+            out.push(e.clone());
+        }
+    }
+
+    fn tighten_max(cur: &mut Option<(f64, bool)>, metres: f64, inclusive: bool) {
+        *cur = Some(match *cur {
+            None => (metres, inclusive),
+            Some((m, inc)) => {
+                if metres < m {
+                    (metres, inclusive)
+                } else if metres == m {
+                    (m, inc && inclusive)
+                } else {
+                    (m, inc)
+                }
+            }
+        });
+    }
+
+    /// Recognize `LATERAL { [SELECT ...] { body [BIND(dist AS ?d)] [FILTER ...] } ORDER BY ASC(dist) [...] LIMIT k }`
+    /// where `body` is independent of `left` and plan it as a per-row [`SpatialKnnJoinSpec`].
+    pub(super) fn lateral_knn(
+        p: &mut plan::Planner<'_>,
+        left: &Node,
+        right: &spargebra::algebra::GraphPattern,
+        g: &plan::ActiveGraph,
+    ) -> Result<Option<Node>> {
+        use spargebra::algebra::{GraphPattern as GP, OrderExpression};
+        let ctx = p.ctx;
+        if !ctx.opt.spatial_knn || ctx.calls_extensions {
+            return Ok(None);
+        }
+
+        // 1. Optional outer Project (either above or below Slice: standard SPARQL
+        // sub-SELECT parses as `Slice(Project(OrderBy(...)))`).
+        let (proj_outer, after_outer_proj) = match right {
+            GP::Project { inner, variables } => (
+                Some(
+                    variables
+                        .iter()
+                        .map(|v| ctx.var(v.as_str()))
+                        .collect::<Vec<_>>(),
+                ),
+                inner.as_ref(),
+            ),
+            other => (None, other),
+        };
+
+        // 2. Required Slice with positive LIMIT.
+        let GP::Slice {
+            inner: after_slice,
+            start: offset,
+            length: Some(limit),
+        } = after_outer_proj
+        else {
+            return Ok(None);
+        };
+        let (offset, limit) = (*offset, *limit);
+        if limit == 0 {
+            return Ok(None);
+        }
+
+        // Optional inner Project directly under Slice.
+        let (proj_inner, after_proj) = match after_slice.as_ref() {
+            GP::Project { inner, variables } if proj_outer.is_none() => (
+                Some(
+                    variables
+                        .iter()
+                        .map(|v| ctx.var(v.as_str()))
+                        .collect::<Vec<_>>(),
+                ),
+                inner.as_ref(),
+            ),
+            other => (None, other),
+        };
+        let right_project = proj_outer.or(proj_inner);
+
+        // 3. Required OrderBy with ascending primary key.
+        let GP::OrderBy {
+            inner: after_order,
+            expression: order_exprs,
+        } = after_proj
+        else {
+            return Ok(None);
+        };
+        let Some(OrderExpression::Asc(first_key_ast)) = order_exprs.first() else {
+            return Ok(None);
+        };
+        let rest_order_ast = &order_exprs[1..];
+
+        // 4. Peel outer Filter and Extend layers above the right body.
+        let mut cur = after_order.as_ref();
+        let mut peeled_filters = Vec::new();
+        let mut peeled_extends = Vec::new();
+        loop {
+            match cur {
+                GP::Filter { expr, inner } => {
+                    split_ast_and(expr, &mut peeled_filters);
+                    cur = inner.as_ref();
+                }
+                GP::Extend {
+                    inner,
+                    variable,
+                    expression,
+                } => {
+                    peeled_extends.push((variable.clone(), expression.clone()));
+                    cur = inner.as_ref();
+                }
+                _ => break,
+            }
+        }
+        let body_core = cur;
+
+        // 5. Identify the distance expression and optional bound distance variable.
+        let first_key = p.compile_in_branch(first_key_ast, g)?;
+        let (bind_dist_var, dist_expr) = match &first_key {
+            &Expr::Var(dv) => {
+                let Some(pos) = peeled_extends
+                    .iter()
+                    .position(|(v, _)| ctx.var(v.as_str()) == dv)
+                else {
+                    return Ok(None);
+                };
+                let (_, ext_ast) = peeled_extends.remove(pos);
+                let compiled = p.compile_in_branch(&ext_ast, g)?;
+                (Some(dv), compiled)
+            }
+            _ => (None, first_key.clone()),
+        };
+
+        // 6. Verify `dist_expr` is `geof:metricDistance(?a, ?b)` or `geof:distance(?a, ?b, const_unit)`.
+        let Some((fname, args)) = geof_call(&dist_expr) else {
+            return Ok(None);
+        };
+        let metres_per_unit = match fname {
+            "metricDistance" if args.len() == 2 => 1.0,
+            "distance" if args.len() == 3 => {
+                let Some(val) = fold_const_checked(&args[2], ctx)? else {
+                    return Ok(None);
+                };
+                let Some(iri) = unit_iri(&val) else {
+                    return Ok(None);
+                };
+                let Some(u) = units::unit(&iri) else {
+                    return Ok(None);
+                };
+                if u.kind != UnitKind::Length {
+                    return Ok(None);
+                }
+                u.factor
+            }
+            _ => return Ok(None),
+        };
+        let (Some(v0), Some(v1)) = (var(&args[0]), var(&args[1])) else {
+            return Ok(None);
+        };
+        if v0 == v1 {
+            return Ok(None);
+        }
+        let (left_geom_var, right_geom_var, left_first) =
+            match (left.vars.contains(&v0), left.vars.contains(&v1)) {
+                (true, false) => (v0, v1, true),
+                (false, true) => (v1, v0, false),
+                _ => return Ok(None),
+            };
+        if p.subst.contains_key(&left_geom_var) {
+            return Ok(None);
+        }
+        // Under SEP-0006 LATERAL scoping, a sub-SELECT Project hides variables it does
+        // not project, so `left_geom_var` is only substituted if projected (or unprojected).
+        if right_project
+            .as_ref()
+            .is_some_and(|proj| !proj.contains(&left_geom_var))
+        {
+            return Ok(None);
+        }
+        if bind_dist_var.is_some_and(|dv| left.vars.contains(&dv) || dv == right_geom_var) {
+            return Ok(None);
+        }
+
+        // 7. Re-attach remaining non-distance Extends onto `right_base` (if independent of
+        // `left` and `bind_dist_var`).
+        let mut right_base = body_core.clone();
+        for (v, expr_ast) in peeled_extends.into_iter().rev() {
+            let compiled = p.compile_in_branch(&expr_ast, g)?;
+            let ev = compiled.var_set();
+            if !super::super::cache::deterministic(&compiled)
+                || ev.iter().any(|x| left.vars.contains(x))
+                || bind_dist_var.is_some_and(|dv| ev.contains(&dv))
+                || left.vars.contains(&ctx.var(v.as_str()))
+            {
+                return Ok(None);
+            }
+            right_base = GP::Extend {
+                inner: Box::new(right_base),
+                variable: v,
+                expression: expr_ast,
+            };
+        }
+
+        // 8. Classify peeled filter conjuncts.
+        let dist_text = dist_expr.display(ctx);
+        let key_text = first_key.display(ctx);
+        let dist_key = dist_expr.cache_key(ctx);
+        // Recognizes either the bound/ordered distance expression (in `metres_per_unit`)
+        // or an explicit `geof:metricDistance` call on the same pair and orientation (so
+        // QLever's metre-based `maxDistance` stays exact without dividing and multiplying
+        // through a kilometre binding unit, while non-metre separate `geof:distance`
+        // filters keep exact comparison in their own unit).
+        let dist_ref_factor = |x: &Expr| -> Result<Option<f64>> {
+            if bind_dist_var.is_some_and(|dv| matches!(x, Expr::Var(v) if *v == dv))
+                || x.cache_key(ctx) == dist_key
+            {
+                return Ok(Some(metres_per_unit));
+            }
+            let Some((fname, args)) = geof_call(x) else {
+                return Ok(None);
+            };
+            if fname != "metricDistance" || args.len() != 2 {
+                return Ok(None);
+            }
+            let (Some(a0), Some(a1)) = (var(&args[0]), var(&args[1])) else {
+                return Ok(None);
+            };
+            let expected = if left_first {
+                (left_geom_var, right_geom_var)
+            } else {
+                (right_geom_var, left_geom_var)
+            };
+            Ok(((a0, a1) == expected).then_some(1.0))
+        };
+        let mut drop_errors = false;
+        let mut max_metres: Option<(f64, bool)> = None;
+        let mut max_units: Option<(f64, bool)> = None;
+        let mut post_filters = Vec::new();
+        for f_ast in peeled_filters {
+            let f = p.compile_in_branch(&f_ast, g)?;
+            if let Expr::Bound(v) = f
+                && bind_dist_var == Some(v)
+            {
+                drop_errors = true;
+                continue;
+            }
+            if let Expr::Cmp(a, b, op) = &f {
+                let oriented = if let Some(factor) = dist_ref_factor(a.as_ref())? {
+                    Some((b.as_ref(), *op, factor))
+                } else {
+                    dist_ref_factor(b.as_ref())?.map(|factor| {
+                        (
+                            a.as_ref(),
+                            match *op {
+                                CmpOp::Lt => CmpOp::Gt,
+                                CmpOp::Le => CmpOp::Ge,
+                                CmpOp::Gt => CmpOp::Lt,
+                                CmpOp::Ge => CmpOp::Le,
+                            },
+                            factor,
+                        )
+                    })
+                };
+                if let Some((other, norm_op, factor)) = oriented
+                    && let Some(val) = fold_const_checked(other, ctx)?
+                    && let Some(num) = number(&val)
+                    && num.is_finite()
+                {
+                    drop_errors = true;
+                    if num >= 0.0 {
+                        match norm_op {
+                            CmpOp::Lt | CmpOp::Le => {
+                                let incl = matches!(norm_op, CmpOp::Le);
+                                if factor == 1.0 {
+                                    tighten_max(&mut max_metres, num, incl);
+                                } else {
+                                    // Keep exact comparison in the original unit (`max_units`)
+                                    // while tightening the tree-pruning envelope conservatively
+                                    // so `num * factor` rounding never drops a boundary match.
+                                    let prune_m = (num * factor).next_up().next_up();
+                                    tighten_max(&mut max_metres, prune_m, true);
+                                    tighten_max(&mut max_units, num, incl);
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let fvars = f.var_set();
+            let touches_left = fvars.iter().any(|x| left.vars.contains(x));
+            let touches_dist = bind_dist_var.is_some_and(|dv| fvars.contains(&dv));
+            if touches_left {
+                return Ok(None);
+            }
+            if !touches_dist {
+                right_base = GP::Filter {
+                    expr: f_ast,
+                    inner: Box::new(right_base),
+                };
+            } else {
+                if !super::super::cache::deterministic(&f) {
+                    return Ok(None);
+                }
+                if drops_errors(&f, &key_text, &dist_text, ctx) {
+                    drop_errors = true;
+                }
+                post_filters.push(f);
+            }
+        }
+
+        // 9. Verify `right_base` mentions no variable of `left`.
+        let mut right_names = Vec::new();
+        plan::collect_pattern_vars(&right_base, &mut right_names);
+        if right_names.iter().any(|n| left.vars.contains(&ctx.var(n))) {
+            return Ok(None);
+        }
+
+        // 10. Plan `right_base` once and verify purity & geometry binding.
+        let right_node = p.plan(&right_base, g, Vec::new())?;
+        if !right_node.vars.contains(&right_geom_var)
+            || right_node.vars.iter().any(|v| left.vars.contains(v))
+            || super::super::cache::key(&right_node, ctx).is_none()
+        {
+            return Ok(None);
+        }
+
+        // 11. Compile secondary ORDER BY keys: restrict to plain right-side variables and
+        // constants so secondary key evaluation decodes directly through pre-admitted
+        // term lookup without allocating uncharged computed intermediates.
+        let mut rest_order = Vec::with_capacity(rest_order_ast.len());
+        for oe in rest_order_ast {
+            let (ast, asc) = match oe {
+                OrderExpression::Asc(e) => (e, true),
+                OrderExpression::Desc(e) => (e, false),
+            };
+            let compiled = p.compile_in_branch(ast, g)?;
+            if !matches!(compiled, Expr::Var(_) | Expr::Const(_) | Expr::Lit(_, _)) {
+                return Ok(None);
+            }
+            let ovars = compiled.var_set();
+            if ovars.iter().any(|x| left.vars.contains(x)) {
+                return Ok(None);
+            }
+            rest_order.push((compiled, asc));
+        }
+
+        // 12. Compute output variables, certainty, cardinality, cost, cache key and description.
+        let mut vars = left.vars.clone();
+        let mut certain = left.certain.clone();
+        let mut right_out = Vec::new();
+        match &right_project {
+            Some(proj) => {
+                for &v in proj {
+                    if !right_out.contains(&v) {
+                        right_out.push(v);
+                    }
+                }
+            }
+            None => {
+                right_out.extend(right_node.vars.iter().copied());
+                if let Some(dv) = bind_dist_var
+                    && !right_out.contains(&dv)
+                {
+                    right_out.push(dv);
+                }
+            }
+        }
+        for &v in &right_out {
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+            let is_right_certain =
+                right_node.certain.contains(&v) || (bind_dist_var == Some(v) && drop_errors);
+            if is_right_certain && !certain.contains(&v) {
+                certain.push(v);
+            }
+        }
+        let est = (left.est * (limit as f64).min(right_node.est.max(1.0))).max(1.0);
+        let cost = left.cost
+            + right_node.cost
+            + left.est.max(1.0) * (limit as f64) * right_node.est.max(2.0).log2()
+            + est;
+        let dist = vars
+            .iter()
+            .map(|v| {
+                let d = left
+                    .dist
+                    .get(v)
+                    .or_else(|| right_node.dist.get(v))
+                    .copied()
+                    .unwrap_or(est);
+                (*v, d.min(est))
+            })
+            .collect();
+        let mut h = Fnv::new();
+        h.field(b"spatial_knn_join");
+        h.field(ctx.var_name(left_geom_var).as_bytes());
+        h.field(ctx.var_name(right_geom_var).as_bytes());
+        h.field(&[u8::from(left_first), u8::from(drop_errors)]);
+        h.field(&metres_per_unit.to_bits().to_le_bytes());
+        h.field(&(offset as u64).to_le_bytes());
+        h.field(&(limit as u64).to_le_bytes());
+        match max_metres {
+            Some((m, inc)) => {
+                h.field(&[1]);
+                h.field(&m.to_bits().to_le_bytes());
+                h.field(&[u8::from(inc)]);
+            }
+            None => h.field(&[0]),
+        }
+        match max_units {
+            Some((u, inc)) => {
+                h.field(&[1]);
+                h.field(&u.to_bits().to_le_bytes());
+                h.field(&[u8::from(inc)]);
+            }
+            None => h.field(&[0]),
+        }
+        match bind_dist_var {
+            Some(v) => {
+                h.field(&[1]);
+                h.field(ctx.var_name(v).as_bytes());
+            }
+            None => h.field(&[0]),
+        }
+        match &right_project {
+            Some(proj) => {
+                h.field(&[1]);
+                h.field(&(proj.len() as u64).to_le_bytes());
+                for &v in proj {
+                    h.field(ctx.var_name(v).as_bytes());
+                }
+            }
+            None => h.field(&[0]),
+        }
+        h.field(&(post_filters.len() as u64).to_le_bytes());
+        for f in &post_filters {
+            h.field(f.cache_key(ctx).as_bytes());
+        }
+        h.field(&(rest_order.len() as u64).to_le_bytes());
+        for (e, asc) in &rest_order {
+            h.field(&[u8::from(*asc)]);
+            h.field(e.cache_key(ctx).as_bytes());
+        }
+        let bound_desc = match (max_units, max_metres) {
+            (Some((u, inc_u)), Some((m, inc_m))) => format!(
+                " ({} {u} unit[{metres_per_unit}m], prune {} {m:.0}m)",
+                if inc_u { "<=" } else { "<" },
+                if inc_m { "<=" } else { "<" }
+            ),
+            (Some((u, inc_u)), None) => format!(
+                " ({} {u} unit[{metres_per_unit}m])",
+                if inc_u { "<=" } else { "<" }
+            ),
+            (None, Some((m, inc))) => format!(" ({} {m:.0}m)", if inc { "<=" } else { "<" }),
+            (None, None) => String::new(),
+        };
+        let mut desc = format!(
+            "per-row {} nearest {} to {}{}",
+            limit,
+            name(ctx, right_geom_var),
+            name(ctx, left_geom_var),
+            bound_desc
+        );
+        if !post_filters.is_empty() {
+            let fs: Vec<_> = post_filters.iter().map(|f| f.display(ctx)).collect();
+            desc.push_str(&format!(" filter[{}]", fs.join(" && ")));
+        }
+        if !rest_order.is_empty() {
+            let os: Vec<_> = rest_order
+                .iter()
+                .map(|(e, asc)| {
+                    format!("{}({})", if *asc { "ASC" } else { "DESC" }, e.display(ctx))
+                })
+                .collect();
+            desc.push_str(&format!(" order[{}]", os.join(", ")));
+        }
+        let spec = SpatialKnnJoinSpec {
+            left_geom_var,
+            right_geom_var,
+            left_first,
+            metres_per_unit,
+            bind_dist_var,
+            max_metres,
+            max_units,
+            drop_errors,
+            post_filters,
+            rest_order,
+            offset,
+            limit,
+            right_project,
+            key: h.finish(),
+        };
+        Ok(Some(Node {
+            kind: Kind::SpatialKnnJoin(Box::new(spec)),
+            children: vec![left.clone(), right_node],
+            vars,
+            certain,
+            sorted: Vec::new(),
+            est,
+            cost,
+            dist,
+            desc,
+        }))
     }
 }
 

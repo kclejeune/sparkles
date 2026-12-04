@@ -632,6 +632,8 @@ pub enum Kind {
     /// the template plan (child 0) over the nearest geometries first, until `k` rows are
     /// proven
     SpatialKnn(Box<super::geojoin::SpatialKnnSpec>),
+    /// per-row k-nearest-neighbour join over left (child 0) and right (child 1)
+    SpatialKnnJoin(Box<super::geojoin::SpatialKnnJoinSpec>),
     /// a topological property matched against asserted and derived triples (Query
     /// Rewrite), or `spatial:equals`
     SpatialRelate(Box<super::georewrite::SpatialRelateSpec>),
@@ -847,7 +849,7 @@ impl Node {
             Kind::IndexJoin(j) if j.probes.len() > 1 => "StarJoin",
             Kind::IndexJoin(_) => "IndexJoin",
             Kind::SpatialJoin(_) => "SpatialJoin",
-            Kind::SpatialKnn(_) => "SpatialKnn",
+            Kind::SpatialKnn(_) | Kind::SpatialKnnJoin(_) => "SpatialKnn",
             Kind::SpatialRelate(_) => "SpatialRelate",
             Kind::PathSearch(_) => "PathSearch",
             Kind::HistoryChanges(_) => "HistoryChanges",
@@ -1179,7 +1181,7 @@ impl<'a> Planner<'a> {
         super::expr::compile_expression(ctx, subst, &exists, &admit, &|name| Ok(ctx.var(name)), e)
     }
 
-    fn compile_in_branch(&self, e: &Expression, graph: &ActiveGraph) -> Result<Expr> {
+    pub(super) fn compile_in_branch(&self, e: &Expression, graph: &ActiveGraph) -> Result<Expr> {
         if self.checked_exists.borrow().is_none() {
             return self.compile(e, graph);
         }
@@ -1614,6 +1616,14 @@ impl<'a> Planner<'a> {
         self.ctx.check()?;
         use GraphPattern as GP;
         match gp {
+            // QLever's `SERVICE spatialSearch:` joined after a left pattern
+            GP::Join { left, right } if super::spatialsearch::is_spatial_search_gp(right) => {
+                let GP::Service { inner, .. } = right.as_ref() else {
+                    unreachable!()
+                };
+                let rewritten = super::spatialsearch::translate_join(left, inner)?;
+                self.plan(&rewritten, g, filters)
+            }
             // Jena's `SERVICE <loop:…>`: evaluated per solution of the patterns before it
             GP::Join { left, right } if super::enhancer::is_loop(right) => {
                 let certain = certain_vars(left, self.ctx);
@@ -2338,6 +2348,10 @@ impl<'a> Planner<'a> {
                 let n = super::pathsearch::path_search_leaf(self, inner, g)?;
                 self.apply_filters(n, filters)
             }
+            GP::Service { name, inner, .. } if super::spatialsearch::is_spatial_search(name) => {
+                let rewritten = super::spatialsearch::translate_standalone(inner)?;
+                self.plan(&rewritten, g, filters)
+            }
             GP::Service {
                 name,
                 inner,
@@ -2758,7 +2772,10 @@ impl<'a> Planner<'a> {
                     items.push(Item::Unpack(unpack))?;
                 }
             }
-            GP::Join { left, right } if !super::enhancer::is_loop(right) => {
+            GP::Join { left, right }
+                if !super::enhancer::is_loop(right)
+                    && !super::spatialsearch::is_spatial_search_gp(right) =>
+            {
                 self.collect(left, g, items)?;
                 self.collect(right, g, items)?;
             }

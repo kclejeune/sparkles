@@ -60,7 +60,10 @@ pub const COLUMN_FILE: &str = "column.spkg";
 
 pub const MAGIC: [u8; 8] = *b"SPKGEO\0\x01";
 pub const FOOTER_MAGIC: [u8; 8] = *b"SPKGEOF\x01";
-pub const FILE_VERSION: u32 = 1;
+/// Format version 2 adds persisted [`RegionApprox`](sparkles_geometry::ops::cells::RegionApprox)
+/// polygon approximations and linearized-GML flags inside `column.spkg` geometry records.
+/// Files of any other version (older or unknown newer) are cleanly refused.
+pub const FILE_VERSION: u32 = 2;
 pub const HEADER_BYTES: usize = 64;
 pub const FOOTER_BYTES: usize = 32;
 
@@ -172,17 +175,26 @@ pub fn crc32(parts: &[&[u8]]) -> u32 {
     c.sum()
 }
 
+/// Semantic version of coordinate transforms and persisted WGS 84 envelopes (bumped
+/// whenever `.lla` sign, angular/linear units, or `bbox84` envelope rules change so
+/// previously written index files rebuild cleanly).
+const COORD_SEMANTICS_VERSION: u32 = 2;
+
 /// The hash of how this build reads literals into the index (its version, CRS table and
 /// the CRSs registered in this process): files written by another build, or with other
 /// registered CRSs, are rebuilt, since it may classify literals differently.
 pub fn engine_hash() -> u64 {
     static HASH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let registered = super::crs::registry_fingerprint();
+    let grids = super::crs::grids_fingerprint();
     registered.rotate_left(17)
+        ^ grids.rotate_left(31)
         ^ *HASH.get_or_init(|| {
             let mut h = super::Fnv::new();
             h.field(env!("CARGO_PKG_VERSION").as_bytes());
             h.field(&FILE_VERSION.to_le_bytes());
+            h.field(&COORD_SEMANTICS_VERSION.to_le_bytes());
+            h.field(&sparkles_geometry::ops::cells::APPROX_VERSION.to_le_bytes());
             for id in super::crs::CrsId::all() {
                 h.field(id.iri().as_bytes());
             }
@@ -501,6 +513,8 @@ pub(crate) const SUPPORTED: bool = cfg!(target_endian = "little");
 /// The flags of a record.
 const EMPTY: u8 = 1;
 const HAS_Z: u8 = 2;
+const LINEARIZED: u8 = 4;
+const HAS_APPROX: u8 = 8;
 
 /// Nesting allowed in records (collections in collections), as in literals.
 const MAX_DEPTH: usize = 64;
@@ -561,7 +575,10 @@ fn layout_of(c: u8) -> Option<Layout> {
 /// `out`: type, layout, flags, vertices, the Z range, then the geometry's structure
 /// with its coordinates as `f64` pairs.
 pub(crate) fn encode(g: &Geom, out: &mut Vec<u8>) {
-    let flags = if g.empty { EMPTY } else { 0 } | if g.z.is_some() { HAS_Z } else { 0 };
+    let flags = if g.empty { EMPTY } else { 0 }
+        | if g.z.is_some() { HAS_Z } else { 0 }
+        | if g.linearized { LINEARIZED } else { 0 }
+        | if g.approx.is_some() { HAS_APPROX } else { 0 };
     out.extend_from_slice(&[type_code(g.declared), layout_code(g.layout), flags, 0]);
     out.extend_from_slice(&g.vertices.to_le_bytes());
     if let Some((lo, hi)) = g.z {
@@ -569,6 +586,9 @@ pub(crate) fn encode(g: &Geom, out: &mut Vec<u8>) {
         out.extend_from_slice(&hi.to_le_bytes());
     }
     encode_geometry(&g.g, out);
+    if let Some(approx) = &g.approx {
+        approx.encode(out);
+    }
 }
 
 /// The length of the record [`encode`] writes for `g`.
@@ -593,7 +613,9 @@ pub(crate) fn encoded_len(g: &Geom) -> usize {
             G::GeometryCollection(c) => 4 + c.0.iter().map(geometry).sum::<usize>(),
         }
     }
-    8 + if g.z.is_some() { 16 } else { 0 } + geometry(&g.g)
+    8 + if g.z.is_some() { 16 } else { 0 }
+        + geometry(&g.g)
+        + g.approx.as_ref().map_or(0, |a| a.encoded_len())
 }
 
 fn coord(c: sparkles_geometry::georust::Coord<f64>, out: &mut Vec<u8>) {
@@ -808,6 +830,13 @@ pub(crate) fn decode(b: &[u8], crs: CrsRef) -> Option<Geom> {
         None
     };
     let g = r.geometry(0)?;
+    let approx = if flags & HAS_APPROX != 0 {
+        Some(std::sync::Arc::new(
+            sparkles_geometry::ops::cells::RegionApprox::decode(r.b, &mut r.at)?,
+        ))
+    } else {
+        None
+    };
     (r.at == b.len()).then_some(Geom {
         crs,
         declared,
@@ -816,6 +845,8 @@ pub(crate) fn decode(b: &[u8], crs: CrsRef) -> Option<Geom> {
         z,
         empty: flags & EMPTY != 0,
         vertices,
+        linearized: flags & LINEARIZED != 0,
+        approx,
     })
 }
 
@@ -905,6 +936,32 @@ mod tests {
                 let _ = decode(&c, g.crs.clone());
             }
         }
+        // A large polygon with precomputed RegionApprox round-trips with exact length.
+        let mut ring = Vec::with_capacity(65);
+        for i in 0..64 {
+            let a = (i as f64 / 64.0) * std::f64::consts::TAU;
+            let r = if i % 4 == 0 { 1.0 } else { 0.85 };
+            ring.push(format!("{:.5} {:.5}", r * a.cos(), r * a.sin()));
+        }
+        ring.push(ring[0].clone());
+        let wkt = format!("POLYGON(({}))", ring.join(", "));
+        let mut g = crate::geo::parse(&wkt, WKT_LITERAL).unwrap();
+        g.build_approx();
+        assert!(g.approx.is_some(), "64-vertex polygon builds RegionApprox");
+        let mut b = Vec::new();
+        encode(&g, &mut b);
+        assert_eq!(b.len(), encoded_len(&g));
+        let back = decode(&b, g.crs.clone()).unwrap();
+        assert!(back.approx.is_some());
+        assert_eq!(
+            back.approx.as_ref().unwrap().encoded_len(),
+            g.approx.as_ref().unwrap().encoded_len()
+        );
+        // Unknown newer RegionApprox version is refused cleanly.
+        let approx_start = b.len() - g.approx.as_ref().unwrap().encoded_len();
+        let mut bad_ver = b.clone();
+        bad_ver[approx_start] = 99;
+        assert!(decode(&bad_ver, g.crs.clone()).is_none());
     }
 
     #[test]
@@ -966,6 +1023,19 @@ mod tests {
             b[i] ^= 0x10;
             std::fs::write(&p2, &b).unwrap();
             assert!(open(&p2, &ident).is_err(), "byte {i} flipped");
+        }
+        // Unknown newer and older file versions are cleanly refused with a version message.
+        for bad_version in [1u32, FILE_VERSION + 1, 99] {
+            let mut b = bytes.clone();
+            let mut h = Header::decode(&b).unwrap();
+            h.version = bad_version;
+            b[..HEADER_BYTES].copy_from_slice(&h.encode());
+            std::fs::write(&p2, &b).unwrap();
+            let err = open(&p2, &ident).unwrap_err();
+            assert!(
+                matches!(err, Problem::Unusable(ref m) if m.contains("format version") && m.contains(&bad_version.to_string())),
+                "version {bad_version}: {err:?}"
+            );
         }
     }
 }

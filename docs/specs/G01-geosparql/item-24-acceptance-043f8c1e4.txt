@@ -1,0 +1,15 @@
+# Item 24 acceptance test-harness run record
+#
+# Commit:  043f8c1e4fe83e1998093b4700ad2bc00af860ca (feat/geosparql-24)
+# Host:    stanley (Linux 7.3.5 x86_64)
+# Rustc:   rustc 1.99.1 (58cf8f9c3 2026-10-13)
+# Profile: test [optimized + debuginfo]
+# Command: mbx test -p sparkles-core --features geo-epsg --test geo_item24 -- --nocapture
+# Scope:   Test-harness acceptance evidence (not a benchmark-host run in docs/benchmarks/spatial/RESULTS.md).
+
+Finished `test` profile [optimized + debuginfo] target(s) in 2.14s
+[item24 10k stations x 100k restaurants, k=5] fast=103.3ms rows=50000 counters={"candidates": Number(50760), "fallback": Bool(false), "index": String("ready"), "leftGroups": Number(10000), "matched": Number(50000), "refined": Number(50760), "rightItems": Number(100000), "treeNodesVisited": Number(84490)}
+[item24 10k regions x 10k parcels] elapsed=163.2ms refined=8316 approxSkipped=7323 (88.1%) matched=2673
+test polygon_approximations_skip_half_of_exact_tests_on_10k_regions_x_10k_parcels ... ok
+[item24 20 stations x 100k restaurants] fast=36.7ms generic=13878.0ms | 10k x 100k fast=103.3ms est_generic=6939009ms speedup=67180.0x
+test per_row_knn_10k_stations_x_100k_restaurants_50x_faster ... ok

@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod crs;
+pub mod grids;
 pub mod types;
 pub mod units;
 pub mod vocab;
@@ -38,7 +39,7 @@ pub use parse::{parse, parse_limited};
 #[cfg(feature = "geo")]
 pub use write::{literal, to_geojson, to_wkt};
 
-pub use vocab::{GEOJSON_LITERAL, Relation, SpatialPfKind, WKT_LITERAL};
+pub use vocab::{GEOJSON_LITERAL, MetricProperty, Relation, SpatialPfKind, WKT_LITERAL};
 
 /// Default vertex cap when parsing geometry literals without an index configuration.
 pub const DEFAULT_MAX_VERTICES: u32 = 1_000_000;

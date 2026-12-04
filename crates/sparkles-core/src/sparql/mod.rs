@@ -7,6 +7,7 @@ pub mod algosvc;
 pub mod arqpf;
 pub mod bignum;
 pub mod cache;
+mod case_ignorable;
 pub mod catalog;
 pub mod cdt;
 mod charged;
@@ -58,6 +59,7 @@ pub mod results;
 mod sample;
 #[doc(hidden)]
 pub mod sortkey;
+pub mod spatialsearch;
 pub(crate) mod stable;
 pub mod stats;
 pub mod svccache;

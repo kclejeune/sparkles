@@ -1,8 +1,10 @@
 //! A parsed geometry literal.
 
 use super::crs::{self, CrsId, CrsRef};
+use super::ops::cells::RegionApprox;
 use georust::dimensions::Dimensions;
 use georust::{BoundingRect, CoordsIter, HasDimensions, MapCoords};
+use std::sync::Arc;
 
 /// The geometry type as written (kept for `geof:geometryType`; LINEARRING is held as a
 /// line string, TRIANGLE as a polygon, TIN and POLYHEDRALSURFACE as multipolygons).
@@ -111,6 +113,12 @@ pub struct Geom {
     pub z: Option<(f64, f64)>,
     pub empty: bool,
     pub vertices: u32,
+    /// Curved GML segments (`gml:Arc`, `gml:ArcString`, `gml:Circle`) were linearized into
+    /// line segments at read time.
+    pub linearized: bool,
+    /// Optional prebuilt spatial approximation (cell grid, simplified outer ring and
+    /// maximal interior rectangles) for indexed regions of 32+ vertices.
+    pub approx: Option<Arc<RegionApprox>>,
 }
 
 /// Why a literal is not a valid geometry; `offset` is the byte offset in the lexical form.
@@ -158,6 +166,8 @@ impl Geom {
             vertices: u32::try_from(g.coords_count()).unwrap_or(u32::MAX),
             g,
             z: None,
+            linearized: false,
+            approx: None,
         }
     }
 
@@ -189,6 +199,21 @@ impl Geom {
             z: None,
             empty: true,
             vertices: 0,
+            linearized: false,
+            approx: None,
+        }
+    }
+
+    /// Build and attach the [`RegionApprox`] if this is a non-empty region of at least
+    /// [`MIN_VERTICES`](super::ops::cells::MIN_VERTICES) vertices.
+    pub fn build_approx(&mut self) {
+        if self.approx.is_none()
+            && !self.empty
+            && self.vertices >= super::ops::cells::MIN_VERTICES
+            && let Ok(Some(a)) =
+                super::ops::guarded("approx", || RegionApprox::build(&self.g, self.vertices))
+        {
+            self.approx = Some(Arc::new(a));
         }
     }
 
@@ -221,8 +246,30 @@ impl Geom {
     pub fn bbox84(&self) -> Option<[f64; 4]> {
         let b = self.bbox()?;
         let id = self.crs.known()?;
-        if id.is_geographic() {
+        if id.is_wgs84() {
             return Some(b);
+        }
+        // For shift-grid and registered CRSs (where discrete grid spikes or non-linear
+        // projections can exceed perimeter samples or have out-of-domain envelope corners),
+        // bound the exact transformed vertices (matching `Geom::transformed(CRS84)` used by
+        // exact distance and relation ops).
+        if id.uses_grids() || id.is_registered() {
+            let mut out = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            let mut any = false;
+            for c in self.g.coords_iter() {
+                let (lon, lat) = crs::to_lonlat(id, c.x, c.y)?;
+                out[0] = out[0].min(lon);
+                out[1] = out[1].min(lat);
+                out[2] = out[2].max(lon);
+                out[3] = out[3].max(lat);
+                any = true;
+            }
+            return any.then_some(out);
         }
         crs::box_to_lonlat(id, b)
     }
@@ -242,6 +289,7 @@ impl Geom {
         Some(Geom {
             crs: CrsRef::Known(to),
             g: g.ok()?,
+            approx: None,
             ..self.clone()
         })
     }
@@ -278,7 +326,7 @@ impl Geom {
 
     /// Estimated heap bytes (for memory budgets).
     pub fn mem_size(&self) -> usize {
-        16 * self.vertices as usize + 160
+        16 * self.vertices as usize + 160 + self.approx.as_ref().map_or(0, |a| a.mem_size())
     }
 }
 

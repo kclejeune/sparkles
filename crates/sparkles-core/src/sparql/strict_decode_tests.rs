@@ -1134,7 +1134,7 @@ fn geopf_and_georewrite_propagate_memory_error() {
         let mut planner = Planner::new(&ctx);
         planner.subst.insert(v_w, wkt_id);
         let call = super::georewrite::RewriteCall {
-            rel: crate::geo::Relation::SfContains,
+            op: super::georewrite::RewriteOp::Relation(crate::geo::Relation::SfContains),
             subject: TermPattern::Variable(Variable::new_unchecked("s")),
             object: TermPattern::Variable(Variable::new_unchecked("w")),
             asserted: true,

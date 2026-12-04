@@ -186,11 +186,14 @@ so a variable supplied by another join input cannot change an unbound test. When
 conditions cannot be established, the query keeps the generic plan. Differential tests
 cover volatile copy groups, scoped unbound probes and rejection before a cross product
 under the row budget.
-The per-row nearest-neighbour join described below remains open under item 24.
+The per-row nearest-neighbour join described below is implemented in `sparkles-core` (see
+[Item 24 core and geometry delivery](#item-24-core-and-geometry-delivery)).
 
-**The rest of Phase 3 and geometry limits** (item 24, Tier 3,
-[ROADMAP](../../ROADMAP.md)). The Outcome lists the first items below as not built, and
-FEATURES.md lists the geometry limits. The deliberate divergences in
+**The rest of Phase 3 and geometry limits** (item 24 historical scope from 2026-10-12;
+[ROADMAP](../../ROADMAP.md)). The bullets below record the original pre-delivery scope and
+acceptance criteria; current delivery status for `sparkles-geometry` and `sparkles-core`
+is recorded in [Item 24 core and geometry delivery](#item-24-core-and-geometry-delivery),
+leaving only server CLI `--geo-grids DIR` exposure open. The deliberate divergences in
 [COMPARISON.md](../../COMPARISON.md#geosparql) stay the default. Item 70 below would add an
 opt-in mode for Jena's answers, and it is not adopted.
 
@@ -301,6 +304,76 @@ The mode is part of the index files' identity where it changes what is indexed (
 CRSs). It never changes a dataset without the setting. Acceptance: with the mode on,
 each of the benchmark's misses that the Conformance paragraph attributes to these
 choices passes, and the score with the mode is reported beside the default's.
+
+### Item 24 core and geometry delivery
+
+The `sparkles-geometry` and `sparkles-core` parts of item 24 landed on branch
+`feat/geosparql-24`, leaving only the server CLI `--geo-grids DIR` flag exposure open
+pending the `sparkles-server` split.
+
+* **Curved GML segments.** `sparkles-geometry` reads `gml:Arc`, `gml:ArcString`, and
+  `gml:Circle` (including inside `gml:Ring` and `gml:Polygon`) by densifying circular
+  arcs into straight segments within a chord error tolerance of 0.1 m (or 1e-6 of
+  geometry extent in a CRS without known length units) while respecting `max_vertices`.
+  Queries reading linearized GML literals emit the `geo-gml-linearized` plan warning.
+* **Geographic CRSs, exact Helmert shifts, and opt-in shift grids.** `crs.rs` now accepts
+  non-WGS 84 geographic CRSs (`+proj=longlat`) alongside projected CRSs, applying their
+  datum shifts before WGS 84 geodesic and spherical measures. Authority-defined exact
+  Helmert shifts drop the `geo-crs-approximate` warning, which remains for
+  grid-superseded legacy national datums (such as OSGB36, Amersfoort, DHDN, CH1903, and
+  NAD27). Across the 6,184 definitions in `crs-definitions`, the census is now 3,434
+  exact, 1,611 exact Helmert, 228 approximate Helmert, 403 without a datum shift, 239
+  requiring grid files, 196 geocentric (refused), and 73 unreadable. Pure-Rust NTv2
+  (`.gsb`) and NADCON (`.las`/`.los` binary pairs and `.lla` ASCII) readers in
+  `sparkles_geometry::grids` interpolate operator-supplied shift grids via
+  `crs::register_grid_dir`, cleanly refusing definitions whose required grids are missing
+  and mixing loaded grid digests into persisted index identity.
+* **Polygon approximations and index format v2.** Indexed regions of 32 or more vertices
+  persist a `RegionApprox` combining the cell grid, a conservative simplified outer ring
+  (at most 64 vertices), and up to eight maximal disjoint interior rectangles. The
+  on-disk index format increments to version 2 (`FILE_VERSION = 2`) with explicit
+  versioned approximation records and clean refusal of unknown versions. In the recorded
+  test run ([item-24-acceptance-043f8c1e4.txt](item-24-acceptance-043f8c1e4.txt), commit
+  `043f8c1e4`, `mbx test -p sparkles-core --features geo-epsg --test geo_item24 -- --nocapture`,
+  `test` profile with optimizations and debug info on host `stanley`, Linux x86_64; not a
+  benchmark-host run in `docs/benchmarks/spatial/RESULTS.md`), a join of 10,000 48-vertex
+  administrative regions against 10,000 48-vertex parcels reopened from v2 files without
+  reparsing ran in 163.2 ms, matched the plain plan on the 200-region parity slice, and
+  skipped 7,323 of 8,316 exact tests (88.1%, reported in `approxSkipped`,
+  `matched = 2,673`).
+* **Metric-property rewrites.** Under `queryRewrite`, `georewrite.rs` and both eager and
+  streaming cursor `SpatialRelate` executors derive `geo:hasMetricArea`,
+  `geo:hasMetricLength`, `geo:hasMetricPerimeterLength`, and `geo:hasMetricSize` from
+  geometry serializations when a spatial object has no asserted value, while asserted
+  values take precedence.
+* **Per-row nearest-neighbour joins.** `LATERAL` subqueries ranking an independent right
+  pattern by ascending `geof:metricDistance` or `geof:distance` under `LIMIT k` (with
+  optional `OFFSET`, upper distance bounds, residual filters, and secondary `ORDER BY`
+  keys) plan as a per-row `SpatialKnn` join (`SpatialKnnJoinSpec`) that evaluates the
+  right pattern once, packs its distinct geometries into a `PackedTree`, and runs
+  parallel best-first k-NN searches per distinct left geometry. In the same recorded test
+  run ([item-24-acceptance-043f8c1e4.txt](item-24-acceptance-043f8c1e4.txt), commit
+  `043f8c1e4`, `test` profile on `stanley`, Linux x86_64; not a benchmark-host run):
+  * Directly measured full-scale optimized run (10,000 stations × 100,000 restaurants,
+    `k = 5`): 103.3 ms for all 50,000 rows (`50,760` exact distances evaluated, `84,490`
+    visited tree nodes).
+  * Directly measured head-to-head sample (20 stations × 100,000 restaurants, `k = 5`):
+    36.7 ms for `SpatialKnn` against 13,878.0 ms for generic `LATERAL` with identical
+    answers (378× directly measured speedup on the 20-station sample).
+  * Linear extrapolation from the 20-station generic sample to 10,000 stations (500×
+    stations): ~6,939 s estimated for generic `LATERAL`, or ~67,180× extrapolated speedup
+    against the directly measured 103.3 ms full-scale optimized run.
+* **QLever `SERVICE spatialSearch:` syntax.** `spatialsearch.rs` recognizes
+  `<https://qlever.cs.uni-freiburg.de/spatialSearch/>` before remote `SERVICE` planning
+  (bypassing outbound policies) and translates `left`, `right`, `numNearestNeighbors`,
+  `maxDistance` (always in metres), `bindDistance`, `distanceUnit`, `joinType`, `payload`,
+  and `algorithm` into the corresponding `SpatialJoin`, `SpatialScan`, or per-row
+  `SpatialKnn` forms, returning `400` (`Error::Invalid`) naming any unknown or unsupported
+  option. Matching QLever's documented defaults, `bindDistance` binds metres for
+  `libspatialjoin` (and pure `joinType` joins) and kilometres for `s2`, `baseline`,
+  `boundingBox`, and `s2pointPolyline` unless `distanceUnit` overrides the length unit.
+  Range and topological joins also accept an outer-bound `spatialSearch:right` variable
+  without a nested `{ ... }` group.
 
 #### Interop and query surfaces workstream
 

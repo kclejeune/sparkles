@@ -293,7 +293,7 @@ impl<'a> Tester<'a> {
 fn same_frame(a: &Geom, b: &Geom) -> bool {
     a.crs == b.crs
         || matches!((a.crs.known(), b.crs.known()),
-            (Some(x), Some(y)) if x.is_geographic() && y.is_geographic())
+            (Some(x), Some(y)) if x.is_wgs84() && y.is_wgs84())
 }
 
 /// `t(w, q)` for a relation or `relate` test, as the `geof:` functions compute it. In

@@ -24,7 +24,7 @@ use super::ops::distance;
 use super::ops::relate::{self, Prepared};
 use super::search::{self, Hit, SearchStats, WindowIter, next_key_after};
 use super::tree::PackedTree;
-use super::vocab::{self, Relation};
+use super::vocab::{self, MetricProperty, Relation};
 use crate::error::{Budget, BudgetKind, Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::Perm;
@@ -32,7 +32,7 @@ use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::expr::{Row as ExprRow, ebv};
 use crate::sparql::geojoin::{JoinSide, JoinTest, SpatialJoinSpec};
 use crate::sparql::geopf::{ScanShape, SpatialPfSpec, SpatialScanSpec, SpatialTest};
-use crate::sparql::georewrite::{RelateEnd, SpatialRelateSpec};
+use crate::sparql::georewrite::{RelateEnd, RewriteOp, SpatialRelateSpec};
 use crate::sparql::plan::{GraphFilter, PathEnd, ScanSpec};
 use crate::sparql::table::{Table, VarId};
 use crate::store::Chunk;
@@ -60,7 +60,7 @@ fn same_frame(a: &Geom, b: &Geom) -> bool {
     a.crs == b.crs
         || matches!(
             (a.crs.known(), b.crs.known()),
-            (Some(x), Some(y)) if x.is_geographic() && y.is_geographic()
+            (Some(x), Some(y)) if x.is_wgs84() && y.is_wgs84()
         )
 }
 
@@ -1257,6 +1257,12 @@ enum RelateStage {
         phase: BothVarPhase,
         pair_emit: Option<PairEmit>,
     },
+    MetricScan {
+        prop: MetricProperty,
+        obj_filter: Option<Id>,
+        pred_idx: usize,
+        scan: Option<PrefixScan>,
+    },
     Done,
 }
 
@@ -1297,6 +1303,7 @@ pub(crate) struct SpatialRelateReader {
     features: FxHashMap<(Id, Id), Vec<Id>>,
     features_elem_bytes: u64,
     emitted: FxHashSet<(Id, Id, Id)>,
+    asserted_subjects: FxHashSet<(Id, Id)>,
     pending_out: VecDeque<(Id, Id, Id)>,
     asserted_count: u64,
     pairs: u64,
@@ -1356,6 +1363,7 @@ impl SpatialRelateReader {
             features: FxHashMap::default(),
             features_elem_bytes: 0,
             emitted: FxHashSet::default(),
+            asserted_subjects: FxHashSet::default(),
             pending_out: VecDeque::new(),
             asserted_count: 0,
             pairs: 0,
@@ -1369,6 +1377,7 @@ impl SpatialRelateReader {
         let mut c = Counters::new();
         c.insert("candidates".into(), self.st.candidates.into());
         c.insert("refined".into(), self.st.refined.into());
+        c.insert("approxSkipped".into(), self.st.approx_skipped.into());
         c.insert("matched".into(), self.st.matched.into());
         c.insert("treeNodesVisited".into(), self.st.nodes.into());
         c.insert("rechecked".into(), self.st.rechecked.into());
@@ -1381,6 +1390,9 @@ impl SpatialRelateReader {
 
     fn base_retained_bytes(&self) -> u64 {
         (table_bytes(self.emitted.capacity(), size_of::<(Id, Id, Id)>()) as u64)
+            .saturating_add(
+                table_bytes(self.asserted_subjects.capacity(), size_of::<(Id, Id)>()) as u64,
+            )
             .saturating_add(self.pending_out.capacity() as u64 * size_of::<(Id, Id, Id)>() as u64)
             .saturating_add(
                 table_bytes(self.geoms.capacity(), size_of::<(Id, Option<GeomRef>)>()) as u64,
@@ -1740,7 +1752,132 @@ impl SpatialRelateReader {
         }
     }
 
+    fn rel(&self) -> Relation {
+        self.spec
+            .op
+            .relation()
+            .expect("topological relation expected")
+    }
+
+    fn has_asserted_metric(&self, ctx: &Ctx, so: Id, g: Id) -> Result<bool> {
+        let Some(p) = self.spec.property else {
+            return Ok(false);
+        };
+        let key_g = if self.spec.graph_var.is_some() {
+            g
+        } else {
+            Id::UNDEF
+        };
+        if matches!(self.spec.object, RelateEnd::Var(_)) {
+            return Ok(self.asserted_subjects.contains(&(so, key_g)));
+        }
+        if so.tag() == Tag::Local {
+            return Ok(false);
+        }
+        let mut found = false;
+        let graph_var = self.spec.graph_var.is_some();
+        let graph = &self.spec.graph;
+        ctx.snap.scan(Perm::Spo, &[so.0, p.0], |chunk| {
+            match chunk {
+                Chunk::Block(b, from, to) => {
+                    for i in from..to {
+                        let k = b.key(i);
+                        if graph.accepts(k[3]) && (!graph_var || k[3] == g.0) {
+                            found = true;
+                            return Ok(false);
+                        }
+                    }
+                }
+                Chunk::Row(k) => {
+                    if graph.accepts(k[3]) && (!graph_var || k[3] == g.0) {
+                        found = true;
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+
+    fn metric_id(&self, ctx: &Ctx, prop: MetricProperty, g: &Geom) -> Option<Id> {
+        if u64::from(g.vertices) > self.op_vertices {
+            return None;
+        }
+        let val = super::ops::measure::metric_property(prop, g, self.cfg.distance).ok()?;
+        if !val.is_finite() {
+            return None;
+        }
+        Some(ctx.intern_value(&crate::sparql::value::Value::Double(val.into())))
+    }
+
     fn enter_derived(&mut self, ctx: &Ctx) -> Result<()> {
+        if let RewriteOp::Metric(prop) = self.spec.op {
+            let obj_filter = match &self.spec.object {
+                RelateEnd::Var(_) => None,
+                RelateEnd::Node(id) | RelateEnd::Geometry(id, _) => Some(*id),
+                RelateEnd::Absent => {
+                    self.stage = RelateStage::Done;
+                    return Ok(());
+                }
+            };
+            let subj = self.spec.subject.clone();
+            match subj {
+                RelateEnd::Var(_) => {
+                    if self.preds.is_empty() {
+                        self.stage = RelateStage::Done;
+                    } else {
+                        self.stage = RelateStage::MetricScan {
+                            prop,
+                            obj_filter,
+                            pred_idx: 0,
+                            scan: None,
+                        };
+                    }
+                }
+                RelateEnd::Node(sid) => {
+                    if !self.preds.is_empty() {
+                        let lits = self.const_lits(ctx, &RelateEnd::Node(sid), 0)?;
+                        let extra = const_lit_bytes(&lits);
+                        for cl in &lits {
+                            let Some(geom) = self.geom_charged(ctx, cl.lit, extra)? else {
+                                continue;
+                            };
+                            self.st.refined += 1;
+                            let Some(val_id) = self.metric_id(ctx, prop, &geom) else {
+                                continue;
+                            };
+                            if obj_filter.is_some_and(|o| o != val_id) {
+                                continue;
+                            }
+                            let g = cl.g.unwrap_or(Id::UNDEF);
+                            if !self.has_asserted_metric(ctx, sid, g)? {
+                                self.st.matched += 1;
+                                self.record_emit_charged(ctx, sid, val_id, g, extra)?;
+                            }
+                        }
+                    }
+                    self.stage = RelateStage::Done;
+                }
+                RelateEnd::Geometry(sid, geom) => {
+                    if self.spec.graph_var.is_none() {
+                        self.st.refined += 1;
+                        if let Some(val_id) = self.metric_id(ctx, prop, &geom)
+                            && obj_filter.is_none_or(|o| o == val_id)
+                            && !self.has_asserted_metric(ctx, sid, Id::UNDEF)?
+                        {
+                            self.st.matched += 1;
+                            self.record_emit_charged(ctx, sid, val_id, Id::UNDEF, 0)?;
+                        }
+                    }
+                    self.stage = RelateStage::Done;
+                }
+                RelateEnd::Absent => {
+                    self.stage = RelateStage::Done;
+                }
+            }
+            return Ok(());
+        }
         if self.preds.is_empty() {
             self.stage = RelateStage::Done;
             return Ok(());
@@ -1919,7 +2056,7 @@ impl SpatialRelateReader {
                     }
                 }
                 let items_bytes = items.capacity() as u64 * size_of::<RelateItem>() as u64;
-                let (boxed_idx, unboxed_idx, tree, phase) = if self.spec.rel.index_usable() {
+                let (boxed_idx, unboxed_idx, tree, phase) = if self.rel().index_usable() {
                     let n_boxed = items.iter().filter(|it| it.bbox.is_some()).count();
                     let n_unboxed = items
                         .iter()
@@ -2075,7 +2212,7 @@ impl SpatialRelateReader {
             let Some(gx) = self.geom_charged(ctx, x.lit, extra)? else {
                 continue;
             };
-            let mut tester = ConstTest::new(gx, self.spec.rel, true, self.op_vertices);
+            let mut tester = ConstTest::new(gx, self.rel(), true, self.op_vertices);
             for (i, y) in right.iter().enumerate() {
                 if i.is_multiple_of(CHECK_EVERY) {
                     ctx.check()?;
@@ -2241,13 +2378,31 @@ impl SpatialRelateReader {
                         self.stage = RelateStage::EnterDerived;
                     }
                     let raw_bytes = raw.capacity() as u64 * size_of::<[u64; 4]>() as u64;
+                    let is_metric = self.spec.op.metric().is_some();
+                    let graph_var = self.spec.graph_var.is_some();
                     for k in raw {
                         let q = perm.to_quad(&k);
-                        if self.spec.graph.accepts(q[3].0)
-                            && o_filter.is_none_or(|o| o == q[2])
-                            && self.record_emit_charged(ctx, q[0], q[2], q[3], raw_bytes)?
-                        {
-                            self.asserted_count += 1;
+                        if self.spec.graph.accepts(q[3].0) && o_filter.is_none_or(|o| o == q[2]) {
+                            if is_metric {
+                                let key_g = if graph_var { q[3] } else { Id::UNDEF };
+                                if !self.asserted_subjects.contains(&(q[0], key_g)) {
+                                    let add = hash_growth::<(Id, Id)>(
+                                        self.asserted_subjects.capacity(),
+                                        self.asserted_subjects.len(),
+                                    );
+                                    if add > 0 {
+                                        self.charge.resize(
+                                            self.base_retained_bytes()
+                                                .saturating_add(raw_bytes)
+                                                .saturating_add(add),
+                                        )?;
+                                    }
+                                    self.asserted_subjects.insert((q[0], key_g));
+                                }
+                            }
+                            if self.record_emit_charged(ctx, q[0], q[2], q[3], raw_bytes)? {
+                                self.asserted_count += 1;
+                            }
                         }
                     }
                     self.update_charge()?;
@@ -2300,8 +2455,78 @@ impl SpatialRelateReader {
                     self.step_both_var(ctx, cap)?;
                     self.update_charge()?;
                 }
+                RelateStage::MetricScan { .. } => {
+                    self.step_metric_scan(ctx, cap)?;
+                    self.update_charge()?;
+                }
             }
         }
+    }
+
+    fn step_metric_scan(&mut self, ctx: &Ctx, cap: usize) -> Result<()> {
+        let RelateStage::MetricScan {
+            prop,
+            obj_filter,
+            mut pred_idx,
+            mut scan,
+        } = std::mem::replace(&mut self.stage, RelateStage::Done)
+        else {
+            unreachable!()
+        };
+        while pred_idx < self.preds.len() {
+            let p = self.preds[pred_idx];
+            let cur = scan.get_or_insert_with(|| PrefixScan::new(Perm::Pso, &[p.0]));
+            let mut raw = Vec::new();
+            let base = self.base_retained_bytes();
+            let charge = &mut self.charge;
+            let ended = cur.next_chunk(ctx, &mut raw, cap.clamp(64, 1024), &mut |raw_bytes| {
+                charge.resize(base.saturating_add(raw_bytes))
+            })?;
+            let raw_bytes = raw.capacity() as u64 * size_of::<[u64; 4]>() as u64;
+            for k in raw {
+                let g = Id(k[3]);
+                if !self.ser_graph(ctx, g.0)? {
+                    continue;
+                }
+                let s = Id(k[1]);
+                let o = Id(k[2]);
+                let Some(geom) = self.geom_charged(ctx, o, raw_bytes)? else {
+                    continue;
+                };
+                self.st.refined += 1;
+                let Some(val_id) = self.metric_id(ctx, prop, &geom) else {
+                    continue;
+                };
+                if obj_filter.is_some_and(|of| of != val_id) {
+                    continue;
+                }
+                let _ = self.ensure_features(ctx, s, g, raw_bytes)?;
+                let mut objs = vec![s];
+                if let Some(fs) = self.features.get(&(s, g)) {
+                    objs.extend_from_slice(fs);
+                }
+                for so in objs {
+                    if !self.has_asserted_metric(ctx, so, g)? {
+                        self.st.matched += 1;
+                        self.record_emit_charged(ctx, so, val_id, g, raw_bytes)?;
+                    }
+                }
+            }
+            if ended {
+                scan = None;
+                pred_idx += 1;
+            }
+            if self.pending_out.len() >= cap {
+                self.stage = RelateStage::MetricScan {
+                    prop,
+                    obj_filter,
+                    pred_idx,
+                    scan,
+                };
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     fn step_one_const(&mut self, ctx: &Ctx, cap: usize) -> Result<()> {
@@ -2568,7 +2793,7 @@ impl SpatialRelateReader {
                         let graphs = &lits[start..q_at];
                         let mut tester = ConstTest::new(
                             q_geom.clone(),
-                            self.spec.rel,
+                            self.rel(),
                             subject_const,
                             self.op_vertices,
                         );
@@ -2670,7 +2895,7 @@ impl SpatialRelateReader {
                 let Some(q_geom) = self.geom_charged(ctx, q, stage_bytes)? else {
                     continue;
                 };
-                let window = q_geom.bbox84().filter(|_| self.spec.rel.index_usable());
+                let window = q_geom.bbox84().filter(|_| self.rel().index_usable());
                 cand = match window {
                     Some(w) if search::indexed(&ctx.snap, &self.preds).is_some() => {
                         let base_now = self
@@ -2690,7 +2915,7 @@ impl SpatialRelateReader {
                             &mut |b| charge.resize(base_now.saturating_add(b)),
                         )?))
                     }
-                    None if self.spec.rel.index_usable() && q_geom.empty => OneConstCand::Done,
+                    None if self.rel().index_usable() && q_geom.empty => OneConstCand::Done,
                     w => {
                         if search::indexed(&ctx.snap, &self.preds).is_none() {
                             self.st.fallback = true;
@@ -2744,7 +2969,7 @@ impl SpatialRelateReader {
         else {
             unreachable!()
         };
-        let rel = self.spec.rel;
+        let rel = self.rel();
         let opv = self.op_vertices;
         let fixed_stage_bytes = (items.capacity() as u64 * size_of::<RelateItem>() as u64)
             .saturating_add(
@@ -3166,45 +3391,45 @@ impl ExactTest {
         u64::from(a.vertices) + u64::from(b.vertices) <= self.op_vertices
     }
 
-    fn holds(&self, a: &Geom, b: &Geom) -> bool {
+    fn holds(&self, a: &Geom, b: &Geom) -> (bool, bool) {
         if !self.sized(a, b) {
-            return false;
+            return (false, true);
         }
         match &self.test {
-            JoinTest::Relation(r) => relate::relation(a, b, *r),
-            JoinTest::Relate(p) => relate::relate(a, b, p),
-            JoinTest::Within { metres, inclusive } => {
-                return distance::distance_m(a, b, self.model)
-                    .is_ok_and(|d| d < *metres || *inclusive && d == *metres);
-            }
+            JoinTest::Relation(r) => relate::relation_tracked(a, b, *r).unwrap_or((false, false)),
+            JoinTest::Relate(p) => (relate::relate(a, b, p).unwrap_or(false), false),
+            JoinTest::Within { metres, inclusive } => (
+                distance::distance_m(a, b, self.model)
+                    .is_ok_and(|d| d < *metres || *inclusive && d == *metres),
+                false,
+            ),
         }
-        .unwrap_or(false)
     }
 
-    fn holds_left(&self, a: &Prepared, b: &Geom) -> bool {
+    fn holds_left(&self, a: &Prepared, b: &Geom) -> (bool, bool) {
         if !self.sized(a.geom(), b) {
-            return false;
+            return (false, true);
         }
         match &self.test {
-            JoinTest::Relation(r) => a.relation(b, *r).unwrap_or(false),
-            JoinTest::Relate(p) => a.relate(b, p).unwrap_or(false),
+            JoinTest::Relation(r) => a.relation_tracked(b, *r).unwrap_or((false, false)),
+            JoinTest::Relate(p) => a.relate_tracked(b, p).unwrap_or((false, false)),
             JoinTest::Within { .. } => self.holds(a.geom(), b),
         }
     }
 
-    fn holds_right(&self, a: &Geom, b: &Prepared) -> bool {
+    fn holds_right(&self, a: &Geom, b: &Prepared) -> (bool, bool) {
         if !self.sized(a, b.geom()) {
-            return false;
+            return (false, true);
         }
         if !same_frame(a, b.geom()) {
             return self.holds(a, b.geom());
         }
         match (&self.test, &self.transposed) {
             (JoinTest::Relation(r), _) => match r.converse() {
-                Some(c) => b.relation(a, c).unwrap_or(false),
+                Some(c) => b.relation_tracked(a, c).unwrap_or((false, false)),
                 None => self.holds(a, b.geom()),
             },
-            (JoinTest::Relate(_), Some(tp)) => b.relate(a, tp).unwrap_or(false),
+            (JoinTest::Relate(_), Some(tp)) => b.relate_tracked(a, tp).unwrap_or((false, false)),
             _ => self.holds(a, b.geom()),
         }
     }
@@ -3979,6 +4204,7 @@ impl SpatialJoinEngine {
         let mut c = Counters::new();
         c.insert("candidates".into(), self.st.candidates.into());
         c.insert("refined".into(), self.st.refined.into());
+        c.insert("approxSkipped".into(), self.st.approx_skipped.into());
         c.insert("matched".into(), self.st.matched.into());
         c.insert("pairs".into(), self.npairs.into());
         c.insert("treeNodesVisited".into(), self.st.nodes.into());
@@ -4192,12 +4418,13 @@ impl SpatialJoinEngine {
                         if sink.exact.prepares() && tested == PREPARE_OVER + 1 && prep.is_none() {
                             prep = Some(Prepared::new(probe.probe_geom.clone()));
                         }
-                        let ok = match (&prep, probe.probe_is_left) {
+                        let (ok, skipped) = match (&prep, probe.probe_is_left) {
                             (Some(p), true) => sink.exact.holds_left(p, &other.geom),
                             (Some(p), false) => sink.exact.holds_right(&other.geom, p),
                             (None, true) => sink.exact.holds(&probe.probe_geom, &other.geom),
                             (None, false) => sink.exact.holds(&other.geom, &probe.probe_geom),
                         };
+                        sink.st.approx_skipped += u64::from(skipped);
                         if ok {
                             *sink.npairs += 1;
                             matched_bi = Some(bi);
@@ -4253,11 +4480,14 @@ impl SpatialJoinEngine {
                         }));
                     }
                     sink.st.refined += 1;
-                    let ok = if probe.probe_is_left {
+                    let (ok, skipped) = if probe.probe_is_left {
                         sink.exact.holds(&probe.probe_geom, &other.geom)
                     } else {
                         sink.exact.holds(&other.geom, &probe.probe_geom)
                     };
+                    if skipped {
+                        sink.st.approx_skipped += 1;
+                    }
                     if ok {
                         *sink.npairs += 1;
                         matched_bi = Some(bi);
@@ -4397,12 +4627,16 @@ impl SpatialJoinEngine {
                         sink.charge.resize(projected)?;
                     }
                     let pass = match noted(sink.ctx, h.entry.geom(&sink.ctx.snap)) {
-                        Ok(geom) => match (&prep, outer_is_left) {
-                            (Some(p), true) => sink.exact.holds_left(p, &geom),
-                            (Some(p), false) => sink.exact.holds_right(&geom, p),
-                            (None, true) => sink.exact.holds(&it.geom, &geom),
-                            (None, false) => sink.exact.holds(&geom, &it.geom),
-                        },
+                        Ok(geom) => {
+                            let (ok, skipped) = match (&prep, outer_is_left) {
+                                (Some(p), true) => sink.exact.holds_left(p, &geom),
+                                (Some(p), false) => sink.exact.holds_right(&geom, p),
+                                (None, true) => sink.exact.holds(&it.geom, &geom),
+                                (None, false) => sink.exact.holds(&geom, &it.geom),
+                            };
+                            sink.st.approx_skipped += u64::from(skipped);
+                            ok
+                        }
                         Err(_) => false,
                     };
                     active.lit_pass.insert(h.o, pass);
@@ -5056,7 +5290,7 @@ mod tests {
         let store = Store::in_memory(StoreOptions::default());
         let ctx = Arc::new(Ctx::new(store.snapshot()));
         let spec = SpatialRelateSpec {
-            rel: Relation::SfIntersects,
+            op: RewriteOp::Relation(Relation::SfIntersects),
             subject: RelateEnd::Var(0),
             object: RelateEnd::Var(1),
             property: None,
@@ -5134,7 +5368,7 @@ mod tests {
         )
         .into();
         let make_spec = |q_lit: Id, q_geom: GeomRef| SpatialRelateSpec {
-            rel: Relation::SfIntersects,
+            op: RewriteOp::Relation(Relation::SfIntersects),
             subject: RelateEnd::Geometry(q_lit, q_geom),
             object: RelateEnd::Var(0),
             property: None,
@@ -5347,7 +5581,7 @@ mod tests {
         ctx.mem_limit = warm_bytes + 64 * 1024;
         let ctx = Arc::new(ctx);
         let spec = SpatialRelateSpec {
-            rel: Relation::SfIntersects,
+            op: RewriteOp::Relation(Relation::SfIntersects),
             subject: RelateEnd::Geometry(q_lit, q_geom),
             object: RelateEnd::Var(0),
             property: None,
