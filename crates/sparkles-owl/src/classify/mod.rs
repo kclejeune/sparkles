@@ -2364,6 +2364,12 @@ pub struct Saturation {
     /// the normalized axioms of the last OWL 2 EL run, which a kept run patches with
     /// the normalization of its edit (roadmap item 1254)
     retained_norm: Option<retained_norm::RetainedNorm>,
+    /// the retained compact taxonomy of a kept run, which subsequent edits patch
+    /// incrementally on affected equivalence classes and direct children
+    retained_taxonomy: Option<taxonomy::RetainedTaxonomy>,
+    /// the retained mutable locality index and coverage state for incremental edits
+    /// when a run leaves axioms out
+    retained_coverage: Option<crate::transform::RetainedCoverage>,
     /// the index of the last OWL 2 EL run, which a kept run whose edit the normalized
     /// axioms patch hands its build to patch in place (roadmap item 1365)
     patch_ix: Option<Index>,
@@ -5539,6 +5545,8 @@ impl Saturation {
             #[cfg(test)]
             split_ineligible: false,
             retained_norm: None,
+            retained_taxonomy: None,
+            retained_coverage: None,
             patch_ix: None,
             patch_changed: None,
             patch_back: None,
@@ -5552,6 +5560,8 @@ impl Saturation {
     /// split abort) so `describe(&C)` returns `None`.
     fn invalidate_for_error(&mut self) {
         self.dirty = true;
+        self.retained_taxonomy = None;
+        self.retained_coverage = None;
         #[cfg(test)]
         {
             self.split_answer = None;
@@ -5624,6 +5634,9 @@ impl Saturation {
         reused_credit: usize,
         limits: &Limits,
     ) -> Result<AdmittedClassification, Error> {
+        if changes.is_none() || limits.cover_later {
+            self.retained_coverage = None;
+        }
         let result = self.run_with(axioms, changes, held_bytes, reused_credit, limits, true);
         let partial = self.partial.take();
         let (consistent, taxonomy, stats) = result?;
@@ -5633,12 +5646,349 @@ impl Saturation {
             return Err(Error::Incomplete(self.excluded.clone()));
         }
         let mut admitted = AdmittedClassification::new(out, limits.clone(), self.last_paid);
+        let prev_cov = self.retained_coverage.take();
+        let prev_cov_bytes = prev_cov.as_ref().map_or(0, |c| c.bytes());
         // Coverage describes the selected taxonomy. Its memory refusal propagates
         // directly to the caller after any retries and tier fallbacks have completed.
         if !limits.cover_later && !self.excluded.is_empty() {
-            admitted.cover(axioms, &self.excluded, None)?;
+            self.cover_incremental(
+                &mut admitted,
+                axioms,
+                changes,
+                prev_cov,
+                prev_cov_bytes,
+                limits,
+            )?;
+        } else if prev_cov_bytes > 0 {
+            drop(prev_cov);
+            admitted.classification.stats.memory = admitted
+                .classification
+                .stats
+                .memory
+                .saturating_sub(prev_cov_bytes);
         }
         Ok(admitted)
+    }
+
+    /// Runs immediate coverage for [`Self::classify_with`], incrementally patching
+    /// `prev_cov` when available and building a retained coverage cache on eligible
+    /// runs, falling back cleanly to [`AdmittedClassification::cover`] when needed.
+    fn cover_incremental(
+        &mut self,
+        admitted: &mut AdmittedClassification,
+        axioms: &[&AxiomKind],
+        changes: Option<Changes<'_>>,
+        prev_cov: Option<crate::transform::RetainedCoverage>,
+        prev_cov_bytes: usize,
+        limits: &Limits,
+    ) -> Result<(), Error> {
+        let drop_prev = |admitted: &mut AdmittedClassification| {
+            if prev_cov_bytes > 0 {
+                admitted.classification.stats.memory = admitted
+                    .classification
+                    .stats
+                    .memory
+                    .saturating_sub(prev_cov_bytes);
+            }
+        };
+        if admitted.classification.consistency == Consistency::Inconsistent {
+            drop(prev_cov);
+            drop_prev(admitted);
+            admitted.classification.complete = false;
+            return Ok(());
+        }
+        if admitted.classification.consistency == Consistency::Unknown
+            || !admitted.classification.complete_for_taken
+            || !limits.coverage
+            || limits.coverage_work.is_some()
+        {
+            drop(prev_cov);
+            drop_prev(admitted);
+            admitted.cover(axioms, &self.excluded, None)?;
+            return Ok(());
+        }
+        #[cfg(test)]
+        let retain_off = retained_norm::OFF.with(|c| c.get());
+        #[cfg(not(test))]
+        let retain_off = false;
+        if prev_cov.is_none() && (changes.is_none() || retain_off) {
+            admitted.cover(axioms, &self.excluded, None)?;
+            return Ok(());
+        }
+
+        let start = Instant::now();
+        let budget = COVERAGE_WORK_PER_AXIOM
+            .saturating_mul(axioms.len())
+            .max(COVERAGE_WORK_MIN);
+        let stop = || poll(limits).is_err();
+        let held = admitted.classification.stats.memory;
+        let paid = std::cell::Cell::new(admitted.admission.paid_memory);
+        let refused = std::cell::Cell::new(None);
+        let admit = |scratch: usize| {
+            let used = held.saturating_add(scratch);
+            let charge = limits
+                .charge
+                .as_deref()
+                .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+            let mut p = paid.get();
+            if cover_memory(used, limits.max_memory, charge, &mut p) {
+                paid.set(p);
+                true
+            } else {
+                refused.set(Some(used));
+                false
+            }
+        };
+        let meter = crate::transform::Meter::new(Some(&admit as &dyn Fn(usize) -> bool));
+        let mark = meter.mark();
+
+        match (prev_cov, changes) {
+            (Some(mut cov), Some(c)) => {
+                let res = (|| {
+                    if stop() {
+                        return Err(crate::transform::Stopped::Caller);
+                    }
+                    let left = metered_refs(&meter, self.excluded.iter().map(|e| &e.axiom))?;
+                    let classes = by_depth(&admitted.classification.taxonomy, &meter)?;
+                    cov.patch_and_cover(
+                        c.added, c.removed, &left, true, classes, budget, &stop, &meter,
+                    )
+                })();
+                meter.settle(
+                    mark,
+                    0,
+                    res.as_ref().ok().and_then(|o| o.as_ref()).map_or(0, |c| {
+                        c.incomplete
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<&Class>())
+                    }),
+                );
+                admitted.classification.stats.coverage = start.elapsed();
+                admitted.classification.stats.coverage_memory = meter.peak();
+                admitted.admission.paid_memory = paid.get();
+                admitted.classification.stats.peak_memory = admitted
+                    .classification
+                    .stats
+                    .peak_memory
+                    .max(held.saturating_add(meter.peak()));
+                match res {
+                    Ok(Some(refs)) => {
+                        #[cfg(test)]
+                        retained_norm::COVERAGE_PATCHES.with(|x| x.set(x.get() + 1));
+                        let new_cov_bytes = cov.bytes();
+                        let updated_mem = admitted
+                            .classification
+                            .stats
+                            .memory
+                            .saturating_sub(prev_cov_bytes)
+                            .saturating_add(new_cov_bytes);
+                        let charge = limits
+                            .charge
+                            .as_deref()
+                            .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+                        let keep_cov = cover_memory(
+                            updated_mem,
+                            limits.max_memory,
+                            charge,
+                            &mut admitted.admission.paid_memory,
+                        );
+                        if keep_cov {
+                            admitted.classification.stats.memory = updated_mem;
+                            admitted.classification.stats.peak_memory =
+                                admitted.classification.stats.peak_memory.max(updated_mem);
+                            self.retained_coverage = Some(cov);
+                        } else {
+                            drop(cov);
+                            admitted.classification.stats.memory = admitted
+                                .classification
+                                .stats
+                                .memory
+                                .saturating_sub(prev_cov_bytes);
+                        }
+                        let consistency_known = refs.consistency_known;
+                        let over_budget = refs.over_budget;
+                        if !refs.incomplete.is_empty() {
+                            let merged = admit_and_merge_incomplete(
+                                &mut admitted.classification.incomplete,
+                                &admitted.classification.taxonomy,
+                                &mut admitted.classification.stats,
+                                limits,
+                                Some(&mut admitted.admission),
+                                refs.incomplete,
+                            );
+                            match merged {
+                                Ok(()) => {}
+                                Err(Error::Memory { .. }) if self.retained_coverage.is_some() => {
+                                    // Shed optional retained coverage cache and retry fresh.
+                                    if let Some(shed) = self.retained_coverage.take() {
+                                        admitted.classification.stats.memory = admitted
+                                            .classification
+                                            .stats
+                                            .memory
+                                            .saturating_sub(shed.bytes());
+                                    }
+                                    admitted.cover(axioms, &self.excluded, None)?;
+                                    return Ok(());
+                                }
+                                Err(Error::Memory { .. }) if limits.partial => {
+                                    admitted.classification.stopped_pass_admitted(
+                                        limits,
+                                        Some(&mut admitted.admission),
+                                    )?;
+                                    return Ok(());
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        admitted.classification.complete = false;
+                        if !consistency_known {
+                            admitted.classification.consistency = Consistency::Unknown;
+                        }
+                        admitted.classification.stats.coverage_over = over_budget;
+                        Ok(())
+                    }
+                    Ok(None) | Err(crate::transform::Stopped::Memory) => {
+                        drop(cov);
+                        drop_prev(admitted);
+                        admitted.cover(axioms, &self.excluded, None)?;
+                        Ok(())
+                    }
+                    Err(crate::transform::Stopped::Caller) => {
+                        drop(cov);
+                        drop_prev(admitted);
+                        admitted
+                            .classification
+                            .stopped_pass_admitted(limits, Some(&mut admitted.admission))?;
+                        Ok(())
+                    }
+                }
+            }
+            (prev, _) => {
+                drop(prev);
+                drop_prev(admitted);
+                let held = admitted.classification.stats.memory;
+                let paid = std::cell::Cell::new(admitted.admission.paid_memory);
+                let refused = std::cell::Cell::new(None);
+                let admit = |scratch: usize| {
+                    let used = held.saturating_add(scratch);
+                    let charge = limits
+                        .charge
+                        .as_deref()
+                        .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+                    let mut p = paid.get();
+                    if cover_memory(used, limits.max_memory, charge, &mut p) {
+                        paid.set(p);
+                        true
+                    } else {
+                        refused.set(Some(used));
+                        false
+                    }
+                };
+                let meter = crate::transform::Meter::new(Some(&admit as &dyn Fn(usize) -> bool));
+                let mark = meter.mark();
+                let res = (|| {
+                    if stop() {
+                        return Err(crate::transform::Stopped::Caller);
+                    }
+                    let left = metered_refs(&meter, self.excluded.iter().map(|e| &e.axiom))?;
+                    let classes = by_depth(&admitted.classification.taxonomy, &meter)?;
+                    crate::transform::RetainedCoverage::build_and_cover(
+                        axioms, &left, true, classes, budget, &stop, &meter,
+                    )
+                })();
+                meter.settle(
+                    mark,
+                    0,
+                    res.as_ref().map_or(0, |(_, c)| {
+                        c.incomplete
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<&Class>())
+                    }),
+                );
+                admitted.classification.stats.coverage = start.elapsed();
+                admitted.classification.stats.coverage_memory = meter.peak();
+                admitted.admission.paid_memory = paid.get();
+                admitted.classification.stats.peak_memory = admitted
+                    .classification
+                    .stats
+                    .peak_memory
+                    .max(held.saturating_add(meter.peak()));
+                match res {
+                    Ok((maybe_cov, refs)) => {
+                        #[cfg(test)]
+                        retained_norm::COVERAGE_BUILDS.with(|x| x.set(x.get() + 1));
+                        let consistency_known = refs.consistency_known;
+                        let over_budget = refs.over_budget;
+                        if !refs.incomplete.is_empty() {
+                            let merged = admit_and_merge_incomplete(
+                                &mut admitted.classification.incomplete,
+                                &admitted.classification.taxonomy,
+                                &mut admitted.classification.stats,
+                                limits,
+                                Some(&mut admitted.admission),
+                                refs.incomplete,
+                            );
+                            match merged {
+                                Ok(()) => {}
+                                Err(Error::Memory { .. }) if limits.partial => {
+                                    drop(maybe_cov);
+                                    admitted.classification.stopped_pass_admitted(
+                                        limits,
+                                        Some(&mut admitted.admission),
+                                    )?;
+                                    return Ok(());
+                                }
+                                Err(e) => {
+                                    drop(maybe_cov);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        admitted.classification.complete = false;
+                        if !consistency_known {
+                            admitted.classification.consistency = Consistency::Unknown;
+                        }
+                        admitted.classification.stats.coverage_over = over_budget;
+                        if let Some(cov) = maybe_cov {
+                            let cov_bytes = cov.bytes();
+                            let with_cov = admitted
+                                .classification
+                                .stats
+                                .memory
+                                .saturating_add(cov_bytes);
+                            let charge = limits
+                                .charge
+                                .as_deref()
+                                .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+                            if cover_memory(
+                                with_cov,
+                                limits.max_memory,
+                                charge,
+                                &mut admitted.admission.paid_memory,
+                            ) {
+                                admitted.classification.stats.memory = with_cov;
+                                admitted.classification.stats.peak_memory =
+                                    admitted.classification.stats.peak_memory.max(with_cov);
+                                self.retained_coverage = Some(cov);
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(crate::transform::Stopped::Caller) => {
+                        admitted
+                            .classification
+                            .stopped_pass_admitted(limits, Some(&mut admitted.admission))?;
+                        Ok(())
+                    }
+                    Err(crate::transform::Stopped::Memory) => {
+                        // Fall back cleanly to plain `admitted.cover`, which has lower
+                        // memory overhead (no retained `Arc<AxiomKind>` table).
+                        admitted.cover(axioms, &self.excluded, None)?;
+                        Ok(())
+                    }
+                }
+            }
+        }
     }
 
     /// Saturates `axioms` as [`classify`](Saturation::classify) does, but builds no
@@ -5663,6 +6013,7 @@ impl Saturation {
         limits: &Limits,
         reused_credit: usize,
     ) -> Result<Saturated, Error> {
+        self.retained_coverage = None;
         let res = self
             .run_with(axioms, changes, 0, reused_credit, limits, false)
             .map(|(consistent, _, stats)| Saturated { consistent, stats });
@@ -10069,6 +10420,8 @@ impl Saturation {
             self.leaf_individuals = Vec::new();
         }
         self.retained_norm = None;
+        self.retained_taxonomy = None;
+        self.retained_coverage = None;
         self.patch_ix = None;
         self.patch_changed = None;
         self.patch_back = None;
@@ -10102,12 +10455,24 @@ impl Saturation {
     /// its size before the edit. A caller whose axioms may repeat has `axioms` checked
     /// for an axiom held twice first, which the counts would hold once, and such a list
     /// normalizes every axiom.
-    #[allow(clippy::type_complexity)]
+    #[cfg(test)]
     fn patch_norm(
+        &mut self,
+        r: retained_norm::RetainedNorm,
+        axioms: &[&AxiomKind],
+        c: Changes<'_>,
+        limits: &Limits,
+    ) -> Result<Option<PatchedNorm>, Error> {
+        self.patch_norm_with(r, axioms, c, false, limits)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn patch_norm_with(
         &mut self,
         mut r: retained_norm::RetainedNorm,
         axioms: &[&AxiomKind],
         c: Changes<'_>,
+        light_flatten: bool,
         limits: &Limits,
     ) -> Result<Option<PatchedNorm>, Error> {
         let budget = self.interner.ranges.budget.clone();
@@ -10252,15 +10617,24 @@ impl Saturation {
             .transpose()?;
         // the normalized axioms that the patch gives count as a normalization's do
         if let Some(b) = &budget {
+            let flat = if light_flatten {
+                r.light_flat_bytes()
+            } else {
+                r.flat_bytes()
+            };
             let live = self
                 .interner
                 .bytes()
-                .checked_add(r.flat_bytes())
+                .checked_add(flat)
                 .ok_or_else(overflow)?;
             b.refresh_base(live)?;
         }
         self.interner.clear_met();
-        let ax = r.flatten(&mut self.interner, limits)?;
+        let ax = if light_flatten {
+            r.flatten_light(&mut self.interner, limits)?
+        } else {
+            r.flatten(&mut self.interner, limits)?
+        };
         Ok(Some(PatchedNorm {
             state: r,
             ax,
@@ -10684,11 +11058,11 @@ impl Saturation {
         // 1254). A run that the patch does not cover normalizes every axiom, as does a
         // patch that finds the kept state out of step with the edit.
         let mut patched = None;
+        let mut light_flatten = false;
         if let (Some(r), Some(d)) = (retained, delta)
             && d.patch
             && !superseded
             && self.interner.dt_run.is_none()
-            && outside.is_empty()
             && reduction.is_none()
             && !self.hide_internal
             && r.filtered == self.source_len.is_some()
@@ -10699,8 +11073,10 @@ impl Saturation {
                 .chain(d.changes.removed)
                 .all(|k| patchable(k))
         {
-            patched = self.patch_norm(r, axioms, d.changes, limits)?;
+            light_flatten = (outside.is_empty() || limits.el_only) && old_ix.is_some();
+            patched = self.patch_norm_with(r, axioms, d.changes, light_flatten, limits)?;
             if patched.is_none() {
+                light_flatten = false;
                 // the edit's normalization met classes that a run over every axiom
                 // may not meet
                 self.interner.clear_met();
@@ -11677,16 +12053,14 @@ impl Saturation {
         let dt_free = self.interner.dt_run.is_none();
         // only a kept run keeps the state, since a kept run that the state's bytes
         // push past its memory budget starts again as a fresh run, which keeps none
+        let el_only_kept = taken.is_empty() && ax.horn.is_none() && ax.dl.is_none();
         let retainable = delta.is_some_and(|d| {
             d.patch && (!d.changes.added.is_empty() || !d.changes.removed.is_empty())
         }) && dt_free
             && !superseded
             && partial.is_empty()
-            && candidates.is_empty()
+            && el_only_kept
             && chain_ranges.is_empty()
-            && ax.horn.is_none()
-            && ax.dl.is_none()
-            && outside.is_empty()
             && reduction.is_none()
             && !self.hide_internal;
         // A patched run patches the last run's index in place with the edit, and a run
@@ -11695,7 +12069,7 @@ impl Saturation {
         // index as any run does. A cancellation or deadline during preflight propagates
         // without entering the patch.
         let can_patch = match (&patched, &old_ix) {
-            (Some(p), Some(old)) => {
+            (Some(p), Some(old)) if el_only_kept => {
                 old.patch_covers(&self.interner, &|| poll(limits))?
                     && old.patch_admits(
                         &p.gone.subs,
@@ -11796,6 +12170,17 @@ impl Saturation {
                     Err(index::Miss::Halt(e)) => return Err(e),
                     Err(_) => {
                         drop(old);
+                        if light_flatten {
+                            if let Some(b) = &self.interner.ranges.budget {
+                                let live = self
+                                    .interner
+                                    .bytes()
+                                    .saturating_add(ax.bytes())
+                                    .saturating_add(p.state.subs_flat_bytes());
+                                b.refresh_base(live)?;
+                            }
+                            p.state.flatten_subs(&mut ax.subs, limits)?;
+                        }
                         Index::build_counted(
                             &ax,
                             &mut self.interner,
@@ -11807,7 +12192,7 @@ impl Saturation {
                     }
                 }
             }
-            (_, back) => {
+            (patched_ref, back) => {
                 // a run that reads the changed expressions from the patch compares the
                 // untouched last index with the new one instead (roadmap item 1365),
                 // and the build counts it as held
@@ -11820,6 +12205,17 @@ impl Saturation {
                 } else {
                     drop(back);
                 }
+                if light_flatten && let Some(p) = patched_ref {
+                    if let Some(b) = &self.interner.ranges.budget {
+                        let live = self
+                            .interner
+                            .bytes()
+                            .saturating_add(ax.bytes())
+                            .saturating_add(p.state.subs_flat_bytes());
+                        b.refresh_base(live)?;
+                    }
+                    p.state.flatten_subs(&mut ax.subs, limits)?;
+                }
                 // tests that turn the kept state off keep no counts either
                 #[cfg(test)]
                 let retainable = retainable && !retained_norm::OFF.with(|c| c.get());
@@ -11828,7 +12224,7 @@ impl Saturation {
                     &mut self.interner,
                     limits.max_memory,
                     &stop,
-                    retainable || patched.is_some(),
+                    retainable || (patched_ref.is_some() && el_only_kept),
                 )
                 .map_err(halt)?
             }
@@ -11842,7 +12238,9 @@ impl Saturation {
         // the growth of a patched state stays reserved on the build's budget to the end
         // of the build, after which the run counts the state where it is kept
         let mut _grown = None;
-        if let Some(p) = patched {
+        if let Some(p) = patched
+            && el_only_kept
+        {
             self.retained_norm = Some(p.state);
             _grown = p.grown;
         } else {
@@ -12908,7 +13306,20 @@ impl Saturation {
                     !any
                 }
             };
+        if !with_taxonomy {
+            self.retained_taxonomy = None;
+            self.retained_coverage = None;
+        }
+        let mut prev_taxonomy = self
+            .retained_taxonomy
+            .take()
+            .filter(|_| !full && with_taxonomy && kept.is_some());
+        let mut prev_tax_bytes = prev_taxonomy.as_ref().map_or(0, |t| t.bytes());
+        let mut tax_dirty: Vec<Ex> = Vec::new();
         if !keep_el_state {
+            if prev_taxonomy.is_some() {
+                tax_dirty.extend(self.worlds.keys().copied());
+            }
             self.worlds = PhysHashMap::default();
             self.el_deps.clear();
         }
@@ -12926,6 +13337,8 @@ impl Saturation {
             self.last_roots = Vec::new();
             self.el_deps.clear();
             self.retained_norm = None;
+            self.retained_taxonomy = None;
+            self.retained_coverage = None;
         }
         // a run that keeps the contexts of a run with the Horn rules, Tier D, datatype
         // checker components, or data/individual/key/universal EL edits compares the two
@@ -12968,7 +13381,9 @@ impl Saturation {
             } else {
                 0
             }
-            + self.retained_norm.as_ref().map_or(0, |r| r.bytes());
+            + self.retained_norm.as_ref().map_or(0, |r| r.bytes())
+            + prev_tax_bytes
+            + self.retained_coverage.as_ref().map_or(0, |c| c.bytes());
         // from here on a stop on the memory budget may be the kept state's, which a run
         // that starts again does not hold, whatever the tier of the kept contexts
         self.reused = kept.is_some();
@@ -13462,7 +13877,13 @@ impl Saturation {
                 lists: 0,
             };
             budget.grow(0)?;
-            stats.cleared = self.invalidate(&scratch, &ix, renumbered, &mut budget)?;
+            stats.cleared = self.invalidate(
+                &scratch,
+                &ix,
+                renumbered,
+                &mut budget,
+                prev_taxonomy.is_some().then_some(&mut tax_dirty),
+            )?;
             #[cfg(test)]
             scratch_audit::premises(premises_bytes);
             normalized_peak = budget.peak;
@@ -13546,6 +13967,8 @@ impl Saturation {
                 + self.context_bytes()
                 + d_retained
                 + dl_run.as_ref().map_or(0, |d| d.bytes())
+                + prev_tax_bytes
+                + self.retained_coverage.as_ref().map_or(0, |c| c.bytes())
                 + if el_indiv_reuse {
                     self.worlds_bytes().saturating_add(self.el_deps.bytes())
                 } else {
@@ -13704,6 +14127,8 @@ impl Saturation {
                 + self.context_bytes()
                 + dynamic.as_ref().map_or(0, |d| d.retained_bytes())
                 + dl_run.as_ref().map_or(0, |d| d.bytes())
+                + prev_tax_bytes
+                + self.retained_coverage.as_ref().map_or(0, |c| c.bytes())
                 + if el_indiv_reuse {
                     self.worlds_bytes().saturating_add(self.el_deps.bytes())
                 } else {
@@ -13767,6 +14192,7 @@ impl Saturation {
                     limits,
                     live_base,
                     &mut normalized_peak,
+                    prev_taxonomy.is_some().then_some(&mut tax_dirty),
                 )? {
                     ElInvalidateOutcome::Restart => {
                         return Ok(ControlFlow::Break(LateRestart::Incompatible {
@@ -13790,7 +14216,7 @@ impl Saturation {
                     }
                 }
             } else {
-                stats.cleared = self.invalidate_changed(
+                stats.cleared = self.invalidate_changed_with(
                     changed,
                     &ix,
                     dynamic.as_ref(),
@@ -13801,6 +14227,7 @@ impl Saturation {
                     limits,
                     live_base,
                     &mut normalized_peak,
+                    prev_taxonomy.is_some().then_some(&mut tax_dirty),
                 )?;
             }
             drop(last_roots);
@@ -13855,6 +14282,8 @@ impl Saturation {
             + held_bytes
             + excluded_copy_bytes(&self.excluded)
             + self.chain_ranged_bytes()
+            + prev_tax_bytes
+            + self.retained_coverage.as_ref().map_or(0, |c| c.bytes())
             + rebuilt_ax_bytes
             + roots.capacity() * 4
             + self.context_bytes()
@@ -14253,6 +14682,11 @@ impl Saturation {
                     kept_el_aux_in_totals = 0;
                     self.worlds = PhysHashMap::default();
                     self.el_deps.clear();
+                    if prev_taxonomy.is_some() {
+                        prev_taxonomy = None;
+                        base = base.saturating_sub(prev_tax_bytes);
+                        prev_tax_bytes = 0;
+                    }
                 }
             }
         }
@@ -14273,6 +14707,34 @@ impl Saturation {
                 threads: limits.threads,
             };
             d.enable_adaptive(policy, enforce, diag_on, meta);
+        }
+        // Allocate a compact atomic modified-context bitset for incremental taxonomy
+        // patching when `prev_taxonomy` is active and `modified_atomics` is not already
+        // tracking modified contexts. If tight memory refuses this tiny scratch, shed
+        // `prev_taxonomy` cleanly and fall back to full `taxonomy::build`.
+        let mut tax_modified: Vec<std::sync::atomic::AtomicU64> = Vec::new();
+        let mut tax_modified_bytes = 0usize;
+        if prev_taxonomy.is_some() && modified_atomics.is_empty() {
+            let words = self.ctx.len().div_ceil(64);
+            let need = words.saturating_mul(std::mem::size_of::<std::sync::atomic::AtomicU64>());
+            let used = base.saturating_add(need);
+            if max_memory.is_none_or(|m| used <= m)
+                && (charge_fn.is_none()
+                    || cover_memory(used, max_memory, charge_fn, &mut paid_after_pre))
+            {
+                let mut v = Vec::with_capacity(words);
+                for _ in 0..words {
+                    v.push(std::sync::atomic::AtomicU64::new(0));
+                }
+                tax_modified = v;
+                tax_modified_bytes = need;
+                base = base.saturating_add(need);
+                peak_after_pre = peak_after_pre.max(used);
+            } else {
+                prev_taxonomy = None;
+                base = base.saturating_sub(prev_tax_bytes);
+                let _ = prev_tax_bytes;
+            }
         }
         let bounds = Bounds {
             threads: saturation_threads,
@@ -14325,6 +14787,13 @@ impl Saturation {
                 || reseed_real_bytes > 0);
         let phase1_track_admitted =
             phase1_has_sheddable_el && (max_memory.is_some() || charge_fn.is_some());
+        let phase1_mod_slice = if !modified_atomics.is_empty() {
+            Some(modified_atomics.as_slice())
+        } else if !tax_modified.is_empty() {
+            Some(tax_modified.as_slice())
+        } else {
+            None
+        };
         let (sat_totals, sat_stop) = saturate::saturate_counted_tracked(
             &ix,
             &self.ctx,
@@ -14332,11 +14801,11 @@ impl Saturation {
             &[],
             &kept_universal,
             &bounds,
-            if track_el || !modified_atomics.is_empty() || phase1_track_admitted {
+            if track_el || phase1_mod_slice.is_some() || phase1_track_admitted {
                 Some(saturate::ElTrack {
                     real_parent: (!real_parent_atomics.is_empty())
                         .then_some(real_parent_atomics.as_slice()),
-                    modified: (!modified_atomics.is_empty()).then_some(modified_atomics.as_slice()),
+                    modified: phase1_mod_slice,
                     any_newly_real: (track_el || !modified_atomics.is_empty())
                         .then_some(&any_newly_real),
                     track_admitted_peak: phase1_track_admitted,
@@ -14533,8 +15002,27 @@ impl Saturation {
                     paid_memory: totals.paid,
                     ..bounds
                 };
-                let (more, stop) =
-                    saturate::saturate_counted(&ix, &self.ctx, tests, seeds, &[], &b);
+                let test_mod_slice = if !modified_atomics.is_empty() {
+                    Some(modified_atomics.as_slice())
+                } else if !tax_modified.is_empty() {
+                    Some(tax_modified.as_slice())
+                } else {
+                    None
+                };
+                let (more, stop) = saturate::saturate_counted_tracked(
+                    &ix,
+                    &self.ctx,
+                    tests,
+                    seeds,
+                    &[],
+                    &b,
+                    test_mod_slice.map(|m| saturate::ElTrack {
+                        real_parent: None,
+                        modified: Some(m),
+                        any_newly_real: None,
+                        track_admitted_peak: false,
+                    }),
+                );
                 *totals = saturate::Totals {
                     conclusions: totals.conclusions + more.conclusions,
                     memory: more.memory,
@@ -15439,6 +15927,13 @@ impl Saturation {
                         || kept_el_aux_in_totals > 0);
                 let phase2_track_admitted =
                     phase2_has_sheddable_el && (max_memory.is_some() || charge_fn.is_some());
+                let phase2_mod_slice = if !modified_atomics.is_empty() {
+                    Some(modified_atomics.as_slice())
+                } else if !tax_modified.is_empty() {
+                    Some(tax_modified.as_slice())
+                } else {
+                    None
+                };
                 let (more, stop) = saturate::saturate_counted_tracked(
                     &ix,
                     &self.ctx,
@@ -15446,12 +15941,11 @@ impl Saturation {
                     &woken,
                     &universal,
                     &round,
-                    if track_el || !modified_atomics.is_empty() || phase2_track_admitted {
+                    if track_el || phase2_mod_slice.is_some() || phase2_track_admitted {
                         Some(saturate::ElTrack {
                             real_parent: (track_el && !real_parent_atomics.is_empty())
                                 .then_some(real_parent_atomics.as_slice()),
-                            modified: (!modified_atomics.is_empty())
-                                .then_some(modified_atomics.as_slice()),
+                            modified: phase2_mod_slice,
                             any_newly_real: (track_el || !modified_atomics.is_empty())
                                 .then_some(&any_newly_real),
                             track_admitted_peak: phase2_track_admitted,
@@ -16529,6 +17023,9 @@ impl Saturation {
             if halted.is_none()
                 && let Some(classes) = classes_opt.filter(|c| !c.is_empty())
             {
+                if prev_taxonomy.is_some() {
+                    tax_dirty.extend(classes.iter().copied());
+                }
                 let mut classes = Some(classes);
                 let mut real: Vec<Ex> = (0..self.ctx.len() as Ex)
                     .filter(|&e| self.ctx[e as usize].get().is_some_and(|c| c.st.lock().real))
@@ -16543,6 +17040,9 @@ impl Saturation {
                 // Phase 3 world reuse has finished reading `el_old_diff`, `modified_atomics`,
                 // `pre_dirty_keys`, and `reseed_real`; drop them before Phase 3 workers start.
                 if kept_el_aux_in_totals > 0 {
+                    if prev_taxonomy.is_some() && !modified_atomics.is_empty() {
+                        drain_modified_bits(&modified_atomics, &mut tax_dirty);
+                    }
                     el_old_diff = ElOldDiff::default();
                     modified_atomics = Vec::new();
                     pre_dirty_keys = Vec::new();
@@ -17426,6 +17926,9 @@ impl Saturation {
         // `pre_dirty_keys`, and `reseed_real`; drop them before Phase 3/join so they
         // never overlap with Phase 3 workers or destination map growth.
         if kept_el_aux_in_totals > 0 {
+            if prev_taxonomy.is_some() && !modified_atomics.is_empty() {
+                drain_modified_bits(&modified_atomics, &mut tax_dirty);
+            }
             el_old_diff = ElOldDiff::default();
             modified_atomics = Vec::new();
             pre_dirty_keys = Vec::new();
@@ -17435,10 +17938,23 @@ impl Saturation {
             reseed_real = Vec::new();
             totals.memory = totals.memory.saturating_sub(reseed_real_bytes);
         }
+        if tax_modified_bytes > 0 {
+            if prev_taxonomy.is_some() {
+                drain_modified_bits(&tax_modified, &mut tax_dirty);
+            }
+            tax_modified = Vec::new();
+            totals.memory = totals.memory.saturating_sub(tax_modified_bytes);
+            tax_modified_bytes = 0;
+        }
+        let _ = tax_modified_bytes;
         // A patched run holds the normalized axioms it keeps, which a run that starts
         // again does not, so its memory stop goes back as the error that the kept run's
         // fresh retry takes instead of a partial answer (roadmap item 1254).
-        if self.retained_norm.is_some() && matches!(halted, Some(Error::Memory { .. })) {
+        if (self.retained_norm.is_some()
+            || prev_taxonomy.is_some()
+            || self.retained_coverage.is_some())
+            && matches!(halted, Some(Error::Memory { .. }))
+        {
             #[cfg(test)]
             retained_norm::PARTIAL_RETRIES.with(|c| c.set(c.get() + 1));
             return Err(halted.take().expect("a memory stop"));
@@ -18109,7 +18625,11 @@ impl Saturation {
         // conversion and map-growth overhead BEFORE allocating so a tight memory budget
         // or pool charge drops optional tracking cleanly (`entangled = true`) without
         // exceeding peak caps or failing the classification.
+        if prev_taxonomy.is_some() && !modified_atomics.is_empty() {
+            drain_modified_bits(&modified_atomics, &mut tax_dirty);
+        }
         drop(modified_atomics);
+        drop(tax_modified);
         drop(el_old_diff);
         drop(pre_dirty_keys);
         drop(reseed_real);
@@ -18422,40 +18942,100 @@ impl Saturation {
         // no pool callback is configured.
         let paid = std::cell::Cell::new(totals.paid);
         let tax_peak = std::cell::Cell::new(post_drop_held);
-        let budget = Self::taxonomy_budget(
-            post_drop_held,
-            &paid,
-            &tax_peak,
-            limits.max_memory,
-            charge_fn,
-        );
-        let mut built = taxonomy::build(self, consistent, threads, is_partial, &stop, &budget);
-        #[cfg(test)]
-        if built.is_ok() && retained_norm::TAXONOMY_HALT.with(|c| c.replace(false)) {
-            built = Err(taxonomy::Halt::Memory(0));
+        let mut built: Result<
+            (Taxonomy, usize, Option<taxonomy::RetainedTaxonomy>),
+            taxonomy::Halt,
+        > = Err(taxonomy::Halt::Memory(0));
+        let mut patched_tax = false;
+        if let Some(mut ret) = prev_taxonomy.take()
+            && !is_partial
+            && consistent
+            && !self.hide_internal
+            && !el_tracking_dropped
+        {
+            let ret_base = post_drop_held.saturating_add(ret.bytes());
+            let patch_budget =
+                Self::taxonomy_budget(ret_base, &paid, &tax_peak, limits.max_memory, charge_fn);
+            match ret.patch(self, consistent, &tax_dirty, threads, &stop, &patch_budget) {
+                Ok(Some((taxonomy, tax_bytes))) => {
+                    #[cfg(test)]
+                    let force_halt = retained_norm::TAXONOMY_HALT.with(|c| c.replace(false));
+                    #[cfg(not(test))]
+                    let force_halt = false;
+                    if force_halt {
+                        drop(ret);
+                        built = Err(taxonomy::Halt::Memory(0));
+                        patched_tax = true;
+                    } else {
+                        #[cfg(test)]
+                        retained_norm::TAXONOMY_PATCHES.with(|c| c.set(c.get() + 1));
+                        built = Ok((taxonomy, tax_bytes, Some(ret)));
+                        patched_tax = true;
+                    }
+                }
+                Ok(None) | Err(taxonomy::Halt::Memory(_)) => {
+                    // Clean fallback to full taxonomy::build without retained cache.
+                    drop(ret);
+                }
+                Err(taxonomy::Halt::Stopped) => {
+                    drop(ret);
+                    return Err(poll(limits).err().unwrap_or(Error::Cancelled));
+                }
+            }
+        }
+        if !patched_tax {
+            let retain_tax = !is_partial
+                && consistent
+                && kept_now.is_some()
+                && !self.hide_internal
+                && !full
+                && changes.is_some_and(|c| !c.added.is_empty() || !c.removed.is_empty());
+            #[cfg(test)]
+            let retain_tax = retain_tax && !retained_norm::OFF.with(|c| c.get());
+            let budget = Self::taxonomy_budget(
+                post_drop_held,
+                &paid,
+                &tax_peak,
+                limits.max_memory,
+                charge_fn,
+            );
+            built = taxonomy::build_with_retained(
+                self, consistent, threads, is_partial, retain_tax, &stop, &budget,
+            );
+            #[cfg(test)]
+            if built.is_ok() && retained_norm::TAXONOMY_HALT.with(|c| c.replace(false)) {
+                built = Err(taxonomy::Halt::Memory(0));
+            }
         }
         if matches!(built, Err(taxonomy::Halt::Memory(_)))
             && !is_partial
-            && !self.el_deps.is_empty()
+            && (!self.el_deps.is_empty() || self.retained_coverage.is_some())
         {
-            // Optional incremental EL dependency metadata must never prevent taxonomy
-            // construction from finishing under a tight memory cap or shared pool.
-            #[cfg(test)]
-            el_test_hooks::hit_taxonomy_shed();
-            let freed_deps = self.el_deps.bytes();
-            self.el_deps.clear();
-            self.entangled = true;
-            // a run without its tracked EL dependencies starts again next time, so the
-            // normalized axioms it kept go too (roadmap item 1254), whose bytes the
-            // retained size counts with the index
-            let kept = self.retained_norm.take();
-            let counts = self.index.as_mut().and_then(|ix| ix.counts.take());
-            #[cfg(test)]
-            let kept = kept.filter(|_| self.split_answer.is_none());
-            let freed_norm = kept
-                .map_or(0, |r| r.bytes())
-                .saturating_add(counts.map_or(0, |c| c.bytes()));
+            // Optional incremental EL dependency metadata and coverage caches must never
+            // prevent taxonomy construction from finishing under a tight memory cap or
+            // shared pool.
+            let freed_cov = self.retained_coverage.take().map_or(0, |c| c.bytes());
+            let mut freed_deps = 0usize;
+            let mut freed_norm = 0usize;
+            if !self.el_deps.is_empty() {
+                #[cfg(test)]
+                el_test_hooks::hit_taxonomy_shed();
+                freed_deps = self.el_deps.bytes();
+                self.el_deps.clear();
+                self.entangled = true;
+                // a run without its tracked EL dependencies starts again next time, so the
+                // normalized axioms it kept go too (roadmap item 1254), whose bytes the
+                // retained size counts with the index
+                let kept = self.retained_norm.take();
+                let counts = self.index.as_mut().and_then(|ix| ix.counts.take());
+                #[cfg(test)]
+                let kept = kept.filter(|_| self.split_answer.is_none());
+                freed_norm = kept
+                    .map_or(0, |r| r.bytes())
+                    .saturating_add(counts.map_or(0, |c| c.bytes()));
+            }
             post_drop_held = post_drop_held
+                .saturating_sub(freed_cov)
                 .saturating_sub(freed_deps)
                 .saturating_sub(freed_norm);
             let retry_budget = Self::taxonomy_budget(
@@ -18465,9 +19045,17 @@ impl Saturation {
                 limits.max_memory,
                 charge_fn,
             );
-            built = taxonomy::build(self, consistent, threads, is_partial, &stop, &retry_budget);
+            built = taxonomy::build_with_retained(
+                self,
+                consistent,
+                threads,
+                is_partial,
+                false,
+                &stop,
+                &retry_budget,
+            );
         }
-        let (taxonomy, tax_bytes) = built.map_err(|h| match h {
+        let (taxonomy, tax_bytes, maybe_ret) = built.map_err(|h| match h {
             taxonomy::Halt::Stopped => poll(limits).err().unwrap_or(Error::Cancelled),
             taxonomy::Halt::Memory(bytes) => {
                 // The requested partial contract also applies after saturation completed.
@@ -18481,6 +19069,10 @@ impl Saturation {
                 }
             }
         })?;
+        if let Some(ret) = maybe_ret {
+            post_drop_held = post_drop_held.saturating_add(ret.bytes());
+            self.retained_taxonomy = Some(ret);
+        }
         stats.memory = post_drop_held.saturating_add(tax_bytes);
         stats.taxonomy_memory = tax_bytes;
         stats.peak_memory = totals
@@ -19292,6 +19884,8 @@ impl Saturation {
             + self.el_deps.bytes()
             + self.chain_ranged_bytes()
             + excluded_copy_bytes(&self.excluded)
+            + self.retained_taxonomy.as_ref().map_or(0, |t| t.bytes())
+            + self.retained_coverage.as_ref().map_or(0, |c| c.bytes())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -19521,6 +20115,7 @@ impl Saturation {
         limits: &Limits,
         live_base: usize,
         normalized_peak: &mut usize,
+        mut cleared_out: Option<&mut Vec<Ex>>,
     ) -> Result<ElInvalidateOutcome, Error> {
         let base = dynamic.map_or(self.ctx.len() as Ex, |d| d.base());
         let d_len = dynamic.map_or(0, |d| d.len());
@@ -20178,6 +20773,9 @@ impl Saturation {
                 }
                 c.clear();
                 mark_mod(e);
+                if let Some(out) = cleared_out.as_deref_mut() {
+                    out.push(e);
+                }
                 if !use_horn && let Some(rp) = self.el_deps.real_parent.get_mut(e as usize) {
                     *rp = saturate::REAL_NONE;
                 }
@@ -20322,6 +20920,7 @@ impl Saturation {
     /// saturation closes every context under the rules, which is what the
     /// completeness of the calculus asks (Bate and others, JAIR 2018, Theorem 9, for
     /// any context structure to which no rule applies, with Theorem 8 for soundness).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn invalidate_changed(
         &mut self,
@@ -20335,6 +20934,36 @@ impl Saturation {
         limits: &Limits,
         live_base: usize,
         normalized_peak: &mut usize,
+    ) -> Result<usize, Error> {
+        self.invalidate_changed_with(
+            changed,
+            ix,
+            dynamic,
+            dt_align,
+            last_roots,
+            new_roots,
+            renumbered,
+            limits,
+            live_base,
+            normalized_peak,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invalidate_changed_with(
+        &mut self,
+        changed: Vec<bool>,
+        ix: &Index,
+        dynamic: Option<&saturate::Dynamic>,
+        dt_align: Option<&dt_sat::DtAlign>,
+        last_roots: &[Ex],
+        new_roots: &[Ex],
+        renumbered: bool,
+        limits: &Limits,
+        live_base: usize,
+        normalized_peak: &mut usize,
+        mut cleared_out: Option<&mut Vec<Ex>>,
     ) -> Result<usize, Error> {
         let base = dynamic.map_or(self.ctx.len() as Ex, |d| d.base());
         let count = dynamic.map_or(0, |d| d.len() as Ex);
@@ -20570,6 +21199,9 @@ impl Saturation {
                     cleared += 1;
                 }
                 c.clear();
+                if let Some(out) = cleared_out.as_deref_mut() {
+                    out.push(e);
+                }
             } else {
                 let mut st = c.st.lock();
                 if st.init {
@@ -20737,6 +21369,7 @@ impl Saturation {
         ix: &Index,
         renumbered: bool,
         budget: &mut Scratch<'_>,
+        mut cleared_out: Option<&mut Vec<Ex>>,
     ) -> Result<usize, Error> {
         let nodes = &self.interner.nodes;
         // the two bit sets are in the budget's start, and the lists ask it as they grow
@@ -20828,6 +21461,9 @@ impl Saturation {
                 if st.init {
                     cleared += 1;
                 }
+                if let Some(out) = cleared_out.as_deref_mut() {
+                    out.push(e as Ex);
+                }
                 *st = saturate::State::default();
                 *c.started.get_mut() = false;
             } else if st.init {
@@ -20909,6 +21545,18 @@ impl Saturation {
             .get(e as usize)
             .and_then(|c| c.get())
             .is_some_and(|c| c.st.lock().bottom)
+    }
+
+    /// Number of stored subsumers in `a`'s saturated row, for candidate ordering in
+    /// incremental taxonomy direct-parent computation.
+    fn raw_subsumer_len(&self, a: Ex) -> usize {
+        if let Some((_, subs)) = self.worlds.get(&a) {
+            return subs.len();
+        }
+        self.ctx
+            .get(a as usize)
+            .and_then(|c| c.get())
+            .map_or(0, |c| c.st.lock().subs.len())
     }
 
     /// Whether `b` is explicitly recorded in `a`'s saturated subsumer row, without
@@ -21092,6 +21740,20 @@ impl Scratch<'_> {
         }
         v.push(e);
         Ok(())
+    }
+}
+
+/// Appends every expression id whose bit is set in `bits` into `out` and clears the
+/// corresponding words so repeated drains during multi-phase saturation stay linear.
+fn drain_modified_bits(bits: &[std::sync::atomic::AtomicU64], out: &mut Vec<Ex>) {
+    for (wi, word) in bits.iter().enumerate() {
+        let mut w = word.swap(0, std::sync::atomic::Ordering::Relaxed);
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            let ex = (wi * 64 + tz) as Ex;
+            out.push(ex);
+            w &= w - 1;
+        }
     }
 }
 

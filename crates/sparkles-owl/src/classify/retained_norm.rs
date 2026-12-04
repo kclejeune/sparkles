@@ -76,6 +76,15 @@ thread_local! {
     /// for interchangeable class assertions the budget refuses does.
     pub(super) static NO_INTERCHANGE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The kept runs on this thread that patched their retained taxonomy incrementally.
+    pub(super) static TAXONOMY_PATCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The kept runs on this thread that patched their retained coverage incrementally.
+    pub(super) static COVERAGE_PATCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The runs on this thread that built a fresh retained coverage cache.
+    pub(super) static COVERAGE_BUILDS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// What [`PREMISE`] records of a normalization of premises.
@@ -1097,19 +1106,27 @@ impl RetainedNorm {
     /// An upper estimate of the bytes of the [`Axioms`] that
     /// [`RetainedNorm::flatten`] gives, before the met classes are added.
     pub fn flat_bytes(&self) -> usize {
-        self.sub_count
-            .saturating_mul(8)
-            .saturating_add(self.rest_bytes)
+        self.subs_flat_bytes()
+            .saturating_add(self.light_flat_bytes())
+    }
+
+    /// The bytes of the flattened inclusions vector alone.
+    pub fn subs_flat_bytes(&self) -> usize {
+        self.sub_count.saturating_mul(8)
+    }
+
+    /// The bytes of [`RetainedNorm::flatten_light`], omitting the inclusions vector.
+    pub fn light_flat_bytes(&self) -> usize {
+        self.rest_bytes
             .saturating_add(self.disjoint.len().saturating_mul(48))
             .saturating_add(self.disjoint_elems.saturating_mul(4))
             .saturating_add(self.declared.len().saturating_mul(4))
     }
 
-    /// The [`Axioms`] of the held axioms, before the met classes are added, and the
-    /// interner's met classes and individuals, which it marks as a normalization of
-    /// every held axiom does. The interner's met flags are cleared before.
-    pub fn flatten(&self, it: &mut Interner, limits: &Limits) -> Result<Axioms, Error> {
-        let mut subs = Vec::with_capacity(self.sub_count);
+    /// Populates `subs` with all held inclusions from `self.subs`, polling `limits`.
+    pub fn flatten_subs(&self, subs: &mut Vec<(Ex, Ex)>, limits: &Limits) -> Result<(), Error> {
+        subs.clear();
+        subs.reserve_exact(self.sub_count);
         for (&pair, &c) in self.subs.iter() {
             for _ in 0..c {
                 if subs.len().is_multiple_of(POLL_STEP) {
@@ -1117,6 +1134,32 @@ impl RetainedNorm {
                 }
                 subs.push(pair);
             }
+        }
+        Ok(())
+    }
+
+    /// Like [`RetainedNorm::flatten`], but leaves `ax.subs` empty when an in-place
+    /// [`Index::patch`] will consume the delta directly without reading `ax.subs`.
+    pub fn flatten_light(&self, it: &mut Interner, limits: &Limits) -> Result<Axioms, Error> {
+        self.flatten_with_subs(false, it, limits)
+    }
+
+    /// The [`Axioms`] of the held axioms, before the met classes are added, and the
+    /// interner's met classes and individuals, which it marks as a normalization of
+    /// every held axiom does. The interner's met flags are cleared before.
+    pub fn flatten(&self, it: &mut Interner, limits: &Limits) -> Result<Axioms, Error> {
+        self.flatten_with_subs(true, it, limits)
+    }
+
+    fn flatten_with_subs(
+        &self,
+        include_subs: bool,
+        it: &mut Interner,
+        limits: &Limits,
+    ) -> Result<Axioms, Error> {
+        let mut subs = Vec::new();
+        if include_subs {
+            self.flatten_subs(&mut subs, limits)?;
         }
         let mut disjoint = Vec::with_capacity(self.disjoint.len());
         let mut work = 0usize;

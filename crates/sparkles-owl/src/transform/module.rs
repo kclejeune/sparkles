@@ -2000,5 +2000,8 @@ fn top_local_with(k: &AxiomKind, s: &Sig<'_>, lits: Lits) -> bool {
     }
 }
 
+mod incremental;
+pub(crate) use incremental::RetainedCoverage;
+
 #[cfg(test)]
 mod tests;

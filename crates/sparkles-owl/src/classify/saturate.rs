@@ -2487,6 +2487,7 @@ pub fn saturate(
 
 /// Saturates as [`saturate`] does, and gives the totals of the work done with the reason
 /// the run stopped, for a partial answer.
+#[cfg(test)]
 pub fn saturate_counted(
     ix: &Index,
     ctx: &Contexts,
@@ -2498,7 +2499,8 @@ pub fn saturate_counted(
     saturate_counted_tracked(ix, ctx, roots, seeds, universal, bounds, None)
 }
 
-/// [`saturate_counted`], with optional incremental EL dependency tracking hooks.
+/// Saturates `roots` and every context they reach, returning the totals of the work done
+/// with any stop reason and optional incremental EL dependency tracking hooks.
 pub fn saturate_counted_tracked(
     ix: &Index,
     ctx: &Contexts,

@@ -25,7 +25,7 @@ mod terms;
 
 pub use materialize::{MaterializeOptions, materialize};
 pub use module::{Coverage, Dropped, bottom_module};
-pub(crate) use module::{Meter, Stopped, coverage_refs};
+pub(crate) use module::{Meter, RetainedCoverage, Stopped, coverage_refs};
 pub use reason::{
     EquivalentClasses, Generator, NewOntology, ReasonOptions, Tautologies, is_tautology, reason,
 };
