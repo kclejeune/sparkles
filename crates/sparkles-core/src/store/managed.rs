@@ -862,7 +862,7 @@ impl Store {
                 );
             }
             let drive = |m: &Store| {
-                if let Some(mut w) = m.writer.try_lock() {
+                if let Some(mut w) = m.try_lock_writer_mutex() {
                     m.drain_group(&mut w, None).ok();
                 }
             };

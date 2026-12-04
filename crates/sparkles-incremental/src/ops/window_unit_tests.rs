@@ -635,7 +635,7 @@ fn placing_and_reconciling_obey_an_expired_deadline() {
 /// UTC) satisfy the strict weak order Y < X < Z (and Y < Z), and Y2 shares Y's key, yet
 /// placing `[ye, xe, ze, y2]` preserves that exact sequence instead of moving Y2 beside Y.
 #[test]
-fn keys_without_a_total_order_install_in_the_heaps_order() {
+fn mixed_datetime_keys_install_in_the_heaps_order() {
     const DT: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
     let s = Store::in_memory(StoreOptions::default());
     let y = "2026-01-01T12:00:00+05:00";
@@ -649,21 +649,26 @@ fn keys_without_a_total_order_install_in_the_heaps_order() {
     );
     let mut c = circuit(&s, "SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v LIMIT 10");
     let (got, want) = with_pass(&mut c, &Control::none(), None, |w, p| {
+        use oxrdf::Term;
         use std::cmp::Ordering::{Equal, Less};
         let e = w.kept.clone();
         assert_eq!(e.len(), 4);
-        // Y and Y2 are the two rows with one key; X and Z follow Y in strict weak order
-        let (i, j) = (0..4)
-            .flat_map(|i| (i + 1..4).map(move |j| (i, j)))
-            .find(|&(i, j)| w.cmp(&e[i].keys, &e[j].keys) == Equal)
-            .expect("two rows with Y's key");
-        let (ye, y2) = (e[i].clone(), e[j].clone());
-        let others: Vec<_> = (0..4).filter(|&k| k != i && k != j).collect();
-        let (xe, ze) = if w.cmp(&e[others[0]].keys, &e[others[1]].keys) == Less {
-            (e[others[0]].clone(), e[others[1]].clone())
-        } else {
-            (e[others[1]].clone(), e[others[0]].clone())
+        let by_iri = |iri: &str| {
+            e.iter()
+                .find(|entry| {
+                    matches!(
+                        p.terms.term(&p.new, entry.row[0]),
+                        Some(Term::NamedNode(n)) if n.as_str() == iri
+                    )
+                })
+                .unwrap_or_else(|| panic!("missing row for {iri}"))
+                .clone()
         };
+        let ye = by_iri("http://ex/y");
+        let xe = by_iri("http://ex/x");
+        let ze = by_iri("http://ex/z");
+        let y2 = by_iri("http://ex/y2");
+        assert_eq!(w.cmp(&ye.keys, &y2.keys), Equal);
         assert_eq!(w.cmp(&ye.keys, &xe.keys), Less);
         assert_eq!(w.cmp(&xe.keys, &ze.keys), Less);
         assert_eq!(w.cmp(&ye.keys, &ze.keys), Less);

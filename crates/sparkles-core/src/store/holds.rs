@@ -52,7 +52,43 @@ pub struct HoldPublication(
 /// Keeps a store's published head free of uncertain durable writes during hold release.
 #[doc(hidden)]
 pub struct PublishedWriter {
-    _writer: parking_lot::ArcMutexGuard<parking_lot::RawMutex, super::WriterState>,
+    writer: Option<parking_lot::ArcMutexGuard<parking_lot::RawMutex, super::WriterState>>,
+    mutex: Arc<parking_lot::Mutex<super::WriterState>>,
+    cleanup: Arc<super::branching::WriterCleanup>,
+}
+
+impl PublishedWriter {
+    fn apply_cleanup(cleanup: &super::branching::WriterCleanup, w: &mut super::WriterState) {
+        if cleanup.deleted.load(Ordering::Acquire) {
+            w.poisoned = true;
+            w.tap = None;
+        } else if cleanup.retired.load(Ordering::Acquire)
+            || w.tap
+                .as_ref()
+                .is_some_and(|tap| !tap.active.load(Ordering::Acquire))
+        {
+            w.tap = None;
+        }
+    }
+}
+
+impl Drop for PublishedWriter {
+    fn drop(&mut self) {
+        if let Some(mut w) = self.writer.take() {
+            if self.cleanup.pending.swap(false, Ordering::SeqCst) {
+                Self::apply_cleanup(&self.cleanup, &mut w);
+            }
+            drop(w);
+        }
+        while self.cleanup.pending.load(Ordering::SeqCst) {
+            let Some(mut w) = self.mutex.try_lock() else {
+                return;
+            };
+            self.cleanup.pending.store(false, Ordering::SeqCst);
+            Self::apply_cleanup(&self.cleanup, &mut w);
+            drop(w);
+        }
+    }
 }
 
 /// Puts the protection back to what `holds.json` records when an acquisition fails.
@@ -364,10 +400,16 @@ impl Store {
     #[doc(hidden)]
     pub fn try_pin_published_writer(&self) -> Option<PublishedWriter> {
         let writer = self.writer.try_lock_arc()?;
-        (!writer.poisoned
+        let ok = !self.branching.deleted.load(Ordering::Acquire)
+            && !writer.poisoned
             && writer.head.seq == self.snapshot().commit
-            && self.group.as_ref().is_none_or(|g| g.try_idle()))
-        .then_some(PublishedWriter { _writer: writer })
+            && self.group.as_ref().is_none_or(|g| g.try_idle());
+        let pinned = PublishedWriter {
+            writer: Some(writer),
+            mutex: self.writer.clone(),
+            cleanup: self.branching.writer_cleanup.clone(),
+        };
+        ok.then_some(pinned)
     }
 
     /// Release local holds of `owner` last acquired at least `grace_ms` milliseconds ago

@@ -186,6 +186,13 @@ impl Coordinator {
         self.state.lock().idle()
     }
 
+    /// No fence is running and the queue is either empty or failed (e.g. after `drain`
+    /// or `close_and_drain`).
+    pub fn drained(&self) -> bool {
+        let s = self.state.lock();
+        !s.busy() && (s.failed || s.queue.is_empty())
+    }
+
     /// Check for a healthy idle queue without waiting for a fence.
     pub(super) fn try_idle(&self) -> bool {
         self.state.try_lock().is_some_and(|state| state.idle())

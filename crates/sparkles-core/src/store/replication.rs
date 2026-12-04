@@ -769,7 +769,7 @@ impl Store {
     /// Set the dataset's replication role durably in `replication.json`, optionally recording
     /// the administrative transition kind (`"promote"`, `"demote"`, `"follow"`).
     pub fn set_role_with_transition(&self, role: Role, transition: Option<&str>) -> Result<()> {
-        let _w = self.writer.lock();
+        let _w = self.lock_writer_mutex();
         let _fence = self.lock_branch_publish_fence()?;
         let mut rep = self.replication.lock();
         rep.file.set_role(&role);
@@ -1174,7 +1174,7 @@ impl Store {
 
     /// Current durable `next_bnode` counter for the live store head.
     pub fn next_bnode_counter(&self) -> u64 {
-        self.writer.lock().next_bnode
+        self.lock_writer_mutex().next_bnode
     }
 
     fn history_gone_err(&self, seq: u64) -> Error {
@@ -1200,7 +1200,7 @@ impl Store {
             if let Some(&nb) = self.replication.lock().mem_commit_bnodes.get(&seq) {
                 return Ok(nb);
             }
-            let w = self.writer.lock();
+            let w = self.lock_writer_mutex();
             if w.head.seq == seq {
                 return Ok(w.next_bnode);
             }
@@ -1361,7 +1361,7 @@ impl Store {
                 .enter(&Default::default())
                 .expect("uncancellable family entry"),
         );
-        let mut w = self.writer.lock();
+        let mut w = self.lock_writer_mutex();
         self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
@@ -1939,6 +1939,7 @@ impl Store {
                 }));
             }
         }
+        let _publish_tail = self.branching.publish_tails.enter();
         drop(publish_fence);
 
         // Update history's current generation end.
@@ -2039,7 +2040,7 @@ impl Store {
                 .enter(&Default::default())
                 .expect("uncancellable family entry"),
         );
-        let mut w = self.writer.lock();
+        let mut w = self.lock_writer_mutex();
         self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
@@ -2587,6 +2588,7 @@ impl Store {
                 rollback_annotations_file.as_deref(),
             );
         }
+        let _publish_tail = self.branching.publish_tails.enter();
         drop(publish_fence);
 
         // Register adopted generation in history outside `publish_fence` and BEFORE
@@ -2668,7 +2670,7 @@ impl Store {
                 .enter(&Default::default())
                 .expect("uncancellable family entry"),
         );
-        let mut w = self.writer.lock();
+        let mut w = self.lock_writer_mutex();
         self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
@@ -2801,7 +2803,7 @@ impl Store {
                 .enter(&Default::default())
                 .expect("uncancellable family entry"),
         );
-        let mut w = self.writer.lock();
+        let mut w = self.lock_writer_mutex();
         self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);

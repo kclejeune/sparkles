@@ -651,13 +651,7 @@ impl Drop for Run<'_> {
         let s = self.store;
         if !self.published && self.started {
             self.active.store(false, Ordering::Release);
-            if let Some(mut w) = s.writer.try_lock()
-                && w.tap
-                    .as_ref()
-                    .is_some_and(|tap| Arc::ptr_eq(&tap.active, &self.active))
-            {
-                w.tap = None;
-            }
+            s.request_writer_cleanup();
             if let Some(dir) = &self.dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -1148,7 +1142,7 @@ impl Store {
         let cancelled = || o.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
         // start: the snapshot to build, with the tap on from its commit
         let (snap0, base, base_configuration, next_bnode, name, dir, tmp) = {
-            let mut w = self.lock_writer(&crate::guard::WriteOptions {
+            let mut w = self.lock_writer_writable(&crate::guard::WriteOptions {
                 cancel: o.cancel.clone(),
                 ..Default::default()
             })?;
@@ -1222,6 +1216,7 @@ impl Store {
         };
         let build = (relink.is_none()).then(|| self.build_options(&snap0.generation));
         if self.root.is_some() {
+            self.check_branch_writable()?;
             run.dir = Some(dir.clone());
             self.quota.exclude(self.dataset_id(), Some(&dir));
             // Marks the directory as this dataset's unfinished build. Earlier releases
@@ -1371,10 +1366,19 @@ impl Store {
             }
             self.failpoint("compact-catching-up");
             let (batch, view) = {
-                let mut w = self.lock_writer(&crate::guard::WriteOptions {
+                let mut w = match self.lock_writer_writable(&crate::guard::WriteOptions {
                     cancel: o.cancel.clone(),
                     ..Default::default()
-                })?;
+                }) {
+                    Ok(w) => w,
+                    Err(_)
+                        if self.branching.deleted.load(Ordering::Acquire)
+                            || self.branching.retired.load(Ordering::Acquire) =>
+                    {
+                        return Ok(abandoned("the store stopped taking writes".into()));
+                    }
+                    Err(e) => return Err(e),
+                };
                 if let Some(why) = superseded(&w) {
                     return Ok(abandoned(why));
                 }
@@ -1397,10 +1401,19 @@ impl Store {
         // re-filtered, and no newly unbound name can slip past the filter at switch time.
         let prefix_eval = self.evaluate_prefix_filter(&meta.prefixes);
         // the switch, under the writer lock
-        let mut w = self.lock_writer(&crate::guard::WriteOptions {
+        let mut w = match self.lock_writer_writable(&crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
             ..Default::default()
-        })?;
+        }) {
+            Ok(w) => w,
+            Err(_)
+                if self.branching.deleted.load(Ordering::Acquire)
+                    || self.branching.retired.load(Ordering::Acquire) =>
+            {
+                return Ok(abandoned("the store stopped taking writes".into()));
+            }
+            Err(e) => return Err(e),
+        };
         let tl = Instant::now();
         if let Some(why) = superseded(&w) {
             return Ok(abandoned(why));

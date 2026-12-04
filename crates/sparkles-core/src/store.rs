@@ -6731,9 +6731,103 @@ impl Store {
         &self.results
     }
 
-    fn guarded_writer(&self) -> MutexGuard<'_, WriterState> {
+    fn wrap_writer_guard<'a>(&'a self, guard: MutexGuard<'a, WriterState>) -> WriterLockGuard<'a> {
+        WriterLockGuard {
+            store: self,
+            guard: Some(guard),
+        }
+    }
+
+    fn lock_writer_mutex(&self) -> WriterLockGuard<'_> {
+        self.wrap_writer_guard(self.writer.lock())
+    }
+
+    fn try_lock_writer_mutex(&self) -> Option<WriterLockGuard<'_>> {
+        self.writer.try_lock().map(|guard| WriterLockGuard {
+            store: self,
+            guard: Some(guard),
+        })
+    }
+
+    fn try_lock_writer_mutex_for(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Option<WriterLockGuard<'_>> {
+        self.writer
+            .try_lock_for(timeout)
+            .map(|guard| WriterLockGuard {
+                store: self,
+                guard: Some(guard),
+            })
+    }
+
+    /// Reconcile `w` after branch deletion or retirement (or an abandoned compaction
+    /// tap): poison on deletion, drop any inactive or closed-branch compaction tap, and
+    /// release any speculative `w.staged` / restore `w.head` to the durable snapshot
+    /// once the group coordinator has drained or failed.
+    fn apply_branch_writer_cleanup(&self, w: &mut WriterState) {
+        let deleted = self.branching.deleted.load(Ordering::Acquire);
+        let retired = self.branching.retired.load(Ordering::Acquire);
+        if deleted {
+            w.poisoned = true;
+            w.tap = None;
+        } else if retired
+            || w.tap
+                .as_ref()
+                .is_some_and(|tap| !tap.active.load(Ordering::Acquire))
+        {
+            w.tap = None;
+        }
+        if (deleted || retired)
+            && let Some(group) = &self.group
+            && group.drained()
+        {
+            if group.failed() {
+                if deleted {
+                    w.poisoned = true;
+                }
+                let durable = self.current.load().commit;
+                if let Some(head) = self.catalog.lock().get(durable) {
+                    w.head = head;
+                }
+            }
+            w.staged = None;
+        }
+    }
+
+    /// Request race-free writer cleanup after setting `deleted`, `retired`, or marking a
+    /// compaction tap inactive. Drains immediately if the writer mutex is free; otherwise
+    /// the current holder's `WriterLockGuard::drop` (or `PublishedWriter::drop`) observes
+    /// `pending` after unlocking and drains it.
+    fn request_writer_cleanup(&self) {
+        let cleanup = &self.branching.writer_cleanup;
+        if self.branching.deleted.load(Ordering::Acquire) {
+            cleanup.deleted.store(true, Ordering::Release);
+        }
+        if self.branching.retired.load(Ordering::Acquire) {
+            cleanup.retired.store(true, Ordering::Release);
+        }
+        cleanup.pending.store(true, Ordering::SeqCst);
+        self.drain_writer_cleanup_if_free();
+    }
+
+    fn drain_writer_cleanup_if_free(&self) {
+        while self.branching.writer_cleanup.pending.load(Ordering::SeqCst) {
+            let Some(mut w) = self.writer.try_lock() else {
+                return;
+            };
+            self.branching
+                .writer_cleanup
+                .pending
+                .store(false, Ordering::SeqCst);
+            self.apply_branch_writer_cleanup(&mut w);
+            drop(w);
+        }
+    }
+
+    fn guarded_writer(&self) -> WriterLockGuard<'_> {
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
-        let mut w = self.writer.lock();
+        let mut w = self.lock_writer_mutex();
         self.drain_group(&mut w, None).ok();
         w
     }
@@ -7419,22 +7513,13 @@ impl Store {
                 .enter(&Default::default())
                 .expect("uncancellable family entry"),
         );
-        let mut guard = self.writer.lock();
+        let mut guard = self.lock_writer_mutex();
         let idle_group = self.clear_idle_group(&mut guard);
         if !idle_group && !self.speculative_base(kind, &opts, &guard) {
             self.drain_group(&mut guard, None).ok();
         }
         drop(waiting);
-        self.begin(
-            WriterGuard {
-                store: self,
-                guard,
-                family,
-            },
-            kind,
-            opts,
-            idle_group,
-        )
+        self.begin(WriterGuard { guard, family }, kind, opts, idle_group)
     }
 
     /// Write transactions waiting for the writer lock right now. A long holder of the
@@ -7506,7 +7591,20 @@ impl Store {
 
     /// The family and writer locks, waited for under the same request controls.
     fn raw_writer(&self, o: &crate::guard::WriteOptions) -> Result<WriterGuard<'_>> {
+        self.raw_writer_inner(o, false)
+    }
+
+    fn raw_writer_inner(
+        &self,
+        o: &crate::guard::WriteOptions,
+        stop_on_retired: bool,
+    ) -> Result<WriterGuard<'_>> {
         let family = Arc::new(self.shared_family(o)?);
+        let is_branch = self.branching.ident.is_some();
+        let closed = || {
+            self.branching.deleted.load(Ordering::Acquire)
+                || (stop_on_retired && self.branching.retired.load(Ordering::Acquire))
+        };
         let mut w = {
             // counted while it waits, so a long holder of the lock can give way
             let _waiting = Waiting::new(&self.writers_waiting);
@@ -7514,35 +7612,51 @@ impl Store {
             self.failpoint("writer-acquiring");
             if o.no_wait {
                 o.check()?;
-                self.writer.try_lock().ok_or(Error::WriterBusy)?
-            } else if o.cancel.is_none() && o.cancellation.is_none() && o.deadline.is_none() {
-                self.writer.lock()
+                if closed() {
+                    return Err(crate::branch::no_such_branch(&self.branch_name()));
+                }
+                self.try_lock_writer_mutex().ok_or(Error::WriterBusy)?
+            } else if !is_branch
+                && o.cancel.is_none()
+                && o.cancellation.is_none()
+                && o.deadline.is_none()
+            {
+                self.lock_writer_mutex()
             } else {
+                let poll = if is_branch {
+                    std::time::Duration::from_millis(5)
+                } else {
+                    std::time::Duration::from_millis(20)
+                };
                 loop {
                     o.check()?;
-                    if let Some(w) = self
-                        .writer
-                        .try_lock_for(std::time::Duration::from_millis(20))
-                    {
+                    if closed() {
+                        return Err(crate::branch::no_such_branch(&self.branch_name()));
+                    }
+                    if let Some(w) = self.try_lock_writer_mutex_for(poll) {
                         break w;
                     }
                 }
             }
         };
-        if self.branching.deleted.load(Ordering::Acquire) {
-            w.poisoned = true;
-            w.tap = None;
+        if closed() {
+            self.apply_branch_writer_cleanup(&mut w);
             return Err(crate::branch::no_such_branch(&self.branch_name()));
         }
-        Ok(WriterGuard {
-            store: self,
-            guard: w,
-            family,
-        })
+        Ok(WriterGuard { guard: w, family })
     }
 
     fn lock_writer(&self, o: &crate::guard::WriteOptions) -> Result<WriterGuard<'_>> {
         let mut w = self.raw_writer(o)?;
+        self.drain_group(&mut w, Some(o))?;
+        self.check_write_options(o, &mut w)?;
+        Ok(w)
+    }
+
+    /// Like [`lock_writer`](Self::lock_writer), but aborts the writer wait immediately
+    /// when a branch is retired as well as deleted.
+    fn lock_writer_writable(&self, o: &crate::guard::WriteOptions) -> Result<WriterGuard<'_>> {
+        let mut w = self.raw_writer_inner(o, true)?;
         self.drain_group(&mut w, Some(o))?;
         self.check_write_options(o, &mut w)?;
         Ok(w)
@@ -9078,6 +9192,10 @@ impl Store {
         // The bulk commit has no change list, so the tail announces no delta, and it
         // schedules its own index work below.
         let published_snap = Arc::new(new_snap);
+        // Register the admitted direct publication tail BEFORE `publish_committed` drops
+        // `fences` so branch deletion/retirement waits for `CommitGuard::committed`,
+        // snapshot installation, vector rebuild scheduling, and history collection.
+        let _publish_tail = self.branching.publish_tails.enter();
         self.publish_committed(Publication::Commit(Committed {
             info: head,
             snapshot: published_snap.clone(),
@@ -9134,6 +9252,7 @@ impl Store {
         self.release_link_if_rebuilt();
         // a new generation (and maybe one fewer old one): measure the directory again
         self.quota.invalidate();
+        drop(_publish_tail);
         let receipt = Receipt {
             dataset_id: self.owner_dataset_id(),
             committed: true,
@@ -9176,9 +9295,6 @@ impl Store {
                     + 1;
                 let name = format!("gen-{n:04}");
                 let dir = root.join(&name);
-                if dir.exists() {
-                    std::fs::remove_dir_all(&dir).map_err(|e| SparqlLoadError::Store(e.into()))?;
-                }
                 (dir, name, None)
             }
             None => {
@@ -9196,8 +9312,27 @@ impl Store {
         let mut dropped: Vec<[Id; 4]> = Vec::new();
         let mut dropped_over = false;
         let mut parsed = 0;
+        self.failpoint("bulk-before-build-dir");
         let built = (|| -> std::result::Result<_, SparqlLoadError> {
-            let mut builder = Builder::new(&dir, bopts).map_err(SparqlLoadError::Store)?;
+            let mut builder = if let Some(root) = &self.root {
+                // Fence creation of the branch-local build directory against forced
+                // branch deletion so `Builder::new`'s `create_dir_all` can never
+                // recreate a deleted `branches/<id>` directory.
+                let _fence = self.branching.sidecar_fence.read();
+                self.check_branch_writable()
+                    .map_err(SparqlLoadError::Store)?;
+                if !root.is_dir() {
+                    return Err(SparqlLoadError::Store(crate::branch::no_such_branch(
+                        &self.branch_name(),
+                    )));
+                }
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir).map_err(|e| SparqlLoadError::Store(e.into()))?;
+                }
+                Builder::new(&dir, bopts).map_err(SparqlLoadError::Store)?
+            } else {
+                Builder::new(&dir, bopts).map_err(SparqlLoadError::Store)?
+            };
             if let Some(i) = interrupt.clone() {
                 builder = builder.with_interrupt(i);
             }
@@ -9260,6 +9395,9 @@ impl Store {
                 // the unfinished generation's space is freed now, not at the next rebuild
                 if self.root.is_some() {
                     let _ = std::fs::remove_dir_all(&dir);
+                }
+                if let Err(closed) = self.check_branch_writable() {
+                    return Err(SparqlLoadError::Store(closed));
                 }
                 Err(e)
             }
@@ -9705,23 +9843,51 @@ fn apply(generation: &Generation, delta: &mut Delta, q: &[Id; 4], insert: bool, 
     );
 }
 
+/// Writer mutex guard whose `Drop` performs the race-free post-unlock cleanup handoff
+/// for branch deletion, retirement, and abandoned compaction taps.
+struct WriterLockGuard<'a> {
+    store: &'a Store,
+    guard: Option<MutexGuard<'a, WriterState>>,
+}
+
+impl std::ops::Deref for WriterLockGuard<'_> {
+    type Target = WriterState;
+    fn deref(&self) -> &WriterState {
+        self.guard.as_ref().expect("writer mutex held")
+    }
+}
+
+impl std::ops::DerefMut for WriterLockGuard<'_> {
+    fn deref_mut(&mut self) -> &mut WriterState {
+        self.guard.as_mut().expect("writer mutex held")
+    }
+}
+
+impl Drop for WriterLockGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut w) = self.guard.take() {
+            if self
+                .store
+                .branching
+                .writer_cleanup
+                .pending
+                .swap(false, Ordering::SeqCst)
+            {
+                self.store.apply_branch_writer_cleanup(&mut w);
+            }
+            drop(w);
+        }
+        // Post-unlock recheck closes the Dekker window against concurrent
+        // `request_writer_cleanup()` (`pending.store(true, SeqCst)` + `try_lock()`).
+        self.store.drain_writer_cleanup_if_free();
+    }
+}
+
 /// Declaration order releases the writer mutex before the last permit, including
 /// on unwind. Pending publication clones this Arc rather than entering again.
 struct WriterGuard<'a> {
-    store: &'a Store,
-    guard: MutexGuard<'a, WriterState>,
+    guard: WriterLockGuard<'a>,
     family: Arc<family::FamilyPermit>,
-}
-
-impl Drop for WriterGuard<'_> {
-    fn drop(&mut self) {
-        if self.store.branching.deleted.load(Ordering::Acquire) {
-            self.guard.poisoned = true;
-            self.guard.tap = None;
-        } else if self.store.branching.retired.load(Ordering::Acquire) {
-            self.guard.tap = None;
-        }
-    }
 }
 
 impl std::ops::Deref for WriterGuard<'_> {
@@ -11004,6 +11170,10 @@ impl WriteTxn<'_> {
         self.store.maintain_text(&mut snap, &self.log);
         self.store.maintain_geo(&mut snap, &self.base, &self.log);
         let snap = Arc::new(snap);
+        // Register the admitted direct publication tail BEFORE `publish_committed` drops
+        // `fences` so branch deletion/retirement waits for `CommitGuard::committed`,
+        // snapshot installation, and control-state publication.
+        let _publish_tail = self.store.branching.publish_tails.enter();
         self.store.publish_committed(Publication::Commit(Committed {
             info: c,
             snapshot: snap.clone(),
@@ -11021,6 +11191,7 @@ impl WriteTxn<'_> {
         if tracked {
             self.guard.poisoned = false;
         }
+        drop(_publish_tail);
         Ok((
             Receipt {
                 dataset_id: self.store.owner_dataset_id(),
