@@ -730,22 +730,29 @@ struct SubjectReifiers<'a> {
 }
 
 impl SubjectReifiers<'_> {
-    /// Consume the candidate `(r, g)` list for `(p, o)` and release its memory estimate.
-    /// When the last pair is consumed, the backing hash table is freed and charged at 0
-    /// bytes while the empty index stays active so remaining triples skip exact scans.
-    fn take(&mut self, p: Id, o: Id) -> Vec<(Id, u64)> {
+    /// Remove the candidate `(r, g)` list for `(p, o)` while keeping its credit held on
+    /// `self.charge` until the caller transfers or drops the vector and calls
+    /// [`Self::release_after_consume`].
+    fn take_raw(&mut self, p: Id, o: Id) -> (Vec<(Id, u64)>, u64) {
         let Some(matches) = self.by_po.remove(&(p, o)) else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
+        let release_bytes = (matches.len() as u64).saturating_mul(32);
+        (matches, release_bytes)
+    }
+
+    /// Release hoist credit after a previously removed candidate list has been moved into
+    /// `found` (covered by `Describer::charge`) or dropped. When the last pair is consumed,
+    /// the backing hash table is freed and charged at 0 bytes while the empty index stays
+    /// active so remaining triples skip exact scans.
+    fn release_after_consume(&mut self, release_bytes: u64) {
         if self.by_po.is_empty() {
             self.by_po = FxHashMap::default();
             self.charge.shrink(0);
         } else {
-            let released = (matches.len() as u64).saturating_mul(32);
-            let next = self.charge.bytes.saturating_sub(released).max(256);
+            let next = self.charge.bytes.saturating_sub(release_bytes).max(256);
             self.charge.shrink(next);
         }
-        matches
     }
 }
 
@@ -797,10 +804,20 @@ impl<'a> Describer<'a> {
         })
     }
 
-    fn decode_triple_evicting(&mut self, s: Id, p: Id, o: Id) -> Result<Option<Triple>> {
+    /// Decode `(s, p, o)` under a live `Charge<'a>` that stays attached to the returned
+    /// `Option<Triple>` until the caller transfers admission to output credit or drops the
+    /// decoded triple. Returns `(decode_charge, triple)` so `triple` always drops before its
+    /// credit on error or unwind.
+    fn decode_triple_evicting(
+        &mut self,
+        s: Id,
+        p: Id,
+        o: Id,
+    ) -> Result<(Charge<'a>, Option<Triple>)> {
         self.with_hoist_eviction(|d| {
             let decode = d.ctx.charge(0)?;
-            d.decode_triple_checked(s, p, o, &decode)
+            let triple = d.decode_triple_checked(s, p, o, &decode)?;
+            Ok((decode, triple))
         })
     }
 
@@ -1027,7 +1044,8 @@ impl<'a> Describer<'a> {
             self.truncated = true;
             return Ok(());
         }
-        if let Some(triple) = self.decode_triple_evicting(s, p, o)? {
+        let (decode, triple) = self.decode_triple_evicting(s, p, o)?;
+        if let Some(triple) = triple {
             let payload = described_triple_bytes(self.ctx, &triple)?;
             // Admit both the triple's owned payload and the Vec<Triple> growth slot
             // envelope so `Described::into_output` never exceeds its original admission.
@@ -1046,6 +1064,7 @@ impl<'a> Describer<'a> {
             }
             self.out.push(triple);
         }
+        drop(decode);
         Ok(())
     }
 
@@ -1252,11 +1271,16 @@ impl<'a> Describer<'a> {
         if !self.reifiers.contains_key(&(s, p, o)) {
             let mut found: Vec<(Id, u64)> = Vec::new();
             if let Some(reifies) = self.reifies {
-                let tt_id = if let Some(triple) = self.decode_triple_evicting(s, p, o)? {
-                    let tt = Term::Triple(Box::new(triple));
-                    self.ctx.snap.lookup_term(&tt)
-                } else {
-                    None
+                let tt_id = {
+                    let (decode, triple) = self.decode_triple_evicting(s, p, o)?;
+                    let tt_id = if let Some(triple) = triple {
+                        let tt = Term::Triple(Box::new(triple));
+                        self.ctx.snap.lookup_term(&tt)
+                    } else {
+                        None
+                    };
+                    drop(decode);
+                    tt_id
                 };
                 if let Some(tt) = tt_id {
                     for [r, _, _, g] in self.quads_evicting(Perm::Pos, &[reifies.0, tt.0])? {
@@ -1266,13 +1290,47 @@ impl<'a> Describer<'a> {
                 }
             }
             if let Some([rs, rp, ro]) = self.statement {
-                if let Some(subj_idx) = self.hoisted_rdf11.as_mut() {
-                    let matches = subj_idx.take(p, o);
-                    for (r, g) in matches {
-                        self.reserve(128)?;
-                        found.push((r, g));
+                let mut use_exact_probe = self.hoisted_rdf11.is_none();
+                if !use_exact_probe {
+                    let match_len = self
+                        .hoisted_rdf11
+                        .as_ref()
+                        .and_then(|idx| idx.by_po.get(&(p, o)))
+                        .map_or(0, Vec::len);
+                    if match_len > 0 {
+                        let needed = (match_len as u64).saturating_mul(128);
+                        let next = self.bytes.saturating_add(needed);
+                        // Admit `found` before detaching `matches` from the charged hoist
+                        // index. If the mandatory charge cannot fit while the hoist index
+                        // is live, evict the hoist index (releasing its allocation and
+                        // credit) and fall back cleanly to exact per-pair probes without
+                        // double-reserving.
+                        let (res, refused) = self.ctx.optional_eval(|| self.charge.resize(next));
+                        match res {
+                            Ok(()) if !refused => {
+                                self.bytes = next;
+                                let subj_idx = self.hoisted_rdf11.as_mut().unwrap();
+                                let (matches, release_bytes) = subj_idx.take_raw(p, o);
+                                if found.is_empty() {
+                                    found = matches;
+                                } else {
+                                    found.extend(matches);
+                                }
+                                subj_idx.release_after_consume(release_bytes);
+                            }
+                            Ok(()) => {
+                                self.evict_hoisted_rdf11();
+                                use_exact_probe = true;
+                            }
+                            Err(ref err) if super::ctx::is_memory_refusal(err) => {
+                                self.evict_hoisted_rdf11();
+                                use_exact_probe = true;
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
-                } else {
+                }
+                if use_exact_probe {
                     for [r, _, _, g] in self.quads(Perm::Pos, &[rs.0, s.0])? {
                         let has = |pred: Id, obj: Id| -> Result<bool> {
                             Ok(self
@@ -2392,5 +2450,200 @@ mod reification_hoisting_tests {
             gd_visible.index_subject_statements(s_id, &quads),
             Err(Error::Cancelled)
         ));
+    }
+
+    #[test]
+    fn live_credit_covers_decode_and_detached_reifiers_under_pressure() {
+        // 1. `decode_triple_evicting` returns a live `Charge<'_>` covering the decoded
+        //    triple until dropped, preventing any uncharged window during emit or RDF 1.2 lookup.
+        let big = "a".repeat(32 * 1024);
+        let trig_decode = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:big \"{big}\" ; ex:small \"ok\" .\n\
+             ex:r rdf:subject ex:s ; rdf:predicate ex:small ; rdf:object \"ok\" .\n"
+        );
+        let store_decode = load_trig(&trig_decode);
+        let snap_decode = store_decode.snapshot();
+        let s_id = snap_decode.lookup_iri(&format!("{EX}s")).unwrap();
+        let p_big = snap_decode.lookup_iri(&format!("{EX}big")).unwrap();
+        let desc_opts = DescribeOptions::default();
+        let ctx_decode = Ctx::new(snap_decode);
+        let st_decode = setup(&ctx_decode, &desc_opts, false).unwrap();
+        let mut d_decode = Describer {
+            ctx: &ctx_decode,
+            opts: &desc_opts,
+            default: st_decode.default,
+            named: st_decode.named,
+            inferred: st_decode.inferred,
+            reifies: st_decode.reifies,
+            statement: st_decode.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx_decode, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let quads_decode = d_decode.quads(Perm::Spo, &[s_id.0]).unwrap();
+        let o_big = quads_decode
+            .iter()
+            .find(|q| q[1] == p_big)
+            .expect("big literal quad")[2];
+        let baseline = ctx_decode.live_bytes();
+        let (decode_guard, triple) = d_decode.decode_triple_evicting(s_id, p_big, o_big).unwrap();
+        assert!(triple.is_some());
+        assert!(
+            ctx_decode.live_bytes() >= baseline + 32 * 1024,
+            "decoded triple must remain charged while guard is held (baseline={baseline}, live={})",
+            ctx_decode.live_bytes()
+        );
+        drop(triple);
+        drop(decode_guard);
+        assert_eq!(ctx_decode.live_bytes(), baseline);
+
+        // 2. Detached reifier candidate vectors keep hoist credit until consumed/released,
+        //    and if `found`'s mandatory charge cannot fit while the hoist index is live,
+        //    `reifiers_of` evicts the hoist index and falls back cleanly to exact probes.
+        const N_REIF: usize = 64;
+        let mut trig_reif = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:p ex:o1, ex:o2 .\n"
+        );
+        for i in 0..N_REIF {
+            trig_reif.push_str(&format!(
+                "ex:r1_{i} rdf:subject ex:s ; rdf:predicate ex:p ; rdf:object ex:o1 .\n\
+                 ex:r2_{i} rdf:subject ex:s ; rdf:predicate ex:p ; rdf:object ex:o2 .\n"
+            ));
+        }
+        let store_reif = load_trig(&trig_reif);
+        let snap_reif = store_reif.snapshot();
+        let s_reif = snap_reif.lookup_iri(&format!("{EX}s")).unwrap();
+        let p_reif = snap_reif.lookup_iri(&format!("{EX}p")).unwrap();
+        let o1_reif = snap_reif.lookup_iri(&format!("{EX}o1")).unwrap();
+        let o2_reif = snap_reif.lookup_iri(&format!("{EX}o2")).unwrap();
+
+        // 2a. `take_raw` preserves hoist credit while `matches` is live; `release_after_consume` releases it.
+        let ctx_raw = Ctx::new(snap_reif.clone());
+        let st_raw = setup(&ctx_raw, &desc_opts, false).unwrap();
+        let d_raw = Describer {
+            ctx: &ctx_raw,
+            opts: &desc_opts,
+            default: st_raw.default,
+            named: st_raw.named,
+            inferred: st_raw.inferred,
+            reifies: st_raw.reifies,
+            statement: st_raw.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx_raw, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let quads_raw = d_raw.quads(Perm::Spo, &[s_reif.0]).unwrap();
+        let mut idx_raw = d_raw.index_subject_statements(s_reif, &quads_raw).unwrap();
+        let before_take = ctx_raw.live_bytes();
+        let (detached, rel) = idx_raw.take_raw(p_reif, o1_reif);
+        assert_eq!(detached.len(), N_REIF);
+        assert_eq!(
+            ctx_raw.live_bytes(),
+            before_take,
+            "hoist credit must remain live while detached candidate vec is still alive"
+        );
+        drop(detached);
+        idx_raw.release_after_consume(rel);
+        assert!(
+            ctx_raw.live_bytes() < before_take,
+            "credit must shrink after detached candidate vec is consumed/dropped"
+        );
+        let (detached2, rel2) = idx_raw.take_raw(p_reif, o2_reif);
+        assert_eq!(detached2.len(), N_REIF);
+        drop(detached2);
+        idx_raw.release_after_consume(rel2);
+        assert_eq!(idx_raw.charge.bytes, 0);
+
+        // 2b. When `found`'s mandatory charge (128 B) cannot fit alongside the live hoist
+        //     index, `reifiers_of` evicts the hoist index and falls back cleanly to exact
+        //     probes without latching `has_memory_failure()`.
+        let mut trig_evict = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:p ex:o0"
+        );
+        for i in 1..256 {
+            trig_evict.push_str(&format!(", ex:o{i}"));
+        }
+        trig_evict.push_str(" .\nex:r rdf:subject ex:s ; rdf:predicate ex:p");
+        for i in 0..256 {
+            trig_evict.push_str(&format!(" ; rdf:object ex:o{i}"));
+        }
+        trig_evict.push_str(" .\n");
+        let store_evict = load_trig(&trig_evict);
+        let snap_evict = store_evict.snapshot();
+        let s_ev = snap_evict.lookup_iri(&format!("{EX}s")).unwrap();
+        let p_ev = snap_evict.lookup_iri(&format!("{EX}p")).unwrap();
+        let o0_ev = snap_evict.lookup_iri(&format!("{EX}o0")).unwrap();
+        let mut ctx_ev = Ctx::new(snap_evict);
+        ctx_ev.mem_limit = 256 * 1024;
+        let st_ev = setup(&ctx_ev, &desc_opts, false).unwrap();
+        let mut d_ev = Describer {
+            ctx: &ctx_ev,
+            opts: &desc_opts,
+            default: st_ev.default,
+            named: st_ev.named,
+            inferred: st_ev.inferred,
+            reifies: st_ev.reifies,
+            statement: st_ev.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx_ev, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let quads_ev = d_ev.quads(Perm::Spo, &[s_ev.0]).unwrap();
+        let hoist_ev = d_ev.index_subject_statements(s_ev, &quads_ev).unwrap();
+        drop(quads_ev);
+        assert!(hoist_ev.charge.bytes >= 32 * 1024);
+        d_ev.hoisted_rdf11 = Some(hoist_ev);
+        // Hold pressure so only 64 B of headroom remains (< 128 B needed for `found`),
+        // forcing eviction in `reifiers_of`'s RDF 1.1 branch and clean exact-probe fallback.
+        let headroom = ctx_ev.mem_limit.saturating_sub(ctx_ev.live_bytes());
+        let _pressure = ctx_ev.charge(headroom.saturating_sub(64)).unwrap();
+        HOIST_EVICTIONS.with(|c| c.set(0));
+        let reifs = d_ev
+            .reifiers_of(s_ev, p_ev, o0_ev, Source::Default)
+            .unwrap();
+        assert_eq!(reifs.len(), 1);
+        assert!(d_ev.hoisted_rdf11.is_none());
+        assert!(d_ev.hoist_evicted);
+        assert_eq!(HOIST_EVICTIONS.with(std::cell::Cell::get), 1);
+        assert!(!ctx_ev.has_memory_failure());
     }
 }
