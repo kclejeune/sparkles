@@ -2273,6 +2273,70 @@ fn node2vec_service_budgets_walk_scratch_and_preserves_seeded_results() {
 }
 
 #[test]
+fn node2vec_service_dispatches_parallel_when_concurrency_above_one() {
+    let mut ttl = String::new();
+    for a in 0..6 {
+        for b in (a + 1)..6 {
+            ttl.push_str(&format!("ex:n{a} ex:p ex:n{b} . ex:n{b} ex:p ex:n{a} .\n"));
+            let (c, d) = (a + 6, b + 6);
+            ttl.push_str(&format!("ex:n{c} ex:p ex:n{d} . ex:n{d} ex:p ex:n{c} .\n"));
+        }
+    }
+    ttl.push_str("ex:n5 ex:p ex:n6 . ex:n6 ex:p ex:n5 .\n");
+    let s = store_of(&ttl);
+    let options = QueryOptions::default();
+
+    // Default (no algo:concurrency) and explicit algo:concurrency 1 stay bit-for-bit identical.
+    let q_default = format!(
+        "{PREFIXES}SELECT ?n ?e WHERE {{ SERVICE algo:node2vec {{ [] algo:predicate ex:p ; \
+         algo:dimension 8 ; algo:walkLength 10 ; algo:walksPerNode 4 ; \
+         algo:windowSize 3 ; algo:negativeSamples 2 ; algo:epochs 1 ; algo:seed 17 ; \
+         algo:node ?n ; algo:embedding ?e }} }}"
+    );
+    let q_one = format!(
+        "{PREFIXES}SELECT ?n ?e WHERE {{ SERVICE algo:node2vec {{ [] algo:predicate ex:p ; \
+         algo:dimension 8 ; algo:walkLength 10 ; algo:walksPerNode 4 ; \
+         algo:windowSize 3 ; algo:negativeSamples 2 ; algo:epochs 1 ; algo:seed 17 ; \
+         algo:concurrency 1 ; algo:node ?n ; algo:embedding ?e }} }}"
+    );
+    let r_def = query(s.snapshot(), &q_default, &options).unwrap();
+    let r_one = query(s.snapshot(), &q_one, &options).unwrap();
+    assert_eq!(r_def.len(), 12);
+    assert_retained_rows_eq!(r_def.rows().unwrap(), r_one.rows().unwrap());
+
+    // Explicit algo:concurrency 4 dispatches parallel SGD on the admitted pool and returns
+    // valid embeddings for every node (and charges parallel stripe locks to the budget).
+    let q_par = format!(
+        "{PREFIXES}SELECT ?n ?e WHERE {{ SERVICE algo:node2vec {{ [] algo:predicate ex:p ; \
+         algo:dimension 8 ; algo:walkLength 10 ; algo:walksPerNode 4 ; \
+         algo:windowSize 3 ; algo:negativeSamples 2 ; algo:epochs 1 ; algo:seed 17 ; \
+         algo:concurrency 4 ; algo:node ?n ; algo:embedding ?e }} }}"
+    );
+    let r_par = query(s.snapshot(), &q_par, &options).unwrap();
+    assert_eq!(r_par.len(), 12);
+
+    // Witness parallel dispatch when the process admits > 1 algorithm thread: parallel
+    // stripe locks (2 * 64 * 64 = 8192 bytes) exceed a 6000-byte budget that fits sequential.
+    if sparkles_core::algo::pool::capacity() >= 2 {
+        let q_seq_budget = format!(
+            "{PREFIXES}SELECT ?n ?e WHERE {{ SERVICE algo:node2vec {{ [] algo:predicate ex:p ; \
+             algo:dimension 8 ; algo:walkLength 10 ; algo:walksPerNode 4 ; \
+             algo:windowSize 3 ; algo:negativeSamples 2 ; algo:epochs 1 ; algo:seed 17 ; \
+             algo:concurrency 1 ; algo:maxMemory 6000 ; algo:node ?n ; algo:embedding ?e }} }}"
+        );
+        let q_par_budget = q_seq_budget.replace("algo:concurrency 1", "algo:concurrency 4");
+        assert_eq!(
+            query(s.snapshot(), &q_seq_budget, &options).unwrap().len(),
+            12
+        );
+        assert!(matches!(
+            query(s.snapshot(), &q_par_budget, &options),
+            Err(sparkles_core::Error::BudgetExceeded(_))
+        ));
+    }
+}
+
+#[test]
 fn a_running_algorithm_stops_on_cancel_and_on_timeout() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};

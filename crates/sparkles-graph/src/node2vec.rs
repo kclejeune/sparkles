@@ -518,52 +518,69 @@ impl<T> std::ops::DerefMut for Buffer<'_, T> {
     }
 }
 
+/// Exact Bernoulli(`p`) coin flip over the full `f64` probability range `[0.0, 1.0]`.
+///
+/// Uses a single 53-bit draw for ordinary probabilities and an exact dyadic refinement
+/// for very small positive probabilities (`p < 2^-40`) so rare positive edges (e.g.
+/// weight ratio `2^-35` or `2^-100`) are never rounded down to zero.
 #[inline]
-fn prob_to_u32(p: f64) -> u32 {
-    if !p.is_finite() || p <= 0.0 {
-        0
-    } else if p >= 1.0 {
-        u32::MAX
-    } else {
-        let v = (p * 4_294_967_296.0).round();
-        if v >= 4_294_967_295.0 {
-            u32::MAX
-        } else {
-            v as u32
+fn flip_prob(rng: &mut Rng, mut p: f64) -> bool {
+    if p >= 1.0 {
+        return true;
+    }
+    if p <= 0.0 || p.is_nan() {
+        return false;
+    }
+    const DYADIC_CUTOFF: f64 = 1.0 / ((1u64 << 40) as f64);
+    if p >= DYADIC_CUTOFF {
+        return rng.next_f64() < p;
+    }
+    const SCALE: f64 = (1u64 << 53) as f64;
+    loop {
+        let u = (rng.next_u64() >> 11) as f64;
+        let scaled = p * SCALE;
+        let hi = scaled.floor();
+        if u < hi {
+            return true;
+        }
+        if u > hi {
+            return false;
+        }
+        p = scaled - hi;
+        if p <= 0.0 || p.is_nan() {
+            return false;
         }
     }
 }
 
-/// Fill one Vose alias table slice `thresh[..k]` and `alias[..k]` from `scaled[..k]`
-/// (containing raw non-negative weights whose sum is `total > 0`), using `worklist[..k]`
-/// as a dual-ended small/large stack.
+/// Transform raw non-negative weights in `prob[..k]` (with sum `total > 0`) in place into
+/// a Vose alias table (`prob[..k]`, `alias[..k]`), using `worklist[..k]` as a dual-ended
+/// small/large stack.
 fn build_vose_slice(
-    scaled: &mut [f64],
+    prob: &mut [f64],
     worklist: &mut [u32],
-    thresh: &mut [u32],
     alias: &mut [u32],
     total: f64,
     work: &mut Work<'_>,
     phase: &'static str,
 ) -> Result<()> {
-    let k = scaled.len();
+    let k = prob.len();
     debug_assert_eq!(worklist.len(), k);
-    debug_assert_eq!(thresh.len(), k);
     debug_assert_eq!(alias.len(), k);
     if k == 0 {
         return Ok(());
     }
     if k == 1 {
-        thresh[0] = u32::MAX;
+        prob[0] = 1.0;
         alias[0] = 0;
         return Ok(());
     }
-    let scale = k as f64 / total;
+    let kf = k as f64;
     let mut s_len = 0usize;
     let mut l_start = k;
-    for (i, w) in scaled.iter_mut().enumerate() {
+    for (i, w) in prob.iter_mut().enumerate() {
         work.tick(phase)?;
-        *w *= scale;
+        *w = (*w / total) * kf;
         if *w < 1.0 {
             worklist[s_len] = i as u32;
             s_len += 1;
@@ -578,10 +595,11 @@ fn build_vose_slice(
         let s = worklist[s_len] as usize;
         let l = worklist[l_start] as usize;
         l_start += 1;
-        thresh[s] = prob_to_u32(scaled[s]);
+        let ps = prob[s].clamp(0.0, 1.0);
+        prob[s] = ps;
         alias[s] = l as u32;
-        let rem = (scaled[l] + scaled[s]) - 1.0;
-        scaled[l] = rem;
+        let rem = (prob[l] + ps) - 1.0;
+        prob[l] = rem;
         if rem < 1.0 {
             worklist[s_len] = l as u32;
             s_len += 1;
@@ -594,14 +612,14 @@ fn build_vose_slice(
         work.tick(phase)?;
         let l = worklist[l_start] as usize;
         l_start += 1;
-        thresh[l] = u32::MAX;
+        prob[l] = 1.0;
         alias[l] = l as u32;
     }
     while s_len > 0 {
         work.tick(phase)?;
         s_len -= 1;
         let s = worklist[s_len] as usize;
-        thresh[s] = u32::MAX;
+        prob[s] = 1.0;
         alias[s] = s as u32;
     }
     Ok(())
@@ -609,7 +627,7 @@ fn build_vose_slice(
 
 /// Vose alias table for O(1) negative sampling over `0..n`.
 struct AliasTable<'a> {
-    thresh: Buffer<'a, u32>,
+    prob: Buffer<'a, f64>,
     alias: Buffer<'a, u32>,
 }
 
@@ -625,7 +643,7 @@ impl<'a> AliasTable<'a> {
         }
         // Incoming CSR ownership is the separate graph/transpose accounting contract.
         // Acquire it once and release it immediately after extracting degrees.
-        let mut scaled = Buffer::new("noise-scaled", n, ctl)?;
+        let mut prob = Buffer::new("noise", n, ctl)?;
         let mut total = 0.0f64;
         {
             let incoming = g.inn(ctl)?;
@@ -635,31 +653,20 @@ impl<'a> AliasTable<'a> {
                 let w = ((g.out.deg(u) + if g.symmetric { 0 } else { inn.deg(u) }) as f64 + 1.0)
                     .powf(0.75);
                 total += w;
-                scaled.push(w)?;
+                prob.push(w)?;
             }
         }
         let mut worklist = Buffer::new("noise-worklist", n, ctl)?.filled(0u32, work, "noise")?;
-        let mut thresh = Buffer::new("noise", n, ctl)?.filled(0u32, work, "noise")?;
         let mut alias = Buffer::new("noise-alias", n, ctl)?.filled(0u32, work, "noise")?;
-        build_vose_slice(
-            &mut scaled,
-            &mut worklist,
-            &mut thresh,
-            &mut alias,
-            total,
-            work,
-            "noise",
-        )?;
+        build_vose_slice(&mut prob, &mut worklist, &mut alias, total, work, "noise")?;
         drop(worklist);
-        drop(scaled);
-        Ok(Self { thresh, alias })
+        Ok(Self { prob, alias })
     }
 
     #[inline]
     fn sample(&self, rng: &mut Rng) -> usize {
-        let i = rng.below(self.thresh.len());
-        let u = (rng.next_u64() >> 32) as u32;
-        if u < self.thresh[i] {
+        let i = rng.below(self.prob.len());
+        if flip_prob(rng, self.prob[i]) {
             i
         } else {
             self.alias[i] as usize
@@ -669,7 +676,7 @@ impl<'a> AliasTable<'a> {
 
 /// Per-node Vose alias table over outgoing edges of a weighted graph.
 struct EdgeAlias<'a> {
-    thresh: Buffer<'a, u32>,
+    prob: Buffer<'a, f64>,
     alias: Buffer<'a, u32>,
 }
 
@@ -687,10 +694,9 @@ impl<'a> EdgeAlias<'a> {
             .expect("EdgeAlias::build requires weighted CSR");
         let m = g.out.nnz();
         let n = g.n();
-        let mut thresh =
-            Buffer::new("edge-alias-thresh", m, ctl)?.filled(0u32, work, "edge-alias")?;
+        let mut prob =
+            Buffer::new("edge-alias-prob", m, ctl)?.filled(0.0f64, work, "edge-alias")?;
         let mut alias = Buffer::new("edge-alias-idx", m, ctl)?.filled(0u32, work, "edge-alias")?;
-        let mut scaled = Buffer::new("edge-alias-scaled", max_degree, ctl)?;
         let mut worklist = Buffer::new("edge-alias-worklist", max_degree, ctl)?;
         for u in 0..n as u32 {
             work.tick("edge-alias")?;
@@ -702,10 +708,9 @@ impl<'a> EdgeAlias<'a> {
             if k >= u32::MAX as usize {
                 return Err(bad("node2vec", "node degree overflows"));
             }
-            scaled.clear();
             worklist.clear();
             let mut total = 0.0f64;
-            for &wi in &weights[range.clone()] {
+            for (dst, &wi) in prob[range.clone()].iter_mut().zip(&weights[range.clone()]) {
                 work.tick("edge-alias")?;
                 if !wi.is_finite() || wi < 0.0 {
                     return Err(bad(
@@ -715,18 +720,17 @@ impl<'a> EdgeAlias<'a> {
                 }
                 let w = wi as f64;
                 total += w;
-                scaled.push(w)?;
+                *dst = w;
                 worklist.push(0)?;
             }
             if total <= 0.0 {
-                thresh[range.start] = 0;
+                prob[range.start] = 0.0;
                 alias[range.start] = u32::MAX;
                 continue;
             }
             build_vose_slice(
-                &mut scaled,
+                &mut prob[range.clone()],
                 &mut worklist,
-                &mut thresh[range.clone()],
                 &mut alias[range],
                 total,
                 work,
@@ -734,8 +738,7 @@ impl<'a> EdgeAlias<'a> {
             )?;
         }
         drop(worklist);
-        drop(scaled);
-        Ok(Self { thresh, alias })
+        Ok(Self { prob, alias })
     }
 
     #[inline]
@@ -750,8 +753,7 @@ impl<'a> EdgeAlias<'a> {
         }
         let j = rng.below(len);
         let idx = start + j;
-        let u = (rng.next_u64() >> 32) as u32;
-        if u < self.thresh[idx] {
+        if flip_prob(rng, self.prob[idx]) {
             j
         } else {
             self.alias[idx] as usize
@@ -759,11 +761,16 @@ impl<'a> EdgeAlias<'a> {
     }
 }
 
+/// Normalized second-order bias factors in `[0.0, 1.0]`, avoiding reciprocal overflow
+/// for arbitrarily small finite `return_factor` (`p`) or `in_out_factor` (`q`).
 #[derive(Clone, Copy)]
 struct Bias {
-    inv_p: f64,
-    inv_q: f64,
-    max_alpha: f64,
+    /// `min(1, p, q) / p` in `[0.0, 1.0]`
+    norm_return: f64,
+    /// `min(1, p, q)` in `(0.0, 1.0]`
+    norm_common: f64,
+    /// `min(1, p, q) / q` in `[0.0, 1.0]`
+    norm_out: f64,
     min_non_return: f64,
     max_non_return: f64,
     unbiased: bool,
@@ -772,14 +779,16 @@ struct Bias {
 
 impl Bias {
     fn new(p: &Params) -> Self {
-        let inv_p = 1.0 / p.return_factor;
-        let inv_q = 1.0 / p.in_out_factor;
+        let m = p.return_factor.min(p.in_out_factor).min(1.0);
+        let norm_return = (m / p.return_factor).clamp(0.0, 1.0);
+        let norm_common = m.clamp(0.0, 1.0);
+        let norm_out = (m / p.in_out_factor).clamp(0.0, 1.0);
         Self {
-            inv_p,
-            inv_q,
-            max_alpha: 1.0_f64.max(inv_p).max(inv_q),
-            min_non_return: 1.0_f64.min(inv_q),
-            max_non_return: 1.0_f64.max(inv_q),
+            norm_return,
+            norm_common,
+            norm_out,
+            min_non_return: norm_common.min(norm_out),
+            max_non_return: norm_common.max(norm_out),
             unbiased: p.return_factor == 1.0 && p.in_out_factor == 1.0,
             q_is_one: p.in_out_factor == 1.0,
         }
@@ -788,9 +797,10 @@ impl Bias {
 
 /// One step of a walk from `cur`, which it reached from `prev` (`None` at the start).
 ///
-/// Uses O(1) acceptance-rejection sampling with uniform proposals (unweighted) or Vose
-/// alias proposals (weighted), falling back after `deg(cur).min(64)` rejections to an
-/// exact single-pass weighted reservoir scan so extreme `p`/`q` cannot stall.
+/// Uses O(1) acceptance-rejection sampling with normalized acceptance probabilities in
+/// `[0, 1]` and uniform proposals (unweighted) or Vose alias proposals (weighted),
+/// falling back after `deg(cur).min(64)` rejections to an exact single-pass weighted
+/// reservoir scan so extreme `p`/`q` cannot stall or overflow.
 fn step(
     g: super::graph::GraphView<'_>,
     bias: &Bias,
@@ -848,46 +858,76 @@ fn step(
             None => rng.below(k),
         };
         let x = row[j];
-        let r = rng.next_f64() * bias.max_alpha;
+        let r = rng.next_f64();
         if x == t {
-            if r < bias.inv_p {
+            if r < bias.norm_return {
                 return Ok(Some(x));
             }
         } else if r < bias.min_non_return {
             return Ok(Some(x));
         } else if r < bias.max_non_return {
-            let alpha = if g.out.has(t, x) { 1.0 } else { bias.inv_q };
+            let alpha = if g.out.has(t, x) {
+                bias.norm_common
+            } else {
+                bias.norm_out
+            };
             if r < alpha {
                 return Ok(Some(x));
             }
         }
     }
     // Exact single-pass weighted reservoir fallback when rejection rate is extreme.
+    // Normalize base weights by row max so `base_norm * alpha` is always in `[0.0, 1.0]`
+    // and never overflows `f64` even with `f32::MAX` weights.
     let w = g.out.wrow(cur);
+    let max_w = match w {
+        Some(ws) => {
+            let mut m = 0.0f64;
+            for &wi in ws {
+                work.tick("neighbor")?;
+                m = m.max(wi as f64);
+            }
+            if m <= 0.0 {
+                return Ok(None);
+            }
+            m
+        }
+        None => 1.0,
+    };
     let mut total = 0.0f64;
     let mut chosen = None;
     for (i, &x) in row.iter().enumerate() {
         work.tick("neighbor")?;
-        let base = w.map_or(1.0, |w| w[i] as f64);
+        let base = w.map_or(1.0, |ws| (ws[i] as f64) / max_w);
         if base <= 0.0 {
             continue;
         }
         let alpha = if x == t {
-            bias.inv_p
+            bias.norm_return
         } else if bias.q_is_one || g.out.has(t, x) {
-            1.0
+            bias.norm_common
         } else {
-            bias.inv_q
+            bias.norm_out
         };
         let a = base * alpha;
         if a > 0.0 {
             total += a;
-            if chosen.is_none() || rng.next_f64() * total < a {
+            if chosen.is_none() || flip_prob(rng, a / total) {
                 chosen = Some(x);
             }
         }
     }
-    Ok(chosen)
+    if chosen.is_some() {
+        return Ok(chosen);
+    }
+    // At most one bias class can underflow `m / factor` to 0.0; if `chosen` is still
+    // `None`, every positive-weight edge in this row belongs to that single class and
+    // shares the same bias factor, so sampling proportionally to base edge weight is exact.
+    let j = match edge_alias {
+        Some(ea) => ea.sample_nonempty(range.start, k, rng),
+        None => rng.below(k),
+    };
+    Ok(Some(row[j]))
 }
 
 /// Cache-line padded spinlock used for striped per-row mutual exclusion in parallel SGD.
@@ -901,23 +941,40 @@ impl PaddedLock {
     }
 
     #[inline]
-    fn lock(&self) -> LockGuard<'_> {
-        let mut spins = 0u32;
-        while self
+    fn lock(&self, work: &mut Work<'_>) -> Result<LockGuard<'_>> {
+        if self
             .0
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
+            .is_ok()
         {
+            return Ok(LockGuard(self));
+        }
+        self.lock_contended(work)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_contended(&self, work: &mut Work<'_>) -> Result<LockGuard<'_>> {
+        let mut spins = 0u32;
+        loop {
+            if self
+                .0
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(LockGuard(self));
+            }
             while self.0.load(Ordering::Relaxed) {
+                work.tick("lock-wait")?;
                 if spins < 64 {
                     spins += 1;
                     std::hint::spin_loop();
                 } else {
+                    work.check()?;
                     std::thread::yield_now();
                 }
             }
         }
-        LockGuard(self)
     }
 }
 
@@ -947,28 +1004,51 @@ impl SyncF32Slice {
         unsafe { &*(std::ptr::from_mut(data) as *const Self) }
     }
 
-    /// Borrow `range` mutably while the caller holds the stripe lock covering `range`.
+    /// Borrow `start..start + len` mutably while `_guard` holds the stripe lock covering it.
     ///
     /// # Safety
-    /// The caller must hold the lock protecting all indices in `range` and must not create
-    /// overlapping references to `range`.
+    /// `_guard` must lock the stripe protecting all indices in `start..start + len`, and
+    /// no overlapping reference to those indices may exist during `'g`.
     #[inline]
     #[allow(clippy::mut_from_ref)]
-    unsafe fn row_mut(&self, start: usize, len: usize) -> &mut [f32] {
-        debug_assert!(start + len <= self.0.len());
-        // SAFETY: Caller holds exclusive lock for `start..start+len`, which is in bounds.
-        unsafe { std::slice::from_raw_parts_mut(self.0[start].get(), len) }
+    unsafe fn row_mut<'g>(
+        &self,
+        _guard: &'g mut LockGuard<'_>,
+        start: usize,
+        len: usize,
+    ) -> &'g mut [f32] {
+        assert!(
+            start
+                .checked_add(len)
+                .is_some_and(|end| end <= self.0.len())
+        );
+        // SAFETY: Pointer is derived from the full `[UnsafeCell<f32>]` slice via
+        // `as_ptr().add(start)` + `UnsafeCell::raw_get` (preserving multi-element
+        // provenance under Stacked/Tree Borrows), and `_guard` enforces exclusivity.
+        unsafe {
+            let ptr = UnsafeCell::raw_get(self.0.as_ptr().add(start));
+            std::slice::from_raw_parts_mut(ptr, len)
+        }
     }
 
-    /// Borrow `range` immutably while the caller holds the stripe lock covering `range`.
+    /// Borrow `start..start + len` immutably while `_guard` holds the stripe lock covering it.
     ///
     /// # Safety
-    /// The caller must hold the lock protecting all indices in `range`.
+    /// `_guard` must lock the stripe protecting all indices in `start..start + len`.
     #[inline]
-    unsafe fn row(&self, start: usize, len: usize) -> &[f32] {
-        debug_assert!(start + len <= self.0.len());
-        // SAFETY: Caller holds exclusive lock for `start..start+len`, which is in bounds.
-        unsafe { std::slice::from_raw_parts(self.0[start].get(), len) }
+    unsafe fn row<'g>(&self, _guard: &'g LockGuard<'_>, start: usize, len: usize) -> &'g [f32] {
+        assert!(
+            start
+                .checked_add(len)
+                .is_some_and(|end| end <= self.0.len())
+        );
+        // SAFETY: Pointer is derived from the full `[UnsafeCell<f32>]` slice via
+        // `as_ptr().add(start)` + `UnsafeCell::raw_get` (preserving multi-element
+        // provenance under Stacked/Tree Borrows), and `_guard` excludes concurrent writes.
+        unsafe {
+            let ptr = UnsafeCell::raw_get(self.0.as_ptr().add(start));
+            std::slice::from_raw_parts(ptr, len)
+        }
     }
 }
 
@@ -1091,15 +1171,15 @@ pub fn run_view_parallel(
         .checked_mul(2)
         .ok_or_else(|| bad("node2vec", "working memory overflows"))?;
     let noise_bytes = if need_noise {
-        bytes::<u32>(n)?
-            .checked_mul(2)
+        bytes::<f64>(n)?
+            .checked_add(bytes::<u32>(n)?)
             .ok_or_else(|| bad("node2vec", "working memory overflows"))?
     } else {
         0
     };
     let edge_alias_bytes = if need_edge_alias {
-        bytes::<u32>(g.out.nnz())?
-            .checked_mul(2)
+        bytes::<f64>(g.out.nnz())?
+            .checked_add(bytes::<u32>(g.out.nnz())?)
             .ok_or_else(|| bad("node2vec", "working memory overflows"))?
     } else {
         0
@@ -1350,9 +1430,9 @@ pub fn run_view_parallel(
                                     wwork.tick_n(d, "clear-gradient")?;
                                     slot.neu1e.fill(0.0);
                                     {
-                                        let _g0 = syn0_locks_ref[c_stripe].lock();
-                                        // SAFETY: `c_stripe` lock exclusively guards `center`'s row in `syn0`.
-                                        let row0 = unsafe { syn0_shared.row(l1, d) };
+                                        let g0 = syn0_locks_ref[c_stripe].lock(&mut wwork)?;
+                                        // SAFETY: `g0` locks `c_stripe`, guarding `center`'s row in `syn0`.
+                                        let row0 = unsafe { syn0_shared.row(&g0, l1, d) };
                                         slot.in_buf.copy_from_slice(row0);
                                     }
                                     for (j, &ctx_node) in
@@ -1381,9 +1461,11 @@ pub fn run_view_parallel(
                                             let t_stripe = lock_stripe(target, lock_mask);
                                             wwork.tick_n(d, "dot")?;
                                             wwork.tick_n(d, "update-output")?;
-                                            let _g1 = syn1_locks_ref[t_stripe].lock();
-                                            // SAFETY: `t_stripe` lock exclusively guards `target`'s row in `syn1`.
-                                            let output = unsafe { syn1_shared.row_mut(l2, d) };
+                                            let mut g1 =
+                                                syn1_locks_ref[t_stripe].lock(&mut wwork)?;
+                                            // SAFETY: `g1` locks `t_stripe`, exclusively guarding `target`'s row in `syn1`.
+                                            let output =
+                                                unsafe { syn1_shared.row_mut(&mut g1, l2, d) };
                                             let dot = dot_f32(&slot.in_buf, output, avx2);
                                             let gr = (label - fast_sigmoid(dot)) * alpha;
                                             if gr != 0.0 {
@@ -1399,9 +1481,9 @@ pub fn run_view_parallel(
                                     }
                                     wwork.tick_n(d, "update-input")?;
                                     {
-                                        let _g0 = syn0_locks_ref[c_stripe].lock();
-                                        // SAFETY: `c_stripe` lock exclusively guards `center`'s row in `syn0`.
-                                        let row0 = unsafe { syn0_shared.row_mut(l1, d) };
+                                        let mut g0 = syn0_locks_ref[c_stripe].lock(&mut wwork)?;
+                                        // SAFETY: `g0` locks `c_stripe`, exclusively guarding `center`'s row in `syn0`.
+                                        let row0 = unsafe { syn0_shared.row_mut(&mut g0, l1, d) };
                                         add_assign_f32(row0, &slot.neu1e, avx2);
                                     }
                                 }
@@ -1893,9 +1975,8 @@ mod tests {
         for name in [
             "syn0",
             "syn1",
-            "noise-scaled",
-            "noise-worklist",
             "noise",
+            "noise-worklist",
             "noise-alias",
             "order",
             "walk",
@@ -2369,12 +2450,7 @@ mod tests {
             Err(crate::Error::BudgetExceeded(_))
         ));
         assert_eq!(short.remaining(), peak - 1);
-        for name in [
-            "edge-alias-thresh",
-            "edge-alias-idx",
-            "edge-alias-scaled",
-            "edge-alias-worklist",
-        ] {
+        for name in ["edge-alias-prob", "edge-alias-idx", "edge-alias-worklist"] {
             let ctl = Control::new(Default::default(), None, 1_000_000);
             let fail = probe::fail(name);
             assert!(
@@ -2441,5 +2517,213 @@ mod tests {
         handle.join().unwrap();
         assert!(matches!(res, Err(crate::Error::Cancelled)), "{res:?}");
         assert_eq!(ctl.remaining(), 1 << 24);
+    }
+
+    #[test]
+    fn sync_f32_slice_multi_element_rows_keep_slice_provenance() {
+        let mut data = [0.0f32; 8];
+        let lock = PaddedLock::new();
+        let view = SyncF32Slice::from_mut(&mut data);
+        let ctl = Control::unlimited();
+        let mut work = Work::new(&ctl).unwrap();
+        {
+            let mut g = lock.lock(&mut work).unwrap();
+            // SAFETY: `g` exclusively locks `view` in this test.
+            let row = unsafe { view.row_mut(&mut g, 2, 4) };
+            for (i, slot) in row.iter_mut().enumerate() {
+                *slot = (i + 1) as f32;
+            }
+        }
+        {
+            let g = lock.lock(&mut work).unwrap();
+            // SAFETY: `g` prevents concurrent writers to `view`.
+            let row = unsafe { view.row(&g, 2, 4) };
+            assert_eq!(row, &[1.0, 2.0, 3.0, 4.0]);
+        }
+        assert_eq!(data, [0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn subnormal_bias_factors_and_huge_weights_stay_unbiased_without_overflow() {
+        let ctl = Control::unlimited();
+        let mut work = Work::new(&ctl).unwrap();
+        // Exact reviewer reproduction: 0 -> 1, 1 -> 0, 1 -> 2, p = q = 1e-310.
+        let g = digraph(3, &[(0, 1), (1, 0), (1, 2)]);
+        let p = Params {
+            return_factor: 1e-310,
+            in_out_factor: 1e-310,
+            ..Params::default()
+        };
+        let bias = Bias::new(&p);
+        let mut rng = Rng::new(42);
+        let mut c0 = 0usize;
+        let mut c2 = 0usize;
+        for _ in 0..10_000 {
+            match step(g.as_view(), &bias, None, Some(0), 1, &mut rng, &mut work)
+                .unwrap()
+                .unwrap()
+            {
+                0 => c0 += 1,
+                2 => c2 += 1,
+                other => panic!("unexpected target {other}"),
+            }
+        }
+        let frac0 = c0 as f64 / 10_000.0;
+        assert!(
+            (frac0 - 0.5).abs() < 0.03,
+            "expected ~0.50 split between 0 and 2, got c0={c0} c2={c2}"
+        );
+
+        // Extreme opposite factors where `norm_out = p / q` underflows to 0.0 on a directed
+        // graph with no return edge: fallback must still emit vertex 2, not terminate early.
+        let g_out = digraph(3, &[(0, 1), (1, 2)]);
+        let bias_underflow = Bias::new(&Params {
+            return_factor: 1e-310,
+            in_out_factor: 1e300,
+            ..Params::default()
+        });
+        assert_eq!(
+            step(
+                g_out.as_view(),
+                &bias_underflow,
+                None,
+                Some(0),
+                1,
+                &mut rng,
+                &mut work
+            )
+            .unwrap(),
+            Some(2)
+        );
+
+        // Large `f32::MAX` weights combined with tiny finite bias factors must not overflow.
+        let g_max = Graph::build(
+            super::super::RawEdges {
+                nodes: vec![0, 1, 2],
+                src: vec![0, 1, 1],
+                dst: vec![1, 0, 2],
+                w: Some(vec![1.0, f32::MAX, f32::MAX]),
+                symmetric: false,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &ctl,
+        )
+        .unwrap();
+        let ea = EdgeAlias::build(g_max.as_view(), 2, &ctl, &mut work).unwrap();
+        let mut m0 = 0usize;
+        let mut m2 = 0usize;
+        for _ in 0..4_000 {
+            match step(
+                g_max.as_view(),
+                &bias,
+                Some(&ea),
+                Some(0),
+                1,
+                &mut rng,
+                &mut work,
+            )
+            .unwrap()
+            .unwrap()
+            {
+                0 => m0 += 1,
+                2 => m2 += 1,
+                other => panic!("unexpected target {other}"),
+            }
+        }
+        assert!(
+            ((m0 as f64 / 4_000.0) - 0.5).abs() < 0.04,
+            "f32::MAX weights skewed: m0={m0} m2={m2}"
+        );
+    }
+
+    #[test]
+    fn edge_alias_preserves_tiny_positive_edge_probabilities() {
+        let ctl = Control::unlimited();
+        let mut work = Work::new(&ctl).unwrap();
+        // Exact reviewer reproduction: 0 -> 1 (w = 1.0) and 0 -> 2 (w = 2^-35).
+        let tiny = 2.0f32.powi(-35);
+        let g = Graph::build(
+            super::super::RawEdges {
+                nodes: vec![0, 1, 2],
+                src: vec![0, 0],
+                dst: vec![1, 2],
+                w: Some(vec![1.0f32, tiny]),
+                symmetric: false,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &ctl,
+        )
+        .unwrap();
+        let ea = EdgeAlias::build(g.as_view(), 2, &ctl, &mut work).unwrap();
+        // Effective probability of edge 1 (vertex 2) in the Vose table:
+        // sum over columns j of (prob[j] if j==1) + ((1 - prob[j]) if alias[j]==1), divided by 2.
+        let mut p_edge1 = 0.0f64;
+        for j in 0..2 {
+            if j == 1 {
+                p_edge1 += ea.prob[j];
+            }
+            if ea.alias[j] == 1 {
+                p_edge1 += 1.0 - ea.prob[j];
+            }
+        }
+        p_edge1 /= 2.0;
+        let expected = (tiny as f64) / (1.0 + tiny as f64);
+        assert!(
+            p_edge1 > 0.0 && ((p_edge1 - expected).abs() / expected) < 1e-12,
+            "lost rare edge probability: got {p_edge1:e}, expected {expected:e}"
+        );
+        // Verify dyadic coin handles `p = 0.0`, `p = 1.0`, and `p < 2^-40` without panic.
+        let mut rng = Rng::new(7);
+        assert!(!flip_prob(&mut rng, 0.0));
+        assert!(flip_prob(&mut rng, 1.0));
+        let _ = flip_prob(&mut rng, 2.0f64.powi(-100));
+    }
+
+    #[test]
+    fn stripe_lock_wait_observes_cancellation_timeout_and_peer_stop() {
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
+
+        for mode in ["cancel", "timeout", "peer-stop"] {
+            let lock = Arc::new(PaddedLock::new());
+            let holder_ctl = Control::unlimited();
+            let mut holder_work = Work::new(&holder_ctl).unwrap();
+            let held = lock.lock(&mut holder_work).unwrap();
+
+            let flag = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let deadline = (mode == "timeout").then(|| Instant::now() + Duration::from_millis(40));
+            let waiter_ctl = Control::new(flag.clone(), deadline, u64::MAX);
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let lock_w = lock.clone();
+            let stop_w = stop.clone();
+
+            let waiter = std::thread::spawn(move || {
+                let mut wwork = Work::with_stop(&waiter_ctl, &stop_w).unwrap();
+                entered_tx.send(()).unwrap();
+                lock_w.lock(&mut wwork).map(drop)
+            });
+
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            match mode {
+                "cancel" => flag.store(true, Ordering::Relaxed),
+                "peer-stop" => stop.store(true, Ordering::Release),
+                "timeout" => {}
+                _ => unreachable!(),
+            }
+            // Waiter must exit promptly WHILE `held` is STILL held by this thread.
+            let res = waiter.join().unwrap();
+            drop(held);
+            match mode {
+                "timeout" => assert!(matches!(res, Err(crate::Error::Timeout)), "{mode}: {res:?}"),
+                _ => assert!(
+                    matches!(res, Err(crate::Error::Cancelled)),
+                    "{mode}: {res:?}"
+                ),
+            }
+        }
     }
 }

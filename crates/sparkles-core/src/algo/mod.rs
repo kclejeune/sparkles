@@ -542,7 +542,7 @@ pub mod labelprop {
 }
 
 pub mod node2vec {
-    use super::{Control, Graph};
+    use super::{Control, Graph, Par};
     use crate::error::Result;
 
     pub use sparkles_graph::node2vec::Params;
@@ -551,6 +551,15 @@ pub mod node2vec {
         Ok(sparkles_graph::node2vec::run_view(
             g.as_view(),
             p,
+            ctl.as_inner(),
+        )?)
+    }
+
+    pub fn run_parallel(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<f32>> {
+        Ok(sparkles_graph::node2vec::run_view_parallel(
+            g.as_view(),
+            p,
+            par.as_inner(),
             ctl.as_inner(),
         )?)
     }

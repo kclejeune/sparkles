@@ -774,7 +774,8 @@ fn worker_prefix(slot: &mut Workspace, ctx: &PrefixCtx<'_>) -> WorkerResult<()> 
                     }
                 }
             }
-            admit_pairs(pairs, examined, p.max_pairs)?;
+            // Degree-1 nodes have exact raw candidate count `inn.deg(x) - 1`.
+            admit_pairs(pairs, inn.deg(x).saturating_sub(1), p.max_pairs)?;
             for &(v, sim) in &*scratch.heap {
                 poll.tick("similarity-output")?;
                 let need = slot
@@ -1026,13 +1027,44 @@ fn run_view_impl(
         &shared
     };
     let prefix_index = if p.similarity_cutoff > 0.0 && n > 1 {
-        let mut work_est = 0u64;
-        for x in 0..n as u32 {
-            let d = inn.deg(x) as u64;
-            work_est = work_est.saturating_add(d.saturating_mul(d.saturating_sub(1)));
-        }
+        let mut plan_work = Work::new(ctl)?;
+        let d_cut = p.degree_cutoff.max(1);
+        let max_partners = (n - 1) as u64;
         let min_work = (out.nnz() as u64).saturating_mul(4).max(256);
-        if force_prefix || work_est >= min_work {
+        // Compute an exact union upper bound `u_total >= C_raw` on the documented raw
+        // ordered nonself candidate count while polling `Work` on every node and edge.
+        // Only engage the prefix-filtered path (or `cutoff > 1.0` empty fast return)
+        // when `u_total <= p.max_pairs`, guaranteeing identical `maxPairs` enforcement
+        // on every input; otherwise fall back to the direct path which counts exact `C_raw`.
+        let mut u_total = 0u64;
+        let mut raw_paths = 0u64;
+        let mut within_upper = true;
+        for u in 0..n as u32 {
+            plan_work.tick("similarity-plan")?;
+            let du = out.deg(u);
+            if du < d_cut {
+                continue;
+            }
+            let mut sum_deg_minus_one = 0u64;
+            for &x in out.row(u) {
+                plan_work.tick("similarity-plan")?;
+                let others = inn.deg(x).saturating_sub(1) as u64;
+                sum_deg_minus_one = sum_deg_minus_one.saturating_add(others);
+            }
+            raw_paths = raw_paths.saturating_add(sum_deg_minus_one);
+            let node_upper = sum_deg_minus_one.min(max_partners);
+            match u_total.checked_add(node_upper) {
+                Some(next) if next <= p.max_pairs => u_total = next,
+                _ => {
+                    within_upper = false;
+                    break;
+                }
+            }
+            if p.max_pairs == u64::MAX && (force_prefix || raw_paths >= min_work) {
+                break;
+            }
+        }
+        if within_upper && (force_prefix || raw_paths >= min_work) {
             if p.similarity_cutoff > 1.0 {
                 ctl.check()?;
                 return Ok(Vec::new());
@@ -2654,9 +2686,9 @@ mod prefix_tests {
     #[test]
     fn prefix_filtering_avoids_hub_quadratic_blowup_with_exact_results() {
         // 3,000 source nodes each connect to a shared giant hub (node 3999) plus 3 rare
-        // neighbors inside small 5-node groups. Naive 2-hop expansion through node 3999
-        // generates 3,000 * 2,999 = 8,997,000 candidate pairs; prefix filtering with
-        // similarity_cutoff = 0.5 skips the hub completely and examines < 25,000 pairs!
+        // neighbors inside small 5-node groups. Raw 2-hop candidates through `hub` are
+        // 3,000 * 2,999 = 8,997,000: a lower `max_pairs` must still fail per the documented
+        // contract, while `max_pairs >= U_total` engages prefix filtering and skips `hub`.
         let num_sources = 3_000u32;
         let hub = 3_999u32;
         let mut edges = Vec::with_capacity(num_sources as usize * 4);
@@ -2670,13 +2702,27 @@ mod prefix_tests {
         }
         let g = digraph(hub + 1, &edges);
         for metric in [Metric::Jaccard, Metric::Cosine, Metric::Overlap] {
-            let p = Params {
+            let under_limit = Params {
                 metric,
                 top_k: 4,
                 similarity_cutoff: 0.5,
                 degree_cutoff: 1,
-                // Far below the 8.99M naive 2-hop pairs through `hub`!
                 max_pairs: 200_000,
+            };
+            assert!(
+                run(
+                    &g,
+                    &under_limit,
+                    &Par::with_threads(4),
+                    &Control::unlimited()
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("candidate pairs")
+            );
+            let p = Params {
+                max_pairs: 10_000_000,
+                ..under_limit
             };
             let ctl = Control::unlimited();
             let got = run(&g, &p, &Par::with_threads(4), &ctl).unwrap();
@@ -2698,9 +2744,41 @@ mod prefix_tests {
     }
 
     #[test]
-    fn degree_one_hub_fast_path_matches_exact_top_k_under_low_max_pairs() {
-        // 2,000 degree-1 nodes all connect solely to hub 2000. Naive expansion is ~4M pairs;
-        // O(k) fast path examines only `top_k = 5` pairs per node (= 10,000 total).
+    fn degree_one_hub_fast_path_preserves_max_pairs_and_exact_top_k() {
+        // Exact reviewer reproduction: 18 vertices with edges `u -> 17` for `u in 0..17`
+        // (272 ordered nonself candidate pairs). `max_pairs = 17` MUST fail, including when
+        // `similarity_cutoff > 1.0`, while `max_pairs = 272` succeeds.
+        let small_edges: Vec<(u32, u32)> = (0..17).map(|u| (u, 17)).collect();
+        let small = digraph(18, &small_edges);
+        for cutoff in [0.5, 1.1] {
+            let under = Params {
+                metric: Metric::Jaccard,
+                top_k: 1,
+                similarity_cutoff: cutoff,
+                degree_cutoff: 1,
+                max_pairs: 17,
+            };
+            assert!(
+                run(&small, &under, &Par::single(), &Control::unlimited())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("candidate pairs"),
+                "cutoff={cutoff} bypassed max_pairs=17"
+            );
+            let exact = Params {
+                max_pairs: 272,
+                ..under
+            };
+            let got = run(&small, &exact, &Par::single(), &Control::unlimited()).unwrap();
+            if cutoff > 1.0 {
+                assert!(got.is_empty());
+            } else {
+                assert_eq!(got.len(), 17);
+            }
+        }
+
+        // 2,000 degree-1 nodes all connect solely to hub 2000 (3,998,000 raw pairs).
+        // Under default `max_pairs = 10_000_000`, O(k) fast path returns exact top-5 fast.
         let n_leaves = 2_000u32;
         let hub = n_leaves;
         let edges: Vec<(u32, u32)> = (0..n_leaves).map(|u| (u, hub)).collect();
@@ -2711,7 +2789,7 @@ mod prefix_tests {
                 top_k: 5,
                 similarity_cutoff: 0.5,
                 degree_cutoff: 1,
-                max_pairs: 20_000,
+                max_pairs: 10_000_000,
             };
             let got = run(&g, &p, &Par::with_threads(2), &Control::unlimited()).unwrap();
             assert_eq!(got.len(), n_leaves as usize * 5);
@@ -2728,6 +2806,52 @@ mod prefix_tests {
                 assert_eq!(row, want, "metric={metric:?} u={u}");
             }
         }
+    }
+
+    #[test]
+    fn path_selection_scan_polls_cancellation_within_check_every() {
+        use std::sync::atomic::AtomicUsize;
+        // Large sparse graph (3 * CHECK_EVERY nodes, 1 undirected edge) with positive cutoff:
+        // injecting cancel at the start of `similarity-plan` must stop within `CHECK_EVERY` ops.
+        let n = (3 * super::super::CHECK_EVERY) as u32;
+        let g = ugraph(n, &[(0, 1)]);
+        let flag = Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        let seen = Arc::new(AtomicBool::new(false));
+        let s = seen.clone();
+        let after = Arc::new(AtomicUsize::new(0));
+        let a = after.clone();
+        let ctl = Control::new(flag, None, 1 << 24);
+        let _hook = memory::probe::install(
+            move |point| {
+                if let memory::probe::Point::Work(phase, units) = point {
+                    if s.load(Ordering::Relaxed) {
+                        a.fetch_add(units, Ordering::Relaxed);
+                    } else if phase == "similarity-plan" {
+                        s.store(true, Ordering::Relaxed);
+                        f.store(true, Ordering::Relaxed);
+                    }
+                }
+            },
+            None,
+        );
+        let res = run(
+            &g,
+            &Params {
+                similarity_cutoff: 0.5,
+                ..Default::default()
+            },
+            &Par::single(),
+            &ctl,
+        );
+        assert!(seen.load(Ordering::Relaxed));
+        assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
+        assert!(
+            after.load(Ordering::Relaxed) <= super::super::CHECK_EVERY,
+            "unbounded plan scan: {}",
+            after.load(Ordering::Relaxed)
+        );
+        assert_eq!(ctl.remaining(), 1 << 24);
     }
 
     #[test]
