@@ -4,45 +4,24 @@
 //! `ev:resolvesTo` pairs the output graph must hold, and compares the store with it
 //! after every step.
 
+use crate::common::evidence::{
+    CLAIMS, DECISIONS, EV, IDENTITY, MAP, MAPS, SOURCES, Target, all, configured_memory,
+    count_class as count, decision, err_code as code, identity_input, iri, key,
+    mask_predicate as masking, mask_predicate_with_limits, mask_predicates_in, matching_policy,
+    method, propose_all, read_all_write_graphs, read_graphs_write_all, review_at_head,
+};
 use oxrdf::NamedNode;
 use sparkles::Dataset;
-use sparkles::access::{GraphAccess, GraphRule, Graphs};
+use sparkles::access::triples::Limits;
+use sparkles::access::{GraphAccess, Graphs};
 use sparkles::evidence::{
     self, DecisionInput, Disposition, EvidenceInput, IdentityInput, IdentityRelation,
-    MatchingPolicy, ProposeOptions, Proposed, RecordKey, RecordVersion, ReviewOptions, Reviewed,
-    Settings, Sha256Digest,
+    ProposeOptions, RecordVersion, ReviewOptions, Reviewed, Settings,
 };
 use sparkles::task::Control;
 use std::sync::Arc;
 
-const SOURCES: &str = "urn:ev:sources";
-const CLAIMS: &str = "urn:ev:claims";
-const IDENTITY: &str = "urn:ev:identity";
 const HIDDEN: &str = "urn:ev:identity-restricted";
-const MAPS: &str = "urn:ev:maps";
-const DECISIONS: &str = "urn:ev:decisions";
-const MAP: &str = "urn:ev:map";
-const EV: &str = "urn:x-sparkles:evidence:";
-
-fn iri(s: &str) -> NamedNode {
-    NamedNode::new(s).unwrap()
-}
-
-fn key(s: &str) -> RecordKey {
-    RecordKey::new(s).unwrap()
-}
-
-fn all() -> Option<Arc<GraphAccess>> {
-    Some(Arc::new(GraphAccess::all()))
-}
-
-#[track_caller]
-fn code<T: std::fmt::Debug>(r: sparkles::Result<T>) -> String {
-    match r {
-        Err(e) => e.code().to_string(),
-        Ok(v) => panic!("succeeded: {v:?}"),
-    }
-}
 
 fn settings(version: u32) -> Settings {
     settings_with(version, &[IDENTITY, HIDDEN, SOURCES, CLAIMS])
@@ -58,13 +37,7 @@ fn settings_with(version: u32, boundary: &[&str]) -> Settings {
         projections: vec![MAP.into()],
         matching_policies: [(
             "people".to_string(),
-            MatchingPolicy {
-                version,
-                boundary: boundary.iter().map(|g| g.to_string()).collect(),
-                decisions: DECISIONS.into(),
-                maps: MAPS.into(),
-                output: MAP.into(),
-            },
+            matching_policy(version, boundary, DECISIONS, MAPS, MAP),
         )]
         .into_iter()
         .collect(),
@@ -73,16 +46,12 @@ fn settings_with(version: u32, boundary: &[&str]) -> Settings {
 }
 
 fn configured() -> Dataset {
-    let ds = Dataset::memory();
-    evidence::configure(&ds, &settings(1), &Control::none()).unwrap();
-    ds
+    configured_memory(&settings(1))
 }
 
 fn e(n: &str) -> NamedNode {
     iri(&format!("urn:person:{n}"))
 }
-
-type Target = (NamedNode, Sha256Digest);
 
 fn proposal(
     occurrence: &str,
@@ -90,35 +59,27 @@ fn proposal(
     entities: &[&str],
     preferred: Option<&str>,
 ) -> IdentityInput {
-    IdentityInput {
-        version: RecordVersion::V1,
-        key: key("p"),
-        occurrence_key: key(occurrence),
-        entities: entities.iter().map(|n| e(n)).collect(),
+    identity_input(
+        "p",
+        occurrence,
+        entities.iter().map(|n| e(n)).collect(),
         relation,
-        preferred: preferred.map(e),
-        attributed_author: iri("urn:matcher"),
-        method: Some(evidence::MethodRef {
-            method: iri("urn:method:names"),
-            version: key("1"),
-        }),
-    }
+        preferred.map(e),
+        "urn:matcher",
+        Some(method("urn:method:names")),
+    )
 }
 
 fn propose_in(ds: &Dataset, graph: &str, input: IdentityInput) -> Target {
     let mut o = ProposeOptions::new(iri("urn:principal:matcher"));
     o.identity_graph = Some(iri(graph));
-    let p: Proposed = evidence::propose(
-        None,
-        ds,
+    let p = propose_all(
         ds,
         &EvidenceInput {
             identities: vec![input],
             ..Default::default()
         },
         &o,
-        &mut |_, _| all(),
-        &Control::none(),
     )
     .unwrap();
     let r = p.records.iter().find(|r| r.key == "p").unwrap();
@@ -153,16 +114,6 @@ fn distinct(ds: &Dataset, occurrence: &str, entities: &[&str]) -> Target {
     )
 }
 
-fn decision(k: &str, t: &Target, d: Disposition, supersedes: Option<&NamedNode>) -> DecisionInput {
-    DecisionInput {
-        key: k.into(),
-        target: t.0.clone(),
-        target_digest: t.1,
-        disposition: d,
-        supersedes: supersedes.cloned(),
-    }
-}
-
 fn reviewer() -> ReviewOptions {
     ReviewOptions::new(iri("urn:principal:reviewer"))
 }
@@ -174,21 +125,7 @@ fn review_as(
     access: Option<Arc<GraphAccess>>,
     version: u32,
 ) -> sparkles::Result<Reviewed> {
-    let mut o = o.clone();
-    if o.if_head.is_none() {
-        o.if_head = Some(ds.store().head_commit().seq);
-    }
-    evidence::review(
-        None,
-        ds,
-        ds,
-        "people",
-        version,
-        decisions,
-        &o,
-        &mut |_, _| access.clone(),
-        &Control::none(),
-    )
+    review_at_head(ds, "people", version, decisions, o, access)
 }
 
 fn review(ds: &Dataset, decisions: &[DecisionInput]) -> sparkles::Result<Reviewed> {
@@ -240,14 +177,6 @@ fn pairs(v: &[&str]) -> Vec<String> {
     let mut v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
     v.sort();
     v
-}
-
-fn count(ds: &Dataset, class: &str, graph: &str) -> usize {
-    ds.select(&format!(
-        "SELECT ?x WHERE {{ GRAPH <{graph}> {{ ?x a <{EV}{class}> }} }}"
-    ))
-    .unwrap()
-    .len()
 }
 
 /// A9: a merge joins clusters, a split reverses one match and restores the earlier
@@ -588,29 +517,14 @@ fn an_interrupted_review_publishes_nothing() {
 
 /// A caller whose view hides the preferred entities of the restricted identity graph.
 fn masking_preferred_entities() -> Option<Arc<GraphAccess>> {
-    use sparkles::access::triples::{Caller, Limits, Protection, Rule, TripleRules};
-    Some(Arc::new(GraphAccess::with_triples(
+    Some(mask_predicates_in(
+        "preferred",
+        &[&format!("{EV}preferredEntity")],
+        Some(&[HIDDEN]),
         Graphs::All,
         Graphs::All,
-        TripleRules {
-            rules: vec![Rule {
-                protection: Arc::new(Protection {
-                    name: "preferred".into(),
-                    predicates: Some(vec![format!("{EV}preferredEntity")]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: Some(Graphs::Only(GraphRule::new([HIDDEN], &[]))),
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: Caller::default(),
-            limits: Limits::default(),
-        },
-    )))
+        Limits::default(),
+    ))
 }
 
 /// A11: a reviewer who cannot read a proposal that its clusters depend on is refused
@@ -645,13 +559,7 @@ fn hidden_proposals_answer_as_an_unavailable_target() {
     };
     let missing_target = (iri("urn:uuid:00000000-0000-4000-8000-000000000000"), bc.1);
     // an identity graph of the boundary the caller cannot read refuses every review
-    let without_graph = Some(Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, IDENTITY, MAPS, DECISIONS, MAP],
-            &[],
-        )),
-        Graphs::All,
-    )));
+    let without_graph = read_graphs_write_all(&[SOURCES, CLAIMS, IDENTITY, MAPS, DECISIONS, MAP]);
     let hidden = answer(bc.clone(), without_graph.clone());
     let missing = answer(missing_target.clone(), without_graph);
     assert_eq!(hidden.0, "not-permitted", "{hidden:?}");
@@ -702,10 +610,7 @@ fn a_reviewer_without_grants_is_refused() {
     let ds = configured();
     let ab = matched(&ds, "ab", &["a", "b"], None);
     let mut o = reviewer();
-    o.write = Some(Arc::new(GraphAccess::graphs(
-        Graphs::All,
-        Graphs::Only(GraphRule::new([DECISIONS, MAP], &[])),
-    )));
+    o.write = read_all_write_graphs(&[DECISIONS, MAP]);
     let e = review_as(
         &ds,
         &[decision("ab", &ab, Disposition::Accepted, None)],
@@ -715,10 +620,7 @@ fn a_reviewer_without_grants_is_refused() {
     )
     .unwrap_err();
     assert!(matches!(e, sparkles::Error::NotPermitted(_)), "{e:?}");
-    let unreadable = Some(Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new([IDENTITY, DECISIONS, MAP], &[])),
-        Graphs::All,
-    )));
+    let unreadable = read_graphs_write_all(&[IDENTITY, DECISIONS, MAP]);
     let e = review_as(
         &ds,
         &[decision("ab", &ab, Disposition::Accepted, None)],
@@ -848,10 +750,7 @@ fn resolution_reads_the_current_map() {
     assert_eq!(r.entities[1].representative, e("z"));
     assert_eq!(r.entities[1].members, vec![e("z")]);
     assert!(r.entities[1].decisions.is_empty());
-    let unreadable = Some(Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new([IDENTITY, DECISIONS, MAPS], &[])),
-        Graphs::All,
-    )));
+    let unreadable = read_graphs_write_all(&[IDENTITY, DECISIONS, MAPS]);
     assert!(matches!(
         evidence::resolve_entities(&ds, &ds, "people", &[e("a")], unreadable, &Control::none()),
         Err(sparkles::Error::NotPermitted(_))
@@ -1146,43 +1045,16 @@ fn a_resolution_of_every_member_reads_its_cluster_once() {
     }
 }
 
-/// A caller whose view hides `predicate` in `graph`.
-fn masking(predicate: &str, graph: &str) -> Option<Arc<GraphAccess>> {
-    masking_with_limit(predicate, graph, None)
-}
-
 fn masking_with_limit(
     predicate: &str,
     graph: &str,
     max_hidden: Option<u64>,
 ) -> Option<Arc<GraphAccess>> {
-    use sparkles::access::triples::{Caller, Limits, Protection, Rule, TripleRules};
     let mut limits = Limits::default();
     if let Some(max_hidden) = max_hidden {
         limits.max_hidden = max_hidden;
     }
-    Some(Arc::new(GraphAccess::with_triples(
-        Graphs::All,
-        Graphs::All,
-        TripleRules {
-            rules: vec![Rule {
-                protection: Arc::new(Protection {
-                    name: "masked".into(),
-                    predicates: Some(vec![predicate.to_string()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: Some(Graphs::Only(GraphRule::new([graph], &[]))),
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: Caller::default(),
-            limits,
-        },
-    )))
+    mask_predicate_with_limits(predicate, graph, limits)
 }
 
 /// More proposals naming an entity than one review reads, all hidden from the
@@ -1896,10 +1768,7 @@ fn rebuilding_checks_preconditions_conflicts_branch_and_restart_durability() {
         Err(sparkles::Error::NotPermitted(_))
     ));
     let mut narrow_opts = admin.clone();
-    narrow_opts.write = Some(Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new([IDENTITY, DECISIONS, MAPS, MAP], &[])),
-        Graphs::All,
-    )));
+    narrow_opts.write = read_graphs_write_all(&[IDENTITY, DECISIONS, MAPS, MAP]);
     assert!(matches!(
         evidence::rebuild_resolution_map(&ds, &ds, "people", None, &narrow_opts, &Control::none()),
         Err(sparkles::Error::NotPermitted(_))
@@ -2429,75 +2298,60 @@ fn added_boundary_graph_with_over_bound_unreviewed_proposals_and_unrelated_decis
         let mut hidden_inputs = Vec::with_capacity(500);
         for j in 0..500usize {
             let idx = batch * 500 + j;
-            id_inputs.push(IdentityInput {
-                version: RecordVersion::V1,
-                key: key(&format!("p{j}")),
-                occurrence_key: key(&format!("hist-{idx}")),
-                entities: vec![e(&format!("hx{idx}")), e(&format!("hy{idx}"))],
-                relation: IdentityRelation::PossibleMatch,
-                preferred: None,
-                attributed_author: iri("urn:matcher"),
-                method: Some(evidence::MethodRef {
-                    method: iri("urn:method:names"),
-                    version: key("1"),
-                }),
-            });
-            hidden_inputs.push(IdentityInput {
-                version: RecordVersion::V1,
-                key: key(&format!("h{j}")),
-                occurrence_key: key(&format!("new-{idx}")),
-                entities: vec![e(&format!("nx{idx}")), e(&format!("ny{idx}"))],
-                relation: IdentityRelation::PossibleMatch,
-                preferred: None,
-                attributed_author: iri("urn:matcher"),
-                method: Some(evidence::MethodRef {
-                    method: iri("urn:method:names"),
-                    version: key("1"),
-                }),
-            });
+            id_inputs.push(identity_input(
+                &format!("p{j}"),
+                &format!("hist-{idx}"),
+                vec![e(&format!("hx{idx}")), e(&format!("hy{idx}"))],
+                IdentityRelation::PossibleMatch,
+                None,
+                "urn:matcher",
+                Some(method("urn:method:names")),
+            ));
+            hidden_inputs.push(identity_input(
+                &format!("h{j}"),
+                &format!("new-{idx}"),
+                vec![e(&format!("nx{idx}")), e(&format!("ny{idx}"))],
+                IdentityRelation::PossibleMatch,
+                None,
+                "urn:matcher",
+                Some(method("urn:method:names")),
+            ));
         }
         let mut o_id = ProposeOptions::new(iri("urn:principal:matcher"));
         o_id.identity_graph = Some(iri(IDENTITY));
-        let proposed = evidence::propose(
-            None,
-            &ds,
+        let proposed = propose_all(
             &ds,
             &EvidenceInput {
                 identities: id_inputs,
                 ..Default::default()
             },
             &o_id,
-            &mut |_, _| all(),
-            &Control::none(),
         )
         .unwrap();
         let decs: Vec<DecisionInput> = proposed
             .records
             .iter()
             .filter(|r| r.kind == evidence::RecordKind::IdentityProposal)
-            .map(|r| DecisionInput {
-                key: r.key.clone(),
-                target: r.iri.clone(),
-                target_digest: r.digest,
-                disposition: Disposition::Rejected,
-                supersedes: None,
+            .map(|r| {
+                decision(
+                    &r.key,
+                    &(r.iri.clone(), r.digest),
+                    Disposition::Rejected,
+                    None,
+                )
             })
             .collect();
         review(&ds, &decs).unwrap();
 
         let mut o_hid = ProposeOptions::new(iri("urn:principal:matcher"));
         o_hid.identity_graph = Some(iri(HIDDEN));
-        evidence::propose(
-            None,
-            &ds,
+        propose_all(
             &ds,
             &EvidenceInput {
                 identities: hidden_inputs,
                 ..Default::default()
             },
             &o_hid,
-            &mut |_, _| all(),
-            &Control::none(),
         )
         .unwrap();
     }

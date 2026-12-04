@@ -4,98 +4,30 @@
 //! Each test states the occurrences and states it expects independently of the
 //! operations and compares the read with them.
 
+use crate::common::evidence::{
+    CLAIMS, DECISIONS, IDENTITIES, MAP, MAPS, OUTPUT, SOURCES, SUPPORTS, Target, affected, all,
+    claim_batch, configured_memory_with_history, decision, identity_input, iri, key,
+    mask_predicate as masking, prep_64m as preparation, propose_all,
+    read_graphs_write_all as reading, record_of, review_at_head, standard_settings as settings,
+    withdraw_one,
+};
 use oxrdf::{NamedNode, Triple};
 use sparkles::Dataset;
-use sparkles::access::{GraphAccess, GraphRule, Graphs, Preparation};
+use sparkles::access::{GraphAccess, Preparation};
 use sparkles::evidence::{
-    self, ClaimInput, ClaimKind, ClaimOrigin, ClaimState, ConflictMode, DecisionInput, Disposition,
-    EvidenceInput, MatchingPolicy, Polarity, Policy, ProposeOptions, Proposed, RecordKey,
-    RecordRef, RecordVersion, ReviewOptions, Settings, Sha256Digest, SourceContent,
-    SourceRevisionInput, WithdrawalInput,
+    self, ClaimKind, ClaimOrigin, ClaimState, ConflictMode, Disposition, EvidenceInput, Polarity,
+    Policy, ProposeOptions, ReviewOptions,
 };
 use sparkles::history::At;
 use sparkles::store::BoundEvidenceView;
 use sparkles::task::Control;
 use std::sync::Arc;
 
-const SOURCES: &str = "urn:ev:sources";
-const CLAIMS: &str = "urn:ev:claims";
-const DECISIONS: &str = "urn:ev:decisions";
-const SUPPORTS: &str = "urn:ev:supports";
-const OUTPUT: &str = "urn:ev:accepted";
-const IDENTITIES: &str = "urn:ev:identities";
-const MAPS: &str = "urn:ev:maps";
-const MAP: &str = "urn:ev:map";
 const DOCS: &str = "urn:docs";
-
-fn iri(s: &str) -> NamedNode {
-    NamedNode::new(s).unwrap()
-}
-
-fn key(s: &str) -> RecordKey {
-    RecordKey::new(s).unwrap()
-}
-
-fn sha(text: &str) -> Sha256Digest {
-    Sha256Digest::of_bytes(text.as_bytes(), &Control::none()).unwrap()
-}
-
-fn all() -> Option<Arc<GraphAccess>> {
-    Some(Arc::new(GraphAccess::all()))
-}
-
-fn preparation() -> Preparation {
-    Preparation::new(Control::none(), 64 << 20).unwrap()
-}
-
-fn settings(version: u32) -> Settings {
-    Settings {
-        enabled: true,
-        source_records: vec![SOURCES.into()],
-        proposals: vec![CLAIMS.into()],
-        decisions: vec![DECISIONS.into()],
-        supports: vec![SUPPORTS.into()],
-        identity: vec![IDENTITIES.into(), MAPS.into()],
-        projections: vec![OUTPUT.into(), MAP.into()],
-        policies: [(
-            "main".to_string(),
-            Policy {
-                version,
-                admitted_kinds: vec![ClaimKind::Reported],
-                required_scope: Vec::new(),
-                conflicts: ConflictMode::AdmitLabelled,
-                boundary: vec![SOURCES.into(), CLAIMS.into()],
-                decisions: DECISIONS.into(),
-                supports: SUPPORTS.into(),
-                output: OUTPUT.into(),
-            },
-        )]
-        .into_iter()
-        .collect(),
-        matching_policies: [(
-            "people".to_string(),
-            MatchingPolicy {
-                version: 1,
-                boundary: vec![IDENTITIES.into()],
-                decisions: DECISIONS.into(),
-                maps: MAPS.into(),
-                output: MAP.into(),
-            },
-        )]
-        .into_iter()
-        .collect(),
-        ..Settings::default()
-    }
-}
 
 /// An in-memory dataset whose configuration history is activated, then configured.
 fn configured() -> Dataset {
-    let ds = Dataset::memory();
-    ds.store()
-        .activate_memory_configuration_history(&preparation())
-        .unwrap();
-    evidence::configure(&ds, &settings(1), &Control::none()).unwrap();
-    ds
+    configured_memory_with_history(&settings(1))
 }
 
 fn view(ds: &Dataset, at: &At) -> BoundEvidenceView {
@@ -106,97 +38,53 @@ fn head(ds: &Dataset) -> BoundEvidenceView {
     view(ds, &At::Head)
 }
 
-fn affected() -> Triple {
-    Triple::new(iri("urn:release"), iri("urn:affectedBy"), iri("urn:cve"))
-}
-
 fn occurrence(source: &str, polarity: Polarity, proposition: Triple) -> EvidenceInput {
-    EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            version: RecordVersion::V1,
-            key: key("rev"),
-            source: iri(&format!("urn:source:{source}")),
-            source_key: key(source),
-            upstream_version: None,
-            content: SourceContent::MetadataOnly {
-                digest: sha(source),
-            },
-            metadata: Default::default(),
-            times: Default::default(),
-            lineage: Default::default(),
-            was_revision_of: None,
-        }],
-        claims: vec![ClaimInput {
-            version: RecordVersion::V1,
-            key: key("claim"),
-            occurrence_key: key("c"),
-            revision: RecordRef::Local(key("rev")),
-            proposition,
-            kind: ClaimKind::Reported,
-            polarity,
-            attributed_author: iri("urn:publisher"),
-            scope: Default::default(),
-            confidence: Default::default(),
-            validity: None,
-        }],
-        ..Default::default()
-    }
+    claim_batch(
+        source,
+        "c",
+        proposition,
+        polarity,
+        "urn:publisher",
+        source,
+        None,
+    )
 }
 
-fn propose(ds: &Dataset, input: &EvidenceInput) -> (NamedNode, Sha256Digest) {
+fn propose(ds: &Dataset, input: &EvidenceInput) -> Target {
     let mut o = ProposeOptions::new(iri("urn:principal:importer"));
     o.proposal_graph = Some(iri(CLAIMS));
-    let p: Proposed =
-        evidence::propose(None, ds, ds, input, &o, &mut |_, _| all(), &Control::none()).unwrap();
-    let r = p.records.iter().find(|r| r.key == "claim").unwrap();
-    (r.iri.clone(), r.digest)
+    let p = propose_all(ds, input, &o).unwrap();
+    record_of(&p, "claim")
 }
 
-fn claim(ds: &Dataset, source: &str) -> (NamedNode, Sha256Digest) {
+fn claim(ds: &Dataset, source: &str) -> Target {
     propose(ds, &occurrence(source, Polarity::Positive, affected()))
 }
 
 fn review(
     ds: &Dataset,
-    target: &(NamedNode, Sha256Digest),
+    target: &Target,
     disposition: Disposition,
     supersedes: Option<&NamedNode>,
 ) -> NamedNode {
-    let mut o = ReviewOptions::new(iri("urn:principal:reviewer"));
-    o.if_head = Some(ds.store().head_commit().seq);
-    let r = evidence::review(
-        None,
-        ds,
+    let o = ReviewOptions::new(iri("urn:principal:reviewer"));
+    let r = review_at_head(
         ds,
         "main",
         1,
-        &[DecisionInput {
-            key: "d".into(),
-            target: target.0.clone(),
-            target_digest: target.1,
-            disposition,
-            supersedes: supersedes.cloned(),
-        }],
+        &[decision("d", target, disposition, supersedes)],
         &o,
-        &mut |_, _| all(),
-        &Control::none(),
+        all(),
     )
     .unwrap();
     r.decisions[0].iri.clone()
 }
 
-fn withdraw(ds: &Dataset, target: &(NamedNode, Sha256Digest)) {
-    evidence::withdraw(
+fn withdraw(ds: &Dataset, target: &Target) {
+    withdraw_one(
         ds,
-        ds,
-        &[WithdrawalInput {
-            key: "w".into(),
-            target: target.0.clone(),
-            target_digest: target.1,
-        }],
+        target,
         &ReviewOptions::new(iri("urn:principal:reviewer")),
-        &mut |_, _| all(),
-        &Control::none(),
     )
     .unwrap();
 }
@@ -212,40 +100,6 @@ fn states(
         .into_iter()
         .map(|o| o.map(|o| o.state))
         .collect()
-}
-
-/// A caller whose view hides `predicate` in `graph`.
-fn masking(predicate: &str, graph: &str) -> Option<Arc<GraphAccess>> {
-    use sparkles::access::triples::{Caller, Limits, Protection, Rule, TripleRules};
-    Some(Arc::new(GraphAccess::with_triples(
-        Graphs::All,
-        Graphs::All,
-        TripleRules {
-            rules: vec![Rule {
-                protection: Arc::new(Protection {
-                    name: "masked".into(),
-                    predicates: Some(vec![predicate.to_string()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: Some(Graphs::Only(GraphRule::new([graph], &[]))),
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: Caller::default(),
-            limits: Limits::default(),
-        },
-    )))
-}
-
-fn reading(graphs: &[&str]) -> Option<Arc<GraphAccess>> {
-    Some(Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(graphs.iter().copied(), &[])),
-        Graphs::All,
-    )))
 }
 
 /// Every state follows the authenticated current decision, and a withdrawal wins.
@@ -714,47 +568,31 @@ fn identity_resolution_of_no_entities_reads_the_map() {
 fn publish_map(ds: &Dataset) {
     let mut o = ProposeOptions::new(iri("urn:principal:matcher"));
     o.identity_graph = Some(iri(IDENTITIES));
-    let p = evidence::propose(
-        None,
-        ds,
+    let p = propose_all(
         ds,
         &EvidenceInput {
-            identities: vec![evidence::IdentityInput {
-                version: RecordVersion::V1,
-                key: key("p"),
-                occurrence_key: key("ana"),
-                entities: vec![iri("urn:ana"), iri("urn:anna")],
-                relation: evidence::IdentityRelation::PossibleMatch,
-                preferred: None,
-                attributed_author: iri("urn:matcher"),
-                method: None,
-            }],
+            identities: vec![identity_input(
+                "p",
+                "ana",
+                vec![iri("urn:ana"), iri("urn:anna")],
+                evidence::IdentityRelation::PossibleMatch,
+                None,
+                "urn:matcher",
+                None,
+            )],
             ..Default::default()
         },
         &o,
-        &mut |_, _| all(),
-        &Control::none(),
     )
     .unwrap();
-    let r = p.records.iter().find(|r| r.key == "p").unwrap();
-    let mut ro = ReviewOptions::new(iri("urn:principal:reviewer"));
-    ro.if_head = Some(ds.store().head_commit().seq);
-    evidence::review(
-        None,
-        ds,
+    let target = record_of(&p, "p");
+    review_at_head(
         ds,
         "people",
         1,
-        &[DecisionInput {
-            key: "d".into(),
-            target: r.iri.clone(),
-            target_digest: r.digest,
-            disposition: Disposition::Accepted,
-            supersedes: None,
-        }],
-        &ro,
-        &mut |_, _| all(),
-        &Control::none(),
+        &[decision("d", &target, Disposition::Accepted, None)],
+        &ReviewOptions::new(iri("urn:principal:reviewer")),
+        all(),
     )
     .unwrap();
 }

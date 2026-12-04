@@ -3,9 +3,9 @@
 //! them again, a checkpoint of another reading is not loaded, and a query whose own
 //! reading differs evaluates the view's query instead of reading the view's state.
 
-use oxrdf::Term;
+use crate::common::views::{Follower, WAIT, oracle, rows, view};
 use sparkles::Dataset;
-use sparkles::incr::{LiveEvent, LiveOptions, LiveQuery, LiveRow, ViewDef};
+use sparkles::incr::ViewDef;
 use sparkles::io::RdfFormat;
 use sparkles::sparql::{AggregateErrors, QueryOptions};
 use std::collections::BTreeMap;
@@ -14,27 +14,6 @@ use std::time::{Duration, Instant};
 const AGGS: &str = "SELECT ?g (MIN(?v) AS ?min) (MAX(?v) AS ?max) (AVG(?v) AS ?avg) \
     (GROUP_CONCAT(?v) AS ?all) \
     WHERE { ?s <urn:g> ?g OPTIONAL { ?s <urn:v> ?v } } GROUP BY ?g";
-const WAIT: Duration = Duration::from_secs(20);
-
-fn show(row: &[Option<Term>]) -> String {
-    row.iter()
-        .map(|t| t.as_ref().map_or("UNDEF".to_string(), |t| t.to_string()))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn rows(r: sparkles::sparql::QueryResult) -> BTreeMap<String, i64> {
-    let mut m = BTreeMap::new();
-    for r in r.rows().unwrap() {
-        *m.entry(show(r.values())).or_insert(0) += 1;
-    }
-    m
-}
-
-/// The rows of the one-off query with the dataset's query defaults.
-fn oracle(ds: &Dataset, q: &str) -> BTreeMap<String, i64> {
-    rows(ds.query(q).unwrap())
-}
 
 /// The rows of the one-off query under `m`.
 fn under(ds: &Dataset, q: &str, m: AggregateErrors) -> BTreeMap<String, i64> {
@@ -43,14 +22,6 @@ fn under(ds: &Dataset, q: &str, m: AggregateErrors) -> BTreeMap<String, i64> {
         ..Default::default()
     };
     rows(ds.query_with(q, &opts).unwrap())
-}
-
-fn view(ds: &Dataset, name: &str) -> BTreeMap<String, i64> {
-    let mut m = BTreeMap::new();
-    for (r, w) in ds.views().read(name).unwrap().rows {
-        *m.entry(show(&r)).or_insert(0) += w;
-    }
-    m
 }
 
 /// The view's rows once they equal the one-off query's, which a change of the setting
@@ -67,58 +38,6 @@ fn settle_view(ds: &Dataset, name: &str, q: &str) {
             "view {name} has {v:?}, the query {o:?}"
         );
         ds.views().settle(Duration::from_millis(50));
-    }
-}
-
-struct Follower {
-    live: LiveQuery,
-    rows: BTreeMap<String, i64>,
-}
-
-impl Follower {
-    fn new(ds: &Dataset, q: &str) -> Follower {
-        let live = ds.live(q, &LiveOptions::default()).unwrap();
-        let mut f = Follower {
-            live,
-            rows: BTreeMap::new(),
-        };
-        f.apply(f.live.next_timeout(WAIT).expect("a first event"));
-        f
-    }
-
-    fn apply(&mut self, e: LiveEvent) {
-        let add = |rows: &[LiveRow], sign: i64, m: &mut BTreeMap<String, i64>| {
-            for r in rows {
-                let k = show(&r.terms);
-                let n = m.entry(k.clone()).or_insert(0);
-                *n += sign * r.count as i64;
-                if *n == 0 {
-                    m.remove(&k);
-                }
-            }
-        };
-        match e {
-            LiveEvent::Snapshot { rows, .. } => {
-                self.rows.clear();
-                add(&rows, 1, &mut self.rows);
-            }
-            LiveEvent::Diff { removed, added, .. } => {
-                add(&removed, -1, &mut self.rows);
-                add(&added, 1, &mut self.rows);
-            }
-            e => panic!("the live query ended: {e:?}"),
-        }
-    }
-
-    fn settle(&mut self, want: &BTreeMap<String, i64>) {
-        let until = Instant::now() + WAIT;
-        while &self.rows != want {
-            let left = until.saturating_duration_since(Instant::now());
-            match self.live.next_timeout(left) {
-                Some(e) => self.apply(e),
-                None => panic!("the live query has {:?}, the query {want:?}", self.rows),
-            }
-        }
     }
 }
 

@@ -3,6 +3,12 @@
 //! digests and the operation marker, after the caller's grants, the references, the
 //! idempotency key, the expected head and the caller's authority are checked.
 
+use crate::common::evidence::{
+    CLAIMS, SOURCES, affected as proposition, all, catalog_pair, claim_input, err_code as code,
+    evidence_link, evidence_ref_input, iri, iri_of, key, local, metadata_revision, method,
+    passage_input, passage_ref, passage_span, propose_all as propose, propose_in_catalog,
+    rendition_input, rendition_text, retained_revision, sha, stored_fact_ref,
+};
 use oxrdf::{Literal, NamedNode, Term, Triple};
 use sparkles::Dataset;
 use sparkles::access::{GraphAccess, GraphRule, Graphs, Protection, Rule, TripleRules};
@@ -11,46 +17,16 @@ use sparkles::evidence::resolve::{RecordKind, RecordRequest, Resolution};
 use sparkles::evidence::{
     self, AssessmentInput, AuthorityFence, ClaimInput, ClaimKind, EvidenceInput, EvidenceLinkInput,
     EvidenceRefInput, EvidenceRefTarget, EvidenceRelation, MethodRef, PassageInput, Polarity,
-    ProposeOptions, Proposed, RecordKey, RecordRef, RecordVersion, RenditionContent,
-    RenditionInput, Settings, Sha256Digest, SourceContent, SourceRevisionInput,
+    ProposeOptions, RecordRef, RecordVersion, RenditionContent, Settings, Sha256Digest,
+    SourceContent, SourceRevisionInput,
 };
 use sparkles::managed::OwnerKind;
 use sparkles::task::Control;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const SOURCES: &str = "urn:ev:sources";
-const CLAIMS: &str = "urn:ev:claims";
 const FACTS: &str = "urn:facts";
 const TEXT: &str = "Release 1.2 is affected by CVE-1.";
-
-fn iri(s: &str) -> NamedNode {
-    NamedNode::new(s).unwrap()
-}
-
-fn key(s: &str) -> RecordKey {
-    RecordKey::new(s).unwrap()
-}
-
-fn local(s: &str) -> RecordRef {
-    RecordRef::Local(key(s))
-}
-
-fn sha(text: &str) -> Sha256Digest {
-    Sha256Digest::of_bytes(text.as_bytes(), &Control::none()).unwrap()
-}
-
-fn all() -> Option<Arc<GraphAccess>> {
-    Some(Arc::new(GraphAccess::all()))
-}
-
-#[track_caller]
-fn code<T: std::fmt::Debug>(r: sparkles::Result<T>) -> String {
-    match r {
-        Err(e) => e.code().to_string(),
-        Ok(v) => panic!("proposed: {v:?}"),
-    }
-}
 
 /// A persistent dataset, whose history retains the commits stored facts name.
 fn retained() -> (tempfile::TempDir, Dataset) {
@@ -86,94 +62,50 @@ fn with_fact(ds: &Dataset) -> u64 {
     commit
 }
 
-fn method(m: &str) -> MethodRef {
-    MethodRef {
-        method: iri(m),
-        version: key("1"),
-    }
-}
-
-fn proposition() -> Triple {
-    Triple::new(iri("urn:release"), iri("urn:affectedBy"), iri("urn:cve"))
-}
-
 /// A revision with its retained bytes, a rendition, a passage, a stored-fact and a
 /// passage reference, a claim, a link and an assessment.
 fn batch(ds: &Dataset, fact_commit: u64) -> EvidenceInput {
     let selected = &TEXT[0..11];
     EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            version: RecordVersion::V1,
-            key: key("rev"),
-            source: iri("urn:bulletin"),
-            source_key: key("bulletin"),
-            upstream_version: None,
-            content: SourceContent::Retained {
-                bytes: TEXT.as_bytes().to_vec(),
-                expected_digest: Some(sha(TEXT)),
-            },
-            metadata: Default::default(),
-            times: Default::default(),
-            lineage: Default::default(),
-            was_revision_of: None,
-        }],
-        renditions: vec![RenditionInput {
-            version: RecordVersion::V1,
-            key: key("text"),
-            revision: local("rev"),
-            occurrence_key: key("text"),
-            conversion: method("urn:method:identity"),
-            media_type: "text/plain".into(),
-            language: Some("en".into()),
-            content: RenditionContent::NormalizedText(TEXT.into()),
-            expected_digest: None,
-        }],
-        passages: vec![PassageInput {
-            version: RecordVersion::V1,
-            key: key("span"),
-            revision: local("rev"),
-            rendition: local("text"),
-            occurrence_key: key("span"),
-            start: 0,
-            end: 11,
-            text_digest: sha(selected),
-            quote: Some(selected.into()),
-        }],
+        revisions: vec![retained_revision(
+            "rev",
+            "urn:bulletin",
+            "bulletin",
+            TEXT.as_bytes().to_vec(),
+            Some(sha(TEXT)),
+        )],
+        renditions: vec![rendition_text(
+            "text",
+            "rev",
+            "text",
+            "urn:method:identity",
+            TEXT,
+        )],
+        passages: vec![passage_span("span", "rev", "text", "span", 0, 11, selected)],
         references: vec![
-            EvidenceRefInput {
-                version: RecordVersion::V1,
-                key: key("fact"),
-                occurrence_key: key("fact"),
-                target: EvidenceRefTarget::StoredFact(StoredFactRef {
+            stored_fact_ref(
+                "fact",
+                "fact",
+                StoredFactRef {
                     dataset: ds.dataset_id(),
                     branch: ds.dataset_id(),
                     commit: fact_commit,
                     graph: GraphIdentity::Named(iri(FACTS)),
                     expected: proposition(),
                     anchor: None,
-                }),
-            },
-            EvidenceRefInput {
-                version: RecordVersion::V1,
-                key: key("passageRef"),
-                occurrence_key: key("passageRef"),
-                target: EvidenceRefTarget::Passage {
-                    revision: local("rev"),
-                    rendition: local("text"),
-                    passage: local("span"),
                 },
-            },
+            ),
+            passage_ref("passageRef", "passageRef", "rev", "text", "span"),
         ],
         claims: vec![claim("claim", "c1", proposition())],
-        links: vec![EvidenceLinkInput {
-            version: RecordVersion::V1,
-            key: key("link"),
-            occurrence_key: key("link"),
-            target: local("claim"),
-            evidence: local("passageRef"),
-            relation: EvidenceRelation::Supports,
-            attributed_author: iri("urn:importer"),
-        }],
+        links: vec![evidence_link(
+            "link",
+            "link",
+            local("claim"),
+            local("passageRef"),
+            EvidenceRelation::Supports,
+            "urn:importer",
+        )],
         assessments: vec![AssessmentInput {
             version: RecordVersion::V1,
             key: key("assessment"),
@@ -196,36 +128,20 @@ fn batch(ds: &Dataset, fact_commit: u64) -> EvidenceInput {
 }
 
 fn claim(alias: &str, occurrence: &str, proposition: Triple) -> ClaimInput {
-    ClaimInput {
-        version: RecordVersion::V1,
-        key: key(alias),
-        occurrence_key: key(occurrence),
-        revision: local("rev"),
+    claim_input(
+        alias,
+        occurrence,
+        "rev",
         proposition,
-        kind: ClaimKind::Reported,
-        polarity: Polarity::Positive,
-        attributed_author: iri("urn:publisher"),
-        scope: Default::default(),
-        confidence: Default::default(),
-        validity: None,
-    }
+        Polarity::Positive,
+        "urn:publisher",
+    )
 }
 
 /// Just a revision and a claim of it.
 fn small(occurrence: &str, proposition: Triple) -> EvidenceInput {
     EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            version: RecordVersion::V1,
-            key: key("rev"),
-            source: iri("urn:bulletin"),
-            source_key: key("bulletin"),
-            upstream_version: None,
-            content: SourceContent::MetadataOnly { digest: sha(TEXT) },
-            metadata: Default::default(),
-            times: Default::default(),
-            lineage: Default::default(),
-            was_revision_of: None,
-        }],
+        revisions: vec![metadata_revision("rev", "urn:bulletin", "bulletin", TEXT)],
         claims: vec![claim("claim", occurrence, proposition)],
         ..Default::default()
     }
@@ -233,10 +149,6 @@ fn small(occurrence: &str, proposition: Triple) -> EvidenceInput {
 
 fn options() -> ProposeOptions {
     ProposeOptions::new(iri("urn:principal:alice"))
-}
-
-fn propose(ds: &Dataset, input: &EvidenceInput, o: &ProposeOptions) -> sparkles::Result<Proposed> {
-    evidence::propose(None, ds, ds, input, o, &mut |_, _| all(), &Control::none())
 }
 
 fn record(
@@ -255,15 +167,6 @@ fn record(
             content_digest: None,
         },
     )
-}
-
-fn iri_of(p: &Proposed, alias: &str) -> NamedNode {
-    p.records
-        .iter()
-        .find(|r| r.key == alias)
-        .unwrap()
-        .iri
-        .clone()
 }
 
 #[test]
@@ -1147,10 +1050,7 @@ mod crashes {
 
     #[test]
     fn a_crash_after_a_foreign_hold_reconciles_across_datasets_and_retries() {
-        let dir = tempfile::tempdir().unwrap();
-        let cat = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-        let a = cat.create("a", &Default::default()).unwrap();
-        let b = cat.create("b", &Default::default()).unwrap();
+        let (dir, cat, a, b) = catalog_pair("a", "b");
         configured(&a);
         let fact_b = with_fact(&b);
         let a_id = a.dataset_id();
@@ -1160,15 +1060,7 @@ mod crashes {
         b.store()
             .set_failpoint("evidence-held-foreign", Some(Arc::new(|_| panic!("crash"))));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            evidence::propose(
-                Some(&cat),
-                &a,
-                &a,
-                &input,
-                &o,
-                &mut |_, _| all(),
-                &Control::none(),
-            )
+            propose_in_catalog(&cat, &a, &input, &o)
         }));
         assert!(r.is_err(), "evidence-held-foreign was reached");
         drop(a);
@@ -1205,29 +1097,12 @@ mod crashes {
         b.store()
             .set_failpoint("evidence-held-foreign", Some(Arc::new(|_| panic!("crash"))));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            evidence::propose(
-                Some(&cat),
-                &a,
-                &a,
-                &input,
-                &o,
-                &mut |_, _| all(),
-                &Control::none(),
-            )
+            propose_in_catalog(&cat, &a, &input, &o)
         }));
         assert!(r.is_err());
         b.store().set_failpoint("evidence-held-foreign", None);
         let orphan_id = evidence::holds(&b).unwrap()[0].id;
-        let p = evidence::propose(
-            Some(&cat),
-            &a,
-            &a,
-            &input,
-            &o,
-            &mut |_, _| all(),
-            &Control::none(),
-        )
-        .unwrap();
+        let p = propose_in_catalog(&cat, &a, &input, &o).unwrap();
         assert!(p.committed);
         assert_eq!(p.hold, Some(orphan_id));
         assert_eq!(evidence::holds(&b).unwrap().len(), 1);
@@ -1240,10 +1115,7 @@ mod crashes {
 
     #[test]
     fn reconciliation_keeps_a_hold_when_a_new_branch_inherits_its_operation() {
-        let dir = tempfile::tempdir().unwrap();
-        let catalog = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-        let origin = catalog.create("origin", &Default::default()).unwrap();
-        let target = catalog.create("target", &Default::default()).unwrap();
+        let (_dir, catalog, origin, target) = catalog_pair("origin", "target");
         configured(&origin);
         let fact = with_fact(&target);
         let proposal = evidence::propose(
@@ -1286,10 +1158,7 @@ mod crashes {
 
     #[test]
     fn cancellation_after_foreign_hold_leaves_a_reconcilable_hold() {
-        let dir = tempfile::tempdir().unwrap();
-        let cat = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-        let a = cat.create("a", &Default::default()).unwrap();
-        let b = cat.create("b", &Default::default()).unwrap();
+        let (_dir, cat, a, b) = catalog_pair("a", "b");
         configured(&a);
         let fact_b = with_fact(&b);
         let control = Control::none();
@@ -1324,10 +1193,7 @@ mod crashes {
 
     #[test]
     fn releasing_a_foreign_hold_before_publish_refuses_with_hold_conflict() {
-        let dir = tempfile::tempdir().unwrap();
-        let cat = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-        let a = cat.create("a", &Default::default()).unwrap();
-        let b = cat.create("b", &Default::default()).unwrap();
+        let (_dir, cat, a, b) = catalog_pair("a", "b");
         configured(&a);
         let fact_b = with_fact(&b);
         let b_release = b.clone();
@@ -1341,15 +1207,7 @@ mod crashes {
         let head = a.store().head_commit().seq;
         let input = batch_for_fact(&b, b.dataset_id(), fact_b);
         assert_eq!(
-            code(evidence::propose(
-                Some(&cat),
-                &a,
-                &a,
-                &input,
-                &options(),
-                &mut |_, _| all(),
-                &Control::none(),
-            )),
+            code(propose_in_catalog(&cat, &a, &input, &options())),
             "hold-conflict"
         );
         a.store().set_failpoint("evidence-held", None);
@@ -1432,31 +1290,13 @@ fn cross_dataset_stored_fact_is_held_and_protected_from_retention() {
     // dry run holds nothing on b
     let mut dry = options();
     dry.dry_run = true;
-    let preview = evidence::propose(
-        Some(&cat),
-        &a,
-        &a,
-        &input,
-        &dry,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let preview = propose_in_catalog(&cat, &a, &input, &dry).unwrap();
     assert!(!preview.committed && preview.hold.is_none());
     assert!(evidence::holds(&b).unwrap().is_empty());
     // real proposal holds b's commit under the operation with for_dataset = a
     let mut o = options();
     o.idempotency_key = Some("k-cross".into());
-    let p = evidence::propose(
-        Some(&cat),
-        &a,
-        &a,
-        &input,
-        &o,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let p = propose_in_catalog(&cat, &a, &input, &o).unwrap();
     assert!(p.committed);
     let hold_id = p.hold.expect("operation hold");
     assert!(evidence::holds(&a).unwrap().is_empty());
@@ -1472,16 +1312,7 @@ fn cross_dataset_stored_fact_is_held_and_protected_from_retention() {
         }]
     );
     // replay returns the same hold id without writing
-    let replayed = evidence::propose(
-        Some(&cat),
-        &a,
-        &a,
-        &input,
-        &o,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let replayed = propose_in_catalog(&cat, &a, &input, &o).unwrap();
     assert!(replayed.replayed);
     assert_eq!(replayed.hold, Some(hold_id));
     // ev:sourceHold is recorded on the operation in a
@@ -1603,10 +1434,7 @@ fn replay_preserves_a_legacy_cross_dataset_receipt_without_a_hold() {
 
 #[test]
 fn cross_dataset_holds_span_multiple_datasets_and_branches() {
-    let dir = tempfile::tempdir().unwrap();
-    let cat = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-    let a = cat.create("a", &Default::default()).unwrap();
-    let b = cat.create("b", &Default::default()).unwrap();
+    let (_dir, cat, a, b) = catalog_pair("a", "b");
     let c = cat.create("c", &Default::default()).unwrap();
     configured(&a);
     let fact_a = with_fact(&a);
@@ -1656,16 +1484,7 @@ fn cross_dataset_holds_span_multiple_datasets_and_branches() {
             }),
         },
     ];
-    let p = evidence::propose(
-        Some(&cat),
-        &a,
-        &a,
-        &input,
-        &options(),
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let p = propose_in_catalog(&cat, &a, &input, &options()).unwrap();
     let id = p.hold.unwrap();
     assert_eq!(evidence::holds(&a).unwrap()[0].id, id);
     assert_eq!(evidence::hold_details(&a).unwrap()[0].for_dataset, None);
@@ -1696,10 +1515,7 @@ fn cross_dataset_holds_span_multiple_datasets_and_branches() {
 
 #[test]
 fn cross_dataset_reconciliation_tracks_rename_and_unmerged_branch_deletion() {
-    let dir = tempfile::tempdir().unwrap();
-    let cat = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-    let a = cat.create("a", &Default::default()).unwrap();
-    let b = cat.create("b", &Default::default()).unwrap();
+    let (_dir, cat, a, b) = catalog_pair("a", "b");
     configured(&a);
     let fact_b = with_fact(&b);
     // propose on a branch of a
@@ -1719,16 +1535,7 @@ fn cross_dataset_reconciliation_tracks_rename_and_unmerged_branch_deletion() {
     // propose on main of a
     let mut main_batch = batch_for_fact(&b, b.dataset_id(), fact_b);
     main_batch.claims[0].occurrence_key = key("c2");
-    let p_main = evidence::propose(
-        Some(&cat),
-        &a,
-        &a,
-        &main_batch,
-        &options(),
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let p_main = propose_in_catalog(&cat, &a, &main_batch, &options()).unwrap();
     let hold_main = p_main.hold.unwrap();
     assert_eq!(evidence::holds(&b).unwrap().len(), 2);
     // both live holds survive reconciliation
@@ -1776,10 +1583,7 @@ fn cross_dataset_reconciliation_tracks_rename_and_unmerged_branch_deletion() {
 
 #[test]
 fn cross_dataset_reconciliation_keeps_holds_when_catalog_has_unavailable_dataset() {
-    let dir = tempfile::tempdir().unwrap();
-    let cat = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-    let a = cat.create("a", &Default::default()).unwrap();
-    let b = cat.create("b", &Default::default()).unwrap();
+    let (dir, cat, a, b) = catalog_pair("a", "b");
     configured(&a);
     let fact_b = with_fact(&b);
     let p = evidence::propose(
@@ -1824,10 +1628,7 @@ fn cross_dataset_reconciliation_keeps_holds_when_catalog_has_unavailable_dataset
 
 #[test]
 fn foreign_release_waits_for_publication_and_reconcile_does_not_block_on_writer() {
-    let dir = tempfile::tempdir().unwrap();
-    let cat = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-    let a = cat.create("a", &Default::default()).unwrap();
-    let b = cat.create("b", &Default::default()).unwrap();
+    let (_dir, cat, a, b) = catalog_pair("a", "b");
     configured(&a);
     let fact_b = with_fact(&b);
     let fence = Arc::new(ReleaseDuringPublication {
@@ -1901,10 +1702,7 @@ fn copy_dataset(source: &std::path::Path, destination: &std::path::Path) {
 
 #[test]
 fn proposal_rejects_copied_main_and_branch_handles() {
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-    let origin = catalog.create("origin", &Default::default()).unwrap();
-    let target = catalog.create("target", &Default::default()).unwrap();
+    let (dir, catalog, origin, target) = catalog_pair("origin", "target");
     configured(&origin);
     let fact = with_fact(&target);
     let copied_root = dir.path().join("copy");
@@ -1935,10 +1733,7 @@ fn proposal_rejects_copied_main_and_branch_handles() {
 
 #[test]
 fn duplicate_catalog_identities_refuse_proposals_and_keep_ambiguous_orphans() {
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-    let origin = catalog.create("origin", &Default::default()).unwrap();
-    let target = catalog.create("target", &Default::default()).unwrap();
+    let (dir, catalog, origin, target) = catalog_pair("origin", "target");
     configured(&origin);
     let fact = with_fact(&target);
     let input = batch_for_fact(&target, target.dataset_id(), fact);
@@ -1952,15 +1747,7 @@ fn duplicate_catalog_identities_refuse_proposals_and_keep_ambiguous_orphans() {
         .unwrap();
     assert_eq!(target.dataset_id(), duplicate.dataset_id());
     assert_eq!(
-        code(evidence::propose(
-            Some(&catalog),
-            &origin,
-            &origin,
-            &input,
-            &options(),
-            &mut |_, _| all(),
-            &Control::none(),
-        )),
+        code(propose_in_catalog(&catalog, &origin, &input, &options())),
         "evidence-unavailable"
     );
     assert!(evidence::holds(&target).unwrap().is_empty());
@@ -2229,17 +2016,7 @@ fn reconciliation_releases_only_the_losing_payloads_disjoint_hold() {
         );
         let mut opts = options();
         opts.idempotency_key = Some("race".into());
-        let attempt = |input: &EvidenceInput| {
-            evidence::propose(
-                Some(&catalog),
-                &origin,
-                &origin,
-                input,
-                &opts,
-                &mut |_, _| all(),
-                &Control::none(),
-            )
-        };
+        let attempt = |input: &EvidenceInput| propose_in_catalog(&catalog, &origin, input, &opts);
         let (first, second) = std::thread::scope(|scope| {
             let first = scope.spawn(|| attempt(&inputs[0]));
             let second = attempt(&inputs[1]);
@@ -2280,10 +2057,7 @@ fn reconciliation_releases_only_the_losing_payloads_disjoint_hold() {
 
 #[test]
 fn reconciliation_preserves_a_hold_that_a_historical_fork_inherits() {
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-    let origin = catalog.create("origin", &Default::default()).unwrap();
-    let target = catalog.create("target", &Default::default()).unwrap();
+    let (_dir, catalog, origin, target) = catalog_pair("origin", "target");
     configured(&origin);
     let fact = with_fact(&target);
     let proposed = evidence::propose(
@@ -2531,10 +2305,7 @@ fn reconciliation_keeps_the_hold_of_a_recoverable_origin_branch_receipt() {
 
 #[test]
 fn legacy_reconciliation_callbacks_only_see_local_holds() {
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-    let origin = catalog.create("origin", &Default::default()).unwrap();
-    let target = catalog.create("target", &Default::default()).unwrap();
+    let (_dir, catalog, origin, target) = catalog_pair("origin", "target");
     configured(&origin);
     let fact = with_fact(&target);
     let foreign = evidence::propose(
@@ -2571,10 +2342,7 @@ fn legacy_reconciliation_callbacks_only_see_local_holds() {
 
 #[test]
 fn post_commit_reconciliation_shares_request_cancellation_across_targets() {
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-    let origin = catalog.create("origin", &Default::default()).unwrap();
-    let target = catalog.create("target", &Default::default()).unwrap();
+    let (_dir, catalog, origin, target) = catalog_pair("origin", "target");
     configured(&origin);
     let origin_fact = with_fact(&origin);
     let target_fact = with_fact(&target);
@@ -2755,10 +2523,7 @@ fn reconciliation_keeps_a_synced_receipt_after_unwind_and_process_exit() {
 
 #[test]
 fn reconciliation_keeps_foreign_hold_when_historical_read_exceeds_scan_bound() {
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-    let origin = catalog.create("origin", &Default::default()).unwrap();
-    let target = catalog.create("target", &Default::default()).unwrap();
+    let (_dir, catalog, origin, target) = catalog_pair("origin", "target");
     configured(&origin);
     let fact = with_fact(&target);
     let foreign_orphan = uuid::Uuid::from_u128(1);
@@ -2805,10 +2570,7 @@ fn reconciliation_keeps_foreign_hold_when_historical_read_exceeds_scan_bound() {
 
 #[test]
 fn post_commit_reconciliation_cancels_during_historical_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
-    let origin = catalog.create("origin", &Default::default()).unwrap();
-    let target = catalog.create("target", &Default::default()).unwrap();
+    let (_dir, catalog, origin, target) = catalog_pair("origin", "target");
     configured(&origin);
     let fact = with_fact(&target);
     let foreign_orphan = uuid::Uuid::from_u128(1);
@@ -3506,32 +3268,22 @@ fn proposing_passages_against_an_existing_rendition_verifies_revision_and_text()
     let ds = Dataset::memory();
     configured(&ds);
     let unicode_text = "naïve café 🦀 release 1.2 is affected.";
-    let rev_input = SourceRevisionInput {
-        was_revision_of: None,
-        version: RecordVersion::V1,
-        key: key("rev"),
-        source: iri("urn:bulletin"),
-        source_key: key("bulletin-unicode"),
-        upstream_version: None,
-        content: SourceContent::Retained {
-            bytes: unicode_text.as_bytes().to_vec(),
-            expected_digest: Some(sha(unicode_text)),
-        },
-        metadata: Default::default(),
-        times: Default::default(),
-        lineage: Default::default(),
-    };
-    let rend_input = RenditionInput {
-        version: RecordVersion::V1,
-        key: key("rend"),
-        revision: local("rev"),
-        occurrence_key: key("rend-text"),
-        conversion: method("urn:method:identity"),
-        media_type: "text/plain".into(),
-        language: Some("en".into()),
-        content: RenditionContent::NormalizedText(unicode_text.into()),
-        expected_digest: None,
-    };
+    let rev_input = retained_revision(
+        "rev",
+        "urn:bulletin",
+        "bulletin-unicode",
+        unicode_text.as_bytes().to_vec(),
+        Some(sha(unicode_text)),
+    );
+    let rend_input = rendition_input(
+        "rend",
+        local("rev"),
+        "rend-text",
+        "urn:method:identity",
+        "text/plain",
+        Some("en"),
+        RenditionContent::NormalizedText(unicode_text.into()),
+    );
     let first = propose(
         &ds,
         &EvidenceInput {
@@ -3554,28 +3306,24 @@ fn proposing_passages_against_an_existing_rendition_verifies_revision_and_text()
         &ds,
         &EvidenceInput {
             renditions: vec![
-                RenditionInput {
-                    version: RecordVersion::V1,
-                    key: key("meta"),
-                    revision: RecordRef::Existing(rev_iri.clone()),
-                    occurrence_key: key("rend-meta"),
-                    conversion: method("urn:method:identity"),
-                    media_type: "text/plain".into(),
-                    language: None,
-                    content: RenditionContent::MetadataOnly(sha(unicode_text)),
-                    expected_digest: None,
-                },
-                RenditionInput {
-                    version: RecordVersion::V1,
-                    key: key("bytes"),
-                    revision: RecordRef::Existing(rev_iri.clone()),
-                    occurrence_key: key("rend-bytes"),
-                    conversion: method("urn:method:identity"),
-                    media_type: "application/octet-stream".into(),
-                    language: None,
-                    content: RenditionContent::RetainedBytes(unicode_text.as_bytes().to_vec()),
-                    expected_digest: None,
-                },
+                rendition_input(
+                    "meta",
+                    RecordRef::Existing(rev_iri.clone()),
+                    "rend-meta",
+                    "urn:method:identity",
+                    "text/plain",
+                    None,
+                    RenditionContent::MetadataOnly(sha(unicode_text)),
+                ),
+                rendition_input(
+                    "bytes",
+                    RecordRef::Existing(rev_iri.clone()),
+                    "rend-bytes",
+                    "urn:method:identity",
+                    "application/octet-stream",
+                    None,
+                    RenditionContent::RetainedBytes(unicode_text.as_bytes().to_vec()),
+                ),
             ],
             ..Default::default()
         },
@@ -3599,28 +3347,26 @@ fn proposing_passages_against_an_existing_rendition_verifies_revision_and_text()
         &EvidenceInput {
             revisions: vec![rev_input.clone()],
             passages: vec![
-                PassageInput {
-                    version: RecordVersion::V1,
-                    key: key("p1"),
-                    revision: RecordRef::Existing(rev_iri.clone()),
-                    rendition: RecordRef::Existing(rend_iri.clone()),
-                    occurrence_key: key("occ-cafe"),
-                    start: 6,
-                    end: 10,
-                    text_digest: sha(&cafe),
-                    quote: Some(cafe.clone()),
-                },
-                PassageInput {
-                    version: RecordVersion::V1,
-                    key: key("p2"),
-                    revision: local("rev"),
-                    rendition: RecordRef::Existing(rend_iri.clone()),
-                    occurrence_key: key("occ-crab"),
-                    start: 11,
-                    end: 12,
-                    text_digest: sha(&crab),
-                    quote: None,
-                },
+                passage_input(
+                    "p1",
+                    RecordRef::Existing(rev_iri.clone()),
+                    RecordRef::Existing(rend_iri.clone()),
+                    "occ-cafe",
+                    6,
+                    10,
+                    sha(&cafe),
+                    Some(cafe.clone()),
+                ),
+                passage_input(
+                    "p2",
+                    local("rev"),
+                    RecordRef::Existing(rend_iri.clone()),
+                    "occ-crab",
+                    11,
+                    12,
+                    sha(&crab),
+                    None,
+                ),
             ],
             ..Default::default()
         },
@@ -3661,17 +3407,16 @@ fn proposing_passages_against_an_existing_rendition_verifies_revision_and_text()
         &EvidenceInput {
             revisions: vec![rev_input.clone()],
             renditions: vec![rend_input.clone()],
-            passages: vec![PassageInput {
-                version: RecordVersion::V1,
-                key: key("p1"),
-                revision: local("rev"),
-                rendition: local("rend"),
-                occurrence_key: key("occ-cafe"),
-                start: 6,
-                end: 10,
-                text_digest: sha(&cafe),
-                quote: Some(cafe.clone()),
-            }],
+            passages: vec![passage_input(
+                "p1",
+                local("rev"),
+                local("rend"),
+                "occ-cafe",
+                6,
+                10,
+                sha(&cafe),
+                Some(cafe.clone()),
+            )],
             ..Default::default()
         },
         &dry,
@@ -3689,28 +3434,26 @@ fn proposing_passages_against_an_existing_rendition_verifies_revision_and_text()
         &EvidenceInput {
             revisions: vec![rev_input.clone()],
             passages: vec![
-                PassageInput {
-                    version: RecordVersion::V1,
-                    key: key("p1"),
-                    revision: RecordRef::Existing(rev_iri.clone()),
-                    rendition: RecordRef::Existing(rend_iri.clone()),
-                    occurrence_key: key("occ-cafe"),
-                    start: 6,
-                    end: 10,
-                    text_digest: sha(&cafe),
-                    quote: Some(cafe.clone()),
-                },
-                PassageInput {
-                    version: RecordVersion::V1,
-                    key: key("p2"),
-                    revision: local("rev"),
-                    rendition: RecordRef::Existing(rend_iri.clone()),
-                    occurrence_key: key("occ-crab"),
-                    start: 11,
-                    end: 12,
-                    text_digest: sha(&crab),
-                    quote: None,
-                },
+                passage_input(
+                    "p1",
+                    RecordRef::Existing(rev_iri.clone()),
+                    RecordRef::Existing(rend_iri.clone()),
+                    "occ-cafe",
+                    6,
+                    10,
+                    sha(&cafe),
+                    Some(cafe.clone()),
+                ),
+                passage_input(
+                    "p2",
+                    local("rev"),
+                    RecordRef::Existing(rend_iri.clone()),
+                    "occ-crab",
+                    11,
+                    12,
+                    sha(&crab),
+                    None,
+                ),
             ],
             ..Default::default()
         },
@@ -3735,87 +3478,81 @@ fn proposing_passages_against_an_existing_rendition_verifies_revision_and_text()
         )
     };
     assert_eq!(
-        code(attempt(PassageInput {
-            version: RecordVersion::V1,
-            key: key("bad-quote"),
-            revision: RecordRef::Existing(rev_iri.clone()),
-            rendition: RecordRef::Existing(rend_iri.clone()),
-            occurrence_key: key("bad-quote"),
-            start: 6,
-            end: 10,
-            text_digest: sha(&cafe),
-            quote: Some("cafe".into()),
-        })),
+        code(attempt(passage_input(
+            "bad-quote",
+            RecordRef::Existing(rev_iri.clone()),
+            RecordRef::Existing(rend_iri.clone()),
+            "bad-quote",
+            6,
+            10,
+            sha(&cafe),
+            Some("cafe".into())
+        ))),
         "span-mismatch"
     );
     assert_eq!(
-        code(attempt(PassageInput {
-            version: RecordVersion::V1,
-            key: key("bad-digest"),
-            revision: RecordRef::Existing(rev_iri.clone()),
-            rendition: RecordRef::Existing(rend_iri.clone()),
-            occurrence_key: key("bad-digest"),
-            start: 6,
-            end: 10,
-            text_digest: sha("wrong"),
-            quote: Some(cafe.clone()),
-        })),
+        code(attempt(passage_input(
+            "bad-digest",
+            RecordRef::Existing(rev_iri.clone()),
+            RecordRef::Existing(rend_iri.clone()),
+            "bad-digest",
+            6,
+            10,
+            sha("wrong"),
+            Some(cafe.clone())
+        ))),
         "span-mismatch"
     );
     assert_eq!(
-        code(attempt(PassageInput {
-            version: RecordVersion::V1,
-            key: key("past-end"),
-            revision: RecordRef::Existing(rev_iri.clone()),
-            rendition: RecordRef::Existing(rend_iri.clone()),
-            occurrence_key: key("past-end"),
-            start: 6,
-            end: 999,
-            text_digest: sha(&cafe),
-            quote: None,
-        })),
+        code(attempt(passage_input(
+            "past-end",
+            RecordRef::Existing(rev_iri.clone()),
+            RecordRef::Existing(rend_iri.clone()),
+            "past-end",
+            6,
+            999,
+            sha(&cafe),
+            None
+        ))),
         "span-mismatch"
     );
     assert_eq!(
-        code(attempt(PassageInput {
-            version: RecordVersion::V1,
-            key: key("wrong-rev"),
-            revision: RecordRef::Existing(other_rev_iri),
-            rendition: RecordRef::Existing(rend_iri.clone()),
-            occurrence_key: key("wrong-rev"),
-            start: 6,
-            end: 10,
-            text_digest: sha(&cafe),
-            quote: Some(cafe.clone()),
-        })),
+        code(attempt(passage_input(
+            "wrong-rev",
+            RecordRef::Existing(other_rev_iri),
+            RecordRef::Existing(rend_iri.clone()),
+            "wrong-rev",
+            6,
+            10,
+            sha(&cafe),
+            Some(cafe.clone())
+        ))),
         "invalid"
     );
     assert_eq!(
-        code(attempt(PassageInput {
-            version: RecordVersion::V1,
-            key: key("meta-rend"),
-            revision: RecordRef::Existing(rev_iri.clone()),
-            rendition: RecordRef::Existing(meta_rend_iri),
-            occurrence_key: key("meta-rend"),
-            start: 6,
-            end: 10,
-            text_digest: sha(&cafe),
-            quote: Some(cafe.clone()),
-        })),
+        code(attempt(passage_input(
+            "meta-rend",
+            RecordRef::Existing(rev_iri.clone()),
+            RecordRef::Existing(meta_rend_iri),
+            "meta-rend",
+            6,
+            10,
+            sha(&cafe),
+            Some(cafe.clone())
+        ))),
         "evidence-unavailable"
     );
     assert_eq!(
-        code(attempt(PassageInput {
-            version: RecordVersion::V1,
-            key: key("bytes-rend"),
-            revision: RecordRef::Existing(rev_iri.clone()),
-            rendition: RecordRef::Existing(bytes_rend_iri),
-            occurrence_key: key("bytes-rend"),
-            start: 6,
-            end: 10,
-            text_digest: sha(&cafe),
-            quote: Some(cafe.clone()),
-        })),
+        code(attempt(passage_input(
+            "bytes-rend",
+            RecordRef::Existing(rev_iri.clone()),
+            RecordRef::Existing(bytes_rend_iri),
+            "bytes-rend",
+            6,
+            10,
+            sha(&cafe),
+            Some(cafe.clone())
+        ))),
         "evidence-unavailable"
     );
     // Local metadata-only rendition cannot verify a passage either.
@@ -3823,28 +3560,25 @@ fn proposing_passages_against_an_existing_rendition_verifies_revision_and_text()
         code(propose(
             &ds,
             &EvidenceInput {
-                renditions: vec![RenditionInput {
-                    version: RecordVersion::V1,
-                    key: key("local-meta"),
-                    revision: RecordRef::Existing(rev_iri.clone()),
-                    occurrence_key: key("local-meta-occ"),
-                    conversion: method("urn:method:identity"),
-                    media_type: "text/plain".into(),
-                    language: None,
-                    content: RenditionContent::MetadataOnly(sha(unicode_text)),
-                    expected_digest: None,
-                }],
-                passages: vec![PassageInput {
-                    version: RecordVersion::V1,
-                    key: key("local-meta-p"),
-                    revision: RecordRef::Existing(rev_iri.clone()),
-                    rendition: local("local-meta"),
-                    occurrence_key: key("local-meta-p"),
-                    start: 6,
-                    end: 10,
-                    text_digest: sha(&cafe),
-                    quote: Some(cafe.clone()),
-                }],
+                renditions: vec![rendition_input(
+                    "local-meta",
+                    RecordRef::Existing(rev_iri.clone()),
+                    "local-meta-occ",
+                    "urn:method:identity",
+                    "text/plain",
+                    None,
+                    RenditionContent::MetadataOnly(sha(unicode_text))
+                )],
+                passages: vec![passage_input(
+                    "local-meta-p",
+                    RecordRef::Existing(rev_iri.clone()),
+                    local("local-meta"),
+                    "local-meta-p",
+                    6,
+                    10,
+                    sha(&cafe),
+                    Some(cafe.clone())
+                )],
                 ..Default::default()
             },
             &options(),
@@ -3866,17 +3600,16 @@ fn proposing_passages_against_an_existing_rendition_verifies_revision_and_text()
             &ds,
             &ds,
             &EvidenceInput {
-                passages: vec![PassageInput {
-                    version: RecordVersion::V1,
-                    key: key("p-unauth"),
-                    revision: RecordRef::Existing(rev_iri.clone()),
-                    rendition: RecordRef::Existing(target_rend.clone()),
-                    occurrence_key: key("p-unauth"),
-                    start: 6,
-                    end: 10,
-                    text_digest: sha(&cafe),
-                    quote: Some(cafe.clone()),
-                }],
+                passages: vec![passage_input(
+                    "p-unauth",
+                    RecordRef::Existing(rev_iri.clone()),
+                    RecordRef::Existing(target_rend.clone()),
+                    "p-unauth",
+                    6,
+                    10,
+                    sha(&cafe),
+                    Some(cafe.clone()),
+                )],
                 ..Default::default()
             },
             &options(),
@@ -3901,17 +3634,16 @@ fn proposing_passages_against_an_existing_rendition_verifies_revision_and_text()
     evidence::detach(&ds, SOURCES).unwrap();
     configured(&ds);
     assert_eq!(
-        code(attempt(PassageInput {
-            version: RecordVersion::V1,
-            key: key("detached-rend"),
-            revision: RecordRef::Existing(rev_iri),
-            rendition: RecordRef::Existing(rend_iri),
-            occurrence_key: key("detached-rend"),
-            start: 6,
-            end: 10,
-            text_digest: sha(&cafe),
-            quote: Some(cafe),
-        })),
+        code(attempt(passage_input(
+            "detached-rend",
+            RecordRef::Existing(rev_iri),
+            RecordRef::Existing(rend_iri),
+            "detached-rend",
+            6,
+            10,
+            sha(&cafe),
+            Some(cafe)
+        ))),
         "origin-not-reproduced"
     );
 }
@@ -3932,32 +3664,22 @@ fn referencing_an_existing_passage_verifies_its_revision_and_rendition() {
     let second = propose(
         &ds,
         &EvidenceInput {
-            revisions: vec![SourceRevisionInput {
-                was_revision_of: None,
-                version: RecordVersion::V1,
-                key: key("rev2"),
-                source: iri("urn:bulletin-2"),
-                source_key: key("bulletin-2"),
-                upstream_version: None,
-                content: SourceContent::Retained {
-                    bytes: second_text.as_bytes().to_vec(),
-                    expected_digest: Some(sha(second_text)),
-                },
-                metadata: Default::default(),
-                times: Default::default(),
-                lineage: Default::default(),
-            }],
-            renditions: vec![RenditionInput {
-                version: RecordVersion::V1,
-                key: key("rend2"),
-                revision: local("rev2"),
-                occurrence_key: key("rend2-occ"),
-                conversion: method("urn:method:identity"),
-                media_type: "text/plain".into(),
-                language: None,
-                content: RenditionContent::NormalizedText(second_text.into()),
-                expected_digest: None,
-            }],
+            revisions: vec![retained_revision(
+                "rev2",
+                "urn:bulletin-2",
+                "bulletin-2",
+                second_text.as_bytes().to_vec(),
+                Some(sha(second_text)),
+            )],
+            renditions: vec![rendition_input(
+                "rend2",
+                local("rev2"),
+                "rend2-occ",
+                "urn:method:identity",
+                "text/plain",
+                None,
+                RenditionContent::NormalizedText(second_text.into()),
+            )],
             ..Default::default()
         },
         &options(),
@@ -3976,16 +3698,15 @@ fn referencing_an_existing_passage_verifies_its_revision_and_rendition() {
     let proposed = propose(
         &ds,
         &EvidenceInput {
-            references: vec![EvidenceRefInput {
-                version: RecordVersion::V1,
-                key: key("existingPassRef"),
-                occurrence_key: key("passageRef"),
-                target: EvidenceRefTarget::Passage {
+            references: vec![evidence_ref_input(
+                "existingPassRef",
+                "passageRef",
+                EvidenceRefTarget::Passage {
                     revision: RecordRef::Existing(rev1.clone()),
                     rendition: RecordRef::Existing(rend1.clone()),
                     passage: RecordRef::Existing(pass1.clone()),
                 },
-            }],
+            )],
             claims: vec![ClaimInput {
                 version: RecordVersion::V1,
                 key: key("c2"),
@@ -4036,16 +3757,15 @@ fn referencing_an_existing_passage_verifies_its_revision_and_rendition() {
         propose(
             &ds,
             &EvidenceInput {
-                references: vec![EvidenceRefInput {
-                    version: RecordVersion::V1,
-                    key: key("r"),
-                    occurrence_key: key("r-occ"),
-                    target: EvidenceRefTarget::Passage {
+                references: vec![evidence_ref_input(
+                    "r",
+                    "r-occ",
+                    EvidenceRefTarget::Passage {
                         revision: RecordRef::Existing(r),
                         rendition: RecordRef::Existing(rn),
                         passage: RecordRef::Existing(p),
                     },
-                }],
+                )],
                 ..Default::default()
             },
             &options(),
@@ -4086,16 +3806,15 @@ fn referencing_an_existing_passage_verifies_its_revision_and_rendition() {
             &ds,
             &ds,
             &EvidenceInput {
-                references: vec![EvidenceRefInput {
-                    version: RecordVersion::V1,
-                    key: key("r"),
-                    occurrence_key: key("r-unauth"),
-                    target: EvidenceRefTarget::Passage {
+                references: vec![evidence_ref_input(
+                    "r",
+                    "r-unauth",
+                    EvidenceRefTarget::Passage {
                         revision: RecordRef::Existing(rev1.clone()),
                         rendition: RecordRef::Existing(rend1.clone()),
                         passage: RecordRef::Existing(p.clone()),
                     },
-                }],
+                )],
                 ..Default::default()
             },
             &options(),
@@ -4126,17 +3845,16 @@ fn referencing_an_existing_passage_verifies_its_revision_and_rendition() {
         &ds,
         &dev,
         &EvidenceInput {
-            passages: vec![PassageInput {
-                version: RecordVersion::V1,
-                key: key("dev-span"),
-                revision: RecordRef::Existing(rev1.clone()),
-                rendition: RecordRef::Existing(rend1.clone()),
-                occurrence_key: key("dev-span"),
-                start: 12,
-                end: 14,
-                text_digest: sha("is"),
-                quote: Some("is".into()),
-            }],
+            passages: vec![passage_input(
+                "dev-span",
+                RecordRef::Existing(rev1.clone()),
+                RecordRef::Existing(rend1.clone()),
+                "dev-span",
+                12,
+                14,
+                sha("is"),
+                Some("is".into()),
+            )],
             ..Default::default()
         },
         &options(),
@@ -4159,16 +3877,15 @@ fn referencing_an_existing_passage_verifies_its_revision_and_rendition() {
             &ds,
             &dev,
             &EvidenceInput {
-                references: vec![EvidenceRefInput {
-                    version: RecordVersion::V1,
-                    key: key("dev-ref"),
-                    occurrence_key: key("dev-ref"),
-                    target: EvidenceRefTarget::Passage {
+                references: vec![evidence_ref_input(
+                    "dev-ref",
+                    "dev-ref",
+                    EvidenceRefTarget::Passage {
                         revision: RecordRef::Existing(rev1.clone()),
                         rendition: RecordRef::Existing(rend1.clone()),
                         passage: RecordRef::Existing(dev_pass_iri),
-                    },
-                }],
+                    }
+                )],
                 ..Default::default()
             },
             &options(),
@@ -4203,36 +3920,20 @@ fn structured_references_verify_against_existing_and_non_json_revisions() {
         &ds,
         &EvidenceInput {
             revisions: vec![
-                SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("json-rev"),
-                    source: iri("urn:advisory:json"),
-                    source_key: key("adv-json"),
-                    upstream_version: None,
-                    content: SourceContent::Retained {
-                        bytes: json_doc.as_bytes().to_vec(),
-                        expected_digest: Some(sha(json_doc)),
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                },
-                SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("text-rev"),
-                    source: iri("urn:advisory:text"),
-                    source_key: key("adv-text"),
-                    upstream_version: None,
-                    content: SourceContent::Retained {
-                        bytes: plain_text.as_bytes().to_vec(),
-                        expected_digest: Some(sha(plain_text)),
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                },
+                retained_revision(
+                    "json-rev",
+                    "urn:advisory:json",
+                    "adv-json",
+                    json_doc.as_bytes().to_vec(),
+                    Some(sha(json_doc)),
+                ),
+                retained_revision(
+                    "text-rev",
+                    "urn:advisory:text",
+                    "adv-text",
+                    plain_text.as_bytes().to_vec(),
+                    Some(sha(plain_text)),
+                ),
                 SourceRevisionInput {
                     was_revision_of: None,
                     version: RecordVersion::V1,
@@ -4250,35 +3951,14 @@ fn structured_references_verify_against_existing_and_non_json_revisions() {
                     times: Default::default(),
                     lineage: Default::default(),
                 },
-                SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("dup-rev"),
-                    source: iri("urn:advisory:dup"),
-                    source_key: key("adv-dup"),
-                    upstream_version: None,
-                    content: SourceContent::Retained {
-                        bytes: dup_json.as_bytes().to_vec(),
-                        expected_digest: Some(sha(dup_json)),
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                },
-                SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("meta-rev"),
-                    source: iri("urn:advisory:meta"),
-                    source_key: key("adv-meta"),
-                    upstream_version: None,
-                    content: SourceContent::MetadataOnly {
-                        digest: sha(json_doc),
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                },
+                retained_revision(
+                    "dup-rev",
+                    "urn:advisory:dup",
+                    "adv-dup",
+                    dup_json.as_bytes().to_vec(),
+                    Some(sha(dup_json)),
+                ),
+                metadata_revision("meta-rev", "urn:advisory:meta", "adv-meta", json_doc),
             ],
             ..Default::default()
         },
@@ -4297,39 +3977,36 @@ fn structured_references_verify_against_existing_and_non_json_revisions() {
     o_idem.idempotency_key = Some("structured-existing".into());
     let valid_batch = EvidenceInput {
         references: vec![
-            EvidenceRefInput {
-                version: RecordVersion::V1,
-                key: key("s-num"),
-                occurrence_key: key("s-num"),
-                target: EvidenceRefTarget::Structured {
+            evidence_ref_input(
+                "s-num",
+                "s-num",
+                EvidenceRefTarget::Structured {
                     revision: RecordRef::Existing(json_rev.clone()),
                     pointer: "/a~1b/m~0n/1".into(),
                     method: json_method(),
                     value_digest: sha("1.000"),
                 },
-            },
-            EvidenceRefInput {
-                version: RecordVersion::V1,
-                key: key("s-str"),
-                occurrence_key: key("s-str"),
-                target: EvidenceRefTarget::Structured {
+            ),
+            evidence_ref_input(
+                "s-str",
+                "s-str",
+                EvidenceRefTarget::Structured {
                     revision: RecordRef::Existing(json_rev.clone()),
                     pointer: "/a~1b/m~0n/2".into(),
                     method: json_method(),
                     value_digest: sha("\"café\""),
                 },
-            },
-            EvidenceRefInput {
-                version: RecordVersion::V1,
-                key: key("s-root"),
-                occurrence_key: key("s-root"),
-                target: EvidenceRefTarget::Structured {
+            ),
+            evidence_ref_input(
+                "s-root",
+                "s-root",
+                EvidenceRefTarget::Structured {
                     revision: RecordRef::Existing(json_rev.clone()),
                     pointer: "".into(),
                     method: json_method(),
                     value_digest: sha(json_doc),
                 },
-            },
+            ),
             EvidenceRefInput {
                 version: RecordVersion::V1,
                 key: key("fact-alongside"),
@@ -4357,32 +4034,23 @@ fn structured_references_verify_against_existing_and_non_json_revisions() {
     let local_dry = propose(
         &ds,
         &EvidenceInput {
-            revisions: vec![SourceRevisionInput {
-                was_revision_of: None,
-                version: RecordVersion::V1,
-                key: key("json-rev"),
-                source: iri("urn:advisory:json"),
-                source_key: key("adv-json"),
-                upstream_version: None,
-                content: SourceContent::Retained {
-                    bytes: json_doc.as_bytes().to_vec(),
-                    expected_digest: Some(sha(json_doc)),
-                },
-                metadata: Default::default(),
-                times: Default::default(),
-                lineage: Default::default(),
-            }],
-            references: vec![EvidenceRefInput {
-                version: RecordVersion::V1,
-                key: key("s-num"),
-                occurrence_key: key("s-num"),
-                target: EvidenceRefTarget::Structured {
+            revisions: vec![retained_revision(
+                "json-rev",
+                "urn:advisory:json",
+                "adv-json",
+                json_doc.as_bytes().to_vec(),
+                Some(sha(json_doc)),
+            )],
+            references: vec![evidence_ref_input(
+                "s-num",
+                "s-num",
+                EvidenceRefTarget::Structured {
                     revision: local("json-rev"),
                     pointer: "/a~1b/m~0n/1".into(),
                     method: json_method(),
                     value_digest: sha("1.000"),
                 },
-            }],
+            )],
             ..Default::default()
         },
         &dry,
@@ -4409,17 +4077,16 @@ fn structured_references_verify_against_existing_and_non_json_revisions() {
             &ds,
             &EvidenceInput {
                 references: vec![
-                    EvidenceRefInput {
-                        version: RecordVersion::V1,
-                        key: key("sr"),
-                        occurrence_key: key("sr-occ"),
-                        target: EvidenceRefTarget::Structured {
+                    evidence_ref_input(
+                        "sr",
+                        "sr-occ",
+                        EvidenceRefTarget::Structured {
                             revision: rev,
                             pointer: pointer.into(),
                             method: m,
                             value_digest: d,
                         },
-                    },
+                    ),
                     // Include a stored fact to verify failed selections acquire no new hold.
                     EvidenceRefInput {
                         version: RecordVersion::V1,
@@ -4509,32 +4176,23 @@ fn structured_references_verify_against_existing_and_non_json_revisions() {
         code(propose(
             &ds,
             &EvidenceInput {
-                revisions: vec![SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("local-text"),
-                    source: iri("urn:local:text"),
-                    source_key: key("local-text"),
-                    upstream_version: None,
-                    content: SourceContent::Retained {
-                        bytes: plain_text.as_bytes().to_vec(),
-                        expected_digest: None,
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                }],
-                references: vec![EvidenceRefInput {
-                    version: RecordVersion::V1,
-                    key: key("local-sr"),
-                    occurrence_key: key("local-sr"),
-                    target: EvidenceRefTarget::Structured {
+                revisions: vec![retained_revision(
+                    "local-text",
+                    "urn:local:text",
+                    "local-text",
+                    plain_text.as_bytes().to_vec(),
+                    None
+                )],
+                references: vec![evidence_ref_input(
+                    "local-sr",
+                    "local-sr",
+                    EvidenceRefTarget::Structured {
                         revision: local("local-text"),
                         pointer: "".into(),
                         method: json_method(),
                         value_digest: sha(plain_text),
-                    },
-                }],
+                    }
+                )],
                 ..Default::default()
             },
             &options(),
@@ -4545,31 +4203,22 @@ fn structured_references_verify_against_existing_and_non_json_revisions() {
         code(propose(
             &ds,
             &EvidenceInput {
-                revisions: vec![SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("local-meta"),
-                    source: iri("urn:local:meta"),
-                    source_key: key("local-meta"),
-                    upstream_version: None,
-                    content: SourceContent::MetadataOnly {
-                        digest: sha(json_doc),
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                }],
-                references: vec![EvidenceRefInput {
-                    version: RecordVersion::V1,
-                    key: key("local-meta-sr"),
-                    occurrence_key: key("local-meta-sr"),
-                    target: EvidenceRefTarget::Structured {
+                revisions: vec![metadata_revision(
+                    "local-meta",
+                    "urn:local:meta",
+                    "local-meta",
+                    json_doc
+                )],
+                references: vec![evidence_ref_input(
+                    "local-meta-sr",
+                    "local-meta-sr",
+                    EvidenceRefTarget::Structured {
                         revision: local("local-meta"),
                         pointer: "/a~1b/m~0n/1".into(),
                         method: json_method(),
                         value_digest: sha("1.000"),
-                    },
-                }],
+                    }
+                )],
                 ..Default::default()
             },
             &options(),
@@ -4594,17 +4243,16 @@ fn structured_references_verify_against_existing_and_non_json_revisions() {
             &ds,
             &ds,
             &EvidenceInput {
-                references: vec![EvidenceRefInput {
-                    version: RecordVersion::V1,
-                    key: key("sr"),
-                    occurrence_key: key("sr-unauth"),
-                    target: EvidenceRefTarget::Structured {
+                references: vec![evidence_ref_input(
+                    "sr",
+                    "sr-unauth",
+                    EvidenceRefTarget::Structured {
                         revision: RecordRef::Existing(r.clone()),
                         pointer: "/a~1b/m~0n/1".into(),
                         method: json_method(),
                         value_digest: sha("1.000"),
                     },
-                }],
+                )],
                 ..Default::default()
             },
             &options(),
@@ -4629,21 +4277,13 @@ fn structured_references_verify_against_existing_and_non_json_revisions() {
     let big_seed = propose(
         &ds,
         &EvidenceInput {
-            revisions: vec![SourceRevisionInput {
-                was_revision_of: None,
-                version: RecordVersion::V1,
-                key: key("big-rev"),
-                source: iri("urn:advisory:big"),
-                source_key: key("adv-big"),
-                upstream_version: None,
-                content: SourceContent::Retained {
-                    bytes: big_json.as_bytes().to_vec(),
-                    expected_digest: None,
-                },
-                metadata: Default::default(),
-                times: Default::default(),
-                lineage: Default::default(),
-            }],
+            revisions: vec![retained_revision(
+                "big-rev",
+                "urn:advisory:big",
+                "adv-big",
+                big_json.as_bytes().to_vec(),
+                None,
+            )],
             ..Default::default()
         },
         &options(),
@@ -4654,17 +4294,16 @@ fn structured_references_verify_against_existing_and_non_json_revisions() {
     let big_ref = propose(
         &ds,
         &EvidenceInput {
-            references: vec![EvidenceRefInput {
-                version: RecordVersion::V1,
-                key: key("big-tail"),
-                occurrence_key: key("big-tail"),
-                target: EvidenceRefTarget::Structured {
+            references: vec![evidence_ref_input(
+                "big-tail",
+                "big-tail",
+                EvidenceRefTarget::Structured {
                     revision: RecordRef::Existing(big_rev),
                     pointer: "/tail".into(),
                     method: json_method(),
                     value_digest: sha("\"ok\""),
                 },
-            }],
+            )],
             ..Default::default()
         },
         &options(),
@@ -4696,71 +4335,45 @@ fn propose_masked_and_metadata_only_selections_match_missing_and_deduplicate_pas
         &ds,
         &EvidenceInput {
             revisions: vec![
-                SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("rev1"),
-                    source: iri("urn:doc:1"),
-                    source_key: key("doc-1"),
-                    upstream_version: None,
-                    content: SourceContent::Retained {
-                        bytes: json_doc.as_bytes().to_vec(),
-                        expected_digest: None,
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                },
-                SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("rev2"),
-                    source: iri("urn:doc:2"),
-                    source_key: key("doc-2"),
-                    upstream_version: None,
-                    content: SourceContent::MetadataOnly {
-                        digest: sha(json_doc),
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                },
+                retained_revision(
+                    "rev1",
+                    "urn:doc:1",
+                    "doc-1",
+                    json_doc.as_bytes().to_vec(),
+                    None,
+                ),
+                metadata_revision("rev2", "urn:doc:2", "doc-2", json_doc),
             ],
             renditions: vec![
-                RenditionInput {
-                    version: RecordVersion::V1,
-                    key: key("rend1"),
-                    revision: local("rev1"),
-                    occurrence_key: key("rend1-occ"),
-                    conversion: method("urn:method:identity"),
-                    media_type: "text/plain".into(),
-                    language: None,
-                    content: RenditionContent::NormalizedText(TEXT.into()),
-                    expected_digest: None,
-                },
-                RenditionInput {
-                    version: RecordVersion::V1,
-                    key: key("rend-meta"),
-                    revision: local("rev1"),
-                    occurrence_key: key("rend-meta-occ"),
-                    conversion: method("urn:method:meta"),
-                    media_type: "text/plain".into(),
-                    language: None,
-                    content: RenditionContent::MetadataOnly(sha(TEXT)),
-                    expected_digest: None,
-                },
+                rendition_input(
+                    "rend1",
+                    local("rev1"),
+                    "rend1-occ",
+                    "urn:method:identity",
+                    "text/plain",
+                    None,
+                    RenditionContent::NormalizedText(TEXT.into()),
+                ),
+                rendition_input(
+                    "rend-meta",
+                    local("rev1"),
+                    "rend-meta-occ",
+                    "urn:method:meta",
+                    "text/plain",
+                    None,
+                    RenditionContent::MetadataOnly(sha(TEXT)),
+                ),
             ],
-            passages: vec![PassageInput {
-                version: RecordVersion::V1,
-                key: key("pass1"),
-                revision: local("rev1"),
-                rendition: local("rend1"),
-                occurrence_key: key("pass1-occ"),
-                start: 0,
-                end: 11,
-                text_digest: sha("Release 1.2"),
-                quote: Some("Release 1.2".into()),
-            }],
+            passages: vec![passage_input(
+                "pass1",
+                local("rev1"),
+                local("rend1"),
+                "pass1-occ",
+                0,
+                11,
+                sha("Release 1.2"),
+                Some("Release 1.2".into()),
+            )],
             ..Default::default()
         },
         &options(),
@@ -4809,17 +4422,16 @@ fn propose_masked_and_metadata_only_selections_match_missing_and_deduplicate_pas
                 &ds,
                 &ds,
                 &EvidenceInput {
-                    passages: vec![PassageInput {
-                        version: RecordVersion::V1,
-                        key: key("p-check"),
-                        revision: RecordRef::Existing(supplied_rev.clone()),
-                        rendition: RecordRef::Existing(target_rend.clone()),
-                        occurrence_key: key("p-check"),
-                        start: 0,
-                        end: 11,
-                        text_digest: sha("Release 1.2"),
-                        quote: Some("Release 1.2".into()),
-                    }],
+                    passages: vec![passage_input(
+                        "p-check",
+                        RecordRef::Existing(supplied_rev.clone()),
+                        RecordRef::Existing(target_rend.clone()),
+                        "p-check",
+                        0,
+                        11,
+                        sha("Release 1.2"),
+                        Some("Release 1.2".into()),
+                    )],
                     ..Default::default()
                 },
                 &options(),
@@ -4866,16 +4478,15 @@ fn propose_masked_and_metadata_only_selections_match_missing_and_deduplicate_pas
             &ds,
             &ds,
             &EvidenceInput {
-                references: vec![EvidenceRefInput {
-                    version: RecordVersion::V1,
-                    key: key("r-check"),
-                    occurrence_key: key("r-check"),
-                    target: EvidenceRefTarget::Passage {
+                references: vec![evidence_ref_input(
+                    "r-check",
+                    "r-check",
+                    EvidenceRefTarget::Passage {
                         revision: RecordRef::Existing(supplied_rev.clone()),
                         rendition: RecordRef::Existing(supplied_rend.clone()),
                         passage: RecordRef::Existing(target_pass.clone()),
                     },
-                }],
+                )],
                 ..Default::default()
             },
             &options(),
@@ -5005,47 +4616,24 @@ fn propose_mixed_batches_preserve_masked_vs_missing_parity_and_input_order() {
         &ds,
         &EvidenceInput {
             revisions: vec![
-                SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("rev1"),
-                    source: iri("urn:doc:mix-1"),
-                    source_key: key("doc-mix-1"),
-                    upstream_version: None,
-                    content: SourceContent::Retained {
-                        bytes: json_doc.as_bytes().to_vec(),
-                        expected_digest: None,
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                },
-                SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("rev-meta"),
-                    source: iri("urn:doc:mix-meta"),
-                    source_key: key("doc-mix-meta"),
-                    upstream_version: None,
-                    content: SourceContent::MetadataOnly {
-                        digest: sha(json_doc),
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                },
+                retained_revision(
+                    "rev1",
+                    "urn:doc:mix-1",
+                    "doc-mix-1",
+                    json_doc.as_bytes().to_vec(),
+                    None,
+                ),
+                metadata_revision("rev-meta", "urn:doc:mix-meta", "doc-mix-meta", json_doc),
             ],
-            renditions: vec![RenditionInput {
-                version: RecordVersion::V1,
-                key: key("rend1"),
-                revision: local("rev1"),
-                occurrence_key: key("rend1-occ"),
-                conversion: method("urn:method:identity"),
-                media_type: "text/plain".into(),
-                language: None,
-                content: RenditionContent::NormalizedText(TEXT.into()),
-                expected_digest: None,
-            }],
+            renditions: vec![rendition_input(
+                "rend1",
+                local("rev1"),
+                "rend1-occ",
+                "urn:method:identity",
+                "text/plain",
+                None,
+                RenditionContent::NormalizedText(TEXT.into()),
+            )],
             ..Default::default()
         },
         &opts_in(SOURCES),
@@ -5061,40 +4649,35 @@ fn propose_mixed_batches_preserve_masked_vs_missing_parity_and_input_order() {
         &ds,
         &EvidenceInput {
             renditions: vec![
-                RenditionInput {
-                    version: RecordVersion::V1,
-                    key: key("rend2"),
-                    revision: RecordRef::Existing(rev1.clone()),
-                    occurrence_key: key("rend2-occ"),
-                    conversion: method("urn:method:identity-2"),
-                    media_type: "text/plain".into(),
-                    language: None,
-                    content: RenditionContent::NormalizedText(TEXT.into()),
-                    expected_digest: None,
-                },
-                RenditionInput {
-                    version: RecordVersion::V1,
-                    key: key("rend2-meta"),
-                    revision: RecordRef::Existing(rev1.clone()),
-                    occurrence_key: key("rend2-meta-occ"),
-                    conversion: method("urn:method:meta-2"),
-                    media_type: "text/plain".into(),
-                    language: None,
-                    content: RenditionContent::MetadataOnly(sha(TEXT)),
-                    expected_digest: None,
-                },
+                rendition_input(
+                    "rend2",
+                    RecordRef::Existing(rev1.clone()),
+                    "rend2-occ",
+                    "urn:method:identity-2",
+                    "text/plain",
+                    None,
+                    RenditionContent::NormalizedText(TEXT.into()),
+                ),
+                rendition_input(
+                    "rend2-meta",
+                    RecordRef::Existing(rev1.clone()),
+                    "rend2-meta-occ",
+                    "urn:method:meta-2",
+                    "text/plain",
+                    None,
+                    RenditionContent::MetadataOnly(sha(TEXT)),
+                ),
             ],
-            passages: vec![PassageInput {
-                version: RecordVersion::V1,
-                key: key("pass2"),
-                revision: RecordRef::Existing(rev1.clone()),
-                rendition: local("rend2"),
-                occurrence_key: key("pass2-occ"),
-                start: 0,
-                end: 11,
-                text_digest: sha("Release 1.2"),
-                quote: Some("Release 1.2".into()),
-            }],
+            passages: vec![passage_input(
+                "pass2",
+                RecordRef::Existing(rev1.clone()),
+                local("rend2"),
+                "pass2-occ",
+                0,
+                11,
+                sha("Release 1.2"),
+                Some("Release 1.2".into()),
+            )],
             ..Default::default()
         },
         &opts_in(SOURCES_TWO),
@@ -5160,17 +4743,16 @@ fn propose_mixed_batches_preserve_masked_vs_missing_parity_and_input_order() {
     //    Absent B, metadata-only B, masked ev:retainedBytes and masked ev:contentDigest
     //    must all answer identically with `evidence-unavailable` naming B (never 400).
     let mixed_passage_and_struct = |target_rev: &NamedNode| EvidenceInput {
-        passages: vec![PassageInput {
-            version: RecordVersion::V1,
-            key: key("p-bad-rev"),
-            revision: RecordRef::Existing(rev_meta.clone()),
-            rendition: RecordRef::Existing(rend1.clone()),
-            occurrence_key: key("p-bad-rev"),
-            start: 0,
-            end: 11,
-            text_digest: sha("Release 1.2"),
-            quote: Some("Release 1.2".into()),
-        }],
+        passages: vec![passage_input(
+            "p-bad-rev",
+            RecordRef::Existing(rev_meta.clone()),
+            RecordRef::Existing(rend1.clone()),
+            "p-bad-rev",
+            0,
+            11,
+            sha("Release 1.2"),
+            Some("Release 1.2".into()),
+        )],
         references: vec![EvidenceRefInput {
             version: RecordVersion::V1,
             key: key("s-target"),
@@ -5268,28 +4850,26 @@ fn propose_mixed_batches_preserve_masked_vs_missing_parity_and_input_order() {
     //    second rendition R2 (absent vs metadata-only vs graph-scoped masked predicates).
     let mixed_two_renditions = |target_rend: &NamedNode| EvidenceInput {
         passages: vec![
-            PassageInput {
-                version: RecordVersion::V1,
-                key: key("p-bad-1"),
-                revision: RecordRef::Existing(rev_meta.clone()),
-                rendition: RecordRef::Existing(rend1.clone()),
-                occurrence_key: key("p-bad-1"),
-                start: 0,
-                end: 11,
-                text_digest: sha("Release 1.2"),
-                quote: Some("Release 1.2".into()),
-            },
-            PassageInput {
-                version: RecordVersion::V1,
-                key: key("p-target-2"),
-                revision: RecordRef::Existing(rev1.clone()),
-                rendition: RecordRef::Existing(target_rend.clone()),
-                occurrence_key: key("p-target-2"),
-                start: 0,
-                end: 11,
-                text_digest: sha("Release 1.2"),
-                quote: Some("Release 1.2".into()),
-            },
+            passage_input(
+                "p-bad-1",
+                RecordRef::Existing(rev_meta.clone()),
+                RecordRef::Existing(rend1.clone()),
+                "p-bad-1",
+                0,
+                11,
+                sha("Release 1.2"),
+                Some("Release 1.2".into()),
+            ),
+            passage_input(
+                "p-target-2",
+                RecordRef::Existing(rev1.clone()),
+                RecordRef::Existing(target_rend.clone()),
+                "p-target-2",
+                0,
+                11,
+                sha("Release 1.2"),
+                Some("Release 1.2".into()),
+            ),
         ],
         ..Default::default()
     };
@@ -5322,27 +4902,25 @@ fn propose_mixed_batches_preserve_masked_vs_missing_parity_and_input_order() {
     // 4. Mixed batch: failing proposed passage on readable rend1 + passage reference to
     //    pass2 (absent vs masked ev:sourceRevision vs masked rendition prov:wasDerivedFrom).
     let mixed_passage_and_ref = |target_pass: &NamedNode| EvidenceInput {
-        passages: vec![PassageInput {
-            version: RecordVersion::V1,
-            key: key("p-bad-3"),
-            revision: RecordRef::Existing(rev_meta.clone()),
-            rendition: RecordRef::Existing(rend1.clone()),
-            occurrence_key: key("p-bad-3"),
-            start: 0,
-            end: 11,
-            text_digest: sha("Release 1.2"),
-            quote: Some("Release 1.2".into()),
-        }],
-        references: vec![EvidenceRefInput {
-            version: RecordVersion::V1,
-            key: key("r-target-2"),
-            occurrence_key: key("r-target-2"),
-            target: EvidenceRefTarget::Passage {
+        passages: vec![passage_input(
+            "p-bad-3",
+            RecordRef::Existing(rev_meta.clone()),
+            RecordRef::Existing(rend1.clone()),
+            "p-bad-3",
+            0,
+            11,
+            sha("Release 1.2"),
+            Some("Release 1.2".into()),
+        )],
+        references: vec![evidence_ref_input(
+            "r-target-2",
+            "r-target-2",
+            EvidenceRefTarget::Passage {
                 revision: RecordRef::Existing(rev1.clone()),
                 rendition: RecordRef::Existing(rend2.clone()),
                 passage: RecordRef::Existing(target_pass.clone()),
             },
-        }],
+        )],
         ..Default::default()
     };
     let absent_pass2 = run_err(&mixed_passage_and_ref(&missing_b), &missing_b, all());
@@ -5370,17 +4948,16 @@ fn propose_mixed_batches_preserve_masked_vs_missing_parity_and_input_order() {
     // 5. Input-only checks run before store lookups so unsupported normalization methods
     //    and mismatched local passages answer identically regardless of target store state.
     let unsup_for = |target_rev: &NamedNode| EvidenceInput {
-        references: vec![EvidenceRefInput {
-            version: RecordVersion::V1,
-            key: key("s-unsup"),
-            occurrence_key: key("s-unsup"),
-            target: EvidenceRefTarget::Structured {
+        references: vec![evidence_ref_input(
+            "s-unsup",
+            "s-unsup",
+            EvidenceRefTarget::Structured {
                 revision: RecordRef::Existing(target_rev.clone()),
                 pointer: "/score".into(),
                 method: method("urn:example:unsupported-norm"),
                 value_digest: sha("1.000"),
             },
-        }],
+        )],
         ..Default::default()
     };
     let unsup_present = run_err(&unsup_for(&rev1), &rev1, all());
@@ -5403,28 +4980,25 @@ fn propose_mixed_batches_preserve_masked_vs_missing_parity_and_input_order() {
     );
 
     let local_mismatch_with_struct = |target_rev: &NamedNode| EvidenceInput {
-        renditions: vec![RenditionInput {
-            version: RecordVersion::V1,
-            key: key("local-rend"),
-            revision: RecordRef::Existing(rev1.clone()),
-            occurrence_key: key("local-rend-occ"),
-            conversion: method("urn:method:local"),
-            media_type: "text/plain".into(),
-            language: None,
-            content: RenditionContent::NormalizedText(TEXT.into()),
-            expected_digest: None,
-        }],
-        passages: vec![PassageInput {
-            version: RecordVersion::V1,
-            key: key("local-p-bad"),
-            revision: RecordRef::Existing(rev_meta.clone()),
-            rendition: local("local-rend"),
-            occurrence_key: key("local-p-bad"),
-            start: 0,
-            end: 11,
-            text_digest: sha("Release 1.2"),
-            quote: Some("Release 1.2".into()),
-        }],
+        renditions: vec![rendition_input(
+            "local-rend",
+            RecordRef::Existing(rev1.clone()),
+            "local-rend-occ",
+            "urn:method:local",
+            "text/plain",
+            None,
+            RenditionContent::NormalizedText(TEXT.into()),
+        )],
+        passages: vec![passage_input(
+            "local-p-bad",
+            RecordRef::Existing(rev_meta.clone()),
+            local("local-rend"),
+            "local-p-bad",
+            0,
+            11,
+            sha("Release 1.2"),
+            Some("Release 1.2".into()),
+        )],
         references: vec![EvidenceRefInput {
             version: RecordVersion::V1,
             key: key("s-with-local-bad"),
@@ -5474,20 +5048,12 @@ fn propose_same_iri_selection_precedes_incompatible_kind_constraint() {
     let seed_other = propose(
         &ds,
         &EvidenceInput {
-            revisions: vec![SourceRevisionInput {
-                was_revision_of: None,
-                version: RecordVersion::V1,
-                key: key("rev-other"),
-                source: iri("urn:doc:same-other"),
-                source_key: key("doc-same-other"),
-                upstream_version: None,
-                content: SourceContent::MetadataOnly {
-                    digest: sha(json_doc),
-                },
-                metadata: Default::default(),
-                times: Default::default(),
-                lineage: Default::default(),
-            }],
+            revisions: vec![metadata_revision(
+                "rev-other",
+                "urn:doc:same-other",
+                "doc-same-other",
+                json_doc,
+            )],
             ..Default::default()
         },
         &opts_in(SOURCES),
@@ -5499,35 +5065,14 @@ fn propose_same_iri_selection_precedes_incompatible_kind_constraint() {
         &ds,
         &EvidenceInput {
             revisions: vec![
-                SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("rev1"),
-                    source: iri("urn:doc:same-1"),
-                    source_key: key("doc-same-1"),
-                    upstream_version: None,
-                    content: SourceContent::Retained {
-                        bytes: json_doc.as_bytes().to_vec(),
-                        expected_digest: None,
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                },
-                SourceRevisionInput {
-                    was_revision_of: None,
-                    version: RecordVersion::V1,
-                    key: key("rev-meta"),
-                    source: iri("urn:doc:same-meta"),
-                    source_key: key("doc-same-meta"),
-                    upstream_version: None,
-                    content: SourceContent::MetadataOnly {
-                        digest: sha(json_doc),
-                    },
-                    metadata: Default::default(),
-                    times: Default::default(),
-                    lineage: Default::default(),
-                },
+                retained_revision(
+                    "rev1",
+                    "urn:doc:same-1",
+                    "doc-same-1",
+                    json_doc.as_bytes().to_vec(),
+                    None,
+                ),
+                metadata_revision("rev-meta", "urn:doc:same-meta", "doc-same-meta", json_doc),
             ],
             ..Default::default()
         },
@@ -5541,40 +5086,35 @@ fn propose_same_iri_selection_precedes_incompatible_kind_constraint() {
         &ds,
         &EvidenceInput {
             renditions: vec![
-                RenditionInput {
-                    version: RecordVersion::V1,
-                    key: key("rend2"),
-                    revision: RecordRef::Existing(rev1.clone()),
-                    occurrence_key: key("rend2-occ"),
-                    conversion: method("urn:method:same-2"),
-                    media_type: "text/plain".into(),
-                    language: None,
-                    content: RenditionContent::NormalizedText(TEXT.into()),
-                    expected_digest: None,
-                },
-                RenditionInput {
-                    version: RecordVersion::V1,
-                    key: key("rend2-meta"),
-                    revision: RecordRef::Existing(rev1.clone()),
-                    occurrence_key: key("rend2-meta-occ"),
-                    conversion: method("urn:method:same-meta-2"),
-                    media_type: "text/plain".into(),
-                    language: None,
-                    content: RenditionContent::MetadataOnly(sha(TEXT)),
-                    expected_digest: None,
-                },
+                rendition_input(
+                    "rend2",
+                    RecordRef::Existing(rev1.clone()),
+                    "rend2-occ",
+                    "urn:method:same-2",
+                    "text/plain",
+                    None,
+                    RenditionContent::NormalizedText(TEXT.into()),
+                ),
+                rendition_input(
+                    "rend2-meta",
+                    RecordRef::Existing(rev1.clone()),
+                    "rend2-meta-occ",
+                    "urn:method:same-meta-2",
+                    "text/plain",
+                    None,
+                    RenditionContent::MetadataOnly(sha(TEXT)),
+                ),
             ],
-            passages: vec![PassageInput {
-                version: RecordVersion::V1,
-                key: key("pass2"),
-                revision: RecordRef::Existing(rev1.clone()),
-                rendition: local("rend2"),
-                occurrence_key: key("pass2-occ"),
-                start: 0,
-                end: 11,
-                text_digest: sha("Release 1.2"),
-                quote: Some("Release 1.2".into()),
-            }],
+            passages: vec![passage_input(
+                "pass2",
+                RecordRef::Existing(rev1.clone()),
+                local("rend2"),
+                "pass2-occ",
+                0,
+                11,
+                sha("Release 1.2"),
+                Some("Release 1.2".into()),
+            )],
             ..Default::default()
         },
         &opts_in(SOURCES_TWO),
@@ -5652,17 +5192,16 @@ fn propose_same_iri_selection_precedes_incompatible_kind_constraint() {
     //    naming the target; a fully readable rendition preserves
     //    `immutable-record-conflict`.
     let same_iri_passage = |target: &NamedNode| EvidenceInput {
-        passages: vec![PassageInput {
-            version: RecordVersion::V1,
-            key: key("p-same"),
-            revision: RecordRef::Existing(target.clone()),
-            rendition: RecordRef::Existing(target.clone()),
-            occurrence_key: key("p-same"),
-            start: 0,
-            end: 11,
-            text_digest: sha("Release 1.2"),
-            quote: Some("Release 1.2".into()),
-        }],
+        passages: vec![passage_input(
+            "p-same",
+            RecordRef::Existing(target.clone()),
+            RecordRef::Existing(target.clone()),
+            "p-same",
+            0,
+            11,
+            sha("Release 1.2"),
+            Some("Release 1.2".into()),
+        )],
         ..Default::default()
     };
     let absent = run_err(&same_iri_passage(&missing_b), &missing_b, all());
@@ -5736,17 +5275,16 @@ fn propose_same_iri_selection_precedes_incompatible_kind_constraint() {
     //    graph-denied, metadata-only, masked ev:retainedBytes, masked ev:contentDigest,
     //    and masked receipt predicates; `immutable-record-conflict` when fully readable.
     let same_iri_struct = |target: &NamedNode| EvidenceInput {
-        passages: vec![PassageInput {
-            version: RecordVersion::V1,
-            key: key("p-wrong-rend"),
-            revision: RecordRef::Existing(rev_other.clone()),
-            rendition: RecordRef::Existing(target.clone()),
-            occurrence_key: key("p-wrong-rend"),
-            start: 0,
-            end: 11,
-            text_digest: sha("Release 1.2"),
-            quote: Some("Release 1.2".into()),
-        }],
+        passages: vec![passage_input(
+            "p-wrong-rend",
+            RecordRef::Existing(rev_other.clone()),
+            RecordRef::Existing(target.clone()),
+            "p-wrong-rend",
+            0,
+            11,
+            sha("Release 1.2"),
+            Some("Release 1.2".into()),
+        )],
         references: vec![EvidenceRefInput {
             version: RecordVersion::V1,
             key: key("s-same"),
@@ -5828,16 +5366,15 @@ fn propose_same_iri_selection_precedes_incompatible_kind_constraint() {
     //    masked receipt predicates answer identically with `evidence-unavailable`; a
     //    fully readable verified passage preserves `immutable-record-conflict`.
     let same_iri_pass_ref = |target: &NamedNode| EvidenceInput {
-        references: vec![EvidenceRefInput {
-            version: RecordVersion::V1,
-            key: key("r-same"),
-            occurrence_key: key("r-same"),
-            target: EvidenceRefTarget::Passage {
+        references: vec![evidence_ref_input(
+            "r-same",
+            "r-same",
+            EvidenceRefTarget::Passage {
                 revision: RecordRef::Existing(target.clone()),
                 rendition: RecordRef::Existing(target.clone()),
                 passage: RecordRef::Existing(target.clone()),
             },
-        }],
+        )],
         ..Default::default()
     };
     assert_eq!(
@@ -5973,18 +5510,7 @@ fn source_revision_was_revision_of_authenticates_and_refuses_invalid_predecessor
     // Batch-local predecessor link writes both revisions and prov:wasRevisionOf in one commit.
     let mut local_chain = EvidenceInput {
         revisions: vec![
-            SourceRevisionInput {
-                version: RecordVersion::V1,
-                key: key("ra"),
-                source: iri("urn:chain"),
-                source_key: key("chain"),
-                upstream_version: None,
-                content: SourceContent::MetadataOnly { digest: sha("a") },
-                metadata: Default::default(),
-                times: Default::default(),
-                lineage: Default::default(),
-                was_revision_of: None,
-            },
+            metadata_revision("ra", "urn:chain", "chain", "a"),
             SourceRevisionInput {
                 version: RecordVersion::V1,
                 key: key("rb"),

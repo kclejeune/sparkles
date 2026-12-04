@@ -2,17 +2,14 @@
 //! graph, never weakens protection, detaches graphs explicitly, refuses stale
 //! registry revisions and keeps `evidence.json` canonical and versioned.
 
+use crate::common::evidence::{
+    CLAIMS, DECISIONS, OUTPUT as ACCEPTED, SOURCES, SUPPORTS, managed_code as code, policy,
+};
 use sparkles::Dataset;
-use sparkles::evidence::{self, ClaimKind, ConflictMode, Policy, Settings};
+use sparkles::evidence::{self, ClaimKind, ConflictMode, Settings};
 use sparkles::managed::{OwnerEntry, OwnerKind};
 use sparkles::task::Control;
 use std::sync::{Arc, Barrier};
-
-const SOURCES: &str = "urn:ev:sources";
-const CLAIMS: &str = "urn:ev:claims";
-const DECISIONS: &str = "urn:ev:decisions";
-const SUPPORTS: &str = "urn:ev:supports";
-const ACCEPTED: &str = "urn:ev:accepted";
 
 fn enabled() -> Settings {
     Settings {
@@ -30,16 +27,15 @@ fn reviewed() -> Settings {
     s.projections = vec![ACCEPTED.into()];
     s.policies.insert(
         "advisories".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![CLAIMS.into(), SOURCES.into()],
-            decisions: DECISIONS.into(),
-            supports: SUPPORTS.into(),
-            output: ACCEPTED.into(),
-        },
+        policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[CLAIMS, SOURCES],
+            DECISIONS,
+            SUPPORTS,
+            ACCEPTED,
+        ),
     );
     s
 }
@@ -52,14 +48,6 @@ fn insert(ds: &Dataset, graph: &str) -> sparkles::Result<()> {
         "INSERT DATA {{ GRAPH <{graph}> {{ <urn:s> <urn:p> {n} }} }}"
     ))
     .map(|_| ())
-}
-
-#[track_caller]
-fn code(r: sparkles::Result<impl std::fmt::Debug>) -> &'static str {
-    match r {
-        Err(sparkles::Error::Managed(m)) => m.code,
-        r => panic!("not a managed refusal: {r:?}"),
-    }
 }
 
 #[test]

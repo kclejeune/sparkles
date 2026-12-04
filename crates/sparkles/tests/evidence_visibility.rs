@@ -1,6 +1,14 @@
 //! Support-aware visibility of C25 accepted projections (spec C25 §5 and §7, F18 §7.1,
 //! roadmap item 582).
 
+mod common;
+
+use common::evidence::{
+    DECISIONS, OUTPUT, SUPPORTS, Target, affected_cve, all, claim_batch, claim_input, decision,
+    evidence_link, iri, key, local, memory_with_history_and_retention, metadata_revision,
+    passage_ref, policy, predicate_rule, prep, propose_all, read_only as reading, record_of,
+    review_at_head, sha, stored_fact_ref, withdraw_one,
+};
 use oxrdf::{GraphName, Literal, NamedNode, Quad, Term, Triple};
 use sparkles::Dataset;
 use sparkles::access::triples::{Caller, Limits, Protection, Rule, TripleRules};
@@ -9,9 +17,8 @@ use sparkles::error::{BudgetKind, Error};
 use sparkles::evidence::{
     self, ClaimInput, ClaimKind, ConflictMode, DecisionInput, Disposition, EvidenceInput,
     EvidenceLinkInput, EvidenceRefInput, EvidenceRefTarget, EvidenceRelation, PassageInput,
-    Polarity, Policy, ProposeOptions, RecordKey, RecordRef, RecordVersion, RenditionContent,
-    RenditionInput, ReviewOptions, Settings, Sha256Digest, SourceContent, SourceRevisionInput,
-    WithdrawalInput,
+    Polarity, ProposeOptions, RecordRef, RecordVersion, RenditionContent, RenditionInput,
+    ReviewOptions, Settings, Sha256Digest, SourceContent, SourceRevisionInput,
 };
 use sparkles::history::{At, HistoryOptions};
 use sparkles::sparql::QueryOptions;
@@ -23,38 +30,8 @@ const SOURCES_A: &str = "urn:ev:sources-a";
 const SOURCES_B: &str = "urn:ev:sources-b";
 const CLAIMS_A: &str = "urn:ev:claims-a";
 const CLAIMS_B: &str = "urn:ev:claims-b";
-const DECISIONS: &str = "urn:ev:decisions";
-const SUPPORTS: &str = "urn:ev:supports";
-const OUTPUT: &str = "urn:ev:accepted";
 const PUBLIC: &str = "urn:public";
 const SECRET: &str = "urn:secret";
-
-fn iri(s: &str) -> NamedNode {
-    NamedNode::new(s).unwrap()
-}
-
-fn key(s: &str) -> RecordKey {
-    RecordKey::new(s).unwrap()
-}
-
-fn sha(text: &str) -> Sha256Digest {
-    Sha256Digest::of_bytes(text.as_bytes(), &Control::none()).unwrap()
-}
-
-fn all() -> Option<Arc<GraphAccess>> {
-    Some(Arc::new(GraphAccess::all()))
-}
-
-fn prep(limit: u64) -> Preparation {
-    Preparation::new(Control::none(), limit).unwrap()
-}
-
-fn reading(graphs: &[&str]) -> Arc<GraphAccess> {
-    Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(graphs.iter().copied(), &[])),
-        Graphs::none(),
-    ))
-}
 
 fn two_boundary_settings() -> Settings {
     Settings {
@@ -66,21 +43,15 @@ fn two_boundary_settings() -> Settings {
         projections: vec![OUTPUT.into()],
         policies: [(
             "main".to_string(),
-            Policy {
-                version: 1,
-                admitted_kinds: vec![ClaimKind::Reported, ClaimKind::Observation],
-                required_scope: Vec::new(),
-                conflicts: ConflictMode::AdmitLabelled,
-                boundary: vec![
-                    SOURCES_A.into(),
-                    SOURCES_B.into(),
-                    CLAIMS_A.into(),
-                    CLAIMS_B.into(),
-                ],
-                decisions: DECISIONS.into(),
-                supports: SUPPORTS.into(),
-                output: OUTPUT.into(),
-            },
+            policy(
+                1,
+                vec![ClaimKind::Reported, ClaimKind::Observation],
+                ConflictMode::AdmitLabelled,
+                &[SOURCES_A, SOURCES_B, CLAIMS_A, CLAIMS_B],
+                DECISIONS,
+                SUPPORTS,
+                OUTPUT,
+            ),
         )]
         .into_iter()
         .collect(),
@@ -89,28 +60,28 @@ fn two_boundary_settings() -> Settings {
 }
 
 fn configured(activate_history: bool) -> Dataset {
-    let ds = Dataset::memory();
-    ds.store()
-        .set_retention(sparkles::history::Retention {
-            keep_commits: Some(64),
-            ..Default::default()
-        })
-        .unwrap();
-    if activate_history {
+    let ds = if activate_history {
+        memory_with_history_and_retention(64)
+    } else {
+        let ds = Dataset::memory();
         ds.store()
-            .activate_memory_configuration_history(&prep(64 << 20))
+            .set_retention(sparkles::history::Retention {
+                keep_commits: Some(64),
+                ..Default::default()
+            })
             .unwrap();
-    }
+        ds
+    };
     evidence::configure(&ds, &two_boundary_settings(), &Control::none()).unwrap();
     ds
 }
 
 fn affected() -> Triple {
-    Triple::new(iri("urn:release"), iri("urn:affectedBy"), iri("urn:cve-1"))
+    affected_cve("cve-1")
 }
 
 fn affected_two() -> Triple {
-    Triple::new(iri("urn:release"), iri("urn:affectedBy"), iri("urn:cve-2"))
+    affected_cve("cve-2")
 }
 
 fn propose_in(
@@ -120,95 +91,46 @@ fn propose_in(
     source_key: &str,
     occurrence: &str,
     proposition: Triple,
-) -> (NamedNode, Sha256Digest) {
-    let input = EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            was_revision_of: None,
-            version: RecordVersion::V1,
-            key: key("rev"),
-            source: iri(&format!("urn:source:{source_key}")),
-            source_key: key(source_key),
-            upstream_version: None,
-            content: SourceContent::MetadataOnly {
-                digest: sha(source_key),
-            },
-            metadata: Default::default(),
-            times: Default::default(),
-            lineage: Default::default(),
-        }],
-        claims: vec![ClaimInput {
-            version: RecordVersion::V1,
-            key: key("claim"),
-            occurrence_key: key(occurrence),
-            revision: RecordRef::Local(key("rev")),
-            proposition,
-            kind: ClaimKind::Reported,
-            polarity: Polarity::Positive,
-            attributed_author: iri("urn:publisher"),
-            scope: Default::default(),
-            confidence: Default::default(),
-            validity: None,
-        }],
-        ..Default::default()
-    };
+) -> Target {
+    let input = claim_batch(
+        source_key,
+        occurrence,
+        proposition,
+        Polarity::Positive,
+        "urn:publisher",
+        source_key,
+        None,
+    );
     let mut o = ProposeOptions::new(iri("urn:principal:importer"));
     o.source_graph = Some(iri(source_graph));
     o.proposal_graph = Some(iri(proposal_graph));
-    let p = evidence::propose(
-        None,
-        ds,
-        ds,
-        &input,
-        &o,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
-    let r = p.records.iter().find(|r| r.key == "claim").unwrap();
-    (r.iri.clone(), r.digest)
+    let p = propose_all(ds, &input, &o).unwrap();
+    record_of(&p, "claim")
 }
 
 fn decide(
     ds: &Dataset,
-    claim: &(NamedNode, Sha256Digest),
+    claim: &Target,
     disposition: Disposition,
     supersedes: Option<&NamedNode>,
 ) -> NamedNode {
-    let mut o = ReviewOptions::new(iri("urn:principal:reviewer"));
-    o.if_head = Some(ds.store().head_commit().seq);
-    let r = evidence::review(
-        None,
-        ds,
+    let r = review_at_head(
         ds,
         "main",
         1,
-        &[DecisionInput {
-            key: "d".into(),
-            target: claim.0.clone(),
-            target_digest: claim.1,
-            disposition,
-            supersedes: supersedes.cloned(),
-        }],
-        &o,
-        &mut |_, _| all(),
-        &Control::none(),
+        &[decision("d", claim, disposition, supersedes)],
+        &ReviewOptions::new(iri("urn:principal:reviewer")),
+        all(),
     )
     .unwrap();
     r.decisions[0].iri.clone()
 }
 
-fn withdraw(ds: &Dataset, claim: &(NamedNode, Sha256Digest)) {
-    evidence::withdraw(
+fn withdraw(ds: &Dataset, claim: &Target) {
+    withdraw_one(
         ds,
-        ds,
-        &[WithdrawalInput {
-            key: "w".into(),
-            target: claim.0.clone(),
-            target_digest: claim.1,
-        }],
+        claim,
         &ReviewOptions::new(iri("urn:principal:reviewer")),
-        &mut |_, _| all(),
-        &Control::none(),
     )
     .unwrap();
 }
@@ -393,18 +315,12 @@ fn supporting_evidence_links_and_stored_facts_must_be_readable() {
     // Claim 1 in CLAIMS_A has an ev:Supports link to a passage in SOURCES_B (unreadable by Reader A).
     let text = "Release is affected by cve-3.";
     let pass_input = EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            was_revision_of: None,
-            version: RecordVersion::V1,
-            key: key("rev-b"),
-            source: iri("urn:source:secret-doc"),
-            source_key: key("secret-doc"),
-            upstream_version: None,
-            content: SourceContent::MetadataOnly { digest: sha(text) },
-            metadata: Default::default(),
-            times: Default::default(),
-            lineage: Default::default(),
-        }],
+        revisions: vec![metadata_revision(
+            "rev-b",
+            "urn:source:secret-doc",
+            "secret-doc",
+            text,
+        )],
         renditions: vec![RenditionInput {
             version: RecordVersion::V1,
             key: key("rend-b"),
@@ -430,16 +346,9 @@ fn supporting_evidence_links_and_stored_facts_must_be_readable() {
             quote: Some("Release".into()),
             text_digest: sha("Release"),
         }],
-        references: vec![EvidenceRefInput {
-            version: RecordVersion::V1,
-            key: key("ref-pass"),
-            occurrence_key: key("ref-pass"),
-            target: EvidenceRefTarget::Passage {
-                revision: RecordRef::Local(key("rev-b")),
-                rendition: RecordRef::Local(key("rend-b")),
-                passage: RecordRef::Local(key("pass-b")),
-            },
-        }],
+        references: vec![passage_ref(
+            "ref-pass", "ref-pass", "rev-b", "rend-b", "pass-b",
+        )],
         claims: vec![ClaimInput {
             version: RecordVersion::V1,
             key: key("claim-pass"),
@@ -453,30 +362,20 @@ fn supporting_evidence_links_and_stored_facts_must_be_readable() {
             confidence: Default::default(),
             validity: None,
         }],
-        links: vec![EvidenceLinkInput {
-            version: RecordVersion::V1,
-            key: key("link-pass"),
-            occurrence_key: key("link-pass"),
-            target: RecordRef::Local(key("claim-pass")),
-            evidence: RecordRef::Local(key("ref-pass")),
-            relation: EvidenceRelation::Supports,
-            attributed_author: iri("urn:importer"),
-        }],
+        links: vec![evidence_link(
+            "link-pass",
+            "link-pass",
+            local("claim-pass"),
+            local("ref-pass"),
+            EvidenceRelation::Supports,
+            "urn:importer",
+        )],
         ..Default::default()
     };
     let mut po = ProposeOptions::new(iri("urn:principal:importer"));
     po.source_graph = Some(iri(SOURCES_B));
     po.proposal_graph = Some(iri(CLAIMS_A));
-    let pass_res = evidence::propose(
-        None,
-        &ds,
-        &ds,
-        &pass_input,
-        &po,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let pass_res = propose_all(&ds, &pass_input, &po).unwrap();
     let pass_claim = pass_res
         .records
         .iter()
@@ -490,20 +389,12 @@ fn supporting_evidence_links_and_stored_facts_must_be_readable() {
     );
 
     let claim_with_secret_passage = EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            was_revision_of: None,
-            version: RecordVersion::V1,
-            key: key("rev-a"),
-            source: iri("urn:source:pub-doc"),
-            source_key: key("pub-doc"),
-            upstream_version: None,
-            content: SourceContent::MetadataOnly {
-                digest: sha("pub-doc"),
-            },
-            metadata: Default::default(),
-            times: Default::default(),
-            lineage: Default::default(),
-        }],
+        revisions: vec![metadata_revision(
+            "rev-a",
+            "urn:source:pub-doc",
+            "pub-doc",
+            "pub-doc",
+        )],
         references: vec![EvidenceRefInput {
             version: RecordVersion::V1,
             key: key("ref-fact"),
@@ -517,43 +408,28 @@ fn supporting_evidence_links_and_stored_facts_must_be_readable() {
                 anchor: None,
             }),
         }],
-        claims: vec![ClaimInput {
-            version: RecordVersion::V1,
-            key: key("claim-fact"),
-            occurrence_key: key("claim-fact"),
-            revision: RecordRef::Local(key("rev-a")),
-            proposition: affected(),
-            kind: ClaimKind::Reported,
-            polarity: Polarity::Positive,
-            attributed_author: iri("urn:publisher"),
-            scope: Default::default(),
-            confidence: Default::default(),
-            validity: None,
-        }],
-        links: vec![EvidenceLinkInput {
-            version: RecordVersion::V1,
-            key: key("link-fact"),
-            occurrence_key: key("link-fact"),
-            target: RecordRef::Local(key("claim-fact")),
-            evidence: RecordRef::Local(key("ref-fact")),
-            relation: EvidenceRelation::Supports,
-            attributed_author: iri("urn:importer"),
-        }],
+        claims: vec![claim_input(
+            "claim-fact",
+            "claim-fact",
+            "rev-a",
+            affected(),
+            Polarity::Positive,
+            "urn:publisher",
+        )],
+        links: vec![evidence_link(
+            "link-fact",
+            "link-fact",
+            local("claim-fact"),
+            local("ref-fact"),
+            EvidenceRelation::Supports,
+            "urn:importer",
+        )],
         ..Default::default()
     };
     let mut po_a = ProposeOptions::new(iri("urn:principal:importer"));
     po_a.source_graph = Some(iri(SOURCES_A));
     po_a.proposal_graph = Some(iri(CLAIMS_A));
-    let res = evidence::propose(
-        None,
-        &ds,
-        &ds,
-        &claim_with_secret_passage,
-        &po_a,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let res = propose_all(&ds, &claim_with_secret_passage, &po_a).unwrap();
     let rec = res.records.iter().find(|r| r.key == "claim-fact").unwrap();
     decide(
         &ds,
@@ -623,20 +499,14 @@ fn triple_protections_interact_with_support_visibility_and_preserve_ordinary_gra
             )),
             Graphs::none(),
             TripleRules {
-                rules: vec![Rule {
-                    protection: Arc::new(Protection {
-                        name: "hide-claim-a".into(),
-                        predicates: Some(vec!["urn:x-sparkles:evidence:claimKind".into()]),
-                        classes: None,
-                        subclasses: false,
-                        graphs: Some(Graphs::Only(GraphRule::new([CLAIMS_A], &[]))),
-                        pattern: None,
-                        prefixes: Default::default(),
-                        hide_inferences: false,
-                    }),
-                    read: if cleared { Graphs::All } else { Graphs::none() },
-                    write: Graphs::none(),
-                }],
+                rules: vec![predicate_rule(
+                    "hide-claim-a",
+                    &["urn:x-sparkles:evidence:claimKind"],
+                    Some(&[CLAIMS_A]),
+                    None,
+                    if cleared { Graphs::All } else { Graphs::none() },
+                    Graphs::none(),
+                )],
                 caller: Caller {
                     user: Some("reader".into()),
                     roles: if cleared {
@@ -1012,16 +882,15 @@ fn stored_fact_enforces_branch_retention_blank_anchor_and_recursive_projection_v
     settings.projections.push(OUTPUT_2.into());
     settings.policies.insert(
         "secondary".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported, ClaimKind::Observation],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::AdmitLabelled,
-            boundary: vec![SOURCES_B.into(), CLAIMS_B.into()],
-            decisions: DECISIONS_2.into(),
-            supports: SUPPORTS_2.into(),
-            output: OUTPUT_2.into(),
-        },
+        policy(
+            1,
+            vec![ClaimKind::Reported, ClaimKind::Observation],
+            ConflictMode::AdmitLabelled,
+            &[SOURCES_B, CLAIMS_B],
+            DECISIONS_2,
+            SUPPORTS_2,
+            OUTPUT_2,
+        ),
     );
     evidence::configure(&ds, &settings, &Control::none()).unwrap();
 
@@ -1075,49 +944,29 @@ fn stored_fact_enforces_branch_retention_blank_anchor_and_recursive_projection_v
                 times: Default::default(),
                 lineage: Default::default(),
             }],
-            references: vec![EvidenceRefInput {
-                version: RecordVersion::V1,
-                key: key("ref"),
-                occurrence_key: key(occurrence),
-                target: EvidenceRefTarget::StoredFact(fact),
-            }],
-            claims: vec![ClaimInput {
-                version: RecordVersion::V1,
-                key: key("claim"),
-                occurrence_key: key(occurrence),
-                revision: RecordRef::Local(key("rev")),
-                proposition: prop,
-                kind: ClaimKind::Reported,
-                polarity: Polarity::Positive,
-                attributed_author: iri("urn:publisher"),
-                scope: Default::default(),
-                confidence: Default::default(),
-                validity: None,
-            }],
-            links: vec![EvidenceLinkInput {
-                version: RecordVersion::V1,
-                key: key("link"),
-                occurrence_key: key(occurrence),
-                target: RecordRef::Local(key("claim")),
-                evidence: RecordRef::Local(key("ref")),
-                relation: EvidenceRelation::Supports,
-                attributed_author: iri("urn:importer"),
-            }],
+            references: vec![stored_fact_ref("ref", occurrence, fact)],
+            claims: vec![claim_input(
+                "claim",
+                occurrence,
+                "rev",
+                prop,
+                Polarity::Positive,
+                "urn:publisher",
+            )],
+            links: vec![evidence_link(
+                "link",
+                occurrence,
+                local("claim"),
+                local("ref"),
+                EvidenceRelation::Supports,
+                "urn:importer",
+            )],
             ..Default::default()
         };
         let mut po = ProposeOptions::new(iri("urn:principal:importer"));
         po.source_graph = Some(iri(SOURCES_A));
         po.proposal_graph = Some(iri(CLAIMS_A));
-        let res = evidence::propose(
-            None,
-            &ds,
-            &ds,
-            &input,
-            &po,
-            &mut |_, _| all(),
-            &Control::none(),
-        )
-        .unwrap();
+        let res = propose_all(&ds, &input, &po).unwrap();
         let rec = res.records.iter().find(|r| r.key == "claim").unwrap();
         decide(
             &ds,
@@ -1269,20 +1118,14 @@ fn stored_fact_enforces_branch_retention_blank_anchor_and_recursive_projection_v
             )),
             Graphs::none(),
             TripleRules {
-                rules: vec![Rule {
-                    protection: Arc::new(Protection {
-                        name: "hide-secret-pred".into(),
-                        predicates: Some(vec!["urn:secretPred".into()]),
-                        classes: None,
-                        subclasses: false,
-                        graphs: Some(Graphs::Only(GraphRule::new([SECRET], &[]))),
-                        pattern: None,
-                        prefixes: Default::default(),
-                        hide_inferences: false,
-                    }),
-                    read: if lifted { Graphs::All } else { Graphs::none() },
-                    write: Graphs::none(),
-                }],
+                rules: vec![predicate_rule(
+                    "hide-secret-pred",
+                    &["urn:secretPred"],
+                    Some(&[SECRET]),
+                    None,
+                    if lifted { Graphs::All } else { Graphs::none() },
+                    Graphs::none(),
+                )],
                 caller: Caller::default(),
                 limits: Limits::default(),
             },
@@ -1593,20 +1436,12 @@ fn triple_protections_on_projection_receipt_and_passage_selector_withhold_suppor
     let ds = configured(false);
     // Propose a claim backed by a passage (which writes `<passage>#selector` with `oa:start`).
     let pass_input = EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            was_revision_of: None,
-            version: RecordVersion::V1,
-            key: key("rev-p"),
-            source: iri("urn:source:pass-doc"),
-            source_key: key("pass-doc"),
-            upstream_version: None,
-            content: SourceContent::MetadataOnly {
-                digest: sha("pass-doc"),
-            },
-            metadata: Default::default(),
-            times: Default::default(),
-            lineage: Default::default(),
-        }],
+        revisions: vec![metadata_revision(
+            "rev-p",
+            "urn:source:pass-doc",
+            "pass-doc",
+            "pass-doc",
+        )],
         renditions: vec![RenditionInput {
             version: RecordVersion::V1,
             key: key("rend-p"),
@@ -1632,53 +1467,29 @@ fn triple_protections_on_projection_receipt_and_passage_selector_withhold_suppor
             text_digest: sha("Release affected by cve-1"),
             quote: Some("Release affected by cve-1".into()),
         }],
-        references: vec![EvidenceRefInput {
-            version: RecordVersion::V1,
-            key: key("ref-p"),
-            occurrence_key: key("ref-p"),
-            target: EvidenceRefTarget::Passage {
-                revision: RecordRef::Local(key("rev-p")),
-                rendition: RecordRef::Local(key("rend-p")),
-                passage: RecordRef::Local(key("pass-p")),
-            },
-        }],
-        claims: vec![ClaimInput {
-            version: RecordVersion::V1,
-            key: key("claim-p"),
-            occurrence_key: key("claim-p"),
-            revision: RecordRef::Local(key("rev-p")),
-            proposition: affected(),
-            kind: ClaimKind::Reported,
-            polarity: Polarity::Positive,
-            attributed_author: iri("urn:publisher"),
-            scope: Default::default(),
-            confidence: Default::default(),
-            validity: None,
-        }],
-        links: vec![EvidenceLinkInput {
-            version: RecordVersion::V1,
-            key: key("link-p"),
-            occurrence_key: key("link-p"),
-            target: RecordRef::Local(key("claim-p")),
-            evidence: RecordRef::Local(key("ref-p")),
-            relation: EvidenceRelation::Supports,
-            attributed_author: iri("urn:importer"),
-        }],
+        references: vec![passage_ref("ref-p", "ref-p", "rev-p", "rend-p", "pass-p")],
+        claims: vec![claim_input(
+            "claim-p",
+            "claim-p",
+            "rev-p",
+            affected(),
+            Polarity::Positive,
+            "urn:publisher",
+        )],
+        links: vec![evidence_link(
+            "link-p",
+            "link-p",
+            local("claim-p"),
+            local("ref-p"),
+            EvidenceRelation::Supports,
+            "urn:importer",
+        )],
         ..Default::default()
     };
     let mut po = ProposeOptions::new(iri("urn:principal:importer"));
     po.source_graph = Some(iri(SOURCES_A));
     po.proposal_graph = Some(iri(CLAIMS_A));
-    let res = evidence::propose(
-        None,
-        &ds,
-        &ds,
-        &pass_input,
-        &po,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let res = propose_all(&ds, &pass_input, &po).unwrap();
     let claim_rec = res.records.iter().find(|r| r.key == "claim-p").unwrap();
     decide(
         &ds,
@@ -1695,20 +1506,14 @@ fn triple_protections_on_projection_receipt_and_passage_selector_withhold_suppor
             )),
             Graphs::none(),
             TripleRules {
-                rules: vec![Rule {
-                    protection: Arc::new(Protection {
-                        name: "prot".into(),
-                        predicates: Some(vec![pred.into()]),
-                        classes: None,
-                        subclasses: false,
-                        graphs: Some(Graphs::Only(GraphRule::new([graph], &[]))),
-                        pattern: None,
-                        prefixes: Default::default(),
-                        hide_inferences: false,
-                    }),
-                    read: Graphs::none(),
-                    write: Graphs::none(),
-                }],
+                rules: vec![predicate_rule(
+                    "prot",
+                    &[pred],
+                    Some(&[graph]),
+                    None,
+                    Graphs::none(),
+                    Graphs::none(),
+                )],
                 caller: Caller::default(),
                 limits: Limits::default(),
             },
@@ -1785,20 +1590,12 @@ fn dual_role_boundary_graph_keeps_evidence_link_check_after_losing_proposal_role
     // Propose Claim A in CLAIMS_A, and a source revision + rendition + passage + link in SOURCES_B.
     let ca = propose_in(&ds, SOURCES_A, CLAIMS_A, "src-a", "a1", affected());
     let link_input = EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            was_revision_of: None,
-            version: RecordVersion::V1,
-            key: key("rev-b"),
-            source: iri("urn:source:secret-b"),
-            source_key: key("secret-b"),
-            upstream_version: None,
-            content: SourceContent::MetadataOnly {
-                digest: sha("secret-b"),
-            },
-            metadata: Default::default(),
-            times: Default::default(),
-            lineage: Default::default(),
-        }],
+        revisions: vec![metadata_revision(
+            "rev-b",
+            "urn:source:secret-b",
+            "secret-b",
+            "secret-b",
+        )],
         renditions: vec![RenditionInput {
             version: RecordVersion::V1,
             key: key("rend-b"),
@@ -1824,16 +1621,7 @@ fn dual_role_boundary_graph_keeps_evidence_link_check_after_losing_proposal_role
             text_digest: sha("secret-b"),
             quote: Some("secret-b".into()),
         }],
-        references: vec![EvidenceRefInput {
-            version: RecordVersion::V1,
-            key: key("ref-b"),
-            occurrence_key: key("ref-b"),
-            target: EvidenceRefTarget::Passage {
-                revision: RecordRef::Local(key("rev-b")),
-                rendition: RecordRef::Local(key("rend-b")),
-                passage: RecordRef::Local(key("pass-b")),
-            },
-        }],
+        references: vec![passage_ref("ref-b", "ref-b", "rev-b", "rend-b", "pass-b")],
         links: vec![EvidenceLinkInput {
             version: RecordVersion::V1,
             key: key("link-b"),
@@ -1848,16 +1636,7 @@ fn dual_role_boundary_graph_keeps_evidence_link_check_after_losing_proposal_role
     let mut po_b = ProposeOptions::new(iri("urn:principal:importer"));
     po_b.source_graph = Some(iri(SOURCES_B));
     po_b.proposal_graph = Some(iri(SOURCES_B));
-    evidence::propose(
-        None,
-        &ds,
-        &ds,
-        &link_input,
-        &po_b,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    propose_all(&ds, &link_input, &po_b).unwrap();
     decide(&ds, &ca, Disposition::Accepted, None);
 
     // Now remove SOURCES_B from `settings.proposals` while keeping it in `source_records`
@@ -1960,12 +1739,7 @@ fn propose_fact_in(
             times: Default::default(),
             lineage: Default::default(),
         }],
-        references: vec![EvidenceRefInput {
-            version: RecordVersion::V1,
-            key: key("ref"),
-            occurrence_key: key(occurrence),
-            target: EvidenceRefTarget::StoredFact(fact),
-        }],
+        references: vec![stored_fact_ref("ref", occurrence, fact)],
         claims: vec![ClaimInput {
             version: RecordVersion::V1,
             key: key("claim"),
@@ -1979,15 +1753,14 @@ fn propose_fact_in(
             confidence: Default::default(),
             validity: None,
         }],
-        links: vec![EvidenceLinkInput {
-            version: RecordVersion::V1,
-            key: key("link"),
-            occurrence_key: key(occurrence),
-            target: RecordRef::Local(key("claim")),
-            evidence: RecordRef::Local(key("ref")),
-            relation: EvidenceRelation::Supports,
-            attributed_author: iri("urn:importer"),
-        }],
+        links: vec![evidence_link(
+            "link",
+            occurrence,
+            local("claim"),
+            local("ref"),
+            EvidenceRelation::Supports,
+            "urn:importer",
+        )],
         ..Default::default()
     };
     let mut po = ProposeOptions::new(iri("urn:principal:importer"));
@@ -2553,16 +2326,15 @@ fn stored_fact_earlier_commit_does_not_leak_transitive_bound_guard_exemption() {
     settings.projections.push(OUTPUT_2.into());
     settings.policies.insert(
         "secondary".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported, ClaimKind::Observation],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::AdmitLabelled,
-            boundary: vec![CLAIMS_B.into(), SOURCES_B.into()],
-            decisions: DECISIONS_2.into(),
-            supports: SUPPORTS_2.into(),
-            output: OUTPUT_2.into(),
-        },
+        policy(
+            1,
+            vec![ClaimKind::Reported, ClaimKind::Observation],
+            ConflictMode::AdmitLabelled,
+            &[CLAIMS_B, SOURCES_B],
+            DECISIONS_2,
+            SUPPORTS_2,
+            OUTPUT_2,
+        ),
     );
     evidence::configure(&ds, &settings, &Control::none()).unwrap();
 
@@ -2660,16 +2432,15 @@ fn cold_persistent_stored_fact_wal_replay_sealed_generation_and_depth2() {
     settings.projections.push(OUTPUT_2.into());
     settings.policies.insert(
         "secondary".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported, ClaimKind::Observation],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::AdmitLabelled,
-            boundary: vec![CLAIMS_B.into(), SOURCES_B.into()],
-            decisions: DECISIONS_2.into(),
-            supports: SUPPORTS_2.into(),
-            output: OUTPUT_2.into(),
-        },
+        policy(
+            1,
+            vec![ClaimKind::Reported, ClaimKind::Observation],
+            ConflictMode::AdmitLabelled,
+            &[CLAIMS_B, SOURCES_B],
+            DECISIONS_2,
+            SUPPORTS_2,
+            OUTPUT_2,
+        ),
     );
     evidence::configure(&ds, &settings, &Control::none()).unwrap();
 
@@ -3167,20 +2938,14 @@ fn skolem_map_rejection_pin_budget_combined_max_hidden_and_secondary_surface() {
         Graphs::Only(GraphRule::new([OUTPUT, PUBLIC], &[])),
         Graphs::none(),
         TripleRules {
-            rules: vec![Rule {
-                protection: Arc::new(Protection {
-                    name: "hide-raw".into(),
-                    predicates: Some(vec!["urn:sk:p".into()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: Some(Graphs::Only(GraphRule::new([PUBLIC], &[]))),
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
+            rules: vec![predicate_rule(
+                "hide-raw",
+                &["urn:sk:p"],
+                Some(&[PUBLIC]),
+                None,
+                Graphs::none(),
+                Graphs::none(),
+            )],
             caller: Caller::default(),
             limits: Limits {
                 max_hidden: 1,
@@ -3969,16 +3734,15 @@ fn view_containment_follows_earlier_stored_fact_support_under_bound_guards() {
     settings.projections.push(OUTPUT_2.into());
     settings.policies.insert(
         "secondary".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported, ClaimKind::Observation],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::AdmitLabelled,
-            boundary: vec![CLAIMS_B.into(), SOURCES_B.into()],
-            decisions: DECISIONS_2.into(),
-            supports: SUPPORTS_2.into(),
-            output: OUTPUT_2.into(),
-        },
+        policy(
+            1,
+            vec![ClaimKind::Reported, ClaimKind::Observation],
+            ConflictMode::AdmitLabelled,
+            &[CLAIMS_B, SOURCES_B],
+            DECISIONS_2,
+            SUPPORTS_2,
+            OUTPUT_2,
+        ),
     );
     evidence::configure(&ds, &settings, &Control::none()).unwrap();
 
