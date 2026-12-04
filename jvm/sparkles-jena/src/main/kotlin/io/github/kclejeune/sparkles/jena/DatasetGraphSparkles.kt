@@ -423,6 +423,20 @@ public class DatasetGraphSparkles internal constructor(
         return r
     }
 
+    /** Bulk-load files with cancellation, deadline, and progress reporting. */
+    public fun loadFiles(paths: List<Path>, graph: Node?, operation: SparklesOperation): CommitReceipt {
+        checkNoTxn("loadFiles")
+        if (graph != null && !Quad.isDefaultGraph(graph) && !graph.isURI) {
+            throw SparklesInvalidException("Invalid", "target graph must be an IRI or default graph")
+        }
+        val g = graph?.takeUnless { Quad.isDefaultGraph(it) }?.uri
+        val r = ffi {
+            handle.ffi.loadFilesWith(paths.map { it.toAbsolutePath().toString() }, g, operation.native)
+        }.toReceipt()
+        handle.lastReceipt.set(r)
+        return r
+    }
+
     /** Load RDF data with Sparkles' parsers in one commit. */
     public fun load(input: InputStream, lang: Lang): CommitReceipt = load(input, lang, null)
 
@@ -431,6 +445,17 @@ public class DatasetGraphSparkles internal constructor(
         checkNoTxn("load")
         val bytes = input.readAllBytes()
         val r = ffi { handle.ffi.loadBytes(bytes, lang.contentType.contentTypeStr, base, null) }.toReceipt()
+        handle.lastReceipt.set(r)
+        return r
+    }
+
+    /** Load RDF data with cancellation, deadline, and progress reporting. */
+    public fun load(input: InputStream, lang: Lang, base: String?, operation: SparklesOperation): CommitReceipt {
+        checkNoTxn("load")
+        val bytes = input.readAllBytes()
+        val r = ffi {
+            handle.ffi.loadBytesWith(bytes, lang.contentType.contentTypeStr, base, null, operation.native)
+        }.toReceipt()
         handle.lastReceipt.set(r)
         return r
     }
@@ -605,6 +630,52 @@ public class DatasetGraphSparkles internal constructor(
         handle.fallbackUpdates.get(),
         handle.smallQueries.get(),
     )
+
+    /**
+     * Parse and validate a SPARQL query once for repeated parameterized execution
+     * without re-parsing on each call (spec X10 §7.3 / P04 item 32).
+     */
+    @JvmOverloads
+    public fun prepare(
+        query: String,
+        baseIri: String? = null,
+        includeInferred: Boolean = false,
+    ): SparklesPreparedQuery {
+        checkOpen()
+        val opts = io.github.kclejeune.sparkles.jena.internal.ffi.QueryOpts(
+            baseIri = baseIri,
+            unionDefaultGraph = options.unionDefaultGraph,
+            includeInferred = includeInferred,
+            timeoutMs = null,
+            maxRows = null,
+            maxMemoryBytes = null,
+            maxRowsProduced = null,
+            allowService = true,
+            allowPrivateNetwork = options.outboundPolicy == SparklesOutbound.OPEN,
+            bindingNames = emptyList(),
+            bindingValues = ByteArray(0),
+            noCache = false,
+            aggregateErrors = null,
+        )
+        val plan = ffi { handle.ffi.preparePlan(query, opts) }
+        return SparklesPreparedQuery(this, plan)
+    }
+
+    /** Parse and prepare a Jena [org.apache.jena.query.Query] for repeated parameterized execution. */
+    @JvmOverloads
+    public fun prepare(
+        query: org.apache.jena.query.Query,
+        includeInferred: Boolean = false,
+    ): SparklesPreparedQuery = prepare(query.serialize(), query.baseURI, includeInferred)
+
+    /** Lightweight point-in-time store, cache, and JVM execution metrics (P04 item 76). */
+    public fun metrics(): DatasetMetrics {
+        checkOpen()
+        val native = ffi { handle.ffi.metrics() }
+        return DatasetMetrics.from(native, handle)
+    }
+
+    internal fun pinnedRead(): FfiReadTxn? = pinned
 
     /** Whether queries on this dataset apply RDFS on read, a setting only Sparkles' engine applies. */
     internal fun rdfsOnRead(): Boolean = ffi { SparklesJni.rdfsEnabled(handle.ffi) }

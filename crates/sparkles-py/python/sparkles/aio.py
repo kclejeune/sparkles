@@ -1,4 +1,4 @@
-"""Async ownership and bounded cursors over Sparkles' existing native operations.
+"""Async ownership, prepared queries, bulk I/O and admin handles over Sparkles.
 
 Use async context management or aclose for deterministic cleanup. Each Dataset owns
 one pinned Python worker; native transactions keep their existing Rust worker.
@@ -8,9 +8,23 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Generic, TypeVar, final
 
-from ._aio_common import _deadline, _finish, _options, _token
+from ._aio_admin import (
+    Branches,
+    GeoIndex,
+    History,
+    Indexes,
+    Reasoning,
+    Settings,
+    Snapshots,
+    StoredQueries,
+    TextIndex,
+    Validation,
+    VectorIndexes,
+)
+from ._aio_common import _ProgressBridge, _deadline, _finish, _options, _remaining, _token
 from ._aio_transaction import Transaction
 from ._aio_worker import _Worker
 from ._errors import CancelledError, InvalidInputError
@@ -19,7 +33,183 @@ from ._sparkles import Dataset as _NativeDataset
 
 _T = TypeVar("_T")
 _C = TypeVar("_C", bound="_Cursor[Any]")
-__all__ = ["Dataset", "GraphCursor", "QueryCursor", "Transaction"]
+__all__ = [
+    "Branches",
+    "Dataset",
+    "GeoIndex",
+    "GraphCursor",
+    "History",
+    "Indexes",
+    "PreparedQuery",
+    "QueryCursor",
+    "Reasoning",
+    "Settings",
+    "Snapshots",
+    "StoredQueries",
+    "TextIndex",
+    "Transaction",
+    "Validation",
+    "VectorIndexes",
+]
+
+
+class _PreparedBase:
+    def __init__(self, owner: Dataset, native: Any) -> None:
+        self._owner = owner
+        self._worker = owner._worker
+        self._native = native
+        self._kind: str = native.kind
+        self._text: str = native.text
+        self._variables: list[Any] = list(native.variables)
+        self._parameters: list[Any] = list(native.parameters)
+
+
+@final
+class PreparedQuery(_PreparedBase):
+    """An async handle over a pre-parsed native SPARQL query."""
+
+    @property
+    def kind(self) -> str:
+        return self._kind
+
+    @property
+    def text(self) -> str:
+        return self._text
+
+    @property
+    def variables(self) -> list[Any]:
+        return list(self._variables)
+
+    @property
+    def parameters(self) -> list[Any]:
+        return list(self._parameters)
+
+    async def _invoke(
+        self,
+        method: str,
+        bindings: Mapping[Any, Any] | None,
+        options: dict[str, Any],
+        cancel: CancelToken | None,
+    ) -> Any:
+        deadline = _deadline(options)
+        await self._owner._ensure_open()
+        token = _token(cancel)
+        native = self._native
+        return await self._worker.call(
+            lambda: getattr(native, method)(
+                bindings, **_options(options, token, deadline)
+            ),
+            token,
+        )
+
+    async def query(
+        self,
+        bindings: Mapping[Any, Any] | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._invoke("query", bindings, options, cancel)
+
+    async def select(
+        self,
+        bindings: Mapping[Any, Any] | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._invoke("select", bindings, options, cancel)
+
+    async def ask(
+        self,
+        bindings: Mapping[Any, Any] | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        **options: Any,
+    ) -> bool:
+        return await self._invoke("ask", bindings, options, cancel)
+
+    async def construct(
+        self,
+        bindings: Mapping[Any, Any] | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._invoke("construct", bindings, options, cancel)
+
+    async def _cursor(
+        self,
+        method: str,
+        bindings: Mapping[Any, Any] | None,
+        options: dict[str, Any],
+        cancel: CancelToken | None,
+        cursor_type: type[_C],
+    ) -> _C:
+        deadline = _deadline(options)
+        await self._owner._ensure_open()
+        token = _token(cancel)
+        native = self._native
+        self._worker.retain()
+
+        def create() -> tuple[Any, dict[str, Any], dict[str, Any], Any]:
+            cursor = getattr(native, method)(
+                bindings, **_options(options, token, deadline)
+            )
+            try:
+                return (
+                    cursor,
+                    cursor.stats(),
+                    cursor.plan(),
+                    getattr(cursor, "variables", None),
+                )
+            except BaseException:
+                cursor.close()
+                raise
+
+        try:
+            values = await self._worker.call(
+                create, token, discard=lambda values: values[0].close()
+            )
+            return cursor_type(self._worker, token, *values)
+        except BaseException:
+            await self._worker.release()
+            raise
+
+    async def select_cursor(
+        self,
+        bindings: Mapping[Any, Any] | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        **options: Any,
+    ) -> QueryCursor:
+        return await self._cursor(
+            "select_cursor", bindings, options, cancel, QueryCursor
+        )
+
+    async def graph_cursor(
+        self,
+        bindings: Mapping[Any, Any] | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        **options: Any,
+    ) -> GraphCursor:
+        return await self._cursor("graph_cursor", bindings, options, cancel, GraphCursor)
+
+    async def cursor(
+        self,
+        bindings: Mapping[Any, Any] | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        **options: Any,
+    ) -> QueryCursor | GraphCursor:
+        if self._kind == "select":
+            return await self.select_cursor(bindings, cancel=cancel, **options)
+        if self._kind in ("construct", "describe"):
+            return await self.graph_cursor(bindings, cancel=cancel, **options)
+        raise InvalidInputError(
+            "ASK queries return a boolean; use ask() instead of cursor()"
+        )
 
 
 @final
@@ -105,6 +295,71 @@ class Dataset:
             write_completion=write,
         )
 
+    async def _call(
+        self,
+        fn: Callable[[_NativeDataset], Any],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        write: bool = False,
+    ) -> Any:
+        deadline = _deadline({"timeout": timeout})
+        native = await self._ensure_open()
+        token = _token(cancel)
+
+        def run() -> Any:
+            _remaining(deadline)
+            return fn(native)
+
+        return await self._worker.call(run, token, write_completion=write)
+
+    async def _controlled(
+        self,
+        fn: Callable[
+            [
+                _NativeDataset,
+                CancelToken,
+                Callable[[float, str], None] | None,
+                float | None,
+            ],
+            Any,
+        ],
+        *,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+        write: bool = False,
+    ) -> Any:
+        loop = self._worker._bind()
+        deadline = _deadline({"timeout": timeout})
+        native = await self._ensure_open()
+        token = _token(cancel)
+        bridge = _ProgressBridge(loop, progress)
+        try:
+            return await self._worker.call(
+                lambda: fn(native, token, bridge.callback, _remaining(deadline)),
+                token,
+                write_completion=write,
+            )
+        finally:
+            bridge.close()
+
+    async def prepare(
+        self,
+        query: str,
+        *,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> PreparedQuery:
+        native = await self._call(
+            lambda ds: ds.prepare(query, base_iri=base_iri, prefixes=prefixes),
+            cancel=cancel,
+            timeout=timeout,
+        )
+        return PreparedQuery(self, native)
+
     async def query(
         self, query: str, *, cancel: CancelToken | None = None, **options: Any
     ) -> Any:
@@ -120,10 +375,439 @@ class Dataset:
     ) -> bool:
         return await self._invoke("ask", query, options, cancel)
 
+    async def construct(
+        self, query: str, *, cancel: CancelToken | None = None, **options: Any
+    ) -> Any:
+        return await self._invoke("construct", query, options, cancel)
+
     async def update(
         self, update: str, *, cancel: CancelToken | None = None, **options: Any
     ) -> Any:
         return await self._invoke("update", update, options, cancel, write=True)
+
+    async def load(
+        self,
+        input: Any = None,
+        format: Any = None,
+        *,
+        path: Any = None,
+        base_iri: str | None = None,
+        to_graph: Any = None,
+        compression: str | None = None,
+        lenient: bool = False,
+        mapping: Any = None,
+        template: Any = None,
+        key: str | None = None,
+        parse_mode: str = "auto",
+        auto_buffer_bytes: int | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        def run(
+            ds: _NativeDataset,
+            _tok: CancelToken,
+            prog: Callable[[float, str], None] | None,
+            _rem: float | None,
+        ) -> int:
+            if prog is not None:
+                prog(0.0, "loading")
+            count = ds.load(
+                input,
+                format,
+                path=path,
+                base_iri=base_iri,
+                to_graph=to_graph,
+                compression=compression,
+                lenient=lenient,
+                mapping=mapping,
+                template=template,
+                key=key,
+                parse_mode=parse_mode,
+                auto_buffer_bytes=auto_buffer_bytes,
+            )
+            if prog is not None:
+                prog(1.0, "loaded")
+            return count
+
+        return await self._controlled(
+            run, cancel=cancel, progress=progress, timeout=timeout, write=True
+        )
+
+    async def load_files(
+        self,
+        paths: Iterable[Any],
+        *,
+        to_graph: Any = None,
+        parse_mode: str = "auto",
+        auto_buffer_bytes: int | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        path_list = list(paths)
+
+        def run(
+            ds: _NativeDataset,
+            _tok: CancelToken,
+            prog: Callable[[float, str], None] | None,
+            _rem: float | None,
+        ) -> int:
+            if prog is not None:
+                prog(0.0, "loading files")
+            count = ds.load_files(
+                path_list,
+                to_graph=to_graph,
+                parse_mode=parse_mode,
+                auto_buffer_bytes=auto_buffer_bytes,
+            )
+            if prog is not None:
+                prog(1.0, "loaded files")
+            return count
+
+        return await self._controlled(
+            run, cancel=cancel, progress=progress, timeout=timeout, write=True
+        )
+
+    async def dump(
+        self,
+        output: Any = None,
+        format: Any = None,
+        *,
+        from_graph: Any = None,
+        compression: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> bytes | None:
+        return await self._call(
+            lambda ds: ds.dump(
+                output, format, from_graph=from_graph, compression=compression
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def replace(
+        self,
+        input: Any = None,
+        *,
+        format: Any = None,
+        path: Any = None,
+        target: Any = None,
+        base_iri: str | None = None,
+        compression: str | None = None,
+        lenient: bool = False,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.replace(
+                input,
+                format=format,
+                path=path,
+                target=target,
+                base_iri=base_iri,
+                compression=compression,
+                lenient=lenient,
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def apply_patch(
+        self,
+        data: str | bytes,
+        binary: bool = False,
+        *,
+        message: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.apply_patch(data, binary, message=message),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def add(
+        self,
+        quad: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> bool:
+        return await self._call(
+            lambda ds: ds.add(quad), cancel=cancel, timeout=timeout, write=True
+        )
+
+    async def remove(
+        self,
+        quad: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> bool:
+        return await self._call(
+            lambda ds: ds.remove(quad), cancel=cancel, timeout=timeout, write=True
+        )
+
+    async def extend(
+        self,
+        quads: Iterable[Any],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        items = list(quads)
+        return await self._call(
+            lambda ds: ds.extend(items), cancel=cancel, timeout=timeout, write=True
+        )
+
+    async def contains(
+        self,
+        quad: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> bool:
+        return await self._call(
+            lambda ds: quad in ds, cancel=cancel, timeout=timeout
+        )
+
+    async def contains_all(
+        self,
+        quads: Iterable[Any],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> list[bool]:
+        items = list(quads)
+        return await self._call(
+            lambda ds: ds.contains_all(items), cancel=cancel, timeout=timeout
+        )
+
+    async def count(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> int:
+        return await self._call(lambda ds: len(ds), cancel=cancel, timeout=timeout)
+
+    async def named_graphs(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> list[Any]:
+        return await self._call(
+            lambda ds: ds.named_graphs(), cancel=cancel, timeout=timeout
+        )
+
+    async def quads_for_pattern(
+        self,
+        subject: Any = None,
+        predicate: Any = None,
+        object: Any = None,
+        graph_name: Any = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> list[Any]:
+        return await self._call(
+            lambda ds: list(ds.quads_for_pattern(subject, predicate, object, graph_name)),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def clear_graph(
+        self,
+        graph_name: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        return await self._call(
+            lambda ds: ds.clear_graph(graph_name),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def clear(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> None:
+        await self._call(
+            lambda ds: ds.clear(), cancel=cancel, timeout=timeout, write=True
+        )
+
+    async def prefixes(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> dict[str, str]:
+        return await self._call(lambda ds: ds.prefixes, cancel=cancel, timeout=timeout)
+
+    async def set_prefix(
+        self,
+        prefix: str,
+        iri: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        await self._call(
+            lambda ds: ds.set_prefix(prefix, iri),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def remove_prefix(
+        self,
+        prefix: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> bool:
+        return await self._call(
+            lambda ds: ds.remove_prefix(prefix),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def head_commit(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.head_commit, cancel=cancel, timeout=timeout
+        )
+
+    async def compact(
+        self,
+        *,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.compact(
+                cancel=tok, progress=prog, timeout=rem
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def backup(
+        self,
+        directory: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> str:
+        return await self._call(
+            lambda ds: ds.backup(directory), cancel=cancel, timeout=timeout
+        )
+
+    async def clone_to(
+        self,
+        directory: Any,
+        *,
+        at: int | str | None = None,
+        graphs: Iterable[Any] | None = None,
+        inferences: str = "copy",
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        graph_list = None if graphs is None else list(graphs)
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.clone_to(
+                directory,
+                at=at,
+                graphs=graph_list,
+                inferences=inferences,
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+        )
+
+    async def stats(
+        self,
+        *,
+        at: int | str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.stats(
+                at=at, cancel=tok, progress=prog, timeout=rem
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+        )
+
+    async def explain(
+        self,
+        query: str,
+        *,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self._call(
+            lambda ds: ds.explain(query, base_iri=base_iri, prefixes=prefixes),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def clear_cache(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> None:
+        await self._call(
+            lambda ds: ds.clear_cache(), cancel=cancel, timeout=timeout
+        )
+
+    @property
+    def snapshots(self) -> Snapshots:
+        return Snapshots(self)
+
+    @property
+    def history(self) -> History:
+        return History(self)
+
+    @property
+    def reasoning(self) -> Reasoning:
+        return Reasoning(self)
+
+    @property
+    def validation(self) -> Validation:
+        return Validation(self)
+
+    @property
+    def branches(self) -> Branches:
+        return Branches(self)
+
+    @property
+    def settings(self) -> Settings:
+        return Settings(self)
+
+    @property
+    def indexes(self) -> Indexes:
+        return Indexes(self)
+
+    @property
+    def queries(self) -> StoredQueries:
+        return StoredQueries(self)
 
     async def _cursor(
         self,

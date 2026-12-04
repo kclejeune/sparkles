@@ -36,8 +36,8 @@ pub use helpers::{
 mod history;
 mod settings;
 pub use admin::{
-    DescribeSettings, FfiDump, FfiOperation, OperationProgress, SnapshotInfo, TextInfo,
-    TextSettings,
+    DescribeSettings, FfiDatasetMetrics, FfiDump, FfiOperation, FfiProgressListener,
+    OperationProgress, SnapshotInfo, TextInfo, TextSettings,
 };
 pub use advanced::{
     GeoInfo, GeoSettings, GuardInfo, GuardSettings, ReasonInfo, ReasonSettings, ShaclReport,
@@ -62,7 +62,7 @@ mod read;
 
 pub use cursor::FfiSelectCursor;
 pub use error::{ErrorKind, FfiError, FfiResult};
-pub use query::{Execution, FfiQuery, FfiQueryKind, QueryOpts, Timing};
+pub use query::{Execution, FfiPlan, FfiQuery, FfiQueryKind, QueryOpts, Timing};
 pub use read::{Batch, FfiCursor, FindResult};
 
 use encode::{Item, Reader};
@@ -180,21 +180,21 @@ pub struct Capabilities {
     pub features: Vec<String>,
 }
 
-struct Inner {
-    ds: Dataset,
+pub(crate) struct Inner {
+    pub(crate) ds: Dataset,
     labels: Option<Arc<RwLock<LabelTable>>>,
     opts: DatasetOptions,
 }
 
 impl Inner {
-    fn labels(&self) -> Labels {
+    pub(crate) fn labels(&self) -> Labels {
         Labels {
             dataset: self.labels.clone(),
             txn: None,
         }
     }
 
-    fn term_cache(&self) -> usize {
+    pub(crate) fn term_cache(&self) -> usize {
         self.opts.term_cache_size.max(1) as usize
     }
 
@@ -396,17 +396,45 @@ impl FfiDataset {
         )?))
     }
 
+    /// Parse and validate a SPARQL query once for repeated parameterized execution.
+    pub fn prepare_plan(&self, text: String, options: QueryOpts) -> FfiResult<Arc<FfiPlan>> {
+        Ok(Arc::new(FfiPlan::new(self.inner.clone(), text, &options)?))
+    }
+
     /// Bulk-load files in one commit; the format is taken from each file's extension,
     /// Jena's syntaxes included.
     /// Triples go to `graph` when it is given. Blank node labels are scoped to the load.
     pub fn load_files(&self, paths: Vec<String>, graph: Option<String>) -> FfiResult<Receipt> {
+        self.load_files_with(paths, graph, FfiOperation::new(None))
+    }
+
+    /// Bulk-load files with cancellation, deadline, and monotonic progress reporting.
+    pub fn load_files_with(
+        &self,
+        paths: Vec<String>,
+        graph: Option<String>,
+        operation: Arc<FfiOperation>,
+    ) -> FfiResult<Receipt> {
         self.inner.check_writable()?;
+        operation.control.check()?;
+        operation.report(0.0, "loading files");
         let g = graph_iri(graph)?;
         let sources = paths
             .iter()
             .map(|p| Source::from_path(std::path::Path::new(p), g.clone()))
             .collect::<sparkles::Result<Vec<_>>>()?;
-        Ok((&self.inner.ds.load_sources_receipt(sources)?).into())
+        let opts = sparkles::guard::WriteOptions {
+            cancel: Some(operation.control.cancel.flag()),
+            deadline: operation.control.deadline,
+            ..Default::default()
+        };
+        let receipt =
+            self.inner
+                .ds
+                .store()
+                .load_with(&sources, sparkles::commit::CommitKind::Load, &opts)?;
+        operation.report(1.0, "loaded files");
+        Ok((&receipt).into())
     }
 
     /// Load RDF data in one commit. `format` is a media type, a format name or a file
@@ -419,7 +447,21 @@ impl FfiDataset {
         base: Option<String>,
         graph: Option<String>,
     ) -> FfiResult<Receipt> {
+        self.load_bytes_with(data, format, base, graph, FfiOperation::new(None))
+    }
+
+    /// Load RDF data with cancellation, deadline, and monotonic progress reporting.
+    pub fn load_bytes_with(
+        &self,
+        data: Vec<u8>,
+        format: String,
+        base: Option<String>,
+        graph: Option<String>,
+        operation: Arc<FfiOperation>,
+    ) -> FfiResult<Receipt> {
         self.inner.check_writable()?;
+        operation.control.check()?;
+        operation.report(0.0, "loading data");
         let f = RdfSyntax::from_name(&format)
             .or_else(|| RdfSyntax::from_extension(&format))
             .ok_or_else(|| {
@@ -430,7 +472,18 @@ impl FfiDataset {
             })?;
         let mut src = Source::from_bytes(data, f, graph_iri(graph)?);
         src.base = base;
-        Ok((&self.inner.ds.load_sources_receipt(vec![src])?).into())
+        let opts = sparkles::guard::WriteOptions {
+            cancel: Some(operation.control.cancel.flag()),
+            deadline: operation.control.deadline,
+            ..Default::default()
+        };
+        let receipt =
+            self.inner
+                .ds
+                .store()
+                .load_with(&[src], sparkles::commit::CommitKind::Load, &opts)?;
+        operation.report(1.0, "loaded data");
+        Ok((&receipt).into())
     }
 
     pub fn capabilities(&self) -> Capabilities {
@@ -571,7 +624,7 @@ fn ended() -> FfiError {
 type Ops = Vec<(bool, Quad)>;
 
 impl FfiWriteTxn {
-    fn labels(&self) -> Labels {
+    pub(crate) fn labels(&self) -> Labels {
         Labels {
             dataset: self.ds.labels.clone(),
             txn: Some(self.pending.clone()),
@@ -603,7 +656,7 @@ impl FfiWriteTxn {
         Ok(w.run(f)?)
     }
 
-    fn view(&self) -> FfiResult<Arc<Snapshot>> {
+    pub(crate) fn view(&self) -> FfiResult<Arc<Snapshot>> {
         if let Some(v) = self.view.lock().as_ref() {
             return Ok(v.clone());
         }

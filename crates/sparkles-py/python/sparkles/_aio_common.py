@@ -1,10 +1,12 @@
-"""Native token, deadline and cleanup helpers for the async facade."""
+"""Native token, deadline, progress and cleanup helpers for the async facade."""
 
 from __future__ import annotations
 
 import asyncio
 import math
+import threading
 import time
+from collections.abc import Callable
 from typing import Any, TypeVar
 
 from ._aio_worker import _owned_wait, _settle
@@ -48,6 +50,69 @@ def _options(
     if deadline is not None:
         result["timeout"] = _remaining(deadline)
     return result
+
+
+class _ProgressBridge:
+    """Latest-only coalescing progress callback marshaled onto the bound event loop."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        callback: Callable[[float, str], None] | None,
+    ) -> None:
+        self._loop = loop
+        self._callback = callback
+        self._lock = threading.Lock()
+        self._latest: tuple[float, str] | None = None
+        self._scheduled = False
+        self._closed = False
+        self._last = 0.0
+        if callback is not None and not callable(callback):
+            raise TypeError("progress must be callable")
+
+    @property
+    def callback(self) -> Callable[[float, str], None] | None:
+        return None if self._callback is None else self._report
+
+    def _report(self, fraction: float, message: str) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            value = (
+                max(self._last, min(1.0, float(fraction)))
+                if math.isfinite(fraction)
+                else self._last
+            )
+            self._last = value
+            self._latest = (value, str(message))
+            if self._scheduled:
+                return
+            self._scheduled = True
+        try:
+            self._loop.call_soon_threadsafe(self._deliver)
+        except RuntimeError:
+            with self._lock:
+                self._scheduled = False
+
+    def _deliver(self) -> None:
+        with self._lock:
+            self._scheduled = False
+            if self._closed or self._latest is None:
+                return
+            fraction, message = self._latest
+            self._latest = None
+        cb = self._callback
+        if cb is not None:
+            try:
+                cb(fraction, message)
+            except Exception:  # noqa: BLE001
+                # A failing progress consumer must never break native work or cleanup.
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._latest = None
 
 
 async def _finish(task: asyncio.Future[_T]) -> _T:

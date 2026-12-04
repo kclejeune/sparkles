@@ -48,6 +48,12 @@ export interface NativeUpload {
   finish(): Promise<string>;
   abort(): void;
 }
+export type NativeProgressCallback = (fraction: number, message: string) => void;
+export interface NativePreparedQuery {
+  info(): string;
+  execute(options: string, cancel: NativeCancellation): Promise<NativeResult>;
+  close(): void;
+}
 export interface NativeDataset {
   identity(): string;
   contextIdentity(): string;
@@ -74,6 +80,7 @@ export interface NativeDataset {
   containsAllTerms(text: string, data: Uint32Array): Uint32Array | Promise<Uint32Array>;
   matched(pattern: string, firstRows?: number, firstBytes?: number): Promise<NativeResult>;
   query(text: string, options: string, cancel: NativeCancellation): Promise<NativeResult>;
+  prepare(text: string, options: string): Promise<NativePreparedQuery>;
   update(text: string, options: string, cancel: NativeCancellation): Promise<string>;
   begin(options: string, cancel: NativeCancellation): Promise<NativeTransaction>;
   waitCommit(after: string, cancel: NativeCancellation): Promise<string>;
@@ -84,18 +91,39 @@ export interface NativeDataset {
     options: string,
     cancel: NativeCancellation,
   ): Promise<NativeResult>;
-  cloneMemory(name: string, options: string, cancel: NativeCancellation): Promise<NativeDataset>;
+  cloneMemory(
+    name: string,
+    options: string,
+    cancel: NativeCancellation,
+    onProgress?: NativeProgressCallback,
+  ): Promise<NativeDataset>;
   branch(name: string): Promise<NativeDataset>;
-  admin(op: string, args: string, options: string, cancel: NativeCancellation): Promise<string>;
+  admin(
+    op: string,
+    args: string,
+    options: string,
+    cancel: NativeCancellation,
+    onProgress?: NativeProgressCallback,
+  ): Promise<string>;
   backups(
     repository: NativeRepository,
     op: string,
     args: string,
     options: string,
     cancel: NativeCancellation,
+    onProgress?: NativeProgressCallback,
   ): Promise<string>;
-  loadStart(options: string, cancel: NativeCancellation): Promise<NativeUpload>;
-  loadPaths(paths: string[], options: string, cancel: NativeCancellation): Promise<string>;
+  loadStart(
+    options: string,
+    cancel: NativeCancellation,
+    onProgress?: NativeProgressCallback,
+  ): Promise<NativeUpload>;
+  loadPaths(
+    paths: string[],
+    options: string,
+    cancel: NativeCancellation,
+    onProgress?: NativeProgressCallback,
+  ): Promise<string>;
   dumpStream(options: string, cancel: NativeCancellation): NativeByteStream;
   dumpFile(path: string, options: string, cancel: NativeCancellation): Promise<string>;
   queryStream(text: string, options: string, cancel: NativeCancellation): Promise<NativeByteStream>;
@@ -114,11 +142,17 @@ export interface NativeCatalog {
     name: string,
     options: string,
     cancel: NativeCancellation,
+    onProgress?: NativeProgressCallback,
   ): Promise<NativeDataset>;
   dataset(op: string, args: string): Promise<NativeDataset | null>;
   admin(op: string, args: string): Promise<string>;
   close(): void;
-  runPolicy(policy: string, options: string, cancel: NativeCancellation): Promise<string>;
+  runPolicy(
+    policy: string,
+    options: string,
+    cancel: NativeCancellation,
+    onProgress?: NativeProgressCallback,
+  ): Promise<string>;
   applyRetention(policy: string, dryRun: boolean): Promise<string>;
   repository(name: string): Promise<NativeRepository>;
   restore(
@@ -127,6 +161,7 @@ export interface NativeCatalog {
     target: string,
     options: string,
     cancel: NativeCancellation,
+    onProgress?: NativeProgressCallback,
   ): Promise<NativeDataset>;
 }
 export interface NativeRdfParser {

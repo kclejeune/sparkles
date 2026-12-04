@@ -879,3 +879,193 @@ fn automatic_batches_restart_a_full_shared_dictionary() {
     assert_eq!(auto, eager);
     assert!(restarts > 0, "the dictionary restarted");
 }
+
+#[test]
+fn prepared_plan_reuses_parse_validates_bindings_and_supports_all_forms() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let data = concat!(
+        "<http://ex.org/alice> <http://ex.org/name> \"Alice\" .\n",
+        "<http://ex.org/bob> <http://ex.org/name> \"Bob\" .\n",
+        "<http://ex.org/alice> <http://ex.org/knows> <http://ex.org/bob> .\n",
+    );
+    ds.load_bytes(data.as_bytes().to_vec(), "ntriples".into(), None, None)
+        .unwrap();
+
+    // Invalid SPARQL fails at prepare_plan time
+    let bad = ds.prepare_plan("SELECT ?x WHERE { BROKEN".into(), qopts());
+    assert_eq!(bad.err().unwrap().kind(), ErrorKind::SparqlSyntax);
+
+    // SELECT with parameter binding skips parsing (parse_ms == 0.0)
+    let plan = ds
+        .prepare_plan(
+            "SELECT ?name WHERE { ?person <http://ex.org/name> ?name }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(plan.kind(), FfiQueryKind::Select);
+    assert_eq!(plan.variables(), vec!["name"]);
+    assert!(plan.parameters().contains(&"person".to_string()));
+
+    let mut val = Vec::new();
+    write_term(&mut val, &iri("alice"), &|_| None);
+    let q1 = plan
+        .bind(vec!["person".into()], val.clone(), None, None)
+        .unwrap();
+    let e1 = q1.execute(100).unwrap();
+    assert_eq!(e1.timing.parse_ms, 0.0);
+    let mut table = Vec::new();
+    let r1 = rows(&e1.batch, &mut table);
+    assert_eq!(r1.len(), 1);
+    assert_eq!(
+        r1[0][0],
+        Some(Term::Literal(Literal::new_simple_literal("Alice")))
+    );
+
+    // Unknown variable binding is rejected
+    let err = plan
+        .bind(vec!["no_such_var".into()], val.clone(), None, None)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::Invalid);
+
+    // SELECT * preserves original variable order
+    let star = ds
+        .prepare_plan(
+            "SELECT * WHERE { ?s <http://ex.org/name> ?name }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(star.variables(), vec!["s", "name"]);
+
+    // ASK & CONSTRUCT with template-bound variable
+    let ask_plan = ds
+        .prepare_plan("ASK { ?s <http://ex.org/knows> ?o }".into(), qopts())
+        .unwrap();
+    assert_eq!(ask_plan.kind(), FfiQueryKind::Ask);
+    let mut ask_vals = Vec::new();
+    write_term(&mut ask_vals, &iri("alice"), &|_| None);
+    write_term(&mut ask_vals, &iri("bob"), &|_| None);
+    let ask_q = ask_plan
+        .bind(vec!["s".into(), "o".into()], ask_vals, None, None)
+        .unwrap();
+    assert!(ask_q.execute(10).unwrap().boolean);
+
+    let con_plan = ds
+        .prepare_plan(
+            "CONSTRUCT { ?s <http://ex.org/label> ?name } WHERE { ?s <http://ex.org/name> ?name }"
+                .into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(con_plan.kind(), FfiQueryKind::Construct);
+    let con_q = con_plan
+        .bind(vec!["s".into()], val.clone(), None, None)
+        .unwrap();
+    let con_e = con_q.execute(100).unwrap();
+    let mut ctable = Vec::new();
+    let quads = rows(&con_e.batch, &mut ctable);
+    assert_eq!(quads.len(), 1);
+    assert_eq!(
+        quads[0][3],
+        Some(Term::Literal(Literal::new_simple_literal("Alice")))
+    );
+
+    // Read transaction snapshot isolation & cross-dataset rejection
+    let rtx = ds.begin_read();
+    ds.load_bytes(
+        b"<http://ex.org/carol> <http://ex.org/name> \"Carol\" .\n".to_vec(),
+        "ntriples".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut carol_val = Vec::new();
+    write_term(&mut carol_val, &iri("carol"), &|_| None);
+    let old_q = plan
+        .bind_read(rtx, vec!["person".into()], carol_val.clone(), None, None)
+        .unwrap();
+    let mut otable = Vec::new();
+    assert!(rows(&old_q.execute(10).unwrap().batch, &mut otable).is_empty());
+    let head_q = plan
+        .bind(vec!["person".into()], carol_val, None, None)
+        .unwrap();
+    let mut htable = Vec::new();
+    assert_eq!(
+        rows(&head_q.execute(10).unwrap().batch, &mut htable).len(),
+        1
+    );
+
+    let other = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let other_rtx = other.begin_read();
+    assert_eq!(
+        plan.bind_read(other_rtx, Vec::new(), Vec::new(), None, None)
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::Invalid
+    );
+}
+
+#[test]
+fn progress_listener_and_load_with_report_monotonic_progress_and_cancel() {
+    struct SharedRecorder(Arc<std::sync::Mutex<Vec<(f32, String)>>>);
+    impl FfiProgressListener for SharedRecorder {
+        fn on_progress(&self, fraction: f32, message: String) {
+            self.0.lock().unwrap().push((fraction, message));
+        }
+    }
+
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let op = FfiOperation::with_listener(None, Box::new(SharedRecorder(events.clone())));
+    let receipt = ds
+        .load_bytes_with(
+            b"<http://ex.org/a> <http://ex.org/p> \"1\" .\n".to_vec(),
+            "ntriples".into(),
+            None,
+            None,
+            op.clone(),
+        )
+        .unwrap();
+    assert_eq!(receipt.commit.inserted, 1);
+    let recorded = events.lock().unwrap().clone();
+    assert!(recorded.len() >= 2);
+    assert_eq!(recorded.first().unwrap().0, 0.0);
+    assert_eq!(recorded.last().unwrap().0, 1.0);
+    for pair in recorded.windows(2) {
+        assert!(pair[0].0 <= pair[1].0, "progress must be monotonic");
+    }
+
+    // Pre-cancelled operation refuses load_bytes_with
+    let cancelled = FfiOperation::new(None);
+    cancelled.cancel();
+    let err = ds
+        .load_bytes_with(
+            b"<http://ex.org/b> <http://ex.org/p> \"2\" .\n".to_vec(),
+            "ntriples".into(),
+            None,
+            None,
+            cancelled,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::Cancelled);
+}
+
+#[test]
+fn dataset_metrics_reports_store_and_cache_counters() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let m0 = ds.metrics();
+    assert_eq!(m0.quads, 0);
+    ds.load_bytes(
+        b"<http://ex.org/a> <http://ex.org/p> \"1\" .\n<http://ex.org/b> <http://ex.org/p> \"2\" .\n".to_vec(),
+        "ntriples".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    let m1 = ds.metrics();
+    assert_eq!(m1.quads, 2);
+    assert!(m1.commit >= 1);
+}

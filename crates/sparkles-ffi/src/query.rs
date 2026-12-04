@@ -8,9 +8,253 @@ use oxrdf::Term;
 use parking_lot::Mutex;
 use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
 use sparkles::store::Snapshot;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+type ParsedExecutor =
+    Arc<dyn Fn(Arc<Snapshot>, &QueryOptions) -> sparkles::Result<QueryResult> + Send + Sync>;
+
+struct QueryMetadata {
+    kind: FfiQueryKind,
+    variables: Vec<String>,
+    parameters: Vec<String>,
+}
+
+fn inspect_canonical(canonical: &str, original: &str) -> QueryMetadata {
+    let body = strip_leading_base(canonical);
+    let kind = if starts_keyword(body, "SELECT") {
+        FfiQueryKind::Select
+    } else if starts_keyword(body, "ASK") {
+        FfiQueryKind::Ask
+    } else if starts_keyword(body, "CONSTRUCT") {
+        FfiQueryKind::Construct
+    } else if starts_keyword(body, "DESCRIBE") {
+        FfiQueryKind::Describe
+    } else {
+        FfiQueryKind::Select
+    };
+    let parameters = extract_variables(canonical);
+    let variables = if kind == FfiQueryKind::Select {
+        extract_select_variables(body, original, &parameters)
+    } else {
+        Vec::new()
+    };
+    QueryMetadata {
+        kind,
+        variables,
+        parameters,
+    }
+}
+
+fn strip_leading_base(s: &str) -> &str {
+    let mut rest = s.trim_start();
+    while starts_keyword(rest, "BASE") || starts_keyword(rest, "PREFIX") {
+        if let Some(pos) = rest.find('\n') {
+            rest = rest[pos + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn starts_keyword(s: &str, kw: &str) -> bool {
+    s.len() >= kw.len()
+        && s[..kw.len()].eq_ignore_ascii_case(kw)
+        && s.as_bytes()
+            .get(kw.len())
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+}
+
+fn is_var_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+fn extract_variables(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'<' => {
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if b == b'>' {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    if b.is_ascii_whitespace() || b == b'<' || b == b'"' {
+                        break;
+                    }
+                    j += 1;
+                }
+                i = if closed { j } else { i + 1 };
+            }
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                let triple = bytes.get(i..i + 3) == Some(&[q, q, q]);
+                i += if triple { 3 } else { 1 };
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if triple {
+                        if bytes.get(i..i + 3) == Some(&[q, q, q]) {
+                            i += 3;
+                            break;
+                        }
+                    } else if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'?' | b'$' => {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && is_var_char(bytes[end]) {
+                    end += 1;
+                }
+                if end > start {
+                    let name = &text[start..end];
+                    if seen.insert(name.to_owned()) {
+                        out.push(name.to_owned());
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+fn is_select_star(original: &str) -> bool {
+    let body = strip_leading_base(original);
+    if !starts_keyword(body, "SELECT") {
+        return false;
+    }
+    let mut rest = body["SELECT".len()..].trim_start();
+    if starts_keyword(rest, "DISTINCT") {
+        rest = rest["DISTINCT".len()..].trim_start();
+    } else if starts_keyword(rest, "REDUCED") {
+        rest = rest["REDUCED".len()..].trim_start();
+    }
+    rest.starts_with('*')
+}
+
+fn extract_select_variables(body: &str, original: &str, all_vars: &[String]) -> Vec<String> {
+    if is_select_star(original) {
+        let orig = extract_variables(original);
+        return if orig.is_empty() {
+            all_vars.to_vec()
+        } else {
+            orig
+        };
+    }
+    let mut rest = body["SELECT".len()..].trim_start();
+    if starts_keyword(rest, "DISTINCT") {
+        rest = rest["DISTINCT".len()..].trim_start();
+    } else if starts_keyword(rest, "REDUCED") {
+        rest = rest["REDUCED".len()..].trim_start();
+    }
+    let mut header_end = rest.len();
+    let mut depth = 0usize;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'{' if depth == 0 => {
+                header_end = i;
+                break;
+            }
+            _ if depth == 0 => {
+                let tail = &rest[i..];
+                if (i == 0 || !is_var_char(bytes[i - 1]))
+                    && (starts_keyword(tail, "WHERE") || starts_keyword(tail, "FROM"))
+                {
+                    header_end = i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let header = rest[..header_end].trim();
+    let mut vars = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pos = 0;
+    let hbytes = header.as_bytes();
+    while pos < hbytes.len() {
+        if hbytes[pos] == b'(' {
+            let start = pos;
+            let mut d = 1usize;
+            pos += 1;
+            while pos < hbytes.len() && d > 0 {
+                if hbytes[pos] == b'(' {
+                    d += 1;
+                } else if hbytes[pos] == b')' {
+                    d -= 1;
+                }
+                pos += 1;
+            }
+            let expr = &header[start..pos];
+            if let Some(last) = extract_variables(expr).into_iter().last()
+                && seen.insert(last.clone())
+            {
+                vars.push(last);
+            }
+        } else if matches!(hbytes[pos], b'?' | b'$') {
+            let start = pos + 1;
+            let mut end = start;
+            while end < hbytes.len() && is_var_char(hbytes[end]) {
+                end += 1;
+            }
+            if end > start {
+                let name = header[start..end].to_owned();
+                if seen.insert(name.clone()) {
+                    vars.push(name);
+                }
+            }
+            pos = end;
+        } else {
+            pos += 1;
+        }
+    }
+    vars
+}
+
+fn promote_graph_bindings(opts: &QueryOptions) -> QueryOptions {
+    let mut out = opts.clone();
+    let mut kept = Vec::new();
+    for (name, term) in std::mem::take(&mut out.initial_bindings) {
+        if matches!(term, Term::NamedNode(_) | Term::Literal(_)) {
+            out.list_bindings.push((name, vec![term]));
+        } else {
+            kept.push((name, term));
+        }
+    }
+    out.initial_bindings = kept;
+    out
+}
 
 pub use sparkles::reasoning::INFERRED_GRAPH;
 
@@ -147,6 +391,8 @@ pub struct FfiQuery {
     state: Mutex<Option<State>>,
     executed: AtomicBool,
     cursor_allowed: bool,
+    executor: Option<ParsedExecutor>,
+    parsed_kind: Option<FfiQueryKind>,
 }
 
 impl FfiQuery {
@@ -176,7 +422,36 @@ impl FfiQuery {
             state: Mutex::new(None),
             executed: AtomicBool::new(false),
             cursor_allowed: true,
+            executor: None,
+            parsed_kind: None,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_plan(
+        snap: Arc<Snapshot>,
+        text: String,
+        opts: QueryOptions,
+        cancel: Arc<AtomicBool>,
+        labels: Labels,
+        term_cache: usize,
+        cursor_allowed: bool,
+        executor: ParsedExecutor,
+        parsed_kind: FfiQueryKind,
+    ) -> FfiQuery {
+        FfiQuery {
+            snap,
+            text,
+            opts,
+            cancel,
+            labels,
+            term_cache,
+            state: Mutex::new(None),
+            executed: AtomicBool::new(false),
+            cursor_allowed,
+            executor: Some(executor),
+            parsed_kind: Some(parsed_kind),
+        }
     }
 
     pub(crate) fn forbid_cursor(&mut self) {
@@ -382,7 +657,24 @@ impl FfiQuery {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(sparkles::Error::Cancelled.into());
         }
-        let r = sparkles::sparql::query(self.snap.clone(), &self.text, &self.opts)?;
+        let r = if let Some(executor) = &self.executor {
+            if matches!(
+                self.parsed_kind,
+                Some(FfiQueryKind::Construct | FfiQueryKind::Describe)
+            ) && !self.opts.initial_bindings.is_empty()
+            {
+                let promoted = promote_graph_bindings(&self.opts);
+                sparkles::sparql::query(self.snap.clone(), &self.text, &promoted)?
+            } else {
+                let mut res = executor(self.snap.clone(), &self.opts)?;
+                if res.kind == QueryKind::Select {
+                    sparkles::sparql::select_star_order(&self.text, &mut res)?;
+                }
+                res
+            }
+        } else {
+            sparkles::sparql::query(self.snap.clone(), &self.text, &self.opts)?
+        };
         self.finish(r, first_rows)
     }
 
@@ -505,5 +797,201 @@ impl FfiQuery {
     /// Free the result table.
     pub fn release(&self) {
         *self.state.lock() = None;
+    }
+}
+
+/// A reusable pre-parsed SPARQL query plan (spec X10 §7.3 / P04 item 32).
+///
+/// Parses and validates the query once; each `bind*` call produces an [`FfiQuery`]
+/// bound to a snapshot and optional parameter values without re-parsing the SPARQL text.
+#[derive(uniffi::Object)]
+pub struct FfiPlan {
+    ds: Arc<crate::Inner>,
+    text: String,
+    base_opts: QueryOptions,
+    kind: FfiQueryKind,
+    variables: Vec<String>,
+    parameters: Vec<String>,
+    parameter_set: HashSet<String>,
+    executor: ParsedExecutor,
+}
+
+impl FfiPlan {
+    pub(crate) fn new(ds: Arc<crate::Inner>, text: String, options: &QueryOpts) -> FfiResult<Self> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let labels = ds.labels();
+        let include_inferred = options.include_inferred;
+        let opts = options.to_options(&labels, cancel)?;
+        let mut base_opts = ds.ds.with_query_defaults(&opts).into_owned();
+        if !include_inferred {
+            base_opts.default_graph_extra.clear();
+        }
+        base_opts.initial_bindings.clear();
+        base_opts.list_bindings.clear();
+
+        let parsed = sparkles::sparql::parse_query(
+            &text,
+            base_opts.base_iri.as_deref(),
+            &base_opts.prefixes,
+        )?;
+        let canonical = parsed.to_string();
+        let meta = inspect_canonical(&canonical, &text);
+        let parameter_set: HashSet<String> = meta.parameters.iter().cloned().collect();
+        let executor: ParsedExecutor =
+            Arc::new(move |snap, opts| sparkles::sparql::execute_query(snap, &parsed, opts, 0.0));
+        Ok(Self {
+            ds,
+            text,
+            base_opts,
+            kind: meta.kind,
+            variables: meta.variables,
+            parameters: meta.parameters,
+            parameter_set,
+            executor,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_on(
+        &self,
+        snap: Arc<Snapshot>,
+        labels: Labels,
+        cursor_allowed: bool,
+        binding_names: &[String],
+        binding_values: &[u8],
+        timeout_ms: Option<u64>,
+        max_rows: Option<u64>,
+    ) -> FfiResult<Arc<FfiQuery>> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut opts = self.base_opts.clone();
+        opts.cancel = Some(cancel.clone());
+        if let Some(ms) = timeout_ms {
+            opts.timeout = Some(Duration::from_millis(ms));
+        }
+        if let Some(rows) = max_rows {
+            opts.max_rows = Some(rows as usize);
+        }
+        if !binding_names.is_empty() {
+            labels.with(|resolve, _| -> FfiResult<()> {
+                let mut r = Reader::new(binding_values, resolve);
+                for raw in binding_names {
+                    let name = raw.trim_start_matches(['?', '$']);
+                    if !self.parameter_set.contains(name) {
+                        return Err(FfiError::new(
+                            ErrorKind::Invalid,
+                            format!(
+                                "binding variable '?{name}' is not mentioned in the prepared query"
+                            ),
+                        ));
+                    }
+                    if let Item::Term(t) = r.item()? {
+                        opts.initial_bindings.push((name.to_owned(), t));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(Arc::new(FfiQuery::from_plan(
+            snap,
+            self.text.clone(),
+            opts,
+            cancel,
+            labels,
+            self.ds.term_cache(),
+            cursor_allowed,
+            self.executor.clone(),
+            self.kind,
+        )))
+    }
+}
+
+#[uniffi::export]
+impl FfiPlan {
+    pub fn kind(&self) -> FfiQueryKind {
+        self.kind
+    }
+
+    pub fn text(&self) -> String {
+        self.text.clone()
+    }
+
+    pub fn variables(&self) -> Vec<String> {
+        self.variables.clone()
+    }
+
+    pub fn parameters(&self) -> Vec<String> {
+        self.parameters.clone()
+    }
+
+    /// Bind parameters and prepare execution against the dataset's current head snapshot.
+    pub fn bind(
+        &self,
+        binding_names: Vec<String>,
+        binding_values: Vec<u8>,
+        timeout_ms: Option<u64>,
+        max_rows: Option<u64>,
+    ) -> FfiResult<Arc<FfiQuery>> {
+        self.bind_on(
+            self.ds.ds.snapshot(),
+            self.ds.labels(),
+            true,
+            &binding_names,
+            &binding_values,
+            timeout_ms,
+            max_rows,
+        )
+    }
+
+    /// Bind parameters and prepare execution against a pinned read transaction's snapshot.
+    pub fn bind_read(
+        &self,
+        txn: Arc<crate::FfiReadTxn>,
+        binding_names: Vec<String>,
+        binding_values: Vec<u8>,
+        timeout_ms: Option<u64>,
+        max_rows: Option<u64>,
+    ) -> FfiResult<Arc<FfiQuery>> {
+        if !Arc::ptr_eq(&self.ds, &txn.ds) {
+            return Err(FfiError::new(
+                ErrorKind::Invalid,
+                "read transaction belongs to a different dataset",
+            ));
+        }
+        self.bind_on(
+            txn.snap.clone(),
+            txn.ds.labels(),
+            true,
+            &binding_names,
+            &binding_values,
+            timeout_ms,
+            max_rows,
+        )
+    }
+
+    /// Bind parameters and prepare execution against an active write transaction's view.
+    pub fn bind_write(
+        &self,
+        txn: Arc<crate::FfiWriteTxn>,
+        binding_names: Vec<String>,
+        binding_values: Vec<u8>,
+        timeout_ms: Option<u64>,
+        max_rows: Option<u64>,
+    ) -> FfiResult<Arc<FfiQuery>> {
+        if !Arc::ptr_eq(&self.ds, &txn.ds) {
+            return Err(FfiError::new(
+                ErrorKind::Invalid,
+                "write transaction belongs to a different dataset",
+            ));
+        }
+        let snap = txn.view()?;
+        self.bind_on(
+            snap,
+            txn.labels(),
+            false,
+            &binding_names,
+            &binding_values,
+            timeout_ms,
+            max_rows,
+        )
     }
 }

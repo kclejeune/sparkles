@@ -602,9 +602,17 @@ export function wireTerms(
   return decode;
 }
 
+export interface ProgressEvent {
+  /** Monotonic completion fraction in `[0, 1]`. */
+  fraction: number;
+  /** Short description of the current phase. */
+  message: string;
+}
 export interface OperationOptions {
   signal?: AbortSignal;
   timeout?: number;
+  /** Optional latest-only progress callback for long-running operations. */
+  onProgress?: (event: ProgressEvent) => void;
 }
 export interface QueryOptions extends OperationOptions {
   /**

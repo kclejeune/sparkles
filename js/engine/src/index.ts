@@ -32,6 +32,7 @@ import {
   receiptOf,
   unsigned,
   type OperationOptions,
+  type ProgressEvent,
   type QueryOptions,
   type UpdateOptions,
   type UpdateResult,
@@ -50,6 +51,8 @@ import {
   type NativeCancellation,
   type NativeCatalog,
   type NativeDataset,
+  type NativePreparedQuery,
+  type NativeProgressCallback,
   type NativeRepository,
   type NativeReservationHandle,
   type NativeResult,
@@ -64,7 +67,7 @@ function termsOf(handle: NativeDataset) {
   if (!terms) termCaches.set(handle, (terms = new TermCache()));
   return terms;
 }
-const defaults = { batchSize: 1024, batchBytes: 1 << 20 };
+const defaults = { batchSize: 1024, batchBytes: 1 << 20, longTransactionWarningMs: 30_000 };
 /** rows of a match's first batch when it is computed on the JavaScript thread */
 const INLINE_ROWS = 16;
 /** quads per request of `addAll` */
@@ -87,6 +90,11 @@ export interface EngineConfiguration {
    * already running keep their permits until they finish.
    */
   maxConcurrentQueries?: number;
+  /**
+   * milliseconds before an open write transaction emits a `process.emitWarning`
+   * (`SPARKLES_LONG_TRANSACTION`, default 30,000; 0 disables the warning).
+   */
+  longTransactionWarningMs?: number;
 }
 export function configure(options: EngineConfiguration) {
   for (const key of ['batchSize', 'batchBytes', 'maxConcurrentQueries'] as const) {
@@ -94,6 +102,12 @@ export function configure(options: EngineConfiguration) {
     if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0))
       throw new InvalidInputError(`${key} must be a positive integer`);
   }
+  if (
+    options.longTransactionWarningMs !== undefined &&
+    (!Number.isSafeInteger(options.longTransactionWarningMs) ||
+      options.longTransactionWarningMs < 0)
+  )
+    throw new InvalidInputError('longTransactionWarningMs must be a nonnegative integer');
   if (options.maxConcurrentQueries !== undefined) {
     if (options.maxConcurrentQueries > 0xffff_ffff)
       throw new InvalidInputError('maxConcurrentQueries is too large');
@@ -103,7 +117,7 @@ export function configure(options: EngineConfiguration) {
       throw nativeError(e);
     }
   }
-  for (const key of ['batchSize', 'batchBytes'] as const)
+  for (const key of ['batchSize', 'batchBytes', 'longTransactionWarningMs'] as const)
     if (options[key] !== undefined) defaults[key] = options[key]!;
 }
 export interface DatasetOptions {
@@ -136,14 +150,39 @@ export interface DumpOptions extends OperationOptions {
 }
 import type { RdfInput } from './rdf.js';
 export type { RdfInput } from './rdf.js';
+function makeProgress(onProgress?: (event: ProgressEvent) => void): {
+  callback?: NativeProgressCallback;
+  stop(): void;
+} {
+  if (onProgress === undefined) return { callback: undefined, stop() {} };
+  if (typeof onProgress !== 'function') throw new TypeError('onProgress must be a function');
+  let stopped = false;
+  let last = 0;
+  return {
+    callback(fraction: number, message: string) {
+      if (stopped || !Number.isFinite(fraction)) return;
+      const clamped = Math.max(last, Math.min(1, fraction));
+      last = clamped;
+      try {
+        onProgress({ fraction: clamped, message });
+      } catch {
+        // A throwing progress consumer must not crash native callbacks or alter operation outcome.
+      }
+    },
+    stop() {
+      stopped = true;
+    },
+  };
+}
 function wireOptions(options: QueryOptions | UpdateOptions = {}) {
   return JSON.stringify(wireObject(options));
 }
 function wireObject(options: QueryOptions | UpdateOptions) {
-  const { signal, ...rest } = options;
+  const { signal, onProgress: _onProgress, ...rest } = options;
   const object: any = { ...rest };
   delete object.factory;
   delete object.answersWhenStopped;
+  delete object.onProgress;
   if ('bindings' in options && options.bindings)
     object.bindings = Object.fromEntries(
       options.bindings instanceof Bindings
@@ -454,6 +493,7 @@ export class Dataset extends Queryable {
   private tokens = new Set<any>();
   private transactions = new Set<Transaction>();
   private results = new Set<{ close(): Promise<void> }>();
+  private preparedQueries = new Set<PreparedQuery>();
   private family: string;
   private administration: Administration;
   /** @internal */ readonly terms: TermCache;
@@ -572,25 +612,31 @@ export class Dataset extends Queryable {
       );
     if (options.ifHead !== undefined && op !== 'applyPatch')
       throw new UnsupportedError('ifHead is unsupported for this administration operation');
-    const value = JSON.parse(
-      await this.run<string>(
-        options,
-        (cancel) =>
-          this.handle.admin(
-            op,
-            typeof args === 'string'
-              ? args
-              : JSON.stringify(args, (_, v) => (typeof v === 'bigint' ? v.toString() : v)),
-            wireOptions(options),
-            cancel,
-          ),
-        lock,
-      ),
-    );
-    if (op === 'graphql.execute') return value as T;
-    if (op === 'history.prune' || op === 'reasoning.clear') return BigInt(value) as T;
-    if (op.startsWith('evidence.')) return evidenceResult(value) as T;
-    return adminResult(value) as T;
+    const progress = makeProgress(options.onProgress);
+    try {
+      const value = JSON.parse(
+        await this.run<string>(
+          options,
+          (cancel) =>
+            this.handle.admin(
+              op,
+              typeof args === 'string'
+                ? args
+                : JSON.stringify(args, (_, v) => (typeof v === 'bigint' ? v.toString() : v)),
+              wireOptions(options),
+              cancel,
+              progress.callback,
+            ),
+          lock,
+        ),
+      );
+      if (op === 'graphql.execute') return value as T;
+      if (op === 'history.prune' || op === 'reasoning.clear') return BigInt(value) as T;
+      if (op.startsWith('evidence.')) return evidenceResult(value) as T;
+      return adminResult(value) as T;
+    } finally {
+      progress.stop();
+    }
   }
 
   info(options: OperationOptions = {}) {
@@ -670,15 +716,21 @@ export class Dataset extends Queryable {
       throw new UnsupportedError(
         'Clone accepts read controls and historical at; conditional writes are unsupported',
       );
-    return Dataset.fromNative(
-      await this.run<NativeDataset>(
-        options,
-        (cancel) => this.handle.cloneMemory(name, wireOptions(options), cancel),
-        true,
-      ),
-      null,
-      this.options,
-    );
+    const progress = makeProgress(options.onProgress);
+    try {
+      return Dataset.fromNative(
+        await this.run<NativeDataset>(
+          options,
+          (cancel) =>
+            this.handle.cloneMemory(name, wireOptions(options), cancel, progress.callback),
+          true,
+        ),
+        null,
+        this.options,
+      );
+    } finally {
+      progress.stop();
+    }
   }
   cloneTo(path: string, options: UpdateOptions = {}) {
     return this.admin<void>('cloneTo', { path }, options, true);
@@ -695,19 +747,25 @@ export class Dataset extends Queryable {
     ): Promise<T> => {
       if (o.dryRun || o.ifHead !== undefined)
         throw new UnsupportedError('Backup operations do not support dryRun or ifHead');
-      const value = await ds.run<string>(
-        o,
-        (cancel) =>
-          ds.handle.backups(
-            repository.nativeHandle(),
-            op,
-            JSON.stringify(args),
-            wireOptions(o),
-            cancel,
-          ),
-        !['list', 'get', 'verify'].includes(op) || op === 'create',
-      );
-      return adminResult(JSON.parse(value));
+      const progress = makeProgress(o.onProgress);
+      try {
+        const value = await ds.run<string>(
+          o,
+          (cancel) =>
+            ds.handle.backups(
+              repository.nativeHandle(),
+              op,
+              JSON.stringify(args),
+              wireOptions(o),
+              cancel,
+              progress.callback,
+            ),
+          !['list', 'get', 'verify'].includes(op) || op === 'create',
+        );
+        return adminResult(JSON.parse(value));
+      } finally {
+        progress.stop();
+      }
     };
     return {
       create: (
@@ -951,9 +1009,33 @@ export class Dataset extends Queryable {
     void task.finally(() => this.operations.delete(task)).catch(() => {});
     return task;
   }
+  /**
+   * Parse and validate a SPARQL query once so it can be executed repeatedly with
+   * different variable bindings without re-parsing (spec X10 §7.4).
+   */
+  async prepare(text: string, options: PrepareOptions = {}): Promise<PreparedQuery> {
+    const handle = await this.run<NativePreparedQuery>(options, () =>
+      this.handle.prepare(
+        text,
+        JSON.stringify({
+          baseIri: options.baseIri,
+          prefixes: options.prefixes,
+        }),
+      ),
+    );
+    const pq = new PreparedQuery(this, handle, () => this.preparedQueries.delete(pq));
+    this.preparedQueries.add(pq);
+    return pq;
+  }
   protected read(text: string, options: QueryOptions) {
     return this.run(options, (cancel) =>
       this.handle.query(text, queryWireOptions(options), cancel),
+    );
+  }
+  /** @internal */
+  executePrepared(handle: NativePreparedQuery, options: QueryOptions): Promise<QueryResult> {
+    return this.run(options, (cancel) => handle.execute(queryWireOptions(options), cancel)).then(
+      (res) => this.result(res, options),
     );
   }
   protected override result(
@@ -1176,61 +1258,75 @@ export class Dataset extends Queryable {
       ...JSON.parse(wireOptions(options)),
       toGraph: options.toGraph?.value,
     });
-    return this.run(
-      options,
-      async (cancel, signal) => {
-        const upload = await this.handle.loadStart(json, cancel);
-        let reject!: (reason: unknown) => void;
-        const stopped = new Promise<never>((_, r) => {
-          reject = r;
-        });
-        void stopped.catch(() => {});
-        const abort = () => {
-          upload.abort();
-          reject(signal.reason);
-        };
-        signal.addEventListener('abort', abort, { once: true });
-        if (signal.aborted) abort();
-        const chunks = inputChunks(input)[Symbol.asyncIterator]();
-        try {
-          while (true) {
-            const next = await Promise.race([chunks.next(), stopped]);
-            if (next.done) break;
-            const chunk = next.value;
-            for (let offset = 0; offset < chunk.length; offset += 64 << 10)
-              await Promise.race([
-                upload.push(Buffer.from(chunk.subarray(offset, offset + (64 << 10)))),
-                stopped,
-              ]);
+    const progress = makeProgress(options.onProgress);
+    try {
+      return await this.run(
+        options,
+        async (cancel, signal) => {
+          const upload = await this.handle.loadStart(json, cancel, progress.callback);
+          let reject!: (reason: unknown) => void;
+          const stopped = new Promise<never>((_, r) => {
+            reject = r;
+          });
+          void stopped.catch(() => {});
+          const abort = () => {
+            upload.abort();
+            reject(signal.reason);
+          };
+          signal.addEventListener('abort', abort, { once: true });
+          if (signal.aborted) abort();
+          const chunks = inputChunks(input)[Symbol.asyncIterator]();
+          try {
+            while (true) {
+              const next = await Promise.race([chunks.next(), stopped]);
+              if (next.done) break;
+              const chunk = next.value;
+              for (let offset = 0; offset < chunk.length; offset += 64 << 10)
+                await Promise.race([
+                  upload.push(Buffer.from(chunk.subarray(offset, offset + (64 << 10)))),
+                  stopped,
+                ]);
+            }
+            const result = JSON.parse(await upload.finish());
+            return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
+          } catch (e) {
+            upload.abort();
+            await upload.finish().catch(() => {});
+            throw e;
+          } finally {
+            signal.removeEventListener('abort', abort);
+            void chunks.return?.(undefined).catch(() => {});
+            if (signal.aborted && input instanceof Readable) input.destroy();
           }
-          const result = JSON.parse(await upload.finish());
-          return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
-        } catch (e) {
-          upload.abort();
-          await upload.finish().catch(() => {});
-          throw e;
-        } finally {
-          signal.removeEventListener('abort', abort);
-          void chunks.return?.(undefined).catch(() => {});
-          if (signal.aborted && input instanceof Readable) input.destroy();
-        }
-      },
-      true,
-    );
+        },
+        true,
+      );
+    } finally {
+      progress.stop();
+    }
   }
   async loadFiles(
     paths: string[],
     options: LoadOptions = {},
   ): Promise<{ inserted: bigint; receipt: CommitReceipt }> {
+    if (options.dryRun) throw new UnsupportedError('Load dryRun is unsupported; use update dryRun');
     const json = JSON.stringify({
       ...JSON.parse(wireOptions(options)),
       toGraph: options.toGraph?.value,
     });
-    const result = JSON.parse(
-      await this.run<string>(options, (cancel) => this.handle.loadPaths(paths, json, cancel), true),
-    );
-    if (options.dryRun) throw new UnsupportedError('Load dryRun is unsupported; use update dryRun');
-    return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
+    const progress = makeProgress(options.onProgress);
+    try {
+      const result = JSON.parse(
+        await this.run<string>(
+          options,
+          (cancel) => this.handle.loadPaths(paths, json, cancel, progress.callback),
+          true,
+        ),
+      );
+      return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
+    } finally {
+      progress.stop();
+    }
   }
   private byteStream(
     options: OperationOptions,
@@ -1342,12 +1438,106 @@ export class Dataset extends Queryable {
     return (this.closePromise ??= (async () => {
       this.closing = true;
       for (const cancel of this.tokens) cancel.cancel();
+      for (const pq of [...this.preparedQueries]) await pq.close();
       await Promise.allSettled([...this.transactions].map((tx) => tx.rollback()));
       await Promise.allSettled([...this.results].map((r) => r.close()));
       await Promise.allSettled([...this.operations]);
       await this.handle.close();
       this.closed = true;
     })());
+  }
+  async [Symbol.asyncDispose]() {
+    await this.close();
+  }
+}
+
+export interface PrepareOptions extends OperationOptions {
+  baseIri?: string;
+  prefixes?: Record<string, string>;
+}
+
+/**
+ * A SPARQL query parsed and validated once for repeated execution with different
+ * variable bindings (spec X10 §7.4).
+ */
+export class PreparedQuery {
+  readonly kind: 'select' | 'ask' | 'construct' | 'describe';
+  readonly variables: RDF.Variable[];
+  readonly parameters: RDF.Variable[];
+  readonly text: string;
+  private closed = false;
+  /** @internal */
+  constructor(
+    private ds: Dataset,
+    private handle: NativePreparedQuery,
+    private release: () => void,
+  ) {
+    const info = JSON.parse(handle.info());
+    this.kind = info.kind;
+    this.variables = (info.variables as string[]).map((v) => factory.variable!(v));
+    this.parameters = (info.parameters as string[]).map((v) => factory.variable!(v));
+    this.text = info.text;
+  }
+  private merge(
+    bindings?: Record<string, RDF.Term> | Bindings,
+    options: QueryOptions = {},
+  ): QueryOptions {
+    if (this.closed) throw new InvalidInputError('PreparedQuery is closed');
+    return bindings !== undefined ? { ...options, bindings } : options;
+  }
+  async query(
+    bindings?: Record<string, RDF.Term> | Bindings,
+    options: QueryOptions = {},
+  ): Promise<QueryResult> {
+    return this.ds.executePrepared(this.handle, this.merge(bindings, options));
+  }
+  async select(
+    bindings?: Record<string, RDF.Term> | Bindings,
+    options: QueryOptions = {},
+  ): Promise<BindingsResult> {
+    const r = await this.query(bindings, options);
+    if (r.type !== 'bindings') {
+      if ('close' in r) await r.close();
+      throw new InvalidInputError('Expected a SELECT query');
+    }
+    return r;
+  }
+  async ask(
+    bindings?: Record<string, RDF.Term> | Bindings,
+    options: QueryOptions = {},
+  ): Promise<boolean> {
+    const r = await this.query(bindings, options);
+    if (r.type !== 'boolean') {
+      await r.close();
+      throw new InvalidInputError('Expected an ASK query');
+    }
+    return r.value;
+  }
+  async construct(
+    bindings?: Record<string, RDF.Term> | Bindings,
+    options: QueryOptions = {},
+  ): Promise<QuadsResult> {
+    const r = await this.query(bindings, options);
+    if (r.type !== 'quads') {
+      if ('close' in r) await r.close();
+      throw new InvalidInputError('Expected a CONSTRUCT or DESCRIBE query');
+    }
+    return r;
+  }
+  async cursor(
+    bindings?: Record<string, RDF.Term> | Bindings,
+    options: QueryOptions = {},
+  ): Promise<BindingsResult | QuadsResult> {
+    const r = await this.query(bindings, { ...options, execution: 'streaming' });
+    if (r.type === 'boolean')
+      throw new InvalidInputError('ASK queries cannot be opened as a streaming cursor');
+    return r;
+  }
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.handle.close();
+    this.release();
   }
   async [Symbol.asyncDispose]() {
     await this.close();
@@ -1488,6 +1678,7 @@ export class Transaction extends Queryable {
   /** requests queued in `requests` and not settled, which a write must not overtake */
   private inflight = 0;
   private timer?: ReturnType<typeof setTimeout>;
+  private longWarningTimer?: ReturnType<typeof setTimeout>;
   private results = new Set<{ close(): Promise<void> }>();
   private interrupt!: (reason: unknown) => void;
   readonly interrupted: Promise<never>;
@@ -1508,6 +1699,18 @@ export class Transaction extends Queryable {
     if (options.signal?.aborted) this.abortListener();
     if (options.timeout !== undefined)
       this.timer = setTimeout(() => this.cancel(new QueryTimeoutError()), options.timeout);
+    const warnMs = defaults.longTransactionWarningMs;
+    if (warnMs > 0) {
+      this.longWarningTimer = setTimeout(() => {
+        if (!this.ended) {
+          process.emitWarning(
+            `Sparkles write transaction has been open for more than ${warnMs} ms; a missing await or commit/rollback blocks other writers.`,
+            { code: 'SPARKLES_LONG_TRANSACTION', type: 'SparklesWarning' },
+          );
+        }
+      }, warnMs);
+      this.longWarningTimer.unref?.();
+    }
   }
   private cancel(reason: unknown) {
     for (const token of this.tokens) token.cancel();
@@ -1693,6 +1896,7 @@ export class Transaction extends Queryable {
   private end(commit: boolean) {
     this.ended = true;
     if (this.timer) clearTimeout(this.timer);
+    if (this.longWarningTimer) clearTimeout(this.longWarningTimer);
     this.options.signal?.removeEventListener('abort', this.abortListener);
     return (this.ending = Promise.allSettled([...this.results].map((result) => result.close()))
       .then(() => this.handle.end(commit))
@@ -1894,17 +2098,21 @@ export class Catalog {
             timedOut = true;
             abort();
           }, remaining);
+    const progress = makeProgress(options.onProgress);
     return this.track(
       (async () => {
         try {
           return policyResult(
-            JSON.parse(await this.handle.runPolicy(JSON.stringify(policy), wire, token)),
+            JSON.parse(
+              await this.handle.runPolicy(JSON.stringify(policy), wire, token, progress.callback),
+            ),
           );
         } catch (e) {
           if (options.signal?.aborted) throw options.signal.reason;
           if (timedOut) throw new QueryTimeoutError();
           throw nativeError(e);
         } finally {
+          progress.stop();
           this.tokens.delete(token);
           if (timer) clearTimeout(timer);
           options.signal?.removeEventListener('abort', abort);
@@ -1966,10 +2174,17 @@ export class Catalog {
             timedOut = true;
             abort();
           }, options.timeout);
+    const progress = makeProgress(options.onProgress);
     return this.track(
       (async () => {
         try {
-          const handle = await this.handle.cloneDataset(source, name, wireOptions(options), token);
+          const handle = await this.handle.cloneDataset(
+            source,
+            name,
+            wireOptions(options),
+            token,
+            progress.callback,
+          );
           if (this.closed || options.signal?.aborted || timedOut) {
             await handle.close();
             options.signal?.throwIfAborted();
@@ -1984,6 +2199,7 @@ export class Catalog {
           if (timedOut) throw new QueryTimeoutError();
           throw nativeError(e);
         } finally {
+          progress.stop();
           this.tokens.delete(token);
           if (timer) clearTimeout(timer);
           options.signal?.removeEventListener('abort', abort);
@@ -2049,6 +2265,7 @@ export class Catalog {
             timedOut = true;
             abort();
           }, options.timeout);
+    const progress = makeProgress(options.onProgress);
     try {
       const handle = await this.handle.restore(
         repository.nativeHandle(),
@@ -2056,6 +2273,7 @@ export class Catalog {
         target,
         wireOptions(options),
         cancel,
+        progress.callback,
       );
       if (this.closed || options.signal?.aborted || timedOut) {
         await handle.close();
@@ -2071,6 +2289,7 @@ export class Catalog {
       if (timedOut) throw new QueryTimeoutError();
       throw nativeError(e);
     } finally {
+      progress.stop();
       this.tokens.delete(cancel);
       if (timer) clearTimeout(timer);
       options.signal?.removeEventListener('abort', abort);

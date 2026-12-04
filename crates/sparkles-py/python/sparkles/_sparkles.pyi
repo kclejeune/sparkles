@@ -486,6 +486,154 @@ class Transaction:
 _QueryResult = Union[QuerySolutions, bool, QueryTriples]
 
 @final
+class PreparedQuery:
+    """A SPARQL query parsed once for repeated execution with different bindings."""
+
+    @property
+    def kind(self) -> str: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def variables(self) -> builtins.list[Variable]: ...
+    @property
+    def parameters(self) -> builtins.list[Variable]: ...
+    def query(
+        self,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
+        *,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+        default_graph: Iterable[NamedNode | str] | None = None,
+        named_graphs: Iterable[NamedNode | str] | None = None,
+        include_inferred: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+        max_memory_bytes: int | None = None,
+        max_rows_produced: int | None = None,
+        cancel: CancelToken | None = None,
+        at: int | str | None = None,
+        describe: _Describe | None = None,
+        aggregate_errors: _AggregateErrors | None = None,
+    ) -> _QueryResult: ...
+    def select(
+        self,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
+        *,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+        default_graph: Iterable[NamedNode | str] | None = None,
+        named_graphs: Iterable[NamedNode | str] | None = None,
+        include_inferred: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+        max_memory_bytes: int | None = None,
+        max_rows_produced: int | None = None,
+        cancel: CancelToken | None = None,
+        at: int | str | None = None,
+        describe: _Describe | None = None,
+        aggregate_errors: _AggregateErrors | None = None,
+    ) -> QuerySolutions: ...
+    def ask(
+        self,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
+        *,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+        default_graph: Iterable[NamedNode | str] | None = None,
+        named_graphs: Iterable[NamedNode | str] | None = None,
+        include_inferred: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+        max_memory_bytes: int | None = None,
+        max_rows_produced: int | None = None,
+        cancel: CancelToken | None = None,
+        at: int | str | None = None,
+        describe: _Describe | None = None,
+        aggregate_errors: _AggregateErrors | None = None,
+    ) -> bool: ...
+    def construct(
+        self,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
+        *,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+        default_graph: Iterable[NamedNode | str] | None = None,
+        named_graphs: Iterable[NamedNode | str] | None = None,
+        include_inferred: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+        max_memory_bytes: int | None = None,
+        max_rows_produced: int | None = None,
+        cancel: CancelToken | None = None,
+        at: int | str | None = None,
+        describe: _Describe | None = None,
+        aggregate_errors: _AggregateErrors | None = None,
+    ) -> QueryTriples: ...
+    def select_cursor(
+        self,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
+        *,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+        default_graph: Iterable[NamedNode | str] | None = None,
+        named_graphs: Iterable[NamedNode | str] | None = None,
+        include_inferred: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+        max_memory_bytes: int | None = None,
+        max_rows_produced: int | None = None,
+        cancel: CancelToken | None = None,
+        at: int | str | None = None,
+        describe: _Describe | None = None,
+        aggregate_errors: _AggregateErrors | None = None,
+        batch_rows: int = 4096,
+        batch_bytes: int = 1048576,
+        allow_materialization: bool = True,
+    ) -> QueryCursor: ...
+    def graph_cursor(
+        self,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
+        *,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+        default_graph: Iterable[NamedNode | str] | None = None,
+        named_graphs: Iterable[NamedNode | str] | None = None,
+        include_inferred: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+        max_memory_bytes: int | None = None,
+        max_rows_produced: int | None = None,
+        cancel: CancelToken | None = None,
+        at: int | str | None = None,
+        describe: _Describe | None = None,
+        aggregate_errors: _AggregateErrors | None = None,
+        batch_rows: int = 4096,
+        batch_bytes: int = 1048576,
+        allow_materialization: bool = True,
+    ) -> GraphCursor: ...
+    def cursor(
+        self,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
+        *,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+        default_graph: Iterable[NamedNode | str] | None = None,
+        named_graphs: Iterable[NamedNode | str] | None = None,
+        include_inferred: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+        max_memory_bytes: int | None = None,
+        max_rows_produced: int | None = None,
+        cancel: CancelToken | None = None,
+        at: int | str | None = None,
+        describe: _Describe | None = None,
+        aggregate_errors: _AggregateErrors | None = None,
+        batch_rows: int = 4096,
+        batch_bytes: int = 1048576,
+        allow_materialization: bool = True,
+    ) -> QueryCursor | GraphCursor: ...
+
+@final
 class Dataset:
     """An RDF dataset in memory (`Dataset()`) or in a database directory
     (`Dataset(path)`)."""
@@ -519,6 +667,13 @@ class Dataset:
         auto_buffer_bytes: int | None = None,
     ) -> int: ...
     def load_files(self, paths: Iterable[_Path], *, to_graph: NamedNode | str | None = None, parse_mode: str = "auto", auto_buffer_bytes: int | None = None) -> int: ...
+    def prepare(
+        self,
+        query: str,
+        *,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+    ) -> PreparedQuery: ...
     def query(
         self,
         query: str,

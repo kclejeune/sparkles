@@ -363,6 +363,7 @@ fn writes(op: &str) -> bool {
             | "branches.commitGraph"
             | "indexes.geo.features"
             | "indexes.vector.recall"
+            | "indexes.vector.projection"
             | "reasoning.diagnostics"
             | "reasoning.explain"
             | "reasoning.diff"
@@ -477,55 +478,62 @@ impl NativeDataset {
         Ok(NativeResult::query(result))
     }
     #[napi]
-    pub async fn clone_memory(
+    pub fn clone_memory<'env>(
         &self,
+        env: &'env napi::Env,
         name: String,
         options: String,
         cancel: &Cancellation,
-    ) -> napi::Result<NativeDataset> {
+        on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
+    ) -> napi::Result<PromiseRaw<'env, NativeDataset>> {
         let shared = self.get(false)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
-        let _permit = permit(shared.writers.clone(), &v, &flag).await?;
+        let (progress, guard) = crate::progress::bridge(on_progress)?;
         let opts = shared.options.clone();
-        let ds = blocking(move || {
-            let ctl = sparkles::task::Control {
-                deadline: write_options(&v, flag.clone())?.deadline,
-                ..sparkles::task::Control::with_cancel(flag)
-            };
-            let c = shared.ds.clone_to_memory_with(
-                &name,
-                &sparkles::cloning::Spec {
-                    at: v["at"].as_str().map(str::parse).transpose()?,
-                    graphs: if v["graphs"].is_null() {
-                        None
-                    } else {
-                        Some(decode(&v["graphs"])?)
+        env.spawn_future(async move {
+            let _guard = guard;
+            let _permit = permit(shared.writers.clone(), &v, &flag).await?;
+            let ds = blocking(move || {
+                let ctl = sparkles::task::Control {
+                    deadline: write_options(&v, flag.clone())?.deadline,
+                    progress,
+                    ..sparkles::task::Control::with_cancel(flag)
+                };
+                let c = shared.ds.clone_to_memory_with(
+                    &name,
+                    &sparkles::cloning::Spec {
+                        at: v["at"].as_str().map(str::parse).transpose()?,
+                        graphs: if v["graphs"].is_null() {
+                            None
+                        } else {
+                            Some(decode(&v["graphs"])?)
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-                &ctl,
-            )?;
-            let ds = sparkles::Dataset::from_store_with(
-                c.store,
-                sparkles::DatasetOptions {
-                    name: Some(name),
-                    origin: Some(c.origin),
-                    ..Default::default()
-                },
-            );
-            ds.state().set_reasoning(c.reasoning)?;
-            Ok(ds)
-        })
-        .await?;
-        Ok(NativeDataset {
-            shared: Mutex::new(Some(Arc::new(Shared {
-                ds,
-                writers: Arc::new(Semaphore::new(1)),
-                options: opts,
-            }))),
-            read_only: false,
-            handles: Default::default(),
+                    &ctl,
+                )?;
+                let ds = sparkles::Dataset::from_store_with(
+                    c.store,
+                    sparkles::DatasetOptions {
+                        name: Some(name),
+                        origin: Some(c.origin),
+                        ..Default::default()
+                    },
+                );
+                ds.state().set_reasoning(c.reasoning)?;
+                Ok(ds)
+            })
+            .await?;
+            Ok(NativeDataset {
+                shared: Mutex::new(Some(Arc::new(Shared {
+                    ds,
+                    writers: Arc::new(Semaphore::new(1)),
+                    options: opts,
+                }))),
+                read_only: false,
+                handles: Default::default(),
+            })
         })
     }
     #[napi]
@@ -556,13 +564,15 @@ impl NativeDataset {
         })
     }
     #[napi]
-    pub async fn admin(
+    pub fn admin<'env>(
         &self,
+        env: &'env napi::Env,
         op: String,
         args: String,
         options: String,
         cancel: &Cancellation,
-    ) -> napi::Result<String> {
+        on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
+    ) -> napi::Result<PromiseRaw<'env, String>> {
         if let Some(limit) = evidence_raw_limit(&op) {
             sparkles::evidence::binding::check_raw_bytes(args.as_bytes(), limit).map_err(err)?;
         }
@@ -588,39 +598,44 @@ impl NativeDataset {
         let shared = self.get(write)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
-        let _permit = if write {
-            Some(permit(shared.writers.clone(), &v, &flag).await?)
-        } else {
-            None
-        };
-        // the overview runs a number of queries, so it waits for a reader's turn like one
-        let _reader = if op == "graph.groups" {
-            Some(query_permit(&v, &flag).await?)
-        } else {
-            None
-        };
-        blocking(move || {
-            let ctl = sparkles::task::Control {
-                deadline: write_options(&v, flag.clone())?.deadline,
-                ..sparkles::task::Control::with_cancel(flag.clone())
-            };
-            ctl.check()?;
-            let result = if is_evidence {
-                run_evidence(&shared.ds, &op, &args, &ctl)?
+        let (progress, guard) = crate::progress::bridge(on_progress)?;
+        env.spawn_future(async move {
+            let _guard = guard;
+            let _permit = if write {
+                Some(permit(shared.writers.clone(), &v, &flag).await?)
             } else {
-                run_admin(&shared.ds, &op, &a, &v, flag, &ctl)?
+                None
             };
-            Ok(if op == "graphql.execute" {
-                result.to_string()
-            } else if matches!(op.as_str(), "history.prune" | "reasoning.clear") {
-                Value::String(result.to_string()).to_string()
-            } else if op.starts_with("evidence.") {
-                evidence_meta(result).to_string()
+            // the overview runs a number of queries, so it waits for a reader's turn like one
+            let _reader = if op == "graph.groups" {
+                Some(query_permit(&v, &flag).await?)
             } else {
-                meta(result, "").to_string()
+                None
+            };
+            blocking(move || {
+                let ctl = sparkles::task::Control {
+                    deadline: write_options(&v, flag.clone())?.deadline,
+                    progress,
+                    ..sparkles::task::Control::with_cancel(flag.clone())
+                };
+                ctl.check()?;
+                let result = if is_evidence {
+                    run_evidence(&shared.ds, &op, &args, &ctl)?
+                } else {
+                    run_admin(&shared.ds, &op, &a, &v, flag, &ctl)?
+                };
+                Ok(if op == "graphql.execute" {
+                    result.to_string()
+                } else if matches!(op.as_str(), "history.prune" | "reasoning.clear") {
+                    Value::String(result.to_string()).to_string()
+                } else if op.starts_with("evidence.") {
+                    evidence_meta(result).to_string()
+                } else {
+                    meta(result, "").to_string()
+                })
             })
+            .await
         })
-        .await
     }
 }
 pub(crate) static BRANCHES: LazyLock<Mutex<HashMap<usize, Weak<Shared>>>> =
@@ -1129,6 +1144,53 @@ fn run_admin(
                 ef: a["ef"].as_u64().map(|n| n as usize),
             },
         )?)?,
+        "indexes.vector.projection" => {
+            let method_str = a["method"].as_str().unwrap_or("pca");
+            let method = sparkles::vector::ProjectionMethod::parse(method_str).ok_or_else(|| {
+                EngineError::invalid(format!(
+                    "method must be \"pca\" or \"neighbours\", not {method_str:?}"
+                ))
+            })?;
+            let cfg = sparkles::vector::ProjectionConfig {
+                method,
+                sample: a["sample"].as_u64().unwrap_or(2000) as usize,
+                seed: a["seed"].as_u64().unwrap_or(0),
+                iterations: a["iterations"].as_u64().unwrap_or(150) as usize,
+            };
+            let p = ds.indexes().vector().projection(text(a, "name")?, &cfg, ctl)?;
+            let term_text = |id: u64| match p.snapshot.term(sparkles::id::Id(id)) {
+                Some(oxrdf::Term::NamedNode(n)) => n.into_string(),
+                Some(oxrdf::Term::BlankNode(b)) => format!("_:{}", b.as_str()),
+                Some(t) => t.to_string(),
+                None => String::new(),
+            };
+            let points: Vec<Value> = (0..p.len())
+                .map(|i| {
+                    let mut o = json!({
+                        "entity": term_text(p.subjects[i]),
+                        "x": p.xy[i][0],
+                        "y": p.xy[i][1],
+                    });
+                    if p.classes[i] != sparkles::vector::projection::NO_CLASS {
+                        o["class"] = p.classes[i].into();
+                    }
+                    o
+                })
+                .collect();
+            json!({
+                "index": p.index,
+                "method": p.method.name(),
+                "commit": p.commit(),
+                "vectors": p.vectors,
+                "dimension": p.dimension,
+                "bounds": p.bounds,
+                "explained": p.explained,
+                "classes": p.class_ids.iter().zip(&p.class_counts)
+                    .map(|(c, n)| json!({ "iri": term_text(*c), "count": n }))
+                    .collect::<Vec<_>>(),
+                "points": points,
+            })
+        }
         "indexes.vector.reembed" => {
             ds.indexes().vector().reembed(text(a, "name")?)?;
             Value::Null

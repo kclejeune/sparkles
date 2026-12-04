@@ -269,6 +269,7 @@ internal class QueryIterSparkles(
         }
         val signal = cancelSignal
         if (signal != null) CancelWatcher.watch(q, signal)
+        val startedNs = System.nanoTime()
         val e = try {
             SparklesJni.execute(q, FIRST_ROWS, auto = streaming == null)
         } catch (e: FfiException.Engine) {
@@ -276,12 +277,15 @@ internal class QueryIterSparkles(
                 fallBack(e.detail)
                 return
             }
+            dsg.handle.queryFailures.incrementAndGet()
             release()
             throw mapError(e)
         } catch (e: InternalException) {
+            dsg.handle.queryFailures.incrementAndGet()
             release()
             throw SparklesInternalException("Internal", e.message ?: "a failure in the native library")
         } finally {
+            dsg.handle.queryTimeNanos.addAndGet(System.nanoTime() - startedNs)
             CancelWatcher.unwatch(q)
         }
         vars = e.variables.map { Var.alloc(it) }.toTypedArray()

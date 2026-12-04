@@ -1661,6 +1661,16 @@ impl PyDataset {
     fn branches(slf: Py<Self>) -> crate::branches::PyBranches {
         crate::branches::PyBranches { owner: slf }
     }
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None))]
+    fn prepare(
+        slf: Py<Self>,
+        py: Python<'_>,
+        query: String,
+        base_iri: Option<String>,
+        prefixes: Option<BTreeMap<String, String>>,
+    ) -> PyResult<crate::prepared::PyPreparedQuery> {
+        crate::prepared::PyPreparedQuery::new(py, slf, query, base_iri, prefixes)
+    }
     fn branch(&self, py: Python<'_>, name: &str) -> PyResult<Py<Self>> {
         let ds = self.ds(py)?;
         let ds = py.detach(|| ds.branch(name)).py(py)?;

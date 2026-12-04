@@ -74,10 +74,13 @@ internal class Handle(val key: String?, val ffi: FfiDataset, val options: Sparkl
     val prefixes: ConcurrentHashMap<String, String> by lazy { ConcurrentHashMap(ffi { ffi.prefixes() }) }
 
     val nativeQueries = AtomicLong()
+    val preparedQueries = AtomicLong()
     val fallbackQueries = AtomicLong()
     val smallQueries = AtomicLong()
     val nativeUpdates = AtomicLong()
     val fallbackUpdates = AtomicLong()
+    val queryFailures = AtomicLong()
+    val queryTimeNanos = AtomicLong()
 
     fun checkOpen() {
         if (closed) throw SparklesInvalidException("Closed", "the dataset is closed")

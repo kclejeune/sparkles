@@ -295,11 +295,13 @@ impl NativeDataset {
         env: &'env Env,
         options: String,
         cancel: &Cancellation,
+        on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
     ) -> napi::Result<PromiseRaw<'env, NativeUpload>> {
         let shared = self.get(true)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
         let resources = cancel.resources.clone();
+        let (progress, guard) = crate::progress::bridge(on_progress)?;
         env.spawn_future(async move {
             let permit = permit(shared.writers.clone(), &v, &flag).await?;
             let (sender, receiver) = mpsc::channel(8);
@@ -309,9 +311,11 @@ impl NativeDataset {
                 .name("sparkles-node-load".into())
                 .spawn(move || {
                     let _permit = permit;
+                    let _guard = guard;
                     let result = (|| {
                         let opts = write_options(&v, workerflag.clone())?;
                         let syntax = syntax(&v)?;
+                        progress.report(0.0, "starting load");
                         let reader = Chunks {
                             rx: receiver,
                             bytes: std::io::Cursor::new(Vec::new()),
@@ -325,11 +329,13 @@ impl NativeDataset {
                             .map(oxrdf::NamedNode::new)
                             .transpose()
                             .map_err(|e| EngineError::invalid(e.to_string()))?;
+                        let p = progress.clone();
                         let (inserted, r) =
                             shared
                                 .ds
                                 .transaction_receipt_with(opts.clone(), move |tx| {
                                     let mut inserted = 0u64;
+                                    let mut seen = 0u64;
                                     read_quads(
                                         syntax,
                                         reader,
@@ -343,11 +349,24 @@ impl NativeDataset {
                                                 q.graph_name = g.clone().into();
                                             }
                                             inserted += tx.insert(q.as_ref())? as u64;
+                                            seen += 1;
+                                            if seen.is_multiple_of(4096) {
+                                                // Monotonic bounded asymptote during unbounded stream reads
+                                                let f = 0.9
+                                                    * (1.0
+                                                        - 1.0 / (1.0 + (seen as f32) / 50_000.0));
+                                                p.report(
+                                                    f.max(0.05),
+                                                    &format!("loaded {seen} quads"),
+                                                );
+                                            }
                                             Ok(())
                                         },
                                     )?;
+                                    p.report(0.95, "committing");
                                     Ok(inserted)
                                 })?;
+                        progress.report(1.0, "loaded");
                         Ok(json!({
                             "inserted": inserted.to_string(),
                             "receipt": receipt(&r),
@@ -374,43 +393,56 @@ impl NativeDataset {
         })
     }
     #[napi]
-    pub async fn load_paths(
+    pub fn load_paths<'env>(
         &self,
+        env: &'env Env,
         paths: Vec<String>,
         options: String,
         cancel: &Cancellation,
-    ) -> napi::Result<String> {
+        on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
+    ) -> napi::Result<PromiseRaw<'env, String>> {
         let shared = self.get(true)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
-        let _permit = permit(shared.writers.clone(), &v, &flag).await?;
-        blocking(move || {
-            let graph = v["toGraph"]
-                .as_str()
-                .map(oxrdf::NamedNode::new)
-                .transpose()
-                .map_err(|e| EngineError::invalid(e.to_string()))?;
-            let mut sources = Vec::new();
-            for path in paths {
-                let mut source = sparkles::io::Source::from_path(Path::new(&path), graph.clone())?;
-                if v["format"].is_string() {
-                    source.format = syntax(&v)?
+        let (progress, guard) = crate::progress::bridge(on_progress)?;
+        env.spawn_future(async move {
+            let _guard = guard;
+            let _permit = permit(shared.writers.clone(), &v, &flag).await?;
+            blocking(move || {
+                let opts = write_options(&v, flag)?;
+                opts.check()?;
+                progress.report(0.0, "preparing load");
+                let graph = v["toGraph"]
+                    .as_str()
+                    .map(oxrdf::NamedNode::new)
+                    .transpose()
+                    .map_err(|e| EngineError::invalid(e.to_string()))?;
+                let mut sources = Vec::new();
+                for path in paths {
+                    opts.check()?;
+                    let mut source =
+                        sparkles::io::Source::from_path(Path::new(&path), graph.clone())?;
+                    if v["format"].is_string() {
+                        source.format = syntax(&v)?
+                    }
+                    source.lenient = v["lenient"].as_bool().unwrap_or(false);
+                    sources.push(source)
                 }
-                source.lenient = v["lenient"].as_bool().unwrap_or(false);
-                sources.push(source)
-            }
-            let r = shared.ds.store().load_with(
-                &sources,
-                sparkles::commit::CommitKind::Load,
-                &write_options(&v, flag)?,
-            )?;
-            Ok(json!({
-                "inserted": r.commit.inserted.to_string(),
-                "receipt": receipt(&r),
+                progress.report(0.1, &format!("loading {} file(s)", sources.len()));
+                let r = shared.ds.store().load_with(
+                    &sources,
+                    sparkles::commit::CommitKind::Load,
+                    &opts,
+                )?;
+                progress.report(1.0, "loaded");
+                Ok(json!({
+                    "inserted": r.commit.inserted.to_string(),
+                    "receipt": receipt(&r),
+                })
+                .to_string())
             })
-            .to_string())
+            .await
         })
-        .await
     }
     #[napi]
     pub fn dump_stream(
