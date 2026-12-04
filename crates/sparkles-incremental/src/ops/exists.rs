@@ -142,7 +142,9 @@ impl Clone for ProjectionIndex {
                 PostingList::Many(v) => v.capacity(),
             })
             .sum();
-        let postings_cap = postings.capacity();
+        // Hashbrown's `Clone` preserves the underlying bucket allocation and tombstones,
+        // so preserve the physical capacity high-water mark when sizing future resizes.
+        let postings_cap = self.postings_cap.max(postings.capacity());
         ProjectionIndex {
             cols: self.cols,
             arity: self.arity,
@@ -343,6 +345,82 @@ impl ProjectionIndex {
 
     fn pop_position(&mut self) {
         self.positions.pop();
+    }
+
+    /// Returns true if inserting `row` during rollback could trigger either a tombstoned
+    /// `postings` table resize or a `PostingList::Many` vector doubling (with transient
+    /// old+new overlap). In either case, [`Self::rebuild_in_place`] restores the exact
+    /// pre-pass index without exceeding the pre-pass allocation footprint.
+    fn needs_rebuild_for_rollback(&self, row: &[Id]) -> bool {
+        let (key, _) = self.key_and_mask(row);
+        match self.postings.get(&key) {
+            None => self.postings.len() >= self.postings.capacity() && !self.postings.is_empty(),
+            Some(PostingList::One(_)) => false,
+            Some(PostingList::Many(v)) => v.len() >= v.capacity(),
+        }
+    }
+
+    /// Clear tombstones in-place (preserving `postings`'s backing table allocation with
+    /// zero table reallocation) and rebuild exact-sized posting entries from `entries`.
+    ///
+    /// Pass 1 counts occurrences per key using `PostingList::One(count)` (zero `Vec`
+    /// allocations), the middle pass allocates each `PostingList::Many` with its exact
+    /// final capacity (`<=` its pre-pass capacity, with no doubling overlap), and Pass 2
+    /// populates ids and positions into the already-sized buffers.
+    fn rebuild_in_place(&mut self, entries: &[RowEntry]) {
+        debug_assert!(!self.postings.is_empty());
+        self.postings.clear();
+        self.posting_cap_total = 0;
+        self.positions.clear();
+        self.mask_counts = [0; 16];
+        self.present_masks = 0;
+
+        for entry in entries {
+            let (key, _) = self.key_and_mask(&entry.row);
+            match self.postings.get_mut(&key) {
+                Some(PostingList::One(count)) => *count += 1,
+                None => {
+                    self.postings.insert(key, PostingList::One(1));
+                }
+                Some(PostingList::Many(_)) => unreachable!(),
+            }
+        }
+        self.postings_cap = self.postings_cap.max(self.postings.capacity());
+
+        for list in self.postings.values_mut() {
+            match *list {
+                PostingList::One(1) => {}
+                PostingList::One(count) => {
+                    let v = Vec::with_capacity(count as usize);
+                    self.posting_cap_total += v.capacity();
+                    *list = PostingList::Many(v);
+                }
+                PostingList::Many(_) => unreachable!(),
+            }
+        }
+
+        for (id, entry) in entries.iter().enumerate() {
+            let (key, mask) = self.key_and_mask(&entry.row);
+            let slot = self
+                .postings
+                .get_mut(&key)
+                .expect("counted key missing during rebuild");
+            let pos = match slot {
+                PostingList::One(only) => {
+                    *only = id as u32;
+                    0u32
+                }
+                PostingList::Many(v) => {
+                    let idx = v.len() as u32;
+                    debug_assert!(v.len() < v.capacity());
+                    v.push(id as u32);
+                    idx
+                }
+            };
+            self.positions.push(pos);
+            self.mask_counts[mask as usize] += 1;
+            self.present_masks |= 1u16 << mask;
+        }
     }
 }
 
@@ -874,11 +952,30 @@ impl ApplyOutput {
         }
     }
 
-    fn push(&mut self, p: &Pass, width: usize, row: &[Id], weight: i64) -> Result<()> {
+    fn push(&mut self, width: usize, row: &[Id], weight: i64) -> Result<()> {
+        let row_sz = (width as u64).saturating_mul(8);
         match self {
             ApplyOutput::Plain { rows, lease } => {
-                p.preadmit_changes_push(rows, width, lease)?;
+                let slot = std::mem::size_of::<(Row, i64)>();
+                let old_cap = rows.capacity();
+                let next_cap = vec_grown(old_cap, rows.len(), 1, slot);
+                let vec_peak = if next_cap > old_cap {
+                    (old_cap.saturating_add(next_cap) as u64).saturating_mul(slot as u64)
+                } else {
+                    (old_cap as u64).saturating_mul(slot as u64)
+                };
+                let next_payload = (rows.len() as u64 + 1).saturating_mul(row_sz);
+                let peak = vec_peak.saturating_add(next_payload);
+                if peak > lease.bytes() {
+                    lease.try_set(peak)?;
+                }
                 rows.push((row.into(), weight));
+                let settled = (rows.capacity() as u64)
+                    .saturating_mul(slot as u64)
+                    .saturating_add(next_payload);
+                if settled < lease.bytes() {
+                    lease.release(lease.bytes() - settled);
+                }
             }
             ApplyOutput::Annotated {
                 rows,
@@ -886,11 +983,34 @@ impl ApplyOutput {
                 lease,
                 mode,
             } => {
+                let slot = std::mem::size_of::<(Row, i64, Ann)>();
+                let old_cap = rows.capacity();
+                let next_cap = vec_grown(old_cap, rows.len(), 1, slot);
+                let vec_peak = if next_cap > old_cap {
+                    (old_cap.saturating_add(next_cap) as u64).saturating_mul(slot as u64)
+                } else {
+                    (old_cap as u64).saturating_mul(slot as u64)
+                };
                 let ann_est = unknown_ann_bytes(*mode);
-                p.preadmit_achanges_push(rows, width, ann_bytes, ann_est, lease)?;
+                let next_payload = (rows.len() as u64 + 1).saturating_mul(row_sz);
+                let next_ann = ann_bytes.saturating_add(ann_est);
+                let peak = vec_peak
+                    .saturating_add(next_payload)
+                    .saturating_add(next_ann);
+                if peak > lease.bytes() {
+                    lease.try_set(peak)?;
+                }
                 let ann = Ann::unknown(*mode, weight);
                 debug_assert_eq!(ann.bytes(), ann_est);
                 rows.push((row.into(), weight, ann));
+                *ann_bytes = next_ann;
+                let settled = (rows.capacity() as u64)
+                    .saturating_mul(slot as u64)
+                    .saturating_add(next_payload)
+                    .saturating_add(next_ann);
+                if settled < lease.bytes() {
+                    lease.release(lease.bytes() - settled);
+                }
             }
         }
         Ok(())
@@ -934,7 +1054,9 @@ pub struct ExistsOp {
 impl Clone for ExistsOp {
     fn clone(&self) -> Self {
         let row_index = self.row_index.clone();
-        let row_index_cap = row_index.capacity();
+        // Hashbrown's `Clone` preserves the underlying bucket allocation and tombstones,
+        // so preserve the physical capacity high-water mark when sizing future resizes.
+        let row_index_cap = self.row_index_cap.max(row_index.capacity());
         ExistsOp {
             inner: self.inner.clone(),
             expr: self.expr.clone(),
@@ -1190,29 +1312,23 @@ impl ExistsOp {
     fn rollback_phase2(
         &mut self,
         dl: &[(Row, i64)],
+        applied_deletes: &[(usize, bool)],
         applied_inserts: &[(usize, bool)],
         applied_surviving: &[(usize, bool, bool)],
         output: &ApplyOutput,
         applied_case_a: usize,
-        marked_deletes: &[(usize, bool)],
         p: &mut Pass,
         tracked: &mut u64,
         base: u64,
     ) {
-        // 1. Restore soft-deleted weights in place (zero allocation).
-        for &(dl_idx, _) in marked_deletes {
-            let (r, dw) = &dl[dl_idx];
-            let id = self.find_row(r).expect("marked delete row missing");
-            self.entries[id as usize].weight = -*dw;
-        }
-        // 2. Undo case-A held flips in place (zero allocation).
+        // 1. Undo case-A held flips in place (zero allocation).
         for ca_idx in 0..applied_case_a {
             let id = self
                 .find_row(output.case_a_row(ca_idx))
                 .expect("case-A row missing");
             self.entries[id as usize].held = !self.entries[id as usize].held;
         }
-        // 3. Undo surviving dl weight/held updates in place (zero allocation).
+        // 2. Undo surviving dl weight/held updates in place (zero allocation).
         for &(dl_idx, old_held, _) in applied_surviving {
             let (r, dw) = &dl[dl_idx];
             let id = self.find_row(r).expect("surviving dl row missing");
@@ -1220,9 +1336,52 @@ impl ExistsOp {
             entry.weight -= *dw;
             entry.held = old_held;
         }
-        // 4. Remove newly inserted rows in reverse order (zero allocation).
+        // 3. Remove newly inserted rows in reverse order (zero allocation).
         for &(dl_idx, _) in applied_inserts.iter().rev() {
             self.remove_row(&dl[dl_idx].0);
+        }
+        // 4. Restore physically deleted rows without exceeding admitted `tracked` bytes.
+        //    `entries` already has capacity for all pre-pass rows, row payloads and any
+        //    downgraded posting capacity were kept reserved in `freed_for_undo`, and any
+        //    tombstoned hash table or `Many` growth is cleared/rebuilt in-place.
+        if !applied_deletes.is_empty() {
+            let start_id = self.entries.len();
+            for &(dl_idx, old_held) in applied_deletes {
+                let (r, dw) = &dl[dl_idx];
+                self.entries.push(RowEntry {
+                    row: r.clone(),
+                    weight: -*dw,
+                    held: old_held,
+                });
+            }
+            for id in start_id..self.entries.len() {
+                if self.row_index.len() >= self.row_index.capacity() && !self.row_index.is_empty() {
+                    self.row_index.clear();
+                    let entries = &self.entries;
+                    for prev_id in 0..id {
+                        let prev_h = hash_row(&entries[prev_id].row);
+                        self.row_index
+                            .insert_unique(prev_h, prev_id as u32, |&other| {
+                                hash_row(&entries[other as usize].row)
+                            });
+                    }
+                }
+                let entries = &self.entries;
+                let h = hash_row(&entries[id].row);
+                self.row_index.insert_unique(h, id as u32, |&other| {
+                    hash_row(&entries[other as usize].row)
+                });
+                self.row_index_cap = self.row_index_cap.max(self.row_index.capacity());
+            }
+            for proj in &mut self.projections {
+                for id in start_id..self.entries.len() {
+                    if proj.needs_rebuild_for_rollback(&self.entries[id].row) {
+                        proj.rebuild_in_place(&self.entries);
+                        break;
+                    }
+                    proj.insert(&self.entries[id].row, id as u32);
+                }
+            }
         }
         debug_assert!(
             self.bytes() <= *tracked,
@@ -1538,7 +1697,7 @@ impl ExistsOp {
                         let entry = &self.entries[id as usize];
                         if entry.held != nh {
                             let delta_w = if nh { entry.weight } else { -entry.weight };
-                            output.push(p, width, &entry.row, delta_w)?;
+                            output.push(width, &entry.row, delta_w)?;
                             case_a_count += 1;
                         }
                     }
@@ -1573,7 +1732,7 @@ impl ExistsOp {
                     let before = if oh { ow } else { 0 };
                     let after = if nh { nw } else { 0 };
                     if after != before {
-                        output.push(p, width, r, after - before)?;
+                        output.push(width, r, after - before)?;
                     }
                     if nw == 0 {
                         deleted_undo.push((dl_idx, oh))?;
@@ -1586,29 +1745,55 @@ impl ExistsOp {
                     debug_assert_eq!(ins_dl_idx, dl_idx);
                     ins_pos += 1;
                     if nh {
-                        output.push(p, width, r, *dw)?;
+                        output.push(width, r, *dw)?;
                     }
                 }
             }
         }
         drop(affected_in_dl);
 
-        // Phase 2: mutate live state with exact pre-admission and allocation-free rollback.
-        // Insertions run before physical deletions so deletion-freed memory is never spent
-        // before commit and rollback never needs to allocate or re-insert deleted rows.
+        // Phase 2: mutate live state with exact pre-admission, cooperative cancellation
+        // on every loop, and budget-preserving rollback. Physical deletions run first so
+        // same-delta replacements reuse vacated hash-table slots, while `freed_for_undo`
+        // keeps deletion-freed bytes reserved until commit so rollback never exceeds
+        // admitted credit even when a surviving structure grows before a later failure.
         let base = self.bytes();
         let mut tracked = base;
+        let mut freed_for_undo = 0u64;
 
-        // Phase 2a: insertions (polled on every row; every growth pre-admitted).
+        // Phase 2a: physical deletions (polled on every row; zero allocation).
+        for (del_idx, &(dl_idx, _)) in deleted_undo.inner.iter().enumerate() {
+            if let Err(e) = p.tick() {
+                self.rollback_phase2(
+                    &dl.value,
+                    &deleted_undo.inner[..del_idx],
+                    &[],
+                    &[],
+                    &output,
+                    0,
+                    p,
+                    &mut tracked,
+                    base,
+                );
+                return Err(e);
+            }
+            let bytes_before = self.bytes();
+            self.remove_row(&dl.value[dl_idx].0);
+            freed_for_undo =
+                freed_for_undo.saturating_add(bytes_before.saturating_sub(self.bytes()));
+        }
+
+        // Phase 2b: insertions (polled on every row; reuses vacated slots while keeping
+        // `freed_for_undo` reserved until commit).
         for (idx, &(dl_idx, nh)) in insert_answers.inner.iter().enumerate() {
             if let Err(e) = p.tick() {
                 self.rollback_phase2(
                     &dl.value,
+                    &deleted_undo.inner,
                     &insert_answers.inner[..idx],
                     &[],
                     &output,
                     0,
-                    &[],
                     p,
                     &mut tracked,
                     base,
@@ -1618,11 +1803,11 @@ impl ExistsOp {
             if self.entries.len() >= u32::MAX as usize {
                 self.rollback_phase2(
                     &dl.value,
+                    &deleted_undo.inner,
                     &insert_answers.inner[..idx],
                     &[],
                     &output,
                     0,
-                    &[],
                     p,
                     &mut tracked,
                     base,
@@ -1634,17 +1819,17 @@ impl ExistsOp {
                 }));
             }
             let (r, dw) = &dl.value[dl_idx];
-            let peak = self.bytes_for_insert(r);
+            let peak = self.bytes_for_insert(r).saturating_add(freed_for_undo);
             if peak > tracked
                 && let Err(e) = p.sync_op_state(&mut tracked, peak)
             {
                 self.rollback_phase2(
                     &dl.value,
+                    &deleted_undo.inner,
                     &insert_answers.inner[..idx],
                     &[],
                     &output,
                     0,
-                    &[],
                     p,
                     &mut tracked,
                     base,
@@ -1652,22 +1837,22 @@ impl ExistsOp {
                 return Err(e);
             }
             self.insert_row(r.clone(), *dw, nh);
-            let settled = self.bytes().max(base);
+            let settled = self.bytes().saturating_add(freed_for_undo).max(base);
             if settled < tracked {
                 let _ = p.sync_op_state(&mut tracked, settled);
             }
         }
 
-        // Phase 2b: in-place updates on surviving pre-existing rows (zero allocation).
+        // Phase 2c: in-place updates on surviving pre-existing rows (zero allocation).
         for (surv_idx, &(dl_idx, _old_held, nh)) in surviving_dl.inner.iter().enumerate() {
             if let Err(e) = p.tick() {
                 self.rollback_phase2(
                     &dl.value,
+                    &deleted_undo.inner,
                     &insert_answers.inner,
                     &surviving_dl.inner[..surv_idx],
                     &output,
                     0,
-                    &[],
                     p,
                     &mut tracked,
                     base,
@@ -1684,11 +1869,11 @@ impl ExistsOp {
             if let Err(e) = p.tick() {
                 self.rollback_phase2(
                     &dl.value,
+                    &deleted_undo.inner,
                     &insert_answers.inner,
                     &surviving_dl.inner,
                     &output,
                     ca_idx,
-                    &[],
                     p,
                     &mut tracked,
                     base,
@@ -1701,33 +1886,7 @@ impl ExistsOp {
             self.entries[id as usize].held = !self.entries[id as usize].held;
         }
 
-        // Phase 2c: mark deletions with cancellation polling before the commit point.
-        for (del_idx, &(dl_idx, _)) in deleted_undo.inner.iter().enumerate() {
-            if let Err(e) = p.tick() {
-                self.rollback_phase2(
-                    &dl.value,
-                    &insert_answers.inner,
-                    &surviving_dl.inner,
-                    &output,
-                    case_a_count,
-                    &deleted_undo.inner[..del_idx],
-                    p,
-                    &mut tracked,
-                    base,
-                );
-                return Err(e);
-            }
-            let id = self
-                .find_row(&dl.value[dl_idx].0)
-                .expect("deleted dl row missing");
-            self.entries[id as usize].weight = 0;
-        }
-
-        // Phase 2d: commit point — physically remove marked deletions (infallible, zero alloc).
-        for &(dl_idx, _) in &deleted_undo.inner {
-            self.remove_row(&dl.value[dl_idx].0);
-        }
-
+        // Commit point: release `freed_for_undo` and collapse completely empty state.
         if self.entries.is_empty() {
             self.clear_state();
         }
@@ -1747,10 +1906,8 @@ impl ExistsOp {
         p: &mut Pass,
         width: usize,
         raw: AChanges,
-        raw_lease: ScratchLease,
+        mut raw_lease: ScratchLease,
     ) -> Result<Guarded<Changes>> {
-        // Keep `raw_lease` alive until `raw` (and its iterator) drops on every exit path.
-        let _raw_lease = raw_lease;
         let row_sz = (width as u64).saturating_mul(8);
         let slot_sz = std::mem::size_of::<(Row, i64)>() as u64;
         if raw.len() <= 1 {
@@ -1760,15 +1917,31 @@ impl ExistsOp {
                 (w != 0).then_some((r, w))
             });
             drop(iter);
-            drop(_raw_lease);
             let Some((r, w)) = item else {
+                drop(raw_lease);
                 return Ok(Guarded::new(Changes::new(), p.scratch_lease()));
             };
+            // Transfer the surviving row's payload credit into `lease` before dropping
+            // `raw_lease` so `r` is never live while uncharged.
             let mut lease = p.scratch_lease();
-            lease.try_set(slot_sz.saturating_add(row_sz))?;
+            let carry = row_sz.min(raw_lease.bytes());
+            if carry > 0 {
+                raw_lease.transfer_to(&mut lease, carry);
+            }
+            drop(raw_lease);
+            let need = slot_sz.saturating_add(row_sz);
+            if need > lease.bytes()
+                && let Err(e) = lease.try_set(need)
+            {
+                drop(r);
+                return Err(e);
+            }
             let out = vec![(r, w)];
             return Ok(Guarded::new(out, lease));
         }
+
+        // Keep `raw_lease` alive until `raw` finishes draining on every exit path.
+        let _raw_lease = raw_lease;
 
         let mut weights: Guarded<FxHbMap<Row, i64>> =
             Guarded::new(FxHbMap::default(), p.scratch_lease());
