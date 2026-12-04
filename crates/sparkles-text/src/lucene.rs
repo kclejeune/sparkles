@@ -1008,6 +1008,10 @@ impl Builder<'_> {
                 lo_incl,
                 hi_incl,
             } => {
+                if lo.is_none() && hi.is_none() {
+                    self.mark(|m| m.all = true);
+                    return Ok(Some(Box::new(AllQuery)));
+                }
                 let bound = |b: &Option<String>, incl: bool| match b {
                     None => Bound::Unbounded,
                     Some(b) if incl => {
@@ -1315,6 +1319,7 @@ impl MultiFieldBuilder<'_> {
             }
             Ast::Phrase { text, slop, prefix } => {
                 let mut single_term_specs = Vec::new();
+                let mut phrase_specs = Vec::new();
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];
@@ -1356,21 +1361,30 @@ impl MultiFieldBuilder<'_> {
                                 })?);
                             parts.push(f.boost_query(q));
                         }
-                        (_, true) => {
-                            parts.push(
-                                f.boost_query(Box::new(PhrasePrefixQuery::new_with_offset(terms))),
-                            );
-                        }
-                        (_, false) if *slop == 0 => {
-                            parts
-                                .push(f.boost_query(Box::new(PhraseQuery::new_with_offset(terms))));
-                        }
-                        (_, false) => {
-                            parts.push(f.boost_query(Box::new(
-                                super::sloppy::SloppyPhraseQuery::new(terms, *slop)?,
-                            )));
+                        (_, _) => {
+                            phrase_specs.push(super::bm25f::Bm25fPhraseFieldSpec {
+                                field: f.field,
+                                terms,
+                                weight: f.boost,
+                                b: f.b,
+                            });
                         }
                     }
+                }
+                if !phrase_specs.is_empty() {
+                    let mode = if *prefix {
+                        super::bm25f::Bm25fPhraseMode::Prefix
+                    } else if *slop == 0 {
+                        super::bm25f::Bm25fPhraseMode::Exact
+                    } else {
+                        super::bm25f::Bm25fPhraseMode::Sloppy(*slop)
+                    };
+                    parts.push(Box::new(super::bm25f::Bm25fPhraseQuery::new(
+                        phrase_specs,
+                        mode,
+                        self.k1,
+                        self.doc_count_term.clone(),
+                    )?));
                 }
                 if !single_term_specs.is_empty() {
                     parts.push(Box::new(super::bm25f::Bm25fTermQuery::new(
@@ -1469,6 +1483,11 @@ impl MultiFieldBuilder<'_> {
                 lo_incl,
                 hi_incl,
             } => {
+                // Tantivy's `RangeQuery` panics when both bounds are unbounded; lower
+                // fully open `[* TO *]` / `{* TO *}` to field/entity existence (`Ast::All`).
+                if lo.is_none() && hi.is_none() {
+                    return self.build(&Ast::All);
+                }
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];

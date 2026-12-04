@@ -4,16 +4,21 @@
 //! Each entity is identified by `(subject, graph)` ([`EntityId`]) and indexed as a single
 //! Tantivy document with one analyzed text field per configured [`EntityFieldConfig`].
 //! Each field maintains its own analyzer, token stream, field length (`fieldnorms`), and
-//! BM25F weight/normalization parameters.
+//! BM25F weight/normalization parameters. Lossless original field values are stored in an
+//! internal binary payload (`_raw_fields`) so incremental single-field removals match
+//! exact original literals even when indexed text was truncated to `max_text_bytes` or
+//! contains empty strings.
 //!
-//! ## On-disk format versioning
+//! ## On-disk format versioning & legacy compatibility
 //!
 //! Multi-field entity indexes write format version [`ENTITY_FORMAT_VERSION`] (`3`) to a
-//! checksummed binary manifest (`entity.meta`) alongside the Tantivy directory and record
-//! the format version in the Tantivy commit payload. Readers also open legacy single-field
-//! indexes (format versions `1` and `2`, matching F03's single-field schemas) in
-//! read-only compatibility mode, and refuse any unknown format version with
-//! [`EntityError::UnsupportedFormatVersion`].
+//! checksummed binary manifest (`entity.meta`, including pinned dictionary fingerprints)
+//! alongside the Tantivy directory and record `{"format":3,...}` in the Tantivy commit
+//! payload. Readers also open legacy single-field indexes (format versions `1` and `2`,
+//! matching F03's per-quad schemas and Sparkles vocabulary term-key encodings) in
+//! read-only compatibility mode, and refuse any unknown, out-of-range, or malformed
+//! format version cleanly. Note that legacy v1/v2 indexes have quad/literal granularity
+//! (one document per matching literal rather than one merged document per entity).
 
 use crate::Analyzer;
 use serde::{Deserialize, Serialize};
@@ -40,13 +45,19 @@ pub const DEFAULT_MAX_TEXT_BYTES: usize = 262_144;
 pub const DEFAULT_BM25F_K1: f32 = 1.2;
 /// Default BM25F length normalization parameter `b`.
 pub const DEFAULT_BM25F_B: f32 = 0.75;
+/// Maximum accepted field boost weight (guards against numerical overflow).
+pub const MAX_FIELD_BOOST: f32 = 1.0e6;
+/// Maximum accepted BM25F `k1` saturation parameter.
+pub const MAX_BM25F_K1: f32 = 1.0e6;
 /// Default Tantivy writer arena budget (32 MiB, matching F03 §4.5).
 pub const DEFAULT_WRITER_HEAP_BYTES: usize = 32 * 1024 * 1024;
 /// Minimum Tantivy writer arena budget accepted by Tantivy's indexer.
 pub const MIN_WRITER_HEAP_BYTES: usize = 15_000_000;
 /// Default byte budget for uncommitted staged entity mutations.
 pub const DEFAULT_MAX_STAGING_BYTES: usize = 16 * 1024 * 1024;
-/// Default hit cap for searches without an explicit `limit`.
+/// Default cap on uncommitted delete operations queued in the Tantivy writer.
+pub const DEFAULT_MAX_PENDING_DELETES: usize = 16_384;
+/// Default hit cap for searches without an explicit `limit` (or with `limit > max_hits`).
 pub const DEFAULT_MAX_HITS: usize = 1_000_000;
 /// Manifest filename stored inside a persistent entity index directory.
 pub const META_FILE_NAME: &str = "entity.meta";
@@ -64,6 +75,12 @@ const RESERVED_FIELD_NAMES: &[&str] = &[
     "_s",
     "_g",
     "_present",
+    "_raw_fields",
+    // Lucene boolean/range keywords cannot be lexed as unescaped field names before `:`
+    "AND",
+    "OR",
+    "NOT",
+    "TO",
 ];
 
 /// Errors returned by multi-field entity configuration, indexing, persistence, and search.
@@ -71,7 +88,10 @@ const RESERVED_FIELD_NAMES: &[&str] = &[
 pub enum EntityError {
     #[error("invalid entity index configuration: {0}")]
     InvalidConfig(String),
-    #[error("unknown entity field '{field}' (configured: {})", configured.join(", "))]
+    #[error(
+        "unknown entity field '{field}' (configured: {})",
+        configured.join(", ")
+    )]
     UnknownField {
         field: String,
         configured: Vec<String>,
@@ -80,14 +100,22 @@ pub enum EntityError {
     QueryParse(String),
     #[error("unsupported entity index format version {found} (supported versions: {supported:?})")]
     UnsupportedFormatVersion {
-        found: u32,
+        found: u64,
         supported: &'static [u32],
     },
     #[error("corrupt entity index metadata: {0}")]
     CorruptMetadata(String),
     #[error(
-        "entity staging memory budget exceeded ({used_bytes} bytes > limit {limit_bytes} bytes)"
+        "installed dictionary for analyzer '{analyzer}' changed (recorded {recorded}, installed {installed}); rebuild required"
     )]
+    DictionaryChanged {
+        analyzer: String,
+        recorded: String,
+        installed: String,
+    },
+    #[error("invalid pending write state: {0}")]
+    InvalidState(String),
+    #[error("entity memory budget exceeded ({used_bytes} > limit {limit_bytes})")]
     MemoryBudgetExceeded {
         used_bytes: usize,
         limit_bytes: usize,
@@ -111,7 +139,7 @@ pub type Result<T> = std::result::Result<T, EntityError>;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bm25fParams {
-    /// Term-frequency saturation parameter `k1 >= 0.0` (default `1.2`).
+    /// Term-frequency saturation parameter `0.0 <= k1 <= MAX_BM25F_K1` (default `1.2`).
     #[serde(default = "default_k1")]
     pub k1: f32,
     /// Default field length normalization parameter `b` in `0.0..=1.0` (default `0.75`).
@@ -146,9 +174,9 @@ impl Default for Bm25fParams {
 
 impl Bm25fParams {
     pub fn validate(&self) -> Result<()> {
-        if !self.k1.is_finite() || self.k1 < 0.0 {
+        if !self.k1.is_finite() || self.k1 < 0.0 || self.k1 > MAX_BM25F_K1 {
             return Err(EntityError::InvalidConfig(format!(
-                "bm25f.k1 must be finite and >= 0.0, got {}",
+                "bm25f.k1 must be finite and in 0.0..={MAX_BM25F_K1}, got {}",
                 self.k1
             )));
         }
@@ -174,7 +202,7 @@ pub struct EntityFieldConfig {
     /// Analyzer for this field (`None` uses the standard Sparkles analyzer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyzer: Option<Analyzer>,
-    /// BM25F field boost weight `w_f > 0.0` (default `1.0`).
+    /// BM25F field boost weight `0.0 < w_f <= MAX_FIELD_BOOST` (default `1.0`).
     #[serde(default = "default_boost")]
     pub boost: f32,
     /// Optional per-field BM25F length normalization `b_f` in `0.0..=1.0`.
@@ -228,7 +256,8 @@ pub struct EntityConfig {
     /// Global BM25F parameters.
     #[serde(default)]
     pub bm25f: Bm25fParams,
-    /// Maximum UTF-8 bytes indexed per field value (truncated on a char boundary).
+    /// Maximum UTF-8 bytes analyzed per field value (truncated on a char boundary;
+    /// lossless original values remain stored for exact incremental removal).
     #[serde(default = "default_max_text_bytes")]
     pub max_text_bytes: usize,
 }
@@ -307,9 +336,9 @@ impl EntityConfig {
                     f.name
                 )));
             }
-            if !f.boost.is_finite() || f.boost <= 0.0 {
+            if !f.boost.is_finite() || f.boost <= 0.0 || f.boost > MAX_FIELD_BOOST {
                 return Err(EntityError::InvalidConfig(format!(
-                    "field {:?}: boost must be finite and > 0.0, got {}",
+                    "field {:?}: boost must be finite and in (0.0, {MAX_FIELD_BOOST}], got {}",
                     f.name, f.boost
                 )));
             }
@@ -359,7 +388,7 @@ fn validate_field_name(name: &str) -> Result<()> {
     }
     if RESERVED_FIELD_NAMES.contains(&name) {
         return Err(EntityError::InvalidConfig(format!(
-            "entity field name {name:?} is reserved for internal index fields"
+            "entity field name {name:?} is reserved"
         )));
     }
     Ok(())
@@ -372,7 +401,10 @@ pub struct EntityMemoryBudget {
     pub writer_heap_bytes: usize,
     /// Maximum estimated bytes buffered in uncommitted incremental staging (default 16 MiB).
     pub max_staging_bytes: usize,
-    /// Maximum hits collected by an unlimited search before returning [`EntityError::HitLimitExceeded`].
+    /// Maximum uncommitted delete operations queued in the Tantivy writer (default 16,384).
+    pub max_pending_deletes: usize,
+    /// Maximum hits collected by an unlimited search (or a search with `limit > max_hits`)
+    /// before returning [`EntityError::HitLimitExceeded`].
     pub max_hits: usize,
 }
 
@@ -381,6 +413,7 @@ impl Default for EntityMemoryBudget {
         Self {
             writer_heap_bytes: DEFAULT_WRITER_HEAP_BYTES,
             max_staging_bytes: DEFAULT_MAX_STAGING_BYTES,
+            max_pending_deletes: DEFAULT_MAX_PENDING_DELETES,
             max_hits: DEFAULT_MAX_HITS,
         }
     }
@@ -393,6 +426,11 @@ impl EntityMemoryBudget {
                 "writer_heap_bytes ({}) must be at least {MIN_WRITER_HEAP_BYTES}",
                 self.writer_heap_bytes
             )));
+        }
+        if self.max_pending_deletes == 0 {
+            return Err(EntityError::InvalidConfig(
+                "max_pending_deletes must be > 0".into(),
+            ));
         }
         if self.max_hits == 0 {
             return Err(EntityError::InvalidConfig("max_hits must be > 0".into()));
@@ -441,7 +479,7 @@ impl EntityId {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntityDocument {
     pub id: EntityId,
-    /// Field name -> non-empty list of literal text values.
+    /// Field name -> list of literal text values (may include empty strings `""`).
     pub fields: BTreeMap<String, Vec<String>>,
 }
 
@@ -535,12 +573,13 @@ pub struct EntitySearchOptions {
     pub graph: GraphFilter,
     /// Restrict results to a single entity subject.
     pub subject: Option<String>,
-    /// Top-`k` hit cap (`None` returns all matches up to `max_hits`).
+    /// Top-`k` hit cap (`None` or a limit greater than `max_hits` enforces `max_hits`
+    /// and returns [`EntityError::HitLimitExceeded`] on overflow).
     pub limit: Option<usize>,
     /// Override for unlimited search hit cap (defaults to index [`EntityMemoryBudget::max_hits`]).
     pub max_hits: Option<usize>,
-    /// Load stored per-field text values into each [`EntityHit`] (default `false`, using
-    /// fast fields only with zero doc-store reads).
+    /// Load lossless stored per-field text values into each [`EntityHit`] (default `false`,
+    /// reading fast fields only with zero doc-store decompression).
     pub include_fields: bool,
 }
 
@@ -580,14 +619,14 @@ impl EntitySearchOptions {
     }
 }
 
-/// One ranked entity search result.
+/// One ranked entity search result (or one matching literal hit on a legacy v1/v2 index).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntityHit {
     pub id: EntityId,
     pub score: f32,
     /// 1-based competition rank (equal scores share a rank; `0` for unordered streaming hits).
     pub rank: usize,
-    /// Stored field values when [`EntitySearchOptions::include_fields`] is `true`.
+    /// Lossless stored field values when [`EntitySearchOptions::include_fields`] is `true`.
     pub fields: Option<BTreeMap<String, Vec<String>>>,
 }
 
@@ -674,11 +713,21 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Encodes `entity.meta` bytes for a supported format version (`1`, `2`, or `3`).
+/// Encodes `entity.meta` bytes for a supported format version (`1`, `2`, or `3`) with no
+/// pinned dictionary fingerprints.
 pub fn encode_meta(version: u32, config: &EntityConfig) -> Result<Vec<u8>> {
+    encode_meta_with_dictionaries(version, config, &BTreeMap::new())
+}
+
+/// Encodes `entity.meta` bytes including pinned dictionary fingerprints (format version 3).
+pub fn encode_meta_with_dictionaries(
+    version: u32,
+    config: &EntityConfig,
+    dictionaries: &BTreeMap<String, String>,
+) -> Result<Vec<u8>> {
     if !SUPPORTED_FORMAT_VERSIONS.contains(&version) {
         return Err(EntityError::UnsupportedFormatVersion {
-            found: version,
+            found: u64::from(version),
             supported: SUPPORTED_FORMAT_VERSIONS,
         });
     }
@@ -734,6 +783,13 @@ pub fn encode_meta(version: u32, config: &EntityConfig) -> Result<Vec<u8>> {
                     }
                 }
             }
+            let dcount = u32::try_from(dictionaries.len())
+                .map_err(|_| EntityError::InvalidConfig("too many dictionaries".into()))?;
+            out.extend_from_slice(&dcount.to_le_bytes());
+            for (name, fp) in dictionaries {
+                push_str(&mut out, name)?;
+                push_str(&mut out, fp)?;
+            }
         }
         _ => unreachable!(),
     }
@@ -743,8 +799,16 @@ pub fn encode_meta(version: u32, config: &EntityConfig) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decodes and validates `entity.meta` bytes, refusing unknown format versions cleanly.
+/// Decodes and validates `entity.meta` bytes, returning `(format_version, config)`.
 pub fn decode_meta(bytes: &[u8]) -> Result<(u32, EntityConfig)> {
+    let (ver, cfg, _) = decode_meta_with_dictionaries(bytes)?;
+    Ok((ver, cfg))
+}
+
+/// Decodes and validates `entity.meta` bytes including any pinned dictionary fingerprints.
+pub fn decode_meta_with_dictionaries(
+    bytes: &[u8],
+) -> Result<(u32, EntityConfig, BTreeMap<String, String>)> {
     if bytes.len() < META_MAGIC.len() + 4 + 4 {
         return Err(EntityError::CorruptMetadata(
             "metadata file too short".into(),
@@ -760,7 +824,7 @@ pub fn decode_meta(bytes: &[u8]) -> Result<(u32, EntityConfig)> {
     // change payload layout or checksum algorithms always surface UnsupportedFormatVersion.
     if !SUPPORTED_FORMAT_VERSIONS.contains(&version) {
         return Err(EntityError::UnsupportedFormatVersion {
-            found: version,
+            found: u64::from(version),
             supported: SUPPORTED_FORMAT_VERSIONS,
         });
     }
@@ -775,6 +839,7 @@ pub fn decode_meta(bytes: &[u8]) -> Result<(u32, EntityConfig)> {
     }
 
     let mut cur = Cursor::new(&bytes[12..body_end]);
+    let mut dictionaries = BTreeMap::new();
     let config = match version {
         LEGACY_FORMAT_VERSION_V1 | LEGACY_FORMAT_VERSION_V2 => {
             let max_text_bytes = usize::try_from(cur.read_u64()?)
@@ -843,6 +908,12 @@ pub fn decode_meta(bytes: &[u8]) -> Result<(u32, EntityConfig)> {
                     b: field_b,
                 });
             }
+            let dcount = cur.read_u32()? as usize;
+            for _ in 0..dcount {
+                let name = cur.read_str()?;
+                let fp = cur.read_str()?;
+                dictionaries.insert(name, fp);
+            }
             EntityConfig {
                 fields,
                 bm25f: Bm25fParams { k1, b },
@@ -858,21 +929,414 @@ pub fn decode_meta(bytes: &[u8]) -> Result<(u32, EntityConfig)> {
         ));
     }
     config.validate()?;
-    Ok((version, config))
+    Ok((version, config, dictionaries))
 }
 
-/// Extracts `"format": <u32>` from a JSON commit payload without needing `serde_json`.
+// -------------------------------------------------- structural JSON payload parser --
+
+/// Result of structurally parsing a Tantivy commit payload's top-level `"format"` field.
+#[derive(Debug, PartialEq, Eq)]
 #[cfg(any(feature = "text", test))]
-pub(crate) fn parse_payload_format(payload: &str) -> Option<u32> {
-    let key = "\"format\"";
-    let start = payload.find(key)? + key.len();
-    let rest = payload[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len == 0 {
+pub(crate) enum PayloadFormat {
+    /// No payload was present, or the JSON object had no top-level `"format"` field.
+    Absent,
+    /// Top-level `"format"` was a valid non-negative integer fitting in `u32`.
+    Version(u32),
+    /// Top-level `"format"` was a valid non-negative integer exceeding `u32::MAX`.
+    OutOfRange(String),
+    /// Payload was not valid JSON or `"format"` was malformed / duplicated / non-integer.
+    Malformed(String),
+}
+
+/// Structurally parses the top-level `"format"` member of a JSON commit payload without
+/// failing open on malformed JSON, nested keys, negative numbers, or integers wider than
+/// `u32::MAX`.
+#[cfg(any(feature = "text", test))]
+pub(crate) fn parse_payload_format(payload: &str) -> PayloadFormat {
+    struct Json<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Json<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn expect(&mut self, ch: u8) -> std::result::Result<(), String> {
+            if self.peek() == Some(ch) {
+                self.pos += 1;
+                Ok(())
+            } else {
+                Err(format!("expected '{}' at byte {}", ch as char, self.pos))
+            }
+        }
+
+        fn parse_string(&mut self) -> std::result::Result<String, String> {
+            self.expect(b'"')?;
+            let mut out = String::new();
+            while let Some(&b) = self.bytes.get(self.pos) {
+                self.pos += 1;
+                match b {
+                    b'"' => return Ok(out),
+                    b'\\' => {
+                        let Some(&esc) = self.bytes.get(self.pos) else {
+                            return Err("unterminated escape in JSON string".into());
+                        };
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000C}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                if self.pos + 4 > self.bytes.len() {
+                                    return Err("truncated \\u escape".into());
+                                }
+                                let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                    .map_err(|_| "invalid \\u escape".to_owned())?;
+                                let code = u32::from_str_radix(hex, 16)
+                                    .map_err(|_| "invalid hex in \\u escape".to_owned())?;
+                                self.pos += 4;
+                                if let Some(c) = char::from_u32(code) {
+                                    out.push(c);
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
+                            }
+                            _ => return Err(format!("invalid escape '\\{}'", esc as char)),
+                        }
+                    }
+                    0x00..=0x1F => return Err("unescaped control character in JSON string".into()),
+                    _ => {
+                        // Back up one byte and decode full UTF-8 char
+                        let start = self.pos - 1;
+                        let rest = std::str::from_utf8(&self.bytes[start..])
+                            .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
+                        let ch = rest.chars().next().unwrap();
+                        out.push(ch);
+                        self.pos = start + ch.len_utf8();
+                    }
+                }
+            }
+            Err("unterminated JSON string".into())
+        }
+
+        fn parse_number_token(&mut self) -> std::result::Result<&'a str, String> {
+            let start = self.pos;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b'0') => self.pos += 1,
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return Err(format!("invalid JSON number at byte {start}")),
+            }
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                let frac_start = self.pos;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+                if self.pos == frac_start {
+                    return Err("missing digits after decimal point".into());
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                let exp_start = self.pos;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+                if self.pos == exp_start {
+                    return Err("missing exponent digits".into());
+                }
+            }
+            Ok(std::str::from_utf8(&self.bytes[start..self.pos]).unwrap())
+        }
+
+        fn skip_value(&mut self, depth: usize) -> std::result::Result<(), String> {
+            if depth > 64 {
+                return Err("JSON nesting depth exceeded".into());
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b'"') => {
+                    self.parse_string()?;
+                    Ok(())
+                }
+                Some(b'{') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    loop {
+                        self.skip_ws();
+                        self.parse_string()?;
+                        self.skip_ws();
+                        self.expect(b':')?;
+                        self.skip_value(depth + 1)?;
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err("expected ',' or '}' in JSON object".into()),
+                        }
+                    }
+                }
+                Some(b'[') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    loop {
+                        self.skip_value(depth + 1)?;
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err("expected ',' or ']' in JSON array".into()),
+                        }
+                    }
+                }
+                Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
+                    self.pos += 4;
+                    Ok(())
+                }
+                Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
+                    self.pos += 5;
+                    Ok(())
+                }
+                Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
+                    self.pos += 4;
+                    Ok(())
+                }
+                Some(b'-' | b'0'..=b'9') => {
+                    self.parse_number_token()?;
+                    Ok(())
+                }
+                _ => Err(format!("unexpected token at byte {}", self.pos)),
+            }
+        }
+    }
+
+    let mut j = Json {
+        bytes: payload.as_bytes(),
+        pos: 0,
+    };
+    j.skip_ws();
+    if let Err(e) = j.expect(b'{') {
+        return PayloadFormat::Malformed(format!("commit payload is not a JSON object: {e}"));
+    }
+    j.skip_ws();
+    let mut found: Option<PayloadFormat> = None;
+    if j.peek() != Some(b'}') {
+        loop {
+            j.skip_ws();
+            let key = match j.parse_string() {
+                Ok(k) => k,
+                Err(e) => return PayloadFormat::Malformed(e),
+            };
+            j.skip_ws();
+            if let Err(e) = j.expect(b':') {
+                return PayloadFormat::Malformed(e);
+            }
+            j.skip_ws();
+            if key == "format" {
+                if found.is_some() {
+                    return PayloadFormat::Malformed(
+                        "duplicate top-level 'format' field in commit payload".into(),
+                    );
+                }
+                let raw = match j.parse_number_token() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return PayloadFormat::Malformed(
+                            "commit payload 'format' must be a non-negative integer".into(),
+                        );
+                    }
+                };
+                if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return PayloadFormat::Malformed(format!(
+                        "commit payload 'format' must be a non-negative integer, got {raw:?}"
+                    ));
+                }
+                found = Some(match raw.parse::<u32>() {
+                    Ok(v) => PayloadFormat::Version(v),
+                    Err(_) => PayloadFormat::OutOfRange(raw.to_owned()),
+                });
+            } else if let Err(e) = j.skip_value(1) {
+                return PayloadFormat::Malformed(e);
+            }
+            j.skip_ws();
+            match j.peek() {
+                Some(b',') => j.pos += 1,
+                Some(b'}') => break,
+                _ => {
+                    return PayloadFormat::Malformed(
+                        "expected ',' or '}' in commit payload JSON".into(),
+                    );
+                }
+            }
+        }
+    }
+    j.pos += 1; // consume '}'
+    j.skip_ws();
+    if j.pos != j.bytes.len() {
+        return PayloadFormat::Malformed("trailing bytes after commit payload JSON object".into());
+    }
+    found.unwrap_or(PayloadFormat::Absent)
+}
+
+// -------------------------------------------------- lossless raw fields encoding --
+
+#[cfg(any(feature = "text", test))]
+fn encode_raw_fields(fields: &BTreeMap<String, Vec<String>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    for (name, vals) in fields {
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+        for v in vals {
+            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            out.extend_from_slice(v.as_bytes());
+        }
+    }
+    out
+}
+
+#[cfg(any(feature = "text", test))]
+fn decode_raw_fields(bytes: &[u8]) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut cur = Cursor::new(bytes);
+    let field_count = cur.read_u32()? as usize;
+    let mut out = BTreeMap::new();
+    for _ in 0..field_count {
+        let name = cur.read_str()?;
+        let val_count = cur.read_u32()? as usize;
+        let mut vals = Vec::with_capacity(val_count.min(1024));
+        for _ in 0..val_count {
+            vals.push(cur.read_str()?);
+        }
+        out.insert(name, vals);
+    }
+    if cur.pos != cur.buf.len() {
+        return Err(EntityError::CorruptMetadata(
+            "unexpected trailing bytes in stored entity fields".into(),
+        ));
+    }
+    Ok(out)
+}
+
+// -------------------------------------------------- legacy F03 subject key codec --
+
+#[cfg(any(feature = "text", test))]
+const RAW_KEY_PREFIX: &str = "urn:x-sparkles:rawkey:";
+
+#[cfg(any(feature = "text", test))]
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    s
+}
+
+#[cfg(any(feature = "text", test))]
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
-    rest[..digits_len].parse().ok()
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    let (chunks, rem) = bytes.as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    for &[hi_b, lo_b] in chunks {
+        let hi = (hi_b as char).to_digit(16)?;
+        let lo = (lo_b as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// Decodes a legacy F03 v1/v2 `s` term key losslessly:
+/// * `b"<" + utf8_iri` -> `utf8_iri`
+/// * `b"_" + u64_be` (9 bytes) -> `_:b<hex>` (matching Sparkles' canonical blank-node label)
+/// * valid plain UTF-8 bytes -> as-is
+/// * any other binary key -> `urn:x-sparkles:rawkey:<hex>` (zero lossy UTF-8 collapse)
+#[cfg(any(feature = "text", test))]
+pub(crate) fn decode_legacy_subject_key(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(b"<")
+        && let Ok(iri) = std::str::from_utf8(rest)
+    {
+        return iri.to_owned();
+    }
+    if bytes.len() == 9 && bytes[0] == b'_' {
+        let id = u64::from_be_bytes(bytes[1..9].try_into().unwrap());
+        return format!("_:b{id:x}");
+    }
+    if let Ok(plain) = std::str::from_utf8(bytes) {
+        return plain.to_owned();
+    }
+    format!("{RAW_KEY_PREFIX}{}", hex_encode(bytes))
+}
+
+/// Produces the candidate legacy `s` term-key byte encodings matching `subject`.
+#[cfg(any(feature = "text", test))]
+pub(crate) fn encode_legacy_subject_keys(subject: &str) -> Vec<Vec<u8>> {
+    if let Some(hex) = subject.strip_prefix(RAW_KEY_PREFIX)
+        && let Some(raw) = hex_decode(hex)
+    {
+        return vec![raw];
+    }
+    if let Some(hex) = subject.strip_prefix("_:b")
+        && let Ok(id) = u64::from_str_radix(hex, 16)
+    {
+        let mut key = Vec::with_capacity(9);
+        key.push(b'_');
+        key.extend_from_slice(&id.to_be_bytes());
+        return vec![key, subject.as_bytes().to_vec()];
+    }
+    let mut iri_key = Vec::with_capacity(1 + subject.len());
+    iri_key.push(b'<');
+    iri_key.extend_from_slice(subject.as_bytes());
+    vec![iri_key, subject.as_bytes().to_vec()]
 }
 
 // ------------------------------------------------------------ Tantivy backend --
@@ -882,9 +1346,13 @@ mod index_impl {
     use super::*;
     use crate::lucene::{MultiFieldQueryConfig, QueryField, parse_multi_field};
     use rustc_hash::FxHashMap;
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+    use std::fs::OpenOptions;
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use tantivy::collector::{Collector, SegmentCollector, TopDocs};
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use tantivy::collector::TopDocs;
     use tantivy::columnar::BytesColumn;
     use tantivy::query::{
         BooleanQuery, ConstScoreQuery, EnableScoring, Occur, Query, TermQuery, TermSetQuery,
@@ -894,12 +1362,15 @@ mod index_impl {
         TextOptions, Value,
     };
     use tantivy::{
-        DocAddress, DocId, Index, IndexReader, IndexWriter, ReloadPolicy, Score, Searcher,
-        SegmentOrdinal, SegmentReader, TERMINATED, TantivyDocument, Term,
+        DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, SegmentOrdinal,
+        TERMINATED, TantivyDocument, Term,
     };
 
     const STANDARD_TOKENIZER: &str = "sparkles_standard";
     const DOC_KIND_ENTITY: &str = "entity";
+    const CREATE_LOCK_FILE: &str = ".entity.create.lock";
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn tokenizer_name(a: Option<Analyzer>) -> String {
         match a {
@@ -927,6 +1398,114 @@ mod index_impl {
         EntityError::Index(e.to_string())
     }
 
+    /// Fixed-size 16 KiB bloom filter (131,072 bits, 2 hash probes, zero false negatives)
+    /// tracking keys written in the current uncommitted streaming batch so brand-new
+    /// streamed keys skip redundant `writer.delete_term` queueing without O(N) RAM.
+    struct StreamBloom {
+        bits: Box<[u64; 2048]>,
+        any_set: bool,
+    }
+
+    impl StreamBloom {
+        fn new() -> Self {
+            Self {
+                bits: Box::new([0u64; 2048]),
+                any_set: false,
+            }
+        }
+
+        fn clear(&mut self) {
+            if self.any_set {
+                self.bits.fill(0);
+                self.any_set = false;
+            }
+        }
+
+        fn hashes(key: &[u8]) -> (usize, usize) {
+            // FNV-1a 64-bit with two distinct seeds/mixes
+            let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+            let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+            for &b in key {
+                h1 ^= u64::from(b);
+                h1 = h1.wrapping_mul(0x0100_0000_01b3);
+                h2 = h2.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+            }
+            h2 ^= h2 >> 33;
+            const MASK: usize = (2048 * 64) - 1;
+            ((h1 as usize) & MASK, (h2 as usize) & MASK)
+        }
+
+        fn test_and_set(&mut self, key: &[u8]) -> bool {
+            let (b1, b2) = Self::hashes(key);
+            let m1 = 1u64 << (b1 & 63);
+            let m2 = 1u64 << (b2 & 63);
+            let seen = (self.bits[b1 >> 6] & m1) != 0 && (self.bits[b2 >> 6] & m2) != 0;
+            self.bits[b1 >> 6] |= m1;
+            self.bits[b2 >> 6] |= m2;
+            self.any_set = true;
+            seen
+        }
+    }
+
+    /// RAII exclusive creation lock (`O_CREAT | O_EXCL`) that cleans up partial artifacts
+    /// if initialization fails before being disarmed.
+    struct CreateGuard {
+        dir: PathBuf,
+        lock_path: PathBuf,
+        cleanup_on_drop: bool,
+    }
+
+    impl CreateGuard {
+        fn acquire(dir: &Path) -> Result<Self> {
+            std::fs::create_dir_all(dir)?;
+            let lock_path = dir.join(CREATE_LOCK_FILE);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => Ok(Self {
+                    dir: dir.to_path_buf(),
+                    lock_path,
+                    cleanup_on_drop: false,
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(EntityError::Index(
+                    "concurrent entity index creation already in progress".into(),
+                )),
+                Err(e) => Err(EntityError::Io(e)),
+            }
+        }
+
+        fn arm_cleanup(&mut self) {
+            self.cleanup_on_drop = true;
+        }
+
+        fn disarm(&mut self) {
+            self.cleanup_on_drop = false;
+        }
+    }
+
+    impl Drop for CreateGuard {
+        fn drop(&mut self) {
+            if self.cleanup_on_drop
+                && let Ok(entries) = std::fs::read_dir(&self.dir)
+            {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path == self.lock_path {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        let _ = std::fs::remove_dir_all(&path);
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
+    }
+
     struct SchemaFields {
         /// `Some` on Format 3 multi-field indexes; `None` on legacy v1/v2 indexes.
         doc_kind: Option<Field>,
@@ -942,6 +1521,8 @@ mod index_impl {
         use_fast_id_fields: bool,
         /// Multi-valued raw string field recording present field names (`_present` in v3).
         present: Option<Field>,
+        /// Lossless stored binary map of original field values (`_raw_fields` in v3).
+        raw_fields: Option<Field>,
         /// Logical field definitions paired with their Tantivy schema `Field`.
         text_fields: Vec<(EntityFieldConfig, Field)>,
     }
@@ -976,18 +1557,17 @@ mod index_impl {
         );
         let graph = b.add_text_field("_g", STRING | tantivy::schema::FAST | STORED);
         let present = b.add_text_field("_present", STRING);
+        let raw_fields = b.add_bytes_field("_raw_fields", BytesOptions::default().set_stored());
 
         let mut text_fields = Vec::with_capacity(config.fields.len());
         for fcfg in &config.fields {
             let tok = tokenizer_name(fcfg.analyzer);
-            let opts = TextOptions::default()
-                .set_indexing_options(
-                    TextFieldIndexing::default()
-                        .set_tokenizer(&tok)
-                        .set_index_option(IndexRecordOption::WithFreqsAndPositions)
-                        .set_fieldnorms(true),
-                )
-                .set_stored();
+            let opts = TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer(&tok)
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions)
+                    .set_fieldnorms(true),
+            );
             let field = b.add_text_field(&entity_field_schema_name(&fcfg.name), opts);
             text_fields.push((fcfg.clone(), field));
         }
@@ -1002,6 +1582,7 @@ mod index_impl {
             graph_name: "_g",
             use_fast_id_fields: true,
             present: Some(present),
+            raw_fields: Some(raw_fields),
             text_fields,
         };
         (schema, fields)
@@ -1018,6 +1599,7 @@ mod index_impl {
         let subject = get("_s")?;
         let graph = get("_g")?;
         let present = get("_present")?;
+        let raw_fields = get("_raw_fields")?;
         let use_fast_id_fields =
             schema.get_field_entry(subject).is_fast() && schema.get_field_entry(graph).is_fast();
 
@@ -1036,6 +1618,7 @@ mod index_impl {
             graph_name: "_g",
             use_fast_id_fields,
             present: Some(present),
+            raw_fields: Some(raw_fields),
             text_fields,
         })
     }
@@ -1065,11 +1648,92 @@ mod index_impl {
             graph_name: "g",
             use_fast_id_fields,
             present: None,
+            raw_fields: None,
             text_fields: vec![(fcfg, text)],
         })
     }
 
-    fn register_tokenizers(index: &Index, config: &EntityConfig) -> Result<()> {
+    struct ResolvedDictionaries {
+        fingerprints: BTreeMap<String, String>,
+        tokenizers: Vec<(String, tantivy::tokenizer::TextAnalyzer)>,
+    }
+
+    /// Pre-loads any dictionary analyzers required by `config`, verifying against
+    /// `expected` fingerprints when opening an existing index, and returning the resolved
+    /// fingerprints + tokenizers before touching disk.
+    #[cfg(feature = "cjk-dict")]
+    fn resolve_dictionaries(
+        config: &EntityConfig,
+        expected: Option<&BTreeMap<String, String>>,
+    ) -> Result<ResolvedDictionaries> {
+        let mut fingerprints = BTreeMap::new();
+        let mut tokenizers = Vec::new();
+        for f in &config.fields {
+            if let Some(a) = f.analyzer
+                && a.needs_dictionary()
+            {
+                let name = a.name();
+                if fingerprints.contains_key(name) {
+                    continue;
+                }
+                let dict = crate::dict::load(name)?;
+                let fp = dict.fingerprint();
+                if let Some(exp_map) = expected {
+                    match exp_map.get(name) {
+                        Some(recorded) if recorded == &fp => {}
+                        Some(recorded) => {
+                            return Err(EntityError::DictionaryChanged {
+                                analyzer: name.to_owned(),
+                                recorded: recorded.clone(),
+                                installed: fp,
+                            });
+                        }
+                        None => {
+                            return Err(EntityError::CorruptMetadata(format!(
+                                "missing pinned dictionary fingerprint for analyzer {name:?}"
+                            )));
+                        }
+                    }
+                }
+                let analyzer =
+                    tantivy::tokenizer::TextAnalyzer::builder(crate::dict::DictTokenizer(dict))
+                        .filter(crate::filters::MapFilter(crate::filters::lowercase))
+                        .build();
+                fingerprints.insert(name.to_owned(), fp);
+                tokenizers.push((tokenizer_name(Some(a)), analyzer));
+            }
+        }
+        Ok(ResolvedDictionaries {
+            fingerprints,
+            tokenizers,
+        })
+    }
+
+    #[cfg(not(feature = "cjk-dict"))]
+    fn resolve_dictionaries(
+        config: &EntityConfig,
+        _expected: Option<&BTreeMap<String, String>>,
+    ) -> Result<ResolvedDictionaries> {
+        for f in &config.fields {
+            if let Some(a) = f.analyzer
+                && a.needs_dictionary()
+            {
+                return Err(EntityError::InvalidConfig(format!(
+                    "analyzer {:?} requires the 'cjk-dict' cargo feature",
+                    a.name()
+                )));
+            }
+        }
+        Ok(ResolvedDictionaries {
+            fingerprints: BTreeMap::new(),
+            tokenizers: Vec::new(),
+        })
+    }
+
+    fn register_tokenizers(
+        index: &Index,
+        dict_tokenizers: Vec<(String, tantivy::tokenizer::TextAnalyzer)>,
+    ) {
         index
             .tokenizers()
             .register(STANDARD_TOKENIZER, crate::standard_analyzer());
@@ -1078,47 +1742,80 @@ mod index_impl {
                 .tokenizers()
                 .register(&tokenizer_name(Some(a)), crate::language_analyzer(a));
         }
-        for f in &config.fields {
-            if let Some(a) = f.analyzer
-                && a.needs_dictionary()
-            {
-                register_dict_tokenizer(index, a)?;
-            }
+        for (name, analyzer) in dict_tokenizers {
+            index.tokenizers().register(&name, analyzer);
         }
-        Ok(())
     }
 
-    #[cfg(feature = "cjk-dict")]
-    fn register_dict_tokenizer(index: &Index, a: Analyzer) -> Result<()> {
-        let dict = crate::dict::load(a.name())?;
-        let analyzer = tantivy::tokenizer::TextAnalyzer::builder(crate::dict::DictTokenizer(dict))
-            .filter(crate::filters::MapFilter(crate::filters::lowercase))
-            .build();
-        index
-            .tokenizers()
-            .register(&tokenizer_name(Some(a)), analyzer);
-        Ok(())
-    }
-
-    #[cfg(not(feature = "cjk-dict"))]
-    fn register_dict_tokenizer(_index: &Index, a: Analyzer) -> Result<()> {
-        Err(EntityError::InvalidConfig(format!(
-            "analyzer {:?} requires the 'cjk-dict' cargo feature",
-            a.name()
-        )))
-    }
-
-    fn write_meta_atomic(dir: &Path, version: u32, config: &EntityConfig) -> Result<()> {
-        let bytes = encode_meta(version, config)?;
-        let tmp = dir.join(format!("{META_FILE_NAME}.tmp"));
+    fn write_meta_atomic(
+        dir: &Path,
+        version: u32,
+        config: &EntityConfig,
+        dictionaries: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let bytes = encode_meta_with_dictionaries(version, config, dictionaries)?;
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let tmp = dir.join(format!("{META_FILE_NAME}.tmp.{pid}.{seq}"));
         let dst = dir.join(META_FILE_NAME);
         {
-            let mut file = std::fs::File::create(&tmp)?;
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        std::fs::rename(&tmp, &dst)?;
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(EntityError::Io(e));
+        }
         Ok(())
+    }
+
+    /// Checks whether `key` exists in any committed segment via O(segments) FST lookup.
+    fn committed_contains_key(
+        searcher: &Searcher,
+        entity_key_field: Field,
+        key: &[u8],
+    ) -> Result<bool> {
+        let term = Term::from_field_bytes(entity_key_field, key);
+        for seg in searcher.segment_readers() {
+            let inv = seg.inverted_index(entity_key_field).map_err(tantivy_err)?;
+            if inv.doc_freq(&term)? > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Entry stored in the bounded top-`k` max-heap; orders the *worst* retained hit
+    /// (`score ASC, id DESC`) as `Ordering::Greater` so `BinaryHeap::peek()` always exposes
+    /// the eviction threshold.
+    struct TopKEntry {
+        score: f32,
+        id: EntityId,
+        addr: DocAddress,
+    }
+
+    impl PartialEq for TopKEntry {
+        fn eq(&self, other: &Self) -> bool {
+            self.score.to_bits() == other.score.to_bits() && self.id == other.id
+        }
+    }
+
+    impl Eq for TopKEntry {}
+
+    impl PartialOrd for TopKEntry {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for TopKEntry {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other
+                .score
+                .total_cmp(&self.score)
+                .then_with(|| self.id.cmp(&other.id))
+        }
     }
 
     enum StagedEntity {
@@ -1142,6 +1839,7 @@ mod index_impl {
         dir: Option<PathBuf>,
         format_version: u32,
         config: EntityConfig,
+        dictionaries: BTreeMap<String, String>,
         budgets: EntityMemoryBudget,
         index: Index,
         reader: IndexReader,
@@ -1149,6 +1847,9 @@ mod index_impl {
         fields: SchemaFields,
         staging: FxHashMap<Vec<u8>, StagedEntity>,
         staging_bytes: usize,
+        has_uncommitted_stream: bool,
+        stream_bloom: StreamBloom,
+        pending_deletes: usize,
     }
 
     impl EntityIndex {
@@ -1164,9 +1865,13 @@ mod index_impl {
         ) -> Result<Self> {
             config.validate()?;
             budgets.validate()?;
+            let ResolvedDictionaries {
+                fingerprints: dictionaries,
+                tokenizers: dict_tokenizers,
+            } = resolve_dictionaries(&config, None)?;
             let (schema, fields) = build_v3_schema(&config);
             let index = Index::create_in_ram(schema);
-            register_tokenizers(&index, &config)?;
+            register_tokenizers(&index, dict_tokenizers);
             let mut writer = index
                 .writer_with_num_threads(1, budgets.writer_heap_bytes)
                 .map_err(tantivy_err)?;
@@ -1182,6 +1887,7 @@ mod index_impl {
                 dir: None,
                 format_version: ENTITY_FORMAT_VERSION,
                 config,
+                dictionaries,
                 budgets,
                 index,
                 reader,
@@ -1189,10 +1895,17 @@ mod index_impl {
                 fields,
                 staging: FxHashMap::default(),
                 staging_bytes: 0,
+                has_uncommitted_stream: false,
+                stream_bloom: StreamBloom::new(),
+                pending_deletes: 0,
             })
         }
 
         /// Creates a new persistent multi-field entity index at `dir` (format version 3).
+        ///
+        /// Validates configuration and required dictionaries before touching disk, uses an
+        /// atomic exclusive lock to prevent concurrent creators from clobbering an existing
+        /// index, and cleans up partial state if initialization fails so retries succeed.
         pub fn create(dir: impl AsRef<Path>, config: EntityConfig) -> Result<Self> {
             Self::create_with_budget(dir, config, EntityMemoryBudget::default())
         }
@@ -1205,27 +1918,44 @@ mod index_impl {
         ) -> Result<Self> {
             config.validate()?;
             budgets.validate()?;
+            // Validate/load required dictionaries before touching the target directory.
+            let ResolvedDictionaries {
+                fingerprints: dictionaries,
+                tokenizers: dict_tokenizers,
+            } = resolve_dictionaries(&config, None)?;
+
             let dir = dir.as_ref();
-            std::fs::create_dir_all(dir)?;
+            let mut guard = CreateGuard::acquire(dir)?;
+            if dir.join(META_FILE_NAME).exists() || dir.join("meta.json").exists() {
+                return Err(EntityError::Index(format!(
+                    "entity index already exists at {}",
+                    dir.display()
+                )));
+            }
+            guard.arm_cleanup();
+
             let (schema, fields) = build_v3_schema(&config);
             let index = Index::create_in_dir(dir, schema).map_err(tantivy_err)?;
-            register_tokenizers(&index, &config)?;
-            write_meta_atomic(dir, ENTITY_FORMAT_VERSION, &config)?;
+            register_tokenizers(&index, dict_tokenizers);
             let mut writer = index
                 .writer_with_num_threads(1, budgets.writer_heap_bytes)
                 .map_err(tantivy_err)?;
             let mut prepared = writer.prepare_commit().map_err(tantivy_err)?;
             prepared.set_payload(&v3_payload(&config));
             prepared.commit().map_err(tantivy_err)?;
+            write_meta_atomic(dir, ENTITY_FORMAT_VERSION, &config, &dictionaries)?;
             let reader = index
                 .reader_builder()
                 .reload_policy(ReloadPolicy::Manual)
                 .try_into()
                 .map_err(tantivy_err)?;
+
+            guard.disarm();
             Ok(Self {
                 dir: Some(dir.to_path_buf()),
                 format_version: ENTITY_FORMAT_VERSION,
                 config,
+                dictionaries,
                 budgets,
                 index,
                 reader,
@@ -1233,14 +1963,19 @@ mod index_impl {
                 fields,
                 staging: FxHashMap::default(),
                 staging_bytes: 0,
+                has_uncommitted_stream: false,
+                stream_bloom: StreamBloom::new(),
+                pending_deletes: 0,
             })
         }
 
         /// Opens an existing persistent index at `dir`.
         ///
-        /// Format version 3 opens writable; legacy single-field format versions 1 and 2
-        /// open in backward-compatible read-only mode. Unknown format versions are refused
-        /// with [`EntityError::UnsupportedFormatVersion`].
+        /// Format version 3 opens writable and verifies pinned dictionary fingerprints and
+        /// the committed format payload. Legacy single-field format versions 1 and 2 open
+        /// in read-only compatibility mode (returning quad/literal-level hits with lossless
+        /// Sparkles term-key decoding). Unknown, out-of-range, or malformed format versions
+        /// are refused.
         pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
             Self::open_inner(dir.as_ref(), EntityMemoryBudget::default(), false)
         }
@@ -1260,41 +1995,74 @@ mod index_impl {
 
         fn open_inner(dir: &Path, budgets: EntityMemoryBudget, read_only: bool) -> Result<Self> {
             budgets.validate()?;
+            if dir.join(CREATE_LOCK_FILE).exists() {
+                return Err(EntityError::Index(
+                    "entity index initialization is still in progress".into(),
+                ));
+            }
             let meta_path = dir.join(META_FILE_NAME);
             let decoded_meta = if meta_path.exists() {
                 let bytes = std::fs::read(&meta_path)?;
-                Some(decode_meta(&bytes)?)
+                Some(decode_meta_with_dictionaries(&bytes)?)
             } else {
                 None
             };
 
             let index = Index::open_in_dir(dir).map_err(tantivy_err)?;
             let metas = index.load_metas().map_err(tantivy_err)?;
-            let payload_version = metas.payload.as_deref().and_then(parse_payload_format);
-            if let Some(pv) = payload_version
-                && !SUPPORTED_FORMAT_VERSIONS.contains(&pv)
-            {
-                return Err(EntityError::UnsupportedFormatVersion {
-                    found: pv,
-                    supported: SUPPORTED_FORMAT_VERSIONS,
-                });
-            }
+            let payload_fmt = match metas.payload.as_deref() {
+                None => PayloadFormat::Absent,
+                Some(p) => parse_payload_format(p),
+            };
+            let payload_version = match payload_fmt {
+                PayloadFormat::Absent => None,
+                PayloadFormat::Version(v) => {
+                    if !SUPPORTED_FORMAT_VERSIONS.contains(&v) {
+                        return Err(EntityError::UnsupportedFormatVersion {
+                            found: u64::from(v),
+                            supported: SUPPORTED_FORMAT_VERSIONS,
+                        });
+                    }
+                    Some(v)
+                }
+                PayloadFormat::OutOfRange(raw) => {
+                    if let Ok(v) = raw.parse::<u64>() {
+                        return Err(EntityError::UnsupportedFormatVersion {
+                            found: v,
+                            supported: SUPPORTED_FORMAT_VERSIONS,
+                        });
+                    }
+                    return Err(EntityError::CorruptMetadata(format!(
+                        "commit payload format version {raw:?} overflows u64"
+                    )));
+                }
+                PayloadFormat::Malformed(reason) => {
+                    return Err(EntityError::CorruptMetadata(reason));
+                }
+            };
 
-            let (format_version, config, fields) = match decoded_meta {
-                Some((ver, cfg)) => {
-                    if let Some(pv) = payload_version
-                        && pv != ver
-                    {
-                        return Err(EntityError::CorruptMetadata(format!(
-                            "entity.meta format version {ver} disagrees with commit payload format {pv}"
-                        )));
+            let (format_version, config, dictionaries, fields) = match decoded_meta {
+                Some((ver, cfg, dicts)) => {
+                    match payload_version {
+                        Some(pv) if pv != ver => {
+                            return Err(EntityError::CorruptMetadata(format!(
+                                "entity.meta format version {ver} disagrees with commit payload format {pv}"
+                            )));
+                        }
+                        None if ver == ENTITY_FORMAT_VERSION => {
+                            return Err(EntityError::CorruptMetadata(
+                                "format version 3 index is missing commit payload 'format' marker"
+                                    .into(),
+                            ));
+                        }
+                        _ => {}
                     }
                     let fields = if ver == ENTITY_FORMAT_VERSION {
                         resolve_v3_schema(&index.schema(), &cfg)?
                     } else {
                         resolve_legacy_schema(&index.schema(), &cfg)?
                     };
-                    (ver, cfg, fields)
+                    (ver, cfg, dicts, fields)
                 }
                 None => {
                     let ver = match payload_version {
@@ -1307,23 +2075,22 @@ mod index_impl {
                         }
                         Some(other) => {
                             return Err(EntityError::UnsupportedFormatVersion {
-                                found: other,
+                                found: u64::from(other),
                                 supported: SUPPORTED_FORMAT_VERSIONS,
                             });
                         }
-                        None => {
-                            // Allow opening legacy single-field Tantivy indexes created
-                            // without an explicit payload if they match the v1/v2 schema.
-                            LEGACY_FORMAT_VERSION_V1
-                        }
+                        None => LEGACY_FORMAT_VERSION_V1,
                     };
                     let cfg = EntityConfig::single_field(None);
                     let fields = resolve_legacy_schema(&index.schema(), &cfg)?;
-                    (ver, cfg, fields)
+                    (ver, cfg, BTreeMap::new(), fields)
                 }
             };
 
-            register_tokenizers(&index, &config)?;
+            let expected_dicts = (format_version == ENTITY_FORMAT_VERSION).then_some(&dictionaries);
+            let resolved_dicts = resolve_dictionaries(&config, expected_dicts)?;
+            register_tokenizers(&index, resolved_dicts.tokenizers);
+
             let writer = if !read_only && format_version == ENTITY_FORMAT_VERSION {
                 Some(
                     index
@@ -1343,6 +2110,7 @@ mod index_impl {
                 dir: Some(dir.to_path_buf()),
                 format_version,
                 config,
+                dictionaries,
                 budgets,
                 index,
                 reader,
@@ -1350,6 +2118,9 @@ mod index_impl {
                 fields,
                 staging: FxHashMap::default(),
                 staging_bytes: 0,
+                has_uncommitted_stream: false,
+                stream_bloom: StreamBloom::new(),
+                pending_deletes: 0,
             })
         }
 
@@ -1361,6 +2132,11 @@ mod index_impl {
         /// Active configuration of this index.
         pub fn config(&self) -> &EntityConfig {
             &self.config
+        }
+
+        /// Pinned dictionary fingerprints recorded for dictionary-backed analyzers.
+        pub fn dictionaries(&self) -> &BTreeMap<String, String> {
+            &self.dictionaries
         }
 
         /// Underlying Tantivy [`Index`] handle.
@@ -1388,7 +2164,13 @@ mod index_impl {
             self.staging_bytes
         }
 
-        /// Number of committed live entity documents currently visible to searchers.
+        /// Number of uncommitted delete operations currently queued in the Tantivy writer.
+        pub fn pending_deletes(&self) -> usize {
+            self.pending_deletes
+        }
+
+        /// Number of committed live documents currently visible to searchers (entity
+        /// documents on format version 3; quad/literal documents on legacy v1/v2 indexes).
         pub fn num_entities(&self) -> Result<u64> {
             let searcher = self.reader.searcher();
             match self.fields.doc_count_term() {
@@ -1464,9 +2246,16 @@ mod index_impl {
             Ok(Some(fn_reader.map_or(0, |r| r.fieldnorm(addr.doc_id))))
         }
 
-        /// Reads an entity's current field values (consulting staged uncommitted changes
-        /// before falling back to the committed index).
+        /// Reads an entity's lossless field values (consulting staged uncommitted changes
+        /// before falling back to the committed index). Returns [`EntityError::InvalidState`]
+        /// if uncommitted streamed writes are pending.
         pub fn get_entity(&self, id: &EntityId) -> Result<Option<EntityDocument>> {
+            if self.has_uncommitted_stream {
+                return Err(EntityError::InvalidState(
+                    "cannot read pending entity state while streamed writes are uncommitted; call commit() or rollback() first"
+                        .into(),
+                ));
+            }
             let key = id.encode_key();
             if let Some(staged) = self.staging.get(&key) {
                 return Ok(match staged {
@@ -1497,10 +2286,21 @@ mod index_impl {
                 return Ok(None);
             };
             let tdoc: TantivyDocument = searcher.doc(addr).map_err(tantivy_err)?;
-            Ok(Some(self.extract_stored_entity(id.clone(), &tdoc)))
+            Ok(Some(self.extract_stored_entity(id.clone(), &tdoc)?))
         }
 
-        fn extract_stored_entity(&self, id: EntityId, tdoc: &TantivyDocument) -> EntityDocument {
+        fn extract_stored_entity(
+            &self,
+            id: EntityId,
+            tdoc: &TantivyDocument,
+        ) -> Result<EntityDocument> {
+            if let Some(raw_field) = self.fields.raw_fields
+                && let Some(bytes) = tdoc.get_first(raw_field).and_then(|v| v.as_bytes())
+            {
+                let fields = decode_raw_fields(bytes)?;
+                return Ok(EntityDocument { id, fields });
+            }
+            // Fallback for legacy single-field indexes without `_raw_fields`
             let mut doc = EntityDocument::new(id);
             for (fcfg, field) in &self.fields.text_fields {
                 let vals: Vec<String> = tdoc
@@ -1511,7 +2311,7 @@ mod index_impl {
                     doc.fields.insert(fcfg.name.clone(), vals);
                 }
             }
-            doc
+            Ok(doc)
         }
 
         fn require_writable(&self) -> Result<()> {
@@ -1519,6 +2319,16 @@ mod index_impl {
                 return Err(EntityError::ReadOnlyFormat {
                     version: self.format_version,
                 });
+            }
+            Ok(())
+        }
+
+        fn require_no_uncommitted_stream(&self) -> Result<()> {
+            if self.has_uncommitted_stream {
+                return Err(EntityError::InvalidState(
+                    "cannot mix incremental writes with uncommitted streamed writes; call commit() or rollback() first"
+                        .into(),
+                ));
             }
             Ok(())
         }
@@ -1551,9 +2361,10 @@ mod index_impl {
         }
 
         /// Stages a full entity upsert (replaces all fields of `doc.id`).
-        /// If `doc` has no non-empty field values, stages deletion of `doc.id`.
+        /// If `doc` has no field values, stages deletion of `doc.id`.
         pub fn upsert_entity(&mut self, mut doc: EntityDocument) -> Result<()> {
             self.require_writable()?;
+            self.require_no_uncommitted_stream()?;
             for name in doc.fields.keys() {
                 self.require_field(name)?;
             }
@@ -1573,6 +2384,7 @@ mod index_impl {
         /// no other fields remain).
         pub fn set_field(&mut self, id: &EntityId, field: &str, values: Vec<String>) -> Result<()> {
             self.require_writable()?;
+            self.require_no_uncommitted_stream()?;
             self.require_field(field)?;
             let key = id.encode_key();
             let mut doc = self
@@ -1599,6 +2411,7 @@ mod index_impl {
             value: impl Into<String>,
         ) -> Result<()> {
             self.require_writable()?;
+            self.require_no_uncommitted_stream()?;
             self.require_field(field)?;
             let key = id.encode_key();
             let mut doc = self
@@ -1608,9 +2421,10 @@ mod index_impl {
             self.stage_entry(key, StagedEntity::Upsert(doc))
         }
 
-        /// Incrementally removes one matching occurrence of `value` from `field` on entity
-        /// `id`, preserving all other values and fields. Returns `true` if a value was
-        /// removed. Deletes the entity document if no fields remain.
+        /// Incrementally removes one exact matching occurrence of `value` from `field` on
+        /// entity `id` (matching the lossless original literal even if analyzed text was
+        /// truncated or empty). Returns `true` if a value was removed, and deletes the
+        /// entity document if no values remain.
         pub fn remove_field_value(
             &mut self,
             id: &EntityId,
@@ -1618,6 +2432,7 @@ mod index_impl {
             value: &str,
         ) -> Result<bool> {
             self.require_writable()?;
+            self.require_no_uncommitted_stream()?;
             self.require_field(field)?;
             let key = id.encode_key();
             let Some(mut doc) = self.get_entity(id)? else {
@@ -1652,6 +2467,7 @@ mod index_impl {
         /// existed on `id`.
         pub fn delete_field(&mut self, id: &EntityId, field: &str) -> Result<bool> {
             self.require_writable()?;
+            self.require_no_uncommitted_stream()?;
             self.require_field(field)?;
             let key = id.encode_key();
             let Some(mut doc) = self.get_entity(id)? else {
@@ -1678,6 +2494,7 @@ mod index_impl {
             value: impl Into<String>,
         ) -> Result<bool> {
             self.require_writable()?;
+            self.require_no_uncommitted_stream()?;
             let target_fields: Vec<String> = self
                 .config
                 .fields_for_predicate(predicate)
@@ -1707,6 +2524,7 @@ mod index_impl {
             value: &str,
         ) -> Result<bool> {
             self.require_writable()?;
+            self.require_no_uncommitted_stream()?;
             let target_fields: Vec<String> = self
                 .config
                 .fields_for_predicate(predicate)
@@ -1745,6 +2563,7 @@ mod index_impl {
         /// Stages deletion of the entire entity document `id`.
         pub fn delete_entity(&mut self, id: &EntityId) -> Result<()> {
             self.require_writable()?;
+            self.require_no_uncommitted_stream()?;
             let key = id.encode_key();
             self.stage_entry(key, StagedEntity::Deleted)
         }
@@ -1752,14 +2571,27 @@ mod index_impl {
         /// Streams complete [`EntityDocument`]s directly into the Tantivy writer without
         /// materializing the iterator or retaining documents in the staging overlay.
         ///
-        /// Any previously staged mutations are flushed to the writer first. Call
-        /// [`EntityIndex::commit`] to publish streamed documents to searchers.
+        /// Rejects calls while uncommitted incremental staged mutations are present
+        /// (preserving a single consistent pending-state view; call [`EntityIndex::commit`]
+        /// or [`EntityIndex::rollback`] between incremental and streamed phases).
+        ///
+        /// Only queues Tantivy delete operations for keys that already exist in committed
+        /// segments or appeared earlier in the uncommitted stream, and enforces
+        /// [`EntityMemoryBudget::max_pending_deletes`] so the uncommitted delete queue
+        /// stays strictly bounded.
         pub fn index_entities_streaming<I>(&mut self, docs: I) -> Result<usize>
         where
             I: IntoIterator<Item = EntityDocument>,
         {
             self.require_writable()?;
-            self.flush_staging_to_writer()?;
+            if !self.staging.is_empty() {
+                return Err(EntityError::InvalidState(
+                    "cannot mix streamed writes with uncommitted incremental staged mutations; call commit() or rollback() first"
+                        .into(),
+                ));
+            }
+            let entity_key_field = self.fields.entity_key.expect("v3 entity_key");
+            let searcher = self.reader.searcher();
             let mut count = 0usize;
             for mut doc in docs {
                 for name in doc.fields.keys() {
@@ -1767,12 +2599,34 @@ mod index_impl {
                 }
                 doc.fields.retain(|_, v| !v.is_empty());
                 let key = doc.id.encode_key();
-                let entity_key_field = self.fields.entity_key.expect("v3 entity_key");
+                let in_committed = committed_contains_key(&searcher, entity_key_field, &key)?;
+                let in_stream = if doc.fields.is_empty() {
+                    // Check without polluting bloom if this is a delete of a nonexistent key
+                    let (b1, b2) = StreamBloom::hashes(&key);
+                    (self.stream_bloom.bits[b1 >> 6] & (1u64 << (b1 & 63))) != 0
+                        && (self.stream_bloom.bits[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+                } else {
+                    self.stream_bloom.test_and_set(&key)
+                };
+
+                let needs_delete = in_committed || in_stream;
+                if needs_delete && self.pending_deletes >= self.budgets.max_pending_deletes {
+                    return Err(EntityError::MemoryBudgetExceeded {
+                        used_bytes: self.pending_deletes + 1,
+                        limit_bytes: self.budgets.max_pending_deletes,
+                    });
+                }
+
                 let writer = self.writer.as_mut().expect("writable");
-                writer.delete_term(Term::from_field_bytes(entity_key_field, &key));
+                if needs_delete {
+                    writer.delete_term(Term::from_field_bytes(entity_key_field, &key));
+                    self.pending_deletes += 1;
+                    self.has_uncommitted_stream = true;
+                }
                 if !doc.fields.is_empty() {
                     let tdoc = build_tantivy_doc(&self.fields, &self.config, &key, &doc);
                     writer.add_document(tdoc).map_err(tantivy_err)?;
+                    self.has_uncommitted_stream = true;
                 }
                 count += 1;
             }
@@ -1784,11 +2638,15 @@ mod index_impl {
                 return Ok(());
             }
             let entity_key_field = self.fields.entity_key.expect("v3 entity_key");
+            let searcher = self.reader.searcher();
             let staging = std::mem::take(&mut self.staging);
             self.staging_bytes = 0;
             let writer = self.writer.as_mut().expect("writable");
             for (key, entry) in staging {
-                writer.delete_term(Term::from_field_bytes(entity_key_field, &key));
+                if committed_contains_key(&searcher, entity_key_field, &key)? {
+                    writer.delete_term(Term::from_field_bytes(entity_key_field, &key));
+                    self.pending_deletes += 1;
+                }
                 if let StagedEntity::Upsert(doc) = entry {
                     let tdoc = build_tantivy_doc(&self.fields, &self.config, &key, &doc);
                     writer.add_document(tdoc).map_err(tantivy_err)?;
@@ -1797,8 +2655,8 @@ mod index_impl {
             Ok(())
         }
 
-        /// Commits all staged and streamed writes, attaches the versioned payload, and
-        /// reloads the reader so subsequent searches see the updates immediately.
+        /// Commits all staged or streamed writes, attaches the versioned payload, clears
+        /// pending-state trackers, and reloads the reader so searches see updates immediately.
         pub fn commit(&mut self) -> Result<u64> {
             self.require_writable()?;
             self.flush_staging_to_writer()?;
@@ -1807,15 +2665,21 @@ mod index_impl {
             let mut prepared = writer.prepare_commit().map_err(tantivy_err)?;
             prepared.set_payload(&payload);
             let opstamp = prepared.commit().map_err(tantivy_err)?;
+            self.has_uncommitted_stream = false;
+            self.stream_bloom.clear();
+            self.pending_deletes = 0;
             self.reader.reload().map_err(tantivy_err)?;
             Ok(opstamp)
         }
 
-        /// Discards all uncommitted staged and streamed writes.
+        /// Discards all uncommitted staged or streamed writes.
         pub fn rollback(&mut self) -> Result<()> {
             self.require_writable()?;
             self.staging.clear();
             self.staging_bytes = 0;
+            self.has_uncommitted_stream = false;
+            self.stream_bloom.clear();
+            self.pending_deletes = 0;
             let writer = self.writer.as_mut().expect("writable");
             writer.rollback().map_err(tantivy_err)?;
             self.reader.reload().map_err(tantivy_err)?;
@@ -1823,11 +2687,16 @@ mod index_impl {
         }
 
         /// Executes a ranked BM25F multi-field search and returns hits ordered by
-        /// descending score (breaking ties by [`EntityId`]) with 1-based competition ranks.
+        /// descending score (breaking ties deterministically by [`EntityId`]) with 1-based
+        /// competition ranks.
         ///
-        /// With `opts.limit == Some(k)`, uses Tantivy's bounded `TopDocs(k)` heap without
-        /// materializing all matching documents. With `opts.limit == None`, enforces
-        /// `opts.max_hits` (or `self.budgets.max_hits`) during collection.
+        /// * With `opts.limit == Some(k)` where `k <= max_hits`: maintains a single global
+        ///   lazy-growing bounded heap of at most `k` entries across all segments, ordering
+        ///   by `(score DESC, EntityId ASC)` during selection so tie boundaries are exact
+        ///   and large limits never pre-allocate `2 * k`.
+        /// * With `opts.limit == None` or `opts.limit > Some(max_hits)`: enforces a strict
+        ///   global `max_hits` cap across all segments, failing immediately with
+        ///   [`EntityError::HitLimitExceeded`] as soon as a `(max_hits + 1)`-th match arrives.
         pub fn search(&self, query: &str, opts: &EntitySearchOptions) -> Result<Vec<EntityHit>> {
             let searcher = self.reader.searcher();
             let final_query = self.build_search_query(&searcher, query, opts)?;
@@ -1835,28 +2704,122 @@ mod index_impl {
             if opts.limit == Some(0) {
                 return Ok(Vec::new());
             }
+            let max_hits = opts.max_hits.unwrap_or(self.budgets.max_hits);
+            if max_hits == 0 {
+                return Err(EntityError::InvalidConfig("max_hits must be > 0".into()));
+            }
+            let bounded_k = opts.limit.filter(|&k| k <= max_hits);
 
-            let raw_hits: Vec<(Score, DocAddress)> = match opts.limit {
-                Some(k) => searcher
-                    .search(&final_query, &TopDocs::with_limit(k).order_by_score())
-                    .map_err(tantivy_err)?,
-                None => {
-                    let max_hits = opts.max_hits.unwrap_or(self.budgets.max_hits);
-                    if max_hits == 0 {
-                        return Err(EntityError::InvalidConfig("max_hits must be > 0".into()));
-                    }
-                    let collector = BudgetedCollector { max_hits };
-                    match searcher
-                        .search(&final_query, &collector)
-                        .map_err(tantivy_err)?
-                    {
-                        Ok(hits) => hits,
-                        Err(limit) => return Err(EntityError::HitLimitExceeded { limit }),
+            let weight = final_query
+                .weight(EnableScoring::enabled_from_searcher(&searcher))
+                .map_err(tantivy_err)?;
+
+            let mut s_buf = Vec::new();
+            let mut g_buf = Vec::new();
+
+            let selected: Vec<TopKEntry> = if let Some(k) = bounded_k {
+                let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::new();
+                for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                    let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
+                    let alive = seg.alive_bitset();
+                    let (s_col, g_col) = self.open_segment_id_cols(seg)?;
+                    let mut doc = scorer.doc();
+                    while doc != TERMINATED {
+                        if alive.is_none_or(|a| a.is_alive(doc)) {
+                            let score = scorer.score();
+                            let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
+                            if heap.len() < k {
+                                let id = self.read_entity_id_streaming(
+                                    &searcher,
+                                    addr,
+                                    s_col.as_ref(),
+                                    g_col.as_ref(),
+                                    &mut s_buf,
+                                    &mut g_buf,
+                                )?;
+                                heap.push(TopKEntry { score, id, addr });
+                            } else if let Some(worst) = heap.peek() {
+                                match score.total_cmp(&worst.score) {
+                                    Ordering::Less => {}
+                                    Ordering::Greater => {
+                                        let id = self.read_entity_id_streaming(
+                                            &searcher,
+                                            addr,
+                                            s_col.as_ref(),
+                                            g_col.as_ref(),
+                                            &mut s_buf,
+                                            &mut g_buf,
+                                        )?;
+                                        heap.pop();
+                                        heap.push(TopKEntry { score, id, addr });
+                                    }
+                                    Ordering::Equal => {
+                                        let id = self.read_entity_id_streaming(
+                                            &searcher,
+                                            addr,
+                                            s_col.as_ref(),
+                                            g_col.as_ref(),
+                                            &mut s_buf,
+                                            &mut g_buf,
+                                        )?;
+                                        if id < worst.id {
+                                            heap.pop();
+                                            heap.push(TopKEntry { score, id, addr });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        doc = scorer.advance();
                     }
                 }
+                heap.into_vec()
+            } else {
+                let mut all: Vec<TopKEntry> = Vec::new();
+                for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                    let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
+                    let alive = seg.alive_bitset();
+                    let (s_col, g_col) = self.open_segment_id_cols(seg)?;
+                    let mut doc = scorer.doc();
+                    while doc != TERMINATED {
+                        if alive.is_none_or(|a| a.is_alive(doc)) {
+                            if all.len() >= max_hits {
+                                return Err(EntityError::HitLimitExceeded { limit: max_hits });
+                            }
+                            let score = scorer.score();
+                            let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
+                            let id = self.read_entity_id_streaming(
+                                &searcher,
+                                addr,
+                                s_col.as_ref(),
+                                g_col.as_ref(),
+                                &mut s_buf,
+                                &mut g_buf,
+                            )?;
+                            all.push(TopKEntry { score, id, addr });
+                        }
+                        doc = scorer.advance();
+                    }
+                }
+                all
             };
 
-            let mut hits = self.resolve_hits(&searcher, raw_hits, opts.include_fields)?;
+            let mut hits = Vec::with_capacity(selected.len());
+            for entry in selected {
+                let fields = if opts.include_fields {
+                    let tdoc: TantivyDocument = searcher.doc(entry.addr).map_err(tantivy_err)?;
+                    Some(self.extract_stored_entity(entry.id.clone(), &tdoc)?.fields)
+                } else {
+                    None
+                };
+                hits.push(EntityHit {
+                    id: entry.id,
+                    score: entry.score,
+                    rank: 0,
+                    fields,
+                });
+            }
+
             hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
 
             let mut prev_score: Option<f32> = None;
@@ -1872,11 +2835,16 @@ mod index_impl {
         }
 
         /// Streams matching entities directly from segment scorers without materializing
-        /// a hit vector (O(1) memory across arbitrarily many matches).
+        /// a hit vector.
+        ///
+        /// Term and phrase BM25F scorers stream postings without allocating document
+        /// bitsets; regex, wildcard, and range queries construct Tantivy's per-segment
+        /// match bitset (`ceil(max_doc / 8)` bytes) lazily as each segment is entered,
+        /// so early termination skips unvisited segments.
         ///
         /// Invokes `on_hit` for each matching entity with its BM25F score (`rank == 0`).
-        /// Returning `Ok(false)` stops iteration immediately. Respects `opts.limit` and
-        /// `opts.max_hits` (falling back to `self.budgets.max_hits`).
+        /// Returning `Ok(false)` stops iteration immediately. Enforces `opts.limit` and a
+        /// global `max_hits` cap across all segments.
         pub fn stream_matches<F>(
             &self,
             query: &str,
@@ -1892,6 +2860,10 @@ mod index_impl {
                 return Ok(0);
             }
             let max_hits = opts.max_hits.unwrap_or(self.budgets.max_hits);
+            if max_hits == 0 {
+                return Err(EntityError::InvalidConfig("max_hits must be > 0".into()));
+            }
+            let effective_limit = opts.limit.filter(|&k| k <= max_hits);
             let weight = final_query
                 .weight(EnableScoring::enabled_from_searcher(&searcher))
                 .map_err(tantivy_err)?;
@@ -1903,25 +2875,12 @@ mod index_impl {
             for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
                 let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
                 let alive = seg.alive_bitset();
-                let (s_col, g_col) = if self.fields.use_fast_id_fields {
-                    let sc = seg
-                        .fast_fields()
-                        .bytes(self.fields.subject_name)
-                        .map_err(tantivy_err)?;
-                    let gc: Option<BytesColumn> = seg
-                        .fast_fields()
-                        .str(self.fields.graph_name)
-                        .map_err(tantivy_err)?
-                        .map(Into::into);
-                    (sc, gc)
-                } else {
-                    (None, None)
-                };
+                let (s_col, g_col) = self.open_segment_id_cols(seg)?;
 
                 let mut doc = scorer.doc();
                 while doc != TERMINATED {
                     if alive.is_none_or(|a| a.is_alive(doc)) {
-                        if let Some(lim) = opts.limit {
+                        if let Some(lim) = effective_limit {
                             if emitted >= lim {
                                 return Ok(emitted);
                             }
@@ -1940,7 +2899,7 @@ mod index_impl {
                         )?;
                         let fields = if opts.include_fields {
                             let tdoc: TantivyDocument = searcher.doc(addr).map_err(tantivy_err)?;
-                            Some(self.extract_stored_entity(id.clone(), &tdoc).fields)
+                            Some(self.extract_stored_entity(id.clone(), &tdoc)?.fields)
                         } else {
                             None
                         };
@@ -1991,6 +2950,26 @@ mod index_impl {
             }
         }
 
+        fn open_segment_id_cols(
+            &self,
+            seg: &tantivy::SegmentReader,
+        ) -> Result<(Option<BytesColumn>, Option<BytesColumn>)> {
+            if self.fields.use_fast_id_fields {
+                let sc = seg
+                    .fast_fields()
+                    .bytes(self.fields.subject_name)
+                    .map_err(tantivy_err)?;
+                let gc: Option<BytesColumn> = seg
+                    .fast_fields()
+                    .str(self.fields.graph_name)
+                    .map_err(tantivy_err)?
+                    .map(Into::into);
+                Ok((sc, gc))
+            } else {
+                Ok((None, None))
+            }
+        }
+
         fn build_search_query(
             &self,
             searcher: &Searcher,
@@ -2015,13 +2994,21 @@ mod index_impl {
                 ));
             }
             if let Some(subj) = &opts.subject {
-                filters.push((
-                    Occur::Must,
-                    Box::new(TermQuery::new(
-                        Term::from_field_bytes(self.fields.subject, subj.as_bytes()),
-                        IndexRecordOption::Basic,
-                    )),
-                ));
+                if self.format_version == ENTITY_FORMAT_VERSION {
+                    filters.push((
+                        Occur::Must,
+                        Box::new(TermQuery::new(
+                            Term::from_field_bytes(self.fields.subject, subj.as_bytes()),
+                            IndexRecordOption::Basic,
+                        )),
+                    ));
+                } else {
+                    let terms: Vec<Term> = encode_legacy_subject_keys(subj)
+                        .into_iter()
+                        .map(|k| Term::from_field_bytes(self.fields.subject, &k))
+                        .collect();
+                    filters.push((Occur::Must, Box::new(TermSetQuery::new(terms))));
+                }
             }
             match &opts.graph {
                 GraphFilter::All => {}
@@ -2105,6 +3092,14 @@ mod index_impl {
             Ok(out)
         }
 
+        fn decode_subject_bytes(&self, bytes: &[u8]) -> String {
+            if self.format_version == ENTITY_FORMAT_VERSION {
+                String::from_utf8_lossy(bytes).into_owned()
+            } else {
+                decode_legacy_subject_key(bytes)
+            }
+        }
+
         fn read_entity_id_streaming(
             &self,
             searcher: &Searcher,
@@ -2123,7 +3118,7 @@ mod index_impl {
                 if let Some(ord) = gc.term_ords(addr.doc_id).next() {
                     gc.ord_to_bytes(ord, g_buf)?;
                 }
-                let subject = String::from_utf8_lossy(s_buf).into_owned();
+                let subject = self.decode_subject_bytes(s_buf);
                 let graph = if g_buf.is_empty() {
                     DEFAULT_GRAPH_IRI.to_owned()
                 } else {
@@ -2137,7 +3132,7 @@ mod index_impl {
                 .get_first(self.fields.subject)
                 .and_then(|v| {
                     v.as_bytes()
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .map(|b| self.decode_subject_bytes(b))
                         .or_else(|| v.as_str().map(str::to_owned))
                 })
                 .unwrap_or_default();
@@ -2146,69 +3141,6 @@ mod index_impl {
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_else(|| DEFAULT_GRAPH_IRI.to_owned());
             Ok(EntityId { subject, graph })
-        }
-
-        fn resolve_hits(
-            &self,
-            searcher: &Searcher,
-            raw_hits: Vec<(Score, DocAddress)>,
-            include_fields: bool,
-        ) -> Result<Vec<EntityHit>> {
-            if raw_hits.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut out = Vec::with_capacity(raw_hits.len());
-            let mut s_buf = Vec::new();
-            let mut g_buf = Vec::new();
-            // Cache per-segment fast-field column handles so each segment opens once.
-            let mut seg_cols: FxHashMap<
-                SegmentOrdinal,
-                (Option<BytesColumn>, Option<BytesColumn>),
-            > = FxHashMap::default();
-
-            for (score, addr) in raw_hits {
-                let (s_col, g_col) = match seg_cols.entry(addr.segment_ord) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        if self.fields.use_fast_id_fields {
-                            let seg = searcher.segment_reader(addr.segment_ord);
-                            let sc = seg
-                                .fast_fields()
-                                .bytes(self.fields.subject_name)
-                                .map_err(tantivy_err)?;
-                            let gc = seg
-                                .fast_fields()
-                                .str(self.fields.graph_name)
-                                .map_err(tantivy_err)?
-                                .map(Into::into);
-                            e.insert((sc, gc))
-                        } else {
-                            e.insert((None, None))
-                        }
-                    }
-                };
-                let id = self.read_entity_id_streaming(
-                    searcher,
-                    addr,
-                    s_col.as_ref(),
-                    g_col.as_ref(),
-                    &mut s_buf,
-                    &mut g_buf,
-                )?;
-                let fields = if include_fields {
-                    let tdoc: TantivyDocument = searcher.doc(addr).map_err(tantivy_err)?;
-                    Some(self.extract_stored_entity(id.clone(), &tdoc).fields)
-                } else {
-                    None
-                };
-                out.push(EntityHit {
-                    id,
-                    score,
-                    rank: 0,
-                    fields,
-                });
-            }
-            Ok(out)
         }
     }
 
@@ -2234,6 +3166,10 @@ mod index_impl {
         }
         tdoc.add_bytes(fields.subject, doc.id.subject.as_bytes());
         tdoc.add_text(fields.graph, &doc.id.graph);
+        if let Some(raw_field) = fields.raw_fields {
+            let encoded = encode_raw_fields(&doc.fields);
+            tdoc.add_bytes(raw_field, &encoded);
+        }
 
         for (fcfg, field) in &fields.text_fields {
             if let Some(vals) = doc.fields.get(&fcfg.name) {
@@ -2251,86 +3187,6 @@ mod index_impl {
             }
         }
         tdoc
-    }
-
-    /// Tantivy collector enforcing `max_hits` strictly during streaming collection so an
-    /// unbounded query never allocates past `max_hits`.
-    struct BudgetedCollector {
-        max_hits: usize,
-    }
-
-    struct BudgetedSegmentCollector {
-        segment_ord: SegmentOrdinal,
-        max_hits: usize,
-        hits: Vec<(Score, DocAddress)>,
-        overflowed: bool,
-    }
-
-    impl Collector for BudgetedCollector {
-        type Fruit = std::result::Result<Vec<(Score, DocAddress)>, usize>;
-        type Child = BudgetedSegmentCollector;
-
-        fn for_segment(
-            &self,
-            segment_local_id: SegmentOrdinal,
-            _segment: &SegmentReader,
-        ) -> tantivy::Result<Self::Child> {
-            Ok(BudgetedSegmentCollector {
-                segment_ord: segment_local_id,
-                max_hits: self.max_hits,
-                hits: Vec::new(),
-                overflowed: false,
-            })
-        }
-
-        fn requires_scoring(&self) -> bool {
-            true
-        }
-
-        fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
-            let mut total = 0usize;
-            for fruit in &segment_fruits {
-                match fruit {
-                    Ok(v) => {
-                        total = total.saturating_add(v.len());
-                        if total > self.max_hits {
-                            return Ok(Err(self.max_hits));
-                        }
-                    }
-                    Err(lim) => return Ok(Err(*lim)),
-                }
-            }
-            let mut all = Vec::with_capacity(total);
-            for fruit in segment_fruits {
-                all.extend(fruit.unwrap());
-            }
-            Ok(Ok(all))
-        }
-    }
-
-    impl SegmentCollector for BudgetedSegmentCollector {
-        type Fruit = std::result::Result<Vec<(Score, DocAddress)>, usize>;
-
-        fn collect(&mut self, doc: DocId, score: Score) {
-            if self.overflowed {
-                return;
-            }
-            if self.hits.len() >= self.max_hits {
-                self.overflowed = true;
-                self.hits.clear();
-                return;
-            }
-            self.hits
-                .push((score, DocAddress::new(self.segment_ord, doc)));
-        }
-
-        fn harvest(self) -> Self::Fruit {
-            if self.overflowed {
-                Err(self.max_hits)
-            } else {
-                Ok(self.hits)
-            }
-        }
     }
 }
 
@@ -2352,6 +3208,16 @@ mod tests {
         ]);
         assert!(valid.validate().is_ok());
 
+        // Extreme legal bounds validate cleanly
+        let extreme = EntityConfig::new(vec![
+            EntityFieldConfig::new("title", ["p1"]).with_boost(MAX_FIELD_BOOST),
+        ])
+        .with_bm25f(Bm25fParams {
+            k1: MAX_BM25F_K1,
+            b: 1.0,
+        });
+        assert!(extreme.validate().is_ok());
+
         // Empty fields
         assert!(EntityConfig::new(vec![]).validate().is_err());
 
@@ -2362,14 +3228,23 @@ mod tests {
         ]);
         assert!(dup.validate().is_err());
 
-        // Reserved and malformed field names
-        for bad in ["", "1abc", "_s", "key", "a:b", "a b"] {
+        // Reserved, boolean-keyword, and malformed field names
+        for bad in [
+            "", "1abc", "_s", "key", "a:b", "a b", "AND", "OR", "NOT", "TO",
+        ] {
             let cfg = EntityConfig::new(vec![EntityFieldConfig::new(bad, ["p1"])]);
             assert!(cfg.validate().is_err(), "expected {bad:?} to be rejected");
         }
 
-        // Invalid boosts and BM25F parameters
-        for bad_boost in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        // Invalid boosts and BM25F parameters (including f32::MAX overflow range)
+        for bad_boost in [
+            0.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::MAX,
+            MAX_FIELD_BOOST * 2.0,
+        ] {
             let cfg = EntityConfig::new(vec![
                 EntityFieldConfig::new("title", ["p1"]).with_boost(bad_boost),
             ]);
@@ -2380,12 +3255,17 @@ mod tests {
                 EntityConfig::new(vec![EntityFieldConfig::new("title", ["p1"]).with_b(bad_b)]);
             assert!(cfg.validate().is_err());
         }
-        assert!(
-            EntityConfig::single_field(None)
-                .with_bm25f(Bm25fParams { k1: -0.1, b: 0.75 })
-                .validate()
-                .is_err()
-        );
+        for bad_k1 in [-0.1, f32::NAN, f32::INFINITY, f32::MAX, MAX_BM25F_K1 * 2.0] {
+            assert!(
+                EntityConfig::single_field(None)
+                    .with_bm25f(Bm25fParams {
+                        k1: bad_k1,
+                        b: 0.75,
+                    })
+                    .validate()
+                    .is_err()
+            );
+        }
         assert!(
             EntityConfig::single_field(None)
                 .with_max_text_bytes(0)
@@ -2398,6 +3278,14 @@ mod tests {
         assert!(
             EntityMemoryBudget {
                 writer_heap_bytes: MIN_WRITER_HEAP_BYTES - 1,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            EntityMemoryBudget {
+                max_pending_deletes: 0,
                 ..Default::default()
             }
             .validate()
@@ -2432,10 +3320,14 @@ mod tests {
         .with_bm25f(Bm25fParams { k1: 1.5, b: 0.7 })
         .with_max_text_bytes(65_536);
 
-        let bytes = encode_meta(ENTITY_FORMAT_VERSION, &cfg).unwrap();
-        let (ver, decoded) = decode_meta(&bytes).unwrap();
+        let mut dicts = BTreeMap::new();
+        dicts.insert("ja-dict".into(), "deadbeef".into());
+
+        let bytes = encode_meta_with_dictionaries(ENTITY_FORMAT_VERSION, &cfg, &dicts).unwrap();
+        let (ver, decoded, decoded_dicts) = decode_meta_with_dictionaries(&bytes).unwrap();
         assert_eq!(ver, ENTITY_FORMAT_VERSION);
         assert_eq!(decoded, cfg);
+        assert_eq!(decoded_dicts, dicts);
 
         // Legacy v1 and v2 round-trip
         for legacy_ver in [LEGACY_FORMAT_VERSION_V1, LEGACY_FORMAT_VERSION_V2] {
@@ -2451,7 +3343,7 @@ mod tests {
         for unknown in [0u32, 4, 99, u32::MAX] {
             assert!(matches!(
                 encode_meta(unknown, &cfg),
-                Err(EntityError::UnsupportedFormatVersion { found, .. }) if found == unknown
+                Err(EntityError::UnsupportedFormatVersion { found, .. }) if found == u64::from(unknown)
             ));
             let mut fake = Vec::new();
             fake.extend_from_slice(META_MAGIC);
@@ -2461,7 +3353,7 @@ mod tests {
             fake.extend_from_slice(&sum.to_le_bytes());
             assert!(matches!(
                 decode_meta(&fake),
-                Err(EntityError::UnsupportedFormatVersion { found, .. }) if found == unknown
+                Err(EntityError::UnsupportedFormatVersion { found, .. }) if found == u64::from(unknown)
             ));
         }
 
@@ -2496,7 +3388,7 @@ mod tests {
     }
 
     #[test]
-    fn routes_predicates_and_parses_payload_format() {
+    fn routes_predicates_and_parses_payload_format_structurally() {
         let cfg = EntityConfig::new(vec![
             EntityFieldConfig::new("exact", ["rdfs:label"]),
             EntityFieldConfig::new("stemmed", ["rdfs:label", "skos:altLabel"])
@@ -2515,11 +3407,71 @@ mod tests {
         assert_eq!(doc.fields["stemmed"], vec!["Running Fox", "Swift Fox"]);
         assert!(!doc.fields.contains_key("ex:ignored"));
 
-        assert_eq!(parse_payload_format(r#"{"format":2,"seq":42}"#), Some(2));
         assert_eq!(
-            parse_payload_format(r#"{"seq":1, "format" : 99}"#),
-            Some(99)
+            parse_payload_format(r#"{"format":2,"seq":42}"#),
+            PayloadFormat::Version(2)
         );
-        assert_eq!(parse_payload_format(r#"{"seq":1}"#), None);
+        assert_eq!(
+            parse_payload_format(r#"{"nested":{"format":99},"format":3}"#),
+            PayloadFormat::Version(3)
+        );
+        assert_eq!(
+            parse_payload_format(r#"{"note":"\"format\":99","seq":1}"#),
+            PayloadFormat::Absent
+        );
+        assert_eq!(
+            parse_payload_format(r#"{"format":4294967296}"#),
+            PayloadFormat::OutOfRange("4294967296".into())
+        );
+        assert!(matches!(
+            parse_payload_format(r#"{"format":-1}"#),
+            PayloadFormat::Malformed(_)
+        ));
+        assert!(matches!(
+            parse_payload_format(r#"{"format":"3"}"#),
+            PayloadFormat::Malformed(_)
+        ));
+        assert!(matches!(
+            parse_payload_format(r#"{"format":3.5}"#),
+            PayloadFormat::Malformed(_)
+        ));
+        assert!(matches!(
+            parse_payload_format(r#"not json"#),
+            PayloadFormat::Malformed(_)
+        ));
+        assert!(matches!(
+            parse_payload_format(r#"{"format":3,"format":3}"#),
+            PayloadFormat::Malformed(_)
+        ));
+        assert!(matches!(
+            parse_payload_format(r#"{"format":3} trailing"#),
+            PayloadFormat::Malformed(_)
+        ));
+    }
+
+    #[test]
+    fn lossless_raw_fields_and_legacy_subject_key_round_trip() {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "title".into(),
+            vec!["quokka_alpha".into(), "quokka_beta".into(), String::new()],
+        );
+        let bytes = encode_raw_fields(&fields);
+        assert_eq!(decode_raw_fields(&bytes).unwrap(), fields);
+
+        // NamedNode term key
+        assert_eq!(
+            decode_legacy_subject_key(b"<http://example.org/item"),
+            "http://example.org/item"
+        );
+        // Binary blank node keys with non-UTF-8 bytes remain distinct and lossless
+        let bn1 = [b'_', 0xFF, 0xFE, 0x00, 0x01, 0x80, 0x81, 0x82, 0x83];
+        let bn2 = [b'_', 0xFF, 0xFD, 0x00, 0x01, 0x80, 0x81, 0x82, 0x83];
+        let d1 = decode_legacy_subject_key(&bn1);
+        let d2 = decode_legacy_subject_key(&bn2);
+        assert_ne!(d1, d2);
+        assert_eq!(d1, "_:bfffe000180818283");
+        assert!(encode_legacy_subject_keys(&d1).contains(&bn1.to_vec()));
+        assert!(encode_legacy_subject_keys(&d2).contains(&bn2.to_vec()));
     }
 }
