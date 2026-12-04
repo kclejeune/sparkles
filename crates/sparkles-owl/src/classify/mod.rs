@@ -5723,29 +5723,38 @@ impl Saturation {
             .saturating_mul(axioms.len())
             .max(COVERAGE_WORK_MIN);
         let stop = || poll(limits).is_err();
-        let held = admitted.classification.stats.memory;
-        let paid = std::cell::Cell::new(admitted.admission.paid_memory);
-        let refused = std::cell::Cell::new(None);
-        let admit = |scratch: usize| {
-            let used = held.saturating_add(scratch);
-            let charge = limits
-                .charge
-                .as_deref()
-                .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
-            let mut p = paid.get();
-            if cover_memory(used, limits.max_memory, charge, &mut p) {
-                paid.set(p);
-                true
-            } else {
-                refused.set(Some(used));
-                false
-            }
-        };
-        let meter = crate::transform::Meter::new(Some(&admit as &dyn Fn(usize) -> bool));
-        let mark = meter.mark();
 
         match (prev_cov, changes) {
             (Some(mut cov), Some(c)) => {
+                // Unified ledger: `base_held` excludes `prev_cov_bytes`, while `meter`
+                // starts at `prev_cov_bytes` and owns both retained buffers and transient
+                // scratch throughout patching so `regrow` never subtracts against a fixed floor.
+                let base_held = admitted
+                    .classification
+                    .stats
+                    .memory
+                    .saturating_sub(prev_cov_bytes);
+                let paid = std::cell::Cell::new(admitted.admission.paid_memory);
+                let refused = std::cell::Cell::new(None);
+                let admit = |ledger_live: usize| {
+                    let used = base_held.saturating_add(ledger_live);
+                    let charge = limits
+                        .charge
+                        .as_deref()
+                        .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+                    let mut p = paid.get();
+                    if cover_memory(used, limits.max_memory, charge, &mut p) {
+                        paid.set(p);
+                        true
+                    } else {
+                        refused.set(Some(used));
+                        false
+                    }
+                };
+                let meter = crate::transform::Meter::new_with_live(
+                    Some(&admit as &dyn Fn(usize) -> bool),
+                    prev_cov_bytes,
+                );
                 let res = (|| {
                     if stop() {
                         return Err(crate::transform::Stopped::Caller);
@@ -5756,15 +5765,6 @@ impl Saturation {
                         c.added, c.removed, &left, true, classes, budget, &stop, &meter,
                     )
                 })();
-                meter.settle(
-                    mark,
-                    0,
-                    res.as_ref().ok().and_then(|o| o.as_ref()).map_or(0, |c| {
-                        c.incomplete
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<&Class>())
-                    }),
-                );
                 admitted.classification.stats.coverage = start.elapsed();
                 admitted.classification.stats.coverage_memory = meter.peak();
                 admitted.admission.paid_memory = paid.get();
@@ -5772,41 +5772,17 @@ impl Saturation {
                     .classification
                     .stats
                     .peak_memory
-                    .max(held.saturating_add(meter.peak()));
+                    .max(base_held.saturating_add(meter.peak()));
                 match res {
                     Ok(Some(refs)) => {
                         #[cfg(test)]
                         retained_norm::COVERAGE_PATCHES.with(|x| x.set(x.get() + 1));
                         let new_cov_bytes = cov.bytes();
-                        let updated_mem = admitted
-                            .classification
-                            .stats
-                            .memory
-                            .saturating_sub(prev_cov_bytes)
-                            .saturating_add(new_cov_bytes);
-                        let charge = limits
-                            .charge
-                            .as_deref()
-                            .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
-                        let keep_cov = cover_memory(
-                            updated_mem,
-                            limits.max_memory,
-                            charge,
-                            &mut admitted.admission.paid_memory,
-                        );
-                        if keep_cov {
-                            admitted.classification.stats.memory = updated_mem;
-                            admitted.classification.stats.peak_memory =
-                                admitted.classification.stats.peak_memory.max(updated_mem);
-                            self.retained_coverage = Some(cov);
-                        } else {
-                            drop(cov);
-                            admitted.classification.stats.memory = admitted
-                                .classification
-                                .stats
-                                .memory
-                                .saturating_sub(prev_cov_bytes);
-                        }
+                        let updated_mem = base_held.saturating_add(new_cov_bytes);
+                        admitted.classification.stats.memory = updated_mem;
+                        admitted.classification.stats.peak_memory =
+                            admitted.classification.stats.peak_memory.max(updated_mem);
+                        self.retained_coverage = Some(cov);
                         let consistency_known = refs.consistency_known;
                         let over_budget = refs.over_budget;
                         if !refs.incomplete.is_empty() {
@@ -5851,13 +5827,13 @@ impl Saturation {
                     }
                     Ok(None) | Err(crate::transform::Stopped::Memory) => {
                         drop(cov);
-                        drop_prev(admitted);
+                        admitted.classification.stats.memory = base_held;
                         admitted.cover(axioms, &self.excluded, None)?;
                         Ok(())
                     }
                     Err(crate::transform::Stopped::Caller) => {
                         drop(cov);
-                        drop_prev(admitted);
+                        admitted.classification.stats.memory = base_held;
                         admitted
                             .classification
                             .stopped_pass_admitted(limits, Some(&mut admitted.admission))?;
@@ -5887,7 +5863,6 @@ impl Saturation {
                     }
                 };
                 let meter = crate::transform::Meter::new(Some(&admit as &dyn Fn(usize) -> bool));
-                let mark = meter.mark();
                 let res = (|| {
                     if stop() {
                         return Err(crate::transform::Stopped::Caller);
@@ -5898,15 +5873,6 @@ impl Saturation {
                         axioms, &left, true, classes, budget, &stop, &meter,
                     )
                 })();
-                meter.settle(
-                    mark,
-                    0,
-                    res.as_ref().map_or(0, |(_, c)| {
-                        c.incomplete
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<&Class>())
-                    }),
-                );
                 admitted.classification.stats.coverage = start.elapsed();
                 admitted.classification.stats.coverage_memory = meter.peak();
                 admitted.admission.paid_memory = paid.get();
@@ -5919,6 +5885,14 @@ impl Saturation {
                     Ok((maybe_cov, refs)) => {
                         #[cfg(test)]
                         retained_norm::COVERAGE_BUILDS.with(|x| x.set(x.get() + 1));
+                        if let Some(cov) = maybe_cov {
+                            let cov_bytes = cov.bytes();
+                            let with_cov = held.saturating_add(cov_bytes);
+                            admitted.classification.stats.memory = with_cov;
+                            admitted.classification.stats.peak_memory =
+                                admitted.classification.stats.peak_memory.max(with_cov);
+                            self.retained_coverage = Some(cov);
+                        }
                         let consistency_known = refs.consistency_known;
                         let over_budget = refs.over_budget;
                         if !refs.incomplete.is_empty() {
@@ -5932,18 +5906,25 @@ impl Saturation {
                             );
                             match merged {
                                 Ok(()) => {}
+                                Err(Error::Memory { .. }) if self.retained_coverage.is_some() => {
+                                    if let Some(shed) = self.retained_coverage.take() {
+                                        admitted.classification.stats.memory = admitted
+                                            .classification
+                                            .stats
+                                            .memory
+                                            .saturating_sub(shed.bytes());
+                                    }
+                                    admitted.cover(axioms, &self.excluded, None)?;
+                                    return Ok(());
+                                }
                                 Err(Error::Memory { .. }) if limits.partial => {
-                                    drop(maybe_cov);
                                     admitted.classification.stopped_pass_admitted(
                                         limits,
                                         Some(&mut admitted.admission),
                                     )?;
                                     return Ok(());
                                 }
-                                Err(e) => {
-                                    drop(maybe_cov);
-                                    return Err(e);
-                                }
+                                Err(e) => return Err(e),
                             }
                         }
                         admitted.classification.complete = false;
@@ -5951,29 +5932,6 @@ impl Saturation {
                             admitted.classification.consistency = Consistency::Unknown;
                         }
                         admitted.classification.stats.coverage_over = over_budget;
-                        if let Some(cov) = maybe_cov {
-                            let cov_bytes = cov.bytes();
-                            let with_cov = admitted
-                                .classification
-                                .stats
-                                .memory
-                                .saturating_add(cov_bytes);
-                            let charge = limits
-                                .charge
-                                .as_deref()
-                                .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
-                            if cover_memory(
-                                with_cov,
-                                limits.max_memory,
-                                charge,
-                                &mut admitted.admission.paid_memory,
-                            ) {
-                                admitted.classification.stats.memory = with_cov;
-                                admitted.classification.stats.peak_memory =
-                                    admitted.classification.stats.peak_memory.max(with_cov);
-                                self.retained_coverage = Some(cov);
-                            }
-                        }
                         Ok(())
                     }
                     Err(crate::transform::Stopped::Caller) => {
@@ -13294,20 +13252,11 @@ impl Saturation {
                     && n <= patch_bound(axioms.len())
                     && c.added.iter().chain(c.removed).all(|k| patchable(k))
             });
-        let patch_diff = patch_candidate
-            && match pre_outside {
-                PreOutside::None => true,
-                PreOutside::Some => false,
-                PreOutside::Unknown => {
-                    let any = any_outside_el_polled(axioms, limits)?;
-                    pre_outside = if any {
-                        PreOutside::Some
-                    } else {
-                        PreOutside::None
-                    };
-                    !any
-                }
-            };
+        // A kept tracked-EL run may patch its last index in place even when stable
+        // excluded axioms exist outside EL; if Horn or Tier D takes an excluded axiom
+        // during `build_inner`, `build_inner` hands the untouched index back via
+        // `patch_back` and the run falls back seamlessly to index comparison.
+        let patch_diff = patch_candidate;
         if !with_taxonomy {
             self.retained_taxonomy = None;
             self.retained_coverage = None;
@@ -13316,15 +13265,26 @@ impl Saturation {
             .retained_taxonomy
             .take()
             .filter(|_| !full && with_taxonomy && kept.is_some());
-        let mut prev_tax_bytes = prev_taxonomy.as_ref().map_or(0, |t| t.bytes());
-        let mut tax_dirty: Vec<Ex> = Vec::new();
         if !keep_el_state {
-            if prev_taxonomy.is_some() {
-                tax_dirty.extend(self.worlds.keys().copied());
+            if !self.worlds.is_empty() {
+                prev_taxonomy = None;
             }
             self.worlds = PhysHashMap::default();
             self.el_deps.clear();
         }
+        let tax_dirty_cap = prev_taxonomy.as_ref().map_or(0, |t| {
+            (t.class_count() / 8)
+                .max(taxonomy::PATCH_FLOOR)
+                .min(self.interner.classes.len().saturating_add(64))
+                .saturating_add(1)
+        });
+        let tax_dirty_reserved = tax_dirty_cap.saturating_mul(std::mem::size_of::<Ex>());
+        let mut prev_tax_bytes = prev_taxonomy
+            .as_ref()
+            .map_or(0, |t| t.bytes().saturating_add(tax_dirty_reserved));
+        // Allocated only AFTER `build_with` admits `prev_tax_bytes` (which includes
+        // `tax_dirty_reserved`) against `limits.max_memory` and `limits.charge`.
+        let mut tax_dirty = TaxDirty::empty();
         self.query_cache = std::sync::OnceLock::new();
         if full {
             self.interner = Interner::default();
@@ -13524,6 +13484,9 @@ impl Saturation {
         // the normalized premises of the changed axioms, which stay until the
         // invalidation
         let premises_bytes = premises.as_ref().map_or(0, |p| p.bytes());
+        if prev_taxonomy.is_some() && tax_dirty_cap > 0 {
+            tax_dirty = TaxDirty::with_capacity(tax_dirty_cap);
+        }
         if kept.is_some() && ix.top_chain.is_some() {
             #[cfg(test)]
             admission_test::hit(admission_test::Point::TopChainKeptPlan);
@@ -13874,7 +13837,9 @@ impl Saturation {
                     + rebuilt_ax_bytes
                     + kept_bytes
                     + premises_bytes
-                    + bits,
+                    + bits
+                    + prev_tax_bytes
+                    + self.retained_coverage.as_ref().map_or(0, |c| c.bytes()),
                 peak: normalized_peak,
                 lists: 0,
             };
@@ -14686,6 +14651,7 @@ impl Saturation {
                     self.el_deps.clear();
                     if prev_taxonomy.is_some() {
                         prev_taxonomy = None;
+                        tax_dirty = TaxDirty::empty();
                         base = base.saturating_sub(prev_tax_bytes);
                         prev_tax_bytes = 0;
                     }
@@ -14734,6 +14700,7 @@ impl Saturation {
                 peak_after_pre = peak_after_pre.max(used);
             } else {
                 prev_taxonomy = None;
+                tax_dirty = TaxDirty::empty();
                 base = base.saturating_sub(prev_tax_bytes);
                 let _ = prev_tax_bytes;
             }
@@ -17026,7 +16993,9 @@ impl Saturation {
                 && let Some(classes) = classes_opt.filter(|c| !c.is_empty())
             {
                 if prev_taxonomy.is_some() {
-                    tax_dirty.extend(classes.iter().copied());
+                    for &c in &classes {
+                        tax_dirty.push(c);
+                    }
                 }
                 let mut classes = Some(classes);
                 let mut real: Vec<Ex> = (0..self.ctx.len() as Ex)
@@ -17043,7 +17012,7 @@ impl Saturation {
                 // `pre_dirty_keys`, and `reseed_real`; drop them before Phase 3 workers start.
                 if kept_el_aux_in_totals > 0 {
                     if prev_taxonomy.is_some() && !modified_atomics.is_empty() {
-                        drain_modified_bits(&modified_atomics, &mut tax_dirty);
+                        drain_modified_bits(&modified_atomics, &self.interner, &mut tax_dirty);
                     }
                     el_old_diff = ElOldDiff::default();
                     modified_atomics = Vec::new();
@@ -17929,7 +17898,7 @@ impl Saturation {
         // never overlap with Phase 3 workers or destination map growth.
         if kept_el_aux_in_totals > 0 {
             if prev_taxonomy.is_some() && !modified_atomics.is_empty() {
-                drain_modified_bits(&modified_atomics, &mut tax_dirty);
+                drain_modified_bits(&modified_atomics, &self.interner, &mut tax_dirty);
             }
             el_old_diff = ElOldDiff::default();
             modified_atomics = Vec::new();
@@ -17942,7 +17911,7 @@ impl Saturation {
         }
         if tax_modified_bytes > 0 {
             if prev_taxonomy.is_some() {
-                drain_modified_bits(&tax_modified, &mut tax_dirty);
+                drain_modified_bits(&tax_modified, &self.interner, &mut tax_dirty);
             }
             tax_modified = Vec::new();
             totals.memory = totals.memory.saturating_sub(tax_modified_bytes);
@@ -18628,7 +18597,7 @@ impl Saturation {
         // or pool charge drops optional tracking cleanly (`entangled = true`) without
         // exceeding peak caps or failing the classification.
         if prev_taxonomy.is_some() && !modified_atomics.is_empty() {
-            drain_modified_bits(&modified_atomics, &mut tax_dirty);
+            drain_modified_bits(&modified_atomics, &self.interner, &mut tax_dirty);
         }
         drop(modified_atomics);
         drop(tax_modified);
@@ -18954,11 +18923,22 @@ impl Saturation {
             && consistent
             && !self.hide_internal
             && !el_tracking_dropped
+            && !tax_dirty.overflow
         {
-            let ret_base = post_drop_held.saturating_add(ret.bytes());
+            // Unified ledger: `patch_budget` is anchored at `post_drop_held + tax_dirty.bytes()`,
+            // while `ret.patch` seeds its `PatchMeter` with `ret.bytes()` so retained growth,
+            // scratch, and output materialization overlap are all admitted before allocation.
+            let patch_floor = post_drop_held.saturating_add(tax_dirty.bytes());
             let patch_budget =
-                Self::taxonomy_budget(ret_base, &paid, &tax_peak, limits.max_memory, charge_fn);
-            match ret.patch(self, consistent, &tax_dirty, threads, &stop, &patch_budget) {
+                Self::taxonomy_budget(patch_floor, &paid, &tax_peak, limits.max_memory, charge_fn);
+            match ret.patch(
+                self,
+                consistent,
+                tax_dirty.as_slice(),
+                threads,
+                &stop,
+                &patch_budget,
+            ) {
                 Ok(Some((taxonomy, tax_bytes))) => {
                     #[cfg(test)]
                     let force_halt = retained_norm::TAXONOMY_HALT.with(|c| c.replace(false));
@@ -18981,10 +18961,12 @@ impl Saturation {
                 }
                 Err(taxonomy::Halt::Stopped) => {
                     drop(ret);
+                    drop(tax_dirty);
                     return Err(poll(limits).err().unwrap_or(Error::Cancelled));
                 }
             }
         }
+        drop(tax_dirty);
         if !patched_tax {
             let retain_tax = !is_partial
                 && consistent
@@ -20117,7 +20099,7 @@ impl Saturation {
         limits: &Limits,
         live_base: usize,
         normalized_peak: &mut usize,
-        mut cleared_out: Option<&mut Vec<Ex>>,
+        mut cleared_out: Option<&mut TaxDirty>,
     ) -> Result<ElInvalidateOutcome, Error> {
         let base = dynamic.map_or(self.ctx.len() as Ex, |d| d.base());
         let d_len = dynamic.map_or(0, |d| d.len());
@@ -20776,7 +20758,7 @@ impl Saturation {
                 c.clear();
                 mark_mod(e);
                 if let Some(out) = cleared_out.as_deref_mut() {
-                    out.push(e);
+                    out.push_named(&self.interner, e);
                 }
                 if !use_horn && let Some(rp) = self.el_deps.real_parent.get_mut(e as usize) {
                     *rp = saturate::REAL_NONE;
@@ -20965,7 +20947,7 @@ impl Saturation {
         limits: &Limits,
         live_base: usize,
         normalized_peak: &mut usize,
-        mut cleared_out: Option<&mut Vec<Ex>>,
+        mut cleared_out: Option<&mut TaxDirty>,
     ) -> Result<usize, Error> {
         let base = dynamic.map_or(self.ctx.len() as Ex, |d| d.base());
         let count = dynamic.map_or(0, |d| d.len() as Ex);
@@ -21202,7 +21184,7 @@ impl Saturation {
                 }
                 c.clear();
                 if let Some(out) = cleared_out.as_deref_mut() {
-                    out.push(e);
+                    out.push_named(&self.interner, e);
                 }
             } else {
                 let mut st = c.st.lock();
@@ -21371,7 +21353,7 @@ impl Saturation {
         ix: &Index,
         renumbered: bool,
         budget: &mut Scratch<'_>,
-        mut cleared_out: Option<&mut Vec<Ex>>,
+        mut cleared_out: Option<&mut TaxDirty>,
     ) -> Result<usize, Error> {
         let nodes = &self.interner.nodes;
         // the two bit sets are in the budget's start, and the lists ask it as they grow
@@ -21464,7 +21446,7 @@ impl Saturation {
                     cleared += 1;
                 }
                 if let Some(out) = cleared_out.as_deref_mut() {
-                    out.push(e as Ex);
+                    out.push_named(&self.interner, e as Ex);
                 }
                 *st = saturate::State::default();
                 *c.started.get_mut() = false;
@@ -21639,6 +21621,50 @@ impl Saturation {
         Ok(Some(false))
     }
 
+    /// Like [`visit_satisfiable_named_subsumers`](Self::visit_satisfiable_named_subsumers),
+    /// but visits named subsumers even when `e` is marked unsatisfiable (`bottom == true`),
+    /// returning `Ok(Some(bottom))` after polling `on_entry` for every stored entry.
+    fn visit_all_named_subsumers<E>(
+        &self,
+        e: Ex,
+        mut on_entry: impl FnMut() -> Result<(), E>,
+        mut f: impl FnMut(Ex) -> Result<(), E>,
+    ) -> Result<Option<bool>, E> {
+        if let Some((bottom, subs)) = self.worlds.get(&e) {
+            for &s in subs {
+                on_entry()?;
+                if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                    f(s)?;
+                }
+            }
+            return Ok(Some(*bottom));
+        }
+        let Some(c) = self.ctx.get(e as usize).and_then(|c| c.get()) else {
+            return Ok(None);
+        };
+        let st = c.st.lock();
+        let bottom = st.bottom;
+        match &st.subs {
+            saturate::Subs::List(list) => {
+                for &s in list {
+                    on_entry()?;
+                    if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                        f(s)?;
+                    }
+                }
+            }
+            saturate::Subs::Set(set) => {
+                for &s in set {
+                    on_entry()?;
+                    if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                        f(s)?;
+                    }
+                }
+            }
+        }
+        Ok(Some(bottom))
+    }
+
     /// Whether `owl:Thing`'s own row is guaranteed upward closed, so [`Saturation::describe`]
     /// does not need to scan the rows of every class equivalent to `owl:Thing`.
     fn top_row_closed(&self) -> bool {
@@ -21745,15 +21771,76 @@ impl Scratch<'_> {
     }
 }
 
-/// Appends every expression id whose bit is set in `bits` into `out` and clears the
-/// corresponding words so repeated drains during multi-phase saturation stay linear.
-fn drain_modified_bits(bits: &[std::sync::atomic::AtomicU64], out: &mut Vec<Ex>) {
+/// Fixed-capacity, pre-admitted buffer of dirty named-class/`TOP` expression ids for
+/// incremental taxonomy patching. Never reallocates during invalidation or bit draining;
+/// deduplicates in place when full and marks `overflow` to trigger a clean full rebuild
+/// if distinct dirty classes exceed the patch threshold.
+struct TaxDirty {
+    items: Vec<Ex>,
+    overflow: bool,
+}
+
+impl TaxDirty {
+    fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            overflow: false,
+        }
+    }
+
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(cap),
+            overflow: false,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.items
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Ex>())
+    }
+
+    fn as_slice(&self) -> &[Ex] {
+        &self.items
+    }
+
+    fn push(&mut self, ex: Ex) {
+        if self.overflow || self.items.capacity() == 0 {
+            return;
+        }
+        if self.items.len() == self.items.capacity() {
+            self.items.sort_unstable();
+            self.items.dedup();
+            if self.items.len() == self.items.capacity() {
+                self.overflow = true;
+                return;
+            }
+        }
+        self.items.push(ex);
+    }
+
+    fn push_named(&mut self, interner: &Interner, ex: Ex) {
+        if ex == TOP || matches!(interner.nodes.get(ex as usize), Some(Node::Class(_))) {
+            self.push(ex);
+        }
+    }
+}
+
+/// Appends every named-class or `TOP` expression id whose bit is set in `bits` into `out`
+/// and clears the corresponding words so repeated drains during multi-phase saturation stay
+/// linear without reallocating `out`.
+fn drain_modified_bits(
+    bits: &[std::sync::atomic::AtomicU64],
+    interner: &Interner,
+    out: &mut TaxDirty,
+) {
     for (wi, word) in bits.iter().enumerate() {
         let mut w = word.swap(0, std::sync::atomic::Ordering::Relaxed);
         while w != 0 {
             let tz = w.trailing_zeros() as usize;
             let ex = (wi * 64 + tz) as Ex;
-            out.push(ex);
+            out.push_named(interner, ex);
             w &= w - 1;
         }
     }

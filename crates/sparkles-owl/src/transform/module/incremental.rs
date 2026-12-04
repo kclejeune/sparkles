@@ -4,12 +4,13 @@
 //! index and re-extract bottom-locality modules for every class on every edit.
 //! [`RetainedCoverage`] persists the mutable locality index, the frozen base module
 //! (`bottom_mod(∅)`), and per-entity clean/dirty status across edits. On an edit
-//! `(added, removed)`, it patches the index in `O(|added| + |removed|)` time and computes
-//! the exact set of entities that can reach any trigger of a changed or toggled left-out
-//! axiom via backward traversal of the entity-to-trigger dependency graph, re-extracting
-//! only those affected classes. Whenever the base module, terminology gate, consistency
-//! verdict, or work budget is affected, it cleanly falls back to recomputing on the
-//! patched index or a full fresh pass.
+//! `(added, removed)`, it patches the index in `O(|added| + |removed|)` time using O(1)
+//! positional swap-remove adjacency lists and running physical-capacity accounting, then
+//! computes the exact set of entities that can reach any trigger of a changed or toggled
+//! left-out axiom via backward traversal of the entity-to-trigger dependency graph,
+//! re-extracting only those affected classes. Whenever Layer 2 consistency, Layer 3 base,
+//! terminology mode, work-budget headroom, or affected closure threshold is exceeded, it
+//! falls back cleanly to recomputing on the patched index or a fresh deterministic pass.
 
 use super::{
     CoverageRefs, Halt, Index, Lits, Meter, Mode, POLL_EVERY, Sig, Stopped, Work, assertion_or_key,
@@ -27,17 +28,29 @@ use std::sync::Arc;
 /// before falling back to a full re-extraction pass on the retained index.
 const AFFECTED_FLOOR: usize = 4096;
 
+/// Sentinel for `Slot::empty_pos` when the slot is not in `empty_triggers`.
+const NO_EMPTY_POS: u32 = u32::MAX;
+
 /// One logical non-declaration axiom stored in [`RetainedCoverage`].
 struct Slot {
     kind: Arc<AxiomKind>,
+    /// Cached immutable bytes for `size_of::<AxiomKind>() + axiom_retained_heap_bytes(&kind)`.
+    payload_bytes: usize,
     sig: Vec<u32>,
+    /// Position of this slot in `by_entity[sig[i]]`, parallel to `sig`.
+    entity_pos: Vec<u32>,
     triggers: Vec<u32>,
+    /// Position of this slot in `by_trigger[triggers[i]]`, parallel to `triggers`.
+    trigger_pos: Vec<u32>,
     needs: Option<Vec<Vec<u32>>>,
+    /// Cached immutable heap bytes of `needs`.
+    needs_bytes: usize,
     lits: Lits,
     assertion_or_key: bool,
     names_nominal: bool,
     left: bool,
-    in_empty_triggers: bool,
+    /// Index in `empty_triggers`, or [`NO_EMPTY_POS`] if absent.
+    empty_pos: u32,
 }
 
 impl Slot {
@@ -48,24 +61,13 @@ impl Slot {
         }
     }
 
-    fn bytes(&self) -> usize {
-        let needs_bytes = match &self.needs {
-            None => 0,
-            Some(alts) => alts
-                .capacity()
-                .saturating_mul(size_of::<Vec<u32>>())
-                .saturating_add(
-                    alts.iter()
-                        .map(|s| s.capacity().saturating_mul(size_of::<u32>()))
-                        .fold(0usize, usize::saturating_add),
-                ),
-        };
-        size_of::<Slot>()
-            .saturating_add(size_of::<AxiomKind>())
-            .saturating_add(axiom_retained_heap_bytes(&self.kind))
+    fn heap_bytes(&self) -> usize {
+        self.payload_bytes
             .saturating_add(self.sig.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.entity_pos.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(self.triggers.capacity().saturating_mul(size_of::<u32>()))
-            .saturating_add(needs_bytes)
+            .saturating_add(self.trigger_pos.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.needs_bytes)
     }
 }
 
@@ -74,10 +76,15 @@ pub(crate) struct RetainedCoverage {
     axioms: Vec<Option<Slot>>,
     free_slots: Vec<u32>,
     axiom_map: FxHashMap<Arc<AxiomKind>, (u32, u32)>,
+    axiom_map_table_bytes: usize,
+    axiom_map_tombstones: usize,
     ids: FxHashMap<Arc<str>, u32>,
+    ids_table_bytes: usize,
     names: Vec<Arc<str>>,
-    by_trigger: Vec<Vec<u32>>,
-    by_entity: Vec<Vec<u32>>,
+    /// `(slot_id, idx_in_slot_triggers)` for O(1) swap-remove.
+    by_trigger: Vec<Vec<(u32, u32)>>,
+    /// `(slot_id, idx_in_slot_sig)` for O(1) swap-remove.
+    by_entity: Vec<Vec<(u32, u32)>>,
     top_op_count: u32,
     tbox_nominal_count: u32,
     assertion_count: u32,
@@ -99,17 +106,23 @@ pub(crate) struct RetainedCoverage {
     stamp: u32,
     /// Per-entity cached status from the last pass: 0 = unknown, 1 = clean, 2 = dirty.
     status: Vec<u8>,
-    /// Estimated heap bytes retained by this struct.
+    /// Proven upper bound on work a fresh cold pass over the current ontology would perform.
+    /// Warm status reuse is only permitted when `full_work_used <= budget` and incremental
+    /// work fits within `budget - full_work_used`, preserving cold bounded results identically.
+    full_work_used: usize,
+    /// Running physical heap-capacity bytes retained by this struct (maintained in O(1) per
+    /// allocation/deallocation without scanning the whole ontology).
     bytes: usize,
 }
 
 impl RetainedCoverage {
-    /// Estimated retained heap bytes of this incremental coverage cache.
+    /// Running retained physical heap bytes of this incremental coverage cache.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
 
-    fn compute_bytes(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn compute_bytes_full(&self) -> usize {
         let mut total = size_of::<Self>()
             .saturating_add(
                 self.axioms
@@ -117,24 +130,18 @@ impl RetainedCoverage {
                     .saturating_mul(size_of::<Option<Slot>>()),
             )
             .saturating_add(self.free_slots.capacity().saturating_mul(size_of::<u32>()))
-            .saturating_add(hash_table_size(
-                self.axiom_map.capacity(),
-                size_of::<(Arc<AxiomKind>, (u32, u32))>(),
-            ))
-            .saturating_add(hash_table_size(
-                self.ids.capacity(),
-                size_of::<(Arc<str>, u32)>(),
-            ))
+            .saturating_add(self.axiom_map_table_bytes)
+            .saturating_add(self.ids_table_bytes)
             .saturating_add(self.names.capacity().saturating_mul(size_of::<Arc<str>>()))
             .saturating_add(
                 self.by_trigger
                     .capacity()
-                    .saturating_mul(size_of::<Vec<u32>>()),
+                    .saturating_mul(size_of::<Vec<(u32, u32)>>()),
             )
             .saturating_add(
                 self.by_entity
                     .capacity()
-                    .saturating_mul(size_of::<Vec<u32>>()),
+                    .saturating_mul(size_of::<Vec<(u32, u32)>>()),
             )
             .saturating_add(
                 self.empty_triggers
@@ -149,17 +156,16 @@ impl RetainedCoverage {
             .saturating_add(self.mod_stamp.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(self.status.capacity());
         for s in self.axioms.iter().flatten() {
-            total = total.saturating_add(s.bytes());
+            total = total.saturating_add(s.heap_bytes());
         }
         for name in &self.names {
-            // Arc<str> inner allocation (refcounts + UTF-8 bytes)
             total = total.saturating_add(16usize.saturating_add(name.len()));
         }
         for list in &self.by_trigger {
-            total = total.saturating_add(list.capacity().saturating_mul(size_of::<u32>()));
+            total = total.saturating_add(list.capacity().saturating_mul(size_of::<(u32, u32)>()));
         }
         for list in &self.by_entity {
-            total = total.saturating_add(list.capacity().saturating_mul(size_of::<u32>()));
+            total = total.saturating_add(list.capacity().saturating_mul(size_of::<(u32, u32)>()));
         }
         total
     }
@@ -168,42 +174,119 @@ impl RetainedCoverage {
         self.ids.get(iri).copied()
     }
 
+    /// Pushes `x` onto a retained `Vec<T>` via `meter` and updates `running_bytes` with the
+    /// exact physical capacity delta.
+    fn push_retained<T>(
+        v: &mut Vec<T>,
+        x: T,
+        running_bytes: &mut usize,
+        meter: &Meter<'_>,
+    ) -> Result<(), Stopped> {
+        let old_bytes = v.capacity().saturating_mul(size_of::<T>());
+        if !meter.push(v, x) {
+            return Err(Stopped::Memory);
+        }
+        let new_bytes = v.capacity().saturating_mul(size_of::<T>());
+        *running_bytes = running_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        Ok(())
+    }
+
+    /// Resizes a retained `Vec<T>` via `meter.resize_vec` and updates `running_bytes` with
+    /// the exact physical capacity delta.
+    fn resize_retained<T: Clone>(
+        v: &mut Vec<T>,
+        new_len: usize,
+        val: T,
+        running_bytes: &mut usize,
+        meter: &Meter<'_>,
+    ) -> Result<(), Stopped> {
+        let old_bytes = v.capacity().saturating_mul(size_of::<T>());
+        if !meter.resize_vec(v, new_len, val) {
+            return Err(Stopped::Memory);
+        }
+        let new_bytes = v.capacity().saturating_mul(size_of::<T>());
+        *running_bytes = running_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        Ok(())
+    }
+
+    /// Replaces a retained `Vec<T>` with `replacement`, adjusting `running_bytes` and freeing
+    /// the dropped buffer from `meter` (assuming `replacement` was already admitted into `meter`).
+    fn replace_retained<T>(
+        dst: &mut Vec<T>,
+        replacement: Vec<T>,
+        running_bytes: &mut usize,
+        meter: &Meter<'_>,
+    ) {
+        let old_bytes = dst.capacity().saturating_mul(size_of::<T>());
+        let new_bytes = replacement.capacity().saturating_mul(size_of::<T>());
+        *dst = replacement;
+        meter.free(old_bytes);
+        *running_bytes = running_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+    }
+
+    /// Clears and shrinks a retained `Vec<T>` to capacity 0, freeing its buffer from both
+    /// `running_bytes` and `meter`.
+    fn drop_retained_vec<T>(v: &mut Vec<T>, running_bytes: &mut usize, meter: &Meter<'_>) {
+        let old_bytes = v.capacity().saturating_mul(size_of::<T>());
+        *v = Vec::new();
+        meter.free(old_bytes);
+        *running_bytes = running_bytes.saturating_sub(old_bytes);
+    }
+
     fn intern_entity(&mut self, iri: &str, meter: &Meter<'_>) -> Result<u32, Stopped> {
         if let Some(&id) = self.ids.get(iri) {
             return Ok(id);
         }
-        // One Arc<str> allocation shared between `ids` and `names`.
-        if !meter.grow(16usize.saturating_add(iri.len())) {
+        let str_bytes = 16usize.saturating_add(iri.len());
+        if !meter.grow(str_bytes) {
             return Err(Stopped::Memory);
         }
         let id = u32::try_from(self.names.len()).map_err(|_| Stopped::Memory)?;
         let arc: Arc<str> = Arc::from(iri);
-        if !meter.push(&mut self.names, Arc::clone(&arc)) {
-            return Err(Stopped::Memory);
-        }
-        if !meter.push(&mut self.by_entity, Vec::new()) {
-            return Err(Stopped::Memory);
-        }
-        if !meter.push(&mut self.by_trigger, Vec::new()) {
-            return Err(Stopped::Memory);
-        }
+        self.bytes = self.bytes.saturating_add(str_bytes);
+        Self::push_retained(&mut self.names, Arc::clone(&arc), &mut self.bytes, meter)?;
+        Self::push_retained(&mut self.by_entity, Vec::new(), &mut self.bytes, meter)?;
+        Self::push_retained(&mut self.by_trigger, Vec::new(), &mut self.bytes, meter)?;
+        let entry = size_of::<(Arc<str>, u32)>();
+        let mut admitted_new = None;
         if self.ids.len() == self.ids.capacity() {
             let cap = self.ids.capacity();
-            let entry = size_of::<(Arc<str>, u32)>();
-            let old = hash_table_size(cap, entry);
+            let old = self.ids_table_bytes;
             let new = next_hash_table_bytes(cap, entry).unwrap_or(usize::MAX);
             if !meter.regrow(old, new) {
                 return Err(Stopped::Memory);
             }
+            admitted_new = Some((old, new));
         }
         self.ids.insert(arc, id);
+        if let Some((old, new)) = admitted_new {
+            let actual = hash_table_size(self.ids.capacity(), entry);
+            if actual < new {
+                meter.free(new - actual);
+            } else if actual > new && !meter.grow(actual - new) {
+                return Err(Stopped::Memory);
+            }
+            self.bytes = self.bytes.saturating_sub(old).saturating_add(actual);
+            self.ids_table_bytes = actual;
+        }
         Ok(id)
     }
 
     /// Inserts one logical non-declaration axiom `k` into the mutable index.
     /// Returns `Ok(Some(slot_id))` when a new distinct axiom slot was created,
     /// or `Ok(None)` when `k` was already present (its multiplicity was incremented).
-    fn insert_axiom(&mut self, k: &AxiomKind, meter: &Meter<'_>) -> Result<Option<u32>, Stopped> {
+    fn insert_axiom(
+        &mut self,
+        k: &AxiomKind,
+        stop: &dyn Fn() -> bool,
+        meter: &Meter<'_>,
+    ) -> Result<Option<u32>, Stopped> {
         if let Some((_, count)) = self.axiom_map.get_mut(k) {
             *count = count.saturating_add(1);
             return Ok(None);
@@ -227,20 +310,27 @@ impl RetainedCoverage {
             free
         } else {
             let next = u32::try_from(self.axioms.len()).map_err(|_| Stopped::Memory)?;
-            if !meter.push(&mut self.axioms, None) {
+            if Self::push_retained(&mut self.axioms, None, &mut self.bytes, meter).is_err() {
+                meter.free(walk);
                 return Err(Stopped::Memory);
             }
             next
         };
 
         let mut has_top_op = false;
-        if !meter.grow(s.0.len().saturating_mul(size_of::<u32>())) {
+        let sig_init_bytes = s.0.len().saturating_mul(size_of::<u32>()).saturating_mul(2);
+        if !meter.grow(sig_init_bytes) {
             meter.free(walk);
-            self.free_slots.push(slot_id);
+            let _ = Self::push_retained(&mut self.free_slots, slot_id, &mut self.bytes, meter);
             return Err(Stopped::Memory);
         }
         let mut sig = Vec::with_capacity(s.0.len());
-        for e in s.0 {
+        let mut entity_pos = Vec::with_capacity(s.0.len());
+        for (i, e) in s.0.into_iter().enumerate() {
+            if polled(i, stop) {
+                meter.free(walk.saturating_add(sig_init_bytes));
+                return Err(Stopped::Caller);
+            }
             let iri = e.iri().as_str();
             if iri == vocab::OWL_TOP_OBJECT_PROPERTY {
                 has_top_op = true;
@@ -248,54 +338,96 @@ impl RetainedCoverage {
             let id = match self.intern_entity(iri, meter) {
                 Ok(id) => id,
                 Err(err) => {
-                    meter.free(walk);
+                    meter.free(walk.saturating_add(sig_init_bytes));
                     return Err(err);
                 }
             };
             if !sig.contains(&id) {
-                sig.push(id);
-                if !meter.push(&mut self.by_entity[id as usize], slot_id) {
-                    meter.free(walk);
+                let sig_idx = sig.len() as u32;
+                let pos = self.by_entity[id as usize].len() as u32;
+                if Self::push_retained(
+                    &mut self.by_entity[id as usize],
+                    (slot_id, sig_idx),
+                    &mut self.bytes,
+                    meter,
+                )
+                .is_err()
+                {
+                    meter.free(walk.saturating_add(sig_init_bytes));
                     return Err(Stopped::Memory);
                 }
+                sig.push(id);
+                entity_pos.push(pos);
             }
         }
+        self.bytes = self
+            .bytes
+            .saturating_add(sig.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(entity_pos.capacity().saturating_mul(size_of::<u32>()));
 
-        let needs = match alts {
-            None => None,
+        let (needs, needs_bytes) = match alts {
+            None => (None, 0usize),
             Some(alts) => {
                 let kept = |set: &Vec<&str>| set.iter().all(|iri| self.ids.contains_key(*iri));
-                let bytes = alts
-                    .len()
+                let outer_cap = alts.len();
+                let mut inner_bytes = 0usize;
+                for (i, set) in alts.iter().enumerate() {
+                    if polled(i, stop) {
+                        meter.free(walk);
+                        return Err(Stopped::Caller);
+                    }
+                    if kept(set) {
+                        inner_bytes =
+                            inner_bytes.saturating_add(set.len().saturating_mul(size_of::<u32>()));
+                    }
+                }
+                let bytes = outer_cap
                     .saturating_mul(size_of::<Vec<u32>>())
-                    .saturating_add(
-                        alts.iter()
-                            .filter(|set| kept(set))
-                            .map(|set| set.len().saturating_mul(size_of::<u32>()))
-                            .fold(0usize, usize::saturating_add),
-                    );
+                    .saturating_add(inner_bytes);
                 if !meter.grow(bytes) {
                     meter.free(walk);
                     return Err(Stopped::Memory);
                 }
-                let mut out: Vec<Vec<u32>> = Vec::with_capacity(alts.len());
+                let mut out: Vec<Vec<u32>> = Vec::with_capacity(outer_cap);
+                let mut actual_bytes = out.capacity().saturating_mul(size_of::<Vec<u32>>());
                 for set in alts.iter().filter(|set| kept(set)) {
                     let mut ids = Vec::with_capacity(set.len());
                     ids.extend(set.iter().map(|iri| self.ids[*iri]));
+                    actual_bytes = actual_bytes
+                        .saturating_add(ids.capacity().saturating_mul(size_of::<u32>()));
                     out.push(ids);
                 }
-                Some(out)
+                if actual_bytes > bytes && !meter.grow(actual_bytes - bytes) {
+                    meter.free(walk);
+                    return Err(Stopped::Memory);
+                } else if actual_bytes < bytes {
+                    meter.free(bytes - actual_bytes);
+                }
+                self.bytes = self.bytes.saturating_add(actual_bytes);
+                (Some(out), actual_bytes)
             }
         };
 
         let mut triggers = Vec::new();
-        for iri in deps {
+        let mut trigger_pos = Vec::new();
+        for (i, iri) in deps.into_iter().enumerate() {
+            if polled(i, stop) {
+                meter.free(walk);
+                return Err(Stopped::Caller);
+            }
             if let Some(&id) = self.ids.get(iri) {
-                if !meter.push(&mut triggers, id) {
-                    meter.free(walk);
-                    return Err(Stopped::Memory);
-                }
-                if !meter.push(&mut self.by_trigger[id as usize], slot_id) {
+                let trig_idx = triggers.len() as u32;
+                let pos = self.by_trigger[id as usize].len() as u32;
+                if Self::push_retained(&mut triggers, id, &mut self.bytes, meter).is_err()
+                    || Self::push_retained(&mut trigger_pos, pos, &mut self.bytes, meter).is_err()
+                    || Self::push_retained(
+                        &mut self.by_trigger[id as usize],
+                        (slot_id, trig_idx),
+                        &mut self.bytes,
+                        meter,
+                    )
+                    .is_err()
+                {
                     meter.free(walk);
                     return Err(Stopped::Memory);
                 }
@@ -304,38 +436,70 @@ impl RetainedCoverage {
 
         let is_assertion = assertion_or_key(k);
         let has_nom = names_nominal(k);
-        let kind_bytes = size_of::<AxiomKind>().saturating_add(axiom_retained_heap_bytes(k));
-        if !meter.grow(kind_bytes) {
+        let payload_bytes = size_of::<AxiomKind>().saturating_add(axiom_retained_heap_bytes(k));
+        if !meter.grow(payload_bytes) {
             meter.free(walk);
             return Err(Stopped::Memory);
         }
+        self.bytes = self.bytes.saturating_add(payload_bytes);
         let kind = Arc::new(k.clone());
-        if self.axiom_map.len() == self.axiom_map.capacity() {
-            let cap = self.axiom_map.capacity();
-            let entry = size_of::<(Arc<AxiomKind>, (u32, u32))>();
-            let old = hash_table_size(cap, entry);
-            let new = next_hash_table_bytes(cap, entry).unwrap_or(usize::MAX);
+
+        // Tombstone-aware hash-table growth admission: hashbrown can rehash when
+        // `len + tombstones >= capacity`, overlapping old and new bucket allocations.
+        let map_entry = size_of::<(Arc<AxiomKind>, (u32, u32))>();
+        let old_cap = self.axiom_map.capacity();
+        let mut admitted_map = None;
+        if self
+            .axiom_map
+            .len()
+            .saturating_add(self.axiom_map_tombstones)
+            >= old_cap
+        {
+            let old = self.axiom_map_table_bytes;
+            let new = next_hash_table_bytes(old_cap, map_entry).unwrap_or(usize::MAX);
             if !meter.regrow(old, new) {
                 meter.free(walk);
                 return Err(Stopped::Memory);
             }
+            admitted_map = Some((old, new));
         }
         self.axiom_map.insert(Arc::clone(&kind), (slot_id, 1));
+        if let Some((old, new)) = admitted_map {
+            let new_cap = self.axiom_map.capacity();
+            let actual = hash_table_size(new_cap, map_entry);
+            if new_cap != old_cap || self.axiom_map_tombstones > 0 {
+                self.axiom_map_tombstones = 0;
+            }
+            if actual < new {
+                meter.free(new - actual);
+            } else if actual > new && !meter.grow(actual - new) {
+                meter.free(walk);
+                return Err(Stopped::Memory);
+            }
+            self.bytes = self.bytes.saturating_sub(old).saturating_add(actual);
+            self.axiom_map_table_bytes = actual;
+        }
 
         let mut slot = Slot {
             kind,
+            payload_bytes,
             sig,
+            entity_pos,
             triggers,
+            trigger_pos,
             needs,
+            needs_bytes,
             lits,
             assertion_or_key: is_assertion,
             names_nominal: has_nom,
             left: false,
-            in_empty_triggers: false,
+            empty_pos: NO_EMPTY_POS,
         };
         if slot.has_empty_trigger() {
-            slot.in_empty_triggers = true;
-            if !meter.push(&mut self.empty_triggers, slot_id) {
+            slot.empty_pos = self.empty_triggers.len() as u32;
+            if Self::push_retained(&mut self.empty_triggers, slot_id, &mut self.bytes, meter)
+                .is_err()
+            {
                 meter.free(walk);
                 return Err(Stopped::Memory);
             }
@@ -354,38 +518,82 @@ impl RetainedCoverage {
         Ok(Some(slot_id))
     }
 
-    /// Removes one occurrence of logical non-declaration axiom `k`.
-    /// Returns `Ok(Some(removed_slot))` if the axiom was completely removed,
-    /// `Ok(None)` if multiplicity remained > 0, or `Err(())` if `k` was not found.
-    fn remove_axiom(&mut self, k: &AxiomKind) -> Result<Option<(u32, Slot)>, ()> {
+    /// Removes one occurrence of logical non-declaration axiom `k` in O(|sig(k)| + |triggers(k)|)
+    /// time using O(1) swap-remove positional adjacency lists and metered free-list growth.
+    ///
+    /// Returns `Ok(Some((slot_id, removed_slot)))` if the axiom was completely removed,
+    /// `Ok(None)` if multiplicity remained > 0, or `Err(RemoveErr::Missing)` if not found.
+    fn remove_axiom(
+        &mut self,
+        k: &AxiomKind,
+        stop: &dyn Fn() -> bool,
+        meter: &Meter<'_>,
+    ) -> Result<Option<(u32, Slot)>, RemoveErr> {
         let Some((slot_id, count)) = self.axiom_map.get_mut(k) else {
-            return Err(());
+            return Err(RemoveErr::Missing);
         };
         if *count > 1 {
             *count -= 1;
             return Ok(None);
         }
         let slot_id = *slot_id;
-        self.axiom_map.remove(k);
-        let slot = self.axioms[slot_id as usize].take().ok_or(())?;
-        self.free_slots.push(slot_id);
+        // Meter `free_slots` growth BEFORE mutating state so a memory refusal leaves
+        // nothing uncharged.
+        Self::push_retained(&mut self.free_slots, slot_id, &mut self.bytes, meter)
+            .map_err(RemoveErr::Stopped)?;
 
-        for &e in &slot.sig {
+        // Physical hash-table bytes stay allocated across tombstones; do NOT subtract
+        // `axiom_map_table_bytes`.
+        self.axiom_map.remove(k);
+        self.axiom_map_tombstones = self.axiom_map_tombstones.saturating_add(1);
+
+        let slot = self.axioms[slot_id as usize]
+            .take()
+            .ok_or(RemoveErr::Missing)?;
+        let slot_bytes = slot.heap_bytes();
+        self.bytes = self.bytes.saturating_sub(slot_bytes);
+        meter.free(slot_bytes);
+
+        for (i, (&e, &pos)) in slot.sig.iter().zip(&slot.entity_pos).enumerate() {
+            if polled(i, stop) {
+                return Err(RemoveErr::Stopped(Stopped::Caller));
+            }
             let list = &mut self.by_entity[e as usize];
-            if let Some(pos) = list.iter().position(|&x| x == slot_id) {
-                list.swap_remove(pos);
+            let p = pos as usize;
+            debug_assert!(p < list.len() && list[p].0 == slot_id);
+            list.swap_remove(p);
+            if p < list.len() {
+                let (moved_slot, moved_idx) = list[p];
+                if let Some(ms) = self.axioms[moved_slot as usize].as_mut() {
+                    ms.entity_pos[moved_idx as usize] = pos;
+                }
             }
         }
-        for &t in &slot.triggers {
+        for (i, (&t, &pos)) in slot.triggers.iter().zip(&slot.trigger_pos).enumerate() {
+            if polled(i, stop) {
+                return Err(RemoveErr::Stopped(Stopped::Caller));
+            }
             let list = &mut self.by_trigger[t as usize];
-            if let Some(pos) = list.iter().position(|&x| x == slot_id) {
-                list.swap_remove(pos);
+            let p = pos as usize;
+            debug_assert!(p < list.len() && list[p].0 == slot_id);
+            list.swap_remove(p);
+            if p < list.len() {
+                let (moved_slot, moved_idx) = list[p];
+                if let Some(ms) = self.axioms[moved_slot as usize].as_mut() {
+                    ms.trigger_pos[moved_idx as usize] = pos;
+                }
             }
         }
-        if slot.in_empty_triggers
-            && let Some(pos) = self.empty_triggers.iter().position(|&x| x == slot_id)
-        {
-            self.empty_triggers.swap_remove(pos);
+        if slot.empty_pos != NO_EMPTY_POS {
+            let p = slot.empty_pos as usize;
+            debug_assert!(p < self.empty_triggers.len() && self.empty_triggers[p] == slot_id);
+            self.empty_triggers.swap_remove(p);
+            if p < self.empty_triggers.len() {
+                let moved_slot = self.empty_triggers[p];
+                if let Some(ms) = self.axioms[moved_slot as usize].as_mut() {
+                    ms.empty_pos = slot.empty_pos;
+                }
+            }
         }
         if let Some(top_op_id) = self.id(vocab::OWL_TOP_OBJECT_PROPERTY)
             && slot.sig.contains(&top_op_id)
@@ -403,6 +611,8 @@ impl RetainedCoverage {
     /// Builds a fresh [`RetainedCoverage`] from `axioms` and runs the full coverage pass.
     /// Returns `(Some(cov), refs)` when the cache is valid and did not hit `over_budget`,
     /// or `(None, refs)` when the pass is trivial, inconsistent, or hit `over_budget`.
+    ///
+    /// On `Ok((Some(cov), refs))`, `meter` settles to retain `cov.bytes() + refs_incomplete_bytes`.
     pub(crate) fn build_and_cover<'c>(
         axioms: &[&AxiomKind],
         left_out: &[&AxiomKind],
@@ -416,9 +626,13 @@ impl RetainedCoverage {
         let mark = meter.mark();
         let res =
             Self::build_and_cover_inner(axioms, left_out, consistent, classes, budget, stop, meter);
-        let kept = res.as_ref().map_or(0, |(_, c)| {
-            c.incomplete.capacity().saturating_mul(size_of::<&Class>())
-        });
+        let kept = match &res {
+            Ok((cov, c)) => cov
+                .as_ref()
+                .map_or(0, |r| r.bytes())
+                .saturating_add(c.incomplete.capacity().saturating_mul(size_of::<&Class>())),
+            Err(_) => 0,
+        };
         meter.settle(mark, given, kept);
         res
     }
@@ -442,11 +656,17 @@ impl RetainedCoverage {
                 },
             ));
         }
+        if !meter.grow(size_of::<RetainedCoverage>()) {
+            return Err(Stopped::Memory);
+        }
         let mut cov = RetainedCoverage {
             axioms: Vec::new(),
             free_slots: Vec::new(),
             axiom_map: FxHashMap::default(),
+            axiom_map_table_bytes: 0,
+            axiom_map_tombstones: 0,
             ids: FxHashMap::default(),
+            ids_table_bytes: 0,
             names: Vec::new(),
             by_trigger: Vec::new(),
             by_entity: Vec::new(),
@@ -467,14 +687,15 @@ impl RetainedCoverage {
             mod_stamp: Vec::new(),
             stamp: 1,
             status: Vec::new(),
-            bytes: 0,
+            full_work_used: 0,
+            bytes: size_of::<RetainedCoverage>(),
         };
         for (i, &k) in axioms.iter().enumerate() {
             if polled(i, stop) {
                 return Err(Stopped::Caller);
             }
             if Index::indexed(k) {
-                let _ = cov.insert_axiom(k, meter)?;
+                let _ = cov.insert_axiom(k, stop, meter)?;
             }
         }
         cov.sync_left_out(left_out, stop, meter)?;
@@ -482,11 +703,11 @@ impl RetainedCoverage {
         if out.over_budget {
             return Ok((None, out));
         }
-        cov.bytes = cov.compute_bytes();
         Ok((Some(cov), out))
     }
 
-    /// Updates `left` flags on all slots from `left_out`, returning `(changed_slots, all_found)`.
+    /// Updates `left` flags on all slots from `left_out`, returning the list of toggled
+    /// slot IDs (allocated through `meter`; caller frees the returned vector's capacity).
     fn sync_left_out(
         &mut self,
         left_out: &[&AxiomKind],
@@ -497,6 +718,7 @@ impl RetainedCoverage {
         let mut all_found = true;
         for (i, &a) in left_out.iter().enumerate() {
             if polled(i, stop) {
+                meter.free(new_left.capacity().saturating_mul(size_of::<u32>()));
                 return Err(Stopped::Caller);
             }
             if !Index::indexed(a) {
@@ -504,6 +726,7 @@ impl RetainedCoverage {
             }
             if let Some(&(slot_id, _)) = self.axiom_map.get(a) {
                 if !meter.push(&mut new_left, slot_id) {
+                    meter.free(new_left.capacity().saturating_mul(size_of::<u32>()));
                     return Err(Stopped::Memory);
                 }
             } else {
@@ -513,29 +736,57 @@ impl RetainedCoverage {
         new_left.sort_unstable();
         new_left.dedup();
         let mut changed = Vec::new();
-        // Clear removed left-out marks
-        for &old_s in &self.left_slots {
+        for (i, &old_s) in self.left_slots.iter().enumerate() {
+            if polled(i, stop) {
+                meter.free(
+                    new_left
+                        .capacity()
+                        .saturating_add(changed.capacity())
+                        .saturating_mul(size_of::<u32>()),
+                );
+                return Err(Stopped::Caller);
+            }
             if new_left.binary_search(&old_s).is_err() {
                 if let Some(slot) = self.axioms.get_mut(old_s as usize).and_then(Option::as_mut) {
                     slot.left = false;
                 }
                 if !meter.push(&mut changed, old_s) {
+                    meter.free(
+                        new_left
+                            .capacity()
+                            .saturating_add(changed.capacity())
+                            .saturating_mul(size_of::<u32>()),
+                    );
                     return Err(Stopped::Memory);
                 }
             }
         }
-        // Set newly added left-out marks
-        for &new_s in &new_left {
+        for (i, &new_s) in new_left.iter().enumerate() {
+            if polled(i, stop) {
+                meter.free(
+                    new_left
+                        .capacity()
+                        .saturating_add(changed.capacity())
+                        .saturating_mul(size_of::<u32>()),
+                );
+                return Err(Stopped::Caller);
+            }
             if self.left_slots.binary_search(&new_s).is_err() {
                 if let Some(slot) = self.axioms.get_mut(new_s as usize).and_then(Option::as_mut) {
                     slot.left = true;
                 }
                 if !meter.push(&mut changed, new_s) {
+                    meter.free(
+                        new_left
+                            .capacity()
+                            .saturating_add(changed.capacity())
+                            .saturating_mul(size_of::<u32>()),
+                    );
                     return Err(Stopped::Memory);
                 }
             }
         }
-        self.left_slots = new_left;
+        Self::replace_retained(&mut self.left_slots, new_left, &mut self.bytes, meter);
         self.all_left_found = all_found;
         Ok(changed)
     }
@@ -562,28 +813,42 @@ impl RetainedCoverage {
             self.consistency_known = false;
             self.base_hit = false;
             self.bottom_hit = false;
-            self.base_sig.clear();
-            self.base_mod.clear();
-            self.layer2_sig.clear();
-            self.status.clear();
+            Self::drop_retained_vec(&mut self.base_sig, &mut self.bytes, meter);
+            Self::drop_retained_vec(&mut self.base_mod, &mut self.bytes, meter);
+            Self::drop_retained_vec(&mut self.layer2_sig, &mut self.bytes, meter);
+            Self::drop_retained_vec(&mut self.status, &mut self.bytes, meter);
+            self.full_work_used = 0;
             return Ok(CoverageRefs {
                 consistency_known: false,
                 incomplete: all(classes)?,
                 over_budget: false,
             });
         }
-        // Place left-out axioms first in each trigger/entity list so hits stop early.
+        // Place left-out axioms first in each trigger/entity list so hits stop early,
+        // and refresh O(1) positional indices right after sorting.
         let mut sorted = 0usize;
-        let axioms_ref = &self.axioms;
-        let is_left = |j: u32| {
-            axioms_ref
-                .get(j as usize)
-                .and_then(Option::as_ref)
-                .is_some_and(|s| s.left)
-        };
-        for list in self.by_trigger.iter_mut().chain(self.by_entity.iter_mut()) {
-            list.sort_unstable_by_key(|&j| (!is_left(j), j));
-            sorted = sorted.saturating_add(list.len().max(1));
+        for list in &mut self.by_trigger {
+            list.sort_unstable_by_key(|&(j, _)| {
+                let left = self
+                    .axioms
+                    .get(j as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|s| s.left);
+                (!left, j)
+            });
+            for (pos, &(slot_id, trig_idx)) in list.iter().enumerate() {
+                if let Some(slot) = self.axioms[slot_id as usize].as_mut() {
+                    slot.trigger_pos[trig_idx as usize] = pos as u32;
+                }
+                sorted = sorted.saturating_add(1);
+                if sorted >= POLL_EVERY {
+                    sorted = 0;
+                    if stop() {
+                        return Err(Stopped::Caller);
+                    }
+                }
+            }
+            sorted = sorted.saturating_add(1);
             if sorted >= POLL_EVERY {
                 sorted = 0;
                 if stop() {
@@ -591,8 +856,51 @@ impl RetainedCoverage {
                 }
             }
         }
-        self.empty_triggers
-            .sort_unstable_by_key(|&j| (!is_left(j), j));
+        for list in &mut self.by_entity {
+            list.sort_unstable_by_key(|&(j, _)| {
+                let left = self
+                    .axioms
+                    .get(j as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|s| s.left);
+                (!left, j)
+            });
+            for (pos, &(slot_id, sig_idx)) in list.iter().enumerate() {
+                if let Some(slot) = self.axioms[slot_id as usize].as_mut() {
+                    slot.entity_pos[sig_idx as usize] = pos as u32;
+                }
+                sorted = sorted.saturating_add(1);
+                if sorted >= POLL_EVERY {
+                    sorted = 0;
+                    if stop() {
+                        return Err(Stopped::Caller);
+                    }
+                }
+            }
+            sorted = sorted.saturating_add(1);
+            if sorted >= POLL_EVERY {
+                sorted = 0;
+                if stop() {
+                    return Err(Stopped::Caller);
+                }
+            }
+        }
+        self.empty_triggers.sort_unstable_by_key(|&j| {
+            let left = self
+                .axioms
+                .get(j as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|s| s.left);
+            (!left, j)
+        });
+        for (pos, &slot_id) in self.empty_triggers.iter().enumerate() {
+            if polled(pos, stop) {
+                return Err(Stopped::Caller);
+            }
+            if let Some(slot) = self.axioms[slot_id as usize].as_mut() {
+                slot.empty_pos = pos as u32;
+            }
+        }
 
         let work = Work {
             done: Cell::new(0),
@@ -616,20 +924,44 @@ impl RetainedCoverage {
         // Layer 1 base & Layer 2 consistency check
         let mut bottom = self.new_extraction(Mode::Bottom, false, &work)?;
         let Some(bottom_hit) = self.extract_hits(&mut bottom, &work) else {
+            meter.free(
+                bottom
+                    .sig
+                    .capacity()
+                    .saturating_add(bottom.in_mod.capacity()),
+            );
             return halted_err(&work);
         };
         self.bottom_hit = bottom_hit;
         if bottom_hit {
             let mut top = self.new_extraction(Mode::Top, false, &work)?;
             let Some(top_hit) = self.extract_hits(&mut top, &work) else {
+                meter.free(
+                    top.sig
+                        .capacity()
+                        .saturating_add(top.in_mod.capacity())
+                        .saturating_add(bottom.sig.capacity())
+                        .saturating_add(bottom.in_mod.capacity()),
+                );
                 return halted_err(&work);
             };
+            meter.free(top.sig.capacity().saturating_add(top.in_mod.capacity()));
+            drop(top);
             if top_hit {
+                meter.free(
+                    bottom
+                        .sig
+                        .capacity()
+                        .saturating_add(bottom.in_mod.capacity()),
+                );
+                drop(bottom);
                 self.consistency_known = false;
-                self.base_sig.clear();
-                self.base_mod.clear();
-                self.layer2_sig.clear();
-                self.status.clear();
+                self.base_hit = false;
+                Self::drop_retained_vec(&mut self.base_sig, &mut self.bytes, meter);
+                Self::drop_retained_vec(&mut self.base_mod, &mut self.bytes, meter);
+                Self::drop_retained_vec(&mut self.layer2_sig, &mut self.bytes, meter);
+                Self::drop_retained_vec(&mut self.status, &mut self.bytes, meter);
+                self.full_work_used = work.done.get();
                 return Ok(CoverageRefs {
                     consistency_known: false,
                     incomplete: all(classes)?,
@@ -641,51 +973,47 @@ impl RetainedCoverage {
         let terminology = self.top_op_count == 0 && self.tbox_nominal_count == 0;
         self.terminology_mode = terminology;
         let (base, base_hit) = if terminology && self.assertion_count > 0 {
-            // Keep Layer 2 bottom_mod(∅, O) signature when !bottom_hit so incremental edits
-            // know if an added axiom could touch Layer 2 consistency.
-            let freed = if !bottom_hit {
-                self.layer2_sig = std::mem::take(&mut bottom.sig);
-                bottom.in_mod.capacity()
+            if !bottom_hit {
+                let l2_sig = std::mem::take(&mut bottom.sig);
+                Self::replace_retained(&mut self.layer2_sig, l2_sig, &mut self.bytes, meter);
+                meter.free(bottom.in_mod.capacity());
             } else {
-                self.layer2_sig.clear();
-                bottom
-                    .sig
-                    .capacity()
-                    .saturating_add(bottom.in_mod.capacity())
-            };
+                Self::drop_retained_vec(&mut self.layer2_sig, &mut self.bytes, meter);
+                meter.free(
+                    bottom
+                        .sig
+                        .capacity()
+                        .saturating_add(bottom.in_mod.capacity()),
+                );
+            }
             drop(bottom);
-            meter.free(freed);
             let mut t = self.new_extraction(Mode::Bottom, true, &work)?;
             let Some(hit) = self.extract_hits(&mut t, &work) else {
+                meter.free(t.sig.capacity().saturating_add(t.in_mod.capacity()));
                 return halted_err(&work);
             };
             (t, hit)
         } else {
-            self.layer2_sig.clear();
+            Self::drop_retained_vec(&mut self.layer2_sig, &mut self.bytes, meter);
             (bottom, bottom_hit)
         };
         self.base_hit = base_hit;
+        Self::replace_retained(&mut self.base_sig, base.sig, &mut self.bytes, meter);
+        Self::replace_retained(&mut self.base_mod, base.in_mod, &mut self.bytes, meter);
         if base_hit {
-            self.base_sig = base.sig;
-            self.base_mod = base.in_mod;
-            self.status.clear();
+            Self::drop_retained_vec(&mut self.status, &mut self.bytes, meter);
+            self.full_work_used = work.done.get();
             return Ok(CoverageRefs {
                 consistency_known: true,
                 incomplete: all(classes)?,
                 over_budget: false,
             });
         }
-        self.base_sig = base.sig;
-        self.base_mod = base.in_mod;
         self.ensure_stamps(meter)?;
 
         let n_names = self.names.len();
-        let status_add = n_names.saturating_sub(self.status.capacity());
-        if status_add > 0 && !meter.grow(status_add) {
-            return Err(Stopped::Memory);
-        }
         self.status.clear();
-        self.status.resize(n_names, 0);
+        Self::resize_retained(&mut self.status, n_names, 0, &mut self.bytes, meter)?;
         for (e, &in_b) in self.base_sig.iter().enumerate() {
             if in_b {
                 self.status[e] = 1;
@@ -696,13 +1024,28 @@ impl RetainedCoverage {
         let mut over_budget = false;
         let mut added_ents: Vec<u32> = Vec::new();
         let mut queue: Vec<u32> = Vec::new();
-        for &c in classes {
+        for (i, &c) in classes.iter().enumerate() {
+            if polled(i, stop) {
+                meter.free(
+                    added_ents
+                        .capacity()
+                        .saturating_add(queue.capacity())
+                        .saturating_mul(size_of::<u32>()),
+                );
+                return Err(Stopped::Caller);
+            }
             if over_budget {
                 if self
                     .id(c.as_str())
                     .is_some_and(|id| self.status[id as usize] != 1)
                     && !meter.push(&mut incomplete, c)
                 {
+                    meter.free(
+                        added_ents
+                            .capacity()
+                            .saturating_add(queue.capacity())
+                            .saturating_mul(size_of::<u32>()),
+                    );
                     return Err(Stopped::Memory);
                 }
                 continue;
@@ -714,6 +1057,12 @@ impl RetainedCoverage {
                 1 => continue,
                 2 => {
                     if !meter.push(&mut incomplete, c) {
+                        meter.free(
+                            added_ents
+                                .capacity()
+                                .saturating_add(queue.capacity())
+                                .saturating_mul(size_of::<u32>()),
+                        );
                         return Err(Stopped::Memory);
                     }
                     continue;
@@ -725,17 +1074,45 @@ impl RetainedCoverage {
                 && !dirty
             {
                 match h {
-                    Halt::Stopped => return Err(Stopped::Caller),
-                    Halt::Memory => return Err(Stopped::Memory),
+                    Halt::Stopped => {
+                        meter.free(
+                            added_ents
+                                .capacity()
+                                .saturating_add(queue.capacity())
+                                .saturating_mul(size_of::<u32>()),
+                        );
+                        return Err(Stopped::Caller);
+                    }
+                    Halt::Memory => {
+                        meter.free(
+                            added_ents
+                                .capacity()
+                                .saturating_add(queue.capacity())
+                                .saturating_mul(size_of::<u32>()),
+                        );
+                        return Err(Stopped::Memory);
+                    }
                     Halt::Budget => {}
                 }
                 over_budget = true;
                 if !meter.push(&mut incomplete, c) {
+                    meter.free(
+                        added_ents
+                            .capacity()
+                            .saturating_add(queue.capacity())
+                            .saturating_mul(size_of::<u32>()),
+                    );
                     return Err(Stopped::Memory);
                 }
             } else if dirty {
                 self.status[id as usize] = 2;
                 if !meter.push(&mut incomplete, c) {
+                    meter.free(
+                        added_ents
+                            .capacity()
+                            .saturating_add(queue.capacity())
+                            .saturating_mul(size_of::<u32>()),
+                    );
                     return Err(Stopped::Memory);
                 }
             } else {
@@ -753,6 +1130,7 @@ impl RetainedCoverage {
         );
         incomplete.sort_unstable();
         incomplete.dedup();
+        self.full_work_used = work.done.get();
         Ok(CoverageRefs {
             consistency_known: true,
             incomplete,
@@ -763,9 +1141,11 @@ impl RetainedCoverage {
     /// Incrementally updates this [`RetainedCoverage`] for an edit `(added, removed)` and
     /// returns the exact [`CoverageRefs`] matching a fresh [`super::coverage_refs`] run.
     ///
-    /// Returns `Ok(None)` if the cache cannot be updated cleanly (for example, an axiom
-    /// mismatch or budget hit that needs a fresh deterministic pass); the caller should
-    /// drop the cache and fall back to [`super::coverage_refs`].
+    /// Expects `meter` to be initialized with `self.bytes()` already accounted in its live
+    /// balance (unified retained + scratch ledger).
+    ///
+    /// Returns `Ok(None)` if the cache cannot be updated cleanly or cannot prove the work
+    /// bound; the caller drops the cache and falls back to [`super::coverage_refs`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn patch_and_cover<'c>(
         &mut self,
@@ -778,15 +1158,15 @@ impl RetainedCoverage {
         stop: &dyn Fn() -> bool,
         meter: &Meter<'_>,
     ) -> Result<Option<CoverageRefs<'c>>, Stopped> {
-        let given = classes.capacity().saturating_mul(size_of::<&Class>());
-        let mark = meter.mark();
         let res = self.patch_and_cover_inner(
             added, removed, left_out, consistent, classes, budget, stop, meter,
         );
-        let kept = res.as_ref().ok().and_then(|o| o.as_ref()).map_or(0, |c| {
+        // Settle `meter` to retain `self.bytes() + refs.incomplete` on `Ok(Some(_))`, or
+        // `self.bytes()` on `Ok(None)` / `Err(_)` (the caller drops `self` and frees it).
+        let kept_refs = res.as_ref().ok().and_then(|o| o.as_ref()).map_or(0, |c| {
             c.incomplete.capacity().saturating_mul(size_of::<&Class>())
         });
-        meter.settle(mark, given, kept);
+        meter.settle(0, 0, self.bytes.saturating_add(kept_refs));
         res
     }
 
@@ -810,23 +1190,33 @@ impl RetainedCoverage {
         let prev_assertions = self.assertion_count;
         let mut base_invalidated = !self.consistency_known || self.base_hit;
         let mut layer2_invalidated = false;
+        let mut any_removed = false;
         let mut touched_triggers: Vec<u32> = Vec::new();
 
         // Apply removals first
         for (i, &k) in removed.iter().enumerate() {
             if polled(i, stop) {
+                meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
                 return Err(Stopped::Caller);
             }
             if !Index::indexed(k) {
                 continue;
             }
-            let removed_slot = match self.remove_axiom(k) {
+            let removed_slot = match self.remove_axiom(k, stop, meter) {
                 Ok(slot) => slot,
-                Err(()) => return Ok(None),
+                Err(RemoveErr::Missing) => {
+                    meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
+                    return Ok(None);
+                }
+                Err(RemoveErr::Stopped(s)) => {
+                    meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
+                    return Err(s);
+                }
             };
             let Some((slot_id, slot)) = removed_slot else {
                 continue;
             };
+            any_removed = true;
             if slot.left
                 && let Some(pos) = self.left_slots.iter().position(|&x| x == slot_id)
             {
@@ -840,7 +1230,7 @@ impl RetainedCoverage {
             {
                 base_invalidated = true;
             }
-            if slot.in_empty_triggers && (!prev_terminology || !slot.assertion_or_key) {
+            if slot.empty_pos != NO_EMPTY_POS && (!prev_terminology || !slot.assertion_or_key) {
                 base_invalidated = true;
             }
             if prev_terminology && slot.assertion_or_key {
@@ -852,6 +1242,7 @@ impl RetainedCoverage {
             }
             for &t in &slot.triggers {
                 if !meter.push(&mut touched_triggers, t) {
+                    meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
                     return Err(Stopped::Memory);
                 }
             }
@@ -861,14 +1252,26 @@ impl RetainedCoverage {
         let mut newly_added_slots: Vec<u32> = Vec::new();
         for (i, &k) in added.iter().enumerate() {
             if polled(i, stop) {
+                meter.free(
+                    touched_triggers
+                        .capacity()
+                        .saturating_add(newly_added_slots.capacity())
+                        .saturating_mul(size_of::<u32>()),
+                );
                 return Err(Stopped::Caller);
             }
             if !Index::indexed(k) {
                 continue;
             }
-            if let Some(slot_id) = self.insert_axiom(k, meter)?
+            if let Some(slot_id) = self.insert_axiom(k, stop, meter)?
                 && !meter.push(&mut newly_added_slots, slot_id)
             {
+                meter.free(
+                    touched_triggers
+                        .capacity()
+                        .saturating_add(newly_added_slots.capacity())
+                        .saturating_mul(size_of::<u32>()),
+                );
                 return Err(Stopped::Memory);
             }
         }
@@ -877,7 +1280,16 @@ impl RetainedCoverage {
         self.resize_state(meter)?;
 
         // Check whether any newly added slot invalidates base, Layer 2, or triggers
-        for &slot_id in &newly_added_slots {
+        for (i, &slot_id) in newly_added_slots.iter().enumerate() {
+            if polled(i, stop) {
+                meter.free(
+                    touched_triggers
+                        .capacity()
+                        .saturating_add(newly_added_slots.capacity())
+                        .saturating_mul(size_of::<u32>()),
+                );
+                return Err(Stopped::Caller);
+            }
             let Some(slot) = self.axioms[slot_id as usize].as_ref() else {
                 continue;
             };
@@ -896,6 +1308,12 @@ impl RetainedCoverage {
                 } else {
                     for &t in &slot.triggers {
                         if !meter.push(&mut touched_triggers, t) {
+                            meter.free(
+                                touched_triggers
+                                    .capacity()
+                                    .saturating_add(newly_added_slots.capacity())
+                                    .saturating_mul(size_of::<u32>()),
+                            );
                             return Err(Stopped::Memory);
                         }
                     }
@@ -923,20 +1341,56 @@ impl RetainedCoverage {
                 }
             }
         }
+        let any_added = !newly_added_slots.is_empty();
+        meter.free(
+            newly_added_slots
+                .capacity()
+                .saturating_mul(size_of::<u32>()),
+        );
+        drop(newly_added_slots);
 
         // Synchronize left_out marks
         let toggled_left = self.sync_left_out(left_out, stop, meter)?;
+        let any_toggled = !toggled_left.is_empty();
+
+        // Whenever Layer 2's consistency verdict relied on `top_mod(∅, O)` (`bottom_hit`),
+        // any axiom addition, removal, or exclusion mark change can alter the empty top
+        // module and expose or hide an exclusion. Recompute Layer 2 on the patched index.
+        if self.bottom_hit && (any_added || any_removed || any_toggled) {
+            layer2_invalidated = true;
+        }
+        // Any exclusion mark toggle when assertions are present can hit `bottom_mod(∅, O)`
+        // outside `base_mod` (`O \ A`).
+        if any_toggled && (prev_assertions > 0 || self.assertion_count > 0) {
+            layer2_invalidated = true;
+        }
+
         if !self.all_left_found {
+            meter.free(
+                touched_triggers
+                    .capacity()
+                    .saturating_add(toggled_left.capacity())
+                    .saturating_mul(size_of::<u32>()),
+            );
+            drop((touched_triggers, toggled_left));
             let out = self.recompute_all(&classes, budget, stop, meter)?;
-            self.bytes = self.compute_bytes();
             return Ok(Some(out));
         }
-        for &s in &toggled_left {
+        for (i, &s) in toggled_left.iter().enumerate() {
+            if polled(i, stop) {
+                meter.free(
+                    touched_triggers
+                        .capacity()
+                        .saturating_add(toggled_left.capacity())
+                        .saturating_mul(size_of::<u32>()),
+                );
+                return Err(Stopped::Caller);
+            }
             if self.base_mod.get(s as usize).copied().unwrap_or(false) {
                 base_invalidated = true;
             }
             if let Some(slot) = self.axioms.get(s as usize).and_then(Option::as_ref) {
-                if slot.in_empty_triggers {
+                if slot.empty_pos != NO_EMPTY_POS {
                     base_invalidated = true;
                 }
                 if prev_terminology && slot.assertion_or_key {
@@ -944,41 +1398,75 @@ impl RetainedCoverage {
                 }
                 for &t in &slot.triggers {
                     if !meter.push(&mut touched_triggers, t) {
+                        meter.free(
+                            touched_triggers
+                                .capacity()
+                                .saturating_add(toggled_left.capacity())
+                                .saturating_mul(size_of::<u32>()),
+                        );
                         return Err(Stopped::Memory);
                     }
                 }
             }
         }
+        meter.free(toggled_left.capacity().saturating_mul(size_of::<u32>()));
+        drop(toggled_left);
 
         let new_terminology = self.top_op_count == 0 && self.tbox_nominal_count == 0;
         if new_terminology != prev_terminology || base_invalidated || layer2_invalidated {
+            meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
+            drop(touched_triggers);
             let out = self.recompute_all(&classes, budget, stop, meter)?;
             if out.over_budget {
                 return Ok(None);
             }
-            self.bytes = self.compute_bytes();
             return Ok(Some(out));
         }
 
+        // Preserve cold bounded results identically: if the current work budget shrank below
+        // the recorded cold work upper bound, fall back to a fresh deterministic pass.
+        if budget < self.full_work_used {
+            meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
+            return Ok(None);
+        }
+
         // Fast incremental path: base, terminology gate, and Layer 2 consistency are provably
-        // unchanged. Find all entities that can reach any trigger of a changed/toggled axiom
-        // via backward BFS in `by_entity -> triggers`.
+        // unchanged. Bound both backward reachability and incremental re-extraction against
+        // the remaining cold-work headroom `budget - self.full_work_used`.
+        let remaining_budget = budget.saturating_sub(self.full_work_used);
+        let work = Work {
+            done: Cell::new(0),
+            budget: remaining_budget,
+            stop,
+            halted: Cell::new(None),
+            meter,
+        };
+
         touched_triggers.sort_unstable();
         touched_triggers.dedup();
         let cap = (self.names.len() / 4).max(AFFECTED_FLOOR);
-        let affected = self.backward_can_reach(&touched_triggers, cap, stop, meter)?;
-        let Some(affected) = affected else {
-            // Affected closure exceeded threshold: run full extraction on the patched index.
-            let out = self.recompute_all(&classes, budget, stop, meter)?;
-            if out.over_budget {
-                return Ok(None);
+        let affected = self.backward_can_reach(&touched_triggers, cap, &work)?;
+        meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
+        drop(touched_triggers);
+        let affected = match affected {
+            BackwardOutcome::Affected(v) => v,
+            BackwardOutcome::OverCap => {
+                // Affected closure exceeded threshold: run full extraction on the patched index.
+                let out = self.recompute_all(&classes, budget, stop, meter)?;
+                if out.over_budget {
+                    return Ok(None);
+                }
+                return Ok(Some(out));
             }
-            self.bytes = self.compute_bytes();
-            return Ok(Some(out));
+            BackwardOutcome::Budget => return Ok(None),
         };
 
         // Reset cached status ONLY for entities in `affected`.
-        for &e in &affected {
+        for (i, &e) in affected.iter().enumerate() {
+            if polled(i, stop) {
+                meter.free(affected.capacity().saturating_mul(size_of::<u32>()));
+                return Err(Stopped::Caller);
+            }
             if !self.base_sig[e as usize] {
                 self.status[e as usize] = 0;
             }
@@ -987,13 +1475,6 @@ impl RetainedCoverage {
         drop(affected);
 
         // Re-extract ONLY classes whose status is 0 (affected or newly introduced).
-        let work = Work {
-            done: Cell::new(0),
-            budget,
-            stop,
-            halted: Cell::new(None),
-            meter,
-        };
         let mut incomplete: Vec<&'c Class> = Vec::new();
         let mut added_ents: Vec<u32> = Vec::new();
         let mut queue: Vec<u32> = Vec::new();
@@ -1069,7 +1550,8 @@ impl RetainedCoverage {
         );
         incomplete.sort_unstable();
         incomplete.dedup();
-        self.bytes = self.compute_bytes();
+        // Maintain the sound upper bound `cold_work <= full_work_used <= budget`.
+        self.full_work_used = self.full_work_used.saturating_add(work.done.get());
         Ok(Some(CoverageRefs {
             consistency_known: true,
             incomplete,
@@ -1080,17 +1562,16 @@ impl RetainedCoverage {
     /// Computes all entities that can reach any seed in `seeds` along the forward
     /// trigger-to-signature dependency graph (via backward BFS in `by_entity`), avoiding
     /// entities already in `base_sig` and axioms in `base_mod` or excluded by
-    /// `terminology_mode`. Reuses `self.sig_stamp` for zero-allocation visited tracking.
-    /// Returns `Ok(None)` if the closure exceeds `cap`.
+    /// `terminology_mode`. Polls cancellation and charges `work.step()` inside seeding,
+    /// incoming adjacency lists, and inner trigger lists (including already-visited triggers).
     fn backward_can_reach(
         &mut self,
         seeds: &[u32],
         cap: usize,
-        stop: &dyn Fn() -> bool,
-        meter: &Meter<'_>,
-    ) -> Result<Option<Vec<u32>>, Stopped> {
+        work: &Work<'_>,
+    ) -> Result<BackwardOutcome, Stopped> {
         if seeds.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(BackwardOutcome::Affected(Vec::new()));
         }
         if self.stamp == u32::MAX {
             self.sig_stamp.fill(0);
@@ -1101,37 +1582,41 @@ impl RetainedCoverage {
         let visit_stamp = self.stamp;
         let mut queue: Vec<u32> = Vec::new();
         let mut out: Vec<u32> = Vec::new();
+        let free_scratch = |q: &Vec<u32>, o: &Vec<u32>| {
+            work.meter.free(
+                q.capacity()
+                    .saturating_add(o.capacity())
+                    .saturating_mul(size_of::<u32>()),
+            );
+        };
+        let halt_err = || match work.halted.get() {
+            Some(Halt::Stopped) => Err(Stopped::Caller),
+            Some(Halt::Memory) => Err(Stopped::Memory),
+            Some(Halt::Budget) | None => Ok(BackwardOutcome::Budget),
+        };
         for &s in seeds {
+            if !work.step() {
+                free_scratch(&queue, &out);
+                return halt_err();
+            }
             if self.base_sig.get(s as usize).copied().unwrap_or(false) {
                 continue;
             }
             if self.sig_stamp[s as usize] != visit_stamp {
                 self.sig_stamp[s as usize] = visit_stamp;
-                if !meter.push(&mut queue, s) || !meter.push(&mut out, s) {
-                    meter.free(
-                        queue
-                            .capacity()
-                            .saturating_add(out.capacity())
-                            .saturating_mul(size_of::<u32>()),
-                    );
+                if !work.meter.push(&mut queue, s) || !work.meter.push(&mut out, s) {
+                    free_scratch(&queue, &out);
                     return Err(Stopped::Memory);
                 }
             }
         }
-        let mut steps = 0usize;
         while let Some(e) = queue.pop() {
             for idx in 0..self.by_entity[e as usize].len() {
-                let slot_id = self.by_entity[e as usize][idx];
-                steps = steps.saturating_add(1);
-                if steps.is_multiple_of(POLL_EVERY) && stop() {
-                    meter.free(
-                        queue
-                            .capacity()
-                            .saturating_add(out.capacity())
-                            .saturating_mul(size_of::<u32>()),
-                    );
-                    return Err(Stopped::Caller);
+                if !work.step() {
+                    free_scratch(&queue, &out);
+                    return halt_err();
                 }
+                let (slot_id, _) = self.by_entity[e as usize][idx];
                 if self
                     .base_mod
                     .get(slot_id as usize)
@@ -1147,6 +1632,10 @@ impl RetainedCoverage {
                     continue;
                 }
                 for ti in 0..slot.triggers.len() {
+                    if !work.step() {
+                        free_scratch(&queue, &out);
+                        return halt_err();
+                    }
                     let t = slot.triggers[ti];
                     if self.base_sig.get(t as usize).copied().unwrap_or(false) {
                         continue;
@@ -1154,45 +1643,29 @@ impl RetainedCoverage {
                     if self.sig_stamp[t as usize] != visit_stamp {
                         self.sig_stamp[t as usize] = visit_stamp;
                         if out.len() >= cap {
-                            meter.free(
-                                queue
-                                    .capacity()
-                                    .saturating_add(out.capacity())
-                                    .saturating_mul(size_of::<u32>()),
-                            );
-                            return Ok(None);
+                            free_scratch(&queue, &out);
+                            return Ok(BackwardOutcome::OverCap);
                         }
-                        if !meter.push(&mut queue, t) || !meter.push(&mut out, t) {
-                            meter.free(
-                                queue
-                                    .capacity()
-                                    .saturating_add(out.capacity())
-                                    .saturating_mul(size_of::<u32>()),
-                            );
+                        if !work.meter.push(&mut queue, t) || !work.meter.push(&mut out, t) {
+                            free_scratch(&queue, &out);
                             return Err(Stopped::Memory);
                         }
                     }
                 }
             }
         }
-        meter.free(queue.capacity().saturating_mul(size_of::<u32>()));
-        Ok(Some(out))
+        work.meter
+            .free(queue.capacity().saturating_mul(size_of::<u32>()));
+        Ok(BackwardOutcome::Affected(out))
     }
 
     fn ensure_stamps(&mut self, meter: &Meter<'_>) -> Result<(), Stopped> {
         let n_names = self.names.len();
         let n_axioms = self.axioms.len();
-        let add = n_names
-            .saturating_sub(self.sig_stamp.capacity())
-            .saturating_add(n_axioms.saturating_sub(self.mod_stamp.capacity()))
-            .saturating_mul(size_of::<u32>());
-        if add > 0 && !meter.grow(add) {
-            return Err(Stopped::Memory);
-        }
         self.sig_stamp.clear();
-        self.sig_stamp.resize(n_names, 0);
         self.mod_stamp.clear();
-        self.mod_stamp.resize(n_axioms, 0);
+        Self::resize_retained(&mut self.sig_stamp, n_names, 0, &mut self.bytes, meter)?;
+        Self::resize_retained(&mut self.mod_stamp, n_axioms, 0, &mut self.bytes, meter)?;
         self.stamp = 1;
         Ok(())
     }
@@ -1200,40 +1673,23 @@ impl RetainedCoverage {
     fn resize_state(&mut self, meter: &Meter<'_>) -> Result<(), Stopped> {
         let n_names = self.names.len();
         let n_axioms = self.axioms.len();
-        let add_bools = n_names
-            .saturating_sub(self.base_sig.capacity())
-            .saturating_add(n_axioms.saturating_sub(self.base_mod.capacity()))
-            .saturating_add(n_names.saturating_sub(self.status.capacity()));
-        let add_stamps = n_names
-            .saturating_sub(self.sig_stamp.capacity())
-            .saturating_add(n_axioms.saturating_sub(self.mod_stamp.capacity()))
-            .saturating_mul(size_of::<u32>());
-        let add_l2 = if !self.layer2_sig.is_empty() {
-            n_names.saturating_sub(self.layer2_sig.capacity())
-        } else {
-            0
-        };
-        let total = add_bools.saturating_add(add_stamps).saturating_add(add_l2);
-        if total > 0 && !meter.grow(total) {
-            return Err(Stopped::Memory);
-        }
         if self.base_sig.len() < n_names {
-            self.base_sig.resize(n_names, false);
+            Self::resize_retained(&mut self.base_sig, n_names, false, &mut self.bytes, meter)?;
         }
         if self.base_mod.len() < n_axioms {
-            self.base_mod.resize(n_axioms, false);
+            Self::resize_retained(&mut self.base_mod, n_axioms, false, &mut self.bytes, meter)?;
         }
         if !self.layer2_sig.is_empty() && self.layer2_sig.len() < n_names {
-            self.layer2_sig.resize(n_names, false);
+            Self::resize_retained(&mut self.layer2_sig, n_names, false, &mut self.bytes, meter)?;
         }
         if self.status.len() < n_names {
-            self.status.resize(n_names, 0);
+            Self::resize_retained(&mut self.status, n_names, 0, &mut self.bytes, meter)?;
         }
         if self.sig_stamp.len() < n_names {
-            self.sig_stamp.resize(n_names, 0);
+            Self::resize_retained(&mut self.sig_stamp, n_names, 0, &mut self.bytes, meter)?;
         }
         if self.mod_stamp.len() < n_axioms {
-            self.mod_stamp.resize(n_axioms, 0);
+            Self::resize_retained(&mut self.mod_stamp, n_axioms, 0, &mut self.bytes, meter)?;
         }
         Ok(())
     }
@@ -1289,7 +1745,7 @@ impl RetainedCoverage {
                 Mode::Top => &self.by_entity,
             };
             while let Some(e) = queue.pop() {
-                for &j in &lists[e as usize] {
+                for &(j, _) in &lists[e as usize] {
                     if !self.take_base(x, j as usize, work, &mut queue, &mut hit) {
                         return;
                     }
@@ -1397,7 +1853,8 @@ impl RetainedCoverage {
         let terminology_only = self.terminology_mode;
         while let Some(e) = queue.pop() {
             for idx in 0..self.by_trigger[e as usize].len() {
-                let j = self.by_trigger[e as usize][idx] as usize;
+                let (j_u32, _) = self.by_trigger[e as usize][idx];
+                let j = j_u32 as usize;
                 if self.base_mod[j] || self.mod_stamp[j] == stamp {
                     continue;
                 }
@@ -1451,6 +1908,17 @@ impl RetainedCoverage {
         }
         false
     }
+}
+
+enum RemoveErr {
+    Missing,
+    Stopped(Stopped),
+}
+
+enum BackwardOutcome {
+    Affected(Vec<u32>),
+    OverCap,
+    Budget,
 }
 
 struct BaseExtraction {

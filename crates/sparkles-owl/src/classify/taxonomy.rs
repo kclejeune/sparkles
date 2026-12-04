@@ -3,7 +3,7 @@
 //! transitive reduction of ELK (JAR 2014, §6).
 
 mod incremental;
-pub(super) use incremental::RetainedTaxonomy;
+pub(super) use incremental::{PATCH_FLOOR, RetainedTaxonomy};
 
 use super::Saturation;
 use super::index::{Ex, Node as Ix, TOP};
@@ -970,7 +970,16 @@ pub(super) fn build_with_retained(
     debug_assert!(children_ascend(&nodes));
     drop(subs);
     let retained = if retain && !close {
-        RetainedTaxonomy::capture(k, &classes, &nodes, &at, retained_top_subs, bytes, budget)
+        RetainedTaxonomy::capture(
+            k,
+            &classes,
+            &nodes,
+            &at,
+            retained_top_subs,
+            bytes,
+            stop,
+            budget,
+        )?
     } else {
         None
     };

@@ -144,10 +144,20 @@ pub(crate) struct Meter<'m> {
 
 impl<'m> Meter<'m> {
     pub(crate) fn new(admit: Option<&'m dyn Fn(usize) -> bool>) -> Self {
+        Self::new_with_live(admit, 0)
+    }
+
+    /// Creates a meter pre-seeded with `initial_live` bytes already held and admitted in
+    /// the caller's ledger so retained buffers and transient scratch share one accounting
+    /// ledger during incremental updates.
+    pub(crate) fn new_with_live(
+        admit: Option<&'m dyn Fn(usize) -> bool>,
+        initial_live: usize,
+    ) -> Self {
         Meter {
             admit,
-            live: Cell::new(0),
-            peak: Cell::new(0),
+            live: Cell::new(initial_live),
+            peak: Cell::new(initial_live),
         }
     }
 
@@ -228,6 +238,28 @@ impl<'m> Meter<'m> {
             v.reserve_exact(new - v.len());
         }
         v.push(x);
+        true
+    }
+
+    /// Resizes `v` to `new_len` filled with `val`, admitting conservative growth and
+    /// reallocation overlap before allocating when `new_len > v.capacity()`.
+    pub(crate) fn resize_vec<T: Clone>(&self, v: &mut Vec<T>, new_len: usize, val: T) -> bool {
+        if new_len > v.capacity() {
+            let size = std::mem::size_of::<T>();
+            let old_cap = v.capacity();
+            let new_cap = new_len.max(next_cap(old_cap, size));
+            let old_bytes = old_cap.saturating_mul(size);
+            let new_bytes = new_cap.saturating_mul(size);
+            if !self.regrow(old_bytes, new_bytes) {
+                return false;
+            }
+            v.reserve_exact(new_cap - v.len());
+            let actual_bytes = v.capacity().saturating_mul(size);
+            if actual_bytes > new_bytes && !self.grow(actual_bytes - new_bytes) {
+                return false;
+            }
+        }
+        v.resize(new_len, val);
         true
     }
 }

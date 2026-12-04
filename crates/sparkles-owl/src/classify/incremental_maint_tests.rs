@@ -607,3 +607,604 @@ fn incremental_local_microbenchmark_speedup() {
         warm_add.stats.coverage.as_secs_f64() * 1e3,
     );
 }
+
+#[test]
+fn layer2_empty_top_module_stale_consistency_regression() {
+    // Exact 3-axiom reproducer from Sol Review r1 (P1 #1):
+    // Base has `EquivalentClasses(:A :B)` + excluded `ClassAssertion(ObjectUnionOf(:A :B) :a)`.
+    // Layer 2 initially hits the exclusion in `bottom_mod(∅)` and finds no exclusion in
+    // `top_mod(∅)`. Adding `DisjointClasses(:A :B)` enters `top_mod(∅)` and exposes the
+    // exclusion while leaving Layer 3's base unchanged.
+    for threads in [1usize, 4] {
+        let base = crate::ofn_read::parse(
+            "Prefix(:=<urn:layer2:>)\nOntology(\n\
+             EquivalentClasses(:A :B)\n\
+             ClassAssertion(ObjectUnionOf(:A :B) :a)\n\
+             )",
+        )
+        .unwrap();
+        let edit =
+            crate::ofn_read::parse("Prefix(:=<urn:layer2:>)\nOntology(\nDisjointClasses(:A :B)\n)")
+                .unwrap();
+        let limits = Limits {
+            el_only: true,
+            threads,
+            ..Limits::default()
+        };
+
+        let mut warm = Classifier::of(&base.axioms);
+        let before = warm.classify(&limits).unwrap();
+        let base_kinds: Vec<&AxiomKind> = base.axioms.iter().map(|a| &a.kind).collect();
+        let cold_before = Saturation::new()
+            .classify(&base_kinds, None, &limits)
+            .unwrap();
+        assert_exact_classification(&before, &cold_before, &format!("t={threads} before"));
+        assert_eq!(before.consistency, Consistency::Consistent);
+        assert!(before.incomplete.is_empty());
+
+        let cp_before = cov_patches();
+        warm.add(&edit.axioms);
+        let after = warm.classify(&limits).unwrap();
+        assert!(
+            cov_patches() > cp_before,
+            "t={threads}: expected warm RetainedCoverage path on DisjointClasses addition"
+        );
+
+        let all_kinds: Vec<&AxiomKind> = base
+            .axioms
+            .iter()
+            .chain(&edit.axioms)
+            .map(|a| &a.kind)
+            .collect();
+        let cold_after = Saturation::new()
+            .classify(&all_kinds, None, &limits)
+            .unwrap();
+        assert_exact_classification(&after, &cold_after, &format!("t={threads} after add"));
+        assert_eq!(after.consistency, Consistency::Unknown);
+        assert_eq!(after.incomplete.len(), 2);
+
+        // Removing DisjointClasses restores Consistent / 0 incomplete identically to cold.
+        warm.remove(&edit.axioms);
+        let restored = warm.classify(&limits).unwrap();
+        assert_exact_classification(&restored, &cold_before, &format!("t={threads} restored"));
+        assert_eq!(restored.consistency, Consistency::Consistent);
+        assert!(restored.incomplete.is_empty());
+    }
+}
+
+#[test]
+fn coverage_default_work_budget_shrink_matches_cold() {
+    // Exact reproducer from Sol Review r1 (P2 #4): removing independent declarations
+    // shrinks the default work budget without altering any module, so warm status reuse
+    // must prove the cold run still fits within budget or fall back to cold.
+    use std::fmt::Write as _;
+
+    let mut source = String::from(
+        "Prefix(:=<urn:coverage-budget:>)\nOntology(\nInverseObjectProperties(:r :q)\n",
+    );
+    for i in 0..2500 {
+        writeln!(
+            source,
+            "SubClassOf(:X{i} :S)\nSubClassOf(ObjectIntersectionOf(:X{i} :S) :Y)"
+        )
+        .unwrap();
+    }
+    source.push(')');
+    let base = crate::ofn_read::parse(&source).unwrap();
+
+    let mut pad_src = String::from("Prefix(:=<urn:coverage-budget:>)\nOntology(\n");
+    for i in 0..2000 {
+        writeln!(pad_src, "Declaration(Class(:D{i}))").unwrap();
+    }
+    pad_src.push(')');
+    let padding = crate::ofn_read::parse(&pad_src).unwrap();
+
+    let limits = Limits {
+        el_only: true,
+        threads: 1,
+        ..Limits::default()
+    };
+
+    let mut warm = Classifier::of(base.axioms.iter().chain(&padding.axioms));
+    let before = warm.classify(&limits).unwrap();
+    assert!(!before.stats.coverage_over);
+    assert!(before.incomplete.is_empty());
+
+    warm.remove(&padding.axioms);
+    let after = warm.classify(&limits).unwrap();
+
+    let kinds: Vec<&AxiomKind> = base.axioms.iter().map(|a| &a.kind).collect();
+    let cold = Saturation::new().classify(&kinds, None, &limits).unwrap();
+
+    assert_eq!(after.stats.coverage_over, cold.stats.coverage_over);
+    assert!(
+        cold.stats.coverage_over,
+        "expected cold to hit default work budget"
+    );
+    assert_exact_classification(&after, &cold, "work budget shrink");
+}
+
+#[test]
+fn taxonomy_patch_and_capture_memory_refusal_at_growth_sites() {
+    // 1. Long list of singleton nodes: cold capture admits exact 1-slot singleton member
+    //    capacity (no 4-slot undercount) and cleanly declines capture without failing build
+    //    when cap sits right below `live + capture_bytes`.
+    let mut held = Vec::new();
+    for i in 0..400 {
+        held.push(ax(AxiomKind::SubClassOf(
+            ce(&format!("S{i:04}")),
+            ce("Root"),
+        )));
+    }
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut k = Classifier::of(&held);
+    let _cold = k.classify(&limits).unwrap();
+    let edit1 = ax(AxiomKind::SubClassOf(ce("S0000"), ce("S0001")));
+    add_one(&mut k, &mut held, &edit1);
+    let warm1 = k.classify(&limits).unwrap();
+    let ret_bytes = k
+        .sat
+        .retained_taxonomy
+        .as_ref()
+        .expect("captured retained taxonomy on Edit #1")
+        .bytes();
+    // 401 singleton nodes * 4 bytes (not 16 bytes) + compact tables stays tight.
+    assert!(ret_bytes > 0);
+    // Verify capture refuses cleanly when cap sits strictly below `warm1.stats.memory`
+    // while still admitting saturation + taxonomy without retained cache.
+    let without_ret = warm1.stats.memory - ret_bytes;
+    let tight_cap = without_ret + ret_bytes / 2;
+    let mut k2 = Classifier::of(&held[..held.len() - 1]);
+    let _ = k2.classify(&limits).unwrap();
+    k2.add([&edit1]);
+    let capped_out = k2
+        .classify(&Limits {
+            threads: 1,
+            max_memory: Some(tight_cap),
+            ..Limits::default()
+        })
+        .unwrap();
+    assert_exact_classification(&capped_out, &warm1, "capture refusal fallback");
+    assert!(capped_out.stats.peak_memory <= tight_cap);
+    assert!(
+        k2.sat.retained_taxonomy.is_none(),
+        "tight cap below capture estimate must decline retaining taxonomy"
+    );
+
+    // 2. Direct PatchMeter refusal at actual growth sites inside `RetainedTaxonomy::patch`:
+    //    verify refusing at `ret.bytes() + small_headroom` triggers `Halt::Memory` BEFORE
+    //    allocating remap/materialization buffers, and that an end-to-end `Classifier::classify`
+    //    under a tight cap + shared pool falls back cleanly without exceeding `cap_below_patch`.
+    let eq_edit = eq_ax([ce("S0002"), ce("S0003"), ce("S0004")]);
+    add_one(&mut k, &mut held, &eq_edit);
+    let fresh_eq = fresh_classify(&held, &limits);
+    {
+        let mut k_dir = Classifier::of(&held[..held.len() - 1]);
+        let _ = k_dir.classify(&limits).unwrap();
+        let warmup = ax(AxiomKind::SubClassOf(ce("S0010"), ce("S0011")));
+        k_dir.add([&warmup]);
+        let _ = k_dir.classify(&limits).unwrap();
+        let mut ret = k_dir
+            .sat
+            .retained_taxonomy
+            .take()
+            .expect("retained taxonomy present");
+        let s2_ex = k_dir
+            .sat
+            .interner
+            .classes
+            .iter()
+            .position(|c| *c == cls("S0002"))
+            .and_then(|cid| k_dir.sat.interner.get(&index::Node::Class(cid as u32)))
+            .expect("interned S0002");
+        let ret_only_cap = ret.bytes() + 128;
+        let res_ref = ret.patch(&k_dir.sat, true, &[s2_ex], 1, &|| false, &|used| {
+            used <= ret_only_cap
+        });
+        assert!(
+            matches!(res_ref, Err(taxonomy::Halt::Memory(used)) if used > ret_only_cap),
+            "expected PatchMeter Halt::Memory at growth site, got {:?}",
+            res_ref.as_ref().map(|o| o.is_some())
+        );
+    }
+
+    let cap_below_patch = fresh_eq.stats.peak_memory;
+    let mut k_ref = Classifier::of(&held[..held.len() - 1]);
+    let _ = k_ref.classify(&limits).unwrap();
+    // Warm RetainedTaxonomy first with unconstrained edit, then apply eq_edit under tight cap.
+    let warmup = ax(AxiomKind::SubClassOf(ce("S0010"), ce("S0011")));
+    k_ref.add([&warmup]);
+    let _ = k_ref.classify(&limits).unwrap();
+    k_ref.remove([&warmup]);
+    k_ref.add([&eq_edit]);
+    assert!(k_ref.sat.retained_taxonomy.is_some());
+    let charged = Arc::new(AtomicUsize::new(0));
+    let charged_c = charged.clone();
+    let bounded = k_ref
+        .classify(&Limits {
+            threads: 1,
+            max_memory: Some(cap_below_patch),
+            charge: Some(Arc::new(move |n| {
+                charged_c
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                        let next = cur.checked_add(n)?;
+                        (next <= cap_below_patch).then_some(next)
+                    })
+                    .is_ok()
+            })),
+            ..Limits::default()
+        })
+        .unwrap();
+    assert_exact_classification(&bounded, &fresh_eq, "patch growth refusal fallback");
+    // When incremental admission refuses and `run_with_all` retries fresh, the retained
+    // footprint and shared charge pool must stay within `cap_below_patch`.
+    assert!(
+        bounded.stats.memory <= cap_below_patch,
+        "mem={} > cap={}",
+        bounded.stats.memory,
+        cap_below_patch
+    );
+    assert!(
+        charged.load(Ordering::SeqCst) <= cap_below_patch,
+        "charged={} > cap={}",
+        charged.load(Ordering::SeqCst),
+        cap_below_patch
+    );
+}
+
+#[test]
+fn coverage_meter_free_list_resizes_tombstones_and_running_bytes() {
+    use crate::transform::{Meter, RetainedCoverage, Stopped};
+
+    // Build an initial RetainedCoverage with 32 axioms + 1 left-out axiom.
+    let mut base_axioms: Vec<AxiomKind> = Vec::new();
+    let left_ax = AxiomKind::InverseObjectProperties(prop("p"), prop("q"));
+    base_axioms.push(left_ax.clone());
+    for i in 0..32 {
+        base_axioms.push(AxiomKind::SubClassOf(
+            ce(&format!("A{i:03}")),
+            ce(&format!("B{i:03}")),
+        ));
+    }
+    let refs: Vec<&AxiomKind> = base_axioms.iter().collect();
+    let left_refs = [&left_ax];
+    let mut all_classes: Vec<Class> = (0..32)
+        .flat_map(|i| [cls(&format!("A{i:03}")), cls(&format!("B{i:03}"))])
+        .collect();
+    let class_refs: Vec<&Class> = all_classes.iter().collect();
+
+    let meter0 = Meter::new(None);
+    let (cov_opt, _) = RetainedCoverage::build_and_cover(
+        &refs,
+        &left_refs,
+        true,
+        class_refs,
+        1_000_000,
+        &|| false,
+        &meter0,
+    )
+    .unwrap();
+    let mut cov = cov_opt.expect("RetainedCoverage built");
+    assert_eq!(
+        cov.bytes(),
+        cov.compute_bytes_full(),
+        "initial running bytes must match exact physical capacity"
+    );
+
+    // 1. Refusal on `free_slots` growth: cap at exact `cov.bytes()` so removing the first
+    //    distinct axiom MUST refuse before growing `free_slots`!
+    let exact_cap = cov.bytes();
+    let admit_exact = |live: usize| live <= exact_cap;
+    let meter_free_refuse = Meter::new_with_live(Some(&admit_exact), cov.bytes());
+    let rem_one = [&base_axioms[1]];
+    let res_free = cov.patch_and_cover(
+        &[],
+        &rem_one,
+        &left_refs,
+        true,
+        all_classes.iter().collect(),
+        1_000_000,
+        &|| false,
+        &meter_free_refuse,
+    );
+    assert!(
+        matches!(res_free, Err(Stopped::Memory)),
+        "expected Stopped::Memory when free_slots growth exceeds exact cap, got {res_free:?}"
+    );
+    assert_eq!(cov.bytes(), cov.compute_bytes_full());
+
+    // 2. Remove 24 distinct axioms (accumulating tombstones in `axiom_map` and growing
+    //    `free_slots`), verifying running bytes stay exact and physical table size is kept.
+    let rem_batch: Vec<&AxiomKind> = base_axioms[1..25].iter().collect();
+    let meter_rem = Meter::new_with_live(None, cov.bytes());
+    let res_rem = cov
+        .patch_and_cover(
+            &[],
+            &rem_batch,
+            &left_refs,
+            true,
+            all_classes.iter().collect(),
+            1_000_000,
+            &|| false,
+            &meter_rem,
+        )
+        .unwrap();
+    assert!(res_rem.is_some());
+    assert_eq!(
+        cov.bytes(),
+        cov.compute_bytes_full(),
+        "running bytes after 24 tombstone removals must match exact physical capacity"
+    );
+
+    // 3. Re-insert 40 brand-new axioms (triggering tombstone-heavy `axiom_map` rehash AND
+    //    two successive retained entity/status/stamp resizes alongside scratch): first verify
+    //    that a cap just above `cov.bytes()` refuses inside the resize/rehash, then succeed
+    //    with room and verify running bytes remain bit-for-bit exact!
+    let mut new_axioms: Vec<AxiomKind> = Vec::new();
+    for i in 0..40 {
+        let a = format!("N{i:03}");
+        let b = format!("M{i:03}");
+        all_classes.push(cls(&a));
+        all_classes.push(cls(&b));
+        new_axioms.push(AxiomKind::SubClassOf(ce(&a), ce(&b)));
+    }
+    let add_batch: Vec<&AxiomKind> = new_axioms.iter().collect();
+    let tight_rehash_cap = cov.bytes() + 512;
+    let admit_rehash = |live: usize| live <= tight_rehash_cap;
+    let meter_rehash_refuse = Meter::new_with_live(Some(&admit_rehash), cov.bytes());
+    let res_refuse = cov.patch_and_cover(
+        &add_batch,
+        &[],
+        &left_refs,
+        true,
+        all_classes.iter().collect(),
+        1_000_000,
+        &|| false,
+        &meter_rehash_refuse,
+    );
+    assert!(
+        matches!(res_refuse, Err(Stopped::Memory)),
+        "expected Stopped::Memory during tombstone-heavy rehash / retained resizes"
+    );
+
+    // Rebuild cleanly and run two successive growth patches with headroom, checking exact bytes.
+    let meter_fresh = Meter::new(None);
+    let (cov2_opt, _) = RetainedCoverage::build_and_cover(
+        &refs,
+        &left_refs,
+        true,
+        all_classes.iter().collect(),
+        1_000_000,
+        &|| false,
+        &meter_fresh,
+    )
+    .unwrap();
+    let mut cov2 = cov2_opt.unwrap();
+    assert_eq!(cov2.bytes(), cov2.compute_bytes_full());
+    for chunk in add_batch.chunks(20) {
+        let meter_step = Meter::new_with_live(None, cov2.bytes());
+        let out = cov2
+            .patch_and_cover(
+                chunk,
+                &[],
+                &left_refs,
+                true,
+                all_classes.iter().collect(),
+                1_000_000,
+                &|| false,
+                &meter_step,
+            )
+            .unwrap();
+        assert!(out.is_some());
+        assert_eq!(
+            cov2.bytes(),
+            cov2.compute_bytes_full(),
+            "running bytes after successive retained resizes must match exact physical capacity"
+        );
+    }
+}
+
+#[test]
+fn wide_row_and_already_visited_trigger_list_cancellation() {
+    use crate::transform::{Meter, RetainedCoverage, Stopped};
+
+    // 1. Coverage backward walk: one wide axiom with > 5,000 triggers where all triggers
+    //    are already visited (via a prior wide axiom), plus an edit touching its RHS.
+    //    Cancellation fires inside the inner already-visited trigger scan!
+    const WIDE: usize = 5_000;
+    let left_ax = AxiomKind::InverseObjectProperties(prop("p"), prop("q"));
+    let mut wide_conj_ops = Vec::with_capacity(WIDE);
+    let mut classes = Vec::with_capacity(WIDE + 2);
+    for i in 0..WIDE {
+        let name = format!("W{i:04}");
+        classes.push(cls(&name));
+        wide_conj_ops.push(ce(&name));
+    }
+    classes.push(cls("Hub"));
+    classes.push(cls("Sink"));
+    // Two DISTINCT wide axioms over the same 5,000 triggers: first visits all 5,000
+    // triggers, second re-scans all 5,000 already-visited triggers via `Hub`.
+    let wide1 = AxiomKind::SubClassOf(ClassExpression::and(wide_conj_ops.clone()), ce("Hub"));
+    wide_conj_ops.push(ce("ExtraTrig"));
+    classes.push(cls("ExtraTrig"));
+    let wide2 = AxiomKind::SubClassOf(ClassExpression::and(wide_conj_ops), ce("Hub"));
+    let base_ax = [&left_ax, &wide1, &wide2];
+    let left_refs = [&left_ax];
+
+    let meter0 = Meter::new(None);
+    let (cov_opt, _) = RetainedCoverage::build_and_cover(
+        &base_ax,
+        &left_refs,
+        true,
+        classes.iter().collect(),
+        2_000_000,
+        &|| false,
+        &meter0,
+    )
+    .unwrap();
+    let mut cov = cov_opt.expect("built coverage for wide trigger test");
+
+    // Add `SubClassOf(:Hub :Sink)` so `Hub` is seeded in `backward_can_reach` and visits
+    // both `wide1` (5,000 triggers) and `wide2` (5,000 already-visited triggers).
+    // Stop returns true only on the 2nd poll (inside the inner trigger list after 4096 steps).
+    let polls = AtomicUsize::new(0);
+    let stop_mid = || polls.fetch_add(1, Ordering::Relaxed) >= 1;
+    let trigger_edit = AxiomKind::SubClassOf(ce("Hub"), ce("Sink"));
+    let meter1 = Meter::new_with_live(None, cov.bytes());
+    let res = cov.patch_and_cover(
+        &[&trigger_edit],
+        &[],
+        &left_refs,
+        true,
+        classes.iter().collect(),
+        2_000_000,
+        &stop_mid,
+        &meter1,
+    );
+    assert!(
+        matches!(res, Err(Stopped::Caller)),
+        "expected prompt cancellation inside wide trigger list scan, got {res:?}"
+    );
+    assert!(polls.load(Ordering::Relaxed) >= 2);
+
+    // 2. Taxonomy patch: wide subsumer row (5,000 classes above `:Leaf`) with a counting
+    //    `stop` invoked directly on `RetainedTaxonomy::patch`, letting the initial checks
+    //    pass and firing `Halt::Stopped` inside the wide row copy (`read_visible_subs`).
+    let mut tax_ax = Vec::with_capacity(WIDE + 4);
+    for i in 0..WIDE {
+        tax_ax.push(ax(AxiomKind::SubClassOf(
+            ce("Leaf"),
+            ce(&format!("Sup{i:04}")),
+        )));
+    }
+    let lim = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut k = Classifier::of(&tax_ax);
+    let _ = k.classify(&lim).unwrap();
+    // Warm RetainedTaxonomy on Edit #1.
+    let e_warm = ax(AxiomKind::SubClassOf(ce("Leaf"), ce("Extra0")));
+    k.add([&e_warm]);
+    let _ = k.classify(&lim).unwrap();
+    let mut ret = k
+        .sat
+        .retained_taxonomy
+        .take()
+        .expect("captured retained taxonomy");
+    let leaf_ex = k
+        .sat
+        .interner
+        .classes
+        .iter()
+        .position(|c| *c == cls("Leaf"))
+        .and_then(|cid| k.sat.interner.get(&index::Node::Class(cid as u32)))
+        .expect("interned Leaf");
+
+    // Let entry + TOP check + met scan pass (first 5 polls), then cancel inside `read_visible_subs`
+    // while scanning the 5,001-entry subsumer row of `:Leaf`.
+    let tax_polls = AtomicUsize::new(0);
+    let stop_tax = || tax_polls.fetch_add(1, Ordering::Relaxed) >= 5;
+    let res_tax = ret.patch(&k.sat, true, &[leaf_ex], 1, &stop_tax, &|_| true);
+    assert!(
+        matches!(res_tax, Err(taxonomy::Halt::Stopped)),
+        "expected Halt::Stopped inside wide subsumer row scan, got {:?}",
+        res_tax.as_ref().map(|o| o.is_some())
+    );
+    assert!(tax_polls.load(Ordering::Relaxed) >= 6);
+}
+
+#[test]
+fn tracked_el_route_with_individual_and_excluded_axiom_patches_index() {
+    // Regression for Sol Review r1 (P2 #7): kept EL ontology with a retained named
+    // individual (activating `uses_el_index_diff` tracked route) AND a stable excluded
+    // `InverseObjectProperties` axiom must still use in-place `Index::patch` +
+    // `PATCHED_INVALIDATIONS` on small named-subclass edits.
+    for el_only in [true, false] {
+        let limits = Limits {
+            threads: 1,
+            el_only,
+            ..Limits::default()
+        };
+        // Under `el_only: true`, `InverseObjectProperties` is excluded. Under default
+        // `el_only: false`, Horn handles `InverseObjectProperties` and Tier D handles
+        // simple-role cardinality, so add `TransitiveObjectProperty(:p)` to make `:p`
+        // non-simple: `ObjectMaxCardinality` on a non-simple role is left excluded by
+        // both Horn and Tier D while keeping the EL incremental route active.
+        let mut held = if el_only {
+            vec![ax(AxiomKind::InverseObjectProperties(prop("p"), prop("q")))]
+        } else {
+            vec![
+                ax(AxiomKind::TransitiveObjectProperty(prop("p"))),
+                ax(AxiomKind::SubClassOf(
+                    ce("RoleCls"),
+                    ClassExpression::ObjectMaxCardinality(2, prop("p"), None),
+                )),
+            ]
+        };
+        held.extend([
+            ax(AxiomKind::ClassAssertion(ce("Base"), ind("i1"))),
+            ax(AxiomKind::SubClassOf(ce("A"), ce("Base"))),
+            ax(AxiomKind::SubClassOf(ce("B"), ce("A"))),
+            ax(AxiomKind::SubClassOf(ce("C"), ce("Base"))),
+            ax(AxiomKind::SubClassOf(
+                ce("RoleCls"),
+                ClassExpression::some(prop("p"), ce("Base")),
+            )),
+        ]);
+        let mut k = Classifier::of(&held);
+        let out0 = k.classify(&limits).unwrap();
+        assert!(
+            !k.excluded().is_empty(),
+            "el_only={el_only}: expected at least one excluded axiom"
+        );
+        assert_exact_classification(
+            &out0,
+            &fresh_classify(&held, &limits),
+            &format!("el_only={el_only} cold"),
+        );
+
+        // Edit #1 warms RetainedNorm + Index.counts + RetainedTaxonomy.
+        let e1 = ax(AxiomKind::SubClassOf(ce("B"), ce("C")));
+        add_one(&mut k, &mut held, &e1);
+        let out1 = k.classify(&limits).unwrap();
+        assert_exact_classification(
+            &out1,
+            &fresh_classify(&held, &limits),
+            &format!("el_only={el_only} warm1"),
+        );
+
+        // Edit #2 must patch index in place on the tracked EL route!
+        let ip_before = idx_patches();
+        let pi_before = retained_norm::PATCHED_INVALIDATIONS.with(|c| c.get());
+        let tp_before = tax_patches();
+        let cp_before = cov_patches();
+
+        remove_one(&mut k, &mut held, &e1);
+        let out2 = k.classify(&limits).unwrap();
+        assert_exact_classification(
+            &out2,
+            &fresh_classify(&held, &limits),
+            &format!("el_only={el_only} warm2"),
+        );
+        assert!(
+            idx_patches() > ip_before,
+            "el_only={el_only}: expected in-place Index::patch on tracked EL route with excluded axiom"
+        );
+        assert!(
+            retained_norm::PATCHED_INVALIDATIONS.with(|c| c.get()) > pi_before,
+            "el_only={el_only}: expected PATCHED_INVALIDATIONS on tracked EL route with excluded axiom"
+        );
+        assert!(
+            tax_patches() > tp_before,
+            "el_only={el_only}: expected incremental taxonomy patch"
+        );
+        assert!(
+            cov_patches() > cp_before,
+            "el_only={el_only}: expected incremental coverage patch"
+        );
+    }
+}

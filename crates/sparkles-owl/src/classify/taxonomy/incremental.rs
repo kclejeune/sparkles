@@ -3,22 +3,227 @@
 //! On incremental edits where only a small set `D` of saturated contexts changed,
 //! [`RetainedTaxonomy`] avoids re-reading all classes' subsumers and re-running full
 //! transitive reduction over the entire class hierarchy. It retains compact integer
-//! tables (no duplicated class IRI strings) and recomputes equivalence classes and
-//! direct parents strictly for the closed equivalence-affected set `E` and its former
-//! direct children. Whenever global structure changes (inconsistency, `owl:Thing`
-//! subsumers changing, or affected classes exceeding threshold), it falls back cleanly
-//! to full [`super::build`].
+//! tables (no duplicated class IRI strings, exact per-node capacities) and recomputes
+//! equivalence classes and direct parents strictly for the closed equivalence-affected
+//! set `E` and its former direct children. All retained growth, scratch structures,
+//! copied subsumer rows, and multi-chunk materialization overlap are admitted against
+//! `budget` before allocation via [`PatchMeter`], and every inner row scan polls `stop`.
+//! Whenever global structure changes (inconsistency, `owl:Thing` subsumers changing,
+//! or affected classes exceeding threshold), it falls back cleanly to full [`super::build`].
 
 use super::super::Saturation;
 use super::super::index::{Ex, Node as Ix, TOP};
+use super::super::{hash_table_size, next_hash_table_bytes};
 use super::{BOTTOM_NODE, GREEDY_MAX, Halt, NONE, Node, POLL_EVERY, TOP_NODE, Taxonomy, joined};
 use crate::model::Class;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::Cell;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Floor on the number of affected classes permitted in incremental patching before
 /// falling back to a full taxonomy build.
-const PATCH_FLOOR: usize = 4096;
+pub(in crate::classify) const PATCH_FLOOR: usize = 4096;
+
+/// Unified memory meter owning both retained [`RetainedTaxonomy`] buffers and transient
+/// scratch / output allocations during [`RetainedTaxonomy::patch`].
+struct PatchMeter<'a> {
+    budget: &'a dyn Fn(usize) -> bool,
+    live: Cell<usize>,
+    peak: Cell<usize>,
+}
+
+impl<'a> PatchMeter<'a> {
+    fn new(initial_live: usize, budget: &'a dyn Fn(usize) -> bool) -> Result<Self, Halt> {
+        if !budget(initial_live) {
+            return Err(Halt::Memory(initial_live));
+        }
+        Ok(Self {
+            budget,
+            live: Cell::new(initial_live),
+            peak: Cell::new(initial_live),
+        })
+    }
+
+    fn reach(&self, bytes: usize) -> Result<(), Halt> {
+        if bytes <= self.peak.get() {
+            return Ok(());
+        }
+        if !(self.budget)(bytes) {
+            return Err(Halt::Memory(bytes));
+        }
+        self.peak.set(bytes);
+        Ok(())
+    }
+
+    fn grow(&self, bytes: usize) -> Result<(), Halt> {
+        let next = self.live.get().saturating_add(bytes);
+        self.reach(next)?;
+        self.live.set(next);
+        Ok(())
+    }
+
+    fn regrow(&self, old: usize, new: usize) -> Result<(), Halt> {
+        self.reach(self.live.get().saturating_add(new))?;
+        self.live
+            .set(self.live.get().saturating_sub(old).saturating_add(new));
+        Ok(())
+    }
+
+    fn free(&self, bytes: usize) {
+        self.live.set(self.live.get().saturating_sub(bytes));
+    }
+
+    fn alloc_vec<T>(&self, cap: usize) -> Result<Vec<T>, Halt> {
+        let bytes = cap.saturating_mul(std::mem::size_of::<T>());
+        self.grow(bytes)?;
+        let v = Vec::with_capacity(cap);
+        let actual = v.capacity().saturating_mul(std::mem::size_of::<T>());
+        if actual > bytes {
+            self.grow(actual - bytes)?;
+        }
+        Ok(v)
+    }
+
+    fn alloc_filled<T: Clone>(&self, len: usize, val: T) -> Result<Vec<T>, Halt> {
+        let mut v = self.alloc_vec(len)?;
+        v.resize(len, val);
+        Ok(v)
+    }
+
+    fn push<T>(&self, v: &mut Vec<T>, x: T) -> Result<(), Halt> {
+        if v.len() == v.capacity() {
+            let size = std::mem::size_of::<T>();
+            let old = v.capacity();
+            let new = next_cap(old, size);
+            self.regrow(old.saturating_mul(size), new.saturating_mul(size))?;
+            v.reserve_exact(new - v.len());
+            let actual = v.capacity().saturating_mul(size);
+            let admitted = new.saturating_mul(size);
+            if actual > admitted {
+                self.grow(actual - admitted)?;
+            }
+        }
+        v.push(x);
+        Ok(())
+    }
+
+    fn insert_at<T>(&self, v: &mut Vec<T>, pos: usize, x: T) -> Result<(), Halt> {
+        if v.len() == v.capacity() {
+            let size = std::mem::size_of::<T>();
+            let old = v.capacity();
+            let new = next_cap(old, size);
+            self.regrow(old.saturating_mul(size), new.saturating_mul(size))?;
+            v.reserve_exact(new - v.len());
+            let actual = v.capacity().saturating_mul(size);
+            let admitted = new.saturating_mul(size);
+            if actual > admitted {
+                self.grow(actual - admitted)?;
+            }
+        }
+        v.insert(pos, x);
+        Ok(())
+    }
+
+    fn resize_vec<T: Clone>(&self, v: &mut Vec<T>, new_len: usize, val: T) -> Result<(), Halt> {
+        if new_len > v.capacity() {
+            let size = std::mem::size_of::<T>();
+            let old_cap = v.capacity();
+            let new_cap = new_len.max(next_cap(old_cap, size));
+            let old_bytes = old_cap.saturating_mul(size);
+            let new_bytes = new_cap.saturating_mul(size);
+            self.regrow(old_bytes, new_bytes)?;
+            v.reserve_exact(new_cap - v.len());
+            let actual_bytes = v.capacity().saturating_mul(size);
+            if actual_bytes > new_bytes {
+                self.grow(actual_bytes - new_bytes)?;
+            }
+        }
+        v.resize(new_len, val);
+        Ok(())
+    }
+
+    fn set_insert<T: Eq + Hash>(&self, set: &mut FxHashSet<T>, val: T) -> Result<bool, Halt> {
+        if set.contains(&val) {
+            return Ok(false);
+        }
+        let entry = std::mem::size_of::<T>();
+        if set.len() == set.capacity() {
+            let cap = set.capacity();
+            let old = hash_table_size(cap, entry);
+            let new = next_hash_table_bytes(cap, entry).unwrap_or(usize::MAX);
+            self.regrow(old, new)?;
+            set.insert(val);
+            let actual = hash_table_size(set.capacity(), entry);
+            if actual < new {
+                self.free(new - actual);
+            } else if actual > new {
+                self.grow(actual - new)?;
+            }
+            return Ok(true);
+        }
+        Ok(set.insert(val))
+    }
+
+    fn map_insert<K: Eq + Hash, V>(
+        &self,
+        map: &mut FxHashMap<K, V>,
+        key: K,
+        val: V,
+    ) -> Result<(), Halt> {
+        if let Some(slot) = map.get_mut(&key) {
+            *slot = val;
+            return Ok(());
+        }
+        let entry = std::mem::size_of::<(K, V)>();
+        if map.len() == map.capacity() {
+            let cap = map.capacity();
+            let old = hash_table_size(cap, entry);
+            let new = next_hash_table_bytes(cap, entry).unwrap_or(usize::MAX);
+            self.regrow(old, new)?;
+            map.insert(key, val);
+            let actual = hash_table_size(map.capacity(), entry);
+            if actual < new {
+                self.free(new - actual);
+            } else if actual > new {
+                self.grow(actual - new)?;
+            }
+            return Ok(());
+        }
+        map.insert(key, val);
+        Ok(())
+    }
+
+    fn free_vec<T>(&self, v: Vec<T>) {
+        let bytes = v.capacity().saturating_mul(std::mem::size_of::<T>());
+        drop(v);
+        self.free(bytes);
+    }
+
+    fn free_set<T>(&self, s: FxHashSet<T>) {
+        let bytes = hash_table_size(s.capacity(), std::mem::size_of::<T>());
+        drop(s);
+        self.free(bytes);
+    }
+
+    fn free_map<K, V>(&self, m: FxHashMap<K, V>) {
+        let bytes = hash_table_size(m.capacity(), std::mem::size_of::<(K, V)>());
+        drop(m);
+        self.free(bytes);
+    }
+}
+
+fn next_cap(cap: usize, size: usize) -> usize {
+    if cap == 0 {
+        match size {
+            1 => 8,
+            0..=1024 => 4,
+            _ => 1,
+        }
+    } else {
+        cap.saturating_mul(2)
+    }
+}
 
 /// Retained compact integer representation of a consistent [`Taxonomy`], referencing
 /// class IRIs in [`Saturation::interner`] without duplicating IRI strings.
@@ -40,14 +245,19 @@ pub(in crate::classify) struct RetainedTaxonomy {
     /// Sorted named subsumers of `owl:Thing` (excluding `TOP`), both visible and hidden,
     /// used to verify `TOP` stability in O(|top_subs|).
     top_subs: Vec<Ex>,
-    /// Estimated retained heap bytes.
+    /// Physical retained heap bytes.
     bytes: usize,
 }
 
 impl RetainedTaxonomy {
-    /// Estimated heap bytes retained by this incremental taxonomy cache.
+    /// Physical heap bytes retained by this incremental taxonomy cache.
     pub(in crate::classify) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Number of visible met classes stored in this retained taxonomy.
+    pub(in crate::classify) fn class_count(&self) -> usize {
+        self.classes.len()
     }
 
     fn compute_bytes(&self) -> usize {
@@ -100,8 +310,10 @@ impl RetainedTaxonomy {
     }
 
     /// Captures a [`RetainedTaxonomy`] from the finished tables of [`super::build`].
-    /// Returns `None` if admitting the retained bytes against `budget` is refused,
-    /// without failing the enclosing build.
+    /// Allocates exact per-node member/parent/child capacities (avoiding 4-slot singleton
+    /// over-allocation) and admits the exact retained footprint against `budget` before
+    /// allocating. Returns `None` if `budget` refuses, without failing the enclosing build.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn capture(
         k: &Saturation,
         classes_in: &[(&Class, Ex)],
@@ -109,11 +321,23 @@ impl RetainedTaxonomy {
         at: &[(u32, u32)],
         top_subs: Vec<Ex>,
         live_bytes: usize,
+        stop: &(dyn Fn() -> bool + Sync),
         budget: &dyn Fn(usize) -> bool,
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>, Halt> {
         let n = classes_in.len();
         let num_nodes = nodes.len();
-        let links: usize = nodes.iter().map(|nd| nd.parents.len()).sum();
+        let mut links = 0usize;
+        let mut member_slots = 0usize;
+        let mut steps = 0usize;
+        for (nid, nd) in nodes.iter().enumerate() {
+            if steps.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            steps += 1;
+            let prefix = usize::from(nid == TOP_NODE || nid == BOTTOM_NODE);
+            member_slots = member_slots.saturating_add(nd.classes.len().saturating_sub(prefix));
+            links = links.saturating_add(nd.parents.len());
+        }
         let est = std::mem::size_of::<Self>()
             .saturating_add(n.saturating_mul(std::mem::size_of::<(u32, Ex)>()))
             .saturating_add(k.interner.len().saturating_mul(std::mem::size_of::<u32>()))
@@ -123,7 +347,7 @@ impl RetainedTaxonomy {
                         .saturating_add(std::mem::size_of::<Vec<u32>>().saturating_mul(2)),
                 ),
             )
-            .saturating_add(n.saturating_mul(std::mem::size_of::<Ex>()))
+            .saturating_add(member_slots.saturating_mul(std::mem::size_of::<Ex>()))
             .saturating_add(links.saturating_mul(std::mem::size_of::<u32>().saturating_mul(2)))
             .saturating_add(at.len().saturating_mul(std::mem::size_of::<(u32, u32)>()))
             .saturating_add(
@@ -132,15 +356,27 @@ impl RetainedTaxonomy {
                     .saturating_mul(std::mem::size_of::<Ex>()),
             );
         if !budget(live_bytes.saturating_add(est)) {
-            return None;
+            return Ok(None);
         }
         let mut classes = Vec::with_capacity(n);
         let mut node_of_ex = vec![NONE; k.interner.len()];
-        let mut node_members: Vec<Vec<Ex>> = vec![Vec::new(); num_nodes];
+        let mut node_members: Vec<Vec<Ex>> = Vec::with_capacity(num_nodes);
+        for (nid, nd) in nodes.iter().enumerate() {
+            if steps.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            steps += 1;
+            let prefix = usize::from(nid == TOP_NODE || nid == BOTTOM_NODE);
+            node_members.push(Vec::with_capacity(nd.classes.len().saturating_sub(prefix)));
+        }
         for (i, &(_, ex)) in classes_in.iter().enumerate() {
+            if steps.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            steps += 1;
             let class_id = match k.interner.nodes[ex as usize] {
                 Ix::Class(id) => id,
-                _ => return None,
+                _ => return Ok(None),
             };
             classes.push((class_id, ex));
             let nid = at[i].0;
@@ -150,26 +386,54 @@ impl RetainedTaxonomy {
         let mut node_parents = Vec::with_capacity(num_nodes);
         let mut node_children = Vec::with_capacity(num_nodes);
         for nd in nodes {
-            node_parents.push(nd.parents.iter().map(|&p| p as u32).collect());
-            node_children.push(nd.children.iter().map(|&c| c as u32).collect());
+            let mut ps = Vec::with_capacity(nd.parents.len());
+            for &p in &nd.parents {
+                if steps.is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                steps += 1;
+                ps.push(p as u32);
+            }
+            let mut cs = Vec::with_capacity(nd.children.len());
+            for &c in &nd.children {
+                if steps.is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                steps += 1;
+                cs.push(c as u32);
+            }
+            node_parents.push(ps);
+            node_children.push(cs);
         }
+        let mut at_copy = Vec::with_capacity(at.len());
+        at_copy.extend_from_slice(at);
         let mut ret = Self {
             classes,
             node_of_ex,
             node_members,
             node_parents,
             node_children,
-            at: at.to_vec(),
+            at: at_copy,
             top_subs,
             bytes: 0,
         };
         ret.bytes = ret.compute_bytes();
-        Some(ret)
+        debug_assert!(
+            ret.bytes <= est,
+            "RetainedTaxonomy::capture allocated {} bytes > admitted estimate {est}",
+            ret.bytes
+        );
+        Ok(Some(ret))
     }
 
     /// Incrementally updates this [`RetainedTaxonomy`] using the set `dirty_ex` of
     /// saturated contexts that were cleared or modified since the last classification,
     /// then materializes the exact [`Taxonomy`] matching a fresh [`super::build`].
+    ///
+    /// Expects `budget` to be anchored at the caller's live memory **excluding**
+    /// `self.bytes()`, because this method creates a unified [`PatchMeter`] seeded with
+    /// `self.bytes()` that accounts for retained growth, transient scratch, and final
+    /// output overlap together.
     ///
     /// Returns `Ok(None)` when the change requires a full rebuild (inconsistency,
     /// `owl:Thing` subsumer change, or affected set exceeding threshold).
@@ -188,6 +452,7 @@ impl RetainedTaxonomy {
         if stop() {
             return Err(Halt::Stopped);
         }
+        let meter = PatchMeter::new(self.bytes, budget)?;
         let exprs = k.interner.len();
 
         // Check TOP stability: if TOP itself was modified, or any TOP-equivalent or
@@ -206,14 +471,16 @@ impl RetainedTaxonomy {
             },
             |x| {
                 if x != TOP {
-                    cur_top_subs.push(x);
+                    meter.push(&mut cur_top_subs, x)?;
                 }
                 Ok(())
             },
         )?;
         cur_top_subs.sort_unstable();
         cur_top_subs.dedup();
-        if cur_top_subs != self.top_subs {
+        let top_same = cur_top_subs == self.top_subs;
+        meter.free_vec(cur_top_subs);
+        if !top_same {
             return Ok(None);
         }
         let top_non_empty = !self.top_subs.is_empty();
@@ -248,7 +515,7 @@ impl RetainedTaxonomy {
             if let Some(ex) = k.interner.get(&Ix::Class(cid as u32))
                 && self.node_of_ex.get(ex as usize).copied().unwrap_or(NONE) == NONE
             {
-                added_classes.push((cid as u32, ex));
+                meter.push(&mut added_classes, (cid as u32, ex))?;
             }
         }
         let mut removed_classes: Vec<Ex> = Vec::new();
@@ -260,7 +527,7 @@ impl RetainedTaxonomy {
                 if self.node_of_ex[ex as usize] == TOP_NODE as u32 {
                     return Ok(None);
                 }
-                removed_classes.push(ex);
+                meter.push(&mut removed_classes, ex)?;
             }
         }
 
@@ -270,13 +537,19 @@ impl RetainedTaxonomy {
 
         // Collect all visible met dirty classes + newly added classes.
         let mut dirty_named: Vec<Ex> = Vec::new();
-        for &e in dirty_ex {
+        for (i, &e) in dirty_ex.iter().enumerate() {
+            if i.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
             if k.is_visible_class(e) {
-                dirty_named.push(e);
+                meter.push(&mut dirty_named, e)?;
             }
         }
-        for &(_, ex) in &added_classes {
-            dirty_named.push(ex);
+        for (i, &(_, ex)) in added_classes.iter().enumerate() {
+            if i.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            meter.push(&mut dirty_named, ex)?;
         }
         dirty_named.sort_unstable();
         dirty_named.dedup();
@@ -288,16 +561,32 @@ impl RetainedTaxonomy {
 
         // Zero-change fast path: materialize directly from retained tables.
         if dirty_named.is_empty() && added_classes.is_empty() && removed_classes.is_empty() {
-            return self.materialize(k, threads, stop, budget).map(Some);
+            meter.free_vec(added_classes);
+            meter.free_vec(removed_classes);
+            meter.free_vec(dirty_named);
+            return self.materialize(k, threads, stop, &meter).map(Some);
         }
         if self.node_of_ex.len() < exprs {
-            self.node_of_ex.resize(exprs, NONE);
+            meter.resize_vec(&mut self.node_of_ex, exprs, NONE)?;
         }
 
-        // Step 1: Read subsumers for dirty classes and propagate bottom membership.
-        let mut dirty_set: FxHashSet<Ex> = dirty_named.iter().copied().collect();
-        let removed_set: FxHashSet<Ex> = removed_classes.iter().copied().collect();
+        // Step 1: Read subsumers for dirty classes (polled + metered) and propagate bottom.
+        let mut dirty_set: FxHashSet<Ex> = FxHashSet::default();
+        for (i, &e) in dirty_named.iter().enumerate() {
+            if i.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            meter.set_insert(&mut dirty_set, e)?;
+        }
+        let mut removed_set: FxHashSet<Ex> = FxHashSet::default();
+        for (i, &e) in removed_classes.iter().enumerate() {
+            if i.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            meter.set_insert(&mut removed_set, e)?;
+        }
         let mut sub_cache: FxHashMap<Ex, (bool, Vec<Ex>)> = FxHashMap::default();
+        let mut sub_cache_inner_bytes = 0usize;
         let mut new_bottom: FxHashMap<Ex, bool> = FxHashMap::default();
         let mut steps = 0usize;
 
@@ -308,31 +597,60 @@ impl RetainedTaxonomy {
                 return Err(Halt::Stopped);
             }
             steps += 1;
-            let (raw_b, vis) = read_visible_subs(k, e, &mut sub_cache);
+            let (raw_b, vis) = read_visible_subs(
+                k,
+                e,
+                &mut sub_cache,
+                &mut sub_cache_inner_bytes,
+                &mut steps,
+                stop,
+                &meter,
+            )?;
             let mut is_b = *raw_b;
             if !is_b {
                 for &x in vis {
+                    if steps.is_multiple_of(POLL_EVERY) && stop() {
+                        return Err(Halt::Stopped);
+                    }
+                    steps += 1;
                     if x != e && k.raw_has_subsumer(x, e) && k.is_bottom(x) {
                         is_b = true;
                         break;
                     }
                 }
             }
-            new_bottom.insert(e, is_b);
+            meter.map_insert(&mut new_bottom, e, is_b)?;
             if is_b {
-                bottom_queue.push(e);
+                meter.push(&mut bottom_queue, e)?;
             } else if self.node_of_ex[e as usize] == BOTTOM_NODE as u32 {
                 any_left_bottom = true;
             }
         }
+        meter.free_vec(dirty_named);
+
         // Propagate bottom across mutual subsumption from newly bottom classes.
         while let Some(u) = bottom_queue.pop() {
             if steps.is_multiple_of(POLL_EVERY) && stop() {
                 return Err(Halt::Stopped);
             }
             steps += 1;
-            let vis = read_visible_subs(k, u, &mut sub_cache).1.clone();
-            for x in vis {
+            let vis_len = read_visible_subs(
+                k,
+                u,
+                &mut sub_cache,
+                &mut sub_cache_inner_bytes,
+                &mut steps,
+                stop,
+                &meter,
+            )?
+            .1
+            .len();
+            for vi in 0..vis_len {
+                if steps.is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                steps += 1;
+                let x = sub_cache[&u].1[vi];
                 if x == u || !k.raw_has_subsumer(x, u) {
                     continue;
                 }
@@ -341,35 +659,54 @@ impl RetainedTaxonomy {
                     .copied()
                     .unwrap_or_else(|| self.node_of_ex[x as usize] == BOTTOM_NODE as u32);
                 if !already {
-                    new_bottom.insert(x, true);
-                    dirty_set.insert(x);
-                    bottom_queue.push(x);
+                    meter.map_insert(&mut new_bottom, x, true)?;
+                    meter.set_insert(&mut dirty_set, x)?;
+                    meter.push(&mut bottom_queue, x)?;
                 }
             }
         }
+        meter.free_vec(bottom_queue);
+
         // If any class left BOTTOM_NODE, verify no remaining BOTTOM_NODE member was
         // only bottom via equivalence to it.
         if any_left_bottom {
-            if self.node_members[BOTTOM_NODE].len() > PATCH_FLOOR {
+            let bottom_len = self.node_members[BOTTOM_NODE].len();
+            if bottom_len > PATCH_FLOOR {
                 return Ok(None);
             }
-            let bottom_members = self.node_members[BOTTOM_NODE].clone();
-            for u in bottom_members {
+            for bi in 0..bottom_len {
                 if steps.is_multiple_of(POLL_EVERY) && stop() {
                     return Err(Halt::Stopped);
                 }
                 steps += 1;
+                let u = self.node_members[BOTTOM_NODE][bi];
                 if removed_set.contains(&u) || dirty_set.contains(&u) {
                     continue;
                 }
                 if !k.is_bottom(u) {
-                    let (_, vis) = read_visible_subs(k, u, &mut sub_cache);
-                    let still_b = vis
-                        .iter()
-                        .any(|&x| x != u && k.raw_has_subsumer(x, u) && k.is_bottom(x));
+                    let (_, vis) = read_visible_subs(
+                        k,
+                        u,
+                        &mut sub_cache,
+                        &mut sub_cache_inner_bytes,
+                        &mut steps,
+                        stop,
+                        &meter,
+                    )?;
+                    let mut still_b = false;
+                    for &x in vis {
+                        if steps.is_multiple_of(POLL_EVERY) && stop() {
+                            return Err(Halt::Stopped);
+                        }
+                        steps += 1;
+                        if x != u && k.raw_has_subsumer(x, u) && k.is_bottom(x) {
+                            still_b = true;
+                            break;
+                        }
+                    }
                     if !still_b {
-                        dirty_set.insert(u);
-                        new_bottom.insert(u, false);
+                        meter.set_insert(&mut dirty_set, u)?;
+                        meter.map_insert(&mut new_bottom, u, false)?;
                     }
                 }
             }
@@ -385,21 +722,12 @@ impl RetainedTaxonomy {
         // Step 2: Compute closed equivalence-affected set `eq_set` and `affected_old_nodes`.
         let mut affected_old_nodes: FxHashSet<u32> = FxHashSet::default();
         let mut eq_set: FxHashSet<Ex> = FxHashSet::default();
-        let mark_old_node = |n: u32,
-                             affected: &mut FxHashSet<u32>,
-                             eq: &mut FxHashSet<Ex>,
-                             members: &[Vec<Ex>],
-                             removed: &FxHashSet<Ex>| {
-            if n != NONE && n >= 2 && affected.insert(n) {
-                for &m in &members[n as usize] {
-                    if !removed.contains(&m) {
-                        eq.insert(m);
-                    }
-                }
-            }
-        };
 
         for &r in &removed_classes {
+            if steps.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            steps += 1;
             let old_n = self.node_of_ex[r as usize];
             mark_old_node(
                 old_n,
@@ -407,15 +735,21 @@ impl RetainedTaxonomy {
                 &mut eq_set,
                 &self.node_members,
                 &removed_set,
-            );
+                &mut steps,
+                stop,
+                &meter,
+            )?;
         }
-        let dirty_list: Vec<Ex> = dirty_set.iter().copied().collect();
-        for d in dirty_list {
+        let mut dirty_list: Vec<Ex> = meter.alloc_vec(dirty_set.len())?;
+        dirty_list.extend(dirty_set.iter().copied());
+        meter.free_set(dirty_set);
+        for d in &dirty_list {
+            let d = *d;
             if steps.is_multiple_of(POLL_EVERY) && stop() {
                 return Err(Halt::Stopped);
             }
             steps += 1;
-            eq_set.insert(d);
+            meter.set_insert(&mut eq_set, d)?;
             let old_n = self.node_of_ex[d as usize];
             mark_old_node(
                 old_n,
@@ -423,10 +757,28 @@ impl RetainedTaxonomy {
                 &mut eq_set,
                 &self.node_members,
                 &removed_set,
-            );
+                &mut steps,
+                stop,
+                &meter,
+            )?;
             if !is_now_bottom(d, &new_bottom, &self.node_of_ex) && old_n != TOP_NODE as u32 {
-                let vis = read_visible_subs(k, d, &mut sub_cache).1.clone();
-                for x in vis {
+                let vis_len = read_visible_subs(
+                    k,
+                    d,
+                    &mut sub_cache,
+                    &mut sub_cache_inner_bytes,
+                    &mut steps,
+                    stop,
+                    &meter,
+                )?
+                .1
+                .len();
+                for vi in 0..vis_len {
+                    if steps.is_multiple_of(POLL_EVERY) && stop() {
+                        return Err(Halt::Stopped);
+                    }
+                    steps += 1;
+                    let x = sub_cache[&d].1[vi];
                     if x == d || is_now_bottom(x, &new_bottom, &self.node_of_ex) {
                         continue;
                     }
@@ -435,18 +787,22 @@ impl RetainedTaxonomy {
                         continue;
                     }
                     if k.raw_has_subsumer(x, d) {
-                        eq_set.insert(x);
+                        meter.set_insert(&mut eq_set, x)?;
                         mark_old_node(
                             old_nx,
                             &mut affected_old_nodes,
                             &mut eq_set,
                             &self.node_members,
                             &removed_set,
-                        );
+                            &mut steps,
+                            stop,
+                            &meter,
+                        )?;
                     }
                 }
             }
         }
+        meter.free_vec(dirty_list);
         if eq_set.len() > threshold {
             return Ok(None);
         }
@@ -454,6 +810,7 @@ impl RetainedTaxonomy {
         // Step 3: Partition live satisfiable non-top classes in `eq_set` into new
         // equivalence classes, each represented by its lexicographically smallest IRI.
         let mut group_map: FxHashMap<Ex, Vec<Ex>> = FxHashMap::default();
+        let mut group_inner_bytes = 0usize;
         for &e in &eq_set {
             if steps.is_multiple_of(POLL_EVERY) && stop() {
                 return Err(Halt::Stopped);
@@ -464,10 +821,23 @@ impl RetainedTaxonomy {
             {
                 continue;
             }
-            let vis = &read_visible_subs(k, e, &mut sub_cache).1;
+            let vis = &read_visible_subs(
+                k,
+                e,
+                &mut sub_cache,
+                &mut sub_cache_inner_bytes,
+                &mut steps,
+                stop,
+                &meter,
+            )?
+            .1;
             let mut rep = e;
             let mut rep_iri = iri_of(k, e);
             for &b in vis {
+                if steps.is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                steps += 1;
                 if b == e
                     || is_now_bottom(b, &new_bottom, &self.node_of_ex)
                     || self.node_of_ex[b as usize] == TOP_NODE as u32
@@ -480,17 +850,35 @@ impl RetainedTaxonomy {
                     rep_iri = b_iri;
                 }
             }
-            group_map.entry(rep).or_default().push(e);
+            if !group_map.contains_key(&rep) {
+                meter.map_insert(&mut group_map, rep, Vec::new())?;
+            }
+            let g = group_map.get_mut(&rep).expect("just inserted");
+            let before = g.capacity().saturating_mul(std::mem::size_of::<Ex>());
+            meter.push(g, e)?;
+            let after = g.capacity().saturating_mul(std::mem::size_of::<Ex>());
+            group_inner_bytes = group_inner_bytes
+                .saturating_sub(before)
+                .saturating_add(after);
         }
-        let mut new_groups: Vec<Vec<Ex>> = group_map.into_values().collect();
-        for g in &mut new_groups {
+        // Release `sub_cache` before allocating remap/output structures.
+        meter.free(sub_cache_inner_bytes);
+        meter.free_map(sub_cache);
+
+        let mut new_groups: Vec<Vec<Ex>> = meter.alloc_vec(group_map.len())?;
+        let gm_table_bytes =
+            hash_table_size(group_map.capacity(), std::mem::size_of::<(Ex, Vec<Ex>)>());
+        for (_, mut g) in group_map {
             g.sort_unstable_by(|&a, &b| iri_of(k, a).cmp(iri_of(k, b)));
+            new_groups.push(g);
         }
+        meter.free(gm_table_bytes);
         new_groups.sort_unstable_by(|a, b| iri_of(k, a[0]).cmp(iri_of(k, b[0])));
 
         // Step 4: Check whether the Zero-Shift Fast Path applies (no class added/removed,
         // no bottom membership change, exact same node partition in exact same order).
-        let mut affected_sorted: Vec<u32> = affected_old_nodes.iter().copied().collect();
+        let mut affected_sorted: Vec<u32> = meter.alloc_vec(affected_old_nodes.len())?;
+        affected_sorted.extend(affected_old_nodes.iter().copied());
         affected_sorted.sort_unstable();
         let bottom_unchanged = eq_set.iter().all(|&e| {
             is_now_bottom(e, &new_bottom, &self.node_of_ex)
@@ -506,23 +894,43 @@ impl RetainedTaxonomy {
                 .all(|(&nid, grp)| self.node_members[nid as usize] == *grp);
 
         if zero_shift {
-            // Fast path: no node IDs shift! Update parent/child links strictly for
-            // `affected_sorted` and their direct children.
+            // Release no-longer-needed scratch before recomputing direct parents.
+            meter.free(group_inner_bytes);
+            meter.free_vec(new_groups);
+            meter.free_vec(added_classes);
+            meter.free_vec(removed_classes);
+            meter.free_set(removed_set);
+            meter.free_set(affected_old_nodes);
+            meter.free_set(eq_set);
+            meter.free_map(new_bottom);
+
             let mut recompute: Vec<u32> = Vec::new();
             for &nid in &affected_sorted {
-                recompute.push(nid);
-                recompute.extend(self.node_children[nid as usize].iter().copied());
+                meter.push(&mut recompute, nid)?;
+                for &c in &self.node_children[nid as usize] {
+                    if steps.is_multiple_of(POLL_EVERY) && stop() {
+                        return Err(Halt::Stopped);
+                    }
+                    steps += 1;
+                    meter.push(&mut recompute, c)?;
+                }
             }
+            meter.free_vec(affected_sorted);
             recompute.sort_unstable();
             recompute.dedup();
             for &u in &recompute {
                 let old_ps = std::mem::take(&mut self.node_parents[u as usize]);
-                for p in old_ps {
+                for &p in &old_ps {
+                    if steps.is_multiple_of(POLL_EVERY) && stop() {
+                        return Err(Halt::Stopped);
+                    }
+                    steps += 1;
                     let ch = &mut self.node_children[p as usize];
                     if let Ok(pos) = ch.binary_search(&u) {
                         ch.remove(pos);
                     }
                 }
+                meter.free_vec(old_ps);
             }
             for &u in &recompute {
                 let rep = self.node_members[u as usize][0];
@@ -533,17 +941,28 @@ impl RetainedTaxonomy {
                     &self.node_of_ex,
                     &self.node_members,
                     stop,
+                    &meter,
                 )?;
                 for &p in &new_ps {
+                    if steps.is_multiple_of(POLL_EVERY) && stop() {
+                        return Err(Halt::Stopped);
+                    }
+                    steps += 1;
                     let ch = &mut self.node_children[p as usize];
                     if let Err(pos) = ch.binary_search(&u) {
-                        ch.insert(pos, u);
+                        meter.insert_at(ch, pos, u)?;
                     }
                 }
                 self.node_parents[u as usize] = new_ps;
             }
+            meter.free_vec(recompute);
             self.bytes = self.compute_bytes();
-            return self.materialize(k, threads, stop, budget).map(Some);
+            if self.bytes > meter.live.get() {
+                meter.grow(self.bytes - meter.live.get())?;
+            } else {
+                meter.free(meter.live.get() - self.bytes);
+            }
+            return self.materialize(k, threads, stop, &meter).map(Some);
         }
 
         // General Remap Path: nodes were merged, split, added, removed, reordered, or
@@ -551,8 +970,12 @@ impl RetainedTaxonomy {
         let mut old_children_of_affected: Vec<u32> = Vec::new();
         for &old_n in &affected_sorted {
             for &c in &self.node_children[old_n as usize] {
+                if steps.is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                steps += 1;
                 if c >= 2 && !affected_old_nodes.contains(&c) {
-                    old_children_of_affected.push(c);
+                    meter.push(&mut old_children_of_affected, c)?;
                 }
             }
         }
@@ -562,50 +985,69 @@ impl RetainedTaxonomy {
         // Detach all affected old nodes and their surviving children from their old parents.
         for &old_n in affected_sorted.iter().chain(&old_children_of_affected) {
             let old_ps = std::mem::take(&mut self.node_parents[old_n as usize]);
-            for p in old_ps {
+            for &p in &old_ps {
+                if steps.is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                steps += 1;
                 let ch = &mut self.node_children[p as usize];
                 if let Ok(pos) = ch.binary_search(&old_n) {
                     ch.remove(pos);
                 }
             }
+            meter.free_vec(old_ps);
         }
+        meter.free_vec(affected_sorted);
 
         // Rebuild BOTTOM_NODE members in IRI order.
-        let mut new_bottom_members: Vec<Ex> = self.node_members[BOTTOM_NODE]
-            .iter()
-            .copied()
-            .filter(|&e| !removed_set.contains(&e) && !eq_set.contains(&e))
-            .collect();
+        let mut new_bottom_members: Vec<Ex> = Vec::new();
+        for &e in &self.node_members[BOTTOM_NODE] {
+            if steps.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            steps += 1;
+            if !removed_set.contains(&e) && !eq_set.contains(&e) {
+                meter.push(&mut new_bottom_members, e)?;
+            }
+        }
         for &e in &eq_set {
+            if steps.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            steps += 1;
             if is_now_bottom(e, &new_bottom, &self.node_of_ex) {
-                new_bottom_members.push(e);
+                meter.push(&mut new_bottom_members, e)?;
             }
         }
         new_bottom_members.sort_unstable_by(|&a, &b| iri_of(k, a).cmp(iri_of(k, b)));
         new_bottom_members.dedup();
+        meter.free_set(eq_set);
+        meter.free_map(new_bottom);
 
         // Merge surviving ordinary nodes with `new_groups` in strict IRI order of `members[0]`.
         let old_num = self.node_members.len();
         let new_num = old_num
             .saturating_sub(affected_old_nodes.len())
             .saturating_add(new_groups.len());
-        let mut old_to_new: Vec<u32> = vec![NONE; old_num];
+        let mut old_to_new: Vec<u32> = meter.alloc_filled(old_num, NONE)?;
         old_to_new[TOP_NODE] = TOP_NODE as u32;
         old_to_new[BOTTOM_NODE] = BOTTOM_NODE as u32;
 
-        let mut new_members: Vec<Vec<Ex>> = Vec::with_capacity(new_num);
-        let mut new_parents: Vec<Vec<u32>> = Vec::with_capacity(new_num);
-        let mut new_children: Vec<Vec<u32>> = Vec::with_capacity(new_num);
+        let mut new_members: Vec<Vec<Ex>> = meter.alloc_vec(new_num)?;
+        let mut new_parents: Vec<Vec<u32>> = meter.alloc_vec(new_num)?;
+        let mut new_children: Vec<Vec<u32>> = meter.alloc_vec(new_num)?;
         // Node 0: TOP_NODE
         new_members.push(std::mem::take(&mut self.node_members[TOP_NODE]));
         new_parents.push(Vec::new());
         new_children.push(std::mem::take(&mut self.node_children[TOP_NODE]));
         // Node 1: BOTTOM_NODE
+        let old_bottom = std::mem::take(&mut self.node_members[BOTTOM_NODE]);
+        meter.free_vec(old_bottom);
         new_members.push(new_bottom_members);
         new_parents.push(Vec::new());
         new_children.push(Vec::new());
 
-        let mut new_node_ids_from_groups: Vec<u32> = Vec::with_capacity(new_groups.len());
+        let mut new_node_ids_from_groups: Vec<u32> = meter.alloc_vec(new_groups.len())?;
         let mut gi = 0usize;
         let mut oi = 2usize;
         while oi < old_num || gi < new_groups.len() {
@@ -614,6 +1056,9 @@ impl RetainedTaxonomy {
             }
             steps += 1;
             if oi < old_num && affected_old_nodes.contains(&(oi as u32)) {
+                meter.free_vec(std::mem::take(&mut self.node_members[oi]));
+                meter.free_vec(std::mem::take(&mut self.node_parents[oi]));
+                meter.free_vec(std::mem::take(&mut self.node_children[oi]));
                 oi += 1;
                 continue;
             }
@@ -638,16 +1083,26 @@ impl RetainedTaxonomy {
                 gi += 1;
             }
         }
+        // Release outer vectors of old tables and `new_groups` (inner Vecs were moved or freed).
+        meter.free_vec(new_groups);
+        meter.free_set(affected_old_nodes);
+        let old_members_outer = std::mem::replace(&mut self.node_members, new_members);
+        let old_parents_outer = std::mem::replace(&mut self.node_parents, new_parents);
+        let old_children_outer = std::mem::replace(&mut self.node_children, new_children);
+        meter.free_vec(old_members_outer);
+        meter.free_vec(old_parents_outer);
+        meter.free_vec(old_children_outer);
 
-        // Remap surviving parent/child indices through `old_to_new` (strictly monotone!).
-        for nid in 0..new_members.len() {
-            if steps.is_multiple_of(POLL_EVERY) && stop() {
-                return Err(Halt::Stopped);
-            }
-            steps += 1;
-            let ps = &mut new_parents[nid];
+        // Remap surviving parent/child indices through `old_to_new` (strictly monotone),
+        // polling cancellation inside both inner edge rows.
+        for nid in 0..self.node_members.len() {
+            let ps = &mut self.node_parents[nid];
             let mut w = 0usize;
             for r in 0..ps.len() {
+                if steps.is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                steps += 1;
                 let mapped = old_to_new[ps[r] as usize];
                 if mapped != NONE {
                     ps[w] = mapped;
@@ -655,9 +1110,13 @@ impl RetainedTaxonomy {
                 }
             }
             ps.truncate(w);
-            let cs = &mut new_children[nid];
+            let cs = &mut self.node_children[nid];
             let mut w = 0usize;
             for r in 0..cs.len() {
+                if steps.is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                steps += 1;
                 let mapped = old_to_new[cs[r] as usize];
                 if mapped != NONE {
                     cs[w] = mapped;
@@ -665,22 +1124,23 @@ impl RetainedTaxonomy {
                 }
             }
             cs.truncate(w);
+            if steps.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            steps += 1;
         }
-
-        self.node_members = new_members;
-        self.node_parents = new_parents;
-        self.node_children = new_children;
 
         // Update `node_of_ex`
         for &r in &removed_classes {
             self.node_of_ex[r as usize] = NONE;
         }
         for (nid, members) in self.node_members.iter().enumerate() {
-            if nid.is_multiple_of(POLL_EVERY) && stop() {
-                return Err(Halt::Stopped);
-            }
             let nid32 = nid as u32;
             for &ex in members {
+                if steps.is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                steps += 1;
                 self.node_of_ex[ex as usize] = nid32;
             }
         }
@@ -696,9 +1156,14 @@ impl RetainedTaxonomy {
                         .as_str()
                         .cmp(k.interner.classes[b as usize].as_str())
                 });
-                let mut merged = Vec::with_capacity(self.classes.len() + added_classes.len());
+                let mut merged: Vec<(u32, Ex)> =
+                    meter.alloc_vec(self.classes.len().saturating_add(added_classes.len()))?;
                 let (mut i, mut j) = (0usize, 0usize);
                 while i < self.classes.len() && j < added_classes.len() {
+                    if steps.is_multiple_of(POLL_EVERY) && stop() {
+                        return Err(Halt::Stopped);
+                    }
+                    steps += 1;
                     let a_iri = k.interner.classes[self.classes[i].0 as usize].as_str();
                     let b_iri = k.interner.classes[added_classes[j].0 as usize].as_str();
                     if a_iri < b_iri {
@@ -711,16 +1176,25 @@ impl RetainedTaxonomy {
                 }
                 merged.extend_from_slice(&self.classes[i..]);
                 merged.extend_from_slice(&added_classes[j..]);
-                self.classes = merged;
+                let old_classes = std::mem::replace(&mut self.classes, merged);
+                meter.free_vec(old_classes);
             }
         }
+        meter.free_vec(added_classes);
+        meter.free_vec(removed_classes);
+        meter.free_set(removed_set);
 
         // Rebuild `at` in a single O(N) integer pass.
-        let mut slot_next = vec![0u32; self.node_members.len()];
+        let mut slot_next: Vec<u32> = meter.alloc_filled(self.node_members.len(), 0)?;
         slot_next[TOP_NODE] = 1;
         slot_next[BOTTOM_NODE] = 1;
         self.at.clear();
-        self.at.reserve(self.classes.len());
+        if self.at.capacity() < self.classes.len() {
+            let old_at = std::mem::take(&mut self.at);
+            let new_at = meter.alloc_vec(self.classes.len())?;
+            meter.free_vec(old_at);
+            self.at = new_at;
+        }
         for (i, &(_, ex)) in self.classes.iter().enumerate() {
             if i.is_multiple_of(POLL_EVERY) && stop() {
                 return Err(Halt::Stopped);
@@ -730,43 +1204,69 @@ impl RetainedTaxonomy {
             slot_next[nid as usize] = slot + 1;
             self.at.push((nid, slot));
         }
+        meter.free_vec(slot_next);
 
         // Recompute direct parents strictly for new nodes and surviving old children of
         // affected old nodes.
         let mut recompute = new_node_ids_from_groups;
-        for old_c in old_children_of_affected {
+        for &old_c in &old_children_of_affected {
+            if steps.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            steps += 1;
             let mapped = old_to_new[old_c as usize];
             if mapped != NONE {
-                recompute.push(mapped);
+                meter.push(&mut recompute, mapped)?;
             }
         }
+        meter.free_vec(old_children_of_affected);
+        meter.free_vec(old_to_new);
         recompute.sort_unstable();
         recompute.dedup();
         for &u in &recompute {
             let rep = self.node_members[u as usize][0];
-            let new_ps =
-                direct_parents_incremental(u, rep, k, &self.node_of_ex, &self.node_members, stop)?;
+            let new_ps = direct_parents_incremental(
+                u,
+                rep,
+                k,
+                &self.node_of_ex,
+                &self.node_members,
+                stop,
+                &meter,
+            )?;
             for &p in &new_ps {
+                if steps.is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                steps += 1;
                 let ch = &mut self.node_children[p as usize];
                 if let Err(pos) = ch.binary_search(&u) {
-                    ch.insert(pos, u);
+                    meter.insert_at(ch, pos, u)?;
                 }
             }
             self.node_parents[u as usize] = new_ps;
         }
+        meter.free_vec(recompute);
 
         self.bytes = self.compute_bytes();
-        self.materialize(k, threads, stop, budget).map(Some)
+        // Reconcile meter to exact physical retained footprint before materialization.
+        if self.bytes > meter.live.get() {
+            meter.grow(self.bytes - meter.live.get())?;
+        } else {
+            meter.free(meter.live.get() - self.bytes);
+        }
+        self.materialize(k, threads, stop, &meter).map(Some)
     }
 
     /// Materializes an owned [`Taxonomy`] from this retained integer representation,
-    /// admitting its estimated bytes against `budget` before allocating `Node`s.
+    /// admitting the output bytes, index vector, and multi-chunk `joined` overlap against
+    /// `meter` (which already holds `self.bytes()`) before allocating `Node`s.
     fn materialize(
         &self,
         k: &Saturation,
         threads: usize,
         stop: &(dyn Fn() -> bool + Sync),
-        budget: &dyn Fn(usize) -> bool,
+        meter: &PatchMeter<'_>,
     ) -> Result<(Taxonomy, usize), Halt> {
         let num_nodes = self.node_members.len();
         let iris: usize = self
@@ -794,18 +1294,32 @@ impl RetainedTaxonomy {
                     .saturating_mul(2)
                     .saturating_mul(std::mem::size_of::<usize>()),
             );
-        if !budget(tax_bytes) {
-            return Err(Halt::Memory(tax_bytes));
-        }
+        // When `par_map` runs with multiple chunks, `joined(parts)` holds the worker
+        // `Vec<Node>`s alongside the destination `Vec<Node>` while moving nodes across.
+        let ids_bytes = num_nodes.saturating_mul(std::mem::size_of::<usize>());
+        let joined_overlap = if threads > 1 && num_nodes >= super::super::MIN_CLASSES {
+            num_nodes.saturating_mul(std::mem::size_of::<Node>())
+        } else {
+            0
+        };
+        let peak_extra = tax_bytes
+            .saturating_add(ids_bytes)
+            .saturating_add(joined_overlap);
+        meter.grow(peak_extra)?;
+
         let stopped = AtomicBool::new(false);
         let ids: Vec<usize> = (0..num_nodes).collect();
         let parts = super::super::par_map(&ids, threads, super::super::MIN_CLASSES, |_, chunk| {
             let mut out = Vec::with_capacity(chunk.len());
-            for (j, &nid) in chunk.iter().enumerate() {
-                if j.is_multiple_of(POLL_EVERY) && (stopped.load(Ordering::Relaxed) || stop()) {
+            let mut local_steps = 0usize;
+            for &nid in chunk {
+                if local_steps.is_multiple_of(POLL_EVERY)
+                    && (stopped.load(Ordering::Relaxed) || stop())
+                {
                     stopped.store(true, Ordering::Relaxed);
                     return Vec::new();
                 }
+                local_steps += 1;
                 let members = &self.node_members[nid];
                 let extra = usize::from(nid == TOP_NODE || nid == BOTTOM_NODE);
                 let mut cls = Vec::with_capacity(members.len() + extra);
@@ -815,13 +1329,37 @@ impl RetainedTaxonomy {
                     cls.push(Class::nothing());
                 }
                 for &ex in members {
+                    if local_steps.is_multiple_of(POLL_EVERY)
+                        && (stopped.load(Ordering::Relaxed) || stop())
+                    {
+                        stopped.store(true, Ordering::Relaxed);
+                        return Vec::new();
+                    }
+                    local_steps += 1;
                     cls.push(class_of(k, ex).clone());
                 }
-                let parents = self.node_parents[nid].iter().map(|&p| p as usize).collect();
-                let children = self.node_children[nid]
-                    .iter()
-                    .map(|&c| c as usize)
-                    .collect();
+                let mut parents = Vec::with_capacity(self.node_parents[nid].len());
+                for &p in &self.node_parents[nid] {
+                    if local_steps.is_multiple_of(POLL_EVERY)
+                        && (stopped.load(Ordering::Relaxed) || stop())
+                    {
+                        stopped.store(true, Ordering::Relaxed);
+                        return Vec::new();
+                    }
+                    local_steps += 1;
+                    parents.push(p as usize);
+                }
+                let mut children = Vec::with_capacity(self.node_children[nid].len());
+                for &c in &self.node_children[nid] {
+                    if local_steps.is_multiple_of(POLL_EVERY)
+                        && (stopped.load(Ordering::Relaxed) || stop())
+                    {
+                        stopped.store(true, Ordering::Relaxed);
+                        return Vec::new();
+                    }
+                    local_steps += 1;
+                    children.push(c as usize);
+                }
                 out.push(Node {
                     classes: cls,
                     parents,
@@ -830,11 +1368,14 @@ impl RetainedTaxonomy {
             }
             out
         });
+        drop(ids);
         if stopped.load(Ordering::Relaxed) {
+            meter.free(peak_extra);
             return Err(Halt::Stopped);
         }
         let nodes = joined(parts);
         let at = self.at.clone();
+        meter.free(ids_bytes.saturating_add(joined_overlap));
         Ok((
             Taxonomy {
                 nodes,
@@ -846,16 +1387,74 @@ impl RetainedTaxonomy {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn mark_old_node(
+    n: u32,
+    affected: &mut FxHashSet<u32>,
+    eq: &mut FxHashSet<Ex>,
+    members: &[Vec<Ex>],
+    removed: &FxHashSet<Ex>,
+    steps: &mut usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    meter: &PatchMeter<'_>,
+) -> Result<(), Halt> {
+    if n != NONE && n >= 2 && meter.set_insert(affected, n)? {
+        for &m in &members[n as usize] {
+            if (*steps).is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            *steps += 1;
+            if !removed.contains(&m) {
+                meter.set_insert(eq, m)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads and caches the visible named subsumers of `e` using the polled visitor so wide
+/// subsumer rows poll cancellation every [`POLL_EVERY`] entries and admit vector growth
+/// against `meter` before allocating.
 fn read_visible_subs<'a>(
     k: &Saturation,
     e: Ex,
     cache: &'a mut FxHashMap<Ex, (bool, Vec<Ex>)>,
-) -> &'a (bool, Vec<Ex>) {
-    cache.entry(e).or_insert_with(|| {
-        let (b, s) = k.named_subsumers(e).unwrap_or((false, vec![e]));
-        let vis: Vec<Ex> = s.into_iter().filter(|&x| k.is_visible_class(x)).collect();
-        (b, vis)
-    })
+    inner_bytes: &mut usize,
+    steps: &mut usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    meter: &PatchMeter<'_>,
+) -> Result<&'a (bool, Vec<Ex>), Halt> {
+    if !cache.contains_key(&e) {
+        let mut vis: Vec<Ex> = Vec::new();
+        let bottom = match k.visit_all_named_subsumers(
+            e,
+            || {
+                if (*steps).is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                *steps += 1;
+                Ok(())
+            },
+            |x| {
+                if k.is_visible_class(x) {
+                    meter.push(&mut vis, x)?;
+                }
+                Ok(())
+            },
+        )? {
+            Some(b) => b,
+            None => {
+                if k.is_visible_class(e) {
+                    meter.push(&mut vis, e)?;
+                }
+                false
+            }
+        };
+        *inner_bytes =
+            inner_bytes.saturating_add(vis.capacity().saturating_mul(std::mem::size_of::<Ex>()));
+        meter.map_insert(cache, e, (bottom, vis))?;
+    }
+    Ok(&cache[&e])
 }
 
 fn iri_of(k: &Saturation, ex: Ex) -> &str {
@@ -874,7 +1473,8 @@ fn class_of(k: &Saturation, ex: Ex) -> &Class {
 
 /// Computes the sorted direct parent node indices of ordinary node `u` (whose
 /// lexicographically first class is `rep`) directly from saturated contexts in `k`,
-/// matching [`super::direct_parents`] identically.
+/// matching [`super::direct_parents`] identically while polling cancellation and admitting
+/// scratch allocations through `meter`.
 fn direct_parents_incremental(
     u: u32,
     rep: Ex,
@@ -882,22 +1482,35 @@ fn direct_parents_incremental(
     node_of_ex: &[u32],
     node_members: &[Vec<Ex>],
     stop: &(dyn Fn() -> bool + Sync),
+    meter: &PatchMeter<'_>,
 ) -> Result<Vec<u32>, Halt> {
-    let (_, raw_subs) = k.named_subsumers(rep).unwrap_or((false, vec![rep]));
     let mut cands: Vec<u32> = Vec::new();
-    for x in raw_subs {
-        let g = node_of_ex.get(x as usize).copied().unwrap_or(NONE);
-        if g != NONE && g >= 2 && g != u {
-            cands.push(g);
-        }
-    }
+    let mut steps = 0usize;
+    k.visit_all_named_subsumers(
+        rep,
+        || {
+            if steps.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            steps += 1;
+            Ok(())
+        },
+        |x| {
+            let g = node_of_ex.get(x as usize).copied().unwrap_or(NONE);
+            if g != NONE && g >= 2 && g != u {
+                meter.push(&mut cands, g)?;
+            }
+            Ok(())
+        },
+    )?;
     cands.sort_unstable();
     cands.dedup();
     cands.sort_by_key(|&g| std::cmp::Reverse(k.raw_subsumer_len(node_members[g as usize][0])));
     let mut direct: Vec<u32> = Vec::new();
-    let mut steps = 0usize;
     for &g in &cands {
         if steps.is_multiple_of(POLL_EVERY) && stop() {
+            meter.free_vec(cands);
+            meter.free_vec(direct);
             return Err(Halt::Stopped);
         }
         steps += 1;
@@ -909,16 +1522,17 @@ fn direct_parents_incremental(
             continue;
         }
         direct.retain(|&d| !k.raw_has_subsumer(g_rep, node_members[d as usize][0]));
-        direct.push(g);
+        meter.push(&mut direct, g)?;
         if direct.len() > GREEDY_MAX {
             break;
         }
     }
     if direct.len() > GREEDY_MAX {
+        meter.free_vec(direct);
         let mut covered: FxHashSet<u32> = FxHashSet::default();
         for &d in &cands {
             let d_rep = node_members[d as usize][0];
-            k.visit_satisfiable_named_subsumers(
+            let res = k.visit_satisfiable_named_subsumers(
                 d_rep,
                 || {
                     if steps.is_multiple_of(POLL_EVERY) && stop() {
@@ -930,16 +1544,39 @@ fn direct_parents_incremental(
                 |b| {
                     let kb = node_of_ex.get(b as usize).copied().unwrap_or(NONE);
                     if kb != NONE && kb >= 2 && kb != d {
-                        covered.insert(kb);
+                        meter.set_insert(&mut covered, kb)?;
                     }
                     Ok(())
                 },
-            )?;
+            );
+            if let Err(err) = res {
+                meter.free_set(covered);
+                meter.free_vec(cands);
+                return Err(err);
+            }
         }
-        direct = cands.into_iter().filter(|g| !covered.contains(g)).collect();
+        let mut out: Vec<u32> = Vec::new();
+        for &g in &cands {
+            if steps.is_multiple_of(POLL_EVERY) && stop() {
+                meter.free_set(covered);
+                meter.free_vec(cands);
+                meter.free_vec(out);
+                return Err(Halt::Stopped);
+            }
+            steps += 1;
+            if !covered.contains(&g) {
+                meter.push(&mut out, g)?;
+            }
+        }
+        meter.free_set(covered);
+        meter.free_vec(cands);
+        direct = out;
+    } else {
+        meter.free_vec(cands);
     }
     if direct.is_empty() {
-        Ok(vec![TOP_NODE as u32])
+        meter.push(&mut direct, TOP_NODE as u32)?;
+        Ok(direct)
     } else {
         direct.sort_unstable();
         Ok(direct)
