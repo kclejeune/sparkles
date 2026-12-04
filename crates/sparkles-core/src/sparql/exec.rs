@@ -11215,14 +11215,7 @@ impl<'a> Growth<'a> {
                         crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
                     ) =>
             {
-                let max_peak = self.held.bytes().saturating_add(self.ctx.memory_room());
-                let max_new = max_peak.saturating_sub(old_bytes.saturating_sub(base_bytes));
-                let capped = usize::try_from(max_new / 8)
-                    .unwrap_or(target)
-                    .clamp(need, target);
-                if try_grow(self, out, capped).is_err() && capped > need {
-                    try_grow(self, out, need)?;
-                }
+                try_grow(self, out, need)?;
             }
             res => res?,
         }
@@ -11240,9 +11233,77 @@ impl<'a> Growth<'a> {
     }
 }
 
-/// The bytes a path walk adds to what it holds before it charges them, at most a few
-/// hundred reached nodes.
-const WALK_CHARGE_BYTES: u64 = 16 << 10;
+type PathVisited = hashbrown::HashSet<u64, rustc_hash::FxBuildHasher>;
+
+fn path_set_growth_bound(set: &PathVisited) -> u64 {
+    let target = set.capacity().saturating_add(1).max(16);
+    let buckets = if target < 4 {
+        4usize
+    } else if target < 8 {
+        8usize
+    } else {
+        (target.saturating_mul(8) / 7).next_power_of_two()
+    };
+    (buckets as u64).saturating_mul(9).saturating_add(32)
+}
+
+fn admit_path_seen(
+    seen: &mut PathVisited,
+    y: u64,
+    held: &super::ctx::Charge<'_>,
+    other_bytes: u64,
+) -> Result<bool> {
+    if seen.contains(&y) {
+        return Ok(false);
+    }
+    if seen.len() == seen.capacity() {
+        let old = seen.allocation_size() as u64;
+        let bound = path_set_growth_bound(seen);
+        held.resize(other_bytes.saturating_add(old).saturating_add(bound))?;
+        seen.try_reserve(1)
+            .map_err(|_| Error::invalid("property path BFS could not allocate state"))?;
+        held.resize(other_bytes.saturating_add(seen.allocation_size() as u64))?;
+    }
+    Ok(seen.insert(y))
+}
+
+fn admit_path_vec_push(
+    vec: &mut Vec<u64>,
+    y: u64,
+    held: &super::ctx::Charge<'_>,
+    other_bytes: u64,
+) -> Result<()> {
+    if vec.len() == vec.capacity() {
+        let old = (vec.capacity() as u64).saturating_mul(8);
+        let need = vec
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("property path frontier overflow"))?;
+        let target = need.max(vec.capacity().saturating_mul(2)).max(16);
+        let try_grow = |vec: &mut Vec<u64>, cap: usize| -> Result<()> {
+            let new_bytes = (cap as u64).saturating_mul(8);
+            held.resize(other_bytes.saturating_add(old).saturating_add(new_bytes))?;
+            vec.try_reserve_exact(cap - vec.len())
+                .map_err(|_| Error::invalid("property path BFS could not allocate frontier"))?;
+            held.resize(other_bytes.saturating_add((vec.capacity() as u64).saturating_mul(8)))?;
+            Ok(())
+        };
+        match try_grow(vec, target) {
+            Err(Error::BudgetExceeded(b))
+                if target > need
+                    && matches!(
+                        b.kind,
+                        crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                    ) =>
+            {
+                try_grow(vec, need)?;
+            }
+            res => res?,
+        }
+    }
+    vec.push(y);
+    Ok(())
+}
 
 /// A frontier at least `rows / SWEEP_RATIO` long is expanded by one merged pass over the
 /// predicate's rows instead of one index seek per node (a seek costs about as much as
@@ -11307,7 +11368,7 @@ impl Graph<'_> {
         self.expand_each(frontier, forward, out, grown)
     }
 
-    /// [`Graph::expand`] over predicate `p` (`rev`: its inverse) alone.
+    /// [`Graph::expand_with`] over predicate `p` (`rev`: its inverse) alone.
     fn expand_pred(
         &self,
         p: u64,
@@ -11384,7 +11445,7 @@ impl Graph<'_> {
         Ok(())
     }
 
-    /// [`Graph::expand`] by one lookup per frontier node, checking the deadline and
+    /// [`Graph::expand_with`] by one lookup per frontier node, checking the deadline and
     /// the neighbour buffer's memory between lookups, since one level of a wide
     /// closure may hold millions of nodes.
     fn expand_each(
@@ -11522,6 +11583,10 @@ impl Graph<'_> {
         for (i, &x) in frontier.iter().enumerate() {
             if let Some(ys) = m.and_then(|m| m.get(&x)) {
                 for &y in ys {
+                    if scanned.is_multiple_of(4_096) {
+                        self.ctx.check()?;
+                    }
+                    scanned = scanned.saturating_add(1);
                     visit(y)?;
                 }
             }
@@ -11668,26 +11733,22 @@ impl Graph<'_> {
         if let Some((lo, hi)) = self.spec.count {
             return self.reach_counted(start, forward, lo, hi);
         }
-        let mut out = Vec::new();
-        let mut seen = FxHashSet::default();
-        // The visited set, the reached nodes and the frontier are charged as they grow,
-        // in eager execution as in a cursor, so that a wide closure fails at the memory
-        // budget rather than growing without bound.
-        // The charge takes what the walk adds once it comes to [`WALK_CHARGE_BYTES`],
-        // and the output's bytes are checked again each time it doubles, so that a long
-        // narrow walk takes the query's memory ledger, when it has one, once per few
-        // hundred nodes rather than several times per level. Neither depends on the
-        // budget, so a run within a budget of its own peak charges as one without a
-        // budget does.
+        let mut out: Vec<u64> = Vec::new();
+        let mut seen = PathVisited::default();
+        let mut frontier: Vec<u64> = Vec::new();
+        let mut next: Vec<u64> = Vec::new();
+        // Every growth of `seen`, `out`, `frontier`, and `next` is admitted (including
+        // reallocation overlap) BEFORE allocation so a wide level can never outgrow the
+        // query or server memory budget.
         let held = self.ctx.charge(64)?;
-        let mut pending = 0u64;
         let mut checked_rows = 0usize;
+        admit_path_vec_push(&mut frontier, start, &held, 0)?;
         if self.spec.min == 0 {
-            out.push(start);
-            seen.insert(start);
+            let f_bytes = (frontier.capacity() as u64).saturating_mul(8);
+            admit_path_seen(&mut seen, start, &held, f_bytes)?;
+            let o_other = f_bytes.saturating_add(seen.allocation_size() as u64);
+            admit_path_vec_push(&mut out, start, &held, o_other)?;
         }
-        let mut frontier = vec![start];
-        let mut next = Vec::new();
         let mut depth = 0;
         let mut whole = self.spec.max_one;
         while !frontier.is_empty() {
@@ -11700,15 +11761,33 @@ impl Graph<'_> {
             if frontier.len() > 1 {
                 frontier.sort_unstable();
             }
+            let frontier_bytes = (frontier.capacity() as u64).saturating_mul(8);
+            let keep_next = !self.spec.max_one;
             self.expand_visit(&frontier, forward, |y| {
-                if seen.insert(y) {
-                    out.push(y);
-                    next.push(y);
-                    pending = pending.saturating_add(48);
-                    if pending >= WALK_CHARGE_BYTES {
-                        held.add(std::mem::take(&mut pending))?;
-                        self.ctx.check_output_rows(out.len())?;
-                    }
+                if seen.contains(&y) {
+                    return Ok(());
+                }
+                let other_for_seen = frontier_bytes
+                    .saturating_add((out.capacity() as u64).saturating_mul(8))
+                    .saturating_add((next.capacity() as u64).saturating_mul(8));
+                admit_path_seen(&mut seen, y, &held, other_for_seen)?;
+                let next_out_len = out.len().saturating_add(1);
+                if next_out_len > out.capacity() || next_out_len.is_multiple_of(4_096) {
+                    self.ctx.check_output_rows(next_out_len)?;
+                }
+                let other_for_out = frontier_bytes
+                    .saturating_add(seen.allocation_size() as u64)
+                    .saturating_add((next.capacity() as u64).saturating_mul(8));
+                admit_path_vec_push(&mut out, y, &held, other_for_out)?;
+                if keep_next {
+                    let other_for_next = frontier_bytes
+                        .saturating_add(seen.allocation_size() as u64)
+                        .saturating_add((out.capacity() as u64).saturating_mul(8));
+                    admit_path_vec_push(&mut next, y, &held, other_for_next)?;
+                }
+                if out.len() >= checked_rows.saturating_mul(2).max(1024) {
+                    self.ctx.check_output_bytes(out.len(), 1)?;
+                    checked_rows = out.len();
                 }
                 Ok(())
             })?;
@@ -11841,19 +11920,9 @@ impl Graph<'_> {
             return self.has_direct_edge(s, o);
         }
         const BFS_CHECK_STRIDE: usize = 4_096;
-        type Visited = hashbrown::HashSet<u64, rustc_hash::FxBuildHasher>;
-
-        fn set_growth_bound(set: &Visited) -> u64 {
-            let target = set.capacity().saturating_add(1).max(16);
-            let buckets = if target < 4 {
-                4usize
-            } else if target < 8 {
-                8usize
-            } else {
-                (target.saturating_mul(8) / 7).next_power_of_two()
-            };
-            (buckets as u64).saturating_mul(9).saturating_add(32)
-        }
+        type Visited = PathVisited;
+        let insert_seen = admit_path_seen;
+        let push_frontier = admit_path_vec_push;
 
         fn bfs_live_bytes(
             fwd_seen: &Visited,
@@ -11869,67 +11938,6 @@ impl Graph<'_> {
                 .saturating_add((fwd_cap as u64).saturating_mul(8))
                 .saturating_add((bwd_cap as u64).saturating_mul(8))
                 .saturating_add((next_cap as u64).saturating_mul(8))
-        }
-
-        fn insert_seen(
-            seen: &mut Visited,
-            y: u64,
-            held: &super::ctx::Charge<'_>,
-            other_bytes: u64,
-        ) -> Result<bool> {
-            if seen.contains(&y) {
-                return Ok(false);
-            }
-            if seen.len() == seen.capacity() {
-                let old = seen.allocation_size() as u64;
-                let bound = set_growth_bound(seen);
-                held.resize(other_bytes.saturating_add(old).saturating_add(bound))?;
-                seen.try_reserve(1)
-                    .map_err(|_| Error::invalid("property path BFS could not allocate state"))?;
-                held.resize(other_bytes.saturating_add(seen.allocation_size() as u64))?;
-            }
-            Ok(seen.insert(y))
-        }
-
-        fn push_frontier(
-            vec: &mut Vec<u64>,
-            y: u64,
-            held: &super::ctx::Charge<'_>,
-            other_bytes: u64,
-        ) -> Result<()> {
-            if vec.len() == vec.capacity() {
-                let old = (vec.capacity() as u64).saturating_mul(8);
-                let need = vec
-                    .len()
-                    .checked_add(1)
-                    .ok_or_else(|| Error::invalid("property path frontier overflow"))?;
-                let target = need.max(vec.capacity().saturating_mul(2)).max(16);
-                let try_grow = |vec: &mut Vec<u64>, cap: usize| -> Result<()> {
-                    let new_bytes = (cap as u64).saturating_mul(8);
-                    held.resize(other_bytes.saturating_add(old).saturating_add(new_bytes))?;
-                    vec.try_reserve_exact(cap - vec.len()).map_err(|_| {
-                        Error::invalid("property path BFS could not allocate frontier")
-                    })?;
-                    held.resize(
-                        other_bytes.saturating_add((vec.capacity() as u64).saturating_mul(8)),
-                    )?;
-                    Ok(())
-                };
-                match try_grow(vec, target) {
-                    Err(Error::BudgetExceeded(b))
-                        if target > need
-                            && matches!(
-                                b.kind,
-                                crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
-                            ) =>
-                    {
-                        try_grow(vec, need)?;
-                    }
-                    res => res?,
-                }
-            }
-            vec.push(y);
-            Ok(())
         }
 
         let held = self.ctx.charge(64)?;
@@ -20565,5 +20573,156 @@ mod map_batch_tests {
             );
             assert_eq!(col[0].as_i64(), 5);
         }
+    }
+
+    #[test]
+    fn growth_reserve_refuses_below_minimum_without_allocating_or_changing_charge() {
+        let store = Store::in_memory(StoreOptions::default());
+
+        // Case 1: empty buffer (`old_cap == 0`, `need = 10` = 80 B, `target = 64` = 512 B)
+        // with budget room (48 B) below `need`.
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = 48;
+        let mut out: Vec<u64> = Vec::new();
+        let mut grown = Growth::new(&ctx, &out).unwrap();
+        let err = grown.reserve(&mut out, 10).unwrap_err();
+        assert!(
+            matches!(err, crate::Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded, got {err:?}"
+        );
+        assert_eq!(out.capacity(), 0);
+        assert_eq!(grown.held.bytes(), 0);
+        assert_eq!(ctx.live_bytes(), 0);
+
+        // Case 2: already-grown buffer (`old_cap = 64`, `base = 0`, 512 B held) where
+        // `need = 65` overlap peak (`512 + 520 = 1032 B`) exceeds `mem_limit = 1000 B`.
+        let mut ctx2 = Ctx::new(store.snapshot());
+        ctx2.mem_limit = 1_000;
+        let mut out2: Vec<u64> = Vec::new();
+        let mut grown2 = Growth::new(&ctx2, &out2).unwrap();
+        grown2.reserve(&mut out2, 64).unwrap();
+        out2.resize(64, 1);
+        let cap_before = out2.capacity();
+        let held_before = grown2.held.bytes();
+        assert_eq!(cap_before, 64);
+        assert_eq!(held_before, 512);
+        let err2 = grown2.reserve(&mut out2, 1).unwrap_err();
+        assert!(
+            matches!(err2, crate::Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded on minimum fallback, got {err2:?}"
+        );
+        assert_eq!(out2.capacity(), cap_before);
+        assert_eq!(grown2.held.bytes(), held_before);
+        assert!(ctx2.mem_peak() <= ctx2.mem_limit);
+    }
+
+    #[test]
+    fn streaming_reach_admits_capacity_before_wide_level_allocation() {
+        let store = Store::in_memory(StoreOptions::default());
+        let hub = 1u64;
+        let unique_neighbors: Vec<u64> = (10..10_010u64).collect();
+        let mut fwd: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+        fwd.insert(hub, unique_neighbors);
+        let spec = PathSpec {
+            subj: PathEnd::Const(Id(hub)),
+            obj: PathEnd::Var(0),
+            min: 0,
+            max_one: false,
+            simple: None,
+            preds: None,
+            graph: GraphFilter::Default,
+            graph_var: None,
+            edge_vars: None,
+            count: None,
+            src: None,
+        };
+
+        // Tight budget (128 KiB) must refuse mid-level BEFORE allocating past `mem_limit`.
+        let mut tight = Ctx::new(store.snapshot());
+        tight.mem_limit = 128 << 10;
+        let sweeps = std::cell::Cell::new(0);
+        let g_tight = Graph {
+            ctx: &tight,
+            spec: &spec,
+            graph: GraphFilter::Default,
+            fwd: Some(&fwd),
+            bwd: None,
+            sweeps: &sweeps,
+        };
+        let err = g_tight.reach(hub, true).unwrap_err();
+        assert!(
+            matches!(err, crate::Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded on wide level, got {err:?}"
+        );
+        assert!(
+            tight.mem_peak() <= tight.mem_limit,
+            "peak {} exceeded mem_limit {}",
+            tight.mem_peak(),
+            tight.mem_limit
+        );
+
+        // Generous budget succeeds and accounts for the actual geometric capacities of
+        // `seen`, `out`, and `next` (at least 10,001 * 24 = 240,024 B).
+        let mut ample = Ctx::new(store.snapshot());
+        ample.mem_limit = 4 << 20;
+        let g_ample = Graph {
+            ctx: &ample,
+            spec: &spec,
+            graph: GraphFilter::Default,
+            fwd: Some(&fwd),
+            bwd: None,
+            sweeps: &sweeps,
+        };
+        let reached = g_ample.reach(hub, true).unwrap();
+        assert_eq!(reached.len(), 10_001);
+        assert!(ample.mem_peak() >= 240_000, "peak was {}", ample.mem_peak());
+        assert!(ample.mem_peak() <= ample.mem_limit);
+    }
+
+    #[test]
+    fn expand_visit_materialized_hub_polls_cancellation_inside_duplicates() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let hub = 1u64;
+        let mut fwd: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+        fwd.insert(hub, vec![42u64; 20_000]);
+        let spec = PathSpec {
+            subj: PathEnd::Const(Id(hub)),
+            obj: PathEnd::Var(0),
+            min: 1,
+            max_one: false,
+            simple: None,
+            preds: None,
+            graph: GraphFilter::Default,
+            graph_var: None,
+            edge_vars: None,
+            count: None,
+            src: None,
+        };
+        let sweeps = std::cell::Cell::new(0);
+        let g = Graph {
+            ctx: &ctx,
+            spec: &spec,
+            graph: GraphFilter::Default,
+            fwd: Some(&fwd),
+            bwd: None,
+            sweeps: &sweeps,
+        };
+        let mut visited = 0usize;
+        let res = g.expand_visit(&[hub], true, |_| {
+            visited += 1;
+            if visited == 100 {
+                ctx.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        assert!(
+            matches!(res, Err(crate::Error::Cancelled)),
+            "expected Cancelled inside duplicate hub list, got {res:?}"
+        );
+        assert!(
+            visited <= 4_096,
+            "expected cancellation within 4,096-entry stride, visited {visited}"
+        );
     }
 }

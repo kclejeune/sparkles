@@ -3928,21 +3928,32 @@ async fn p2_2_readiness_ignores_unvalidated_conflict_gone_and_incoherent_head() 
     fh.wake.notify_one();
 
     // Exercise all 3 hostile modes; NONE may refresh `last_contact_boottime_ms`.
-    for target_mode in [0usize, 1, 2] {
+    // Wait for the follower-side error from each hostile response rather than a fixed sleep.
+    for (target_mode, expected_err) in [
+        (0usize, "unrecognized 409 conflict from primary:"),
+        (1, "410 catch-up failed:"),
+        (2, "incoherent primary 200 headers:"),
+    ] {
+        *fh.last_error.lock() = None;
         mode.store(target_mode, Ordering::SeqCst);
         let before_hits = hits.load(Ordering::SeqCst);
         fh.wake.notify_one();
-        for _ in 0..40 {
+        let mut observed_err = None;
+        for _ in 0..160 {
             if hits.load(Ordering::SeqCst) > before_hits {
-                break;
+                let err = fh.last_error.lock().clone();
+                if err.as_deref().is_some_and(|m| m.starts_with(expected_err)) {
+                    observed_err = err;
+                    break;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(
-            hits.load(Ordering::SeqCst) > before_hits,
-            "mock mode {target_mode} must have been polled"
+            observed_err.is_some(),
+            "mode {target_mode} must process hostile response and record `{expected_err}`, got {:?}",
+            *fh.last_error.lock()
         );
-        tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(
             *fh.last_contact_boottime_ms.lock(),
             Some(old_ts),
