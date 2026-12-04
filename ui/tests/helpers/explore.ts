@@ -100,8 +100,10 @@ export async function cyEdgeMidpoint(
         while (el && !('_cyreg' in el)) el = el.parentElement;
         const cy = (el as unknown as { _cyreg: { cy: { edges(): Edge[] } } })._cyreg.cy;
         const matches = (n: Node, want: string) => {
-          const v = String(n.data('label'));
-          return v === want || (allowSuffix && v.endsWith(`:${want}`));
+          const raw = n.data('label');
+          if (!allowSuffix) return raw === want;
+          const v = String(raw);
+          return v === want || v.endsWith(`:${want}`);
         };
         const e = [...cy.edges()].find(
           (x) => matches(x.source(), src) && matches(x.target(), dst),
