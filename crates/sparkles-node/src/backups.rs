@@ -117,58 +117,64 @@ impl NativeRepository {
 #[napi]
 impl NativeDataset {
     #[napi]
-    pub async fn backups(
+    #[allow(clippy::too_many_arguments)]
+    pub fn backups<'env>(
         &self,
+        env: &'env napi::Env,
         repo: &NativeRepository,
         op: String,
         args: String,
         options: String,
         cancel: &Cancellation,
-    ) -> napi::Result<String> {
+        on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
+    ) -> napi::Result<PromiseRaw<'env, String>> {
         let write = !matches!(op.as_str(), "list" | "get" | "verify");
         let shared = self.get(write)?;
         let repo = repo.get()?;
         let a = parse(&args)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
-        let _permit = if write {
-            Some(permit(shared.writers.clone(), &v, &flag).await?)
-        } else {
-            None
-        };
-        off_runtime(move || {
-            let ctl = sparkles::task::Control {
-                deadline: write_options(&v, flag.clone())?.deadline,
-                ..sparkles::task::Control::with_cancel(flag)
+        crate::progress::spawn(env, on_progress, move |progress| async move {
+            let _permit = if write {
+                Some(permit(shared.writers.clone(), &v, &flag).await?)
+            } else {
+                None
             };
-            ctl.check()?;
-            let b = shared.ds.backups(&repo);
-            let name = || {
-                a["name"]
-                    .as_str()
-                    .ok_or_else(|| EngineError::invalid("name must be a string"))
-            };
-            let value = match op.as_str() {
-                "create" => serde_json::to_value(b.create_with(
-                    &backup::CreateOptions {
-                        name: name()?.into(),
-                        note: a["note"].as_str().map(String::from),
-                        dataset_name: a["datasetName"].as_str().unwrap_or("dataset").into(),
-                        ..Default::default()
-                    },
-                    &ctl,
-                )?),
-                "list" => serde_json::to_value(b.list(&Default::default())?),
-                "get" => serde_json::to_value(b.get(name()?)?),
-                "delete" => serde_json::to_value(b.delete(name()?)?),
-                "verify" => {
-                    serde_json::to_value(b.verify_with(name()?, &Default::default(), &ctl)?)
+            off_runtime(move || {
+                let ctl = sparkles::task::Control {
+                    deadline: write_options(&v, flag.clone())?.deadline,
+                    progress,
+                    ..sparkles::task::Control::with_cancel(flag)
+                };
+                ctl.check()?;
+                let b = shared.ds.backups(&repo);
+                let name = || {
+                    a["name"]
+                        .as_str()
+                        .ok_or_else(|| EngineError::invalid("name must be a string"))
+                };
+                let value = match op.as_str() {
+                    "create" => serde_json::to_value(b.create_with(
+                        &backup::CreateOptions {
+                            name: name()?.into(),
+                            note: a["note"].as_str().map(String::from),
+                            dataset_name: a["datasetName"].as_str().unwrap_or("dataset").into(),
+                            ..Default::default()
+                        },
+                        &ctl,
+                    )?),
+                    "list" => serde_json::to_value(b.list(&Default::default())?),
+                    "get" => serde_json::to_value(b.get(name()?)?),
+                    "delete" => serde_json::to_value(b.delete(name()?)?),
+                    "verify" => {
+                        serde_json::to_value(b.verify_with(name()?, &Default::default(), &ctl)?)
+                    }
+                    _ => return Err(EngineError::unsupported("unknown backup operation")),
                 }
-                _ => return Err(EngineError::unsupported("unknown backup operation")),
-            }
-            .map_err(|e| EngineError::invalid(e.to_string()))?;
-            Ok(lossless(value).to_string())
+                .map_err(|e| EngineError::invalid(e.to_string()))?;
+                Ok(lossless(value).to_string())
+            })
+            .await
         })
-        .await
     }
 }

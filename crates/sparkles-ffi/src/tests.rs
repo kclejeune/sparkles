@@ -879,3 +879,391 @@ fn automatic_batches_restart_a_full_shared_dictionary() {
     assert_eq!(auto, eager);
     assert!(restarts > 0, "the dictionary restarted");
 }
+
+#[test]
+fn prepared_plan_reuses_parse_validates_bindings_and_supports_all_forms() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let data = concat!(
+        "<http://ex.org/alice> <http://ex.org/name> \"Alice\" .\n",
+        "<http://ex.org/bob> <http://ex.org/name> \"Bob\" .\n",
+        "<http://ex.org/alice> <http://ex.org/knows> <http://ex.org/bob> .\n",
+    );
+    ds.load_bytes(data.as_bytes().to_vec(), "ntriples".into(), None, None)
+        .unwrap();
+
+    // Invalid SPARQL fails at prepare_plan time
+    let bad = ds.prepare_plan("SELECT ?x WHERE { BROKEN".into(), qopts());
+    assert_eq!(bad.err().unwrap().kind(), ErrorKind::SparqlSyntax);
+
+    // SELECT with parameter binding skips parsing (parse_ms == 0.0)
+    let plan = ds
+        .prepare_plan(
+            "SELECT ?name WHERE { ?person <http://ex.org/name> ?name }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(plan.kind(), FfiQueryKind::Select);
+    assert_eq!(plan.variables(), vec!["name"]);
+    assert!(plan.parameters().contains(&"person".to_string()));
+
+    let mut val = Vec::new();
+    write_term(&mut val, &iri("alice"), &|_| None);
+    let q1 = plan
+        .bind(vec!["person".into()], val.clone(), None, None)
+        .unwrap();
+    let e1 = q1.execute(100).unwrap();
+    assert_eq!(e1.timing.parse_ms, 0.0);
+    let mut table = Vec::new();
+    let r1 = rows(&e1.batch, &mut table);
+    assert_eq!(r1.len(), 1);
+    assert_eq!(
+        r1[0][0],
+        Some(Term::Literal(Literal::new_simple_literal("Alice")))
+    );
+
+    // Unknown variable binding is rejected
+    let err = plan
+        .bind(vec!["no_such_var".into()], val.clone(), None, None)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::Invalid);
+
+    // SELECT * preserves original variable order
+    let star = ds
+        .prepare_plan(
+            "SELECT * WHERE { ?s <http://ex.org/name> ?name }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(star.variables(), vec!["s", "name"]);
+
+    // ASK & CONSTRUCT with template-bound variable
+    let ask_plan = ds
+        .prepare_plan("ASK { ?s <http://ex.org/knows> ?o }".into(), qopts())
+        .unwrap();
+    assert_eq!(ask_plan.kind(), FfiQueryKind::Ask);
+    let mut ask_vals = Vec::new();
+    write_term(&mut ask_vals, &iri("alice"), &|_| None);
+    write_term(&mut ask_vals, &iri("bob"), &|_| None);
+    let ask_q = ask_plan
+        .bind(vec!["s".into(), "o".into()], ask_vals, None, None)
+        .unwrap();
+    assert!(ask_q.execute(10).unwrap().boolean);
+
+    let con_plan = ds
+        .prepare_plan(
+            "CONSTRUCT { ?s <http://ex.org/label> ?name } WHERE { ?s <http://ex.org/name> ?name }"
+                .into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(con_plan.kind(), FfiQueryKind::Construct);
+    let con_q = con_plan
+        .bind(vec!["s".into()], val.clone(), None, None)
+        .unwrap();
+    let con_e = con_q.execute(100).unwrap();
+    let mut ctable = Vec::new();
+    let quads = rows(&con_e.batch, &mut ctable);
+    assert_eq!(quads.len(), 1);
+    assert_eq!(
+        quads[0][3],
+        Some(Term::Literal(Literal::new_simple_literal("Alice")))
+    );
+
+    // Read transaction snapshot isolation & cross-dataset rejection
+    let rtx = ds.begin_read();
+    ds.load_bytes(
+        b"<http://ex.org/carol> <http://ex.org/name> \"Carol\" .\n".to_vec(),
+        "ntriples".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut carol_val = Vec::new();
+    write_term(&mut carol_val, &iri("carol"), &|_| None);
+    let old_q = plan
+        .bind_read(rtx, vec!["person".into()], carol_val.clone(), None, None)
+        .unwrap();
+    let mut otable = Vec::new();
+    assert!(rows(&old_q.execute(10).unwrap().batch, &mut otable).is_empty());
+    let head_q = plan
+        .bind(vec!["person".into()], carol_val, None, None)
+        .unwrap();
+    let mut htable = Vec::new();
+    assert_eq!(
+        rows(&head_q.execute(10).unwrap().batch, &mut htable).len(),
+        1
+    );
+
+    let other = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let other_rtx = other.begin_read();
+    assert_eq!(
+        plan.bind_read(other_rtx, Vec::new(), Vec::new(), None, None)
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::Invalid
+    );
+}
+
+#[test]
+fn progress_listener_and_load_with_report_monotonic_progress_and_cancel() {
+    struct SharedRecorder(Arc<std::sync::Mutex<Vec<(f32, String)>>>);
+    impl FfiProgressListener for SharedRecorder {
+        fn on_progress(&self, fraction: f32, message: String) {
+            self.0.lock().unwrap().push((fraction, message));
+        }
+    }
+
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let op = FfiOperation::with_listener(None, Box::new(SharedRecorder(events.clone())));
+    let receipt = ds
+        .load_bytes_with(
+            b"<http://ex.org/a> <http://ex.org/p> \"1\" .\n".to_vec(),
+            "ntriples".into(),
+            None,
+            None,
+            op.clone(),
+        )
+        .unwrap();
+    assert_eq!(receipt.commit.inserted, 1);
+    let recorded = events.lock().unwrap().clone();
+    assert!(recorded.len() >= 2);
+    assert_eq!(recorded.first().unwrap().0, 0.0);
+    assert_eq!(recorded.last().unwrap().0, 1.0);
+    for pair in recorded.windows(2) {
+        assert!(pair[0].0 <= pair[1].0, "progress must be monotonic");
+    }
+
+    // Pre-cancelled operation refuses load_bytes_with
+    let cancelled = FfiOperation::new(None);
+    cancelled.cancel();
+    let err = ds
+        .load_bytes_with(
+            b"<http://ex.org/b> <http://ex.org/p> \"2\" .\n".to_vec(),
+            "ntriples".into(),
+            None,
+            None,
+            cancelled,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::Cancelled);
+}
+
+#[test]
+fn dataset_metrics_reports_store_and_cache_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = FfiDataset::open(
+        dir.path().to_str().unwrap().into(),
+        opts(BlankNodeMode::Dataset),
+    )
+    .unwrap();
+    let m0 = ds.metrics(false);
+    assert_eq!(m0.quads, 0);
+    assert_eq!(m0.disk_bytes, 0);
+    ds.load_bytes(
+        b"<http://ex.org/a> <http://ex.org/p> \"1\" .\n<http://ex.org/b> <http://ex.org/p> \"2\" .\n".to_vec(),
+        "ntriples".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    let m_fast = ds.metrics(false);
+    assert_eq!(m_fast.quads, 2);
+    assert!(m_fast.commit >= 1);
+    assert_eq!(m_fast.disk_bytes, 0);
+
+    let m_full = ds.metrics(true);
+    assert_eq!(m_full.quads, 2);
+    assert!(m_full.disk_bytes > 0);
+    assert_eq!(ds.disk_bytes(), m_full.disk_bytes);
+}
+
+#[test]
+fn prepared_plan_unicode_keywords_subquery_and_weak_dataset_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_owned();
+    let ds = FfiDataset::open(path.clone(), opts(BlankNodeMode::Dataset)).unwrap();
+    ds.load_bytes(
+        b"<http://ex.org/alice> <http://ex.org/name> \"Alice\" .\n<http://ex.org/bob> <http://ex.org/name> \"Bob\" .\n".to_vec(),
+        "ntriples".into(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Multi-byte Unicode variable name must not panic
+    let uni = ds
+        .prepare_plan(
+            "SELECT ?\u{00e9} WHERE { ?s <http://ex.org/name> ?\u{00e9} }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(uni.kind(), FfiQueryKind::Select);
+    assert_eq!(uni.variables(), vec!["\u{00e9}".to_owned()]);
+    assert!(uni.parameters().contains(&"\u{00e9}".to_owned()));
+
+    // Variables named ?where and ?from must be extracted cleanly
+    let kw = ds
+        .prepare_plan(
+            "SELECT ?where ?from WHERE { ?where <http://ex.org/name> ?from }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(kw.variables(), vec!["where".to_owned(), "from".to_owned()]);
+
+    // SELECT * over a subquery exposes only outer visible variables, not inner locals
+    let sub = ds
+        .prepare_plan(
+            "SELECT * WHERE { { SELECT ?outer WHERE { ?inner <http://ex.org/name> ?outer } } }"
+                .into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(sub.variables(), vec!["outer".to_owned()]);
+
+    // Parameters used only inside < and <= comparisons must not be swallowed as IRIs
+    for cmp in ["<", "<="] {
+        let q =
+            format!("SELECT ?s WHERE {{ ?s <http://ex.org/score> ?v FILTER(?v {cmp} ?ceiling) }}");
+        let plan = ds.prepare_plan(q, qopts()).unwrap();
+        assert_eq!(plan.kind(), FfiQueryKind::Select);
+        assert_eq!(plan.variables(), vec!["s".to_owned()]);
+        assert!(
+            plan.parameters().contains(&"ceiling".to_owned()),
+            "missing ?ceiling for operator {cmp}: {:?}",
+            plan.parameters()
+        );
+    }
+
+    // Valid IRIs containing Unicode whitespace (U+00A0) stay opaque through `>`
+    let nbsp_ask = ds
+        .prepare_plan(
+            "BASE <http://example.org/a\u{00a0}b/> ASK { ?s <p> ?v }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(nbsp_ask.kind(), FfiQueryKind::Ask);
+    assert!(nbsp_ask.variables().is_empty());
+
+    let nbsp_sel = ds
+        .prepare_plan(
+            "SELECT ?s WHERE { ?s <http://example.org/p\u{00a0}?ghost)> ?v }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(nbsp_sel.kind(), FfiQueryKind::Select);
+    assert_eq!(nbsp_sel.variables(), vec!["s".to_owned()]);
+    assert!(!nbsp_sel.parameters().contains(&"ghost".to_owned()));
+
+    // Holding an unclosed FfiPlan must NOT pin the persistent store lock once FfiDataset drops
+    drop(ds);
+    assert_eq!(
+        uni.bind(Vec::new(), Vec::new(), None, None)
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::Invalid
+    );
+    let reopened = FfiDataset::open(path, opts(BlankNodeMode::Dataset)).unwrap();
+    assert_eq!(reopened.metrics(false).quads, 2);
+}
+
+#[test]
+fn operation_check_reports_cancel_and_timeout() {
+    let op = FfiOperation::new(None);
+    assert!(op.check().is_ok());
+    op.cancel();
+    assert_eq!(op.check().unwrap_err().kind(), ErrorKind::Cancelled);
+
+    let timed = FfiOperation::new(Some(1));
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    assert_eq!(timed.check().unwrap_err().kind(), ErrorKind::Timeout);
+}
+
+#[test]
+fn native_nanos_measures_query_and_cursor_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = FfiDataset::open(
+        dir.path().to_str().unwrap().into(),
+        opts(BlankNodeMode::Dataset),
+    )
+    .unwrap();
+    let mut nt = String::new();
+    for i in 0..32 {
+        nt.push_str(&format!(
+            "<http://ex.org/s{i}> <http://ex.org/p> \"{i}\" .\n"
+        ));
+    }
+    ds.load_bytes(nt.into_bytes(), "ntriples".into(), None, None)
+        .unwrap();
+
+    // Additive timed auto execution returns native_nanos on TimedExecution and clears the accumulator
+    let q = ds
+        .prepare_query(
+            "SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }".into(),
+            qopts(),
+        )
+        .unwrap();
+    let te = q.execute_with_timed(4, true).unwrap();
+    assert!(te.native_nanos > 0);
+    assert_eq!(q.take_native_nanos(), 0);
+    assert!(!te.execution.done);
+    let b = q.next_batch(4).unwrap();
+    assert!(!b.batch.is_empty());
+    assert!(q.take_native_nanos() > 0);
+    assert_eq!(q.take_native_nanos(), 0);
+
+    // Additive timed eager execution also populates TimedExecution.native_nanos
+    let eq = ds
+        .prepare_query(
+            "SELECT ?s WHERE { ?s <http://ex.org/p> ?o }".into(),
+            qopts(),
+        )
+        .unwrap();
+    let ete = eq.execute_timed(100).unwrap();
+    assert!(ete.native_nanos > 0);
+    assert!(ete.execution.done);
+    assert_eq!(eq.take_native_nanos(), 0);
+
+    // Legacy execute_with preserves Execution unchanged while accumulating native_nanos
+    let legacy = ds
+        .prepare_query(
+            "SELECT ?s WHERE { ?s <http://ex.org/p> ?o }".into(),
+            qopts(),
+        )
+        .unwrap();
+    let le = legacy.execute_with(100, true).unwrap();
+    assert!(le.done);
+    assert!(legacy.take_native_nanos() > 0);
+    assert_eq!(legacy.take_native_nanos(), 0);
+
+    // Failed execution (already executed / cancelled) still accumulates native_nanos on FfiQuery
+    let cancelled = ds
+        .prepare_query(
+            "SELECT ?s WHERE { ?s <http://ex.org/p> ?o }".into(),
+            qopts(),
+        )
+        .unwrap();
+    cancelled.cancel();
+    assert!(cancelled.execute(10).is_err());
+    assert!(cancelled.take_native_nanos() > 0);
+    assert_eq!(cancelled.take_native_nanos(), 0);
+
+    // Explicit cursor records open_cursor on FfiQuery and next_batch on FfiSelectCursor
+    let cq = ds
+        .prepare_query(
+            "SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }".into(),
+            qopts(),
+        )
+        .unwrap();
+    let cursor = cq.open_cursor(8, 1 << 20, true).unwrap();
+    assert!(cq.take_native_nanos() > 0);
+    assert_eq!(cq.take_native_nanos(), 0);
+    let _ = cursor.next_batch(4).unwrap();
+    assert!(cursor.take_native_nanos() > 0);
+    assert_eq!(cursor.take_native_nanos(), 0);
+}

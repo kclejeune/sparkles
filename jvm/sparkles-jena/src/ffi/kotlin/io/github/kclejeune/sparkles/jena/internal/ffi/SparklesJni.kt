@@ -27,7 +27,7 @@ import java.nio.ByteBuffer
  */
 public object SparklesJni {
     /** The entry points' version, which `jni_calls.rs` must return. */
-    private const val ABI_VERSION = 4
+    private const val ABI_VERSION = 5
 
     private val groups: Set<String> = System.getProperty("sparkles.jni")?.trim()?.lowercase().let { p ->
         when (p) {
@@ -172,6 +172,17 @@ public object SparklesJni {
         return FfiConverterTypeExecution.read(ByteBuffer.wrap(bytes))
     }
 
+    /**
+     * Run a prepared query as [execute] does, returning its [Execution] paired with the
+     * pure native execution and encoding nanoseconds measured inside Rust.
+     */
+    public fun executeTimed(q: FfiQuery, firstRows: Int, auto: Boolean = false): TimedExecution {
+        if (!QUERY) return q.executeWithTimed(firstRows.toUInt(), auto)
+        // counted native call
+        val bytes = q.uniffiBorrowHandle { jni { executeTimed(it, firstRows, auto) } }
+        return FfiConverterTypeTimedExecution.read(ByteBuffer.wrap(bytes))
+    }
+
     /** The options in UniFFI's serialization of the record, which the Rust side reads back. */
     private fun encode(opts: QueryOpts): ByteArray {
         val buf = ByteBuffer.allocate(FfiConverterTypeQueryOpts.allocationSize(opts).toInt())
@@ -229,6 +240,7 @@ public object SparklesJni {
     @JvmStatic private external fun prepareHead(dataset: Long, text: ByteArray, options: ByteArray): Long
     @JvmStatic private external fun prepareRead(txn: Long, text: ByteArray, options: ByteArray): Long
     @JvmStatic private external fun execute(query: Long, firstRows: Int, auto: Boolean): ByteArray
+    @JvmStatic private external fun executeTimed(query: Long, firstRows: Int, auto: Boolean): ByteArray
 
     @JvmStatic private external fun freeReadTxnNative(txn: Long)
     @JvmStatic private external fun freeQueryNative(query: Long)

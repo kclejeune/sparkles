@@ -65,6 +65,13 @@ def test_async_consumer_types(tmp_path: Path) -> None:
         "                item: Quad = quad\n"
         "        async with ds.transaction() as tx:\n"
         "            staged: UpdateStats = await tx.update('INSERT DATA {}')\n"
+        "            tx_rows: QuerySolutions = await tx.select('SELECT * {}')\n"
+        "        pq: aio.PreparedQuery = await ds.prepare('SELECT ?s WHERE { ?s ?p ?o }')\n"
+        "        pq_rows: QuerySolutions = await pq.select()\n"
+        "        loaded: int = await ds.load('<urn:s> <urn:p> <urn:o> .', 'ntriples')\n"
+        "        dumped: bytes | None = await ds.dump(format='ntriples')\n"
+        "        snaps = await ds.snapshots.list()\n"
+        "        comp = await ds.compact()\n"
     )
     env = dict(
         os.environ,

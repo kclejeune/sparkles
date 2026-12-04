@@ -115,10 +115,14 @@ public object QueryEngineSparkles {
         }
         if (reason != null) {
             if (mode == SparklesFallback.NEVER) {
+                dsg.handle.queryFailures.incrementAndGet()
                 throw QueryExecException("the query needs ARQ, and the fallback mode is NEVER: $reason")
             }
             if (mode == SparklesFallback.AUTO) {
-                arqCannotRead(query, dsg, context)?.let { throw QueryExecException("the query needs ARQ: $reason, but $it") }
+                arqCannotRead(query, dsg, context)?.let {
+                    dsg.handle.queryFailures.incrementAndGet()
+                    throw QueryExecException("the query needs ARQ: $reason, but $it")
+                }
             }
             log.debug("query runs in ARQ: {}", reason)
             dsg.handle.fallbackQueries.incrementAndGet()
@@ -244,7 +248,15 @@ internal class QueryIterSparkles(
     private val txn = dsg.txn()
     @Volatile private var cursor: FfiSelectCursor? = null
     private var started = false
-    private var done = false
+    @Volatile private var done = false
+    @Volatile private var closed = false
+    private val failureRecorded = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun recordFailure() {
+        if (failureRecorded.compareAndSet(false, true)) {
+            dsg.handle.queryFailures.incrementAndGet()
+        }
+    }
     /**
      * The prepared query holds no rows: its eager result reported `done`, which frees them
      * natively, or a cursor holds them. Its `release` is then skipped. A cursor's own
@@ -256,6 +268,14 @@ internal class QueryIterSparkles(
     private var batch: RowBatch? = null
     private var row = 0
     private var vars: Array<Var> = emptyArray()
+
+    private fun drainQueryNanos(q: FfiQuery?) {
+        if (q != null) dsg.handle.queryTimeNanos.addAndGet(q.takeNativeNanos().toLong())
+    }
+
+    private fun drainCursorNanos(c: FfiSelectCursor?) {
+        if (c != null) dsg.handle.queryTimeNanos.addAndGet(c.takeNativeNanos().toLong())
+    }
 
     private fun start() {
         started = true
@@ -269,21 +289,27 @@ internal class QueryIterSparkles(
         }
         val signal = cancelSignal
         if (signal != null) CancelWatcher.watch(q, signal)
-        val e = try {
-            SparklesJni.execute(q, FIRST_ROWS, auto = streaming == null)
+        val timed = try {
+            SparklesJni.executeTimed(q, FIRST_ROWS, auto = streaming == null)
         } catch (e: FfiException.Engine) {
+            drainQueryNanos(q)
             if (e.kind == ErrorKind.SPARQL_SYNTAX || e.kind == ErrorKind.UNSUPPORTED) {
                 fallBack(e.detail)
                 return
             }
+            recordFailure()
             release()
             throw mapError(e)
         } catch (e: InternalException) {
+            drainQueryNanos(q)
+            recordFailure()
             release()
             throw SparklesInternalException("Internal", e.message ?: "a failure in the native library")
         } finally {
             CancelWatcher.unwatch(q)
         }
+        dsg.handle.queryTimeNanos.addAndGet(timed.nativeNanos.toLong())
+        val e = timed.execution
         vars = e.variables.map { Var.alloc(it) }.toTypedArray()
         if (e.kind == FfiQueryKind.ASK) {
             done = true
@@ -303,23 +329,31 @@ internal class QueryIterSparkles(
     }
 
     private fun startCursor(q: FfiQuery) {
+        val allowMaterialization = context.get<Boolean>(Sparkles.STREAMING_STRICT) != true
         val signal = cancelSignal
         if (signal != null) CancelWatcher.watch(q, signal)
         val first = try {
-            val c = q.openCursor(4096u, 1048576uL, context.get<Boolean>(Sparkles.STREAMING_STRICT) != true)
+            val c = q.openCursor(4096u, 1048576uL, allowMaterialization)
+            drainQueryNanos(q)
             cursor = c
             // the rows are the cursor's, so the prepared query holds none to release
             drained = true
             vars = c.variables().map { Var.alloc(it) }.toTypedArray()
-            c.nextBatch(FIRST_ROWS.toUInt())
+            c.nextBatch(FIRST_ROWS.toUInt()).also { drainCursorNanos(c) }
         } catch (e: FfiException.Engine) {
+            drainCursorNanos(cursor)
+            drainQueryNanos(q)
             if (e.kind == ErrorKind.SPARQL_SYNTAX || e.kind == ErrorKind.UNSUPPORTED) {
                 fallBack(e.detail)
                 return
             }
+            recordFailure()
             release()
             throw mapError(e)
         } catch (e: InternalException) {
+            drainCursorNanos(cursor)
+            drainQueryNanos(q)
+            recordFailure()
             release()
             throw SparklesInternalException("Internal", e.message ?: "a failure in the native library")
         } finally {
@@ -336,9 +370,13 @@ internal class QueryIterSparkles(
     private fun fallBack(why: String) {
         release()
         if (mode == SparklesFallback.NEVER) {
+            recordFailure()
             throw QueryExecException("Sparkles cannot run the query, and the fallback mode is NEVER: $why")
         }
-        arqCannotRead(query, dsg, context)?.let { throw QueryExecException("Sparkles cannot run the query: $why, and $it") }
+        arqCannotRead(query, dsg, context)?.let {
+            recordFailure()
+            throw QueryExecException("Sparkles cannot run the query: $why, and $it")
+        }
         LOG.debug("query runs in ARQ after Sparkles refused it: {}", why)
         dsg.handle.nativeQueries.decrementAndGet()
         dsg.handle.fallbackQueries.incrementAndGet()
@@ -348,15 +386,26 @@ internal class QueryIterSparkles(
     private fun fetch(): Boolean {
         if (done) return false
         val q = ffiQuery ?: return false
+        val c = cursor
         // an automatic query can be streaming, and then its batches run the query
         val watch = cancelSignal != null
         if (watch) CancelWatcher.watch(q, cancelSignal)
         val b = try {
-            cursor?.nextBatch(LATER_ROWS.toUInt()) ?: q.nextBatch(LATER_ROWS.toUInt())
+            if (c != null) {
+                c.nextBatch(LATER_ROWS.toUInt()).also { drainCursorNanos(c) }
+            } else {
+                q.nextBatch(LATER_ROWS.toUInt()).also { drainQueryNanos(q) }
+            }
         } catch (e: FfiException.Engine) {
+            drainCursorNanos(c)
+            drainQueryNanos(q)
+            recordFailure()
             release()
             throw mapError(e)
         } catch (e: InternalException) {
+            drainCursorNanos(c)
+            drainQueryNanos(q)
+            recordFailure()
             release()
             throw SparklesInternalException("Internal", e.message ?: "a failure in the native library")
         } finally {
@@ -409,6 +458,7 @@ internal class QueryIterSparkles(
     }
 
     override fun closeIterator() {
+        closed = true
         delegate?.close()
         release()
     }
@@ -420,6 +470,7 @@ internal class QueryIterSparkles(
      * left to cancel and the exception is not the caller's.
      */
     override fun requestCancel() {
+        if (!done && !closed) recordFailure()
         delegate?.cancel()
         cancelNative { cursor?.cancel() }
         cancelNative { ffiQuery?.cancel() }

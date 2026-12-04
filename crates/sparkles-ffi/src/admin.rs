@@ -11,11 +11,30 @@ pub struct OperationProgress {
     pub message: String,
 }
 
-/// An independently cancellable operation; progress can be polled from another thread.
+/// Callback invoked when a long-running operation reports progress.
+#[uniffi::export(callback_interface)]
+pub trait FfiProgressListener: Send + Sync {
+    fn on_progress(&self, fraction: f32, message: String);
+}
+
+fn clamp_progress(fraction: f32, prev: f32) -> f32 {
+    if !fraction.is_finite() {
+        return prev;
+    }
+    fraction.clamp(0.0, 1.0).max(prev)
+}
+
+/// An independently cancellable operation; progress can be polled or observed via a listener.
 #[derive(uniffi::Object)]
 pub struct FfiOperation {
     pub(crate) control: Control,
     progress: Arc<Mutex<OperationProgress>>,
+}
+
+impl FfiOperation {
+    pub(crate) fn report(&self, fraction: f32, message: &str) {
+        self.control.progress.report(fraction, message);
+    }
 }
 
 #[uniffi::export]
@@ -33,10 +52,45 @@ impl FfiOperation {
                 deadline: timeout_ms
                     .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms))),
                 progress: Progress::new(move |fraction, message| {
-                    *p.lock().unwrap_or_else(|e| e.into_inner()) = OperationProgress {
-                        fraction,
+                    let mut guard = p.lock().unwrap_or_else(|e| e.into_inner());
+                    let next = clamp_progress(fraction, guard.fraction);
+                    *guard = OperationProgress {
+                        fraction: next,
                         message: message.into(),
                     };
+                }),
+            },
+            progress,
+        })
+    }
+
+    #[uniffi::constructor]
+    pub fn with_listener(
+        timeout_ms: Option<u64>,
+        listener: Box<dyn FfiProgressListener>,
+    ) -> Arc<Self> {
+        let progress = Arc::new(Mutex::new(OperationProgress {
+            fraction: 0.0,
+            message: String::new(),
+        }));
+        let p = progress.clone();
+        let listener: Arc<dyn FfiProgressListener> = Arc::from(listener);
+        Arc::new(Self {
+            control: Control {
+                cancel: Cancel::new(),
+                deadline: timeout_ms
+                    .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms))),
+                progress: Progress::new(move |fraction, message| {
+                    let next = {
+                        let mut guard = p.lock().unwrap_or_else(|e| e.into_inner());
+                        let clamped = clamp_progress(fraction, guard.fraction);
+                        *guard = OperationProgress {
+                            fraction: clamped,
+                            message: message.into(),
+                        };
+                        clamped
+                    };
+                    listener.on_progress(next, message.into());
                 }),
             },
             progress,
@@ -45,12 +99,43 @@ impl FfiOperation {
     pub fn cancel(&self) {
         self.control.cancel.cancel();
     }
+    /// Fail immediately with `Cancelled` or `Timeout` when the operation has already been
+    /// cancelled or its deadline has passed.
+    pub fn check(&self) -> FfiResult<()> {
+        Ok(self.control.check()?)
+    }
     pub fn progress(&self) -> OperationProgress {
         self.progress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+}
+
+/// Lightweight point-in-time counters for store size and cache efficiency (P04 item 76).
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiDatasetMetrics {
+    pub commit: u64,
+    pub quads: u64,
+    pub generation_quads: u64,
+    pub delta_inserts: u64,
+    pub delta_deletes: u64,
+    pub disk_bytes: u64,
+    pub wal_bytes: u64,
+    pub block_cache_entries: u64,
+    pub block_cache_bytes: u64,
+    pub block_cache_hits: u64,
+    pub block_cache_misses: u64,
+    pub result_cache_enabled: bool,
+    pub result_cache_entries: u64,
+    pub result_cache_bytes: u64,
+    pub result_cache_hits: u64,
+    pub result_cache_misses: u64,
+    pub service_cache_enabled: bool,
+    pub service_cache_entries: u64,
+    pub service_cache_bytes: u64,
+    pub service_cache_hits: u64,
+    pub service_cache_misses: u64,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -127,6 +212,50 @@ fn rdf_format(s: &str) -> FfiResult<oxrdfio::RdfFormat> {
 
 #[uniffi::export]
 impl FfiDataset {
+    /// Lightweight store and cache counters read from atomics and the head snapshot.
+    ///
+    /// Pass `include_disk_bytes = false` on hot polling paths (such as JMX attribute reads)
+    /// to skip the recursive directory walk that computes on-disk usage.
+    pub fn metrics(&self, include_disk_bytes: bool) -> FfiDatasetMetrics {
+        let store = self.inner.ds.store();
+        let snap = self.inner.ds.snapshot();
+        let block = store.cache();
+        let result = store.result_cache();
+        let service = &result.service;
+        FfiDatasetMetrics {
+            commit: snap.commit,
+            quads: snap.len(),
+            generation_quads: snap.generation.meta.quads,
+            delta_inserts: snap.delta.inserts() as u64,
+            delta_deletes: snap.delta.deletes() as u64,
+            disk_bytes: if include_disk_bytes {
+                store.disk_bytes()
+            } else {
+                0
+            },
+            wal_bytes: store.wal_bytes(),
+            block_cache_entries: block.entries() as u64,
+            block_cache_bytes: block.bytes(),
+            block_cache_hits: block.hits(),
+            block_cache_misses: block.misses(),
+            result_cache_enabled: result.enabled(),
+            result_cache_entries: result.entries() as u64,
+            result_cache_bytes: result.bytes(),
+            result_cache_hits: result.hits(),
+            result_cache_misses: result.misses(),
+            service_cache_enabled: service.enabled(),
+            service_cache_entries: service.entries() as u64,
+            service_cache_bytes: service.bytes(),
+            service_cache_hits: service.hits(),
+            service_cache_misses: service.misses(),
+        }
+    }
+
+    /// Total bytes on disk for a persistent store, or `0` for an in-memory store.
+    pub fn disk_bytes(&self) -> u64 {
+        self.inner.ds.store().disk_bytes()
+    }
+
     pub fn begin_read_at(&self, at: String) -> FfiResult<Arc<FfiReadTxn>> {
         let (snap, _) = self
             .inner

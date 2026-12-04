@@ -130,10 +130,122 @@ class Transaction:
     ) -> Any:
         return await self._invoke("query", query, options, cancel)
 
+    async def select(
+        self, query: str, *, cancel: CancelToken | None = None, **options: Any
+    ) -> Any:
+        result = await self._invoke("query", query, options, cancel)
+        if not hasattr(result, "variables"):
+            raise InvalidInputError("expected a SELECT query")
+        return result
+
+    async def ask(
+        self, query: str, *, cancel: CancelToken | None = None, **options: Any
+    ) -> bool:
+        result = await self._invoke("query", query, options, cancel)
+        if not isinstance(result, bool):
+            raise InvalidInputError("expected an ASK query")
+        return result
+
+    async def construct(
+        self, query: str, *, cancel: CancelToken | None = None, **options: Any
+    ) -> Any:
+        result = await self._invoke("query", query, options, cancel)
+        if isinstance(result, bool) or hasattr(result, "variables"):
+            raise InvalidInputError("expected a CONSTRUCT or DESCRIBE query")
+        return result
+
     async def update(
         self, update: str, *, cancel: CancelToken | None = None, **options: Any
     ) -> Any:
         return await self._invoke("update", update, options, cancel)
+
+    async def _run_op(
+        self, fn: Any, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> Any:
+        native = self._require_open()
+        deadline = _deadline({"timeout": timeout}, self._deadline)
+        token = _token(cancel)._with_cancel(self._lifetime)
+        try:
+            return await self._worker.call(
+                lambda: (_remaining(deadline), fn(native))[1],
+                token,
+            )
+        except asyncio.CancelledError as cancelled:
+            self._lifetime.cancel()
+            try:
+                await self.aclose()
+            except BaseException as cleanup:
+                raise cancelled from cleanup
+            raise
+
+    async def add(
+        self, quad: Any, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> bool:
+        return await self._run_op(lambda tx: tx.add(quad), cancel=cancel, timeout=timeout)
+
+    async def remove(
+        self, quad: Any, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> bool:
+        return await self._run_op(
+            lambda tx: tx.remove(quad), cancel=cancel, timeout=timeout
+        )
+
+    async def extend(
+        self,
+        quads: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        native = self._require_open()
+        deadline = _deadline({"timeout": timeout}, self._deadline)
+        token = _token(cancel)._with_cancel(self._lifetime)
+
+        def run() -> int:
+            items: list[Any] = []
+            for idx, quad in enumerate(quads):
+                if idx % 64 == 0:
+                    if token.cancelled:
+                        raise CancelledError("transaction extend cancelled")
+                    _remaining(deadline)
+                items.append(quad)
+            if token.cancelled:
+                raise CancelledError("transaction extend cancelled")
+            _remaining(deadline)
+            if not items:
+                return 0
+            return native.extend(items)
+
+        try:
+            return await self._worker.call(run, token)
+        except asyncio.CancelledError as cancelled:
+            self._lifetime.cancel()
+            try:
+                await self.aclose()
+            except BaseException as cleanup:
+                raise cancelled from cleanup
+            raise
+
+    async def contains(
+        self, quad: Any, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> bool:
+        return await self._run_op(lambda tx: quad in tx, cancel=cancel, timeout=timeout)
+
+    async def quads_for_pattern(
+        self,
+        subject: Any = None,
+        predicate: Any = None,
+        object: Any = None,
+        graph_name: Any = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> list[Any]:
+        return await self._run_op(
+            lambda tx: tx.quads_for_pattern(subject, predicate, object, graph_name),
+            cancel=cancel,
+            timeout=timeout,
+        )
 
     async def _end(self, commit: bool) -> None:
         native = self._require_open()

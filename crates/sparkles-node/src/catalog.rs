@@ -212,6 +212,7 @@ impl NativeCatalog {
         name: String,
         options: String,
         cancel: &Cancellation,
+        on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
     ) -> napi::Result<PromiseRaw<'env, NativeDataset>> {
         let state = self.get(true)?;
         let ds = state
@@ -223,20 +224,24 @@ impl NativeCatalog {
         let flag = cancel.flag.clone();
         let read_only = self.read_only;
         let opts = state.options.clone();
-        env.spawn_future(async move {
+        crate::progress::spawn(env, on_progress, move |progress| async move {
             let _permit = permit(shared.writers.clone(), &v, &flag).await?;
             let ds = blocking(move || {
                 let ctl = sparkles::task::Control {
                     deadline: write_options(&v, flag.clone())?.deadline,
+                    progress,
                     ..sparkles::task::Control::with_cancel(flag)
                 };
                 ctl.check()?;
-                state.catalog.clone_dataset(
+                ctl.progress.report(0.0, "cloning");
+                let cloned = state.catalog.clone_dataset(
                     &source,
                     &name,
                     &sparkles::catalog::CloneRequest::default(),
                     &ctl,
-                )
+                )?;
+                ctl.progress.report(1.0, "cloned");
+                Ok(cloned)
             })
             .await?;
             Ok(wrap(ds, opts, read_only))
@@ -375,6 +380,7 @@ impl NativeCatalog {
         policy: String,
         options: String,
         cancel: &Cancellation,
+        on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
     ) -> napi::Result<PromiseRaw<'env, String>> {
         let state = self.get(true)?;
         let policy: sparkles::backup::PolicyConfig =
@@ -404,7 +410,7 @@ impl NativeCatalog {
                     .or_insert(wrap(ds, state.options.clone(), self.read_only).get(false)?);
             }
         }
-        env.spawn_future(async move {
+        crate::progress::spawn(env, on_progress, move |progress| async move {
             let shared = shared.into_values().collect::<Vec<_>>();
             let mut permits = Vec::new();
             for item in &shared {
@@ -413,13 +419,16 @@ impl NativeCatalog {
             let result = off_runtime(move || {
                 let ctl = sparkles::task::Control {
                     deadline: write_options(&v, flag.clone())?.deadline,
+                    progress,
                     ..sparkles::task::Control::with_cancel(flag)
                 };
-                Ok(lossless(
+                let out = lossless(
                     serde_json::to_value(state.catalog.run_policy(&policy, &ctl)?)
                         .map_err(|e| EngineError::invalid(e.to_string()))?,
                 )
-                .to_string())
+                .to_string();
+                ctl.progress.report(1.0, "complete");
+                Ok(out)
             })
             .await;
             drop(permits);
@@ -450,35 +459,44 @@ impl NativeCatalog {
         })
     }
     #[napi]
-    pub async fn restore(
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore<'env>(
         &self,
+        env: &'env Env,
         repo: &crate::backups::NativeRepository,
         name: String,
         target: String,
         options: String,
         cancel: &Cancellation,
-    ) -> napi::Result<NativeDataset> {
+        on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
+    ) -> napi::Result<PromiseRaw<'env, NativeDataset>> {
         let state = self.get(true)?;
         let repo = repo.get()?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
         let options = state.options.clone();
         let read_only = self.read_only;
-        let ds = off_runtime(move || {
-            state.catalog.restore(
-                &repo,
-                &name,
-                &sparkles::backup::RestoreRequest {
-                    target: Some(target),
-                    ..Default::default()
-                },
-                &sparkles::task::Control {
+        crate::progress::spawn(env, on_progress, move |progress| async move {
+            let ds = off_runtime(move || {
+                let ctl = sparkles::task::Control {
                     deadline: write_options(&v, flag.clone())?.deadline,
+                    progress,
                     ..sparkles::task::Control::with_cancel(flag)
-                },
-            )
+                };
+                let restored = state.catalog.restore(
+                    &repo,
+                    &name,
+                    &sparkles::backup::RestoreRequest {
+                        target: Some(target),
+                        ..Default::default()
+                    },
+                    &ctl,
+                )?;
+                ctl.progress.report(1.0, "restored");
+                Ok(restored)
+            })
+            .await?;
+            Ok(wrap(ds, options, read_only))
         })
-        .await?;
-        Ok(wrap(ds, options, read_only))
     }
 }

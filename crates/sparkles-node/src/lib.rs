@@ -11,6 +11,8 @@ mod backups;
 mod catalog;
 mod environment;
 mod input;
+mod prepared;
+mod progress;
 mod rdf;
 mod streams;
 mod terms;

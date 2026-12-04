@@ -519,9 +519,12 @@ impl Read for PyFileReader {
             if (signals.pending() && signals.checkpoint()) || signals.cancelled() {
                 return Err(Self::cancelled());
             }
+            if signals.timed_out() {
+                return Err(std::io::Error::other(sparkles::Error::Timeout));
+            }
         }
         let want = buf.len().min(PY_READ_BYTES);
-        Python::attach(|py| -> PyResult<usize> {
+        let n = Python::attach(|py| -> PyResult<usize> {
             let data = self.obj.bind(py).call_method1("read", (want,))?;
             let mut put = |bytes: &[u8]| {
                 let n = bytes.len().min(buf.len());
@@ -544,7 +547,16 @@ impl Read for PyFileReader {
             }
             Ok(put(&data.extract::<Vec<u8>>()?))
         })
-        .map_err(std::io::Error::other)
+        .map_err(std::io::Error::other)?;
+        if let Some(signals) = &self.signals {
+            if signals.cancelled() {
+                return Err(Self::cancelled());
+            }
+            if signals.timed_out() {
+                return Err(std::io::Error::other(sparkles::Error::Timeout));
+            }
+        }
+        Ok(n)
     }
 }
 
@@ -781,20 +793,61 @@ pub struct TableArgs {
     pub compression: Option<Codec>,
 }
 
+struct ControlledReader {
+    inner: Box<dyn Read + Send>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    additional: Option<sparkles::task::Cancellation>,
+    deadline: Option<std::time::Instant>,
+}
+
+impl Read for ControlledReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .additional
+                .as_ref()
+                .is_some_and(|extra| extra.check().is_err())
+        {
+            return Err(std::io::Error::other(sparkles::Error::Cancelled));
+        }
+        if self
+            .deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Err(std::io::Error::other(sparkles::Error::Timeout));
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// Convert a table from `input` (str, bytes or a file object) or `path` into a
 /// temporary N-Triples file, and hand it to `load` as a source into `graph`. Warnings of
 /// the conversion become Python warnings.
+#[allow(clippy::too_many_arguments)]
 pub fn load_table(
     py: Python<'_>,
     input: Option<&Bound<'_, PyAny>>,
     path: Option<&Path>,
     args: &TableArgs,
     graph: Option<NamedNode>,
-    load: impl FnOnce(Source) -> sparkles::Result<u64> + Send,
+    cancel: Option<&Bound<'_, PyAny>>,
+    progress: Option<&Bound<'_, PyAny>>,
+    timeout: Option<f64>,
+    load: impl FnOnce(
+        Source,
+        &sparkles::task::Control,
+        Option<sparkles::task::Cancellation>,
+        Option<sparkles::guard::PublishHook>,
+    ) -> sparkles::Result<u64>
+    + Send
+    + 'static,
 ) -> PyResult<u64> {
     use sparkles::tabular::{self, Mapping, Options};
     use std::sync::Arc;
     let input = input.filter(|i| !i.is_none());
+    let flag = crate::interrupt::flag(cancel)?;
+    let extra = crate::interrupt::additional(cancel)?;
+    let deadline = crate::interrupt::parse_deadline(timeout)?;
     let metadata = args
         .mapping
         .as_deref()
@@ -822,7 +875,15 @@ pub fn load_table(
             }
         }
     };
-    let (reader, mut opts): (Box<dyn Read + Send>, Options) = match (input, path) {
+    enum TableInput {
+        Reader(Box<dyn Read + Send>),
+        FileObject {
+            obj: Py<PyAny>,
+            signals: Arc<crate::interrupt::StreamSignals>,
+            explicit: Option<Codec>,
+        },
+    }
+    let (table_input, signals, mut opts) = match (input, path) {
         (Some(_), Some(_)) => return Err(PyValueError::new_err("give input or path, not both")),
         (None, None) => return Err(PyValueError::new_err("give input or path")),
         (None, Some(p)) => {
@@ -842,28 +903,103 @@ pub fn load_table(
             let r = codec
                 .reader_send(std::io::BufReader::with_capacity(1 << 16, f), None)
                 .py(py)?;
-            (r, Options::for_file(mapping, p))
+            (TableInput::Reader(r), None, Options::for_file(mapping, p))
+        }
+        (Some(i), None) if is_file_object(i)? => {
+            let signals =
+                crate::interrupt::StreamSignals::new_with(flag.clone(), extra.clone(), deadline);
+            (
+                TableInput::FileObject {
+                    obj: i.clone().unbind(),
+                    signals: signals.clone(),
+                    explicit: args.compression,
+                },
+                Some(signals),
+                Options::new(mapping, "<input>"),
+            )
         }
         (Some(i), None) => {
             let (r, _, _) = jena_raw(py, Some(i), None, args.compression.map(Codec::name))?;
-            (r, Options::new(mapping, "<input>"))
+            (
+                TableInput::Reader(r),
+                None,
+                Options::new(mapping, "<input>"),
+            )
         }
     };
     opts.tsv = args.kind == tabular::TabularKind::Tsv;
     opts.base = args.base.clone();
     let name = opts.name.clone();
-    let (n, warnings) = py
-        .detach(|| -> sparkles::Result<_> {
+    let warn_name = name.clone();
+    let hook = signals
+        .as_ref()
+        .map(crate::interrupt::StreamSignals::publish_hook);
+    let read_extra = extra.clone();
+    let write_extra = extra.clone();
+    let (n, warnings) = crate::interrupt::controlled_write_stream(
+        py,
+        flag,
+        extra,
+        signals,
+        progress,
+        deadline,
+        move |ctl| {
+            ctl.progress.report(0.0, "loading table");
+            ctl.check()?;
+            if let Some(extra) = &read_extra {
+                extra.check()?;
+            }
+            let ctl_check = ctl.clone();
+            let check_extra = read_extra.clone();
+            opts.with_controls(
+                Some(ctl.cancel.flag()),
+                read_extra.clone(),
+                ctl.deadline,
+                move || {
+                    ctl_check.check()?;
+                    if let Some(extra) = &check_extra {
+                        extra.check()?;
+                    }
+                    Ok(())
+                },
+            );
+            let reader: Box<dyn Read + Send> = match table_input {
+                TableInput::Reader(inner) => Box::new(ControlledReader {
+                    inner,
+                    cancel: ctl.cancel.flag(),
+                    additional: read_extra.clone(),
+                    deadline: ctl.deadline,
+                }),
+                TableInput::FileObject {
+                    obj,
+                    signals,
+                    explicit,
+                } => {
+                    let mut r = PyFileReader::new(obj).with_signals(signals);
+                    let (sniffed, head) = sparkles::io::sniff_codec(&mut r, None, "<file object>")?;
+                    let codec = match explicit {
+                        Some(c) => Codec::detect(Some(c), &head, None)?.0,
+                        None => sniffed,
+                    };
+                    codec.reader_send(std::io::Cursor::new(head).chain(r), None)?
+                }
+            };
             let (tmp, stats) = tabular::to_ntriples_file(reader, &opts, None)?;
-            let n = load(tabular::source(&tmp, graph, &name))?;
+            ctl.check()?;
+            if let Some(extra) = &read_extra {
+                extra.check()?;
+            }
+            ctl.progress.report(0.5, "loading converted table");
+            let n = load(tabular::source(&tmp, graph, &name), &ctl, write_extra, hook)?;
+            ctl.progress.report(1.0, "loaded table");
             Ok((n, stats.warnings))
-        })
-        .py(py)?;
+        },
+    )?;
     for w in &warnings {
         PyErr::warn(
             py,
             &py.get_type::<pyo3::exceptions::PyUserWarning>(),
-            &std::ffi::CString::new(format!("{}: {w}", opts.name)).unwrap_or_default(),
+            &std::ffi::CString::new(format!("{warn_name}: {w}")).unwrap_or_default(),
             1,
         )?;
     }

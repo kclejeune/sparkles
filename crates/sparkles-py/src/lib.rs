@@ -26,6 +26,7 @@ mod mappings;
 #[cfg(feature = "ontology")]
 mod ontology;
 mod overview;
+mod prepared;
 mod queries;
 mod query_cursor;
 mod querybuilder;
@@ -81,6 +82,7 @@ fn _sparkles(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "ontology")]
     ontology::register(m)?;
     queries::register(m)?;
+    prepared::register(m)?;
     views::register(m)?;
     algorithms::register(m)?;
     overview::register(m)?;

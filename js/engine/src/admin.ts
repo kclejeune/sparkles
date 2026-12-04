@@ -1896,6 +1896,15 @@ export class Administration {
           name: string,
           options: OperationOptions & { samples?: number; k?: number; ef?: number } = {},
         ) => call<Configuration>('indexes.vector.recall', { name, ...options }, options, false),
+        projection: (
+          name: string,
+          options: OperationOptions & {
+            method?: 'pca' | 'neighbours';
+            sample?: number;
+            seed?: number;
+            iterations?: number;
+          } = {},
+        ) => call<Configuration>('indexes.vector.projection', { name, ...options }, options, false),
         reembed: (name: string, o?: UpdateOptions) =>
           call<void>('indexes.vector.reembed', { name }, o, true),
         /** Executes embedding work until idle; waitMs bounds the engine worker. */
