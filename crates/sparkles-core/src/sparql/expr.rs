@@ -1463,8 +1463,7 @@ pub(super) fn eval_charged<'c>(
                     }
                 }
                 let y = vc.value(ctx)?;
-                return arith_values(op, &Value::Integer(ia.into()), &y)
-                    .map(ChargedVal::uncharged);
+                return arith_values(op, &Value::Integer(ia.into()), &y).map(ChargedVal::uncharged);
             }
             let x = va.value(ctx)?;
             let y = eval(c, row, ctx)?.value(ctx)?;

@@ -29,8 +29,10 @@ use crate::sparql::geojoin::{JoinSide, JoinTest, SpatialJoinSpec};
 use crate::sparql::geopf::ScanShape;
 use crate::sparql::plan::{PathEnd, ScanSpec};
 use crate::sparql::table::{Table, VarId};
+use parking_lot::RwLock;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use sparkles_budget::sizes::{table_bytes, table_grown, vec_grown};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -93,7 +95,7 @@ impl PrepKey {
 
 struct PrepSlot {
     key: PrepKey,
-    prep: Prepared,
+    prep: Option<Prepared>,
     bytes: usize,
     prev: usize,
     next: usize,
@@ -114,8 +116,9 @@ pub(crate) struct PreparedCache {
     bytes: usize,
     budget: usize,
     /// Sightings of small geometries (`4..16` vertices) so single-hit tiny polygons are
-    /// not prepared needlessly.
+    /// not prepared needlessly; bounded and admitted alongside cached `Prepared` entries.
     seen: FxHashMap<PrepKey, u8>,
+    max_seen: usize,
 }
 
 impl PreparedCache {
@@ -128,6 +131,11 @@ impl PreparedCache {
     /// A cache with a fixed byte budget whose admissions are handled by the caller's
     /// scoped [`Charge`].
     pub(crate) fn new_budget(budget: usize) -> Self {
+        let max_seen = if budget == 0 {
+            0
+        } else {
+            (budget / 128).min(4096)
+        };
         Self {
             map: FxHashMap::default(),
             slots: Vec::new(),
@@ -137,20 +145,17 @@ impl PreparedCache {
             bytes: 0,
             budget,
             seen: FxHashMap::default(),
+            max_seen,
         }
     }
 
-    /// A cache for one worker (or one cursor pull), sharing at most an eighth of the
-    /// query's memory budget across workers.
+    /// A cache for one worker (or one cursor pull), dividing at most an eighth of the
+    /// query's memory budget across concurrent workers so combined optional caches
+    /// cannot starve sibling workers' required allocations.
     pub(crate) fn for_worker(ctx: &Ctx, workers: usize) -> Self {
         let workers = workers.max(1);
         let limit_cap = (ctx.mem_limit / 8).min(PREPARED_CACHE_BYTES as u64) as usize;
-        let budget = if limit_cap == 0 {
-            0
-        } else {
-            (limit_cap / workers).max(64 * 1024).min(limit_cap)
-        };
-        Self::new_budget(budget)
+        Self::new_budget(limit_cap / workers)
     }
 
     /// Drop all cached prepared geometries.
@@ -164,6 +169,16 @@ impl PreparedCache {
         self.bytes = 0;
     }
 
+    #[inline]
+    fn seen_bytes(&self) -> usize {
+        table_bytes(self.seen.capacity(), size_of::<(PrepKey, u8)>())
+    }
+
+    #[inline]
+    fn live_total_bytes(&self) -> u64 {
+        self.bytes.saturating_add(self.seen_bytes()) as u64
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
@@ -172,6 +187,11 @@ impl PreparedCache {
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_slot_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.prep.is_some()).count()
     }
 
     fn unlink(&mut self, i: usize) {
@@ -203,7 +223,12 @@ impl PreparedCache {
         }
     }
 
-    fn should_prepare(&mut self, key: PrepKey, geom: &GeomRef) -> bool {
+    fn should_prepare(
+        &mut self,
+        key: PrepKey,
+        geom: &GeomRef,
+        admit: &mut dyn FnMut(u64) -> bool,
+    ) -> bool {
         if self.budget == 0 || geom.empty || geom.vertices < PREPARE_MIN_VERTICES {
             return false;
         }
@@ -213,18 +238,36 @@ impl PreparedCache {
         if geom.vertices >= PREPARE_IMMEDIATE_VERTICES {
             return true;
         }
-        // Keep `seen` bounded so tiny unique polygons do not grow it unboundedly.
-        if self.seen.len() >= 16_384 && !self.seen.contains_key(&key) {
+        if self.max_seen == 0 {
+            return false;
+        }
+        if let Some(count) = self.seen.get_mut(&key) {
+            *count = count.saturating_add(1);
+            return *count >= PREPARE_ABOVE as u8;
+        }
+        // Keep `seen` bounded and admitted before growing its hash table.
+        if self.seen.len() >= self.max_seen {
             self.seen.clear();
         }
-        let count = self.seen.entry(key).or_insert(0);
-        *count = count.saturating_add(1);
-        *count >= PREPARE_ABOVE as u8
+        let next_cap = table_grown(self.seen.capacity(), self.seen.len(), 1);
+        if next_cap > self.seen.capacity() {
+            let next_seen_b = table_bytes(next_cap, size_of::<(PrepKey, u8)>());
+            if self.bytes.saturating_add(next_seen_b) > self.budget
+                || !admit(self.bytes.saturating_add(next_seen_b) as u64)
+            {
+                return false;
+            }
+        }
+        self.seen.insert(key, 1);
+        1 >= PREPARE_ABOVE as u8
     }
 
-    /// Evict least-recently-used entries (never evicting `pin`) until `self.bytes + need <= self.budget`.
+    /// Evict least-recently-used entries (never evicting `pin`) until
+    /// `self.bytes + self.seen_bytes() + need <= self.budget`, dropping each evicted
+    /// `Prepared` before reclaiming its accounted bytes.
     fn evict_for(&mut self, need: usize, pin: Option<usize>) -> bool {
-        while self.bytes.saturating_add(need) > self.budget {
+        let seen_b = self.seen_bytes();
+        while self.bytes.saturating_add(seen_b).saturating_add(need) > self.budget {
             let mut victim = self.tail;
             if Some(victim) == pin {
                 if victim == PREP_NIL {
@@ -237,9 +280,12 @@ impl PreparedCache {
             }
             self.unlink(victim);
             self.map.remove(&self.slots[victim].key);
-            self.bytes = self.bytes.saturating_sub(self.slots[victim].bytes);
-            // Replace with an empty placeholder so the old `PreparedGeometry` drops now.
+            // Drop the evicted `PreparedGeometry` (and any owned `RegionApprox`) before
+            // reclaiming its accounted bytes so free slots never hold live graphs.
+            self.slots[victim].prep = None;
+            let freed = self.slots[victim].bytes;
             self.slots[victim].bytes = 0;
+            self.bytes = self.bytes.saturating_sub(freed);
             self.free.push(victim);
         }
         true
@@ -250,31 +296,60 @@ impl PreparedCache {
         key: PrepKey,
         geom: &GeomRef,
         pin: Option<usize>,
+        force_prepare: bool,
         admit: &mut dyn FnMut(u64) -> bool,
     ) -> Option<usize> {
         if let Some(&i) = self.map.get(&key) {
             self.touch(i);
             return Some(i);
         }
-        if !self.should_prepare(key, geom) {
+        if self.budget == 0 || geom.empty || geom.vertices < PREPARE_MIN_VERTICES {
             return None;
         }
-        let est = geom.mem_size().saturating_mul(4).saturating_add(512);
-        if est > self.budget {
+        if !force_prepare && !self.should_prepare(key, geom, admit) {
+            return None;
+        }
+        let est = Prepared::estimate_mem_size(geom);
+        if est.saturating_add(self.seen_bytes()) > self.budget {
             return None;
         }
         if !self.evict_for(est, pin) {
+            let _ = admit(self.live_total_bytes());
             return None;
         }
-        let target_bytes = self.bytes.saturating_add(est) as u64;
-        if !admit(target_bytes) {
+        let est_target = self.live_total_bytes().saturating_add(est as u64);
+        if !admit(est_target) {
+            let _ = admit(self.live_total_bytes());
             return None;
         }
         let prep = Prepared::new(geom.clone());
-        let actual = prep.mem_size().min(self.budget);
+        let actual = prep.mem_size();
+        // Never clamp oversized entries to hide them; drop and fall back unprepared.
+        if actual.saturating_add(self.seen_bytes()) > self.budget {
+            drop(prep);
+            let _ = admit(self.live_total_bytes());
+            return None;
+        }
+        if self
+            .bytes
+            .saturating_add(self.seen_bytes())
+            .saturating_add(actual)
+            > self.budget
+            && !self.evict_for(actual, pin)
+        {
+            drop(prep);
+            let _ = admit(self.live_total_bytes());
+            return None;
+        }
+        let actual_target = self.live_total_bytes().saturating_add(actual as u64);
+        if !admit(actual_target) {
+            drop(prep);
+            let _ = admit(self.live_total_bytes());
+            return None;
+        }
         let slot = PrepSlot {
             key,
-            prep,
+            prep: Some(prep),
             bytes: actual,
             prev: PREP_NIL,
             next: PREP_NIL,
@@ -295,8 +370,8 @@ impl PreparedCache {
         Some(i)
     }
 
-    /// Fetch or prepare both geometries for a candidate pair, admitting growth against
-    /// a scoped [`Charge`].
+    /// Fetch or prepare both geometries for a candidate pair, admitting growth (and
+    /// releasing evictions) against a scoped [`Charge`].
     pub(crate) fn get_pair_scoped(
         &mut self,
         charge: &Charge<'_>,
@@ -306,31 +381,48 @@ impl PreparedCache {
         id_b: Id,
         geom_b: &GeomRef,
     ) -> (Option<&Prepared>, Option<&Prepared>) {
+        self.get_pair_scoped_hint(
+            charge,
+            charged,
+            (id_a, geom_a, false),
+            (id_b, geom_b, false),
+        )
+    }
+
+    /// Like [`Self::get_pair_scoped`], with optional per-side hints to prepare immediately
+    /// (for outer probe items known to have at least `PREPARE_ABOVE` candidates).
+    pub(crate) fn get_pair_scoped_hint(
+        &mut self,
+        charge: &Charge<'_>,
+        charged: &mut u64,
+        (id_a, geom_a, force_a): (Id, &GeomRef, bool),
+        (id_b, geom_b, force_b): (Id, &GeomRef, bool),
+    ) -> (Option<&Prepared>, Option<&Prepared>) {
         if self.budget == 0 {
             return (None, None);
         }
         let ka = PrepKey::of(id_a, geom_a);
         let kb = PrepKey::of(id_b, geom_b);
         let mut admit = |target: u64| {
-            if target <= *charged {
+            if target == *charged {
                 return true;
             }
-            if charge.add(target - *charged).is_ok() {
+            if charge.resize(target).is_ok() {
                 *charged = target;
                 true
             } else {
                 false
             }
         };
-        let ia = self.ensure(ka, geom_a, None, &mut admit);
+        let ia = self.ensure(ka, geom_a, None, force_a, &mut admit);
         let ib = if ka == kb {
             ia
         } else {
-            self.ensure(kb, geom_b, ia, &mut admit)
+            self.ensure(kb, geom_b, ia, force_b, &mut admit)
         };
         (
-            ia.map(|i| &self.slots[i].prep),
-            ib.map(|i| &self.slots[i].prep),
+            ia.and_then(|i| self.slots[i].prep.as_ref()),
+            ib.and_then(|i| self.slots[i].prep.as_ref()),
         )
     }
 }
@@ -441,13 +533,27 @@ impl<'a> Exact<'a> {
         (id_a, a): (Id, &GeomRef),
         (id_b, b): (Id, &GeomRef),
     ) -> (bool, bool) {
+        self.holds_cached_hint(cache, charge, charged, (id_a, a, false), (id_b, b, false))
+    }
+
+    /// Like [`Self::holds_cached`], allowing the caller to hint immediate preparation
+    /// for an outer geometry known to have multiple candidates (routed through the
+    /// bounded cache and query memory admission).
+    fn holds_cached_hint(
+        &self,
+        cache: &mut PreparedCache,
+        charge: &Charge<'_>,
+        charged: &mut u64,
+        (id_a, a, force_a): (Id, &GeomRef, bool),
+        (id_b, b, force_b): (Id, &GeomRef, bool),
+    ) -> (bool, bool) {
         if !self.sized(a, b) {
             return (false, true);
         }
         if !self.prepares() {
             return self.holds(a, b);
         }
-        match cache.get_pair_scoped(charge, charged, id_a, a, id_b, b) {
+        match cache.get_pair_scoped_hint(charge, charged, (id_a, a, force_a), (id_b, b, force_b)) {
             (Some(pa), Some(pb)) => self.holds_both(pa, pb),
             (Some(pa), None) => self.holds_left(pa, b),
             (None, Some(pb)) => self.holds_right(a, pb),
@@ -498,6 +604,57 @@ impl Candidates<'_> {
     }
 }
 
+#[inline]
+fn resize_charge_releasing_prep(
+    charge: &Charge<'_>,
+    cache: &mut PreparedCache,
+    prep_charge: &Charge<'_>,
+    prep_charged: &mut u64,
+    target: u64,
+) -> Result<()> {
+    match charge.resize(target) {
+        Ok(()) => Ok(()),
+        Err(_) if *prep_charged > 0 => {
+            cache.clear();
+            let _ = prep_charge.resize(0);
+            *prep_charged = 0;
+            charge.resize(target)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[inline]
+fn vec_push_charged<T>(v: &mut Vec<T>, charge: &Charge<'_>, item: T) -> Result<()> {
+    if v.len() == v.capacity() {
+        let next = vec_grown(v.capacity(), v.len(), 1, size_of::<T>());
+        let bytes = (next * size_of::<T>()) as u64;
+        charge.resize(bytes)?;
+        v.reserve_exact(next - v.len());
+    }
+    v.push(item);
+    Ok(())
+}
+
+#[inline]
+fn vec_push_charged_or_drop_prep<T>(
+    v: &mut Vec<T>,
+    charge: &Charge<'_>,
+    cache: &mut PreparedCache,
+    prep_charge: &Charge<'_>,
+    prep_charged: &mut u64,
+    item: T,
+) -> Result<()> {
+    if v.len() == v.capacity() {
+        let next = vec_grown(v.capacity(), v.len(), 1, size_of::<T>());
+        let bytes = (next * size_of::<T>()) as u64;
+        resize_charge_releasing_prep(charge, cache, prep_charge, prep_charged, bytes)?;
+        v.reserve_exact(next - v.len());
+    }
+    v.push(item);
+    Ok(())
+}
+
 /// Synchronous dual-tree R-tree join over two placed item subsets (`lb` of `left`, `rb`
 /// of `right`), expanding top levels and refining subtree pairs in parallel with per-worker
 /// bounded [`PreparedCache`]s.
@@ -510,13 +667,11 @@ fn dual_tree_pairs(
     right: &[JoinItem],
     lb: &[usize],
     rb: &[usize],
+    _tree_charge: Charge<'_>,
     st: &mut SearchStats,
     sink: &mut dyn FnMut(&[Pair]) -> Result<()>,
 ) -> Result<()> {
     ctx.check()?;
-    let tree_est = PackedTree::estimate_bytes(lb.len())
-        .saturating_add(PackedTree::estimate_bytes(rb.len()));
-    let _tree_charge = ctx.charge(tree_est)?;
     let (Some(tree_l), Some(tree_r)) = (
         PackedTree::pack(lb.iter().map(|&i| round_out(left[i].bbox84))),
         PackedTree::pack(rb.iter().map(|&i| round_out(right[i].bbox84))),
@@ -525,16 +680,30 @@ fn dual_tree_pairs(
     };
     let workers = rayon::current_num_threads().max(1);
     let min_tasks = (workers * 8).clamp(8, 256);
+    let queue_charge = ctx.charge(0)?;
+    let top_charge = ctx.charge(0)?;
     let mut top_pairs: Vec<(u32, u32)> = Vec::new();
-    let tasks = tree_l.dual_tree_expand(&tree_r, min_tasks, &mut st.nodes, &mut |ia, ib| {
-        top_pairs.push((ia, ib));
-        Ok::<(), Error>(())
-    })?;
+    let mut top_leaf_steps = 0u64;
+    let tasks = tree_l.dual_tree_expand(
+        &tree_r,
+        min_tasks,
+        &mut st.nodes,
+        &mut |b| queue_charge.resize(b),
+        &mut || ctx.check(),
+        &mut |ia, ib| {
+            top_leaf_steps += 1;
+            if top_leaf_steps.is_multiple_of(CHECK_TESTS) {
+                ctx.check()?;
+            }
+            vec_push_charged(&mut top_pairs, &top_charge, (ia, ib))
+        },
+    )?;
 
     if !top_pairs.is_empty() {
         let prep_charge = ctx.charge(0)?;
         let mut prep_charged = 0u64;
         let mut cache = PreparedCache::for_worker(ctx, 1);
+        let out_charge = ctx.charge(0)?;
         let mut out = Vec::new();
         for &(ia, ib) in &top_pairs {
             st.candidates += 1;
@@ -555,62 +724,97 @@ fn dual_tree_pairs(
             st.approx_skipped += u64::from(skipped);
             if ok {
                 st.matched += 1;
-                out.push((a.row, b.row));
+                vec_push_charged_or_drop_prep(
+                    &mut out,
+                    &out_charge,
+                    &mut cache,
+                    &prep_charge,
+                    &mut prep_charged,
+                    (a.row, b.row),
+                )?;
             }
         }
         drop(cache);
         drop(prep_charge);
+        drop(top_pairs);
+        drop(top_charge);
         if !out.is_empty() {
             sink(&out)?;
         }
+        drop(out);
+        drop(out_charge);
+    } else {
+        drop(top_pairs);
+        drop(top_charge);
     }
 
     if !tasks.is_empty() {
         let chunk_size = (tasks.len() / (workers * 2)).clamp(1, 16);
-        let parts: Vec<(Vec<Pair>, SearchStats)> = tasks
+        let parts: Vec<(Vec<Pair>, Charge<'_>, SearchStats)> = tasks
             .par_chunks(chunk_size)
             .map(|chunk| {
                 ctx.check()?;
                 let mut wst = SearchStats::default();
+                let out_charge = ctx.charge(0)?;
                 let mut out = Vec::new();
+                let stack_charge = ctx.charge(0)?;
                 let prep_charge = ctx.charge(0)?;
                 let mut prep_charged = 0u64;
                 let mut cache = PreparedCache::for_worker(ctx, workers);
-                for &(na, nb) in chunk {
-                    tree_l.dual_tree_subtree(&tree_r, na, nb, &mut wst.nodes, &mut |ia, ib| {
-                        wst.candidates += 1;
-                        budget.add(1)?;
-                        wst.refined += 1;
-                        if wst.refined.is_multiple_of(CHECK_TESTS) {
-                            ctx.check()?;
-                        }
-                        let a = &left[lb[ia as usize]];
-                        let b = &right[rb[ib as usize]];
-                        let (ok, skipped) = exact.holds_cached(
-                            &mut cache,
-                            &prep_charge,
-                            &mut prep_charged,
-                            (a.id, &a.geom),
-                            (b.id, &b.geom),
-                        );
-                        wst.approx_skipped += u64::from(skipped);
-                        if ok {
-                            out.push((a.row, b.row));
-                        }
-                        Ok::<(), Error>(())
-                    })?;
+                for &root in chunk {
+                    tree_l.dual_tree_subtree(
+                        &tree_r,
+                        root,
+                        &mut wst.nodes,
+                        &mut |b| stack_charge.resize(b),
+                        &mut || ctx.check(),
+                        &mut |ia, ib| {
+                            wst.candidates += 1;
+                            budget.add(1)?;
+                            wst.refined += 1;
+                            if wst.refined.is_multiple_of(CHECK_TESTS) {
+                                ctx.check()?;
+                            }
+                            let a = &left[lb[ia as usize]];
+                            let b = &right[rb[ib as usize]];
+                            let (ok, skipped) = exact.holds_cached(
+                                &mut cache,
+                                &prep_charge,
+                                &mut prep_charged,
+                                (a.id, &a.geom),
+                                (b.id, &b.geom),
+                            );
+                            wst.approx_skipped += u64::from(skipped);
+                            if ok {
+                                vec_push_charged_or_drop_prep(
+                                    &mut out,
+                                    &out_charge,
+                                    &mut cache,
+                                    &prep_charge,
+                                    &mut prep_charged,
+                                    (a.row, b.row),
+                                )?;
+                            }
+                            Ok::<(), Error>(())
+                        },
+                    )?;
                 }
                 wst.matched = out.len() as u64;
                 drop(cache);
                 drop(prep_charge);
-                Ok((out, wst))
+                drop(stack_charge);
+                Ok((out, out_charge, wst))
             })
             .collect::<Result<_>>()?;
-        for (out, s) in parts {
+        drop(tasks);
+        drop(queue_charge);
+        for (out, out_charge, s) in parts {
             add_stats(st, &s);
             if !out.is_empty() {
                 sink(&out)?;
             }
+            drop(out);
+            drop(out_charge);
         }
     }
     Ok(())
@@ -619,11 +823,12 @@ fn dual_tree_pairs(
 /// The pairs `(left.row, right.row)` whose geometries pass `test` (left first), in
 /// chunks; `ctx`'s budgets bound the candidates.
 ///
-/// When both inputs have enough placed geometries for a topological relation, both are
-/// packed into Hilbert R-trees and joined via synchronous dual-tree traversal with
-/// per-worker bounded [`PreparedCache`]s. Otherwise the larger input is packed and probed
-/// by the smaller one. Geometries without a place on the globe (a NaN box) are tested
-/// against those of the other input in the same CRS.
+/// When both inputs have enough placed geometries for a topological relation and both
+/// trees fit the query memory budget, both are packed into Hilbert R-trees and joined
+/// via synchronous dual-tree traversal with per-worker bounded [`PreparedCache`]s.
+/// Otherwise the larger input is packed and probed by the smaller one. Geometries
+/// without a place on the globe (a NaN box) are tested against those of the other input
+/// in the same CRS.
 pub fn pairs(
     ctx: &Ctx,
     left: &[JoinItem],
@@ -643,12 +848,37 @@ pub fn pairs(
             .collect()
     };
     let (lb, rb) = (boxed(left), boxed(right));
+    let mut ran_dual = false;
     if lb.len() >= DUAL_TREE_MIN
         && rb.len() >= DUAL_TREE_MIN
         && !matches!(test, JoinTest::Within { .. })
     {
-        dual_tree_pairs(ctx, &exact, &budget, left, right, &lb, &rb, st, sink)?;
-    } else {
+        let tree_est = PackedTree::estimate_bytes(lb.len())
+            .saturating_add(PackedTree::estimate_bytes(rb.len()));
+        match ctx.charge(tree_est) {
+            Ok(tree_charge) => {
+                dual_tree_pairs(
+                    ctx,
+                    &exact,
+                    &budget,
+                    left,
+                    right,
+                    &lb,
+                    &rb,
+                    tree_charge,
+                    st,
+                    sink,
+                )?;
+                ran_dual = true;
+            }
+            Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory => {
+                // Optional second tree did not fit the memory budget: fall back cleanly
+                // to the one-tree probe path instead of refusing a query that fits it.
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !ran_dual {
         let left_outer = lb.len() <= rb.len();
         let (outer, inner, ob, ib) = if left_outer {
             (left, right, lb, rb)
@@ -660,10 +890,11 @@ pub fn pairs(
             let workers = rayon::current_num_threads().max(1);
             let size = (ob.len() / (workers * 4)).clamp(1, 256);
             for wave in ob.chunks(WAVE) {
-                let parts: Vec<(Vec<Pair>, SearchStats)> = wave
+                let parts: Vec<(Vec<Pair>, Charge<'_>, SearchStats)> = wave
                     .par_chunks(size)
                     .map(|chunk| {
                         let mut st = SearchStats::default();
+                        let out_charge = ctx.charge(0)?;
                         let mut out = Vec::new();
                         let prep_charge = ctx.charge(0)?;
                         let mut prep_charged = 0u64;
@@ -676,55 +907,63 @@ pub fn pairs(
                             }
                             st.candidates += found.len() as u64;
                             budget.add(found.len() as u64)?;
-                            let outer_prep = (exact.prepares()
+                            let hint_outer = exact.prepares()
                                 && found.len() >= PREPARE_ABOVE
-                                && it.geom.vertices >= PREPARE_MIN_VERTICES)
-                                .then(|| Prepared::new(it.geom.clone()));
+                                && it.geom.vertices >= PREPARE_MIN_VERTICES;
                             for c in found {
                                 let other = &inner[ib[c as usize]];
                                 st.refined += 1;
                                 if st.refined.is_multiple_of(CHECK_TESTS) {
                                     ctx.check()?;
                                 }
-                                let (ok, skipped) = match (&outer_prep, left_outer) {
-                                    (Some(p), true) => exact.holds_left(p, &other.geom),
-                                    (Some(p), false) => exact.holds_right(&other.geom, p),
-                                    (None, true) => exact.holds_cached(
+                                let (ok, skipped) = if left_outer {
+                                    exact.holds_cached_hint(
                                         &mut cache,
                                         &prep_charge,
                                         &mut prep_charged,
-                                        (it.id, &it.geom),
-                                        (other.id, &other.geom),
-                                    ),
-                                    (None, false) => exact.holds_cached(
+                                        (it.id, &it.geom, hint_outer),
+                                        (other.id, &other.geom, false),
+                                    )
+                                } else {
+                                    exact.holds_cached_hint(
                                         &mut cache,
                                         &prep_charge,
                                         &mut prep_charged,
-                                        (other.id, &other.geom),
-                                        (it.id, &it.geom),
-                                    ),
+                                        (other.id, &other.geom, false),
+                                        (it.id, &it.geom, hint_outer),
+                                    )
                                 };
                                 st.approx_skipped += u64::from(skipped);
                                 if ok {
-                                    out.push(if left_outer {
+                                    let pair = if left_outer {
                                         (it.row, other.row)
                                     } else {
                                         (other.row, it.row)
-                                    });
+                                    };
+                                    vec_push_charged_or_drop_prep(
+                                        &mut out,
+                                        &out_charge,
+                                        &mut cache,
+                                        &prep_charge,
+                                        &mut prep_charged,
+                                        pair,
+                                    )?;
                                 }
                             }
                         }
                         st.matched = out.len() as u64;
                         drop(cache);
                         drop(prep_charge);
-                        Ok((out, st))
+                        Ok((out, out_charge, st))
                     })
                     .collect::<Result<_>>()?;
-                for (out, s) in parts {
+                for (out, out_charge, s) in parts {
                     add_stats(st, &s);
                     if !out.is_empty() {
                         sink(&out)?;
                     }
+                    drop(out);
+                    drop(out_charge);
                 }
             }
         }
@@ -1088,7 +1327,6 @@ fn probe<'c>(
                 let mut cache = PreparedCache::for_worker(ctx, workers);
                 for &o in chunk {
                     let it = &outer_items[o];
-                    let prep = std::cell::OnceCell::new();
                     let mut cands = 0usize;
                     let mut groups: Vec<Vec<Hit>> = Vec::new();
                     ix.search(ctx, &windows(test, it.bbox84), &mut st, &mut |g| {
@@ -1097,7 +1335,7 @@ fn probe<'c>(
                         Ok(())
                     })?;
                     budget.add(cands as u64)?;
-                    let prepared = exact.prepares()
+                    let hint_outer = exact.prepares()
                         && cands >= PREPARE_ABOVE
                         && it.geom.vertices >= PREPARE_MIN_VERTICES;
                     let mut pass = Vec::new();
@@ -1109,29 +1347,22 @@ fn probe<'c>(
                         let Ok(geom) = super::memo::noted(ctx, g[0].entry.geom(&ctx.snap)) else {
                             continue;
                         };
-                        let (ok, skipped) = match (prepared, outer_is_left) {
-                            (true, true) => exact.holds_left(
-                                prep.get_or_init(|| Prepared::new(it.geom.clone())),
-                                &geom,
-                            ),
-                            (true, false) => exact.holds_right(
-                                &geom,
-                                prep.get_or_init(|| Prepared::new(it.geom.clone())),
-                            ),
-                            (false, true) => exact.holds_cached(
+                        let (ok, skipped) = if outer_is_left {
+                            exact.holds_cached_hint(
                                 &mut cache,
                                 &prep_charge,
                                 &mut prep_charged,
-                                (it.id, &it.geom),
-                                (g[0].o, &geom),
-                            ),
-                            (false, false) => exact.holds_cached(
+                                (it.id, &it.geom, hint_outer),
+                                (g[0].o, &geom, false),
+                            )
+                        } else {
+                            exact.holds_cached_hint(
                                 &mut cache,
                                 &prep_charge,
                                 &mut prep_charged,
-                                (g[0].o, &geom),
-                                (it.id, &it.geom),
-                            ),
+                                (g[0].o, &geom, false),
+                                (it.id, &it.geom, hint_outer),
+                            )
                         };
                         st.approx_skipped += u64::from(skipped);
                         if ok {
@@ -1302,6 +1533,18 @@ fn try_dual_tree_index_index(
     vars: &[VarId],
     st: &mut SearchStats,
 ) -> Result<Option<(Table, usize)>> {
+    try_dual_tree_index_index_with_check(ctx, exact, l, r, vars, st, &|| ctx.check())
+}
+
+fn try_dual_tree_index_index_with_check(
+    ctx: &Ctx,
+    exact: &Exact<'_>,
+    l: &IndexSide<'_>,
+    r: &IndexSide<'_>,
+    vars: &[VarId],
+    st: &mut SearchStats,
+    on_check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<Option<(Table, usize)>> {
     if matches!(exact.test, JoinTest::Within { .. })
         || l.scan.dedup
         || r.scan.dedup
@@ -1339,22 +1582,68 @@ fn try_dual_tree_index_index(
         ctx,
         total: AtomicU64::new(0),
     };
+    let matched_total = AtomicU64::new(0);
     let workers = rayon::current_num_threads().max(1);
     let min_tasks = (workers * 8).clamp(8, 256);
+    let queue_charge = ctx.charge(0)?;
+    let top_charge = ctx.charge(0)?;
     let mut top_pairs: Vec<(u32, u32)> = Vec::new();
-    let tasks = tree.dual_tree_expand(tree, min_tasks, &mut st.nodes, &mut |ia, ib| {
-        top_pairs.push((ia, ib));
-        Ok::<(), Error>(())
-    })?;
+    let mut top_leaf_steps = 0u64;
+    let tasks = tree.dual_tree_expand(
+        tree,
+        min_tasks,
+        &mut st.nodes,
+        &mut |b| queue_charge.resize(b),
+        &mut || on_check(),
+        &mut |ia, ib| {
+            top_leaf_steps += 1;
+            if top_leaf_steps.is_multiple_of(CHECK_TESTS) {
+                on_check()?;
+            }
+            vec_push_charged(&mut top_pairs, &top_charge, (ia, ib))
+        },
+    )?;
+
+    // Shared bounded literal-pair memo so repeated serializations split across workers
+    // are charged once to `candidates` (matching the probe path).
+    const PAIR_MEMO_CAP: usize = 16_384;
+    let shared_memo: RwLock<FxHashMap<(u64, u64), bool>> = RwLock::new(FxHashMap::default());
+    let shared_memo_charge = parking_lot::Mutex::new(ctx.charge(0)?);
+
+    let insert_opt_memo = |memo: &mut FxHashMap<(u64, u64), bool>,
+                           charge: &Charge<'_>,
+                           key: (u64, u64),
+                           val: bool| {
+        if memo.len() >= PAIR_MEMO_CAP || memo.contains_key(&key) {
+            return;
+        }
+        let next_cap = table_grown(memo.capacity(), memo.len(), 1);
+        if next_cap > memo.capacity() {
+            let bytes = table_bytes(next_cap, size_of::<((u64, u64), bool)>()) as u64;
+            if charge.resize(bytes).is_err() {
+                return;
+            }
+        }
+        memo.insert(key, val);
+    };
+
+    #[allow(clippy::too_many_arguments)]
     let refine_one = |ia: u32,
                       ib: u32,
+                      raw_visits: &mut u64,
                       wst: &mut SearchStats,
                       cache: &mut PreparedCache,
                       prep_charge: &Charge<'_>,
                       prep_charged: &mut u64,
                       pair_memo: &mut FxHashMap<(u64, u64), bool>,
-                      out: &mut Vec<(u32, u32)>|
+                      memo_charge: &Charge<'_>,
+                      out: &mut Vec<(u32, u32)>,
+                      out_charge: &Charge<'_>|
      -> Result<()> {
+        *raw_visits += 1;
+        if (*raw_visits).is_multiple_of(CHECK_TESTS) {
+            on_check()?;
+        }
         let ra = &base.rows[ia as usize];
         if !row_ok(l, ra) {
             return Ok(());
@@ -1363,11 +1652,15 @@ fn try_dual_tree_index_index(
         if !row_ok(r, rb) {
             return Ok(());
         }
-        wst.candidates += 1;
-        budget.add(1)?;
-        let ok = if let Some(&cached) = pair_memo.get(&(ra.o, rb.o)) {
+        let key = (ra.o, rb.o);
+        let ok = if let Some(&cached) = pair_memo.get(&key) {
+            cached
+        } else if let Some(&cached) = shared_memo.read().get(&key) {
+            insert_opt_memo(pair_memo, memo_charge, key, cached);
             cached
         } else {
+            wst.candidates += 1;
+            budget.add(1)?;
             wst.refined += 1;
             if wst.refined.is_multiple_of(CHECK_TESTS) {
                 ctx.check()?;
@@ -1390,82 +1683,156 @@ fn try_dual_tree_index_index(
                 (Id(rb.o), &gb),
             );
             wst.approx_skipped += u64::from(skipped);
-            if pair_memo.len() < 16_384 {
-                pair_memo.insert((ra.o, rb.o), ok);
+            insert_opt_memo(pair_memo, memo_charge, key, ok);
+            {
+                let mut sm = shared_memo.write();
+                if sm.len() < PAIR_MEMO_CAP && !sm.contains_key(&key) {
+                    let next_cap = table_grown(sm.capacity(), sm.len(), 1);
+                    let admitted = if next_cap > sm.capacity() {
+                        let bytes = table_bytes(next_cap, size_of::<((u64, u64), bool)>()) as u64;
+                        shared_memo_charge.lock().resize(bytes).is_ok()
+                    } else {
+                        true
+                    };
+                    if admitted {
+                        sm.insert(key, ok);
+                    }
+                }
             }
             ok
         };
         if ok {
-            out.push((ia, ib));
+            let total_out = matched_total.fetch_add(1, Ordering::Relaxed) + 1;
+            if total_out > ctx.max_rows as u64 {
+                return Err(Error::BudgetExceeded(Budget {
+                    kind: BudgetKind::Rows,
+                    limit: ctx.max_rows as u64,
+                    requested: total_out,
+                }));
+            }
+            vec_push_charged_or_drop_prep(
+                out,
+                out_charge,
+                cache,
+                prep_charge,
+                prep_charged,
+                (ia, ib),
+            )?;
         }
         Ok(())
     };
 
+    let matched_charge = ctx.charge(0)?;
     let mut matched: Vec<(u32, u32)> = Vec::new();
     if !top_pairs.is_empty() {
         let prep_charge = ctx.charge(0)?;
         let mut prep_charged = 0u64;
         let mut cache = PreparedCache::for_worker(ctx, 1);
+        let memo_charge = ctx.charge(0)?;
         let mut pair_memo = FxHashMap::default();
+        let mut raw_visits = 0u64;
         for &(ia, ib) in &top_pairs {
             refine_one(
                 ia,
                 ib,
+                &mut raw_visits,
                 st,
                 &mut cache,
                 &prep_charge,
                 &mut prep_charged,
                 &mut pair_memo,
+                &memo_charge,
                 &mut matched,
+                &matched_charge,
             )?;
         }
     }
+    drop(top_pairs);
+    drop(top_charge);
     if !tasks.is_empty() {
         let chunk_size = (tasks.len() / (workers * 2)).clamp(1, 16);
-        let parts: Vec<(Vec<(u32, u32)>, SearchStats)> = tasks
+        let parts: Vec<(Vec<Pair>, Charge<'_>, SearchStats)> = tasks
             .par_chunks(chunk_size)
             .map(|chunk| {
+                ctx.check()?;
                 let mut wst = SearchStats::default();
+                let out_charge = ctx.charge(0)?;
                 let mut out = Vec::new();
+                let stack_charge = ctx.charge(0)?;
                 let prep_charge = ctx.charge(0)?;
                 let mut prep_charged = 0u64;
                 let mut cache = PreparedCache::for_worker(ctx, workers);
+                let memo_charge = ctx.charge(0)?;
                 let mut pair_memo = FxHashMap::default();
                 let mut nodes = 0u64;
-                for &(na, nb) in chunk {
-                    tree.dual_tree_subtree(tree, na, nb, &mut nodes, &mut |ia, ib| {
-                        refine_one(
-                            ia,
-                            ib,
-                            &mut wst,
-                            &mut cache,
-                            &prep_charge,
-                            &mut prep_charged,
-                            &mut pair_memo,
-                            &mut out,
-                        )
-                    })?;
+                let mut raw_visits = 0u64;
+                for &root in chunk {
+                    tree.dual_tree_subtree(
+                        tree,
+                        root,
+                        &mut nodes,
+                        &mut |b| stack_charge.resize(b),
+                        &mut || on_check(),
+                        &mut |ia, ib| {
+                            refine_one(
+                                ia,
+                                ib,
+                                &mut raw_visits,
+                                &mut wst,
+                                &mut cache,
+                                &prep_charge,
+                                &mut prep_charged,
+                                &mut pair_memo,
+                                &memo_charge,
+                                &mut out,
+                                &out_charge,
+                            )
+                        },
+                    )?;
                 }
                 wst.nodes += nodes;
                 wst.matched = out.len() as u64;
-                Ok((out, wst))
+                drop(pair_memo);
+                drop(memo_charge);
+                drop(cache);
+                drop(prep_charge);
+                drop(stack_charge);
+                Ok((out, out_charge, wst))
             })
             .collect::<Result<_>>()?;
-        for (out, s) in parts {
+        drop(tasks);
+        drop(queue_charge);
+        drop(shared_memo);
+        drop(shared_memo_charge);
+        for (out, out_charge, s) in parts {
             add_stats(st, &s);
-            matched.extend(out);
+            if !out.is_empty() {
+                let next_cap = vec_grown(
+                    matched.capacity(),
+                    matched.len(),
+                    out.len(),
+                    size_of::<(u32, u32)>(),
+                );
+                matched_charge.resize((next_cap * size_of::<(u32, u32)>()) as u64)?;
+                matched.extend(out);
+            }
+            drop(out_charge);
         }
+    } else {
+        drop(tasks);
+        drop(queue_charge);
+        drop(shared_memo);
+        drop(shared_memo_charge);
     }
 
     ctx.check_output(matched.len(), vars.len())?;
+    let _table_charge =
+        ctx.charge((matched.len().saturating_mul(vars.len()) * size_of::<Id>()) as u64)?;
     let cols: Vec<(bool, Option<u8>)> = vars
         .iter()
         .map(|v| match l.vars.iter().position(|x| x == v) {
             Some(c) => (true, Some(l.cols[c])),
-            None => (
-                false,
-                r.vars.iter().position(|x| x == v).map(|c| r.cols[c]),
-            ),
+            None => (false, r.vars.iter().position(|x| x == v).map(|c| r.cols[c])),
         })
         .collect();
     let mut t = Table::new(vars.to_vec());
@@ -1493,6 +1860,8 @@ fn try_dual_tree_index_index(
         t.len += 1;
     }
     let npairs = matched.len();
+    drop(matched);
+    drop(matched_charge);
     Ok(Some((t, npairs)))
 }
 
@@ -1871,6 +2240,396 @@ mod tests {
         assert!(matches!(res, Err(Error::Cancelled)));
     }
 
+    /// P1.2: Multi-victim eviction drops every evicted `Prepared` immediately, oversized
+    /// entries (including `RegionApprox`) are never clamped to hide them, and a refused
+    /// `Charge` after eviction shrinks the charge cleanly without retaining graphs.
+    #[test]
+    fn prepared_cache_multi_victim_eviction_oversized_and_refused_admission() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = 1 << 20;
+
+        // Build small 17-vertex polygons (immediate prepare, no RegionApprox since < 32v)
+        // and a larger 65-vertex polygon (builds RegionApprox on demand when g.approx is None).
+        let small: Vec<GeomRef> = (0..6)
+            .map(|i| {
+                let wkt = grid_cell_wkt(i as f64, 0.0, i as f64 + 0.5, 0.5, 4); // 17 vertices
+                Arc::new(super::super::parse(&wkt, WKT_LITERAL).unwrap())
+            })
+            .collect();
+        let medium = Arc::new(
+            super::super::parse(&grid_cell_wkt(0.0, 0.0, 1.0, 1.0, 12), WKT_LITERAL).unwrap(),
+        ); // 49 vertices -> builds RegionApprox (~4-8 KiB)
+        assert!(medium.approx.is_none());
+        let small_actual = Prepared::new(small[0].clone()).mem_size();
+        let med_actual = Prepared::new(medium.clone()).mem_size();
+        assert!(
+            med_actual > small_actual * 2,
+            "medium with RegionApprox ({med_actual}) should exceed 2x small ({small_actual})"
+        );
+
+        // 1. Multi-victim eviction in one insertion: budget fits 3 small OR 1 medium.
+        let budget = med_actual.max(small_actual * 3) + 1024;
+        let mut cache = PreparedCache::new_budget(budget);
+        let charge = ctx.charge(0).unwrap();
+        let mut charged = 0u64;
+        for (i, g) in small.iter().take(3).enumerate() {
+            let (pa, _) = cache.get_pair_scoped(
+                &charge,
+                &mut charged,
+                Id(10 + i as u64),
+                g,
+                Id(10 + i as u64),
+                g,
+            );
+            assert!(pa.is_some());
+        }
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.live_slot_count(), 3);
+        // Inserting `medium` must evict multiple small victims and drop their `Prepared`s.
+        let (pm, _) =
+            cache.get_pair_scoped(&charge, &mut charged, Id(100), &medium, Id(100), &medium);
+        assert!(pm.is_some());
+        assert_eq!(cache.live_slot_count(), cache.len());
+        assert!(
+            cache.len() <= 2,
+            "multi-victim eviction expected, len={}",
+            cache.len()
+        );
+        assert!(cache.bytes() <= budget);
+        assert_eq!(charged, cache.live_total_bytes());
+
+        // 2. Oversized entry (including RegionApprox) exceeding budget is NOT clamped/cached.
+        let tiny_budget = small_actual * 2;
+        assert!(med_actual > tiny_budget);
+        let mut tiny_cache = PreparedCache::new_budget(tiny_budget);
+        let tiny_charge = ctx.charge(0).unwrap();
+        let mut tiny_charged = 0u64;
+        let (pm2, _) = tiny_cache.get_pair_scoped(
+            &tiny_charge,
+            &mut tiny_charged,
+            Id(100),
+            &medium,
+            Id(100),
+            &medium,
+        );
+        assert!(
+            pm2.is_none(),
+            "oversized entry must not be clamped into cache"
+        );
+        assert_eq!(tiny_cache.len(), 0);
+        assert_eq!(tiny_cache.live_slot_count(), 0);
+        assert_eq!(tiny_charged, 0);
+
+        // 3. Refused `Charge` admission AFTER evicting victims leaves evicted slots dropped
+        //    and shrinks the charge to remaining live bytes without poisoning `ctx`.
+        let mut ref_cache = PreparedCache::new_budget(med_actual + small_actual + 1024);
+        let ref_charge = ctx.charge(0).unwrap();
+        let mut ref_charged = 0u64;
+        for (i, g) in small.iter().take(2).enumerate() {
+            let (p, _) = ref_cache.get_pair_scoped(
+                &ref_charge,
+                &mut ref_charged,
+                Id(200 + i as u64),
+                g,
+                Id(200 + i as u64),
+                g,
+            );
+            assert!(p.is_some());
+        }
+        assert_eq!(ref_cache.len(), 2);
+        // Pin almost all remaining query memory so admitting `medium` fails AFTER eviction.
+        let rem = ctx.mem_limit.saturating_sub(ctx.live_bytes_for_tests());
+        let held = ctx.charge(rem.saturating_sub(64)).unwrap();
+        let (p_refused, _) = ref_cache.get_pair_scoped(
+            &ref_charge,
+            &mut ref_charged,
+            Id(300),
+            &medium,
+            Id(300),
+            &medium,
+        );
+        assert!(p_refused.is_none());
+        assert_eq!(
+            ref_cache.live_slot_count(),
+            ref_cache.len(),
+            "evicted victims must be dropped even when subsequent admission is refused"
+        );
+        assert_eq!(ref_charged, ref_cache.live_total_bytes());
+        assert!(ctx.check().is_ok());
+        drop(held);
+    }
+
+    /// P1.3: `try_dual_tree_index_index` polls cooperative cancellation mid-traversal on
+    /// dense overlapping rows that fail `row_ok` (wrong graph/predicate), before any row
+    /// qualifies as a candidate or refinement.
+    #[test]
+    fn dual_tree_cancels_mid_traversal_on_overlapping_non_qualifying_rows() {
+        let store = Store::in_memory(StoreOptions::default());
+        // Load 60 overlapping polygons in a non-matching named graph (`<urn:other>`),
+        // giving 3,600 overlapping leaf pairs that all fail `row_ok` on default-graph join,
+        // plus 2 qualifying rows in the default graph so the index scan is non-empty.
+        let mut nq = String::new();
+        for i in 0..60usize {
+            let eps = i as f64 * 1e-4;
+            let wkt = grid_cell_wkt(eps, eps, 1.0 + eps, 1.0 + eps, 2);
+            nq.push_str(&format!(
+                "<urn:other:{i}> <http://www.opengis.net/ont/geosparql#asWKT> \"{wkt}\"^^<{WKT_LITERAL}> <urn:other-graph> .\n"
+            ));
+        }
+        for i in 0..2usize {
+            let wkt = grid_cell_wkt(10.0 + i as f64, 10.0, 11.0 + i as f64, 11.0, 2);
+            nq.push_str(&format!(
+                "<urn:def:{i}> <http://www.opengis.net/ont/geosparql#asWKT> \"{wkt}\"^^<{WKT_LITERAL}> .\n"
+            ));
+        }
+        store
+            .load(&[RdfSource::from_bytes(
+                nq.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        store.enable_geo(GeoConfig::default()).unwrap();
+        store.wait_geo();
+
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri(super::super::vocab::AS_WKT).unwrap();
+        let ctx = Ctx::new(snap);
+        let test = JoinTest::Relation(Relation::SfIntersects);
+        let exact = Exact::new(&ctx, &test);
+        let scan = ScanSpec {
+            perm: crate::index::Perm::Pso,
+            prefix: vec![pred.0],
+            cols: vec![(1, 0), (2, 1)],
+            eqs: Vec::new(),
+            graph: crate::sparql::plan::GraphFilter::Default,
+            graph_col: 3,
+            dedup: false,
+            src: None,
+        };
+        let side_l = IndexSide {
+            scan: &scan,
+            pred,
+            subj: None,
+            graph: crate::sparql::plan::GraphFilter::Default,
+            vars: vec![0, 1],
+            cols: vec![0, 1],
+        };
+        let side_r = IndexSide {
+            scan: &scan,
+            pred,
+            subj: None,
+            graph: crate::sparql::plan::GraphFilter::Default,
+            vars: vec![2, 3],
+            cols: vec![0, 1],
+        };
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let mut st = SearchStats::default();
+        let res = try_dual_tree_index_index_with_check(
+            &ctx,
+            &exact,
+            &side_l,
+            &side_r,
+            &[0, 1, 2, 3],
+            &mut st,
+            &|| {
+                // Allow initial polls so we are strictly mid-traversal, then cancel.
+                if polls.fetch_add(1, Ordering::Relaxed) >= 2 {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(
+            matches!(res, Err(Error::Cancelled)),
+            "expected mid-traversal Cancelled, got {res:?}"
+        );
+        assert!(polls.load(Ordering::Relaxed) >= 3);
+    }
+
+    /// P1.4: In eager table join (`pairs`), when `ctx.mem_limit` fits one packed tree plus
+    /// outputs but NOT two packed trees, it falls back cleanly to the one-tree probe path
+    /// instead of refusing the query.
+    #[test]
+    fn eager_table_join_falls_back_to_one_tree_between_budgets() {
+        let store = Store::in_memory(StoreOptions::default());
+        // 512 items per side (~23 KiB per packed tree, ~47 KiB for two trees), shifted so
+        // only a band of ~60 pairs touch — leaving plenty of room for outputs between the
+        // one-tree and two-tree estimates.
+        let left = make_grid_items(32, 16, 2); // 512 items in x=[0..16], y=[0..32]
+        let mut right = make_grid_items(32, 16, 2);
+        for it in &mut right {
+            // Shift right by 15.0 in x so only the boundary column touches/overlaps.
+            let r = (it.row / 16) as f64;
+            let c = (it.row % 16) as f64 + 15.0;
+            let wkt = grid_cell_wkt(c, r, c + 1.0, r + 1.0, 2);
+            let g = Arc::new(super::super::parse(&wkt, WKT_LITERAL).unwrap());
+            it.bbox84 = [c, r, c + 1.0, r + 1.0];
+            it.geom = g;
+        }
+        let one_est = PackedTree::estimate_bytes(left.len());
+        let two_est = one_est.saturating_mul(2);
+        assert!(two_est > one_est + 16_384);
+
+        let test = JoinTest::Relation(Relation::SfTouches);
+        // Reference answer with unlimited memory (dual-tree path).
+        let ctx_full = Ctx::new(store.snapshot());
+        let mut st_full = SearchStats::default();
+        let mut expected = Vec::new();
+        pairs(&ctx_full, &left, &right, &test, &mut st_full, &mut |c| {
+            expected.extend_from_slice(c);
+            Ok(())
+        })
+        .unwrap();
+        expected.sort_unstable();
+        assert!(!expected.is_empty());
+
+        // Tight budget strictly between one-tree estimate (plus worker output) and two-tree
+        // estimate: dual-tree admission fails and `pairs` must fall back to one-tree cleanly.
+        let mut ctx_tight = Ctx::new(store.snapshot());
+        let base_live = ctx_tight.live_bytes_for_tests();
+        let tight_room = one_est + (two_est - one_est) * 3 / 4;
+        ctx_tight.mem_limit = base_live + tight_room;
+        assert!(ctx_tight.mem_limit < base_live + two_est);
+        let mut st_tight = SearchStats::default();
+        let mut got = Vec::new();
+        pairs(&ctx_tight, &left, &right, &test, &mut st_tight, &mut |c| {
+            got.extend_from_slice(c);
+            Ok(())
+        })
+        .expect("one-tree fallback should succeed between one-tree and two-tree budgets");
+        got.sort_unstable();
+        assert_eq!(got, expected);
+    }
+
+    /// P2.1: Direct index self-join must not charge literal-pair memo hits for repeated
+    /// serializations as distinct refinement candidates (matching the probe path), while
+    /// preserving bag multiplicity and enforcing `max_rows` on output rows separately.
+    #[test]
+    fn index_index_dual_tree_repeated_serializations_candidate_and_output_budgets() {
+        use crate::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+
+        let run_both = |store: &Store, sparql: &str, max_rows: Option<usize>| {
+            let opts = QueryOptions {
+                max_rows,
+                no_cache: true,
+                ..QueryOptions::default()
+            };
+            let eager = query(store.snapshot(), sparql, &opts).map(|r| r.test_application_rows());
+            let cursor = select_cursor(
+                store.snapshot(),
+                sparql,
+                &opts,
+                &CursorOptions {
+                    batch_rows: 32,
+                    fallback: FallbackPolicy::RejectMaterialization,
+                    ..Default::default()
+                },
+            )
+            .and_then(|mut cur| {
+                let mut rows = Vec::new();
+                while let Some(batch) = cur.next_batch()? {
+                    for i in 0..batch.len() {
+                        rows.push(batch.row(i).unwrap().values().to_vec());
+                    }
+                }
+                Ok(rows)
+            });
+            (eager, cursor)
+        };
+
+        // Case A: Zero matches with repeated serializations.
+        // Two L-shaped polygons whose bounding boxes overlap completely, but interiors and
+        // boundaries are disjoint (`sfIntersects` == false). 40 subjects share poly A and
+        // 40 share poly B -> 1,600 overlapping row pairs for just 1 distinct (A, B) literal pair.
+        let poly_a = "POLYGON((0 0, 10 0, 10 1, 1 1, 1 10, 0 10, 0 0))";
+        let poly_b = "POLYGON((2 2, 10 2, 10 10, 2 10, 2 2))";
+        let mut ttl_zero = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        for i in 0..40usize {
+            ttl_zero.push_str(&format!(
+                "ex:a{i} ex:gA \"{poly_a}\"^^geo:wktLiteral .\n\
+                 ex:b{i} ex:gB \"{poly_b}\"^^geo:wktLiteral .\n"
+            ));
+        }
+        let ds_zero = Store::in_memory(StoreOptions::default());
+        ds_zero
+            .load(&[RdfSource::from_bytes(
+                ttl_zero.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let cfg = GeoConfig {
+            predicates: vec![
+                "http://example.org/gA".into(),
+                "http://example.org/gB".into(),
+            ],
+            ..GeoConfig::default()
+        };
+        ds_zero.enable_geo(cfg.clone()).unwrap();
+        ds_zero.wait_geo();
+
+        let q = "PREFIX ex: <http://example.org/>\n\
+                 PREFIX geof: <http://www.opengis.net/def/function/geosparql/>\n\
+                 SELECT ?a ?b WHERE {\n\
+                   ?a ex:gA ?wa .\n\
+                   ?b ex:gB ?wb .\n\
+                   FILTER(geof:sfIntersects(?wa, ?wb))\n\
+                 }";
+        // `max_rows = 20` is far below 1,600 row pairs, but well above the 1 distinct literal pair.
+        let (eager, cursor) = run_both(&ds_zero, q, Some(20));
+        assert_eq!(eager.expect("eager zero-match should succeed").len(), 0);
+        assert_eq!(cursor.expect("cursor zero-match should succeed").len(), 0);
+
+        // Case B: Positive matches with repeated serializations.
+        // 10 subjects share poly C and 10 share poly D (intersecting) -> 100 matching rows
+        // for 1 distinct literal pair.
+        let poly_c = "POLYGON((0 0, 5 0, 5 5, 0 5, 0 0))";
+        let poly_d = "POLYGON((3 3, 8 3, 8 8, 3 8, 3 3))";
+        let mut ttl_pos = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        for i in 0..10usize {
+            ttl_pos.push_str(&format!(
+                "ex:c{i} ex:gA \"{poly_c}\"^^geo:wktLiteral .\n\
+                 ex:d{i} ex:gB \"{poly_d}\"^^geo:wktLiteral .\n"
+            ));
+        }
+        let ds_pos = Store::in_memory(StoreOptions::default());
+        ds_pos
+            .load(&[RdfSource::from_bytes(
+                ttl_pos.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        ds_pos.enable_geo(cfg).unwrap();
+        ds_pos.wait_geo();
+
+        // Full bag multiplicity preserved when within `max_rows`.
+        let (eager_ok, cursor_ok) = run_both(&ds_pos, q, Some(200));
+        assert_eq!(eager_ok.expect("eager 100 rows").len(), 100);
+        assert_eq!(cursor_ok.expect("cursor 100 rows").len(), 100);
+
+        // Output-row budget enforced separately when `max_rows < 100` (even though distinct
+        // literal-pair candidates == 1).
+        let (eager_err, cursor_err) = run_both(&ds_pos, q, Some(50));
+        assert!(
+            matches!(eager_err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows),
+            "eager must enforce output row limit: {eager_err:?}"
+        );
+        assert!(
+            matches!(cursor_err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows),
+            "cursor must enforce output row limit: {cursor_err:?}"
+        );
+    }
+
     /// Local microbenchmark measuring:
     /// 1) Precomputed `column.spkg` v3 `geof:metricArea` vs live unindexed Karney geodesic area
     /// 2) Dual-Tree R-Tree Join + `PreparedCache` vs naive unprepared nested probes on
@@ -1890,9 +2649,7 @@ mod tests {
             let r = (i / 40) as f64 * 0.5;
             let c = (i % 40) as f64 * 0.5;
             let wkt = grid_cell_wkt(c, r, c + 0.4, r + 0.4, 16); // 65 vertices each
-            ttl.push_str(&format!(
-                "ex:p{i} geo:asWKT \"{wkt}\"^^geo:wktLiteral .\n"
-            ));
+            ttl.push_str(&format!("ex:p{i} geo:asWKT \"{wkt}\"^^geo:wktLiteral .\n"));
         }
         let plain = Store::in_memory(StoreOptions::default());
         plain
@@ -1957,8 +2714,7 @@ mod tests {
 
         // Baseline: single packed tree + unprepared `relate::relation` (what `PREPARE_ABOVE=8`
         // did on planar county graphs where degree <= 8).
-        let tree_naive =
-            PackedTree::pack(polys.iter().map(|it| round_out(it.bbox84))).unwrap();
+        let tree_naive = PackedTree::pack(polys.iter().map(|it| round_out(it.bbox84))).unwrap();
         let t2 = Instant::now();
         let mut naive_pairs = Vec::new();
         let mut naive_nodes = 0u64;

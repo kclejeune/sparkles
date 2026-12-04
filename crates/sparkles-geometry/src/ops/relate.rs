@@ -26,7 +26,10 @@ use std::sync::{Arc, OnceLock};
 
 /// Pre-parsed static DE-9IM matrices for fast-path cell/interior hits (zero heap
 /// allocation per test).
-fn cached_matrix(cell: &'static OnceLock<IntersectionMatrix>, s: &'static str) -> IntersectionMatrix {
+fn cached_matrix(
+    cell: &'static OnceLock<IntersectionMatrix>,
+    s: &'static str,
+) -> IntersectionMatrix {
     cell.get_or_init(|| s.parse().expect("valid static DE-9IM matrix"))
         .clone()
 }
@@ -144,12 +147,42 @@ impl Prepared {
         }
     }
 
+    /// Conservative pre-build estimate of [`Prepared::mem_size`] for memory admission
+    /// before constructing a [`Prepared`].
+    pub fn estimate_mem_size(g: &Geom) -> usize {
+        if g.empty {
+            return std::mem::size_of::<Prepared>();
+        }
+        let geom_bytes = 16usize
+            .saturating_mul(g.vertices as usize)
+            .saturating_add(160);
+        let prep_bytes = geom_bytes.saturating_mul(4).saturating_add(256);
+        let approx_est = if g.approx.is_none()
+            && g.vertices >= super::cells::MIN_VERTICES
+            && matches!(g.g, Geometry::Polygon(_) | Geometry::MultiPolygon(_))
+        {
+            // CellGrid::build picks side up to 256×256 bytes plus outer/interior rects.
+            let side = ((g.vertices as usize).saturating_mul(4))
+                .isqrt()
+                .clamp(8, 256);
+            side.saturating_mul(side).saturating_add(2048)
+        } else {
+            0
+        };
+        std::mem::size_of::<Prepared>()
+            .saturating_add(prep_bytes)
+            .saturating_add(approx_est)
+    }
+
     /// Estimated heap bytes retained by this prepared acceleration structure (excluding
     /// the shared [`GeomRef`] already held by the caller or index column).
     pub fn mem_size(&self) -> usize {
         let prep_bytes = if self.prep.is_some() {
-            // `PreparedGeometry` clones the geometry and builds a segment/ring R-tree.
-            self.g.mem_size().saturating_mul(4).saturating_add(256)
+            // `PreparedGeometry` clones `g.g` (not `g.approx`) and builds a segment/ring R-tree.
+            let geom_bytes = 16usize
+                .saturating_mul(self.g.vertices as usize)
+                .saturating_add(160);
+            geom_bytes.saturating_mul(4).saturating_add(256)
         } else {
             0
         };
@@ -302,7 +335,10 @@ impl Prepared {
             self.matrix_by_cells(&other.facts, other.approx.as_deref()),
         ) {
             (false, Some(im)) => Ok((matches(&im, pattern)?, true)),
-            _ => Ok((matches(&self.matrix_prepared(other, "relate")?, pattern)?, false)),
+            _ => Ok((
+                matches(&self.matrix_prepared(other, "relate")?, pattern)?,
+                false,
+            )),
         }
     }
 }

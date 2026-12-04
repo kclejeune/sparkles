@@ -108,12 +108,14 @@ pub fn perimeter_m(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
         _ => {}
     }
     let polys = areal_union(&g.g)?;
-    let mut total: f64 = polys
+    let mut total = 0.0;
+    for r in polys
         .0
         .iter()
         .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
-        .map(|r| line_length(r, metric))
-        .sum();
+    {
+        total += line_length(r, metric);
+    }
     if metric == Metric::Planar {
         let u = g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
         total *= u;
@@ -122,11 +124,14 @@ pub fn perimeter_m(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
 }
 
 /// Compute area, length, and perimeter in SI units in a single pass, avoiding duplicate
-/// `unary_union` and Karney geodesic passes (for index build and column precomputation).
+/// `unary_union` passes while preserving the exact summation and scaling order of
+/// [`area_m2`], [`length_m`], and [`perimeter_m`] so stored metrics are bit-identical
+/// to live computation.
 pub fn compute_metrics(g: &Geom, m: DistanceModel) -> Result<Metrics, OpError> {
     let metric = metric(g, m, "metrics")?;
     let planar = metric == Metric::Planar;
     let dim = g.dim();
+    let g = wgs84_if_needed(g, "metrics")?;
     if g.empty {
         return Ok(Metrics {
             area_m2: 0.0,
@@ -136,12 +141,6 @@ pub fn compute_metrics(g: &Geom, m: DistanceModel) -> Result<Metrics, OpError> {
             planar,
         });
     }
-    let g = wgs84_if_needed(g, "metrics")?;
-    let scale = if planar {
-        g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0)
-    } else {
-        1.0
-    };
     match &g.g {
         Geometry::Point(_) | Geometry::MultiPoint(_) => Ok(Metrics {
             area_m2: 0.0,
@@ -153,16 +152,21 @@ pub fn compute_metrics(g: &Geom, m: DistanceModel) -> Result<Metrics, OpError> {
         Geometry::Line(_) | Geometry::LineString(_) | Geometry::MultiLineString(_) => {
             let mut total = 0.0;
             lines(&g.g, &mut |l| total += line_length(l, metric));
+            if metric == Metric::Planar {
+                let u = g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
+                total *= u;
+            }
             Ok(Metrics {
                 area_m2: 0.0,
-                length_m: total * scale,
+                length_m: total,
                 perimeter_m: 0.0,
                 dim,
                 planar,
             })
         }
         Geometry::Polygon(p) => {
-            let (perim, area) = polygon_perimeter_and_area(p, scale, metric);
+            let area = polygon_area(p, &g, metric);
+            let perim = polygon_perimeter(p, &g, metric);
             Ok(Metrics {
                 area_m2: area,
                 length_m: perim,
@@ -173,20 +177,38 @@ pub fn compute_metrics(g: &Geom, m: DistanceModel) -> Result<Metrics, OpError> {
         }
         _ => {
             let polys = areal_union(&g.g)?;
-            let mut area = 0.0;
+            let area = match metric {
+                Metric::Planar => {
+                    let u = g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
+                    polys.unsigned_area() * u * u
+                }
+                Metric::Geodesic => rings_area(&polys, geodesic_ring_area),
+                Metric::Sphere => rings_area(&polys, sphere_ring_area),
+            };
             let mut perimeter = 0.0;
-            for p in &polys.0 {
-                let (pp, pa) = polygon_perimeter_and_area(p, scale, metric);
-                perimeter += pp;
-                area += pa;
+            for r in polys
+                .0
+                .iter()
+                .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
+            {
+                perimeter += line_length(r, metric);
+            }
+            if metric == Metric::Planar {
+                let u = g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
+                perimeter *= u;
             }
             let length = match &g.g {
-                // Single-polygon MultiPolygon without overlaps has identical length and perimeter.
+                // Single-polygon MultiPolygon without overlaps has identical rings and
+                // summation order to `lines(&g.g)`.
                 Geometry::MultiPolygon(mp) if mp.0.len() <= 1 => perimeter,
                 _ => {
                     let mut total = 0.0;
                     lines(&g.g, &mut |l| total += line_length(l, metric));
-                    total * scale
+                    if metric == Metric::Planar {
+                        let u = g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
+                        total *= u;
+                    }
+                    total
                 }
             };
             Ok(Metrics {
@@ -207,58 +229,32 @@ fn polygon_area(p: &Polygon<f64>, g: &Geom, metric: Metric) -> f64 {
             p.unsigned_area() * u * u
         }
         Metric::Geodesic => {
-            let holes: f64 = p.interiors().iter().map(geodesic_ring_area).sum();
+            let holes = p
+                .interiors()
+                .iter()
+                .fold(0.0, |acc, r| acc + geodesic_ring_area(r));
             (geodesic_ring_area(p.exterior()) - holes).max(0.0)
         }
         Metric::Sphere => {
-            let holes: f64 = p.interiors().iter().map(sphere_ring_area).sum();
+            let holes = p
+                .interiors()
+                .iter()
+                .fold(0.0, |acc, r| acc + sphere_ring_area(r));
             (sphere_ring_area(p.exterior()) - holes).max(0.0)
         }
     }
 }
 
 fn polygon_perimeter(p: &Polygon<f64>, g: &Geom, metric: Metric) -> f64 {
-    let mut total: f64 = std::iter::once(p.exterior())
-        .chain(p.interiors())
-        .map(|r| line_length(r, metric))
-        .sum();
+    let mut total = 0.0;
+    for r in std::iter::once(p.exterior()).chain(p.interiors()) {
+        total += line_length(r, metric);
+    }
     if metric == Metric::Planar {
         let u = g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
         total *= u;
     }
     total
-}
-
-fn polygon_perimeter_and_area(p: &Polygon<f64>, scale: f64, metric: Metric) -> (f64, f64) {
-    match metric {
-        Metric::Planar => {
-            let perim: f64 = std::iter::once(p.exterior())
-                .chain(p.interiors())
-                .map(|r| line_length(r, Metric::Planar))
-                .sum();
-            (perim * scale, p.unsigned_area() * scale * scale)
-        }
-        Metric::Geodesic => {
-            let (mut perim, ext_area) = geodesic_ring_perimeter_area(p.exterior());
-            let mut holes = 0.0;
-            for r in p.interiors() {
-                let (rp, ra) = geodesic_ring_perimeter_area(r);
-                perim += rp;
-                holes += ra;
-            }
-            (perim, (ext_area - holes).max(0.0))
-        }
-        Metric::Sphere => {
-            let mut perim = line_length(p.exterior(), Metric::Sphere);
-            let ext_area = sphere_ring_area(p.exterior());
-            let mut holes = 0.0;
-            for r in p.interiors() {
-                perim += line_length(r, Metric::Sphere);
-                holes += sphere_ring_area(r);
-            }
-            (perim, (ext_area - holes).max(0.0))
-        }
-    }
 }
 
 /// [`area_m2`] in an area unit.
@@ -370,7 +366,11 @@ fn lines(g: &Geometry<f64>, f: &mut impl FnMut(&LineString<f64>)) {
 }
 
 fn line_length(l: &LineString<f64>, m: Metric) -> f64 {
-    l.0.windows(2).map(|w| segment(w[0], w[1], m)).sum()
+    let mut sum = 0.0;
+    for w in l.0.windows(2) {
+        sum += segment(w[0], w[1], m);
+    }
+    sum
 }
 
 fn segment(p: Coord<f64>, q: Coord<f64>, m: Metric) -> f64 {
@@ -384,22 +384,19 @@ fn segment(p: Coord<f64>, q: Coord<f64>, m: Metric) -> f64 {
 /// The area of polygons from the areas of their rings (each ring taken as the smaller
 /// region it bounds, whatever its orientation), holes subtracted.
 fn rings_area(polys: &MultiPolygon<f64>, ring: fn(&LineString<f64>) -> f64) -> f64 {
-    polys
-        .0
-        .iter()
-        .map(|p| {
-            let holes: f64 = p.interiors().iter().map(ring).sum();
-            (ring(p.exterior()) - holes).max(0.0)
-        })
-        .sum()
+    let mut total = 0.0;
+    for p in &polys.0 {
+        let holes = p.interiors().iter().fold(0.0, |acc, r| acc + ring(r));
+        total += (ring(p.exterior()) - holes).max(0.0);
+    }
+    total
 }
 
-/// Perimeter and unsigned area of a ring on the WGS 84 ellipsoid (Karney) in a single
-/// zero-allocation pass, oriented counter-clockwise first (a clockwise ring would bound
-/// the rest of the Earth).
-fn geodesic_ring_perimeter_area(r: &LineString<f64>) -> (f64, f64) {
+/// Area of a ring on the WGS 84 ellipsoid (Karney) in a single zero-allocation pass,
+/// oriented counter-clockwise first (a clockwise ring would bound the rest of the Earth).
+fn geodesic_ring_area(r: &LineString<f64>) -> f64 {
     if r.0.len() < 2 {
-        return (0.0, 0.0);
+        return 0.0;
     }
     let twice: f64 =
         r.0.windows(2)
@@ -415,14 +412,7 @@ fn geodesic_ring_perimeter_area(r: &LineString<f64>) -> (f64, f64) {
             pa.add_point(c.y, c.x);
         }
     }
-    let (perimeter, area, _) = pa.compute(false);
-    (perimeter, area)
-}
-
-/// Area of a ring on the WGS 84 ellipsoid (Karney), oriented counter-clockwise first
-/// (a clockwise ring would bound the rest of the Earth).
-fn geodesic_ring_area(r: &LineString<f64>) -> f64 {
-    geodesic_ring_perimeter_area(r).1
+    pa.compute(false).1
 }
 
 /// Unsigned area of a ring on the sphere of the mean Earth radius (the edges taken as
@@ -528,7 +518,7 @@ mod tests {
 
     #[test]
     fn compute_metrics_matches_individual_functions() {
-        let cases = [
+        let mut cases: Vec<&str> = vec![
             "POINT(0 0)",
             "MULTIPOINT((0 0), (1 1))",
             "LINESTRING(0 0, 1 0, 1 1)",
@@ -536,12 +526,27 @@ mod tests {
             SQUARE,
             "POLYGON((0 0, 0 2, 2 2, 2 0, 0 0))",
             "POLYGON((0 0, 2 0, 2 2, 0 2, 0 0),(0.2 0.2, 1 0.2, 1 1, 0.2 1, 0.2 0.2))",
+            "MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)))",
+            "MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)),((2 0, 3 0, 3 1, 2 1, 2 0)))",
             "MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)),((0.5 0, 1.5 0, 1.5 1, 0.5 1, 0.5 0)))",
             "GEOMETRYCOLLECTION(POINT(5 5), LINESTRING(0 0, 1 0), POLYGON((0 0, 1 0, 1 1, 0 1, 0 0)))",
             "POLYGON EMPTY",
+            "POINT EMPTY",
+            "GEOMETRYCOLLECTION EMPTY",
             "<http://www.opengis.net/def/crs/EPSG/0/3857> POLYGON((0 0, 100 0, 100 200, 0 200, 0 0))",
+            "<http://www.opengis.net/def/crs/EPSG/0/3857> MULTIPOLYGON(((0 0, 3 0, 3 7, 0 7, 0 0)),((10 0, 14 0, 14 9, 10 9, 10 0)))",
             "<http://www.opengis.net/def/crs/EPSG/0/4326> POLYGON((0 0, 0 1, 1 1, 1 0, 0 0))",
         ];
+        #[cfg(feature = "epsg")]
+        {
+            // US survey feet projected CRS (linear_unit_m != 1.0) tests exact scaling order.
+            cases.push(
+                "<http://www.opengis.net/def/crs/EPSG/0/2263> POLYGON((980000 190000, 981000 190000, 981000 191500, 980000 191500, 980000 190000))",
+            );
+            cases.push(
+                "<http://www.opengis.net/def/crs/EPSG/0/2263> MULTIPOLYGON(((980000 190000, 981000 190000, 981000 191500, 980000 191500, 980000 190000)),((985000 195000, 986300 195000, 986300 196700, 985000 196700, 985000 195000)))",
+            );
+        }
         for wkt in cases {
             let geom = g(wkt);
             for model in [DistanceModel::Geodesic, DistanceModel::Haversine] {
@@ -550,17 +555,21 @@ mod tests {
                 let l = length_m(&geom, model).unwrap();
                 let p = perimeter_m(&geom, model).unwrap();
                 assert_eq!(m.dim, geom.dim(), "{wkt}");
-                let rel_ok = |x: f64, y: f64| {
-                    if y == 0.0 {
-                        x == 0.0
-                    } else {
-                        (x - y).abs() / y.abs() < 1e-9
-                    }
-                };
-                assert!(rel_ok(m.area_m2, a), "{wkt} {model:?} area: {} vs {a}", m.area_m2);
-                assert!(rel_ok(m.length_m, l), "{wkt} {model:?} len: {} vs {l}", m.length_m);
-                assert!(
-                    rel_ok(m.perimeter_m, p),
+                assert_eq!(
+                    m.area_m2.to_bits(),
+                    a.to_bits(),
+                    "{wkt} {model:?} area: {} vs {a}",
+                    m.area_m2
+                );
+                assert_eq!(
+                    m.length_m.to_bits(),
+                    l.to_bits(),
+                    "{wkt} {model:?} len: {} vs {l}",
+                    m.length_m
+                );
+                assert_eq!(
+                    m.perimeter_m.to_bits(),
+                    p.to_bits(),
                     "{wkt} {model:?} perim: {} vs {p}",
                     m.perimeter_m
                 );

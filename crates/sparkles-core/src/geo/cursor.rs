@@ -1827,9 +1827,9 @@ impl SpatialRelateReader {
             if u64::from(entry.vertices()) > self.op_vertices || !val.is_finite() {
                 return Ok(None);
             }
-            return Ok(Some(ctx.intern_value(
-                &crate::sparql::value::Value::Double(val.into()),
-            )));
+            return Ok(Some(
+                ctx.intern_value(&crate::sparql::value::Value::Double(val.into())),
+            ));
         }
         let Some(geom) = self.geom_charged(ctx, lit, extra)? else {
             return Ok(None);
@@ -4005,24 +4005,41 @@ struct ProbeSink<'a, 'c> {
     other_bytes: u64,
 }
 
+/// Resize required cursor memory `charge` to `target`, releasing optional pull-local
+/// `PreparedCache` memory before refusing required cursor state growth.
+fn resize_or_release_prep(
+    charge: &mut OwnedCharge,
+    prep_cache: &mut PreparedCache,
+    prep_charge: &mut Option<Charge<'_>>,
+    prep_charged: &mut u64,
+    target: u64,
+) -> Result<()> {
+    match charge.resize(target) {
+        Ok(()) => Ok(()),
+        Err(_) if *prep_charged > 0 || prep_charge.is_some() => {
+            prep_cache.clear();
+            *prep_charge = None;
+            *prep_charged = 0;
+            charge.resize(target)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 impl ProbeSink<'_, '_> {
     fn pending_out_bytes(&self) -> u64 {
         self.pending_out.capacity() as u64
             * (size_of::<Vec<Id>>() + self.vars_len * size_of::<Id>()) as u64
     }
 
-    fn release_prep_cache(&mut self) {
-        self.prep_cache.clear();
-        *self.prep_charge = None;
-        *self.prep_charged = 0;
-    }
-
     fn resize_charge(&mut self, bytes: u64) -> Result<()> {
-        if self.charge.resize(bytes).is_err() {
-            self.release_prep_cache();
-            self.charge.resize(bytes)?;
-        }
-        Ok(())
+        resize_or_release_prep(
+            self.charge,
+            self.prep_cache,
+            self.prep_charge,
+            self.prep_charged,
+            bytes,
+        )
     }
 
     fn holds_pair(&mut self, id_a: Id, a: &GeomRef, id_b: Id, b: &GeomRef) -> (bool, bool) {
@@ -4155,6 +4172,7 @@ impl SpatialJoinEngine {
             let (lrows, rrows) = (l.rows(ctx), r.rows(ctx));
             if lrows.min(rrows).saturating_mul(32) > lrows.max(rrows) {
                 let map = OutputMap::new(vars, &l.vars, &r.vars);
+                charge.resize(DualTreeCursor::initial_bytes())?;
                 let tr = tree.tree();
                 let dual = DualTreeCursor::open(&tr, &tr);
                 charge.resize(dual.retained_bytes())?;
@@ -4410,9 +4428,10 @@ impl SpatialJoinEngine {
             } => dual
                 .retained_bytes()
                 .saturating_add(pending_pairs.capacity() as u64 * size_of::<(u32, u32)>() as u64)
-                .saturating_add(
-                    table_bytes(lit_pair_memo.capacity(), size_of::<((u64, u64), bool)>()) as u64,
-                ),
+                .saturating_add(table_bytes(
+                    lit_pair_memo.capacity(),
+                    size_of::<((u64, u64), bool)>(),
+                ) as u64),
             JoinMode::IndexIndexProbe {
                 outer_iter,
                 wave,
@@ -4479,8 +4498,20 @@ impl SpatialJoinEngine {
         pending.saturating_add(mode_bytes)
     }
 
-    fn update_charge(&mut self) -> Result<()> {
-        self.charge.resize(self.retained_bytes())
+    fn update_charge_releasing_prep(
+        &mut self,
+        prep_cache: &mut PreparedCache,
+        prep_charge: &mut Option<Charge<'_>>,
+        prep_charged: &mut u64,
+    ) -> Result<()> {
+        let target = self.retained_bytes();
+        resize_or_release_prep(
+            &mut self.charge,
+            prep_cache,
+            prep_charge,
+            prep_charged,
+            target,
+        )
     }
 
     /// If this is a two-child join whose build side produced zero geometries, returns
@@ -4761,27 +4792,63 @@ impl SpatialJoinEngine {
                     build.tree.as_ref(),
                 )
             {
-                let mut buf = Vec::with_capacity(256);
-                let done = dual.next_pairs(&tp.tree(), &tb.tree(), &mut buf, 256, &mut sink.st.nodes);
+                let cur_p = state.pending_pairs.capacity() as u64 * size_of::<(u32, u32)>() as u64;
+                let base_no_dual = sink
+                    .other_bytes
+                    .saturating_add(sink.pending_out_bytes())
+                    .saturating_add(state.probe_side.retained_bytes())
+                    .saturating_add(cur_p);
+                let mut buf = Vec::new();
+                let done = {
+                    let tp_tree = tp.tree();
+                    let tb_tree = tb.tree();
+                    let ctx = sink.ctx;
+                    let nodes = &mut sink.st.nodes;
+                    let charge = &mut *sink.charge;
+                    let prep_cache = &mut *sink.prep_cache;
+                    let prep_charge = &mut *sink.prep_charge;
+                    let prep_charged = &mut *sink.prep_charged;
+                    dual.next_pairs_checked(
+                        (&tp_tree, &tb_tree),
+                        &mut buf,
+                        256,
+                        nodes,
+                        &mut |stack_b, buf_b| {
+                            resize_or_release_prep(
+                                charge,
+                                prep_cache,
+                                prep_charge,
+                                prep_charged,
+                                base_no_dual.saturating_add(stack_b).saturating_add(buf_b),
+                            )
+                        },
+                        &mut || ctx.check(),
+                    )?
+                };
                 if done {
                     state.dual = None;
                 }
                 if !buf.is_empty() {
+                    let buf_b = buf.capacity() as u64 * size_of::<(u32, u32)>() as u64;
                     let next_cap_p = next_cap(
                         state.pending_pairs.len(),
                         state.pending_pairs.capacity(),
                         buf.len(),
                     ) as u64
                         * size_of::<(u32, u32)>() as u64;
-                    let cur_p =
-                        state.pending_pairs.capacity() as u64 * size_of::<(u32, u32)>() as u64;
                     let projected = sink
                         .other_bytes
                         .saturating_add(sink.pending_out_bytes())
                         .saturating_add(state.retained_bytes().saturating_sub(cur_p))
+                        .saturating_add(buf_b)
                         .saturating_add(next_cap_p);
                     sink.resize_charge(projected)?;
                     state.pending_pairs.extend(buf);
+                    let settled = sink
+                        .other_bytes
+                        .saturating_add(sink.pending_out_bytes())
+                        .saturating_add(state.retained_bytes());
+                    sink.resize_charge(settled)?;
                 }
             }
             // 3. Refine placed candidate pairs from the dual-tree traversal.
@@ -5071,22 +5138,22 @@ impl SpatialJoinEngine {
             self.flush_pending(ctx, out, cap)?;
             if out.len() >= cap {
                 self.st.matched += out.len() as u64;
-                if self.update_charge().is_err() {
-                    prep_cache.clear();
-                    drop(prep_charge.take());
-                    self.update_charge()?;
-                }
+                self.update_charge_releasing_prep(
+                    &mut prep_cache,
+                    &mut prep_charge,
+                    &mut prep_charged,
+                )?;
                 return Ok(false);
             }
             let pending_bytes = self.pending_bytes();
             match &mut self.mode {
                 JoinMode::Done => {
                     self.st.matched += out.len() as u64;
-                    if self.update_charge().is_err() {
-                        prep_cache.clear();
-                        drop(prep_charge.take());
-                        self.update_charge()?;
-                    }
+                    self.update_charge_releasing_prep(
+                        &mut prep_cache,
+                        &mut prep_charge,
+                        &mut prep_charged,
+                    )?;
                     return Ok(self.pending_out.is_empty());
                 }
                 JoinMode::IndexIndexDualTree {
@@ -5097,7 +5164,8 @@ impl SpatialJoinEngine {
                     pending_pairs,
                     lit_pair_memo,
                 } => {
-                    let Some((_, base)) = search::indexed(&ctx.snap, &[left_ix.pred, right_ix.pred])
+                    let Some((_, base)) =
+                        search::indexed(&ctx.snap, &[left_ix.pred, right_ix.pred])
                     else {
                         self.mode = JoinMode::Done;
                         continue;
@@ -5117,14 +5185,23 @@ impl SpatialJoinEngine {
                     let mut lrow = vec![Id::UNDEF; left_ix.cols.len()];
                     let mut rrow = vec![Id::UNDEF; right_ix.cols.len()];
                     let mut out_row = vec![Id::UNDEF; vars_len];
-                    let fill_row = |ix: &OwnedIndexSide, row: &super::index::Row, dst: &mut [Id]| {
-                        for (slot, c) in dst.iter_mut().zip(&ix.cols) {
-                            *slot = match c {
-                                0 => Id(row.s),
-                                1 => Id(row.o),
-                                _ => Id(row.g),
-                            };
-                        }
+                    let fill_row =
+                        |ix: &OwnedIndexSide, row: &super::index::Row, dst: &mut [Id]| {
+                            for (slot, c) in dst.iter_mut().zip(&ix.cols) {
+                                *slot = match c {
+                                    0 => Id(row.s),
+                                    1 => Id(row.o),
+                                    _ => Id(row.g),
+                                };
+                            }
+                        };
+                    let row_slot_bytes = (size_of::<Vec<Id>>() + vars_len * size_of::<Id>()) as u64;
+                    let out_bytes = |o: &VecDeque<Vec<Id>>| o.capacity() as u64 * row_slot_bytes;
+                    let pairs_bytes = |p: &VecDeque<(u32, u32)>| {
+                        p.capacity() as u64 * size_of::<(u32, u32)>() as u64
+                    };
+                    let memo_bytes = |m: &FxHashMap<(u64, u64), bool>| {
+                        table_bytes(m.capacity(), size_of::<((u64, u64), bool)>()) as u64
                     };
                     let mut ticks = 0usize;
                     while self.pending_out.len() < cap {
@@ -5134,9 +5211,59 @@ impl SpatialJoinEngine {
                                 break;
                             }
                             let tr = tree.tree();
-                            let mut buf = Vec::with_capacity(256);
-                            dual.next_pairs(&tr, &tr, &mut buf, 256, &mut self.st.nodes);
-                            pending_pairs.extend(buf);
+                            let fixed = out_bytes(&self.pending_out)
+                                .saturating_add(pairs_bytes(pending_pairs))
+                                .saturating_add(memo_bytes(lit_pair_memo));
+                            let mut buf = Vec::new();
+                            dual.next_pairs_checked(
+                                (&tr, &tr),
+                                &mut buf,
+                                256,
+                                &mut self.st.nodes,
+                                &mut |stack_b, buf_b| {
+                                    resize_or_release_prep(
+                                        &mut self.charge,
+                                        &mut prep_cache,
+                                        &mut prep_charge,
+                                        &mut prep_charged,
+                                        fixed.saturating_add(stack_b).saturating_add(buf_b),
+                                    )
+                                },
+                                &mut || ctx.check(),
+                            )?;
+                            if !buf.is_empty() {
+                                let buf_b = buf.capacity() as u64 * size_of::<(u32, u32)>() as u64;
+                                let next_p = next_cap(
+                                    pending_pairs.len(),
+                                    pending_pairs.capacity(),
+                                    buf.len(),
+                                ) as u64
+                                    * size_of::<(u32, u32)>() as u64;
+                                let projected = out_bytes(&self.pending_out)
+                                    .saturating_add(dual.retained_bytes())
+                                    .saturating_add(memo_bytes(lit_pair_memo))
+                                    .saturating_add(buf_b)
+                                    .saturating_add(next_p);
+                                resize_or_release_prep(
+                                    &mut self.charge,
+                                    &mut prep_cache,
+                                    &mut prep_charge,
+                                    &mut prep_charged,
+                                    projected,
+                                )?;
+                                pending_pairs.extend(buf);
+                                let settled = out_bytes(&self.pending_out)
+                                    .saturating_add(dual.retained_bytes())
+                                    .saturating_add(pairs_bytes(pending_pairs))
+                                    .saturating_add(memo_bytes(lit_pair_memo));
+                                resize_or_release_prep(
+                                    &mut self.charge,
+                                    &mut prep_cache,
+                                    &mut prep_charge,
+                                    &mut prep_charged,
+                                    settled,
+                                )?;
+                            }
                             if pending_pairs.is_empty() && dual.is_done() {
                                 self.mode = JoinMode::Done;
                                 break;
@@ -5157,17 +5284,17 @@ impl SpatialJoinEngine {
                         if !row_ok(right_ix, rb) {
                             continue;
                         }
-                        self.st.candidates += 1;
-                        if self.st.candidates > ctx.max_rows as u64 {
-                            return Err(Error::BudgetExceeded(Budget {
-                                kind: BudgetKind::Rows,
-                                limit: ctx.max_rows as u64,
-                                requested: self.st.candidates,
-                            }));
-                        }
                         let ok = if let Some(&cached) = lit_pair_memo.get(&(ra.o, rb.o)) {
                             cached
                         } else {
+                            self.st.candidates += 1;
+                            if self.st.candidates > ctx.max_rows as u64 {
+                                return Err(Error::BudgetExceeded(Budget {
+                                    kind: BudgetKind::Rows,
+                                    limit: ctx.max_rows as u64,
+                                    requested: self.st.candidates,
+                                }));
+                            }
                             self.st.refined += 1;
                             if self.st.refined.is_multiple_of(CHECK_EVERY as u64) {
                                 ctx.check()?;
@@ -5177,9 +5304,10 @@ impl SpatialJoinEngine {
                             else {
                                 continue;
                             };
-                            let (Ok(ga), Ok(gb)) =
-                                (noted(ctx, ea.geom(&ctx.snap)), noted(ctx, eb.geom(&ctx.snap)))
-                            else {
+                            let (Ok(ga), Ok(gb)) = (
+                                noted(ctx, ea.geom(&ctx.snap)),
+                                noted(ctx, eb.geom(&ctx.snap)),
+                            ) else {
                                 continue;
                             };
                             let (ok, skipped) = if let Some(pc) = prep_charge.as_ref() {
@@ -5195,19 +5323,72 @@ impl SpatialJoinEngine {
                             };
                             self.st.approx_skipped += u64::from(skipped);
                             if lit_pair_memo.len() < 16_384 {
-                                lit_pair_memo.insert((ra.o, rb.o), ok);
+                                let add = hash_growth::<((u64, u64), bool)>(
+                                    lit_pair_memo.capacity(),
+                                    lit_pair_memo.len(),
+                                );
+                                let admitted = if add != 0 {
+                                    let projected = out_bytes(&self.pending_out)
+                                        .saturating_add(dual.retained_bytes())
+                                        .saturating_add(pairs_bytes(pending_pairs))
+                                        .saturating_add(memo_bytes(lit_pair_memo))
+                                        .saturating_add(add);
+                                    self.charge.resize(projected).is_ok()
+                                } else {
+                                    true
+                                };
+                                if admitted {
+                                    lit_pair_memo.insert((ra.o, rb.o), ok);
+                                    if add != 0 {
+                                        let settled = out_bytes(&self.pending_out)
+                                            .saturating_add(dual.retained_bytes())
+                                            .saturating_add(pairs_bytes(pending_pairs))
+                                            .saturating_add(memo_bytes(lit_pair_memo));
+                                        let _ = self.charge.resize(settled);
+                                    }
+                                }
                             }
                             ok
                         };
                         if ok {
                             self.npairs += 1;
+                            if self.npairs > ctx.max_rows as u64 {
+                                return Err(Error::BudgetExceeded(Budget {
+                                    kind: BudgetKind::Rows,
+                                    limit: ctx.max_rows as u64,
+                                    requested: self.npairs,
+                                }));
+                            }
                             fill_row(left_ix, ra, &mut lrow);
                             fill_row(right_ix, rb, &mut rrow);
                             map.write_row(&lrow, &rrow, &mut out_row);
+                            if self.pending_out.len() == self.pending_out.capacity() {
+                                let next_out = next_cap(
+                                    self.pending_out.len(),
+                                    self.pending_out.capacity(),
+                                    1,
+                                ) as u64
+                                    * row_slot_bytes;
+                                let projected = next_out
+                                    .saturating_add(dual.retained_bytes())
+                                    .saturating_add(pairs_bytes(pending_pairs))
+                                    .saturating_add(memo_bytes(lit_pair_memo));
+                                resize_or_release_prep(
+                                    &mut self.charge,
+                                    &mut prep_cache,
+                                    &mut prep_charge,
+                                    &mut prep_charged,
+                                    projected,
+                                )?;
+                            }
                             self.pending_out.push_back(out_row.clone());
                         }
                     }
-                    self.update_charge()?;
+                    self.update_charge_releasing_prep(
+                        &mut prep_cache,
+                        &mut prep_charge,
+                        &mut prep_charged,
+                    )?;
                     continue;
                 }
                 JoinMode::IndexIndexProbe {
@@ -5250,7 +5431,11 @@ impl SpatialJoinEngine {
                         if done {
                             *active = None;
                         }
-                        self.update_charge()?;
+                        self.update_charge_releasing_prep(
+                            &mut prep_cache,
+                            &mut prep_charge,
+                            &mut prep_charged,
+                        )?;
                         continue;
                     }
                     if let Some(w) = wave.as_ref() {
@@ -5274,7 +5459,15 @@ impl SpatialJoinEngine {
                                 ws,
                                 inner_ix.graph.clone(),
                                 inner_ix.scan.dedup,
-                                &mut |b| charge.resize(base_open.saturating_add(b)),
+                                &mut |b| {
+                                    resize_or_release_prep(
+                                        charge,
+                                        &mut prep_cache,
+                                        &mut prep_charge,
+                                        &mut prep_charged,
+                                        base_open.saturating_add(b),
+                                    )
+                                },
                             )?;
                             *active = Some(Box::new(ActiveProbe {
                                 item_idx: idx,
@@ -5287,7 +5480,11 @@ impl SpatialJoinEngine {
                             break;
                         }
                         if opened {
-                            self.update_charge()?;
+                            self.update_charge_releasing_prep(
+                                &mut prep_cache,
+                                &mut prep_charge,
+                                &mut prep_charged,
+                            )?;
                             continue;
                         }
                         *wave = None;
@@ -5300,7 +5497,13 @@ impl SpatialJoinEngine {
                     let mut buf = Vec::new();
                     let charge = &mut self.charge;
                     let ended = iter.next_hits(ctx, &mut buf, 256, &mut |b| {
-                        charge.resize(pending_bytes.saturating_add(b))
+                        resize_or_release_prep(
+                            charge,
+                            &mut prep_cache,
+                            &mut prep_charge,
+                            &mut prep_charged,
+                            pending_bytes.saturating_add(b),
+                        )
                     })?;
                     if ended {
                         self.st.nodes += iter.st.nodes;
@@ -5317,7 +5520,13 @@ impl SpatialJoinEngine {
                         for h in &buf {
                             if outer_ix.subj.is_none_or(|s| s == h.s) {
                                 w.add_hit_charged(ctx, outer_ix, h, &mut |b| {
-                                    charge.resize(outer_bytes.saturating_add(b))
+                                    resize_or_release_prep(
+                                        charge,
+                                        &mut prep_cache,
+                                        &mut prep_charge,
+                                        &mut prep_charged,
+                                        outer_bytes.saturating_add(b),
+                                    )
                                 })?;
                             }
                         }
@@ -5326,7 +5535,11 @@ impl SpatialJoinEngine {
                             *next_item = 0;
                         }
                     }
-                    self.update_charge()?;
+                    self.update_charge_releasing_prep(
+                        &mut prep_cache,
+                        &mut prep_charge,
+                        &mut prep_charged,
+                    )?;
                 }
                 JoinMode::IndexIndexBuild {
                     outer_ix,
@@ -5361,7 +5574,11 @@ impl SpatialJoinEngine {
                         if Self::step_side_probe(&mut sink, inner, probe, cap)? {
                             *active_probe = None;
                         }
-                        self.update_charge()?;
+                        self.update_charge_releasing_prep(
+                            &mut prep_cache,
+                            &mut prep_charge,
+                            &mut prep_charged,
+                        )?;
                         continue;
                     }
                     if outer_hits.is_empty() {
@@ -5374,7 +5591,13 @@ impl SpatialJoinEngine {
                         let charge = &mut self.charge;
                         let ended =
                             iter.next_hits(ctx, &mut buf, cap.clamp(64, 4096), &mut |b| {
-                                charge.resize(base_outer.saturating_add(b))
+                                resize_or_release_prep(
+                                    charge,
+                                    &mut prep_cache,
+                                    &mut prep_charge,
+                                    &mut prep_charged,
+                                    base_outer.saturating_add(b),
+                                )
                             })?;
                         if ended {
                             self.st.nodes += iter.st.nodes;
@@ -5388,7 +5611,11 @@ impl SpatialJoinEngine {
                                     * size_of::<Hit>() as u64;
                             let iter_b =
                                 outer_iter.as_deref().map_or(0, WindowIter::retained_bytes);
-                            self.charge.resize(
+                            resize_or_release_prep(
+                                &mut self.charge,
+                                &mut prep_cache,
+                                &mut prep_charge,
+                                &mut prep_charged,
                                 base_outer.saturating_add(iter_b).saturating_add(next_oh),
                             )?;
                             outer_hits.extend(buf);
@@ -5423,7 +5650,11 @@ impl SpatialJoinEngine {
                             *outer_is_left,
                         )));
                     }
-                    self.update_charge()?;
+                    self.update_charge_releasing_prep(
+                        &mut prep_cache,
+                        &mut prep_charge,
+                        &mut prep_charged,
+                    )?;
                 }
                 JoinMode::PlanIndexProbe {
                     child_idx,
@@ -5457,7 +5688,11 @@ impl SpatialJoinEngine {
                         if done {
                             *active = None;
                         }
-                        self.update_charge()?;
+                        self.update_charge_releasing_prep(
+                            &mut prep_cache,
+                            &mut prep_charge,
+                            &mut prep_charged,
+                        )?;
                         continue;
                     }
                     if let Some(b) = batch.as_ref() {
@@ -5477,7 +5712,15 @@ impl SpatialJoinEngine {
                                 ws,
                                 ix.graph.clone(),
                                 ix.scan.dedup,
-                                &mut |bytes| charge.resize(base_open.saturating_add(bytes)),
+                                &mut |bytes| {
+                                    resize_or_release_prep(
+                                        charge,
+                                        &mut prep_cache,
+                                        &mut prep_charge,
+                                        &mut prep_charged,
+                                        base_open.saturating_add(bytes),
+                                    )
+                                },
                             )?;
                             *active = Some(Box::new(ActiveProbe {
                                 item_idx: idx,
@@ -5490,7 +5733,11 @@ impl SpatialJoinEngine {
                             break;
                         }
                         if opened {
-                            self.update_charge()?;
+                            self.update_charge_releasing_prep(
+                                &mut prep_cache,
+                                &mut prep_charge,
+                                &mut prep_charged,
+                            )?;
                             continue;
                         }
                         *batch = None;
@@ -5505,7 +5752,13 @@ impl SpatialJoinEngine {
                             let mut side = JoinSideData::new(t.vars.clone());
                             let charge = &mut self.charge;
                             side.add_table_batch_charged(ctx, &t, *geom_var, &mut |b| {
-                                charge.resize(pending_bytes.saturating_add(b))
+                                resize_or_release_prep(
+                                    charge,
+                                    &mut prep_cache,
+                                    &mut prep_charge,
+                                    &mut prep_charged,
+                                    pending_bytes.saturating_add(b),
+                                )
                             })?;
                             if !side.items.is_empty() {
                                 *batch = Some(side);
@@ -5517,7 +5770,11 @@ impl SpatialJoinEngine {
                             self.mode = JoinMode::Done;
                         }
                     }
-                    self.update_charge()?;
+                    self.update_charge_releasing_prep(
+                        &mut prep_cache,
+                        &mut prep_charge,
+                        &mut prep_charged,
+                    )?;
                 }
                 JoinMode::PlanIndexBuild {
                     child_idx,
@@ -5550,7 +5807,11 @@ impl SpatialJoinEngine {
                         if Self::step_side_probe(&mut sink, inner, probe, cap)? {
                             *active_probe = None;
                         }
-                        self.update_charge()?;
+                        self.update_charge_releasing_prep(
+                            &mut prep_cache,
+                            &mut prep_charge,
+                            &mut prep_charged,
+                        )?;
                         continue;
                     }
                     if batch.is_none() {
@@ -5602,7 +5863,11 @@ impl SpatialJoinEngine {
                     if *at >= t.len() && active_probe.is_none() {
                         *batch = None;
                     }
-                    self.update_charge()?;
+                    self.update_charge_releasing_prep(
+                        &mut prep_cache,
+                        &mut prep_charge,
+                        &mut prep_charged,
+                    )?;
                 }
                 JoinMode::PlanPlan {
                     probe_child,
@@ -5639,7 +5904,11 @@ impl SpatialJoinEngine {
                         if Self::step_dual_tree_batch(&mut sink, build, db, cap)? {
                             *dual_batch = None;
                         }
-                        self.update_charge()?;
+                        self.update_charge_releasing_prep(
+                            &mut prep_cache,
+                            &mut prep_charge,
+                            &mut prep_charged,
+                        )?;
                         continue;
                     }
                     if let Some(probe) = active_probe.as_deref_mut() {
@@ -5663,7 +5932,11 @@ impl SpatialJoinEngine {
                         if Self::step_side_probe(&mut sink, build, probe, cap)? {
                             *active_probe = None;
                         }
-                        self.update_charge()?;
+                        self.update_charge_releasing_prep(
+                            &mut prep_cache,
+                            &mut prep_charge,
+                            &mut prep_charged,
+                        )?;
                         continue;
                     }
                     if batch.is_none() {
@@ -5688,43 +5961,53 @@ impl SpatialJoinEngine {
                                             &t,
                                             *probe_geom_var,
                                             &mut |b| {
-                                                let target = base_bytes.saturating_add(b);
-                                                if charge.resize(target).is_err() {
-                                                    prep_cache.clear();
-                                                    prep_charge = None;
-                                                    prep_charged = 0;
-                                                    charge.resize(target)?;
-                                                }
-                                                Ok(())
+                                                resize_or_release_prep(
+                                                    charge,
+                                                    &mut prep_cache,
+                                                    &mut prep_charge,
+                                                    &mut prep_charged,
+                                                    base_bytes.saturating_add(b),
+                                                )
                                             },
                                         )?;
                                         if probe_side.items.is_empty() {
                                             return Ok(true);
                                         }
                                         probe_side.pack_charged(&mut |b| {
-                                            let target = base_bytes.saturating_add(b);
-                                            if charge.resize(target).is_err() {
-                                                prep_cache.clear();
-                                                prep_charge = None;
-                                                prep_charged = 0;
-                                                charge.resize(target)?;
-                                            }
-                                            Ok(())
+                                            resize_or_release_prep(
+                                                charge,
+                                                &mut prep_cache,
+                                                &mut prep_charge,
+                                                &mut prep_charged,
+                                                base_bytes.saturating_add(b),
+                                            )
                                         })?;
+                                        resize_or_release_prep(
+                                            charge,
+                                            &mut prep_cache,
+                                            &mut prep_charge,
+                                            &mut prep_charged,
+                                            base_bytes
+                                                .saturating_add(probe_side.retained_bytes())
+                                                .saturating_add(DualTreeCursor::initial_bytes()),
+                                        )?;
                                         Ok(true)
                                     })();
                                     match packed {
                                         Ok(true) => {
                                             if !probe_side.items.is_empty() {
-                                                *dual_batch = Some(Box::new(
-                                                    DualTreeBatchProbe::open(
+                                                *dual_batch =
+                                                    Some(Box::new(DualTreeBatchProbe::open(
                                                         probe_side,
                                                         build,
                                                         !*build_is_left,
-                                                    ),
-                                                ));
+                                                    )));
                                             }
-                                            self.update_charge()?;
+                                            self.update_charge_releasing_prep(
+                                                &mut prep_cache,
+                                                &mut prep_charge,
+                                                &mut prep_charged,
+                                            )?;
                                             continue;
                                         }
                                         Err(Error::BudgetExceeded(b))
@@ -5733,7 +6016,11 @@ impl SpatialJoinEngine {
                                             // Tight budget: fall back to row-by-row probe cleanly.
                                             drop(probe_side);
                                             *batch = Some((t, 0));
-                                            self.update_charge()?;
+                                            self.update_charge_releasing_prep(
+                                                &mut prep_cache,
+                                                &mut prep_charge,
+                                                &mut prep_charged,
+                                            )?;
                                             continue;
                                         }
                                         Err(e) => return Err(e),
@@ -5785,7 +6072,11 @@ impl SpatialJoinEngine {
                     if *at >= t.len() && active_probe.is_none() {
                         *batch = None;
                     }
-                    self.update_charge()?;
+                    self.update_charge_releasing_prep(
+                        &mut prep_cache,
+                        &mut prep_charge,
+                        &mut prep_charged,
+                    )?;
                 }
             }
         }
@@ -6225,5 +6516,176 @@ mod tests {
         let before_drop = ctx.live_bytes();
         drop(reader);
         assert_eq!(ctx.live_bytes(), before_drop - held);
+    }
+
+    /// P1.3 + P1.4: Persisted `IndexIndexDualTree` cursor releases optional pull-local
+    /// `PreparedCache` memory before refusing required cursor state growth when memory
+    /// headroom fits required state or the cache alone, and polls cancellation mid-traversal
+    /// on overlapping non-qualifying rows.
+    #[test]
+    fn persisted_dual_tree_cursor_releases_prep_cache_and_polls_non_qualifying() {
+        use crate::io::{RdfFormat, Source};
+
+        let cell = |x0: f64, y0: f64, x1: f64, y1: f64, segs: usize| {
+            let mut pts = Vec::with_capacity(4 * segs + 1);
+            for i in 0..segs {
+                let t = i as f64 / segs as f64;
+                pts.push((x0 + (x1 - x0) * t, y0));
+            }
+            for i in 0..segs {
+                let t = i as f64 / segs as f64;
+                pts.push((x1, y0 + (y1 - y0) * t));
+            }
+            for i in 0..segs {
+                let t = i as f64 / segs as f64;
+                pts.push((x1 - (x1 - x0) * t, y1));
+            }
+            for i in 0..segs {
+                let t = i as f64 / segs as f64;
+                pts.push((x0, y1 - (y1 - y0) * t));
+            }
+            pts.push((x0, y0));
+            let ring = pts
+                .iter()
+                .map(|(x, y)| format!("{x:.5} {y:.5}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("POLYGON(({ring}))")
+        };
+
+        // Build a persisted store with 36 touching/overlapping 65-vertex county polygons.
+        let dir = tempfile::tempdir().unwrap();
+        let mut nq = String::new();
+        for r in 0..6usize {
+            for c in 0..6usize {
+                let id = r * 6 + c;
+                let wkt = cell(c as f64, r as f64, c as f64 + 1.0, r as f64 + 1.0, 16);
+                nq.push_str(&format!(
+                    "<urn:c:{id}> <{}> \"{wkt}\"^^<{}> .\n",
+                    vocab::AS_WKT,
+                    vocab::WKT_LITERAL
+                ));
+            }
+        }
+        // Also load 40 overlapping non-qualifying rows in a separate named graph.
+        for i in 0..40usize {
+            let eps = i as f64 * 1e-4;
+            let wkt = cell(eps, eps, 1.0 + eps, 1.0 + eps, 2);
+            nq.push_str(&format!(
+                "<urn:other:{i}> <{}> \"{wkt}\"^^<{}> <urn:other-graph> .\n",
+                vocab::AS_WKT,
+                vocab::WKT_LITERAL
+            ));
+        }
+        {
+            let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            ds.load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+                .unwrap();
+            ds.enable_geo(super::super::GeoConfig::default()).unwrap();
+            ds.wait_geo();
+        }
+        let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        ds.wait_geo();
+
+        let snap = ds.snapshot();
+        let pred = snap.lookup_iri(vocab::AS_WKT).unwrap();
+        let make_spec = |graph: GraphFilter| {
+            let scan = ScanSpec {
+                perm: Perm::Pso,
+                prefix: vec![pred.0],
+                cols: vec![(1, 0), (2, 1)],
+                eqs: Vec::new(),
+                graph: graph.clone(),
+                graph_col: 3,
+                dedup: false,
+                src: None,
+            };
+            SpatialJoinSpec {
+                left: JoinSide::Index {
+                    scan: scan.clone(),
+                    pred,
+                    geom_var: 1,
+                    subj_var: Some(0),
+                    graph_var: None,
+                },
+                right: JoinSide::Index {
+                    scan: ScanSpec {
+                        cols: vec![(1, 2), (2, 3)],
+                        ..scan
+                    },
+                    pred,
+                    geom_var: 3,
+                    subj_var: Some(2),
+                    graph_var: None,
+                },
+                test: JoinTest::Relation(Relation::SfTouches),
+                filter: Vec::new(),
+                key: 0,
+            }
+        };
+
+        // 1. Reference full run to count exact touching pairs and peak required bytes.
+        let spec = make_spec(GraphFilter::Default);
+        let ctx_ref = Arc::new(Ctx::new(snap.clone()));
+        let mut eng_ref =
+            SpatialJoinEngine::open_no_children(&ctx_ref, &spec, &[0, 1, 2, 3]).unwrap();
+        assert!(matches!(eng_ref.mode, JoinMode::IndexIndexDualTree { .. }));
+        let mut ref_count = 0usize;
+        let mut peak_req = 0u64;
+        loop {
+            let mut out = Table::new(vec![0, 1, 2, 3]);
+            let done = eng_ref
+                .next(&ctx_ref, &mut out, 64, &mut |_| Ok(None))
+                .unwrap();
+            ref_count += out.len();
+            peak_req = peak_req.max(eng_ref.charge.bytes());
+            if done {
+                break;
+            }
+        }
+        assert!(ref_count > 100, "expected touching pairs, got {ref_count}");
+
+        // 2. Tight budget with headroom for required cursor state (~peak_req + 8 KiB) OR
+        //    PreparedCache alone (~64 KiB+), but NOT both simultaneously.
+        //    Pulling in `next()` must release `prep_cache` when required state grows and
+        //    deliver the exact same row count without failing.
+        let mut ctx_tight = Ctx::new(snap.clone());
+        let base_live = ctx_tight.live_bytes();
+        // Give just enough room for required state (dual stack + 256-pair buf + 64-row out)
+        // plus one PreparedCache entry, forcing cache release when buffers expand.
+        ctx_tight.mem_limit = base_live + peak_req.max(16 * 1024) + 24 * 1024;
+        let ctx_tight = Arc::new(ctx_tight);
+        let mut eng_tight =
+            SpatialJoinEngine::open_no_children(&ctx_tight, &spec, &[0, 1, 2, 3]).unwrap();
+        let mut got_count = 0usize;
+        loop {
+            let mut out = Table::new(vec![0, 1, 2, 3]);
+            let done = eng_tight
+                .next(&ctx_tight, &mut out, 64, &mut |_| Ok(None))
+                .expect("tight cursor must release optional PreparedCache before refusing");
+            got_count += out.len();
+            if done {
+                break;
+            }
+        }
+        assert_eq!(got_count, ref_count);
+
+        // 3. Cancellation check on `IndexIndexDualTree` after yielding 1 row and cancelling.
+        let ctx_cancel = Arc::new(Ctx::new(snap));
+        let mut eng_cancel =
+            SpatialJoinEngine::open_no_children(&ctx_cancel, &spec, &[0, 1, 2, 3]).unwrap();
+        let mut first = Table::new(vec![0, 1, 2, 3]);
+        assert!(
+            !eng_cancel
+                .next(&ctx_cancel, &mut first, 1, &mut |_| Ok(None))
+                .unwrap()
+        );
+        assert_eq!(first.len(), 1);
+        ctx_cancel.cancel.store(true, Ordering::Relaxed);
+        let mut second = Table::new(vec![0, 1, 2, 3]);
+        let err = eng_cancel
+            .next(&ctx_cancel, &mut second, 64, &mut |_| Ok(None))
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
     }
 }

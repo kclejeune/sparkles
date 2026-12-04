@@ -160,10 +160,9 @@ pub fn call(iri: &str, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> Option<EvalRe
             |g| integer(accessors::spatial_dimension(g)),
         ),
         "is3D" => f.accessor_meta(|m| Some(boolean(m.has_z())), |g| boolean(g.layout.has_z())),
-        "isMeasured" => f.accessor_meta(
-            |m| Some(boolean(m.has_m())),
-            |g| boolean(g.layout.has_m()),
-        ),
+        "isMeasured" => {
+            f.accessor_meta(|m| Some(boolean(m.has_m())), |g| boolean(g.layout.has_m()))
+        }
         "isEmpty" => f.accessor_meta(|m| Some(boolean(m.is_empty())), |g| boolean(g.empty)),
         "geometryType" => f.accessor_meta(
             |m| Some(any_uri(format!("{SF}{}", m.declared_type()?.sf_name()))),
@@ -205,7 +204,10 @@ impl Call<'_, '_> {
         }
     }
 
-    fn column_entry(&self, i: usize) -> EvalResult<Option<std::sync::Arc<super::column::ColumnEntry>>> {
+    fn column_entry(
+        &self,
+        i: usize,
+    ) -> EvalResult<Option<std::sync::Arc<super::column::ColumnEntry>>> {
         let Some(id) = self.arg_id(i) else {
             return Ok(None);
         };

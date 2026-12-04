@@ -124,9 +124,28 @@ fn sweep_child_pairs<E>(
     Ok(())
 }
 
+/// Maximum dual-tree internal node expansions between cooperative cancellation polls.
+const DUAL_POLL_STEPS: u64 = 64;
+
+#[inline]
+fn next_vec_cap(len: usize, cap: usize) -> usize {
+    if len < cap {
+        cap
+    } else if cap == 0 {
+        4
+    } else {
+        cap.saturating_mul(2)
+    }
+}
+
+enum DualEmit {
+    Leaf(u32, u32),
+    Internal(usize, usize),
+}
+
 /// Expand one overlapping pair `(a, b)` of two trees using level-synchronized descent
 /// with Brinkhoff-Kriegel-Seeger intersection-box pruning and X-axis plane sweep.
-/// Leaf item pairs go directly to `on_leaf_pair`; internal pairs go to `on_internal_pair`.
+/// Emits either [`DualEmit::Leaf`] item pairs or [`DualEmit::Internal`] node pairs.
 #[inline]
 fn expand_dual_pair<E>(
     ta: &Tree<'_>,
@@ -134,13 +153,12 @@ fn expand_dual_pair<E>(
     a: usize,
     b: usize,
     nodes: &mut u64,
-    on_leaf_pair: &mut impl FnMut(u32, u32) -> Result<(), E>,
-    on_internal_pair: &mut impl FnMut(usize, usize),
+    on_emit: &mut impl FnMut(DualEmit) -> Result<(), E>,
 ) -> Result<(), E> {
     let la = ta.level_of(a);
     let lb = tb.level_of(b);
     if la == 0 && lb == 0 {
-        return on_leaf_pair(ta.item(a) as u32, tb.item(b) as u32);
+        return on_emit(DualEmit::Leaf(ta.item(a) as u32, tb.item(b) as u32));
     }
     if la > lb {
         *nodes += 1;
@@ -151,14 +169,14 @@ fn expand_dual_pair<E>(
             let ib = tb.item(b) as u32;
             while p < end {
                 if boxes_overlap(ta.bbox(p), bb) {
-                    on_leaf_pair(ta.item(p) as u32, ib)?;
+                    on_emit(DualEmit::Leaf(ta.item(p) as u32, ib))?;
                 }
                 p += 4;
             }
         } else {
             while p < end {
                 if boxes_overlap(ta.bbox(p), bb) {
-                    on_internal_pair(p, b);
+                    on_emit(DualEmit::Internal(p, b))?;
                 }
                 p += 4;
             }
@@ -174,14 +192,14 @@ fn expand_dual_pair<E>(
             let ia = ta.item(a) as u32;
             while p < end {
                 if boxes_overlap(ba, tb.bbox(p)) {
-                    on_leaf_pair(ia, tb.item(p) as u32)?;
+                    on_emit(DualEmit::Leaf(ia, tb.item(p) as u32))?;
                 }
                 p += 4;
             }
         } else {
             while p < end {
                 if boxes_overlap(ba, tb.bbox(p)) {
-                    on_internal_pair(a, p);
+                    on_emit(DualEmit::Internal(a, p))?;
                 }
                 p += 4;
             }
@@ -203,12 +221,11 @@ fn expand_dual_pair<E>(
     }
     if la == 1 {
         sweep_child_pairs(&mut ca[..na], &mut cb[..nb], |pa, pb| {
-            on_leaf_pair(ta.item(pa) as u32, tb.item(pb) as u32)
+            on_emit(DualEmit::Leaf(ta.item(pa) as u32, tb.item(pb) as u32))
         })
     } else {
         sweep_child_pairs(&mut ca[..na], &mut cb[..nb], |pa, pb| {
-            on_internal_pair(pa, pb);
-            Ok(())
+            on_emit(DualEmit::Internal(pa, pb))
         })
     }
 }
@@ -219,6 +236,11 @@ pub struct DualTreeCursor {
 }
 
 impl DualTreeCursor {
+    /// Initial bytes required to open a non-empty [`DualTreeCursor`].
+    pub const fn initial_bytes() -> u64 {
+        std::mem::size_of::<(usize, usize)>() as u64
+    }
+
     /// Open a dual-tree join over `ta` and `tb`.
     pub fn open(ta: &Tree<'_>, tb: &Tree<'_>) -> Self {
         let ra = ta.root();
@@ -249,26 +271,73 @@ impl DualTreeCursor {
         limit: usize,
         nodes: &mut u64,
     ) -> bool {
+        self.next_pairs_checked::<std::convert::Infallible>(
+            (ta, tb),
+            out,
+            limit,
+            nodes,
+            &mut |_, _| Ok(()),
+            &mut || Ok(()),
+        )
+        .unwrap()
+    }
+
+    /// Advance the traversal like [`Self::next_pairs`], polling `check` every
+    /// [`DUAL_POLL_STEPS`] internal expansions or leaf emissions and invoking
+    /// `on_grow(stack_bytes, out_bytes)` before growing either the internal stack or `out`.
+    pub fn next_pairs_checked<E>(
+        &mut self,
+        trees: (&Tree<'_>, &Tree<'_>),
+        out: &mut Vec<(u32, u32)>,
+        limit: usize,
+        nodes: &mut u64,
+        on_grow: &mut impl FnMut(u64, u64) -> Result<(), E>,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let (ta, tb) = trees;
         let target = out.len().saturating_add(limit.max(1));
+        let mut steps = 0u64;
         while out.len() < target {
+            steps += 1;
+            if steps.is_multiple_of(DUAL_POLL_STEPS) {
+                check()?;
+            }
             let Some((a, b)) = self.stack.pop() else {
-                return true;
+                return Ok(true);
             };
             let stack = &mut self.stack;
-            let _ = expand_dual_pair::<std::convert::Infallible>(
-                ta,
-                tb,
-                a,
-                b,
-                nodes,
-                &mut |ia, ib| {
+            let mut leaf_steps = 0u64;
+            expand_dual_pair(ta, tb, a, b, nodes, &mut |ev| match ev {
+                DualEmit::Leaf(ia, ib) => {
+                    leaf_steps += 1;
+                    if leaf_steps.is_multiple_of(DUAL_POLL_STEPS) {
+                        check()?;
+                    }
+                    if out.len() == out.capacity() {
+                        let next_cap = next_vec_cap(out.len(), out.capacity());
+                        let stack_b =
+                            (stack.capacity() * std::mem::size_of::<(usize, usize)>()) as u64;
+                        let out_b = (next_cap * std::mem::size_of::<(u32, u32)>()) as u64;
+                        on_grow(stack_b, out_b)?;
+                        out.reserve_exact(next_cap - out.len());
+                    }
                     out.push((ia, ib));
                     Ok(())
-                },
-                &mut |pa, pb| stack.push((pa, pb)),
-            );
+                }
+                DualEmit::Internal(pa, pb) => {
+                    if stack.len() == stack.capacity() {
+                        let next_cap = next_vec_cap(stack.len(), stack.capacity());
+                        let stack_b = (next_cap * std::mem::size_of::<(usize, usize)>()) as u64;
+                        let out_b = (out.capacity() * std::mem::size_of::<(u32, u32)>()) as u64;
+                        on_grow(stack_b, out_b)?;
+                        stack.reserve_exact(next_cap - stack.len());
+                    }
+                    stack.push((pa, pb));
+                    Ok(())
+                }
+            })?;
         }
-        self.stack.is_empty()
+        Ok(self.stack.is_empty())
     }
 }
 
@@ -442,9 +511,10 @@ impl PackedTree {
         }
         let _ = self.dual_tree_subtree::<std::convert::Infallible>(
             other,
-            ra,
-            rb,
+            (ra, rb),
             nodes,
+            &mut |_| Ok(()),
+            &mut || Ok(()),
             &mut |ia, ib| {
                 out.push((ia, ib));
                 Ok(())
@@ -455,13 +525,16 @@ impl PackedTree {
 
     /// Expand the top levels of a dual-tree join in BFS order until either the join is
     /// finished or at least `min_tasks` independent internal subtree pairs are ready for
-    /// parallel workers. Any leaf pairs discovered during top-level expansion go directly
-    /// to `on_leaf_pair`.
+    /// parallel workers. Polls `check` every [`DUAL_POLL_STEPS`] expansions, calls
+    /// `on_queue_bytes` before growing the internal BFS queue, and delivers leaf pairs
+    /// discovered during top-level expansion directly to `on_leaf_pair`.
     pub fn dual_tree_expand<E>(
         &self,
         other: &PackedTree,
         min_tasks: usize,
         nodes: &mut u64,
+        on_queue_bytes: &mut impl FnMut(u64) -> Result<(), E>,
+        check: &mut impl FnMut() -> Result<(), E>,
         on_leaf_pair: &mut impl FnMut(u32, u32) -> Result<(), E>,
     ) -> Result<Vec<(usize, usize)>, E> {
         let ta = self.tree();
@@ -470,43 +543,76 @@ impl PackedTree {
         if !boxes_overlap(ta.bbox(ra), tb.bbox(rb)) {
             return Ok(Vec::new());
         }
-        let mut queue = std::collections::VecDeque::with_capacity(min_tasks.max(16));
+        let init_cap = 16usize;
+        on_queue_bytes((init_cap * std::mem::size_of::<(usize, usize)>()) as u64)?;
+        let mut queue = std::collections::VecDeque::with_capacity(init_cap);
         queue.push_back((ra, rb));
+        let mut steps = 0u64;
         while !queue.is_empty() && queue.len() < min_tasks {
+            steps += 1;
+            if steps.is_multiple_of(DUAL_POLL_STEPS) {
+                check()?;
+            }
             let Some((a, b)) = queue.pop_front() else {
                 break;
             };
-            expand_dual_pair(
-                &ta,
-                &tb,
-                a,
-                b,
-                nodes,
-                on_leaf_pair,
-                &mut |pa, pb| queue.push_back((pa, pb)),
-            )?;
+            expand_dual_pair(&ta, &tb, a, b, nodes, &mut |ev| match ev {
+                DualEmit::Leaf(ia, ib) => on_leaf_pair(ia, ib),
+                DualEmit::Internal(pa, pb) => {
+                    if queue.len() == queue.capacity() {
+                        let next_cap = next_vec_cap(queue.len(), queue.capacity());
+                        on_queue_bytes((next_cap * std::mem::size_of::<(usize, usize)>()) as u64)?;
+                        queue.reserve_exact(next_cap - queue.len());
+                    }
+                    queue.push_back((pa, pb));
+                    Ok(())
+                }
+            })?;
         }
-        Ok(queue.into_iter().collect())
+        let out_bytes = (queue.len() * std::mem::size_of::<(usize, usize)>()) as u64;
+        let q_bytes = (queue.capacity() * std::mem::size_of::<(usize, usize)>()) as u64;
+        on_queue_bytes(q_bytes.saturating_add(out_bytes))?;
+        let tasks: Vec<(usize, usize)> = queue.into_iter().collect();
+        on_queue_bytes((tasks.capacity() * std::mem::size_of::<(usize, usize)>()) as u64)?;
+        Ok(tasks)
     }
 
     /// Traverse one `(root_a, root_b)` subtree pair of a dual-tree join using DFS with
-    /// intersection-box pruning and X-axis plane sweep, invoking `on_leaf_pair` for each
-    /// overlapping `(item_a, item_b)` pair.
+    /// intersection-box pruning and X-axis plane sweep, polling `check` every
+    /// [`DUAL_POLL_STEPS`] expansions, calling `on_stack_bytes` before growing the DFS
+    /// stack, and invoking `on_leaf_pair` for each overlapping `(item_a, item_b)` pair.
     pub fn dual_tree_subtree<E>(
         &self,
         other: &PackedTree,
-        root_a: usize,
-        root_b: usize,
+        root: (usize, usize),
         nodes: &mut u64,
+        on_stack_bytes: &mut impl FnMut(u64) -> Result<(), E>,
+        check: &mut impl FnMut() -> Result<(), E>,
         on_leaf_pair: &mut impl FnMut(u32, u32) -> Result<(), E>,
     ) -> Result<(), E> {
         let ta = self.tree();
         let tb = other.tree();
-        let mut stack = Vec::with_capacity(64);
-        stack.push((root_a, root_b));
+        let init_cap = 8usize;
+        on_stack_bytes((init_cap * std::mem::size_of::<(usize, usize)>()) as u64)?;
+        let mut stack = Vec::with_capacity(init_cap);
+        stack.push(root);
+        let mut steps = 0u64;
         while let Some((a, b)) = stack.pop() {
-            expand_dual_pair(&ta, &tb, a, b, nodes, on_leaf_pair, &mut |pa, pb| {
-                stack.push((pa, pb));
+            steps += 1;
+            if steps.is_multiple_of(DUAL_POLL_STEPS) {
+                check()?;
+            }
+            expand_dual_pair(&ta, &tb, a, b, nodes, &mut |ev| match ev {
+                DualEmit::Leaf(ia, ib) => on_leaf_pair(ia, ib),
+                DualEmit::Internal(pa, pb) => {
+                    if stack.len() == stack.capacity() {
+                        let next_cap = next_vec_cap(stack.len(), stack.capacity());
+                        on_stack_bytes((next_cap * std::mem::size_of::<(usize, usize)>()) as u64)?;
+                        stack.reserve_exact(next_cap - stack.len());
+                    }
+                    stack.push((pa, pb));
+                    Ok(())
+                }
             })?;
         }
         Ok(())
@@ -688,7 +794,10 @@ mod tests {
             (make_boxes(400, 4.0), make_boxes(20, 4.0)),
             (make_boxes(250, 3.5), make_boxes(250, 3.5)),
             // Coincident boxes (tests tie-breaking in X-axis plane sweep).
-            (vec![[1.0, 1.0, 2.0, 2.0]; 30], vec![[1.0, 1.0, 2.0, 2.0]; 25]),
+            (
+                vec![[1.0, 1.0, 2.0, 2.0]; 30],
+                vec![[1.0, 1.0, 2.0, 2.0]; 25],
+            ),
             // Completely disjoint clusters.
             (
                 (0..40)
@@ -727,18 +836,21 @@ mod tests {
                     &tb,
                     32,
                     &mut exp_nodes,
+                    &mut |_| Ok(()),
+                    &mut || Ok(()),
                     &mut |ia, ib| {
                         expanded.push((ia, ib));
                         Ok(())
                     },
                 )
                 .unwrap();
-            for (na, nb) in tasks {
+            for root in tasks {
                 ta.dual_tree_subtree::<std::convert::Infallible>(
                     &tb,
-                    na,
-                    nb,
+                    root,
                     &mut exp_nodes,
+                    &mut |_| Ok(()),
+                    &mut || Ok(()),
                     &mut |ia, ib| {
                         expanded.push((ia, ib));
                         Ok(())
@@ -767,5 +879,67 @@ mod tests {
                 assert_eq!(streamed, expected, "case {ci} cursor limit={limit}");
             }
         }
+    }
+
+    #[test]
+    fn dual_tree_polls_cancellation_during_internal_descent_with_no_leaf_hits() {
+        // Build two 3-level trees whose root/internal envelopes overlap heavily but whose
+        // actual leaves sit in tiny interleaved non-overlapping strips, so internal node
+        // expansions run many steps (> 2 * DUAL_POLL_STEPS) without producing leaf pairs.
+        let n = 2_500usize;
+        let ba: Vec<[f32; 4]> = (0..n)
+            .map(|i| {
+                let x = (i as f32) * 2.0;
+                [x, 0.0, x + 0.5, 100.0]
+            })
+            .collect();
+        let bb: Vec<[f32; 4]> = (0..n)
+            .map(|i| {
+                let x = (i as f32) * 2.0 + 1.0;
+                [x, 0.0, x + 0.5, 100.0]
+            })
+            .collect();
+        let ta = PackedTree::pack(ba.into_iter()).unwrap();
+        let tb = PackedTree::pack(bb.into_iter()).unwrap();
+
+        let mut polls = 0usize;
+        let mut nodes = 0u64;
+        let res = ta.dual_tree_subtree(
+            &tb,
+            (ta.tree().root(), tb.tree().root()),
+            &mut nodes,
+            &mut |_| Ok(()),
+            &mut || {
+                polls += 1;
+                if polls >= 2 { Err("cancelled") } else { Ok(()) }
+            },
+            &mut |_, _| Ok(()),
+        );
+        assert_eq!(res, Err("cancelled"));
+        assert!(polls >= 2);
+
+        let tra = ta.tree();
+        let trb = tb.tree();
+        let mut cur = DualTreeCursor::open(&tra, &trb);
+        let mut buf = Vec::new();
+        let mut cur_polls = 0usize;
+        let mut cur_nodes = 0u64;
+        let cres = cur.next_pairs_checked(
+            (&tra, &trb),
+            &mut buf,
+            256,
+            &mut cur_nodes,
+            &mut |_, _| Ok(()),
+            &mut || {
+                cur_polls += 1;
+                if cur_polls >= 2 {
+                    Err("cancelled")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(cres, Err("cancelled"));
+        assert!(buf.is_empty());
     }
 }

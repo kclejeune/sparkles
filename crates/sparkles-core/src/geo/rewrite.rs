@@ -308,9 +308,10 @@ impl<'a> Relate<'a> {
             if u64::from(entry.vertices()) > self.op_vertices || !val.is_finite() {
                 return Ok(None);
             }
-            return Ok(Some(self.ctx.intern_value(
-                &crate::sparql::value::Value::Double(val.into()),
-            )));
+            return Ok(Some(
+                self.ctx
+                    .intern_value(&crate::sparql::value::Value::Double(val.into())),
+            ));
         }
         let Some(geom) = self.geom(lit)? else {
             return Ok(None);
