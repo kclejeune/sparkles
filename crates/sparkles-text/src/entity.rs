@@ -1650,11 +1650,11 @@ mod index_impl {
         // Unlink `lock_path` while still holding the exclusive handle so on both Unix and
         // Windows (`FILE_SHARE_DELETE`) deletion targets this exact file object and can
         // never delete a replacement created after release.
-        let _ = std::fs::remove_file(&lock_path);
         #[cfg(all(test, windows))]
         if let Some(hook) = TEST_ON_ROLLBACK_LOCK_REMOVE.with(|h| h.borrow_mut().take()) {
             hook();
         }
+        let _ = std::fs::remove_file(&lock_path);
         drop(lock_file);
         Ok(true)
     }
@@ -1852,14 +1852,14 @@ mod index_impl {
                 }
             }
             if self.files.iter().any(|p| p == &lock_path) {
-                // Always unlink BEFORE dropping `init_lock_file` (never close-then-delete)
-                // so on both Unix and Windows (`FILE_SHARE_DELETE`) deletion targets this
-                // exact open file object and cannot delete a replacement marker.
-                let _ = std::fs::remove_file(&lock_path);
                 #[cfg(all(test, windows))]
                 if let Some(hook) = TEST_ON_ROLLBACK_LOCK_REMOVE.with(|h| h.borrow_mut().take()) {
                     hook();
                 }
+                // Always unlink BEFORE dropping `init_lock_file` (never close-then-delete)
+                // so on both Unix and Windows (`FILE_SHARE_DELETE`) deletion targets this
+                // exact open file object and cannot delete a replacement marker.
+                let _ = std::fs::remove_file(&lock_path);
             }
             drop(self.init_lock_file.take());
             if self.remove_dir_on_rollback {
@@ -1868,29 +1868,51 @@ mod index_impl {
         }
     }
 
-    /// Atomic no-clobber copy fallback for Windows filesystems without hard links (e.g. exFAT).
+    /// Atomic no-clobber same-volume move fallback for Windows filesystems without hard
+    /// links (e.g. exFAT / FAT32).
     ///
-    /// Opens `dst` with `create_new(true)` and `FILE_SHARE_DELETE` (`0x4`) so if copying or
-    /// syncing fails, `remove_file(dst)` marks this exact open handle delete-on-close before
-    /// closing it (never close-then-delete by path).
+    /// Calls Win32 `MoveFileExW` with `dwFlags = 0` (no `MOVEFILE_REPLACE_EXISTING`, no
+    /// `MOVEFILE_COPY_ALLOWED`), which fails atomically with `AlreadyExists` if `dst`
+    /// already exists and never leaves a partial destination file.
     #[cfg(windows)]
-    pub(super) fn copy_file_create_new_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_DELETE: u32 = 0x4;
-        let mut reader = std::fs::File::open(src)?;
-        let mut writer = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .share_mode(FILE_SHARE_DELETE)
-            .open(dst)?;
-        if let Err(copy_err) =
-            std::io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all())
-        {
-            let _ = std::fs::remove_file(dst);
-            drop(writer);
-            return Err(copy_err);
+    pub(super) fn move_file_no_clobber_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(
+                existing_file_name: *const u16,
+                new_file_name: *const u16,
+                flags: u32,
+            ) -> i32;
         }
-        Ok(())
+
+        let to_wide = |p: &Path| -> std::io::Result<Vec<u16>> {
+            let mut w = Vec::new();
+            for unit in p.as_os_str().encode_wide() {
+                if unit == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "path contains interior NUL byte",
+                    ));
+                }
+                w.push(unit);
+            }
+            w.push(0);
+            Ok(w)
+        };
+        let src_wide = to_wide(src)?;
+        let dst_wide = to_wide(dst)?;
+
+        // SAFETY: `src_wide` and `dst_wide` are valid, NUL-terminated UTF-16 buffers
+        // that remain live for the duration of the Win32 `MoveFileExW` call; `flags = 0`
+        // forbids replacing an existing file and forbids cross-volume copying.
+        let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 
     /// Publishes a single staged file `src` into locked destination `dst` on Windows
@@ -1898,7 +1920,7 @@ mod index_impl {
     ///
     /// Prefers `hard_link` on NTFS. When hard links are unsupported (e.g. exFAT / FAT32,
     /// returning `Unsupported`, `ERROR_INVALID_FUNCTION` (1), or `ERROR_NOT_SUPPORTED` (50)),
-    /// falls back directly to [`copy_file_create_new_windows`].
+    /// falls back directly to [`move_file_no_clobber_windows`].
     #[cfg(windows)]
     fn publish_staged_file_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
         match std::fs::hard_link(src, dst) {
@@ -1907,7 +1929,7 @@ mod index_impl {
                 if e.kind() == std::io::ErrorKind::Unsupported
                     || matches!(e.raw_os_error(), Some(1 | 50)) =>
             {
-                copy_file_create_new_windows(src, dst)
+                move_file_no_clobber_windows(src, dst)
             }
             Err(e) => Err(e),
         }
@@ -4574,9 +4596,9 @@ mod tests {
             1
         );
 
-        // 4. Pause rollback right after `remove_file(.entity.init.lock)` while the handle
-        //    is still open: a competing creator cannot claim the destination until cleanup
-        //    closes the handle, after which replacement creation succeeds cleanly.
+        // 4. Pause rollback right BEFORE `remove_file(.entity.init.lock)` while the live
+        //    handle is still open: a competing creator cannot claim the destination while
+        //    paused, and after `remove_file` + handle close the replacement succeeds cleanly.
         let timeout = std::time::Duration::from_secs(5);
         let interleave = base.join("interleave");
         std::fs::create_dir(&interleave).unwrap();
@@ -4602,10 +4624,14 @@ mod tests {
             .expect("rollback pause hook did not fire");
         assert!(
             EntityIndex::create_with_budget(&interleave, cfg.clone(), budget).is_err(),
-            "competing creator must not claim destination while rollback handle is delete-pending"
+            "competing creator must not claim destination while rollback holds live lock"
         );
         resume_tx.send(()).unwrap();
-        assert!(handle_a.join().unwrap().is_err());
+        let err_a = handle_a.join().unwrap().unwrap_err();
+        assert!(
+            matches!(err_a, EntityError::Io(ref e) if e.to_string().contains("injected post-publish create failure")),
+            "expected injected post-publish error, got {err_a:?}"
+        );
 
         {
             let mut idx =
@@ -4625,10 +4651,10 @@ mod tests {
             1
         );
 
-        // 5. Pause `recover_abandoned_init` right after `remove_file(.entity.init.lock)`
-        //    while the recovery handle is still open: a competing creator cannot claim
-        //    the destination while paused, and after recovery finishes a replacement
-        //    creator's abandoned marker remains recoverable.
+        // 5. Pause `recover_abandoned_init` right BEFORE `remove_file(.entity.init.lock)`
+        //    while the live recovery handle is open: a competing creator cannot claim the
+        //    destination while paused, and after recovery finishes a replacement creator's
+        //    abandoned marker stays intact and recoverable.
         let rec_interleave = base.join("rec-interleave");
         std::fs::create_dir(&rec_interleave).unwrap();
         std::fs::write(rec_interleave.join("meta.json"), b"old-abandoned-meta").unwrap();
@@ -4663,10 +4689,14 @@ mod tests {
             .expect("recovery pause hook did not fire");
         assert!(
             EntityIndex::create_with_budget(&rec_interleave, cfg.clone(), budget).is_err(),
-            "competing creator must not claim destination while recovery handle is delete-pending"
+            "competing creator must not claim destination while recovery holds live lock"
         );
         rec_resume_tx.send(()).unwrap();
-        assert!(handle_rec.join().unwrap().is_err());
+        let err_rec = handle_rec.join().unwrap().unwrap_err();
+        assert!(
+            matches!(err_rec, EntityError::Io(ref e) if e.to_string().contains("injected pre-publish metadata write failure")),
+            "expected injected pre-publish metadata error, got {err_rec:?}"
+        );
         assert!(std::fs::read_dir(&rec_interleave).unwrap().next().is_none());
 
         // Replacement creator abandons a fresh nonempty marker; subsequent create recovers it
@@ -4702,22 +4732,27 @@ mod tests {
             1
         );
 
-        // 6. `copy_file_create_new_windows` copies cleanly into a new path and returns
-        //    `AlreadyExists` without overwriting an existing destination file.
-        let copy_dir = base.join("copy-fallback");
-        std::fs::create_dir(&copy_dir).unwrap();
-        let src_file = copy_dir.join("src.bin");
-        let fresh_dst = copy_dir.join("fresh.bin");
-        let existing_dst = copy_dir.join("existing.bin");
-        std::fs::write(&src_file, b"new-staged-bytes").unwrap();
+        // 6. `move_file_no_clobber_windows` (`MoveFileExW` with `dwFlags = 0`) moves cleanly
+        //    into a fresh path and returns `AlreadyExists` preserving sentinel bytes on collision.
+        let move_dir = base.join("move-fallback");
+        std::fs::create_dir(&move_dir).unwrap();
+        let src_fresh = move_dir.join("src-fresh.bin");
+        let fresh_dst = move_dir.join("fresh.bin");
+        let src_collide = move_dir.join("src-collide.bin");
+        let existing_dst = move_dir.join("existing.bin");
+        std::fs::write(&src_fresh, b"new-staged-bytes").unwrap();
+        std::fs::write(&src_collide, b"collision-bytes").unwrap();
         std::fs::write(&existing_dst, b"do-not-overwrite").unwrap();
 
-        index_impl::copy_file_create_new_windows(&src_file, &fresh_dst).unwrap();
+        index_impl::move_file_no_clobber_windows(&src_fresh, &fresh_dst).unwrap();
+        assert!(!src_fresh.exists());
         assert_eq!(std::fs::read(&fresh_dst).unwrap(), b"new-staged-bytes");
 
-        let err = index_impl::copy_file_create_new_windows(&src_file, &existing_dst).unwrap_err();
+        let err =
+            index_impl::move_file_no_clobber_windows(&src_collide, &existing_dst).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&existing_dst).unwrap(), b"do-not-overwrite");
+        assert_eq!(std::fs::read(&src_collide).unwrap(), b"collision-bytes");
 
         let _ = std::fs::remove_dir_all(&base);
     }
