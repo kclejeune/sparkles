@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 type Hook = Box<dyn FnOnce() + Send>;
 type TaskHooks = Mutex<BTreeMap<String, Hook>>;
