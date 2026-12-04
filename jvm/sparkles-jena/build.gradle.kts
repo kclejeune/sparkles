@@ -60,7 +60,10 @@ val ffiBindings = tasks.register<Sync>("ffiBindings") {
 
         // The hand-written JNI calls (src/ffi/kotlin/.../SparklesJni.kt) borrow an object's
         // handle under its call counter, as UniFFI's own `callWithHandle` does, but without
-        // the handle clone that is a native call of its own.
+        // the handle clone that is a native call of its own. Both `uniffiBorrowHandle` and
+        // `callWithHandle` keep `this` strongly reachable via `Reference.reachabilityFence`
+        // until after the native call and call-counter decrement finish, so the JVM GC /
+        // `Cleaner` cannot free the native handle while it is still borrowed.
         val callWithHandle = "    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {\n"
         val borrow = listOf(
             "    internal inline fun <R> uniffiBorrowHandle(block: (handle: Long) -> R): R {",
@@ -76,8 +79,12 @@ val ffiBindings = tasks.register<Sync>("ffiBindings") {
             "        try {",
             "            return block(this.handle)",
             "        } finally {",
-            "            if (this.callCounter.decrementAndGet() == 0L) {",
-            "                cleanable?.clean()",
+            "            try {",
+            "                if (this.callCounter.decrementAndGet() == 0L) {",
+            "                    cleanable?.clean()",
+            "                }",
+            "            } finally {",
+            "                java.lang.ref.Reference.reachabilityFence(this)",
             "            }",
             "        }",
             "    }",
@@ -86,6 +93,67 @@ val ffiBindings = tasks.register<Sync>("ffiBindings") {
         val objects = text.split(callWithHandle).size - 1
         check(objects >= 4) { "expected UniFFI's callWithHandle in every generated object class, found it $objects times" }
         text = text.replace(callWithHandle, borrow + callWithHandle)
+
+        // Fence `this` across every UniFFI `callWithHandle` as well, so the wrapper stays
+        // strongly reachable until after its call counter decrements.
+        val callWithHandleBody = listOf(
+            "        try {",
+            "            return block(this.uniffiCloneHandle())",
+            "        } finally {",
+            "            // This decrement always matches the increment we performed above.",
+            "            if (this.callCounter.decrementAndGet() == 0L) {",
+            "                cleanable?.clean()",
+            "            }",
+            "        }",
+        ).joinToString("\n")
+        val fencedCallWithHandleBody = listOf(
+            "        try {",
+            "            return block(this.uniffiCloneHandle())",
+            "        } finally {",
+            "            try {",
+            "                // This decrement always matches the increment we performed above.",
+            "                if (this.callCounter.decrementAndGet() == 0L) {",
+            "                    cleanable?.clean()",
+            "                }",
+            "            } finally {",
+            "                java.lang.ref.Reference.reachabilityFence(this)",
+            "            }",
+            "        }",
+        ).joinToString("\n")
+        val callBodies = text.split(callWithHandleBody).size - 1
+        check(callBodies == objects) { "expected $objects callWithHandle bodies in generated bindings, found $callBodies" }
+        text = text.replace(callWithHandleBody, fencedCallWithHandleBody)
+
+        // Borrow `this` under `uniffiBorrowHandle` inside `uniffiCloneHandle` too, so
+        // lowering a secondary handle-owning argument (`FfiConverterType*.lower(arg)`)
+        // cannot race with either explicit `close()` or GC / `Cleaner` while cloning.
+        val clonePattern = Regex(
+            """    fun uniffiCloneHandle\(\): Long \{\n""" +
+                """        if \(handle == 0\.toLong\(\)\) \{\n""" +
+                """            throw InternalException\("uniffiCloneHandle\(\) called on NoHandle object"\);\n""" +
+                """        \}\n""" +
+                """        return uniffiRustCall\(\) \{ status ->\n""" +
+                """            UniffiLib\.(uniffi_sparkles_ffi_fn_clone_[a-z0-9_]+)\(handle, status\)\n""" +
+                """        \}\n""" +
+                """    \}""",
+        )
+        val cloneMatches = clonePattern.findAll(text).count()
+        check(cloneMatches == objects) { "expected $objects uniffiCloneHandle methods in generated bindings, found $cloneMatches" }
+        text = clonePattern.replace(text) { m ->
+            val cloneFn = m.groupValues[1]
+            listOf(
+                "    fun uniffiCloneHandle(): Long {",
+                "        if (handle == 0.toLong()) {",
+                "            throw InternalException(\"uniffiCloneHandle() called on NoHandle object\");",
+                "        }",
+                "        return uniffiBorrowHandle { h ->",
+                "            uniffiRustCall() { status ->",
+                "                UniffiLib.$cloneFn(h, status)",
+                "            }",
+                "        }",
+                "    }",
+            ).joinToString("\n")
+        }
 
         // The objects that the JNI calls make are freed through JNI too, unless they are off.
         for ((ffiName, hook) in listOf("ffireadtxn" to "freeReadTxn", "ffiquery" to "freeQuery", "fficursor" to "freeCursor")) {

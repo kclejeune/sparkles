@@ -14,9 +14,10 @@ import java.nio.ByteBuffer
  * native library (`crates/sparkles-ffi/src/jni_calls.rs`), call the same Rust methods as
  * the UniFFI exports and pass the same bytes, so only the transport differs. They work on
  * the objects UniFFI made: a call borrows the object's handle under the object's UniFFI
- * call counter (`uniffiBorrowHandle`, which the `ffiBindings` task adds to the generated
- * classes), so a concurrent `close` frees the object only after the call, as with UniFFI,
- * and objects they return are wrapped in the generated classes.
+ * call counter and `Reference.reachabilityFence` (`uniffiBorrowHandle`, which the
+ * `ffiBindings` task adds to the generated classes), so neither a concurrent `close` nor
+ * the JVM GC / `Cleaner` can free the object until after the call completes, and objects
+ * they return are wrapped in the generated classes.
  *
  * Errors arrive as the same `FfiException` and `InternalException` that UniFFI throws.
  * Each function falls back to its UniFFI call when its group is off. All are off when the

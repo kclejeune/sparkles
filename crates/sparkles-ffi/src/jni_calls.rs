@@ -3,9 +3,10 @@
 //! Every other call goes through UniFFI and JNA. These functions call the same Rust methods
 //! as the UniFFI exports and pass the same bytes, so only the transport changes. They take
 //! the handles that UniFFI gave the Kotlin objects and borrow the objects behind them. The
-//! Kotlin side holds the object's UniFFI call counter for the duration of the call
-//! (`uniffiBorrowHandle`, added to the generated classes by the `ffiBindings` task), so the
-//! object cannot be freed while it is borrowed. Objects these functions create are handed
+//! Kotlin side holds the object's UniFFI call counter and a `Reference.reachabilityFence`
+//! for the duration of the call (`uniffiBorrowHandle`, added to the generated classes by
+//! the `ffiBindings` task), so neither explicit `close()` nor GC / `Cleaner` can free the
+//! object while it is borrowed. Objects these functions create are handed
 //! out as UniFFI handles, which the Kotlin side wraps in the generated classes, and freed
 //! as UniFFI frees them.
 //!
@@ -662,9 +663,10 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     call(env, (), || {
         // SAFETY: Kotlin's clean action hands ownership of the live UniFFI `FfiReadTxn`
         // handle (or 0) over once. Explicit `close()` is serialized with active borrows
-        // by the call counter; GC-triggered cleanup assumes the JVM caller keeps the
-        // wrapper reachable across each native borrow (e.g., via `Reference.reachabilityFence`
-        // or active call-counter protection).
+        // by the call counter, and `uniffiBorrowHandle` / `callWithHandle` /
+        // `uniffiCloneHandle` keep the wrapper strongly reachable via
+        // `Reference.reachabilityFence(this)` across every native call so GC-triggered
+        // cleanup cannot run while a borrow is in flight.
         unsafe { free::<FfiReadTxn>(txn) };
         Ok(())
     })
@@ -680,9 +682,10 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     call(env, (), || {
         // SAFETY: Kotlin's clean action hands ownership of the live UniFFI `FfiQuery`
         // handle (or 0) over once. Explicit `close()` is serialized with active borrows
-        // by the call counter; GC-triggered cleanup assumes the JVM caller keeps the
-        // wrapper reachable across each native borrow (e.g., via `Reference.reachabilityFence`
-        // or active call-counter protection).
+        // by the call counter, and `uniffiBorrowHandle` / `callWithHandle` /
+        // `uniffiCloneHandle` keep the wrapper strongly reachable via
+        // `Reference.reachabilityFence(this)` across every native call so GC-triggered
+        // cleanup cannot run while a borrow is in flight.
         unsafe { free::<FfiQuery>(query) };
         Ok(())
     })
@@ -698,9 +701,10 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     call(env, (), || {
         // SAFETY: Kotlin's clean action hands ownership of the live UniFFI `FfiCursor`
         // handle (or 0) over once. Explicit `close()` is serialized with active borrows
-        // by the call counter; GC-triggered cleanup assumes the JVM caller keeps the
-        // wrapper reachable across each native borrow (e.g., via `Reference.reachabilityFence`
-        // or active call-counter protection).
+        // by the call counter, and `uniffiBorrowHandle` / `callWithHandle` /
+        // `uniffiCloneHandle` keep the wrapper strongly reachable via
+        // `Reference.reachabilityFence(this)` across every native call so GC-triggered
+        // cleanup cannot run while a borrow is in flight.
         unsafe { free::<FfiCursor>(cursor) };
         Ok(())
     })
