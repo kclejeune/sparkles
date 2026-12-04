@@ -948,9 +948,11 @@ Phases 1b and 2 landed on 2026-10-02.
 * **Bound queries.** A variable query, or `candidates:join`, makes the search a node over
   the rest of its group, attached after the group's joins, paths and triple-term
   unpacking. It runs once per distinct query value (literal or entity, at most 1000,
-  else `507`), and `candidates:join` scores only the rows of the bound subjects, found by
-  binary search in the PSO-ordered segment, always exactly. `distinct:subject` keeps the
-  best row per subject.
+  else `507`), and `candidates:join` scores only the rows of the bound subjects, found in
+  the PSO-ordered segment, ranking them exactly by default. An explicit `ef` option
+  permits approximate filtered HNSW candidate selection over the bound subjects when an
+  eligible graph is ready and selectivity is above the exact cutoff, while `exact:true`
+  still takes precedence over `ef`. `distinct:subject` keeps the best row per subject.
 * **Recall endpoint.** `POST /$/vector/{ds}/{name}/recall` answers synchronously with
   `{ k, samples, ef, recall, hnswMs, exactMs }`, using stored vectors as queries.
 

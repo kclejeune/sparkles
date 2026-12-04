@@ -107,6 +107,22 @@ impl BoundedTopK {
         (k as u64).checked_mul(size_of::<Hit>() as u64)
     }
 
+    /// Peak transient byte charge across all dynamic growths up to `limit` items
+    /// (covering both old and new buffers during the largest reallocation).
+    fn peak_growth_bytes(limit: usize) -> Option<u64> {
+        let mut old = 0usize;
+        let mut peak = 0usize;
+        while old < limit {
+            let next = vec_grown(old, old, 1, size_of::<Hit>()).min(limit);
+            peak = peak.max(old.saturating_add(next));
+            if next <= old {
+                break;
+            }
+            old = next;
+        }
+        (peak as u64).checked_mul(size_of::<Hit>() as u64)
+    }
+
     fn new(metric: Metric, k: usize) -> Self {
         if metric.higher_is_better() {
             BoundedTopK::Higher {
@@ -998,31 +1014,51 @@ fn plan_ann(
     let inserted = ctx.snap.delta.ins[pi]
         .count_between(&[q.pred, 0, 0, 0], &[q.pred, u64::MAX, u64::MAX, u64::MAX])
         as u64;
-    let all_graphs_accepted = b.graph_rows.iter().all(|(gid, _)| (q.graph)(*gid));
+    let mut all_graphs_accepted = true;
+    let mut graph_rows_in_scope = 0u64;
+    for (idx, &(gid, count)) in b.graph_rows.iter().enumerate() {
+        if idx & 4095 == 4095 {
+            check()?;
+        }
+        if (q.graph)(gid) {
+            graph_rows_in_scope = graph_rows_in_scope.saturating_add(count);
+        } else {
+            all_graphs_accepted = false;
+        }
+    }
+    let rows_in_scope = graph_rows_in_scope.saturating_sub(deleted_in_graph);
     if all_graphs_accepted {
         let min_surviving_nodes = (g.nodes as u64).saturating_sub(deleted_in_graph);
         if min_surviving_nodes.saturating_mul(2) >= g.nodes as u64 {
-            let accepted_rows = b.rows_in(q.graph).saturating_sub(deleted_in_graph);
-            if accepted_rows.saturating_add(inserted) as usize <= min_nodes {
+            if rows_in_scope.saturating_add(inserted) as usize <= min_nodes {
                 return Ok(Err(Some("few rows")));
             }
             return Ok(Ok(AnnPlan {
                 ef,
                 mask: None,
                 mask_bytes: 0,
-                accepted_rows,
+                accepted_rows: rows_in_scope,
                 accepted_subjects: None,
             }));
         }
     }
 
-    // Some graph is excluded or deletions in accepted graphs may exceed 50% of nodes:
-    // confirm exact node-level selectivity with a NodeMask before choosing traversal.
-    let rows_in_scope = b.rows_in(q.graph).saturating_sub(deleted_in_graph);
+    // Some graph is excluded or deletions in accepted graphs may exceed 50% of nodes.
+    // First reject clearly sparse scopes using the safe distinct-node upper bound
+    // (`graph_rows_in_scope + live.nodes()`) before reserving the `NodeMask`, so very
+    // sparse graph filters under tight budgets reach exact search without failing mask
+    // admission. Ambiguous cases build the mask to confirm exact node cardinality.
     if rows_in_scope == 0 && live.nodes() == 0 {
         if inserted as usize <= min_nodes {
             return Ok(Err(Some("few rows")));
         }
+        return Ok(Err(Some("the active graph holds few of the rows")));
+    }
+    if graph_rows_in_scope.saturating_add(inserted) as usize <= min_nodes {
+        return Ok(Err(Some("few rows")));
+    }
+    let max_accepted_nodes = graph_rows_in_scope.saturating_add(live.nodes() as u64);
+    if max_accepted_nodes == 0 || max_accepted_nodes.saturating_mul(100) < total_nodes as u64 {
         return Ok(Err(Some("the active graph holds few of the rows")));
     }
 
@@ -1104,20 +1140,8 @@ impl Ctx<'_> {
         Ok(ok)
     }
 
-    /// Whether the `(s, o)` run starting at `start` holds at least one accepted row,
-    /// polling `check` every 4,096 rows examined.
-    fn has_run_accepted(
-        &self,
-        seg: &Segment,
-        start: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<bool> {
-        let mut examined = 0usize;
-        Ok(self.count_run_accepted(seg, start, true, &mut examined, check)? > 0)
-    }
-
-    /// Count accepted delta rows of live node `x`, polling `check` by delta rows examined
-    /// (including rows in excluded graphs).
+    /// Count accepted delta rows of live node `x`, polling `check` by live nodes and delta
+    /// rows examined (including excluded graphs and empty delta ranges on older snapshots).
     fn count_live_accepted(
         &self,
         live: &LiveState,
@@ -1126,6 +1150,10 @@ impl Ctx<'_> {
         examined: &mut usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<u64> {
+        if *examined & 4095 == 4095 {
+            check()?;
+        }
+        *examined += 1;
         let (s, o) = live.key(x);
         let p = self.q.pred;
         let mut ok = 0u64;
@@ -1144,20 +1172,8 @@ impl Ctx<'_> {
         Ok(ok)
     }
 
-    /// Whether live node `x` holds at least one accepted delta row, polling `check` every
-    /// 4,096 delta rows examined.
-    fn has_live_accepted(
-        &self,
-        live: &LiveState,
-        x: u32,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<bool> {
-        let mut examined = 0usize;
-        Ok(self.count_live_accepted(live, x, true, &mut examined, check)? > 0)
-    }
-
-    /// Visit accepted graph IDs of live node `x`, polling `check` by delta rows examined.
-    /// Stops early if `f` returns `Ok(false)`.
+    /// Visit accepted graph IDs of live node `x`, polling `check` by live nodes and delta
+    /// rows examined. Stops early if `f` returns `Ok(false)`.
     fn for_each_live_accepted(
         &self,
         live: &LiveState,
@@ -1166,6 +1182,10 @@ impl Ctx<'_> {
         check: &dyn Fn() -> Result<()>,
         mut f: impl FnMut(u64) -> Result<bool>,
     ) -> Result<()> {
+        if *examined & 4095 == 4095 {
+            check()?;
+        }
+        *examined += 1;
         let (s, o) = live.key(x);
         let p = self.q.pred;
         for k in self.snap.delta.ins[Perm::Pso.index()].range([p, s, o, 0]..=[p, s, o, u64::MAX]) {
@@ -1290,8 +1310,10 @@ impl Ctx<'_> {
     }
 
     /// Exact top-k scan over sorted `subjects` using parallel galloping merge and a
-    /// bounded size-`k` heap per chunk (no unbounded `Vec<Hit>`). Sparse queries grow
-    /// their heap dynamically under `admit` instead of pre-reserving `k` slots up front.
+    /// bounded size-`k` heap per chunk (no unbounded `Vec<Hit>`). Empty and single-window
+    /// queries allocate no chunk-window vector, parallel queries admit window storage plus
+    /// merge headroom before allocating, and tight budgets fall back to serial dynamic
+    /// growth charged per hit.
     fn subjects(
         &self,
         seg: &Segment,
@@ -1305,18 +1327,102 @@ impl Ctx<'_> {
         if subjects.is_empty() || q.k == 0 || seg.rows() == 0 {
             return Ok(Vec::new());
         }
-        let threads = rayon::current_num_threads();
-        let use_parallel = subjects.len() > 2048 && threads > 1;
-        let chunk_size = if use_parallel {
-            let target_chunks = (threads * 4).max(1);
-            subjects.len().div_ceil(target_chunks).max(2048)
-        } else {
-            subjects.len()
+
+        // Fast zero-allocation overall range check so unmatched multi-chunk queries
+        // allocate and admit zero bytes.
+        let overall_lo = seg.ids.partition_point(|r| r[0] < subjects[0]);
+        if overall_lo >= seg.rows() || seg.ids[overall_lo][0] > subjects[subjects.len() - 1] {
+            check()?;
+            return Ok(Vec::new());
+        }
+        let overall_hi = overall_lo
+            + seg.ids[overall_lo..].partition_point(|r| r[0] <= subjects[subjects.len() - 1]);
+        if overall_lo == overall_hi {
+            check()?;
+            return Ok(Vec::new());
+        }
+
+        // Helper for single-threaded charged dynamic growth with zero planner scratch
+        // allocation (used for single-chunk queries and as a low-memory fallback).
+        let run_serial_charged = |slice: &[u64],
+                                  seg_lo: usize,
+                                  seg_hi: usize,
+                                  info: &mut SearchInfo,
+                                  admit: &mut dyn FnMut(u64) -> Result<()>|
+         -> Result<Vec<Hit>> {
+            check()?;
+            let mut top = BoundedTopK::new(q.metric, q.k.min(seg_hi - seg_lo));
+            let window = &seg.ids[seg_lo..seg_hi];
+            let mut pos = 0usize;
+            let mut prev_s: Option<u64> = None;
+            let mut scored = 0u64;
+            let mut examined = 0usize;
+            for &s in slice {
+                if examined & 4095 == 4095 {
+                    check()?;
+                }
+                examined += 1;
+                if prev_s == Some(s) {
+                    continue;
+                }
+                prev_s = Some(s);
+                pos = gallop_segment_subject(window, pos, s);
+                if pos >= window.len() {
+                    break;
+                }
+                if window[pos][0] != s {
+                    continue;
+                }
+                let mut prev_o: Option<u64> = None;
+                let mut best_subject: Option<Hit> = None;
+                while pos < window.len() && window[pos][0] == s {
+                    if examined & 4095 == 4095 {
+                        check()?;
+                    }
+                    examined += 1;
+                    let row_idx = seg_lo + pos;
+                    pos += 1;
+                    if !self.accepted(seg, row_idx) {
+                        continue;
+                    }
+                    let o = seg.ids[row_idx][1];
+                    if q.dedup {
+                        if prev_o == Some(o) {
+                            continue;
+                        }
+                        prev_o = Some(o);
+                    }
+                    scored += 1;
+                    let Some(hit) = self.hit(seg, row_idx) else {
+                        continue;
+                    };
+                    if q.distinct_subject {
+                        match best_subject {
+                            Some(r) if !better(q.metric, &hit, &r).is_lt() => {}
+                            _ => best_subject = Some(hit),
+                        }
+                    } else {
+                        top.push_charged(hit, admit)?;
+                    }
+                }
+                if let Some(hit) = best_subject {
+                    top.push_charged(hit, admit)?;
+                }
+            }
+            info.scored += scored;
+            Ok(top.into_hits())
         };
+
+        let threads = rayon::current_num_threads();
+        if subjects.len() <= 2048 || threads <= 1 {
+            return run_serial_charged(subjects, overall_lo, overall_hi, info, admit);
+        }
+
+        let target_chunks = (threads * 4).max(1);
+        let chunk_size = subjects.len().div_ceil(target_chunks).max(2048);
         let count = subjects.len().div_ceil(chunk_size);
 
-        // Locate each chunk's segment row window before admitting any heap memory so
-        // empty/unmatched windows allocate and charge nothing.
+        #[derive(Clone, Copy)]
         struct ChunkWindow {
             start: usize,
             end: usize,
@@ -1324,128 +1430,87 @@ impl Ctx<'_> {
             seg_hi: usize,
             cap: usize,
         }
-        let mut windows = Vec::with_capacity(count);
-        for c in 0..count {
+        let chunk_window = |c: usize| -> Option<ChunkWindow> {
             let start = c * chunk_size;
             let end = (start + chunk_size).min(subjects.len());
             let slice = &subjects[start..end];
-            let seg_lo = seg.ids.partition_point(|r| r[0] < slice[0]);
-            if seg_lo >= seg.rows() {
-                continue;
+            let seg_lo =
+                overall_lo + seg.ids[overall_lo..overall_hi].partition_point(|r| r[0] < slice[0]);
+            if seg_lo >= overall_hi {
+                return None;
             }
             let last_s = slice[slice.len() - 1];
             if seg.ids[seg_lo][0] > last_s {
-                continue;
+                return None;
             }
-            let seg_hi = seg_lo + seg.ids[seg_lo..].partition_point(|r| r[0] <= last_s);
+            let seg_hi = seg_lo + seg.ids[seg_lo..overall_hi].partition_point(|r| r[0] <= last_s);
             if seg_lo == seg_hi {
-                continue;
+                return None;
             }
             let mut cap = q.k.min(seg_hi - seg_lo);
             if q.distinct_subject {
                 cap = cap.min(end - start);
             }
-            windows.push(ChunkWindow {
+            Some(ChunkWindow {
                 start,
                 end,
                 seg_lo,
                 seg_hi,
                 cap,
-            });
+            })
+        };
+
+        // Pass 1 (zero heap allocation): count non-empty chunk windows and sum their
+        // parallel + merge memory footprint before allocating `windows`.
+        let mut non_empty = 0usize;
+        let mut only_window = None;
+        let mut parts_bytes = 0u64;
+        let mut total_cap = 0usize;
+        for c in 0..count {
+            if c & 4095 == 4095 {
+                check()?;
+            }
+            if let Some(w) = chunk_window(c) {
+                non_empty += 1;
+                if non_empty == 1 {
+                    only_window = Some(w);
+                }
+                parts_bytes = parts_bytes
+                    .saturating_add(size_of::<Result<(Vec<Hit>, u64)>>() as u64)
+                    .saturating_add(BoundedTopK::bytes_for(w.cap).unwrap_or(u64::MAX));
+                total_cap = total_cap.saturating_add(w.cap);
+            }
         }
-        if windows.is_empty() {
+        if non_empty == 0 {
             check()?;
             return Ok(Vec::new());
         }
-
-        // Helper for single-threaded charged dynamic growth (used for single-chunk queries
-        // and as a low-memory fallback when a tight budget rejects parallel pre-admission).
-        let run_serial_charged = |windows: &[ChunkWindow],
-                                  info: &mut SearchInfo,
-                                  admit: &mut dyn FnMut(u64) -> Result<()>|
-         -> Result<Vec<Hit>> {
-            check()?;
-            let mut top = BoundedTopK::new(q.metric, q.k.min(seg.rows()));
-            let mut scored = 0u64;
-            let mut examined = 0usize;
-            for w in windows {
-                let slice = &subjects[w.start..w.end];
-                let window = &seg.ids[w.seg_lo..w.seg_hi];
-                let mut pos = 0usize;
-                let mut prev_s = (w.start > 0).then(|| subjects[w.start - 1]);
-                for &s in slice {
-                    if examined & 4095 == 4095 {
-                        check()?;
-                    }
-                    examined += 1;
-                    if prev_s == Some(s) {
-                        continue;
-                    }
-                    prev_s = Some(s);
-                    pos = gallop_segment_subject(window, pos, s);
-                    if pos >= window.len() {
-                        break;
-                    }
-                    if window[pos][0] != s {
-                        continue;
-                    }
-                    let mut prev_o: Option<u64> = None;
-                    let mut best_subject: Option<Hit> = None;
-                    while pos < window.len() && window[pos][0] == s {
-                        if examined & 4095 == 4095 {
-                            check()?;
-                        }
-                        examined += 1;
-                        let row_idx = w.seg_lo + pos;
-                        pos += 1;
-                        if !self.accepted(seg, row_idx) {
-                            continue;
-                        }
-                        let o = seg.ids[row_idx][1];
-                        if q.dedup {
-                            if prev_o == Some(o) {
-                                continue;
-                            }
-                            prev_o = Some(o);
-                        }
-                        scored += 1;
-                        let Some(hit) = self.hit(seg, row_idx) else {
-                            continue;
-                        };
-                        if q.distinct_subject {
-                            match best_subject {
-                                Some(r) if !better(q.metric, &hit, &r).is_lt() => {}
-                                _ => best_subject = Some(hit),
-                            }
-                        } else {
-                            top.push_charged(hit, admit)?;
-                        }
-                    }
-                    if let Some(hit) = best_subject {
-                        top.push_charged(hit, admit)?;
-                    }
-                }
-            }
-            info.scored += scored;
-            Ok(top.into_hits())
-        };
-
-        if windows.len() == 1 {
-            return run_serial_charged(&windows, info, admit);
+        if non_empty == 1 {
+            let w = only_window.expect("counted one window");
+            return run_serial_charged(&subjects[w.start..w.end], w.seg_lo, w.seg_hi, info, admit);
         }
 
-        let parts_bytes = windows.iter().fold(0u64, |acc, w| {
-            acc.saturating_add(size_of::<Result<(Vec<Hit>, u64)>>() as u64)
-                .saturating_add(BoundedTopK::bytes_for(w.cap).unwrap_or(u64::MAX))
-        });
-        match admit(parts_bytes) {
+        let windows_bytes = (non_empty as u64).saturating_mul(size_of::<ChunkWindow>() as u64);
+        let merged_limit = q.k.min(total_cap).min(overall_hi - overall_lo);
+        let merge_peak_bytes = BoundedTopK::peak_growth_bytes(merged_limit).unwrap_or(u64::MAX);
+        let parallel_peak = windows_bytes
+            .saturating_add(parts_bytes)
+            .max(parts_bytes.saturating_add(merge_peak_bytes));
+        match admit(parallel_peak) {
             Ok(()) => {}
             Err(Error::BudgetExceeded(_)) => {
-                // Tight budget between live hit capacity and worst-case parallel chunk
-                // reservations: fall back to serial dynamic growth charged per hit.
-                return run_serial_charged(&windows, info, admit);
+                // Tight budget cannot fit parallel chunk buffers plus merge headroom:
+                // fall back to serial dynamic growth without allocating `windows`.
+                return run_serial_charged(subjects, overall_lo, overall_hi, info, admit);
             }
             Err(e) => return Err(e),
+        }
+
+        let mut windows = Vec::with_capacity(non_empty);
+        for c in 0..count {
+            if let Some(w) = chunk_window(c) {
+                windows.push(w);
+            }
         }
 
         let parts: Vec<Result<(Vec<Hit>, u64)>> = windows
@@ -1515,6 +1580,7 @@ impl Ctx<'_> {
                 Ok((top.into_hits(), scored))
             })
             .collect();
+        drop(windows);
 
         let actual_parts_bytes: u64 = (parts.capacity() as u64)
             .saturating_mul(size_of::<Result<(Vec<Hit>, u64)>>() as u64)
@@ -1524,14 +1590,30 @@ impl Ctx<'_> {
                     .map(|p| p.as_ref().map_or(0, |(h, _)| hit_bytes(h)))
                     .sum::<u64>(),
             );
-        let mut merged = BoundedTopK::new(q.metric, q.k.min(seg.rows()));
-        for p in parts {
+        let mut merged = BoundedTopK::new(q.metric, merged_limit);
+        let mut scored_parallel = 0u64;
+        let mut merge_exceeded = false;
+        'merge: for p in parts {
             let (hits, n) = p?;
-            info.scored += n;
+            scored_parallel += n;
             for h in hits {
-                merged.push_charged(h, &mut |b| admit(actual_parts_bytes.saturating_add(b)))?;
+                match merged.push_charged(h, &mut |b| admit(actual_parts_bytes.saturating_add(b))) {
+                    Ok(()) => {}
+                    Err(Error::BudgetExceeded(_)) => {
+                        merge_exceeded = true;
+                        break 'merge;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
+        if merge_exceeded {
+            // `parts` was dropped when exiting `'merge`; release `merged` too before
+            // retrying in serial mode so no parallel buffers remain resident.
+            drop(merged);
+            return run_serial_charged(subjects, overall_lo, overall_hi, info, admit);
+        }
+        info.scored += scored_parallel;
         Ok(merged.into_hits())
     }
 
@@ -1568,11 +1650,13 @@ impl Ctx<'_> {
         let dist = |x: u32| {
             if x < base {
                 if let (Some(sq8), Some(sq)) = (quant, sq8_query.as_ref()) {
-                    sq8.dist(x, sq)
-                } else {
-                    let r = nodes[x as usize] as usize;
-                    graph_dist(q.metric, q.query, self.qnorm, seg.row(r), seg.norms[r])
+                    let d = sq8.dist(x, sq);
+                    if d.is_finite() {
+                        return d;
+                    }
                 }
+                let r = nodes[x as usize] as usize;
+                graph_dist(q.metric, q.query, self.qnorm, seg.row(r), seg.norms[r])
             } else {
                 let (v, n) = live.vector(x);
                 graph_dist(q.metric, q.query, self.qnorm, v, n)
@@ -1603,14 +1687,20 @@ impl Ctx<'_> {
                 }
             }
         };
+        let accept_examined = std::cell::Cell::new(0usize);
         let accept = |x: u32| -> Result<bool> {
             if let Some(mask) = plan.mask.as_ref() {
                 Ok(mask.get(x))
-            } else if x < base {
-                let r = nodes[x as usize] as usize;
-                self.has_run_accepted(seg, r, check)
             } else {
-                self.has_live_accepted(live, x, check)
+                let mut examined = accept_examined.get();
+                let res = if x < base {
+                    let r = nodes[x as usize] as usize;
+                    self.count_run_accepted(seg, r, true, &mut examined, check)
+                } else {
+                    self.count_live_accepted(live, x, true, &mut examined, check)
+                };
+                accept_examined.set(examined);
+                Ok(res? > 0)
             }
         };
         let accepted = if plan.mask.is_some() {
@@ -3291,5 +3381,524 @@ mod tests {
         );
         assert_eq!(got.len(), 10);
         assert!(got.iter().all(|h| h.g != excl_g));
+    }
+
+    #[test]
+    fn unmasked_acceptance_and_graph_planner_cancellation_gaps() {
+        // 1) Unmasked HNSW traversal with successive sub-4,096-row live runs:
+        // All frozen nodes live in `<urn:g:base>`, so `graph == base_g` passes
+        // `all_graphs_accepted` and runs UNMASKED HNSW (`plan.mask == None`).
+        // Adding 6 live nodes near the query, each with 1,000 copies in excluded graphs
+        // (< 4,096 per node, 6,000 total), must poll cancellation via the shared
+        // acceptance row counter instead of resetting per node.
+        let store = Store::in_memory(StoreOptions::default());
+        store.sequential_vector_builds(true);
+        let mut nq = String::new();
+        for i in 0..120usize {
+            let ang = (i as f32) * 0.05;
+            let lit = crate::vector::canonical(&[ang.cos(), ang.sin(), 0.2, 0.0]);
+            nq.push_str(&format!(
+                "<urn:u:{i:04}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> <urn:g:base> .\n"
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store.compact().unwrap();
+        let cfg = crate::vector::VectorIndexConfig {
+            hnsw: Some(crate::vector::HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 32,
+            }),
+            exact_threshold: 0,
+            metric: Metric::Cosine,
+            ..crate::vector::VectorIndexConfig::new("urn:emb", 4)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+
+        let snap0 = store.snapshot();
+        let pred = snap0.lookup_iri("urn:emb").unwrap().0;
+        let base_g = snap0.lookup_iri("urn:g:base").unwrap().0;
+        let only_base = |g: u64| g == base_g;
+
+        let base_polls = AtomicUsize::new(0);
+        let (_, info0) = search(
+            &snap0,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &only_base,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| {
+                base_polls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(info0.method, "hnsw");
+        let polls_before_live = base_polls.load(Ordering::Relaxed);
+
+        // Insert 6 live nodes very close to `[1, 0, 0, 0]`, each with 1,000 excluded-graph
+        // copies (< 4,096 per node, 6,000 combined).
+        let mut live_nq = String::new();
+        for j in 0..6usize {
+            let v = [1.0, (j as f32) * 1e-3, 0.0, 0.0];
+            let lit = crate::vector::canonical(&v);
+            for r in 0..1_000usize {
+                live_nq.push_str(&format!(
+                    "<urn:ulive:{j}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> <urn:g:ex:{j}:{r:04}> .\n"
+                ));
+            }
+        }
+        store
+            .load(&[Source::from_bytes(
+                live_nq.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        assert!(store.wait_vector_catch_up(std::time::Duration::from_secs(30)));
+
+        let snap1 = store.snapshot();
+        let live_polls = AtomicUsize::new(0);
+        let (_, info1) = search(
+            &snap1,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &only_base,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| {
+                live_polls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(info1.method, "hnsw");
+        let polls_with_live = live_polls.load(Ordering::Relaxed);
+        assert!(
+            polls_with_live > polls_before_live,
+            "shared acceptance counter must poll across successive sub-4096 live runs: before={polls_before_live}, after={polls_with_live}"
+        );
+        // Cancelling on the newly added acceptance poll aborts the unmasked search.
+        let cancel_at = polls_with_live - 1;
+        let polls = AtomicUsize::new(0);
+        let err = search(
+            &snap1,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &only_base,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| {
+                if polls.fetch_add(1, Ordering::Relaxed) >= cancel_at {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(err, Err(Error::Cancelled)));
+
+        // 2) Graph-only mask build on a retained older snapshot seeing 5,000 live nodes
+        // whose delta ranges are empty in the old snapshot must still poll cancellation.
+        let store2 = Store::in_memory(StoreOptions::default());
+        store2.sequential_vector_builds(true);
+        let mut nq2 = String::new();
+        for i in 0..200usize {
+            let ang = (i as f32) * 0.03;
+            let lit = crate::vector::canonical(&[ang.cos(), ang.sin(), 0.1, 0.0]);
+            let g = if i < 100 { "keep" } else { "drop" };
+            nq2.push_str(&format!(
+                "<urn:e2:{i:04}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> <urn:g:{g}> .\n"
+            ));
+        }
+        store2
+            .load(&[Source::from_bytes(
+                nq2.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        store2.compact().unwrap();
+        let cfg2 = crate::vector::VectorIndexConfig {
+            hnsw: Some(crate::vector::HnswConfig {
+                m: 4,
+                ef_construction: 16,
+                ef_search: 16,
+            }),
+            exact_threshold: 0,
+            metric: Metric::Cosine,
+            ..crate::vector::VectorIndexConfig::new("urn:emb", 4)
+        };
+        store2.create_vector_index("emb", cfg2).unwrap();
+        assert_eq!(store2.wait_vector_index("emb").unwrap().state, "ready");
+        // Retain snapshot BEFORE inserting 5,000 live vectors.
+        let retained_snap = store2.snapshot();
+        let pred2 = retained_snap.lookup_iri("urn:emb").unwrap().0;
+        let keep_g2 = retained_snap.lookup_iri("urn:g:keep").unwrap().0;
+        let only_keep2 = |g: u64| g == keep_g2;
+
+        let mut future_nq = String::new();
+        for i in 0..5_000usize {
+            let ang = (i as f32) * 0.001 + 0.1;
+            let lit = crate::vector::canonical(&[ang.cos(), ang.sin(), 0.2, 0.0]);
+            future_nq.push_str(&format!(
+                "<urn:fut:{i:05}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> <urn:g:keep> .\n"
+            ));
+        }
+        store2
+            .load(&[Source::from_bytes(
+                future_nq.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        assert!(store2.wait_vector_catch_up(std::time::Duration::from_secs(30)));
+
+        // Querying `retained_snap` enters the graph-only mask builder and scans 5,000 live
+        // nodes whose delta ranges are empty in `retained_snap`. Poll #1 fires inside that
+        // live-mask loop (well before traversal), so cancelling on poll #1 stops planning.
+        let empty_live_polls = AtomicUsize::new(0);
+        let err = search(
+            &retained_snap,
+            &Search {
+                pred: pred2,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &only_keep2,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| {
+                empty_live_polls.fetch_add(1, Ordering::Relaxed);
+                Err(Error::Cancelled)
+            },
+        );
+        assert!(matches!(err, Err(Error::Cancelled)));
+        assert_eq!(empty_live_polls.load(Ordering::Relaxed), 1);
+
+        // 3) Graph-directory enumeration with > 4,096 distinct graphs polls cancellation
+        // before mask admission or traversal begins.
+        let store3 = Store::in_memory(StoreOptions::default());
+        store3.sequential_vector_builds(true);
+        let mut nq3 = String::new();
+        for i in 0..4_200usize {
+            let ang = (i as f32) * 0.001 + 0.05;
+            let lit = crate::vector::canonical(&[ang.cos(), ang.sin(), 0.3, 0.0]);
+            nq3.push_str(&format!(
+                "<urn:gd:{i:05}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> <urn:g:dir:{i:05}> .\n"
+            ));
+        }
+        store3
+            .load(&[Source::from_bytes(
+                nq3.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        store3.compact().unwrap();
+        let cfg3 = crate::vector::VectorIndexConfig {
+            hnsw: Some(crate::vector::HnswConfig {
+                m: 4,
+                ef_construction: 16,
+                ef_search: 16,
+            }),
+            exact_threshold: 0,
+            metric: Metric::Cosine,
+            ..crate::vector::VectorIndexConfig::new("urn:emb", 4)
+        };
+        store3.create_vector_index("emb", cfg3).unwrap();
+        assert_eq!(store3.wait_vector_index("emb").unwrap().state, "ready");
+        let snap3 = store3.snapshot();
+        let pred3 = snap3.lookup_iri("urn:emb").unwrap().0;
+        let g0 = snap3.lookup_iri("urn:g:dir:00000").unwrap().0;
+        let only_g0 = |g: u64| g == g0;
+        let dir_polls = AtomicUsize::new(0);
+        let mut admitted_nonzero = false;
+        let err = search_with_admit(
+            &snap3,
+            &Search {
+                pred: pred3,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &only_g0,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| {
+                dir_polls.fetch_add(1, Ordering::Relaxed);
+                Err(Error::Cancelled)
+            },
+            &mut |b| {
+                if b > 0 {
+                    admitted_nonzero = true;
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(err, Err(Error::Cancelled)));
+        assert_eq!(dir_polls.load(Ordering::Relaxed), 1);
+        assert!(
+            !admitted_nonzero,
+            "graph-directory poll must fire before mask or scan admission"
+        );
+    }
+
+    #[test]
+    fn parallel_subjects_window_admission_and_merge_fallback() {
+        // Build 4,096 subjects (two 2,048-row chunks when parallelized) with distinct scores.
+        let store = Store::in_memory(StoreOptions::default());
+        let mut nq = String::new();
+        for i in 0..4_096usize {
+            let ang = (i as f32) * 0.0005 + 0.01;
+            let lit = crate::vector::canonical(&[ang.cos(), ang.sin(), 0.0, 0.0]);
+            nq.push_str(&format!(
+                "<urn:ps:{i:05}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> .\n"
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let mut ids: Vec<u64> = (0..4_096)
+            .map(|i| snap.lookup_iri(&format!("urn:ps:{i:05}")).unwrap().0)
+            .collect();
+        ids.sort_unstable();
+        let all_graphs = |_: u64| true;
+
+        // 1) Multi-chunk (> 2048) unmatched subjects under a 0-byte budget allocates no
+        // chunk-window storage and admits 0 bytes.
+        let unmatched: Vec<u64> = (0..5_000u64).map(|i| u64::MAX - 10_000 + i).collect();
+        let mut peak_zero = 0u64;
+        let (hits, info) = search_with_admit(
+            &snap,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 2_048,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: Some(&unmatched),
+                mode: SearchMode {
+                    exact: true,
+                    ef: None,
+                },
+            },
+            &|| Ok(()),
+            &mut |b| {
+                peak_zero = peak_zero.max(b);
+                if b > 0 {
+                    Err(Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Memory,
+                        limit: 0,
+                        requested: b,
+                    }))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert!(hits.is_empty());
+        assert_eq!((info.method, peak_zero), ("candidates", 0));
+
+        // Unlimited baseline for k = 2,048 across all 4,096 subjects.
+        let q_2048 = Search {
+            pred,
+            query: &[1.0, 0.0, 0.0, 0.0],
+            k: 2_048,
+            metric: Metric::Cosine,
+            graph: &all_graphs,
+            dedup: false,
+            distinct_subject: false,
+            subjects: Some(&ids),
+            mode: SearchMode {
+                exact: true,
+                ef: None,
+            },
+        };
+        let (expected, expected_info) = search(&snap, &q_2048, &|| Ok(())).unwrap();
+        assert_eq!((expected.len(), expected_info.scored), (2_048, 4_096));
+
+        // 2) Tight 150,000-byte limit: exceeds serial peak (98,304 B) and would have
+        // admitted naive parallel parts (~131 KB) while failing merge (~229 KB). With
+        // merge headroom included in the parallel decision, it falls back cleanly to
+        // serial dynamic growth and returns bit-identical top-2,048 results.
+        let (tight_hits, tight_info) = search_with_admit(&snap, &q_2048, &|| Ok(()), &mut |b| {
+            if b > 150_000 {
+                Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 150_000,
+                    requested: b,
+                }))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!((tight_hits.len(), tight_info.scored), (2_048, 4_096));
+        for (a, b) in tight_hits.iter().zip(&expected) {
+            assert_eq!(
+                (a.s, a.o, a.g, a.score.to_bits()),
+                (b.s, b.o, b.g, b.score.to_bits())
+            );
+        }
+
+        // 3) Dynamic budget tightening: allow the initial parallel admission, then lower
+        // the limit to 150,000 bytes during merge. The merge must release parallel parts
+        // and fall back to serial mode with exact results and no double-counted `scored`.
+        let mut saw_parallel_admit = false;
+        let (dyn_hits, dyn_info) = search_with_admit(&snap, &q_2048, &|| Ok(()), &mut |b| {
+            if !saw_parallel_admit && b > 150_000 {
+                saw_parallel_admit = true;
+                return Ok(());
+            }
+            if b > 150_000 {
+                Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 150_000,
+                    requested: b,
+                }))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!((dyn_hits.len(), dyn_info.scored), (2_048, 4_096));
+        for (a, b) in dyn_hits.iter().zip(&expected) {
+            assert_eq!(
+                (a.s, a.o, a.g, a.score.to_bits()),
+                (b.s, b.o, b.g, b.score.to_bits())
+            );
+        }
+
+        // 4) Budget below serial peak (50,000 < 98,304 B) still fails cleanly.
+        let err = search_with_admit(&snap, &q_2048, &|| Ok(()), &mut |b| {
+            if b > 50_000 {
+                Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 50_000,
+                    requested: b,
+                }))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(err, Err(Error::BudgetExceeded(_))));
+    }
+
+    #[test]
+    fn very_sparse_graph_filter_bypasses_mask_admission_under_tight_budget() {
+        // 16,384 frozen nodes (mask would require 2,048 B), with only 100 rows (0.61% < 1%)
+        // in `<urn:g:sparse>` and k = 1, exact_threshold = 0. Under a 1,500 B budget
+        // (below the 2,048 B mask, above the ~640 B exact scan reservation), the planner
+        // must reject ANN using the safe upper bound BEFORE admitting the NodeMask.
+        let n = 16_384usize;
+        let store = Store::in_memory(StoreOptions::default());
+        store.sequential_vector_builds(true);
+        let mut nq = String::with_capacity(n * 80);
+        for i in 0..n {
+            let ang = (i as f32) * 0.0002;
+            let lit = crate::vector::canonical(&[ang.cos(), ang.sin(), 0.0, 0.0]);
+            let g = if i < 100 { "sparse" } else { "other" };
+            nq.push_str(&format!(
+                "<urn:sp:{i:05}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> <urn:g:{g}> .\n"
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store.compact().unwrap();
+        let cfg = crate::vector::VectorIndexConfig {
+            hnsw: Some(crate::vector::HnswConfig {
+                m: 4,
+                ef_construction: 16,
+                ef_search: 16,
+            }),
+            exact_threshold: 0,
+            metric: Metric::Cosine,
+            ..crate::vector::VectorIndexConfig::new("urn:emb", 4)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let sparse_g = snap.lookup_iri("urn:g:sparse").unwrap().0;
+        let best_s = snap.lookup_iri("urn:sp:00000").unwrap().0;
+        let only_sparse = |g: u64| g == sparse_g;
+        let mask_bytes = NodeMask::bytes_for(n).unwrap();
+        assert_eq!(mask_bytes, 2_048);
+
+        let limit = 1_500u64;
+        assert!(limit < mask_bytes);
+        let mut peak = 0u64;
+        let (hits, info) = search_with_admit(
+            &snap,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 1,
+                metric: Metric::Cosine,
+                graph: &only_sparse,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+            &mut |b| {
+                peak = peak.max(b);
+                if b > limit {
+                    Err(Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Memory,
+                        limit,
+                        requested: b,
+                    }))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(info.method, "exact");
+        assert_eq!(info.reason, Some("the active graph holds few of the rows"));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].s, best_s);
+        assert!(
+            peak <= limit,
+            "peak={peak} must stay below mask_bytes={mask_bytes}"
+        );
     }
 }
