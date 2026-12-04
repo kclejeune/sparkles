@@ -27,8 +27,12 @@ fn allocation(bytes: usize) {
     }
 }
 
+// SAFETY: every allocation, zeroed allocation, deallocation, and reallocation is delegated
+// unchanged to `System`; the counters only observe sizes.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc`'s preconditions (`layout.size() > 0`),
+        // delegated directly to `System`.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             allocation(layout.size());
@@ -36,6 +40,8 @@ unsafe impl GlobalAlloc for Allocator {
         pointer
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc_zeroed`'s preconditions
+        // (`layout.size() > 0`), delegated directly to `System`.
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             allocation(layout.size());
@@ -43,9 +49,13 @@ unsafe impl GlobalAlloc for Allocator {
         pointer
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: caller upholds `GlobalAlloc::dealloc`'s preconditions that `pointer` was
+        // allocated by `System` with `layout`.
         unsafe { System.dealloc(pointer, layout) };
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, bytes: usize) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::realloc`'s preconditions for `pointer`,
+        // `layout`, and `bytes`, delegated directly to `System`.
         let pointer = unsafe { System.realloc(pointer, layout, bytes) };
         if !pointer.is_null() {
             allocation(bytes);

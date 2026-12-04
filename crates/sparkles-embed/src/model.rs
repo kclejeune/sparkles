@@ -71,12 +71,18 @@ impl Loaded {
             .map_err(|e| Error::Snapshot(format!("tokenizer.json: {e}")))?;
         tokenizer.with_padding(None);
 
-        // SAFETY: the files are memory-mapped while the tensors are copied out of them;
-        // a snapshot is not modified while it is in use (the store writes new snapshots
-        // to a staging directory and never rewrites a completed one).
+        // SAFETY: the files are memory-mapped while the tensors are copied out of them.
+        // Managed store snapshots are written to a staging directory and never rewritten
+        // once completed; unmanaged local path snapshots (`ModelSpec::new` / `Source::Path`)
+        // rely on the caller-upheld invariant that backing files remain unmodified for the
+        // mapping's lifetime.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&cfg.weights, dtype, &device) }
             .map_err(cerr)?;
         let weight_bytes = {
+            // SAFETY: managed store snapshots are staged before publication and never
+            // rewritten; unmanaged local path snapshots (`ModelSpec::new` / `Source::Path`)
+            // rely on the caller-upheld invariant that backing weight files remain
+            // unmodified while mapped to read tensor metadata.
             let st = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&cfg.weights) }
                 .map_err(cerr)?;
             st.tensors()

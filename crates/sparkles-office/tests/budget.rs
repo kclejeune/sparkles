@@ -17,6 +17,8 @@ struct Capped;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: allocations within `CAP` and all deallocations delegate unchanged to `System`;
+// requests over `CAP` return null as permitted by `GlobalAlloc`.
 unsafe impl GlobalAlloc for Capped {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let now = LIVE.fetch_add(l.size(), Ordering::Relaxed) + l.size();
@@ -25,10 +27,14 @@ unsafe impl GlobalAlloc for Capped {
             return std::ptr::null_mut();
         }
         PEAK.fetch_max(now, Ordering::Relaxed);
+        // SAFETY: caller upholds `GlobalAlloc::alloc`'s preconditions (`l.size() > 0`),
+        // delegated directly to `System`.
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size(), Ordering::Relaxed);
+        // SAFETY: caller upholds `GlobalAlloc::dealloc`'s preconditions that `p` was
+        // allocated by `System` with layout `l`.
         unsafe { System.dealloc(p, l) }
     }
 }

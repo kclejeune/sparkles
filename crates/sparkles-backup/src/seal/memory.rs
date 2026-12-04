@@ -12,10 +12,12 @@ pub(crate) struct LockedKey {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     used: usize,
 }
-// The mapping is immutable after construction and remains owned until the last
+// SAFETY: the mapping is immutable after construction and remains owned until the last
 // shared reference drops. Drop has exclusive access and zeroes before unmapping.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 unsafe impl Send for LockedKey {}
+// SAFETY: shared references only read the immutable mapped key bytes; mutation happens
+// only in `Drop` with exclusive access.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 unsafe impl Sync for LockedKey {}
 impl LockedKey {
@@ -35,12 +37,14 @@ impl LockedKey {
                     "macOS protected repository keys require zero soft and hard core-dump limits",
                 ));
             }
-            // SAFETY: anonymous private mapping; all failures unmap before returning.
+            // SAFETY: `_SC_PAGESIZE` is a standard `sysconf` query with no pointer arguments.
             let length = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             if length < 1 || bytes.is_empty() || bytes.len() > length as usize {
                 return Err(unavailable());
             }
             let length = length as usize;
+            // SAFETY: anonymous private mapping of `length` bytes (`length >= 1`); every
+            // failure path below unmaps before returning.
             let mapping = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -54,22 +58,31 @@ impl LockedKey {
             if mapping == libc::MAP_FAILED {
                 return Err(unavailable());
             }
+            // SAFETY: `mapping` is a valid page-aligned allocation of `length` bytes checked
+            // against `MAP_FAILED`.
             let locked = unsafe { libc::mlock(mapping, length) } == 0;
             #[cfg(any(target_os = "linux", target_os = "android"))]
+            // SAFETY: `mapping` is a valid page-aligned mapping of `length` bytes from `mmap`.
             let excluded =
                 locked && unsafe { libc::madvise(mapping, length, libc::MADV_DONTDUMP) } == 0;
             // Darwin's advice zeroes still-wired pages when the mapping is deleted.
             // Core exclusion comes from the verified process limits, not this advice.
             #[cfg(target_os = "macos")]
+            // SAFETY: `mapping` is a valid page-aligned mapping of `length` bytes from `mmap`.
             let excluded = locked
                 && unsafe { libc::madvise(mapping, length, libc::MADV_ZERO_WIRED_PAGES) } == 0;
             if !excluded {
                 if locked {
+                    // SAFETY: `mapping` of `length` bytes was locked by `mlock` above.
                     unsafe { libc::munlock(mapping, length) };
                 }
+                // SAFETY: `mapping` of `length` bytes came from `mmap` above and is not used
+                // after unmapping.
                 unsafe { libc::munmap(mapping, length) };
                 return Err(unavailable());
             }
+            // SAFETY: `mapping` is a fresh anonymous page of `length >= bytes.len()` writable
+            // bytes disjoint from `bytes`, and `u8` has alignment 1.
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.cast::<u8>(), bytes.len())
             };
@@ -91,9 +104,9 @@ impl LockedKey {
 impl AsRef<[u8]> for LockedKey {
     fn as_ref(&self) -> &[u8] {
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        // SAFETY: construction allocated used initialized bytes; the mapping
-        // lives for self and cannot be mutated through shared references.
         {
+            // SAFETY: construction allocated `self.used` initialized bytes; the mapping
+            // lives for `self` and cannot be mutated through shared references.
             unsafe { std::slice::from_raw_parts(self.page.as_ptr(), self.used) }
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
@@ -117,11 +130,12 @@ impl Drop for LockedKey {
 #[cfg(target_os = "macos")]
 pub(crate) fn core_dumps_disabled() -> bool {
     let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-    // SAFETY: getrlimit initializes this structure on success, which is checked
-    // before assume_init. A nonzero hard ceiling could allow cores to be re-enabled.
+    // SAFETY: `limits.as_mut_ptr()` points to valid writable storage for `libc::rlimit`.
+    // A nonzero hard ceiling could allow cores to be re-enabled.
     if unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) } != 0 {
         return false;
     }
+    // SAFETY: `getrlimit` returned 0 above, which initializes `limits`.
     let limits = unsafe { limits.assume_init() };
     limits.rlim_cur == 0 && limits.rlim_max == 0
 }
@@ -139,11 +153,12 @@ mod macos_tests {
 
     fn limits() -> libc::rlimit {
         let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-        // SAFETY: a successful getrlimit initializes the structure.
         assert_eq!(
+            // SAFETY: `limits.as_mut_ptr()` points to valid writable storage for `libc::rlimit`.
             unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) },
             0
         );
+        // SAFETY: the preceding `assert_eq!` verified `getrlimit` returned 0 and initialized `limits`.
         unsafe { limits.assume_init() }
     }
 
@@ -157,8 +172,12 @@ mod macos_tests {
                 let mut before = limits();
                 before.rlim_cur = 0;
                 assert_ne!(before.rlim_max, 0);
-                // SAFETY: only this child changes its own soft limit.
-                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &before) }, 0);
+                // Only this isolated child process lowers its own soft limit.
+                assert_eq!(
+                    // SAFETY: `&before` points to a valid, initialized, readable `libc::rlimit`.
+                    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &before) },
+                    0
+                );
                 assert!(!core_dumps_disabled());
                 assert!(LockedKey::new(Zeroizing::new([3; 32])).is_err());
                 assert_eq!(limits().rlim_max, before.rlim_max);
@@ -180,8 +199,12 @@ mod macos_tests {
                 rlim_cur: 1,
                 rlim_max: 0,
             };
-            // SAFETY: this invalid request must fail; it cannot raise the hard ceiling.
-            assert_ne!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) }, 0);
+            // This invalid request must fail and cannot raise the hard ceiling.
+            assert_ne!(
+                // SAFETY: `&raised` points to a valid, initialized, readable `libc::rlimit`.
+                unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) },
+                0
+            );
             assert!(core_dumps_disabled());
             return;
         }
