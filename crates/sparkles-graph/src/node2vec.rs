@@ -786,10 +786,18 @@ impl<'a> AliasTable<'a> {
     }
 }
 
+/// Maximum bounded rejection trials per second-order walk step before falling back to a
+/// single-pass class-stratified reservoir scan.
+const BOUNDED_REJECTION_TRIALS: usize = 64;
+
 /// Per-node Vose alias table over outgoing edges of a weighted graph.
 struct EdgeAlias<'a> {
     prob: Buffer<'a, f64>,
     alias: Buffer<'a, u32>,
+    /// Upper bound on `(row_total / min_pos_w)` across rows with `2 <= deg <= BOUNDED_REJECTION_TRIALS`
+    /// and at least two positive weights, used to detect when edge-weight amplification can lift a
+    /// zero-threshold (`< 2^-64`) bias class to an above-floor (`>= 2^-64`) transition probability.
+    max_small_row_amp: f64,
 }
 
 impl<'a> EdgeAlias<'a> {
@@ -810,6 +818,7 @@ impl<'a> EdgeAlias<'a> {
             Buffer::new("edge-alias-prob", m, ctl)?.filled(0.0f64, work, "edge-alias")?;
         let mut alias = Buffer::new("edge-alias-idx", m, ctl)?.filled(0u32, work, "edge-alias")?;
         let mut worklist = Buffer::new("edge-alias-worklist", max_degree, ctl)?;
+        let mut max_small_row_amp = 0.0f64;
         for u in 0..n as u32 {
             work.tick("edge-alias")?;
             let range = g.out.range(u);
@@ -822,6 +831,8 @@ impl<'a> EdgeAlias<'a> {
             }
             worklist.clear();
             let mut total = 0.0f64;
+            let mut min_pos_w = f64::INFINITY;
+            let mut pos_count = 0usize;
             for (dst, &wi) in prob[range.clone()].iter_mut().zip(&weights[range.clone()]) {
                 work.tick("edge-alias")?;
                 if !wi.is_finite() || wi < 0.0 {
@@ -831,6 +842,12 @@ impl<'a> EdgeAlias<'a> {
                     ));
                 }
                 let w = wi as f64;
+                if w > 0.0 {
+                    if w < min_pos_w {
+                        min_pos_w = w;
+                    }
+                    pos_count += 1;
+                }
                 total += w;
                 *dst = w;
                 worklist.push(0)?;
@@ -839,6 +856,12 @@ impl<'a> EdgeAlias<'a> {
                 prob[range.start] = 0.0;
                 alias[range.start] = u32::MAX;
                 continue;
+            }
+            if k <= BOUNDED_REJECTION_TRIALS && pos_count >= 2 {
+                let amp = total / min_pos_w;
+                if amp > max_small_row_amp {
+                    max_small_row_amp = amp;
+                }
             }
             build_vose_slice(
                 &mut prob[range.clone()],
@@ -850,7 +873,11 @@ impl<'a> EdgeAlias<'a> {
             )?;
         }
         drop(worklist);
-        Ok(Self { prob, alias })
+        Ok(Self {
+            prob,
+            alias,
+            max_small_row_amp,
+        })
     }
 
     #[inline]
@@ -886,6 +913,9 @@ struct Bias {
     thresh_out: u128,
     min_non_return_thresh: u128,
     max_non_return_thresh: u128,
+    /// Largest normalized bias factor whose 64-bit threshold quantized to `0` (`0.0` when
+    /// every class threshold is non-zero).
+    max_zero_thresh_norm: f64,
     unbiased: bool,
     q_is_one: bool,
 }
@@ -899,6 +929,16 @@ impl Bias {
         let thresh_return = prob_threshold_u128(norm_return);
         let thresh_common = prob_threshold_u128(norm_common);
         let thresh_out = prob_threshold_u128(norm_out);
+        let mut max_zero_thresh_norm = 0.0f64;
+        for (norm, thresh) in [
+            (norm_return, thresh_return),
+            (norm_common, thresh_common),
+            (norm_out, thresh_out),
+        ] {
+            if thresh == 0 && norm > max_zero_thresh_norm {
+                max_zero_thresh_norm = norm;
+            }
+        }
         Self {
             return_factor: p.return_factor,
             in_out_factor: p.in_out_factor,
@@ -907,6 +947,7 @@ impl Bias {
             thresh_out,
             min_non_return_thresh: thresh_common.min(thresh_out),
             max_non_return_thresh: thresh_common.max(thresh_out),
+            max_zero_thresh_norm,
             unbiased: p.return_factor == 1.0 && p.in_out_factor == 1.0,
             q_is_one: p.in_out_factor == 1.0,
         }
@@ -921,7 +962,10 @@ impl Bias {
 /// threshold `0` (cannot spuriously accept on a zero draw), bounded proposals accept
 /// immediately whenever the dominant class is present, and fall back after `deg(cur).min(64)`
 /// rejections to a single-pass class-stratified reservoir scan normalized strictly over
-/// active classes in log-space.
+/// active classes in log-space. For bounded-degree rows (`deg(cur) <= 64`) where edge weights
+/// or multiplicity can amplify a zero-threshold bias class above `2^-64`, `step` enters the
+/// exact class-stratified scan directly so rejection trials cannot consume the rare fallback
+/// path while large hubs (`deg(cur) > 64`) keep O(1) bounded rejection.
 fn step(
     g: super::graph::GraphView<'_>,
     bias: &Bias,
@@ -971,7 +1015,17 @@ fn step(
         };
         return Ok(Some(row[j]));
     }
-    let max_trials = k.min(64);
+    const TWO_POW_NEG_64: f64 = 1.0 / 18_446_744_073_709_551_616.0;
+    if k <= BOUNDED_REJECTION_TRIALS && bias.max_zero_thresh_norm > 0.0 {
+        let amp = match edge_alias {
+            Some(ea) => ea.max_small_row_amp,
+            None => (k - 1) as f64,
+        };
+        if bias.max_zero_thresh_norm * amp >= TWO_POW_NEG_64 {
+            return step_fallback(g, bias, t, cur, row, rng, work);
+        }
+    }
+    let max_trials = k.min(BOUNDED_REJECTION_TRIALS);
     match edge_alias {
         None => {
             for _ in 0..max_trials {
@@ -3420,6 +3474,118 @@ mod tests {
         assert!(reservoir_replace(&mut r_after, 1.0, q_rare));
         let mut r_before = Rng::new(seed_for_first_u64(0));
         assert!(!reservoir_replace(&mut r_before, q_rare, 1.0));
+
+        // 6. Exact round-5 reviewer fixture: weighted `0 -> 1 (1), 0 -> 3 (1), 1 -> 2 (1),
+        //    1 -> 3 (2)` (plus reversed outgoing edge order) with `p = 1, q = 3 * 2^-66`.
+        //    Common node 3 has `thresh_common == 0` yet exact transition probability
+        //    `2q / (1 + 2q) > 2^-64`; verify end-to-end reachability through `step()`.
+        let q_r5 = 3.0 * 2.0f64.powi(-66);
+        let bias_r5 = Bias::new(&Params {
+            return_factor: 1.0,
+            in_out_factor: q_r5,
+            ..Params::default()
+        });
+        assert_eq!(bias_r5.thresh_common, 0);
+        assert_eq!(bias_r5.thresh_out, 1u128 << 64);
+
+        for (label, dsts, ws) in [
+            ("r5 exact [1,2]", [1u64, 3, 2, 3], [1.0f32, 1.0, 1.0, 2.0]),
+            (
+                "r5 reversed [2,1]",
+                [1u64, 3, 3, 2],
+                [1.0f32, 1.0, 2.0, 1.0],
+            ),
+        ] {
+            let g_r5 = Graph::build(
+                super::super::RawEdges {
+                    nodes: vec![0, 1, 2, 3],
+                    src: vec![0, 0, 1, 1],
+                    dst: dsts.to_vec(),
+                    w: Some(ws.to_vec()),
+                    symmetric: false,
+                },
+                super::super::Aggregate::None,
+                &Par::single(),
+                &ctl,
+            )
+            .unwrap();
+            let ea_r5 = EdgeAlias::build(g_r5.as_view(), 2, &ctl, &mut work).unwrap();
+            let mut r5_rng = Rng::new(seed_for_first_u64(0));
+            assert_eq!(
+                step(
+                    g_r5.as_view(),
+                    &bias_r5,
+                    Some(&ea_r5),
+                    Some(0),
+                    1,
+                    &mut r5_rng,
+                    &mut work
+                )
+                .unwrap(),
+                Some(3),
+                "{label}: end-to-end step() failed to reach common node 3 at q = 3 * 2^-66"
+            );
+        }
+
+        // Unweighted multi-edge amplification at `q = 3 * 2^-66`: `1 -> 2` (outward),
+        // `1 -> 3, 1 -> 4` (common) has total common probability `2q / (1 + 2q) > 2^-64`.
+        // Inside `step_fallback`, the 2 common edges use draw #1 in `reservoir_replace`,
+        // so draw #2 == 0 selects the common class end-to-end through `step()`.
+        let g_r5_unw = digraph(5, &[(0, 1), (0, 3), (0, 4), (1, 2), (1, 3), (1, 4)]);
+        let seed_draw2_zero = invert_splitmix_mixer(0).wrapping_sub(GAMMA.wrapping_mul(2)) ^ GAMMA;
+        let mut r5_unw_rng = Rng::new(seed_draw2_zero);
+        let picked_unw = step(
+            g_r5_unw.as_view(),
+            &bias_r5,
+            None,
+            Some(0),
+            1,
+            &mut r5_unw_rng,
+            &mut work,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            picked_unw == 3 || picked_unw == 4,
+            "unweighted multi-edge amplification at q = 3 * 2^-66 failed to reach common class: got {picked_unw}"
+        );
+
+        // 7. Large star hub (`k > 64`) with `p = 1, q = 3 * 2^-66` still stays on the O(1)
+        //    bounded rejection path (1 neighbor tick instead of scanning 10,000 leaves).
+        let star_leaves = 10_000usize;
+        let star_q = Graph::build(
+            super::super::RawEdges {
+                nodes: (0..=star_leaves as u64).collect(),
+                src: vec![0; star_leaves],
+                dst: (1..=star_leaves as u64).collect(),
+                w: Some(vec![1.0f32; star_leaves]),
+                symmetric: true,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &ctl,
+        )
+        .unwrap();
+        let ea_star_q = EdgeAlias::build(star_q.as_view(), star_leaves, &ctl, &mut work).unwrap();
+        ticks.set(0);
+        let mut star_rng = Rng::new(42);
+        let star_next = step(
+            star_q.as_view(),
+            &bias_r5,
+            Some(&ea_star_q),
+            Some(1),
+            0,
+            &mut star_rng,
+            &mut work,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(star_next != 1 && (1..=star_leaves as u32).contains(&star_next));
+        assert_eq!(
+            ticks.get(),
+            1,
+            "weighted star hub at q = 3 * 2^-66 scanned instead of accepting trial 1"
+        );
     }
 
     #[test]
