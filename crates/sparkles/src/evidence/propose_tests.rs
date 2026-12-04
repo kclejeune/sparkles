@@ -1213,3 +1213,228 @@ fn proposal_phase2_budget_and_mixed_batch_wrong_shape_fallback_parity() {
     assert_eq!(err.code(), "evidence-unavailable");
     assert!(err.to_string().contains(rev_bad.as_str()));
 }
+
+/// Proposal verification drains many deferred existing passages across multiple renditions
+/// in ascending requirement order with one `ev:normalizedText` read per rendition, preserving
+/// first-error precedence and tight memory-budget refusals.
+#[test]
+fn proposal_drain_handles_many_deferred_passages_with_one_scan_per_rendition_and_first_error() {
+    use oxrdf::{Literal, Term};
+    use sparkles_core::evidence::resolve::{
+        kind_iri, literal_read_counts, reset_literal_read_counts,
+    };
+
+    const EV: &str = "urn:x-sparkles:evidence:";
+    const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    const PROV_DERIVED: &str = "http://www.w3.org/ns/prov#wasDerivedFrom";
+    const OA: &str = "http://www.w3.org/ns/oa#";
+    const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+
+    let _dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(_dir.path()).unwrap();
+    let (settings, nonce) = configure_test_evidence(&ds);
+    let sg = oxrdf::GraphName::NamedNode(iri("urn:ev:sources"));
+    let op = iri("urn:op:drain-many");
+    let rev = iri("urn:rev:drain-many");
+    let q =
+        |sub: &NamedNode, p: &str, o: Term| oxrdf::Quad::new(sub.clone(), iri(p), o, sg.clone());
+    let lit = |v: &str| Term::Literal(Literal::new_simple_literal(v));
+    let int_lit =
+        |n: u64| Term::Literal(Literal::new_typed_literal(n.to_string(), iri(XSD_INTEGER)));
+
+    let mut quads = vec![
+        q(&op, RDF_TYPE, iri(&format!("{EV}Operation")).into()),
+        q(
+            &op,
+            &format!("{EV}datasetId"),
+            lit(&ds.dataset_id().to_string()),
+        ),
+        q(
+            &op,
+            &format!("{EV}branchId"),
+            lit(&ds.store().branch_id().to_string()),
+        ),
+        q(&op, &format!("{EV}commit"), int_lit(1)),
+        q(
+            &op,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ),
+        q(
+            &rev,
+            RDF_TYPE,
+            iri(kind_iri(RecordKind::SourceRevision)).into(),
+        ),
+        q(&rev, &format!("{EV}availabilityReceipt"), op.clone().into()),
+        q(
+            &rev,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ),
+    ];
+
+    const RENDITIONS: usize = 8;
+    const PER_RENDITION: usize = 25;
+    let mut rends = Vec::with_capacity(RENDITIONS);
+    for r in 0..RENDITIONS {
+        let rend = iri(&format!("urn:rend:drain:{r}"));
+        let text = format!("rendition-{r:02}: body text payload");
+        quads.push(q(
+            &rend,
+            RDF_TYPE,
+            iri(kind_iri(RecordKind::Rendition)).into(),
+        ));
+        quads.push(q(
+            &rend,
+            &format!("{EV}availabilityReceipt"),
+            op.clone().into(),
+        ));
+        quads.push(q(
+            &rend,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ));
+        quads.push(q(&rend, PROV_DERIVED, rev.clone().into()));
+        quads.push(q(&rend, &format!("{EV}normalizedText"), lit(&text)));
+        rends.push(rend);
+    }
+
+    let ok_digest = Sha256Digest::of_bytes(b"body", &Control::none()).unwrap();
+    let bad_digest = Sha256Digest::of_bytes(b"XXXX", &Control::none()).unwrap();
+    let mut ok_passages = Vec::with_capacity(RENDITIONS * PER_RENDITION);
+    for k in 0..PER_RENDITION {
+        for (r, rend) in rends.iter().enumerate() {
+            let pass = iri(&format!("urn:pass:drain:{r}:{k}"));
+            let sel = iri(&format!("urn:pass:drain:{r}:{k}#sel"));
+            quads.push(q(
+                &pass,
+                RDF_TYPE,
+                iri(kind_iri(RecordKind::Passage)).into(),
+            ));
+            quads.push(q(
+                &pass,
+                &format!("{EV}availabilityReceipt"),
+                op.clone().into(),
+            ));
+            quads.push(q(
+                &pass,
+                &format!("{EV}graphProtection"),
+                lit(&nonce.to_string()),
+            ));
+            quads.push(q(&pass, &format!("{EV}sourceRevision"), rev.clone().into()));
+            quads.push(q(&pass, &format!("{OA}hasSource"), rend.clone().into()));
+            quads.push(q(&pass, &format!("{OA}hasSelector"), sel.clone().into()));
+            quads.push(q(&sel, &format!("{OA}start"), int_lit(14)));
+            quads.push(q(&sel, &format!("{OA}end"), int_lit(18)));
+            quads.push(q(
+                &pass,
+                &format!("{EV}textDigest"),
+                lit(&ok_digest.to_string()),
+            ));
+            ok_passages.push((pass, rend.clone()));
+        }
+    }
+
+    // Two invalid existing passages on different renditions to test first-error ordering.
+    let mut bad_passages = Vec::new();
+    for (idx, r) in [(0usize, 2usize), (1usize, 5usize)] {
+        let pass = iri(&format!("urn:pass:drain:bad:{idx}"));
+        let sel = iri(&format!("urn:pass:drain:bad:{idx}#sel"));
+        let rend = &rends[r];
+        quads.push(q(
+            &pass,
+            RDF_TYPE,
+            iri(kind_iri(RecordKind::Passage)).into(),
+        ));
+        quads.push(q(
+            &pass,
+            &format!("{EV}availabilityReceipt"),
+            op.clone().into(),
+        ));
+        quads.push(q(
+            &pass,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ));
+        quads.push(q(&pass, &format!("{EV}sourceRevision"), rev.clone().into()));
+        quads.push(q(&pass, &format!("{OA}hasSource"), rend.clone().into()));
+        quads.push(q(&pass, &format!("{OA}hasSelector"), sel.clone().into()));
+        quads.push(q(&sel, &format!("{OA}start"), int_lit(14)));
+        quads.push(q(&sel, &format!("{OA}end"), int_lit(18)));
+        quads.push(q(
+            &pass,
+            &format!("{EV}textDigest"),
+            lit(&bad_digest.to_string()),
+        ));
+        bad_passages.push((pass, rend.clone()));
+    }
+
+    insert_managed_quads(&ds, quads);
+    ds.store().compact().unwrap();
+
+    // 1. All 200 valid deferred passages across 8 renditions verify in 8 literal reads.
+    let valid_input = EvidenceInput {
+        references: ok_passages
+            .iter()
+            .enumerate()
+            .map(|(i, (pass, rend))| EvidenceRefInput {
+                version: RecordVersion::V1,
+                key: key(&format!("ref-ok-{i}")),
+                occurrence_key: key(&format!("ref-ok-{i}")),
+                target: EvidenceRefTarget::Passage {
+                    revision: RecordRef::Existing(rev.clone()),
+                    rendition: RecordRef::Existing(rend.clone()),
+                    passage: RecordRef::Existing(pass.clone()),
+                },
+            })
+            .collect(),
+        ..Default::default()
+    };
+    reset_literal_read_counts();
+    run_verify(&ds, &settings, &valid_input, MEMORY_BYTES).unwrap();
+    assert_eq!(literal_read_counts(), (RENDITIONS, 0));
+
+    // 2. First-error ordering: bad_passages[1] listed before bad_passages[0] reports
+    //    bad_passages[1] even though its rendition index is larger.
+    let ordered_bad = EvidenceInput {
+        references: vec![
+            EvidenceRefInput {
+                version: RecordVersion::V1,
+                key: key("ref-good"),
+                occurrence_key: key("ref-good"),
+                target: EvidenceRefTarget::Passage {
+                    revision: RecordRef::Existing(rev.clone()),
+                    rendition: RecordRef::Existing(ok_passages[0].1.clone()),
+                    passage: RecordRef::Existing(ok_passages[0].0.clone()),
+                },
+            },
+            EvidenceRefInput {
+                version: RecordVersion::V1,
+                key: key("ref-bad-first"),
+                occurrence_key: key("ref-bad-first"),
+                target: EvidenceRefTarget::Passage {
+                    revision: RecordRef::Existing(rev.clone()),
+                    rendition: RecordRef::Existing(bad_passages[1].1.clone()),
+                    passage: RecordRef::Existing(bad_passages[1].0.clone()),
+                },
+            },
+            EvidenceRefInput {
+                version: RecordVersion::V1,
+                key: key("ref-bad-second"),
+                occurrence_key: key("ref-bad-second"),
+                target: EvidenceRefTarget::Passage {
+                    revision: RecordRef::Existing(rev.clone()),
+                    rendition: RecordRef::Existing(bad_passages[0].1.clone()),
+                    passage: RecordRef::Existing(bad_passages[0].0.clone()),
+                },
+            },
+        ],
+        ..Default::default()
+    };
+    let err = run_verify(&ds, &settings, &ordered_bad, MEMORY_BYTES).unwrap_err();
+    assert_eq!(err.code(), "span-mismatch");
+    assert!(
+        err.to_string().contains(bad_passages[1].0.as_str()),
+        "expected first bad passage, got: {err}"
+    );
+}

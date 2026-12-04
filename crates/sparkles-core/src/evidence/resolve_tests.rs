@@ -2762,3 +2762,805 @@ fn single_object_in_graph_distinguishes_none_one_and_many() {
         .unwrap();
     assert_eq!(filtered, SingleObject::One(Some("first".to_string())));
 }
+
+/// Build an authenticated operation, revision, renditions, and passages in one evidence
+/// store batch and compact so `ev:normalizedText` lives in `Vocab` (enabling Phase 1
+/// deferral). Each entry in `passages` is `(passage_iri, rendition_idx, start, end, digest_override)`.
+fn build_deferred_passage_fixture(
+    rendition_texts: &[&str],
+    passages: &[(&str, usize, u64, u64, Option<Sha256Digest>)],
+) -> (Store, NamedNode, Vec<NamedNode>, Vec<NamedNode>) {
+    let (s, nonce) = configured_evidence_store();
+    let sg = oxrdf::GraphName::NamedNode(iri("urn:ev:sources"));
+    let op = iri("urn:op:deferred");
+    let rev = iri("urn:rev:deferred");
+    let q =
+        |sub: &NamedNode, p: &str, o: Term| oxrdf::Quad::new(sub.clone(), iri(p), o, sg.clone());
+    let lit = |v: &str| Term::Literal(Literal::new_simple_literal(v));
+    let int_lit =
+        |n: u64| Term::Literal(Literal::new_typed_literal(n.to_string(), iri(XSD_INTEGER)));
+
+    let mut quads = vec![
+        q(&op, RDF_TYPE, iri(&format!("{EV}Operation")).into()),
+        q(
+            &op,
+            &format!("{EV}datasetId"),
+            lit(&s.dataset_id().to_string()),
+        ),
+        q(
+            &op,
+            &format!("{EV}branchId"),
+            lit(&s.branch_id().to_string()),
+        ),
+        q(&op, &format!("{EV}commit"), int_lit(1)),
+        q(
+            &op,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ),
+        q(
+            &rev,
+            RDF_TYPE,
+            iri(kind_iri(RecordKind::SourceRevision)).into(),
+        ),
+        q(&rev, &format!("{EV}availabilityReceipt"), op.clone().into()),
+        q(
+            &rev,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ),
+    ];
+
+    let mut renditions = Vec::with_capacity(rendition_texts.len());
+    for (r_idx, text) in rendition_texts.iter().enumerate() {
+        let rend = iri(&format!("urn:rend:deferred:{r_idx}"));
+        quads.push(q(
+            &rend,
+            RDF_TYPE,
+            iri(kind_iri(RecordKind::Rendition)).into(),
+        ));
+        quads.push(q(
+            &rend,
+            &format!("{EV}availabilityReceipt"),
+            op.clone().into(),
+        ));
+        quads.push(q(
+            &rend,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ));
+        quads.push(q(&rend, PROV_WAS_DERIVED_FROM, rev.clone().into()));
+        quads.push(q(&rend, &format!("{EV}normalizedText"), lit(text)));
+        renditions.push(rend);
+    }
+
+    let mut passage_iris = Vec::with_capacity(passages.len());
+    for &(p_str, r_idx, start, end, digest_override) in passages {
+        let pass = iri(p_str);
+        let sel = iri(&format!("{p_str}#sel"));
+        let rend = &renditions[r_idx];
+        let digest = digest_override.unwrap_or_else(|| {
+            let text = rendition_texts[r_idx];
+            let slice = &text[start as usize..end as usize];
+            Sha256Digest::of_bytes(slice.as_bytes(), &Control::none()).unwrap()
+        });
+        quads.push(q(
+            &pass,
+            RDF_TYPE,
+            iri(kind_iri(RecordKind::Passage)).into(),
+        ));
+        quads.push(q(
+            &pass,
+            &format!("{EV}availabilityReceipt"),
+            op.clone().into(),
+        ));
+        quads.push(q(
+            &pass,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ));
+        quads.push(q(&pass, &format!("{EV}sourceRevision"), rev.clone().into()));
+        quads.push(q(&pass, &format!("{OA}hasSource"), rend.clone().into()));
+        quads.push(q(&pass, &format!("{OA}hasSelector"), sel.clone().into()));
+        quads.push(q(&sel, &format!("{OA}start"), int_lit(start)));
+        quads.push(q(&sel, &format!("{OA}end"), int_lit(end)));
+        quads.push(q(
+            &pass,
+            &format!("{EV}textDigest"),
+            lit(&digest.to_string()),
+        ));
+        passage_iris.push(pass);
+    }
+
+    insert_managed_quads(&s, quads);
+    s.compact().unwrap();
+    (s, rev, renditions, passage_iris)
+}
+
+#[test]
+fn pending_passages_warm_repeated_rendition_scans_once_and_dedups() {
+    let text = "alpha beta gamma delta epsilon zeta eta theta";
+    let (s, rev, rends, passages) = build_deferred_passage_fixture(
+        &[text],
+        &[
+            ("urn:pass:warm:0", 0, 0, 5, None),
+            ("urn:pass:warm:1", 0, 6, 10, None),
+            ("urn:pass:warm:2", 0, 11, 16, None),
+            ("urn:pass:warm:3", 0, 17, 22, None),
+        ],
+    );
+
+    let mut r = resolver();
+    PASSAGE_TEXT_SCANS.with(|c| c.set(0));
+    SIMPLE_LITERAL_READS.with(|c| c.set(0));
+
+    // Enqueue 3 passages plus duplicates of passage 0 and 1.
+    for (req_idx, p_idx) in [(1, 0), (2, 1), (3, 0), (4, 2), (5, 1)] {
+        let probe = r
+            .probe_record_with_selection_at(
+                passages[p_idx].as_str(),
+                &s,
+                &s,
+                Some(&all()),
+                &passages[p_idx],
+                &[RecordKind::Passage],
+                SelectionRequirements {
+                    passage_lineage: true,
+                    ..Default::default()
+                },
+                req_idx,
+            )
+            .unwrap();
+        assert_eq!(probe, SelectionProbe::DeferredLiteralShape);
+    }
+    assert_eq!(PASSAGE_TEXT_SCANS.with(std::cell::Cell::get), 0);
+    assert_eq!(SIMPLE_LITERAL_READS.with(std::cell::Cell::get), 0);
+    r.record_graphs
+        .as_ref()
+        .unwrap()
+        .pending_passages
+        .assert_invariants();
+
+    // Draining yields exact deduplicated req_idx order (1, 2, 4) with a single text scan.
+    let mut drained = Vec::new();
+    while let Some(req_idx) = r.next_pending_passage_req_idx() {
+        drained.push(req_idx);
+        let outcome = r.verify_next_pending_passage(&s, &s, Some(&all()));
+        outcome.result.unwrap();
+        assert!(outcome.shape_confirmed);
+        r.record_graphs
+            .as_ref()
+            .unwrap()
+            .pending_passages
+            .assert_invariants();
+    }
+    assert_eq!(drained, vec![1, 2, 4]);
+    assert_eq!(PASSAGE_TEXT_SCANS.with(std::cell::Cell::get), 1);
+    assert_eq!(SIMPLE_LITERAL_READS.with(std::cell::Cell::get), 1);
+
+    // Re-probing verified passages on the warm resolver hits verified_passages with 0 new scans.
+    for p in &passages[..3] {
+        let probe = r
+            .probe_record_with_selection_at(
+                p.as_str(),
+                &s,
+                &s,
+                Some(&all()),
+                p,
+                &[RecordKind::Passage],
+                SelectionRequirements {
+                    passage_lineage: true,
+                    ..Default::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(probe, SelectionProbe::Complete);
+    }
+    assert_eq!(r.next_pending_passage_req_idx(), None);
+    assert_eq!(PASSAGE_TEXT_SCANS.with(std::cell::Cell::get), 1);
+    assert_eq!(SIMPLE_LITERAL_READS.with(std::cell::Cell::get), 1);
+
+    // Enqueue a fresh 4th passage on the same warm rendition and share a proposed-passage scan.
+    let probe = r
+        .probe_record_with_selection_at(
+            passages[3].as_str(),
+            &s,
+            &s,
+            Some(&all()),
+            &passages[3],
+            &[RecordKind::Passage],
+            SelectionRequirements {
+                passage_lineage: true,
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+    assert_eq!(probe, SelectionProbe::DeferredLiteralShape);
+    let proposed_digest = Sha256Digest::of_bytes(b"epsilon", &Control::none()).unwrap();
+    let prop_outcome = r.verify_proposed_passages_checked(
+        &s,
+        &s,
+        Some(&all()),
+        &rends[0],
+        &[ProposedPassage {
+            key: "prop-0",
+            revision: &rev,
+            start: 23,
+            end: 30,
+            text_digest: proposed_digest,
+            quote: Some("epsilon"),
+        }],
+        25,
+    );
+    prop_outcome.result.unwrap();
+    assert_eq!(r.next_pending_passage_req_idx(), None);
+    assert_eq!(SIMPLE_LITERAL_READS.with(std::cell::Cell::get), 2);
+}
+
+#[test]
+fn pending_passages_many_renditions_each_scanned_once_in_req_order() {
+    const RENDITIONS: usize = 48;
+    const PER_RENDITION: usize = 3;
+    let texts_owned: Vec<String> = (0..RENDITIONS)
+        .map(|r| format!("rendition-{r:03}: partA partB partC"))
+        .collect();
+    let texts: Vec<&str> = texts_owned.iter().map(String::as_str).collect();
+    let mut passage_specs_owned: Vec<(String, usize, u64, u64)> = Vec::new();
+    for k in 0..PER_RENDITION {
+        for r in 0..RENDITIONS {
+            let start = 15 + (k as u64) * 6;
+            passage_specs_owned.push((format!("urn:pass:many:{r}:{k}"), r, start, start + 5));
+        }
+    }
+    let passage_specs: Vec<(&str, usize, u64, u64, Option<Sha256Digest>)> = passage_specs_owned
+        .iter()
+        .map(|(p, r, s, e)| (p.as_str(), *r, *s, *e, None))
+        .collect();
+    let (s, _rev, _rends, passages) = build_deferred_passage_fixture(&texts, &passage_specs);
+
+    // 1. Interleaved monotonic probing across 48 renditions.
+    let mut r = resolver();
+    PASSAGE_TEXT_SCANS.with(|c| c.set(0));
+    SIMPLE_LITERAL_READS.with(|c| c.set(0));
+    for (req_idx, pass) in passages.iter().enumerate() {
+        let probe = r
+            .probe_record_with_selection_at(
+                pass.as_str(),
+                &s,
+                &s,
+                Some(&all()),
+                pass,
+                &[RecordKind::Passage],
+                SelectionRequirements {
+                    passage_lineage: true,
+                    ..Default::default()
+                },
+                req_idx,
+            )
+            .unwrap();
+        assert_eq!(probe, SelectionProbe::DeferredLiteralShape);
+    }
+    r.record_graphs
+        .as_ref()
+        .unwrap()
+        .pending_passages
+        .assert_invariants();
+
+    let mut drained = Vec::new();
+    while let Some(req_idx) = r.next_pending_passage_req_idx() {
+        drained.push(req_idx);
+        r.verify_next_pending_passage(&s, &s, Some(&all()))
+            .result
+            .unwrap();
+    }
+    assert_eq!(drained, (0..passages.len()).collect::<Vec<_>>());
+    assert_eq!(PASSAGE_TEXT_SCANS.with(std::cell::Cell::get), RENDITIONS);
+    assert_eq!(SIMPLE_LITERAL_READS.with(std::cell::Cell::get), RENDITIONS);
+
+    // 2. Out-of-order req_idx probing exercises the min-heap fallback and still drains in
+    //    exact ascending req_idx order with one scan per touched rendition.
+    let mut r_ooo = resolver();
+    PASSAGE_TEXT_SCANS.with(|c| c.set(0));
+    let ooo_reqs = [50usize, 10, 30, 20, 40, 5];
+    for (i, &req_idx) in ooo_reqs.iter().enumerate() {
+        let pass = &passages[i];
+        r_ooo
+            .probe_record_with_selection_at(
+                pass.as_str(),
+                &s,
+                &s,
+                Some(&all()),
+                pass,
+                &[RecordKind::Passage],
+                SelectionRequirements::default(),
+                req_idx,
+            )
+            .unwrap();
+    }
+    r_ooo
+        .record_graphs
+        .as_ref()
+        .unwrap()
+        .pending_passages
+        .assert_invariants();
+    let mut ooo_drained = Vec::new();
+    while let Some(req_idx) = r_ooo.next_pending_passage_req_idx() {
+        ooo_drained.push(req_idx);
+        r_ooo
+            .verify_next_pending_passage(&s, &s, Some(&all()))
+            .result
+            .unwrap();
+    }
+    assert_eq!(ooo_drained, vec![5, 10, 20, 30, 40, 50]);
+    assert_eq!(
+        PASSAGE_TEXT_SCANS.with(std::cell::Cell::get),
+        ooo_reqs.len()
+    );
+}
+
+#[test]
+fn pending_passages_preserve_first_error_req_idx_and_revalidate_on_access_or_snapshot_change() {
+    let bad_digest = Sha256Digest::of_bytes(b"wrong-content", &Control::none()).unwrap();
+    let text_a = "rendition-a: hello world sample";
+    let text_b = "rendition-b: alpha beta gamma";
+    let (s, rev, rends, passages) = build_deferred_passage_fixture(
+        &[text_a, text_b],
+        &[
+            // 0: valid on rend 0
+            ("urn:pass:err:a0", 0, 13, 18, None),
+            // 1: bad digest on rend 0 (earlier error)
+            ("urn:pass:err:a1", 0, 19, 24, Some(bad_digest)),
+            // 2: bad digest on rend 0 (later error)
+            ("urn:pass:err:a2", 0, 25, 31, Some(bad_digest)),
+            // 3: valid on rend 1
+            ("urn:pass:err:b0", 1, 13, 18, None),
+            // 4: bad digest on rend 1
+            ("urn:pass:err:b1", 1, 19, 23, Some(bad_digest)),
+        ],
+    );
+
+    // 1. Proposed-passage verification on rend 0 reports the earliest failing pending
+    //    passage (`req_idx = 5`) even when a later failing passage (`req_idx = 9`) was
+    //    enqueued first (out-of-order).
+    let mut r = resolver();
+    for (p_idx, req_idx) in [(0, 2), (2, 9), (1, 5)] {
+        r.probe_record_with_selection_at(
+            passages[p_idx].as_str(),
+            &s,
+            &s,
+            Some(&all()),
+            &passages[p_idx],
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            req_idx,
+        )
+        .unwrap();
+    }
+    let prop_digest = Sha256Digest::of_bytes(b"hello", &Control::none()).unwrap();
+    let outcome = r.verify_proposed_passages_checked(
+        &s,
+        &s,
+        Some(&all()),
+        &rends[0],
+        &[ProposedPassage {
+            key: "prop-a",
+            revision: &rev,
+            start: 13,
+            end: 18,
+            text_digest: prop_digest,
+            quote: Some("hello"),
+        }],
+        12,
+    );
+    assert_eq!(outcome.failed_req_idx, Some(5));
+    let err = outcome.result.unwrap_err();
+    assert_eq!(err.code(), "span-mismatch");
+    assert!(
+        err.to_string().contains("urn:pass:err:a1"),
+        "expected earliest bad passage, got: {err}"
+    );
+    // Valid passage 0 was promoted and failing passage 1 was removed; passage 2 (req_idx=9) remains.
+    assert_eq!(r.next_pending_passage_req_idx(), Some(9));
+
+    // 2. Changed GraphAccess revalidates eagerly instead of trusting the prior view's queue.
+    let mut r_access = resolver();
+    let access_all = all();
+    let access_other = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(["urn:ev:sources", "urn:extra"], &[])),
+        Graphs::none(),
+    ));
+    let access_denied = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(["urn:unrelated"], &[])),
+        Graphs::none(),
+    ));
+    let hide_rend_text = Protection {
+        name: "hide_rend_text".into(),
+        predicates: Some(vec![format!("{EV}normalizedText")]),
+        classes: None,
+        subclasses: false,
+        graphs: None,
+        pattern: None,
+        prefixes: Default::default(),
+        hide_inferences: false,
+    };
+    let access_masked = Arc::new(GraphAccess::with_triples(
+        Graphs::All,
+        Graphs::All,
+        TripleRules {
+            rules: vec![Rule {
+                protection: Arc::new(hide_rend_text),
+                read: Graphs::none(),
+                write: Graphs::none(),
+            }],
+            caller: Default::default(),
+            limits: Default::default(),
+        },
+    ));
+    // Enqueue under two distinct views with cross-view ordering (req_idx 10 under access_all,
+    // req_idx 4 under access_other, req_idx 12 under access_all).
+    r_access
+        .probe_record_with_selection_at(
+            passages[0].as_str(),
+            &s,
+            &s,
+            Some(&access_all),
+            &passages[0],
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            10,
+        )
+        .unwrap();
+    r_access
+        .probe_record_with_selection_at(
+            passages[3].as_str(),
+            &s,
+            &s,
+            Some(&access_other),
+            &passages[3],
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            4,
+        )
+        .unwrap();
+    r_access
+        .probe_record_with_selection_at(
+            passages[4].as_str(),
+            &s,
+            &s,
+            Some(&access_all),
+            &passages[4],
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            12,
+        )
+        .unwrap();
+    r_access
+        .record_graphs
+        .as_ref()
+        .unwrap()
+        .pending_passages
+        .assert_invariants();
+    // Earliest across both views is req_idx = 4 (passages[3] in access_other).
+    assert_eq!(r_access.next_pending_passage_req_idx(), Some(4));
+    // Total graph denial fails early in prepare_record_view without mutating the queue.
+    let denied = r_access.verify_next_pending_passage(&s, &s, Some(&access_denied));
+    assert_eq!(denied.result.unwrap_err().code(), "evidence-unavailable");
+    assert_eq!(r_access.next_pending_passage_req_idx(), Some(4));
+    // Changed GraphAccess that binds a new view detects `(view_key, index)` mismatch,
+    // removes the front slot from access_other, and re-verifies eagerly under access_masked.
+    let masked = r_access.verify_next_pending_passage(&s, &s, Some(&access_masked));
+    assert_eq!(masked.result.unwrap_err().code(), "evidence-unavailable");
+    // Remaining pending entries in access_all are still intact in order (10 then 12).
+    assert_eq!(r_access.next_pending_passage_req_idx(), Some(10));
+    r_access
+        .verify_next_pending_passage(&s, &s, Some(&access_all))
+        .result
+        .unwrap();
+    assert_eq!(r_access.next_pending_passage_req_idx(), Some(12));
+    assert_eq!(
+        r_access
+            .verify_next_pending_passage(&s, &s, Some(&access_all))
+            .result
+            .unwrap_err()
+            .code(),
+        "span-mismatch"
+    );
+    assert_eq!(r_access.next_pending_passage_req_idx(), None);
+
+    // 3. Advancing the live snapshot commit on an unpinned resolver triggers eager
+    //    revalidation on the new snapshot without losing subsequent queued entries.
+    let mut r_snap = resolver();
+    r_snap
+        .probe_record_with_selection_at(
+            passages[0].as_str(),
+            &s,
+            &s,
+            Some(&access_all),
+            &passages[0],
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            1,
+        )
+        .unwrap();
+    r_snap
+        .probe_record_with_selection_at(
+            passages[3].as_str(),
+            &s,
+            &s,
+            Some(&access_all),
+            &passages[3],
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            2,
+        )
+        .unwrap();
+    // Advance commit sequence with an unrelated triple.
+    upd(
+        &s,
+        "INSERT DATA { GRAPH <urn:unrelated> { <urn:x> <urn:y> <urn:z> } }",
+    );
+    assert_eq!(r_snap.next_pending_passage_req_idx(), Some(1));
+    let out1 = r_snap.verify_next_pending_passage(&s, &s, Some(&access_all));
+    out1.result.unwrap();
+    assert!(!out1.shape_confirmed);
+    assert_eq!(r_snap.next_pending_passage_req_idx(), Some(2));
+    let out2 = r_snap.verify_next_pending_passage(&s, &s, Some(&access_all));
+    out2.result.unwrap();
+    assert_eq!(r_snap.next_pending_passage_req_idx(), None);
+}
+
+#[test]
+fn pending_passages_pre_admit_index_growth_and_refuse_under_tight_budget() {
+    let make_pending = |i: usize, rend_idx: usize, req_idx: usize| PendingPassage {
+        key: format!("urn:pass:budget:{i:05}"),
+        req_idx,
+        passage: iri(&format!("urn:pass:budget:{i:05}")),
+        graph: iri("urn:ev:sources"),
+        rendition_graph: iri("urn:ev:sources"),
+        span: VerifiedSpan {
+            rendition: iri(&format!("urn:rend:budget:{rend_idx:04}")),
+            start: 0,
+            end: 5,
+            text_digest: Sha256Digest::of_bytes(b"hello", &Control::none()).unwrap(),
+        },
+        passage_lineage: true,
+        outcome: None,
+    };
+    let vk = ViewKey {
+        dataset: Uuid::nil(),
+        branch: Uuid::nil(),
+        commit: 1,
+    };
+
+    // 1. Measure steady-state and peak accounting across 400 inserts over 40 renditions,
+    //    verify removals + churn, and confirm full release when drained.
+    let prep = Preparation::new(Control::none(), MEMORY_BYTES).unwrap();
+    let base = prep.inner_used();
+    let mut pq = PendingPassages::new(&prep).unwrap();
+    for i in 0..400usize {
+        pq.enqueue(&prep, (vk, 0), make_pending(i, i % 40, i))
+            .unwrap();
+        // Duplicate enqueue must add zero charge and keep invariants exact.
+        let used_before_dup = prep.inner_used();
+        pq.enqueue(&prep, (vk, 0), make_pending(i, i % 40, i + 10_000))
+            .unwrap();
+        assert_eq!(prep.inner_used(), used_before_dup);
+    }
+    pq.assert_invariants();
+    let loaded_used = prep.inner_used();
+    assert!(
+        loaded_used > base + 100_000,
+        "indexed pending structures must stay charged: base={base} loaded={loaded_used}"
+    );
+    // Drain all entries and confirm reservations return to baseline.
+    while let Some(front) = pq.peek_front() {
+        let _ = pq.take_slot((front.view_key, front.view_index), front.slot);
+    }
+    pq.assert_invariants();
+    assert_eq!(prep.inner_used(), base);
+
+    // 2. Under a tight cap that fits some entries but refuses a later growth/rehash,
+    //    refusal returns BudgetExceeded and leaves index state and accounting untouched.
+    let tight_cap = base + (loaded_used - base) / 3;
+    let tight_prep = Preparation::new(Control::none(), tight_cap).unwrap();
+    let tight_base = tight_prep.inner_used();
+    let mut tight_pq = PendingPassages::new(&tight_prep).unwrap();
+    let mut accepted = 0usize;
+    let mut refused = None;
+    for i in 0..400usize {
+        let used_before = tight_prep.inner_used();
+        match tight_pq.enqueue(&tight_prep, (vk, 0), make_pending(i, i % 40, i)) {
+            Ok(()) => accepted += 1,
+            Err(e) => {
+                // Refusal must leave accounting and invariants completely unchanged.
+                assert_eq!(tight_prep.inner_used(), used_before);
+                tight_pq.assert_invariants();
+                refused = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(
+        accepted > 10 && accepted < 400,
+        "expected partial acceptance before tight cap refusal, accepted={accepted}"
+    );
+    assert!(
+        matches!(refused, Some(Error::BudgetExceeded(_))),
+        "expected BudgetExceeded on tight cap, got {refused:?}"
+    );
+    // Dropping releases all charged bytes back to baseline.
+    drop(tight_pq);
+    assert_eq!(tight_prep.inner_used(), tight_base);
+
+    // 3. End-to-end Resolver refusal surfaces as `incomplete-evidence` under a tight cap.
+    let text = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let specs_owned: Vec<(String, usize, u64, u64)> = (0..64)
+        .map(|i| (format!("urn:pass:tight:{i:03}"), 0, 0, 5))
+        .collect();
+    let specs: Vec<(&str, usize, u64, u64, Option<Sha256Digest>)> = specs_owned
+        .iter()
+        .map(|(p, r, st, en)| (p.as_str(), *r, *st, *en, None))
+        .collect();
+    let (s, _rev, _rends, passages) = build_deferred_passage_fixture(&[text], &specs);
+    let mut probe_r = resolver();
+    probe_r
+        .probe_record_with_selection_at(
+            passages[0].as_str(),
+            &s,
+            &s,
+            Some(&all()),
+            &passages[0],
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            0,
+        )
+        .unwrap();
+    let one_used = probe_r.preparation().inner_used();
+    let mut tight_r = Resolver::new(Control::none(), one_used + 8_192).unwrap();
+    let mut tight_err = None;
+    for (req_idx, pass) in passages.iter().enumerate() {
+        if let Err(e) = tight_r.probe_record_with_selection_at(
+            pass.as_str(),
+            &s,
+            &s,
+            Some(&all()),
+            pass,
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            req_idx,
+        ) {
+            tight_err = Some(e);
+            break;
+        }
+    }
+    let err = tight_err.expect("tight Resolver budget must refuse deferred passage indexing");
+    assert_eq!(err.code(), "incomplete-evidence");
+}
+
+#[test]
+fn pending_passages_scale_10k_linear_no_quadratic_blowup() {
+    // 1. Direct index scale test: 10,000 distinct deferred passages in one view (both
+    //    single-rendition and 1,000-rendition distributions), plus 10,000 duplicate checks
+    //    and full ordered drain, verifying O(1)/O(log V) operations with zero quadratic blowup.
+    let digest = Sha256Digest::of_bytes(b"span", &Control::none()).unwrap();
+    let vk = ViewKey {
+        dataset: Uuid::nil(),
+        branch: Uuid::nil(),
+        commit: 1,
+    };
+    let graph = iri("urn:ev:sources");
+
+    for (label, rendition_count) in [
+        ("single-rendition", 1usize),
+        ("many-renditions", 1_000usize),
+    ] {
+        let prep = Preparation::new(Control::none(), MEMORY_BYTES).unwrap();
+        let prep_base = prep.inner_used();
+        let mut pq = PendingPassages::new(&prep).unwrap();
+        let rends: Vec<NamedNode> = (0..rendition_count)
+            .map(|r| iri(&format!("urn:rend:scale:{r}")))
+            .collect();
+        let started = std::time::Instant::now();
+        for i in 0..10_000usize {
+            let p_iri = iri(&format!("urn:pass:scale:{i:05}"));
+            let rend = rends[i % rendition_count].clone();
+            pq.enqueue(
+                &prep,
+                (vk, 0),
+                PendingPassage {
+                    key: p_iri.as_str().to_string(),
+                    req_idx: i,
+                    passage: p_iri.clone(),
+                    graph: graph.clone(),
+                    rendition_graph: graph.clone(),
+                    span: VerifiedSpan {
+                        rendition: rend.clone(),
+                        start: 0,
+                        end: 4,
+                        text_digest: digest,
+                    },
+                    passage_lineage: true,
+                    outcome: None,
+                },
+            )
+            .unwrap();
+            // O(1) duplicate lookup.
+            assert!(pq.get_by_passage(&(vk, 0), p_iri.as_str()).is_some());
+        }
+        // Mark outcomes per rendition via the per-rendition index.
+        for rend in &rends {
+            pq.set_rendition_outcomes((vk, 0), rend.as_str(), PendingOutcome::Valid);
+        }
+        let mut drained = 0usize;
+        while let Some(req_idx) = pq.next_req_idx() {
+            assert_eq!(req_idx, drained);
+            let front = pq.peek_front().unwrap();
+            let entry = pq
+                .take_slot((front.view_key, front.view_index), front.slot)
+                .unwrap();
+            assert_eq!(entry.req_idx, drained);
+            drained += 1;
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(drained, 10_000);
+        assert_eq!(prep.inner_used(), prep_base);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "10k deferred passages ({label}) took {elapsed:?}, expected linear time"
+        );
+    }
+
+    // 2. End-to-end Resolver scale test: 5,000 distinct deferred passages on one rendition
+    //    probed and drained through `Resolver`, confirming 1 text scan and linear time.
+    let text = "span-payload-for-5k-deferred-passages";
+    let digest_5k = Sha256Digest::of_bytes(b"span", &Control::none()).unwrap();
+    let specs_owned: Vec<(String, usize, u64, u64)> = (0..5_000usize)
+        .map(|i| (format!("urn:pass:e2e:{i:05}"), 0, 0, 4))
+        .collect();
+    let specs: Vec<(&str, usize, u64, u64, Option<Sha256Digest>)> = specs_owned
+        .iter()
+        .map(|(p, r, st, en)| (p.as_str(), *r, *st, *en, Some(digest_5k)))
+        .collect();
+    let (s, _rev, _rends, passages) = build_deferred_passage_fixture(&[text], &specs);
+
+    let mut r = resolver();
+    PASSAGE_TEXT_SCANS.with(|c| c.set(0));
+    SIMPLE_LITERAL_READS.with(|c| c.set(0));
+    let started = std::time::Instant::now();
+    for (req_idx, pass) in passages.iter().enumerate() {
+        let probe = r
+            .probe_record_with_selection_at(
+                pass.as_str(),
+                &s,
+                &s,
+                Some(&all()),
+                pass,
+                &[RecordKind::Passage],
+                SelectionRequirements {
+                    passage_lineage: true,
+                    ..Default::default()
+                },
+                req_idx,
+            )
+            .unwrap();
+        assert_eq!(probe, SelectionProbe::DeferredLiteralShape);
+    }
+    let mut drained = 0usize;
+    while let Some(req_idx) = r.next_pending_passage_req_idx() {
+        assert_eq!(req_idx, drained);
+        r.verify_next_pending_passage(&s, &s, Some(&all()))
+            .result
+            .unwrap();
+        drained += 1;
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(drained, 5_000);
+    assert_eq!(PASSAGE_TEXT_SCANS.with(std::cell::Cell::get), 1);
+    assert_eq!(SIMPLE_LITERAL_READS.with(std::cell::Cell::get), 1);
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "5k end-to-end deferred passages took {elapsed:?}, expected linear time"
+    );
+}
