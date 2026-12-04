@@ -56,7 +56,7 @@
     {extraNotice}
   </p>
 {/if}
-{#if loadError}
+{#if loadError !== null}
   <div class="error-box" role="alert">
     <strong>{loadErrorTitle}</strong>
     {loadError}

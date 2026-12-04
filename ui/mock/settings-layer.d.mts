@@ -1,6 +1,11 @@
 // The types of mock/settings-layer.mjs for TypeScript tests that import it, so that the
 // type checker reads these declarations instead of checking the mock's JavaScript.
 export type JsonObject = Record<string, unknown>;
+export type Pruned<T> = T extends readonly unknown[]
+  ? T
+  : T extends Record<string, unknown>
+    ? { [K in keyof T]?: Pruned<T[K]> }
+    : T;
 
 export function isObj(v: unknown): v is JsonObject;
 export function clone<T>(v: T): T;
@@ -8,7 +13,7 @@ export function esc(k: string): string;
 export function pathOf(p: readonly string[]): string;
 export function parse(s: string): string[];
 export function merge(target: unknown, patch: unknown): unknown;
-export function prune<T>(v: T): T;
+export function prune<T>(v: T): Pruned<T>;
 export function at(v: unknown, p: readonly string[]): unknown;
 export function setAt(v: JsonObject, p: readonly string[], x: unknown): void;
 export function removeAt(v: JsonObject, p: readonly string[]): void;

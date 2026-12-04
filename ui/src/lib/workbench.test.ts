@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { render } from 'svelte/server';
+import WorkbenchStatusBanners from './components/WorkbenchStatusBanners.svelte';
 import { validateRenameIri } from './workbench';
 
 describe('validateRenameIri', () => {
@@ -50,5 +52,33 @@ describe('validateRenameIri', () => {
     );
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error).toContain('boom');
+  });
+});
+
+describe('WorkbenchStatusBanners', () => {
+  const baseProps = {
+    name: 'uni',
+    branch: null,
+    canWrite: true,
+    protectedBranch: false,
+    sessionError: null,
+    sessionNotice: null,
+    ondismissNotice: () => {},
+    readonlyViews: 'The tree still reads.',
+    loadErrorTitle: 'The ontology could not be read.',
+  };
+
+  it('keeps the titled load alert when the error detail is an empty string', () => {
+    const emptyDetail = render(WorkbenchStatusBanners, {
+      props: { ...baseProps, loadError: '' },
+    }).body;
+    expect(emptyDetail).toContain('role="alert"');
+    expect(emptyDetail).toContain('The ontology could not be read.');
+
+    const noError = render(WorkbenchStatusBanners, {
+      props: { ...baseProps, loadError: null },
+    }).body;
+    expect(noError).not.toContain('role="alert"');
+    expect(noError).not.toContain('The ontology could not be read.');
   });
 });

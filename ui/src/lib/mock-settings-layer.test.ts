@@ -49,7 +49,12 @@ describe('mock settings-layer helpers', () => {
     const defaults = { enabled: false, channels: {}, routes: {} };
     const locked = ['channels.phone', 'routes.backup\\.overdue'];
 
-    const patch = { channels: { ops: null }, enabled: true };
+    // include conflicting runtime edits at locked paths so lock restoration is exercised
+    const patch = {
+      channels: { phone: { topic: 'overridden-attempt' }, ops: null },
+      routes: { 'backup.overdue': ['ops'] },
+      enabled: true,
+    };
     const runtime = merge({}, patch) as Record<string, unknown>;
     keepRemovedDeclared(runtime, patch, declared, 'channels');
 
@@ -60,8 +65,10 @@ describe('mock settings-layer helpers', () => {
       runtime,
     });
     const channels = effective.channels as Record<string, unknown>;
+    const routes = effective.routes as Record<string, unknown>;
     expect(channels.ops).toBeUndefined();
     expect(channels.phone).toEqual({ type: 'ntfy', topic: 'ops' });
+    expect(routes['backup.overdue']).toEqual(['phone']);
 
     const payload = buildSettingsKind({
       kind: 'notifications',
@@ -73,12 +80,19 @@ describe('mock settings-layer helpers', () => {
       check: () => {},
       fallbackSource: 'default',
       removedSection: 'channels',
+      skipLockedOverrides: true,
     });
 
     expect(payload.etag).toBe('"mock-notifications-3"');
     expect(payload.sources['channels.phone.topic']).toBe('locked');
+    expect(payload.sources['routes.backup\\.overdue']).toBe('locked');
     expect(payload.sources.enabled).toBe('runtime');
     expect(payload.overrides).toEqual([
+      {
+        path: 'channels.phone.topic',
+        declared: 'ops',
+        runtime: 'overridden-attempt',
+      },
       {
         path: 'channels.ops',
         declared: { type: 'webhook', url: 'https://hooks.example.org' },
@@ -89,7 +103,11 @@ describe('mock settings-layer helpers', () => {
   });
 
   it('supports custom leaf stopping and surfaces Refused validation errors in status', () => {
-    const obj = { roles: { draft: [{ provider: 'a', model: 'm' }] } };
+    const obj = { roles: { draft: { provider: 'a', model: 'm' } } };
+    expect(leaves(obj)).toEqual([
+      ['roles', 'draft', 'provider'],
+      ['roles', 'draft', 'model'],
+    ]);
     expect(
       leaves(obj, [], (_v: unknown, base: string[]) => base.length === 2 && base[0] === 'roles'),
     ).toEqual([['roles', 'draft']]);
