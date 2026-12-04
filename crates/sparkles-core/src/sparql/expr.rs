@@ -2258,7 +2258,7 @@ fn builtin_charged<'c>(
             }
         }
         F::Rand => Val::V(Value::Double(rand::random::<f64>().into())),
-        F::Abs => builtin_abs(a0()?.as_ref())?,
+        F::Abs => builtin_abs(&*a0()?)?,
         F::Ceil => Val::V(match Num::of(&*a0()?)? {
             Num::Integer(i) => Value::Integer(i),
             Num::BigInteger(i) => Value::from_bigint(i.clone()),
