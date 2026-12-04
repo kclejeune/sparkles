@@ -249,6 +249,7 @@ fn graph_id(g: &Generation, name: &GraphName) -> Option<Id> {
 pub(super) struct Keys<'a> {
     generation: &'a Generation,
     admission: Option<DiffAdmission<'a>>,
+    opts: Option<&'a DiffOptions>,
     seen: FxHashMap<Id, Arc<[u8]>>,
 }
 
@@ -261,6 +262,20 @@ impl<'a> Keys<'a> {
         Self {
             generation,
             admission,
+            opts: None,
+            seen: FxHashMap::default(),
+        }
+    }
+
+    fn with_controls(
+        generation: &'a Generation,
+        admission: Option<DiffAdmission<'a>>,
+        opts: &'a DiffOptions,
+    ) -> Self {
+        Self {
+            generation,
+            admission,
+            opts: Some(opts),
             seen: FxHashMap::default(),
         }
     }
@@ -273,8 +288,8 @@ impl<'a> Keys<'a> {
         if let Some(admit) = self.admission {
             admit(160)?;
         }
-        let key: Vec<u8> = match (id.tag(), self.admission) {
-            (Tag::Vocab, Some(admit)) => g
+        let key: Vec<u8> = match (id.tag(), self.admission, self.opts) {
+            (Tag::Vocab, Some(admit), _) => g
                 .vocab
                 .get_with_checked(
                     id.payload(),
@@ -285,19 +300,35 @@ impl<'a> Keys<'a> {
                     },
                 )?
                 .ok_or_else(|| dangling(id))??,
-            (Tag::Delta, Some(admit)) => g.dvocab.with(|v| {
+            (Tag::Delta, Some(admit), Some(opts)) => {
+                let control = DiffCursorControl::new(opts, None, &|_| {});
+                g.dvocab.with_control(&control, 0, |v| {
+                    let key = v.get(id.payload()).ok_or_else(|| dangling(id))?;
+                    admit(key.len() as u64 * 2)?;
+                    Ok(key.to_vec())
+                })?
+            }
+            (Tag::Delta, Some(admit), None) => g.dvocab.with(|v| {
                 let key = v.get(id.payload()).ok_or_else(|| dangling(id))?;
                 admit(key.len() as u64 * 2)?;
                 Ok::<_, Error>(key.to_vec())
             })?,
-            (Tag::Vocab, None) => g.vocab.get(id.payload()).ok_or_else(|| dangling(id))?,
-            (Tag::Delta, None) => g.dvocab.get(id.payload()).ok_or_else(|| dangling(id))?,
-            (Tag::BNode, _) => {
+            (Tag::Vocab, None, _) => g.vocab.get(id.payload()).ok_or_else(|| dangling(id))?,
+            (Tag::Delta, None, Some(opts)) => {
+                let control = DiffCursorControl::new(opts, None, &|_| {});
+                g.dvocab.with_control(&control, 0, |v| {
+                    v.get(id.payload())
+                        .map(<[u8]>::to_vec)
+                        .ok_or_else(|| dangling(id))
+                })?
+            }
+            (Tag::Delta, None, None) => g.dvocab.get(id.payload()).ok_or_else(|| dangling(id))?,
+            (Tag::BNode, _, _) => {
                 let mut k = vec![b'_'];
                 k.extend_from_slice(&id.payload().to_be_bytes());
                 k
             }
-            (Tag::Special, _) if id == Id::DEFAULT_GRAPH => Vec::new(),
+            (Tag::Special, _, _) if id == Id::DEFAULT_GRAPH => Vec::new(),
             _ => {
                 let l = crate::id::inline_to_literal(id).ok_or_else(|| dangling(id))?;
                 let mut k = Vec::new();
@@ -865,6 +896,10 @@ impl crate::history::ReadControl for DiffCursorControl<'_> {
 /// on-demand cached lookups + full sort to streaming dictionary-merged GSPO diff.
 const STREAMING_DIFF_MIN_ROWS: u64 = 4_096;
 
+/// Maximum exceptional (non-monotonic) source rows staged for sorting before falling
+/// back to O(1)-staging controlled membership probes.
+const EXCEPTIONAL_STAGE_CAP: usize = 4_096;
+
 #[inline]
 fn has_delta_slot(k: &Key) -> bool {
     Id(k[0]).tag() == Tag::Delta
@@ -881,12 +916,15 @@ fn memory_overflow() -> Error {
     })
 }
 
-/// Admit capacity growth from `old_cap` to either `doubled` (falling back to exact
-/// `needed` under a tight memory budget) for elements of type `T`.
+/// Admit capacity growth from `old_cap` to `doubled`, falling back under a tight memory
+/// budget to either the reported remaining ceiling in one jump or bounded halving steps
+/// down to `min_chunk` so reallocations never degrade into 1-element quadratic copying.
 fn admit_count_growth<T>(
     old_cap: usize,
     needed: usize,
     doubled: usize,
+    min_chunk: usize,
+    allow_exact_tail: bool,
     net: &Net<'_>,
 ) -> Result<usize> {
     let elem = size_of::<T>() as u64;
@@ -896,6 +934,16 @@ fn admit_count_growth<T>(
             .ok_or_else(memory_overflow)?;
         net.grow_u64(delta)
     };
+    let is_mem_budget = |e: &Error| {
+        matches!(
+            e,
+            Error::BudgetExceeded(b)
+                if matches!(
+                    b.kind,
+                    crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                )
+        )
+    };
     match try_admit(doubled) {
         Ok(()) => Ok(doubled),
         Err(Error::BudgetExceeded(ref b))
@@ -904,8 +952,49 @@ fn admit_count_growth<T>(
                 crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
             ) && doubled > needed =>
         {
-            try_admit(needed)?;
-            Ok(needed)
+            // When the refusal reports remaining budget, jump directly to that tight
+            // ceiling in one allocation instead of stepping incrementally.
+            let attempted_delta = (doubled.saturating_sub(old_cap) as u64).saturating_mul(elem);
+            if b.limit > 0 && b.requested >= attempted_delta {
+                let used_before = b.requested - attempted_delta;
+                let remaining_bytes = b.limit.saturating_sub(used_before);
+                let max_add = usize::try_from(remaining_bytes / elem).unwrap_or(usize::MAX);
+                let hinted = old_cap.saturating_add(max_add).min(doubled);
+                if hinted >= needed && hinted < doubled {
+                    match try_admit(hinted) {
+                        Ok(()) => return Ok(hinted),
+                        Err(ref e2) if is_mem_budget(e2) => {}
+                        Err(e2) => return Err(e2),
+                    }
+                }
+            }
+            // Bounded halving fallback down to `min_chunk` for opaque budgets.
+            let mut step = doubled.saturating_sub(old_cap) / 2;
+            let mut last_err: Option<Error> = None;
+            while step >= min_chunk {
+                let candidate = old_cap.saturating_add(step).max(needed);
+                if candidate < doubled {
+                    match try_admit(candidate) {
+                        Ok(()) => return Ok(candidate),
+                        Err(e2) if is_mem_budget(&e2) => last_err = Some(e2),
+                        Err(e2) => return Err(e2),
+                    }
+                }
+                step /= 2;
+            }
+            let chunk_target = old_cap.saturating_add(min_chunk).max(needed);
+            if chunk_target < doubled {
+                match try_admit(chunk_target) {
+                    Ok(()) => return Ok(chunk_target),
+                    Err(e2) if is_mem_budget(&e2) => last_err = Some(e2),
+                    Err(e2) => return Err(e2),
+                }
+            }
+            if allow_exact_tail && needed < chunk_target {
+                try_admit(needed)?;
+                return Ok(needed);
+            }
+            Err(last_err.unwrap_or(Error::BudgetExceeded(*b)))
         }
         Err(e) => Err(e),
     }
@@ -922,7 +1011,7 @@ fn admit_buf_growth(
     }
     let old_cap = *admitted_cap;
     let doubled = needed.max(old_cap.saturating_mul(2)).max(1024);
-    let target = admit_count_growth::<u8>(old_cap, needed, doubled, net)?;
+    let target = admit_count_growth::<u8>(old_cap, needed, doubled, 256, true, net)?;
     if target > buf.capacity() {
         buf.reserve_exact(target - buf.len());
     }
@@ -940,7 +1029,7 @@ fn push_admitted_key(
     if needed > *admitted_cap {
         let old_cap = *admitted_cap;
         let doubled = needed.max(old_cap.saturating_mul(2)).max(64);
-        let target = admit_count_growth::<Key>(old_cap, needed, doubled, net)?;
+        let target = admit_count_growth::<Key>(old_cap, needed, doubled, 64, false, net)?;
         if target > vec.capacity() {
             vec.reserve_exact(target - vec.len());
         }
@@ -950,8 +1039,9 @@ fn push_admitted_key(
     Ok(())
 }
 
-/// Copy key `id` from `dvocab` into `buf`, admitting any buffer growth before allocation
-/// and without holding the delta-vocabulary lock across admission.
+/// Copy key `id` from `dvocab` into `buf` under interruptible lock acquisition, admitting
+/// any buffer growth before allocation and without holding the delta-vocabulary lock
+/// across admission.
 fn copy_dvocab_key(
     dvocab: &crate::vocab::DeltaVocab,
     id: u64,
@@ -965,28 +1055,237 @@ fn copy_dvocab_key(
         Need(usize),
     }
     buf.clear();
-    let step = dvocab.with(|dv| match dv.get(id) {
-        None => Step::Missing,
-        Some(k) if k.len() <= *admitted_cap && k.len() <= buf.capacity() => {
-            buf.extend_from_slice(k);
-            Step::Done
-        }
-        Some(k) => Step::Need(k.len()),
-    });
+    let control = DiffCursorControl::new(net.opts, None, &|_| {});
+    let step = dvocab.with_control(&control, 0, |dv| {
+        Ok(match dv.get(id) {
+            None => Step::Missing,
+            Some(k) if k.len() <= *admitted_cap && k.len() <= buf.capacity() => {
+                buf.extend_from_slice(k);
+                Step::Done
+            }
+            Some(k) => Step::Need(k.len()),
+        })
+    })?;
     match step {
         Step::Missing => Ok(false),
         Step::Done => Ok(true),
         Step::Need(len) => {
             admit_buf_growth(buf, admitted_cap, len, net)?;
-            Ok(dvocab.with(|dv| {
+            dvocab.with_control(&control, 0, |dv| {
                 if let Some(k) = dv.get(id) {
                     buf.extend_from_slice(k);
-                    true
+                    Ok(true)
                 } else {
-                    false
+                    Ok(false)
                 }
-            }))
+            })
         }
+    }
+}
+
+/// Bounded translation cache backed by `hashbrown::HashMap` that pre-admits exact
+/// bucket-table peak bytes via [`sparkles_budget::sizes`] before every growth and tracks
+/// retained capacity across `clear()` so post-clear reuse charges zero duplicate bytes.
+struct MeteredIdMap<K> {
+    map: hashbrown::HashMap<K, Id, rustc_hash::FxBuildHasher>,
+    max_entries: usize,
+    table_capacity: usize,
+    live_bytes: u64,
+    admitted_peak: u64,
+}
+
+impl<K: Eq + std::hash::Hash> MeteredIdMap<K> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: hashbrown::HashMap::default(),
+            max_entries: max_entries.max(1),
+            table_capacity: 0,
+            live_bytes: 0,
+            admitted_peak: 0,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<Id> {
+        self.map.get(key).copied()
+    }
+
+    fn insert(&mut self, key: K, val: Id, net: &Net<'_>) -> Result<()> {
+        if self.map.contains_key(&key) {
+            self.map.insert(key, val);
+            return Ok(());
+        }
+        if self.map.len() >= self.max_entries {
+            self.map.clear();
+        }
+        if self.map.len() == self.map.capacity() {
+            use sparkles_budget::sizes::{table_bytes_for, table_grown};
+            let wanted = self.map.len().checked_add(1).ok_or_else(memory_overflow)?;
+            if wanted <= self.table_capacity / 2 {
+                // Hashbrown reuses the retained backing without growing.
+                self.map.reserve(1);
+            } else {
+                let capacity = table_grown(self.table_capacity, self.table_capacity, 1);
+                let needed = table_bytes_for::<(K, Id)>(capacity) as u64;
+                // Old backing (`live_bytes`) and new backing (`needed`) coexist during rehash.
+                let peak_during = self
+                    .live_bytes
+                    .checked_add(needed)
+                    .ok_or_else(memory_overflow)?;
+                if peak_during > self.admitted_peak {
+                    net.grow_u64(peak_during - self.admitted_peak)?;
+                    self.admitted_peak = peak_during;
+                }
+                self.map.reserve(1);
+                debug_assert_eq!(self.map.capacity(), capacity);
+                self.table_capacity = capacity;
+                self.live_bytes = needed;
+            }
+        }
+        self.map.insert(key, val);
+        Ok(())
+    }
+}
+
+/// Sort `keys` in place while polling `opts.check()` periodically so large exceptional
+/// sorts honor cancellation and deadlines promptly without extra heap allocation.
+fn sort_keys_checked(keys: &mut [Key], opts: &DiffOptions) -> Result<()> {
+    opts.check()?;
+    let n = keys.len();
+    if n <= 512 {
+        keys.sort_unstable();
+        opts.check()?;
+        return Ok(());
+    }
+    let mut ops = 0u64;
+    let sift_down = |arr: &mut [Key], mut root: usize, end: usize, ops: &mut u64| -> Result<()> {
+        loop {
+            let mut child = root * 2 + 1;
+            if child >= end {
+                return Ok(());
+            }
+            if child + 1 < end && arr[child] < arr[child + 1] {
+                child += 1;
+            }
+            if arr[root] >= arr[child] {
+                return Ok(());
+            }
+            arr.swap(root, child);
+            root = child;
+            *ops += 1;
+            if *ops & 0xFF == 0 {
+                opts.check()?;
+            }
+        }
+    };
+    for start in (0..n / 2).rev() {
+        sift_down(keys, start, n, &mut ops)?;
+    }
+    for end in (1..n).rev() {
+        keys.swap(0, end);
+        sift_down(keys, 0, end, &mut ops)?;
+    }
+    opts.check()?;
+    Ok(())
+}
+
+/// On-demand reverse translator (`b` ID space -> `a` ID space) used only when dense
+/// exceptional rows spill into O(1)-staging membership-probe mode.
+struct ReverseTranslator<'a> {
+    a: &'a Snapshot,
+    b: &'a Snapshot,
+    opts: &'a DiffOptions,
+    cache: MeteredIdMap<Id>,
+    key_buf: Vec<u8>,
+    admitted_key_buf: usize,
+}
+
+impl<'a> ReverseTranslator<'a> {
+    fn new(a: &'a Snapshot, b: &'a Snapshot, opts: &'a DiffOptions) -> Self {
+        Self {
+            a,
+            b,
+            opts,
+            cache: MeteredIdMap::new(1 << 20),
+            key_buf: Vec::new(),
+            admitted_key_buf: 0,
+        }
+    }
+
+    fn translate_id(&mut self, id: Id, net: &Net<'_>) -> Result<Id> {
+        if !matches!(id.tag(), Tag::Vocab | Tag::Delta) {
+            return Ok(id);
+        }
+        if let Some(mapped) = self.cache.get(&id) {
+            return Ok(mapped);
+        }
+        match id.tag() {
+            Tag::Vocab => {
+                let mut admitted = self.admitted_key_buf;
+                let opts = self.opts;
+                let found: Result<Option<()>> = self.b.generation.vocab.get_with_checked_in(
+                    id.payload(),
+                    &mut self.key_buf,
+                    |need| {
+                        opts.check()?;
+                        if need > admitted {
+                            let target = admit_count_growth::<u8>(
+                                admitted,
+                                need,
+                                need.max(admitted.saturating_mul(2)).max(1024),
+                                256,
+                                true,
+                                net,
+                            )?;
+                            admitted = target;
+                        }
+                        Ok(())
+                    },
+                    |_| (),
+                );
+                self.admitted_key_buf = admitted.max(self.key_buf.capacity());
+                if found?.is_none() {
+                    return Err(dangling(id));
+                }
+            }
+            Tag::Delta => {
+                if id.payload() >= self.b.dvocab_len
+                    || !copy_dvocab_key(
+                        &self.b.generation.dvocab,
+                        id.payload(),
+                        &mut self.key_buf,
+                        &mut self.admitted_key_buf,
+                        net,
+                    )?
+                {
+                    return Err(dangling(id));
+                }
+            }
+            _ => unreachable!(),
+        }
+        let mapped = self
+            .a
+            .lookup_key_controlled(
+                &self.key_buf,
+                |_, _| Ok(()),
+                |_| Ok(()),
+                || self.opts.check(),
+            )?
+            .unwrap_or(Id::UNDEF);
+        self.cache.insert(id, mapped, net)?;
+        Ok(mapped)
+    }
+
+    fn translate_key(&mut self, k_b: &Key, net: &Net<'_>) -> Result<Option<Key>> {
+        let mut k_a = [0u64; 4];
+        for c in 0..4 {
+            let mapped = self.translate_id(Id(k_b[c]), net)?;
+            if mapped.is_undef() {
+                return Ok(None);
+            }
+            k_a[c] = mapped.0;
+        }
+        Ok(Some(k_a))
     }
 }
 
@@ -1664,11 +1963,14 @@ fn compare_states_selective(
 /// 1. **No target `Tag::Delta` slots**: regular source rows (no source `Tag::Delta`, no
 ///    target `Tag::Delta`) preserve strict GSPO order under base-to-base translation and
 ///    stream-merge directly against target's non-delta GSPO scan alongside pre-sorted
-///    delta-to-base rows from `a.delta.ins`.
+///    delta-to-base rows from `a.delta.ins` (spilling to controlled membership probes if
+///    source delta-to-base rows exceed [`EXCEPTIONAL_STAGE_CAP`]).
 /// 2. **At least one target `Tag::Delta` slot**: base-to-delta and delta-to-delta rows
 ///    break monotonicity (their tag changes to `Tag::Delta`, which sorts after `Tag::Vocab`
-///    and in insertion order) and are sorted separately and merged against target's
-///    reachable delta-tagged rows.
+///    and in insertion order). Source exceptional rows are bounded by
+///    [`EXCEPTIONAL_STAGE_CAP`] (spilling to controlled membership probes when dense) and
+///    target reachable delta rows are streamed directly from `b.delta.ins` in GSPO order
+///    without staging a separate target buffer.
 ///
 /// Unmappable source rows are emitted directly as removals in `a`'s original ID space,
 /// and snapshot deletions (`delta.del`) are resolved by each side's `GspoCursor` in its
@@ -1685,17 +1987,17 @@ fn compare_states_streaming(
     let (ga, gb) = (&a.generation, &b.generation);
 
     let mut base_map = build_base_vocab_map(a, b, net)?;
-    let mut keys_a = Keys::with_admission(ga, net.admission);
-    let mut keys_b = Keys::with_admission(gb, net.admission);
+    let mut keys_a = Keys::with_controls(ga, net.admission, opts);
+    let mut keys_b = Keys::with_controls(gb, net.admission, opts);
 
-    // Lazy cache for source `Tag::Delta` IDs (populated only for live delta-tagged rows).
-    let mut delta_a_to_b: FxHashMap<u64, Id> = FxHashMap::default();
+    // Lazy metered cache for source `Tag::Delta` IDs (populated only for live delta-tagged rows).
+    let mut delta_a_to_b: MeteredIdMap<u64> = MeteredIdMap::new(1 << 22);
     let mut delta_key_buf = Vec::new();
     let mut admitted_delta_key_buf = 0usize;
 
     let mut translate_delta_a = |id: Id, net: &Net<'_>| -> Result<Id> {
         let payload = id.payload();
-        if let Some(&mapped) = delta_a_to_b.get(&payload) {
+        if let Some(mapped) = delta_a_to_b.get(&payload) {
             return Ok(mapped);
         }
         if payload >= a.dvocab_len
@@ -1712,27 +2014,64 @@ fn compare_states_streaming(
         let mapped = b
             .lookup_key_controlled(&delta_key_buf, |_, _| Ok(()), |_| Ok(()), || opts.check())?
             .unwrap_or(Id::UNDEF);
-        if delta_a_to_b.len() >= 1 << 22 {
-            delta_a_to_b.clear();
-        }
-        net.grow(32)?;
-        delta_a_to_b.insert(payload, mapped);
+        delta_a_to_b.insert(payload, mapped, net)?;
         Ok(mapped)
     };
 
-    // Exceptional rows whose source quad has a `Tag::Delta` slot (which only reside in
-    // `a.delta.ins`). Rows mapping to non-delta target keys go into `a_delta_to_b_base`
-    // (Universe 1); rows mapping to target keys with a `Tag::Delta` slot go into
-    // `a_to_b_delta` (Universe 2).
-    let mut a_delta_to_b_base: Vec<Key> = Vec::new();
-    let mut a_delta_to_b_base_cap = 0usize;
-    let mut a_to_b_delta: Vec<Key> = Vec::new();
-    let mut a_to_b_delta_cap = 0usize;
-    let mut read = 0u64;
-
     let gspo = Perm::Gspo.index();
     let has_a_dels = !a.delta.del[gspo].is_empty();
+    let has_b_dels = !b.delta.del[gspo].is_empty();
+    let b_delta_contains = |k_b: &Key| -> bool {
+        b.delta.ins[gspo].contains(k_b) && !(has_b_dels && b.delta.del[gspo].contains(k_b))
+    };
+
+    // Bounded staging for exceptional source rows; dense sets spill to membership probes.
+    let mut a_delta_to_b_base: Vec<Key> = Vec::new();
+    let mut a_delta_to_b_base_cap = 0usize;
+    let mut u1_delta_probe_mode = false;
+    let mut a_to_b_delta: Vec<Key> = Vec::new();
+    let mut a_to_b_delta_cap = 0usize;
+    let mut u2_probe_mode = false;
+    let mut read = 0u64;
+
+    let stage_or_probe_u2 = |k_b: Key,
+                             a_to_b_delta: &mut Vec<Key>,
+                             a_to_b_delta_cap: &mut usize,
+                             u2_probe_mode: &mut bool,
+                             keys_b: &mut Keys<'_>,
+                             net: &mut Net<'_>|
+     -> Result<()> {
+        if !*u2_probe_mode && a_to_b_delta.len() >= EXCEPTIONAL_STAGE_CAP {
+            *u2_probe_mode = true;
+            for (idx, staged) in a_to_b_delta.drain(..).enumerate() {
+                if idx & 0xFFF == 0 {
+                    opts.check()?;
+                }
+                if !b_delta_contains(&staged) {
+                    let q = Perm::Gspo.to_quad(&staged);
+                    net.toggle(keys_b.quad(&q)?, false)?;
+                }
+            }
+            *a_to_b_delta = Vec::new();
+        }
+        if *u2_probe_mode {
+            if !b_delta_contains(&k_b) {
+                let q = Perm::Gspo.to_quad(&k_b);
+                net.toggle(keys_b.quad(&q)?, false)?;
+            }
+        } else {
+            push_admitted_key(a_to_b_delta, a_to_b_delta_cap, k_b, net)?;
+        }
+        Ok(())
+    };
+
+    // Prepass over `a.delta.ins` for rows with a source `Tag::Delta` slot.
+    let mut prepass_scanned = 0u64;
     for k_a in Delta::range(&a.delta.ins[gspo], prefix_a) {
+        prepass_scanned += 1;
+        if prepass_scanned & 0xFFF == 0 {
+            opts.check()?;
+        }
         if !has_delta_slot(k_a) {
             continue;
         }
@@ -1740,9 +2079,6 @@ fn compare_states_streaming(
             continue;
         }
         read += 1;
-        if read & 0xFFF == 0 {
-            opts.check()?;
-        }
         let mut k_b = [0u64; 4];
         let mut unmappable = false;
         let mut target_has_delta = false;
@@ -1774,118 +2110,149 @@ fn compare_states_streaming(
                         .set(id.payload(), b.dvocab_len, net)?;
                 }
             }
-            push_admitted_key(&mut a_to_b_delta, &mut a_to_b_delta_cap, k_b, net)?;
-            opts.over((a_delta_to_b_base.len() + a_to_b_delta.len()) as u64)?;
+            stage_or_probe_u2(
+                k_b,
+                &mut a_to_b_delta,
+                &mut a_to_b_delta_cap,
+                &mut u2_probe_mode,
+                &mut keys_b,
+                net,
+            )?;
         } else {
-            push_admitted_key(&mut a_delta_to_b_base, &mut a_delta_to_b_base_cap, k_b, net)?;
-            opts.over((a_delta_to_b_base.len() + a_to_b_delta.len()) as u64)?;
+            if !u1_delta_probe_mode && a_delta_to_b_base.len() >= EXCEPTIONAL_STAGE_CAP {
+                u1_delta_probe_mode = true;
+                for (idx, staged) in a_delta_to_b_base.drain(..).enumerate() {
+                    if idx & 0xFFF == 0 {
+                        opts.check()?;
+                    }
+                    let q = Perm::Gspo.to_quad(&staged);
+                    if !b.contains(&q)? {
+                        net.toggle(keys_b.quad(&q)?, false)?;
+                    }
+                }
+                a_delta_to_b_base = Vec::new();
+            }
+            if u1_delta_probe_mode {
+                let q = Perm::Gspo.to_quad(&k_b);
+                if !b.contains(&q)? {
+                    net.toggle(keys_b.quad(&q)?, false)?;
+                }
+            } else {
+                push_admitted_key(&mut a_delta_to_b_base, &mut a_delta_to_b_base_cap, k_b, net)?;
+            }
         }
     }
 
-    opts.check()?;
-    a_delta_to_b_base.sort_unstable();
+    if !u1_delta_probe_mode && !a_delta_to_b_base.is_empty() {
+        sort_keys_checked(&mut a_delta_to_b_base, opts)?;
+    }
 
-    let mut b_delta_rows: Vec<Key> = Vec::new();
-    let mut b_delta_rows_cap = 0usize;
+    let mut reverse = ReverseTranslator::new(a, b, opts);
     let mut read_b = 0u64;
 
     {
         let mut a_cursor = GspoCursor::new(a, prefix_a, opts);
         let mut b_cursor = GspoCursor::new(b, prefix_b, opts);
         let mut prev_regular_a: Option<Key> = None;
+        let mut scanned_a = 0u64;
 
         // Pull the next monotonic regular translated key from `a` (no source or target
         // `Tag::Delta` slots), emitting unmappable removals directly in `a`'s ID space
-        // and diverting base-to-delta rows to `a_to_b_delta`.
-        let mut next_regular_a = |net: &mut Net<'_>| -> Result<Option<Key>> {
-            while let Some((k_a, from_ins)) = a_cursor.next_row()? {
-                if from_ins && has_delta_slot(&k_a) {
-                    continue;
-                }
-                debug_assert!(
-                    !has_delta_slot(&k_a),
-                    "base index row unexpectedly contains a Tag::Delta id"
-                );
-                read += 1;
-                if read & 0xFFFF == 0 {
-                    opts.check()?;
-                }
-                let mut k_b = [0u64; 4];
-                let mut unmappable = false;
-                let mut target_has_delta = false;
-                for c in 0..4 {
-                    let id = Id(k_a[c]);
-                    let mapped = match id.tag() {
-                        Tag::Vocab => base_map.lookup(id)?,
-                        Tag::Delta => translate_delta_a(id, net)?,
-                        _ => id,
-                    };
-                    if mapped.is_undef() {
-                        unmappable = true;
-                        break;
+        // and diverting base-to-delta rows to bounded staging / Universe 2 probes.
+        let mut next_regular_a =
+            |net: &mut Net<'_>, keys_b: &mut Keys<'_>| -> Result<Option<Key>> {
+                while let Some((k_a, from_ins)) = a_cursor.next_row()? {
+                    scanned_a += 1;
+                    if scanned_a & 0xFFF == 0 {
+                        opts.check()?;
                     }
-                    if mapped.tag() == Tag::Delta {
-                        target_has_delta = true;
+                    if from_ins && has_delta_slot(&k_a) {
+                        continue;
                     }
-                    k_b[c] = mapped.0;
-                }
-                if unmappable {
-                    let q = Perm::Gspo.to_quad(&k_a);
-                    net.toggle(keys_a.quad(&q)?, false)?;
-                    continue;
-                }
-                if target_has_delta {
-                    // Base-to-delta: target tag is `Tag::Delta`, breaking monotonicity.
-                    push_admitted_key(&mut a_to_b_delta, &mut a_to_b_delta_cap, k_b, net)?;
-                    opts.over((a_delta_to_b_base.len() + a_to_b_delta.len()) as u64)?;
-                    continue;
-                }
-                debug_assert!(
-                    prev_regular_a.is_none_or(|p| p < k_b),
-                    "regular translated GSPO keys must be strictly ascending"
-                );
-                prev_regular_a = Some(k_b);
-                return Ok(Some(k_b));
-            }
-            Ok(None)
-        };
-
-        // Pull the next Universe 1 key from `b` (no `Tag::Delta` slots), diverting
-        // reachable delta-tagged rows to `b_delta_rows` and emitting unreachable delta
-        // rows directly as additions.
-        let mut next_u1_b = |net: &mut Net<'_>, keys_b: &mut Keys<'_>| -> Result<Option<Key>> {
-            while let Some((k_b, _from_ins)) = b_cursor.next_row()? {
-                read_b += 1;
-                if read_b & 0xFFFF == 0 {
-                    opts.check()?;
-                }
-                if has_delta_slot(&k_b) {
-                    if base_map.b_delta_reachable.all_delta_slots_reachable(&k_b) {
-                        push_admitted_key(&mut b_delta_rows, &mut b_delta_rows_cap, k_b, net)?;
-                        if opts.max_quads > 0
-                            && (b_delta_rows.len() as u64) > opts.max_quads.saturating_mul(2)
-                        {
-                            opts.over(b_delta_rows.len() as u64)?;
+                    debug_assert!(
+                        !has_delta_slot(&k_a),
+                        "base index row unexpectedly contains a Tag::Delta id"
+                    );
+                    read += 1;
+                    let mut k_b = [0u64; 4];
+                    let mut unmappable = false;
+                    let mut target_has_delta = false;
+                    for c in 0..4 {
+                        let id = Id(k_a[c]);
+                        let mapped = match id.tag() {
+                            Tag::Vocab => base_map.lookup(id)?,
+                            Tag::Delta => translate_delta_a(id, net)?,
+                            _ => id,
+                        };
+                        if mapped.is_undef() {
+                            unmappable = true;
+                            break;
                         }
-                    } else {
+                        if mapped.tag() == Tag::Delta {
+                            target_has_delta = true;
+                        }
+                        k_b[c] = mapped.0;
+                    }
+                    if unmappable {
+                        let q = Perm::Gspo.to_quad(&k_a);
+                        net.toggle(keys_a.quad(&q)?, false)?;
+                        continue;
+                    }
+                    if target_has_delta {
+                        // Base-to-delta: target tag is `Tag::Delta`, breaking monotonicity.
+                        stage_or_probe_u2(
+                            k_b,
+                            &mut a_to_b_delta,
+                            &mut a_to_b_delta_cap,
+                            &mut u2_probe_mode,
+                            keys_b,
+                            net,
+                        )?;
+                        continue;
+                    }
+                    debug_assert!(
+                        prev_regular_a.is_none_or(|p| p < k_b),
+                        "regular translated GSPO keys must be strictly ascending"
+                    );
+                    prev_regular_a = Some(k_b);
+                    return Ok(Some(k_b));
+                }
+                Ok(None)
+            };
+
+        // Pull the next Universe 1 key from `b` (no `Tag::Delta` slots). Unreachable
+        // target delta rows are emitted directly as additions; reachable target delta
+        // rows are skipped here and streamed directly from `b.delta.ins` in Universe 2.
+        let mut next_u1_b = |net: &mut Net<'_>, keys_b: &mut Keys<'_>| -> Result<Option<Key>> {
+            while let Some((k_b, from_ins)) = b_cursor.next_row()? {
+                read_b += 1;
+                if read_b & 0xFFF == 0 {
+                    opts.check()?;
+                }
+                if from_ins && has_delta_slot(&k_b) {
+                    if !base_map.b_delta_reachable.all_delta_slots_reachable(&k_b) {
                         let q = Perm::Gspo.to_quad(&k_b);
                         net.toggle(keys_b.quad(&q)?, true)?;
                     }
                     continue;
                 }
+                debug_assert!(
+                    !has_delta_slot(&k_b),
+                    "target base index row unexpectedly contains a Tag::Delta id"
+                );
                 return Ok(Some(k_b));
             }
             Ok(None)
         };
 
         // Universe 1 streaming merge: merge `(regular_a ∪ a_delta_to_b_base)` vs `u1_b`.
-        let mut cur_reg_a = next_regular_a(net)?;
+        let mut cur_reg_a = next_regular_a(net, &mut keys_b)?;
         let mut ea_idx = 0usize;
-        let mut next_u1_a = |net: &mut Net<'_>| -> Result<Option<Key>> {
+        let mut next_u1_a = |net: &mut Net<'_>, keys_b: &mut Keys<'_>| -> Result<Option<Key>> {
             match (cur_reg_a, a_delta_to_b_base.get(ea_idx).copied()) {
                 (None, None) => Ok(None),
                 (Some(ra), None) => {
-                    cur_reg_a = next_regular_a(net)?;
+                    cur_reg_a = next_regular_a(net, keys_b)?;
                     Ok(Some(ra))
                 }
                 (None, Some(ea)) => {
@@ -1898,7 +2265,7 @@ fn compare_states_streaming(
                         "regular and source-delta Universe 1 rows must be disjoint"
                     );
                     if ra < ea {
-                        cur_reg_a = next_regular_a(net)?;
+                        cur_reg_a = next_regular_a(net, keys_b)?;
                         Ok(Some(ra))
                     } else {
                         ea_idx += 1;
@@ -1908,7 +2275,24 @@ fn compare_states_streaming(
             }
         };
 
-        let mut cur_a = next_u1_a(net)?;
+        let emit_u1_b_only = |kb: Key,
+                              keys_b: &mut Keys<'_>,
+                              reverse: &mut ReverseTranslator<'_>,
+                              net: &mut Net<'_>|
+         -> Result<()> {
+            if u1_delta_probe_mode
+                && let Some(ka) = reverse.translate_key(&kb, net)?
+                && has_delta_slot(&ka)
+                && a.delta.ins[gspo].contains(&ka)
+                && !(has_a_dels && a.delta.del[gspo].contains(&ka))
+            {
+                return Ok(());
+            }
+            let q = Perm::Gspo.to_quad(&kb);
+            net.toggle(keys_b.quad(&q)?, true)
+        };
+
+        let mut cur_a = next_u1_a(net, &mut keys_b)?;
         let mut cur_b = next_u1_b(net, &mut keys_b)?;
         let mut steps = 0u64;
         while let (Some(ka), Some(kb)) = (cur_a, cur_b) {
@@ -1918,17 +2302,16 @@ fn compare_states_streaming(
             }
             match ka.cmp(&kb) {
                 std::cmp::Ordering::Equal => {
-                    cur_a = next_u1_a(net)?;
+                    cur_a = next_u1_a(net, &mut keys_b)?;
                     cur_b = next_u1_b(net, &mut keys_b)?;
                 }
                 std::cmp::Ordering::Less => {
                     let q = Perm::Gspo.to_quad(&ka);
                     net.toggle(keys_b.quad(&q)?, false)?;
-                    cur_a = next_u1_a(net)?;
+                    cur_a = next_u1_a(net, &mut keys_b)?;
                 }
                 std::cmp::Ordering::Greater => {
-                    let q = Perm::Gspo.to_quad(&kb);
-                    net.toggle(keys_b.quad(&q)?, true)?;
+                    emit_u1_b_only(kb, &mut keys_b, &mut reverse, net)?;
                     cur_b = next_u1_b(net, &mut keys_b)?;
                 }
             }
@@ -1940,77 +2323,116 @@ fn compare_states_streaming(
             }
             let q = Perm::Gspo.to_quad(&ka);
             net.toggle(keys_b.quad(&q)?, false)?;
-            cur_a = next_u1_a(net)?;
+            cur_a = next_u1_a(net, &mut keys_b)?;
         }
         while let Some(kb) = cur_b {
             steps += 1;
             if steps & 0xFFFF == 0 {
                 opts.check()?;
             }
-            let q = Perm::Gspo.to_quad(&kb);
-            net.toggle(keys_b.quad(&q)?, true)?;
+            emit_u1_b_only(kb, &mut keys_b, &mut reverse, net)?;
             cur_b = next_u1_b(net, &mut keys_b)?;
         }
     }
     read += read_b;
 
-    // Drop source translation structures before sorting/merging Universe 2.
-    drop(base_map);
+    // Drop large source translation structures before Universe 2 while retaining only
+    // the compact `b_delta_reachable` bitset.
+    let b_delta_reachable = base_map.b_delta_reachable;
+    drop(base_map.base_a_to_b);
     drop(delta_a_to_b);
     drop(delta_key_buf);
     drop(a_delta_to_b_base);
     drop(keys_a);
 
-    // Universe 2 merge: sorted `a_to_b_delta` vs already-sorted `b_delta_rows`.
-    if !a_to_b_delta.is_empty() || !b_delta_rows.is_empty() {
-        opts.check()?;
-        a_to_b_delta.sort_unstable();
-        debug_assert!(
-            b_delta_rows.windows(2).all(|w| w[0] < w[1]),
-            "target delta rows from GSPO cursor must already be strictly sorted"
-        );
-        let (mut ia, mut ib) = (0usize, 0usize);
-        let mut steps = 0u64;
-        while ia < a_to_b_delta.len() && ib < b_delta_rows.len() {
-            steps += 1;
-            if steps & 0xFFFF == 0 {
-                opts.check()?;
+    // Universe 2: stream reachable target delta rows directly from `b.delta.ins` (already
+    // in GSPO order) without staging `b_delta_rows`.
+    if b_delta_reachable.any || !a_to_b_delta.is_empty() {
+        let mut b_u2_iter = Delta::range(&b.delta.ins[gspo], prefix_b);
+        let mut u2_b_scanned = 0u64;
+        let mut next_u2_b = || -> Result<Option<Key>> {
+            for k_b in &mut b_u2_iter {
+                u2_b_scanned += 1;
+                if u2_b_scanned & 0xFFF == 0 {
+                    opts.check()?;
+                }
+                if !has_delta_slot(k_b) {
+                    continue;
+                }
+                if has_b_dels && b.delta.del[gspo].contains(k_b) {
+                    continue;
+                }
+                if !b_delta_reachable.all_delta_slots_reachable(k_b) {
+                    continue;
+                }
+                return Ok(Some(*k_b));
             }
-            match a_to_b_delta[ia].cmp(&b_delta_rows[ib]) {
-                std::cmp::Ordering::Equal => {
-                    ia += 1;
-                    ib += 1;
-                }
-                std::cmp::Ordering::Less => {
-                    let q = Perm::Gspo.to_quad(&a_to_b_delta[ia]);
-                    net.toggle(keys_b.quad(&q)?, false)?;
-                    ia += 1;
-                }
-                std::cmp::Ordering::Greater => {
-                    let q = Perm::Gspo.to_quad(&b_delta_rows[ib]);
+            Ok(None)
+        };
+
+        if u2_probe_mode {
+            // Source Universe 2 removals were already probed against `b.delta.ins`;
+            // stream reachable target delta rows and probe `a.contains` for additions.
+            while let Some(kb) = next_u2_b()? {
+                let present_in_a = match reverse.translate_key(&kb, net)? {
+                    Some(ka) => a.contains(&Perm::Gspo.to_quad(&ka))?,
+                    None => false,
+                };
+                if !present_in_a {
+                    let q = Perm::Gspo.to_quad(&kb);
                     net.toggle(keys_b.quad(&q)?, true)?;
-                    ib += 1;
                 }
             }
-        }
-        for k in &a_to_b_delta[ia..] {
-            steps += 1;
-            if steps & 0xFFFF == 0 {
-                opts.check()?;
+        } else {
+            sort_keys_checked(&mut a_to_b_delta, opts)?;
+            let mut ia = 0usize;
+            let mut cur_b = next_u2_b()?;
+            let mut steps = 0u64;
+            while ia < a_to_b_delta.len()
+                && let Some(kb) = cur_b
+            {
+                steps += 1;
+                if steps & 0xFFFF == 0 {
+                    opts.check()?;
+                }
+                match a_to_b_delta[ia].cmp(&kb) {
+                    std::cmp::Ordering::Equal => {
+                        ia += 1;
+                        cur_b = next_u2_b()?;
+                    }
+                    std::cmp::Ordering::Less => {
+                        let q = Perm::Gspo.to_quad(&a_to_b_delta[ia]);
+                        net.toggle(keys_b.quad(&q)?, false)?;
+                        ia += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let q = Perm::Gspo.to_quad(&kb);
+                        net.toggle(keys_b.quad(&q)?, true)?;
+                        cur_b = next_u2_b()?;
+                    }
+                }
             }
-            let q = Perm::Gspo.to_quad(k);
-            net.toggle(keys_b.quad(&q)?, false)?;
-        }
-        for k in &b_delta_rows[ib..] {
-            steps += 1;
-            if steps & 0xFFFF == 0 {
-                opts.check()?;
+            for k in &a_to_b_delta[ia..] {
+                steps += 1;
+                if steps & 0xFFFF == 0 {
+                    opts.check()?;
+                }
+                let q = Perm::Gspo.to_quad(k);
+                net.toggle(keys_b.quad(&q)?, false)?;
             }
-            let q = Perm::Gspo.to_quad(k);
-            net.toggle(keys_b.quad(&q)?, true)?;
+            while let Some(kb) = cur_b {
+                steps += 1;
+                if steps & 0xFFFF == 0 {
+                    opts.check()?;
+                }
+                let q = Perm::Gspo.to_quad(&kb);
+                net.toggle(keys_b.quad(&q)?, true)?;
+                cur_b = next_u2_b()?;
+            }
         }
     }
 
+    opts.check()?;
     Ok(read)
 }
 
@@ -5342,7 +5764,8 @@ mod tests {
             "expected Rows BudgetExceeded(5), got {err:?}"
         );
 
-        // Exceptional sort buffer exceeding `max_quads` must also refuse with Rows budget.
+        // 12 unchanged delta-to-base rows (compaction) must NOT falsely fail max_quads=10,
+        // while 12 actual net changes MUST fail max_quads=10 with Rows budget.
         let mut delta_batch = String::from("INSERT DATA { ");
         for i in 0..12usize {
             delta_batch.push_str(&format!("<urn:exc:d{i:02}> <urn:large:p> {i} . "));
@@ -5352,7 +5775,7 @@ mod tests {
         let sb_with_delta = store.snapshot();
         store.compact().unwrap();
         let sc = store.snapshot();
-        let exc_err = compare_changes(
+        let compact_ok = compare_changes(
             &sb_with_delta,
             &sc,
             &DiffOptions {
@@ -5360,13 +5783,24 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect_err("12 delta-to-base exceptional rows must fail max_quads=10");
+        .expect("0-change compaction with 12 delta-to-base rows should pass max_quads=10");
+        assert!(compact_ok.is_empty());
+
+        let net_err = compare_changes(
+            &sa,
+            &sc,
+            &DiffOptions {
+                max_quads: 10,
+                ..Default::default()
+            },
+        )
+        .expect_err("18 actual net changes must fail max_quads=10");
         assert!(
             matches!(
-                exc_err,
+                net_err,
                 Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Rows && b.limit == 10
             ),
-            "expected Rows BudgetExceeded(10) on exceptional buffer, got {exc_err:?}"
+            "expected Rows BudgetExceeded(10) on 18 net changes, got {net_err:?}"
         );
 
         // Cancellation via AtomicBool.
@@ -5455,6 +5889,12 @@ mod tests {
         store.compact().unwrap();
         let sa = store.snapshot();
 
+        // Also capture an identical-content compacted generation (0 net changes) so we can
+        // measure dictionary + cursor overhead independently of net result charges.
+        store.compact().unwrap();
+        let sa_same = store.snapshot();
+        assert!(!Arc::ptr_eq(&sa.generation, &sa_same.generation));
+
         // Modify 10 quads and create a new generation, plus add 2 base-to-delta terms.
         crate::sparql::update::update(
             &store,
@@ -5488,8 +5928,8 @@ mod tests {
         let dict_bytes = sa.generation.vocab.len() * size_of::<Id>() as u64;
         assert!(dict_bytes > 0);
 
-        // 1. Measure exact total admission for streaming and selective paths.
-        let measure = |streaming: bool| -> (u64, Vec<(QuadKey, bool)>) {
+        // 1. Measure exact total admission for streaming (0-diff and 9-diff) and selective paths.
+        let measure = |target: &Snapshot, streaming: bool| -> (u64, Vec<(QuadKey, bool)>) {
             let used = std::cell::Cell::new(0u64);
             let admit = |bytes: u64| {
                 used.set(used.get().saturating_add(bytes));
@@ -5503,22 +5943,28 @@ mod tests {
                 readable: FxHashMap::default(),
             };
             if streaming {
-                compare_states_streaming(&sa, &sb, &[], &[], &mut net).unwrap();
+                compare_states_streaming(&sa, target, &[], &[], &mut net).unwrap();
             } else {
-                compare_states_selective(&sa, &sb, &[], &[], &mut net).unwrap();
+                compare_states_selective(&sa, target, &[], &[], &mut net).unwrap();
             }
             let mut changes: Vec<(QuadKey, bool)> = net.map.into_iter().collect();
             changes.sort_unstable_by(|x, y| (x.1, &x.0).cmp(&(y.1, &y.0)));
             (used.get(), changes)
         };
 
-        let (streaming_bytes, streaming_changes) = measure(true);
-        let (selective_bytes, selective_changes) = measure(false);
+        let (zero_diff_bytes, zero_changes) = measure(&sa_same, true);
+        assert!(zero_changes.is_empty());
+        let (streaming_bytes, streaming_changes) = measure(&sb, true);
+        let (selective_bytes, selective_changes) = measure(&sb, false);
         assert_eq!(streaming_changes, selective_changes);
         assert_eq!(streaming_changes.len(), 9);
         assert!(
-            streaming_bytes > dict_bytes,
-            "streaming admission ({streaming_bytes}) must include dictionary map ({dict_bytes}) plus scratch and net result"
+            zero_diff_bytes > dict_bytes,
+            "0-diff admission ({zero_diff_bytes}) must include dictionary map ({dict_bytes}) plus cursor scratch"
+        );
+        assert!(
+            streaming_bytes > zero_diff_bytes,
+            "9-diff admission ({streaming_bytes}) must exceed 0-diff admission ({zero_diff_bytes}) because net results and exceptions are charged"
         );
         assert!(
             streaming_bytes < selective_bytes / 4,
@@ -5550,7 +5996,8 @@ mod tests {
             Ok((net.map.len(), used.get()))
         };
 
-        // 2. Cap strictly below dictionary map size must fail before scanning.
+        // 2. Test explicit tight capacity boundaries directly (no binary-search monotonicity assumption):
+        //    (a) below dictionary map size -> refuses before scanning
         let err_dict =
             run_with_cap(dict_bytes - 1).expect_err("cap below dictionary map size must refuse");
         assert!(
@@ -5558,40 +6005,877 @@ mod tests {
             "expected Memory BudgetExceeded below dict_bytes, got {err_dict:?}"
         );
 
-        // 3. Cap that fits dictionary map alone but excludes scratch/exceptional/net must fail.
-        let err_net = run_with_cap(dict_bytes)
-            .expect_err("cap fitting only dictionary map must refuse net result/scratch");
+        //    (b) dictionary map alone -> refuses cursor scratch / net result
+        let err_dict_only = run_with_cap(dict_bytes)
+            .expect_err("cap fitting only dictionary map must refuse cursor scratch/net result");
         assert!(
-            matches!(err_net, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
-            "expected Memory BudgetExceeded at dict_bytes, got {err_net:?}"
+            matches!(err_dict_only, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded at dict_bytes, got {err_dict_only:?}"
         );
 
-        // 4. Find the exact tight-fit admission threshold and verify cap-1 refuses while cap succeeds.
-        let (mut lo, mut hi) = (dict_bytes + 1, streaming_bytes);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match run_with_cap(mid) {
-                Ok(_) => hi = mid,
-                Err(Error::BudgetExceeded(ref b)) if b.kind == crate::BudgetKind::Memory => {
-                    lo = mid + 1;
-                }
-                Err(e) => panic!("unexpected error under memory cap {mid}: {e:?}"),
+        //    (c) dictionary + cursor scratch (0-diff peak) -> refuses when 9 net changes are charged
+        let err_no_net = run_with_cap(zero_diff_bytes)
+            .expect_err("cap covering only 0-diff dictionary+cursor must refuse 9 net changes");
+        assert!(
+            matches!(err_no_net, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded at zero_diff_bytes, got {err_no_net:?}"
+        );
+
+        //    (d) measured streaming peak -> succeeds cleanly and stays within cap
+        let (count, used) =
+            run_with_cap(streaming_bytes).expect("cap at measured streaming peak must succeed");
+        assert_eq!(count, 9);
+        assert!(used <= streaming_bytes);
+    }
+
+    #[test]
+    fn streaming_diff_filtered_target_delta_rows_do_not_reject_max_quads() {
+        // Finding 1: > 2 * max_quads reachable target delta rows with an absent `only_terms`
+        // filter must succeed with an empty diff instead of failing `BudgetKind::Rows`.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_diff_store(&dir.path().join("db"));
+
+        // Seed 50 base quads with `<urn:f1:p>` in Gen 1 so `<urn:f1:p>` moves base->delta.
+        let mut init_nq = String::new();
+        for i in 0..50usize {
+            init_nq.push_str(&format!("<urn:f1:s{i:05}> <urn:f1:p> <urn:f1:o{i:05}> .\n"));
+        }
+        init_nq.push_str("<urn:f1:keep> <urn:f1:kp> \"keep\" .\n");
+        store
+            .load(&[crate::io::Source::from_bytes(
+                init_nq.into_bytes(),
+                oxrdfio::RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let sa = store.snapshot();
+        assert_eq!(sa.lookup_iri("urn:f1:p").unwrap().tag(), Tag::Vocab);
+
+        // Rebuild Gen 2 without `<urn:f1:p>`, then insert 8,500 target delta rows (> 2 * 4097)
+        // using `<urn:f1:p>` (which is now in `sb.dvocab` and reachable from `sa`!).
+        let mut del_body = String::from("DELETE DATA { ");
+        for i in 0..50usize {
+            del_body.push_str(&format!("<urn:f1:s{i:05}> <urn:f1:p> <urn:f1:o{i:05}> . "));
+        }
+        del_body.push('}');
+        crate::sparql::update::update(&store, &del_body, &Default::default()).unwrap();
+        store.compact().unwrap();
+
+        let mut ins_body = String::from("INSERT DATA { ");
+        for i in 0..8_500usize {
+            ins_body.push_str(&format!("<urn:f1:s{i:05}> <urn:f1:p> {i} . "));
+        }
+        ins_body.push('}');
+        crate::sparql::update::update(&store, &ins_body, &Default::default()).unwrap();
+        let sb = store.snapshot();
+        assert_eq!(sb.lookup_iri("urn:f1:p").unwrap().tag(), Tag::Delta);
+        assert!(sb.delta.inserts() >= 8_500);
+
+        let absent = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:f1:absent"));
+        let opts = DiffOptions {
+            max_quads: 4_097,
+            ..Default::default()
+        }
+        .only_terms([&absent]);
+
+        let changes = assert_streaming_matches_selective(
+            &sa,
+            &sb,
+            &opts,
+            "filtered target delta rows with max_quads=4097",
+        );
+        assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn streaming_diff_dense_base_to_delta_and_delta_to_base_bound_staging() {
+        // Finding 2: > EXCEPTIONAL_STAGE_CAP (5,000 > 4,096) dense base-to-delta AND
+        // delta-to-base rows spill to O(1)-staging membership probes and match selective
+        // diff with bounded memory admission (both empty net diff and small net diff).
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_diff_store(&dir.path().join("db"));
+
+        let dense_n = EXCEPTIONAL_STAGE_CAP + 904; // 5,000 rows
+        let mut init_nq = String::new();
+        for i in 0..dense_n {
+            init_nq.push_str(&format!(
+                "<urn:dense:s{i:05}> <urn:dense:moved_p> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+            ));
+        }
+        init_nq.push_str("<urn:dense:anchor> <urn:dense:anchor_p> \"anchor\" .\n");
+        store
+            .load(&[crate::io::Source::from_bytes(
+                init_nq.into_bytes(),
+                oxrdfio::RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let sa = store.snapshot();
+        assert_eq!(
+            sa.lookup_iri("urn:dense:moved_p").unwrap().tag(),
+            Tag::Vocab
+        );
+
+        // Drop all `<urn:dense:moved_p>` quads via bulk-free delete + compact so `moved_p`
+        // leaves Gen 2's base vocab, then re-insert the EXACT same 5,000 quads into Gen 2's
+        // delta so every single one of those 5,000 rows is base-to-delta with 0 net diff!
+        crate::sparql::update::update(
+            &store,
+            "DELETE WHERE { ?s <urn:dense:moved_p> ?o }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+
+        let mut ins_body = String::from("INSERT DATA { ");
+        for i in 0..dense_n {
+            ins_body.push_str(&format!("<urn:dense:s{i:05}> <urn:dense:moved_p> {i} . "));
+        }
+        ins_body.push('}');
+        crate::sparql::update::update(&store, &ins_body, &Default::default()).unwrap();
+        let sb_identical = store.snapshot();
+        assert_eq!(
+            sb_identical.lookup_iri("urn:dense:moved_p").unwrap().tag(),
+            Tag::Delta
+        );
+
+        // 1. Empty net diff with 5,000 base-to-delta rows (forward: u2_probe_mode) and
+        //    5,000 delta-to-base rows (reverse: u1_delta_probe_mode), under max_quads = 10.
+        let opts = DiffOptions {
+            max_quads: 10,
+            ..Default::default()
+        };
+        let mut net_fwd = Net {
+            admission: None,
+            map: FxHashMap::default(),
+            opts: &opts,
+            readable: FxHashMap::default(),
+        };
+        compare_states_streaming(&sa, &sb_identical, &[], &[], &mut net_fwd)
+            .expect("dense 5,000 base-to-delta with 0 net diff must succeed under max_quads=10");
+        assert!(net_fwd.map.is_empty());
+
+        let mut net_rev = Net {
+            admission: None,
+            map: FxHashMap::default(),
+            opts: &opts,
+            readable: FxHashMap::default(),
+        };
+        compare_states_streaming(&sb_identical, &sa, &[], &[], &mut net_rev)
+            .expect("dense 5,000 delta-to-base with 0 net diff must succeed under max_quads=10");
+        assert!(net_rev.map.is_empty());
+
+        // Verify admitted memory for dense 5,000 base-to-delta stays bounded (no b_delta_rows
+        // staging and source staging capped at EXCEPTIONAL_STAGE_CAP).
+        let used = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            used.set(used.get().saturating_add(bytes));
+            Ok(())
+        };
+        let unbounded = DiffOptions::default();
+        let mut metered_net = Net {
+            admission: Some(&admit),
+            map: FxHashMap::default(),
+            opts: &unbounded,
+            readable: FxHashMap::default(),
+        };
+        compare_states_streaming(&sa, &sb_identical, &[], &[], &mut metered_net).unwrap();
+        assert!(metered_net.map.is_empty());
+        // Dictionary + EXCEPTIONAL_STAGE_CAP keys (128 KiB) + reverse cache is well under
+        // staging all 5,000 source + 5,000 target rows + full keys (and much smaller than selective).
+        let max_expected = sa.generation.vocab.len() * size_of::<Id>() as u64
+            + (EXCEPTIONAL_STAGE_CAP as u64) * size_of::<Key>() as u64 * 2
+            + (512 << 10);
+        assert!(
+            used.get() < max_expected,
+            "dense base-to-delta admission ({}) exceeded bounded staging ceiling ({max_expected})",
+            used.get()
+        );
+
+        // 2. Now mutate 4 rows (2 removed, 2 added) and verify exact differential equality
+        //    in BOTH directions (exercising u2_probe_mode AND u1_delta_probe_mode with diffs!).
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { \
+               <urn:dense:s00000> <urn:dense:moved_p> 0 . \
+               <urn:dense:s04999> <urn:dense:moved_p> 4999 . \
+             }; \
+             INSERT DATA { \
+               <urn:dense:extra1> <urn:dense:moved_p> 90001 . \
+               <urn:dense:s00001> <urn:dense:moved_p> 90002 . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sb_mut = store.snapshot();
+        let fwd = assert_streaming_matches_selective(
+            &sa,
+            &sb_mut,
+            &DiffOptions::default(),
+            "dense b2d fwd",
+        );
+        assert_eq!(fwd.len(), 4);
+        let rev = assert_streaming_matches_selective(
+            &sb_mut,
+            &sa,
+            &DiffOptions::default(),
+            "dense d2b rev",
+        );
+        assert_eq!(rev.len(), 4);
+    }
+
+    #[test]
+    fn streaming_diff_honors_cancellation_on_held_delta_lock_skipped_rows_and_sort() {
+        // Finding 3: (a) held DeltaVocab write lock must honor deadline/cancellation,
+        // (b) skipped rows in prepass and main scan must poll cancellation, and
+        // (c) `sort_keys_checked` must poll cancellation on large slices.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_diff_store(&dir.path().join("db"));
+
+        // Gen 1: base quad + 1 delta term (`<urn:lock:d0>`).
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:lock:base> <urn:lock:p> 1 . }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:lock:d0> <urn:lock:p> 2 . }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sa = store.snapshot();
+
+        // Gen 2: different generation with `<urn:lock:base>` and `<urn:lock:d0>`.
+        store.compact().unwrap();
+        let sb = store.snapshot();
+        assert!(!Arc::ptr_eq(&sa.generation, &sb.generation));
+
+        // (a) Hold `sa.generation.dvocab` write lock on another thread; `copy_dvocab_key`
+        //     must time out cleanly instead of blocking indefinitely.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gen_a = Arc::clone(&sa.generation);
+        let holder = std::thread::spawn(move || {
+            let _guard = gen_a.dvocab.write_guard_for_test();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let sa_c = sa.clone();
+        let sb_c = sb.clone();
+        std::thread::spawn(move || {
+            let opts = DiffOptions {
+                deadline: Some(Instant::now() + std::time::Duration::from_millis(50)),
+                ..Default::default()
+            };
+            let mut net = Net {
+                admission: None,
+                map: FxHashMap::default(),
+                opts: &opts,
+                readable: FxHashMap::default(),
+            };
+            let _ = res_tx.send(compare_states_streaming(&sa_c, &sb_c, &[], &[], &mut net));
+        });
+        let got = res_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        let lock_res =
+            got.expect("compare_states_streaming must not hang on held dvocab write lock");
+        assert!(
+            matches!(lock_res, Err(Error::Timeout)),
+            "expected Timeout on held dvocab write lock, got {lock_res:?}"
+        );
+
+        // (b) Skipped rows in source overlay prepass: put ONE delta-tagged row first in
+        //     GSPO order (`<urn:a_first>` -> triggers `delta_a_to_b` admission inside the
+        //     prepass, flipping the cancel flag), followed by 5,000 base/inline-only rows
+        //     (`<urn:z_skip>`, no `Tag::Delta` slots) that are all skipped by the prepass.
+        //     The prepass must poll `opts.check()` BEFORE skipping and cancel mid-prepass.
+        let skip_dir = tempfile::tempdir().unwrap();
+        let skip_store = open_diff_store(&skip_dir.path().join("db"));
+        crate::sparql::update::update(
+            &skip_store,
+            "INSERT DATA { \
+               <urn:a_first> <urn:skip:p> 0 . \
+               <urn:z_skip> <urn:skip:p> 0 . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        skip_store.compact().unwrap();
+
+        let mut ins_skip =
+            String::from("INSERT DATA { <urn:a_first> <urn:skip:p> <urn:delta_trigger> . ");
+        for i in 1..=5_000usize {
+            ins_skip.push_str(&format!("<urn:z_skip> <urn:skip:p> {i} . "));
+        }
+        ins_skip.push('}');
+        crate::sparql::update::update(&skip_store, &ins_skip, &Default::default()).unwrap();
+        let sa_skip = skip_store.snapshot();
+        assert_eq!(sa_skip.delta.inserts(), 5_001);
+        assert_eq!(sa_skip.dvocab_len, 1);
+        skip_store.compact().unwrap();
+        let sb_skip = skip_store.snapshot();
+
+        // Count admissions made during `build_base_vocab_map`; the very next admission is
+        // `delta_a_to_b` inside the prepass on row 1 (`<urn:a_first>`).
+        let vocab_admits = {
+            let count = std::cell::Cell::new(0usize);
+            let counter = |_: u64| {
+                count.set(count.get() + 1);
+                Ok(())
+            };
+            let o = DiffOptions::default();
+            let n = Net {
+                admission: Some(&counter),
+                map: FxHashMap::default(),
+                opts: &o,
+                readable: FxHashMap::default(),
+            };
+            let _ = build_base_vocab_map(&sa_skip, &sb_skip, &n).unwrap();
+            count.get()
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let flipped_on_row1_stage = std::cell::Cell::new(false);
+        let seen = std::cell::Cell::new(0usize);
+        let admit = |bytes: u64| {
+            let n = seen.get() + 1;
+            seen.set(n);
+            // Flip right as row 1 stages its key into `a_delta_to_b_base` (64 * sizeof(Key)),
+            // after `build_base_vocab_map`, `copy_dvocab_key`, and `lookup_key_controlled` finish,
+            // so the next 5,000 skipped rows must poll `opts.check()`.
+            if n > vocab_admits && bytes == 64 * size_of::<Key>() as u64 {
+                flag.store(true, Ordering::Relaxed);
+                flipped_on_row1_stage.set(true);
+            }
+            Ok(())
+        };
+        let skip_opts = DiffOptions {
+            cancellation: Some(crate::task::Cancellation::from_flags([flag.clone()])),
+            ..Default::default()
+        };
+        let mut skip_net = Net {
+            admission: Some(&admit),
+            map: FxHashMap::default(),
+            opts: &skip_opts,
+            readable: FxHashMap::default(),
+        };
+        let skip_res = compare_states_streaming(&sa_skip, &sb_skip, &[], &[], &mut skip_net);
+        assert!(
+            flipped_on_row1_stage.get(),
+            "expected cancel flag to flip on row 1 staging inside prepass"
+        );
+        assert!(
+            matches!(skip_res, Err(Error::Cancelled)),
+            "expected Cancelled while scanning 5,000 skipped prepass rows, got {skip_res:?}"
+        );
+
+        // (c) `sort_keys_checked` sorts correctly and honors cancellation on slices > 512.
+        let mut keys: Vec<Key> = (0..1_024u64)
+            .rev()
+            .map(|i| [1, i * 7 % 1_024, i, i ^ 0x55])
+            .collect();
+        let mut expected = keys.clone();
+        expected.sort_unstable();
+        sort_keys_checked(&mut keys, &DiffOptions::default()).unwrap();
+        assert_eq!(keys, expected);
+
+        let cancel_opts = DiffOptions {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            ..Default::default()
+        };
+        let mut cancelled_keys: Vec<Key> = (0..1_024u64).rev().map(|i| [0, 0, 0, i]).collect();
+        let sort_err = sort_keys_checked(&mut cancelled_keys, &cancel_opts);
+        assert!(matches!(sort_err, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn metered_id_map_pre_admits_bucket_boundaries_and_reuses_after_clear() {
+        // Finding 4: verify exact bucket-boundary admission before allocation, refusal at
+        // peak - 1, and zero double-charging across repeated `clear()` cycles.
+        use sparkles_budget::sizes::table_bytes_for;
+
+        let cap_1 = 3usize;
+        let cap_2 = 7usize;
+        let cap_3 = 14usize;
+        let b1 = table_bytes_for::<(u64, Id)>(cap_1) as u64;
+        let b2 = table_bytes_for::<(u64, Id)>(cap_2) as u64;
+        let b3 = table_bytes_for::<(u64, Id)>(cap_3) as u64;
+
+        let opts = DiffOptions::default();
+        let used = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            used.set(used.get().saturating_add(bytes));
+            Ok(())
+        };
+        let net = Net {
+            admission: Some(&admit),
+            map: FxHashMap::default(),
+            opts: &opts,
+            readable: FxHashMap::default(),
+        };
+
+        let mut map: MeteredIdMap<u64> = MeteredIdMap::new(cap_3);
+        // Insert 1..=3 -> first bucket table (cap 3) charged once.
+        for i in 0..3u64 {
+            map.insert(i, Id::vocab(i), &net).unwrap();
+        }
+        assert_eq!(used.get(), b1);
+        assert_eq!(map.table_capacity, cap_1);
+
+        // Insert 4..=7 -> grows to cap 7; peak during rehash is b1 + b2.
+        for i in 3..7u64 {
+            map.insert(i, Id::vocab(i), &net).unwrap();
+        }
+        assert_eq!(used.get(), b1 + b2);
+        assert_eq!(map.table_capacity, cap_2);
+
+        // Insert 8..=14 -> grows to cap 14; peak during rehash is b2 + b3.
+        for i in 7..14u64 {
+            map.insert(i, Id::vocab(i), &net).unwrap();
+        }
+        let expected_peak = b2 + b3;
+        assert_eq!(used.get(), expected_peak);
+        assert_eq!(map.table_capacity, cap_3);
+
+        // Trigger multiple `clear()` cycles (3 full refills = 42 new keys): ZERO extra bytes!
+        for cycle in 1..=3u64 {
+            for j in 0..14u64 {
+                let k = cycle * 100 + j;
+                map.insert(k, Id::vocab(k), &net).unwrap();
             }
         }
-        let min_cap = lo;
-        assert!(
-            min_cap > dict_bytes + 2_000,
-            "minimum passing cap ({min_cap}) must include dictionary ({dict_bytes}), scratch, and net changes"
+        assert_eq!(
+            used.get(),
+            expected_peak,
+            "post-clear reuse must charge zero duplicate bytes"
         );
-        let err_tight =
-            run_with_cap(min_cap - 1).expect_err("cap 1 byte below minimum tight peak must refuse");
+        assert_eq!(map.table_capacity, cap_3);
+
+        // Tight cap 1 byte below first bucket allocation must refuse BEFORE inserting.
+        let tight_used = std::cell::Cell::new(0u64);
+        let tight_admit = |bytes: u64| {
+            let next = tight_used.get().saturating_add(bytes);
+            if next > b1 - 1 {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: b1 - 1,
+                    requested: next,
+                }));
+            }
+            tight_used.set(next);
+            Ok(())
+        };
+        let tight_net = Net {
+            admission: Some(&tight_admit),
+            map: FxHashMap::default(),
+            opts: &opts,
+            readable: FxHashMap::default(),
+        };
+        let mut tight_map: MeteredIdMap<u64> = MeteredIdMap::new(cap_3);
+        let err = tight_map
+            .insert(1, Id::vocab(1), &tight_net)
+            .expect_err("cap below initial bucket size must refuse");
+        assert!(matches!(
+            err,
+            Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory
+        ));
+        assert!(tight_map.map.is_empty());
+        assert_eq!(tight_map.table_capacity, 0);
+    }
+
+    #[test]
+    fn push_admitted_key_uses_bounded_chunk_growth_under_tight_caps() {
+        // Finding 5: pushing 1,500 keys under both honest and opaque tight memory caps
+        // must never degrade into 1-row quadratic reallocations.
+        let opts = DiffOptions::default();
+
+        // 1. Honest tight cap allowing exactly 1,500 keys (48,000 bytes).
+        let cap_bytes = 1_500u64 * size_of::<Key>() as u64;
+        let used = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            let next = used.get().saturating_add(bytes);
+            if next > cap_bytes {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: cap_bytes,
+                    requested: next,
+                }));
+            }
+            used.set(next);
+            Ok(())
+        };
+        let net = Net {
+            admission: Some(&admit),
+            map: FxHashMap::default(),
+            opts: &opts,
+            readable: FxHashMap::default(),
+        };
+        let mut keys = Vec::new();
+        let mut admitted_cap = 0usize;
+        let mut reallocs = 0usize;
+        let mut prev_cap = 0usize;
+        for i in 0..1_500u64 {
+            push_admitted_key(&mut keys, &mut admitted_cap, [0, 0, 0, i], &net).unwrap();
+            if keys.capacity() != prev_cap {
+                reallocs += 1;
+                prev_cap = keys.capacity();
+            }
+        }
+        assert_eq!(keys.len(), 1_500);
+        assert_eq!(used.get(), cap_bytes);
+        // Doubling 64->128->256->512->1024 then single jump to 1500 = 6 allocations!
         assert!(
-            matches!(err_tight, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
-            "expected Memory BudgetExceeded at min_cap-1, got {err_tight:?}"
+            reallocs <= 8,
+            "honest tight cap should jump in bounded steps, got {reallocs} reallocs"
         );
-        let (count, exact_used) =
-            run_with_cap(min_cap).expect("cap at minimum tight peak must succeed");
-        assert_eq!(count, 9);
-        assert!(exact_used <= min_cap);
+        // Key 1,501 must fail cleanly.
+        assert!(matches!(
+            push_admitted_key(&mut keys, &mut admitted_cap, [0, 0, 0, 1_500], &net),
+            Err(Error::BudgetExceeded(ref b)) if b.kind == crate::BudgetKind::Memory
+        ));
+
+        // 2. Opaque tight cap (reports limit=0 in BudgetExceeded) allowing 1,536 keys (24 * 64).
+        let opaque_cap = 1_536u64 * size_of::<Key>() as u64;
+        let opaque_used = std::cell::Cell::new(0u64);
+        let opaque_admit = |bytes: u64| {
+            let next = opaque_used.get().saturating_add(bytes);
+            if next > opaque_cap {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 0,
+                    requested: 0,
+                }));
+            }
+            opaque_used.set(next);
+            Ok(())
+        };
+        let opaque_net = Net {
+            admission: Some(&opaque_admit),
+            map: FxHashMap::default(),
+            opts: &opts,
+            readable: FxHashMap::default(),
+        };
+        let mut opaque_keys = Vec::new();
+        let mut opaque_admitted = 0usize;
+        let mut opaque_reallocs = 0usize;
+        let mut opaque_prev = 0usize;
+        for i in 0..1_536u64 {
+            push_admitted_key(
+                &mut opaque_keys,
+                &mut opaque_admitted,
+                [0, 0, 0, i],
+                &opaque_net,
+            )
+            .unwrap();
+            if opaque_keys.capacity() != opaque_prev {
+                opaque_reallocs += 1;
+                opaque_prev = opaque_keys.capacity();
+            }
+        }
+        assert_eq!(opaque_keys.len(), 1_536);
+        assert!(
+            opaque_reallocs <= 12,
+            "opaque tight cap must use bounded halving chunks, got {opaque_reallocs} reallocs"
+        );
+    }
+
+    #[test]
+    fn public_store_diff_exercises_streaming_compare_step_with_wal_cancellations() {
+        // Finding 6a: force `Store::diff` through `[Step::Log, Step::Compare, Step::Log]`
+        // with > STREAMING_DIFF_MIN_ROWS quads, retained WAL edits on both sides, and
+        // cross-step cancelling changes, verifying ordered signed quad keys in both directions.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                bulk_threshold: 10,
+                change_log: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .set_retention(crate::history::Retention {
+                keep_commits: Some(200),
+                keep_age_ms: None,
+                max_bytes: None,
+            })
+            .unwrap();
+
+        // Commit 1 (Bulk): 4,500 quads -> Gen 1 base.
+        let mut base_nq = String::new();
+        for i in 0..4_500usize {
+            base_nq.push_str(&format!(
+                "<urn:pub:s{i:05}> <urn:pub:p> <urn:pub:o{i:05}> .\n"
+            ));
+        }
+        base_nq.push_str("<urn:pub:cancel_del> <urn:pub:p> \"will-return-in-bulk\" .\n");
+        base_nq.push_str("<urn:pub:stay_del> <urn:pub:p> \"deleted-in-step1\" .\n");
+        store
+            .load(&[crate::io::Source::from_bytes(
+                base_nq.into_bytes(),
+                oxrdfio::RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let c_from = store.head_commit().seq;
+        let snap_from = store.snapshot();
+
+        // Commit 2 (WAL in Gen 1 -> Step::Log before Compare):
+        // - insert `cancel_ins` (will be deleted in Commit 4 after bulk!)
+        // - delete `cancel_del` (will be re-inserted by Commit 3 bulk!)
+        // - delete `stay_del` (survives as Remove)
+        // - insert `stay_pre` (survives as Add)
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { \
+               <urn:pub:cancel_ins> <urn:pub:p> \"cancelled-after-bulk\" . \
+               <urn:pub:stay_pre> <urn:pub:p> \"added-before-bulk\" . \
+             }; \
+             DELETE DATA { \
+               <urn:pub:cancel_del> <urn:pub:p> \"will-return-in-bulk\" . \
+               <urn:pub:stay_del> <urn:pub:p> \"deleted-in-step1\" . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        let c_pre_bulk = store.head_commit().seq;
+
+        // Commit 3 (Bulk load -> creates Gen 2 with Step::Compare { a: c_pre_bulk, b: c_bulk }):
+        // Re-inserts `cancel_del` and adds 20 bulk quads.
+        let mut bulk2 =
+            String::from("<urn:pub:cancel_del> <urn:pub:p> \"will-return-in-bulk\" .\n");
+        for i in 0..20usize {
+            bulk2.push_str(&format!(
+                "<urn:pub:bulk2_{i:02}> <urn:pub:p> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+            ));
+        }
+        store
+            .load(&[crate::io::Source::from_bytes(
+                bulk2.into_bytes(),
+                oxrdfio::RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let c_bulk = store.head_commit().seq;
+
+        // Commit 4 (WAL in Gen 2 -> Step::Log after Compare):
+        // Deletes `cancel_ins` (cancels Commit 2 insert across the bulk step!) and adds `stay_post`.
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { <urn:pub:cancel_ins> <urn:pub:p> \"cancelled-after-bulk\" . }; \
+             INSERT DATA { <urn:pub:stay_post> <urn:pub:p> \"added-after-bulk\" . }",
+            &Default::default(),
+        )
+        .unwrap();
+        let c_to = store.head_commit().seq;
+        let snap_to = store.snapshot();
+
+        // Confirm the history planner actually builds `[Log, Compare, Log]`.
+        let steps = store.diff_plan(c_from, c_to).unwrap();
+        assert_eq!(
+            steps.len(),
+            3,
+            "expected [Log, Compare, Log] plan, got {steps:?}"
+        );
+        assert!(matches!(steps[0], Step::Log { .. }));
+        assert_eq!(
+            steps[1],
+            Step::Compare {
+                a: c_pre_bulk,
+                b: c_bulk
+            }
+        );
+        assert!(matches!(steps[2], Step::Log { .. }));
+
+        // Forward and reverse public `Store::diff` must match direct selective comparison
+        // on exact ordered signed quad keys `(DiffOp, QuadKey)`.
+        let diff_fwd = store
+            .diff(
+                &At::Commit(c_from),
+                &At::Commit(c_to),
+                &DiffOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(diff_fwd.method, DiffMethod::Compare);
+        assert!(diff_fwd.log_changes > 0);
+        assert!(
+            diff_fwd.compared >= 2 * STREAMING_DIFF_MIN_ROWS,
+            "expected streaming cross-gen Compare step to read >= {} quads, got {}",
+            2 * STREAMING_DIFF_MIN_ROWS,
+            diff_fwd.compared
+        );
+
+        let (_, expected_fwd) =
+            run_diff_fn(&snap_from, &snap_to, &DiffOptions::default(), false).unwrap();
+        let actual_fwd: Vec<(QuadKey, bool)> = diff_fwd
+            .keys()
+            .map(|(op, k)| (k.clone(), op == DiffOp::Add))
+            .collect();
+        assert_eq!(actual_fwd, expected_fwd);
+        assert_eq!(diff_fwd.removed, 1);
+        assert_eq!(diff_fwd.added, 22);
+
+        let diff_rev = store
+            .diff(
+                &At::Commit(c_to),
+                &At::Commit(c_from),
+                &DiffOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(diff_rev.method, DiffMethod::Compare);
+        let (_, expected_rev) =
+            run_diff_fn(&snap_to, &snap_from, &DiffOptions::default(), false).unwrap();
+        let actual_rev: Vec<(QuadKey, bool)> = diff_rev
+            .keys()
+            .map(|(op, k)| (k.clone(), op == DiffOp::Add))
+            .collect();
+        assert_eq!(actual_rev, expected_rev);
+        assert_eq!(diff_rev.removed, 22);
+        assert_eq!(diff_rev.added, 1);
+    }
+
+    #[test]
+    fn streaming_diff_covers_block_boundary_lang_triple_terms_and_empty_endpoints() {
+        // Finding 6b: 32,768-row block boundary, language-tagged literals, RDF 1.2 triple
+        // terms, and empty endpoints.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_diff_store(&dir.path().join("db"));
+
+        // 1. Empty endpoint `a` (Gen 1 empty) vs non-empty `b` (Gen 2 with > BLOCK_ROWS quads,
+        //    language-tagged literals, and RDF 1.2 triple terms).
+        let snap_empty_a = store.snapshot();
+
+        let total_rows = crate::index::BLOCK_ROWS + 512; // 33,280 rows -> >= 2 base blocks
+        let mut nq = String::with_capacity(total_rows * 48);
+        for i in 0..total_rows {
+            nq.push_str(&format!("<urn:blk:s{i:06}> <urn:blk:p> \"{i}\" .\n"));
+        }
+        // Language-tagged literals and RDF 1.2 triple terms.
+        nq.push_str(
+            "<urn:lang:1> <urn:lang:label> \"hello\"@en .\n\
+             <urn:lang:1> <urn:lang:label> \"bonjour\"@fr .\n\
+             <urn:lang:1> <urn:lang:label> \"color\"@en-US .\n\
+             <urn:t12:claim1> <urn:t12:asserts> <<( <urn:t12:s1> <urn:t12:p1> \"v1\"@en )>> .\n\
+             <urn:t12:claim2> <urn:t12:asserts> <<( <urn:t12:s2> <urn:t12:p2> <urn:t12:o2> )>> .\n",
+        );
+        store
+            .load(&[crate::io::Source::from_bytes(
+                nq.into_bytes(),
+                oxrdfio::RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let sa = store.snapshot();
+        assert!(
+            sa.perm(Perm::Gspo).blocks.len() >= 2,
+            "expected >= 2 GSPO blocks past BLOCK_ROWS ({}), got {}",
+            crate::index::BLOCK_ROWS,
+            sa.perm(Perm::Gspo).blocks.len()
+        );
+
+        // Empty `a` -> non-empty `b` and non-empty `a` -> empty `b` (empty vocab endpoint).
+        let from_empty = assert_streaming_matches_selective(
+            &snap_empty_a,
+            &sa,
+            &DiffOptions::default(),
+            "empty->full",
+        );
+        assert_eq!(from_empty.len(), sa.len() as usize);
+        let to_empty = assert_streaming_matches_selective(
+            &sa,
+            &snap_empty_a,
+            &DiffOptions::default(),
+            "full->empty",
+        );
+        assert_eq!(to_empty.len(), sa.len() as usize);
+
+        // 2. Mutate right at block boundaries (row 0, BLOCK_ROWS - 1, BLOCK_ROWS, last row),
+        //    plus language-tagged literals and RDF 1.2 triple terms (including base->delta!).
+        let bnd_prev = crate::index::BLOCK_ROWS - 1;
+        let bnd_next = crate::index::BLOCK_ROWS;
+        let last = total_rows - 1;
+        crate::sparql::update::update(
+            &store,
+            &format!(
+                "DELETE DATA {{ \
+                   <urn:blk:s000000> <urn:blk:p> \"0\" . \
+                   <urn:blk:s{bnd_prev:06}> <urn:blk:p> \"{bnd_prev}\" . \
+                   <urn:blk:s{bnd_next:06}> <urn:blk:p> \"{bnd_next}\" . \
+                   <urn:blk:s{last:06}> <urn:blk:p> \"{last}\" . \
+                   <urn:lang:1> <urn:lang:label> \"bonjour\"@fr . \
+                   <urn:t12:claim2> <urn:t12:asserts> <<( <urn:t12:s2> <urn:t12:p2> <urn:t12:o2> )>> . \
+                 }}; \
+                 INSERT DATA {{ \
+                   <urn:blk:s{bnd_prev:06}> <urn:blk:p> \"boundary-prev\" . \
+                   <urn:blk:s{bnd_next:06}> <urn:blk:p> \"boundary-next\" . \
+                   <urn:lang:1> <urn:lang:label> \"hola\"@es . \
+                   <urn:t12:claim3> <urn:t12:asserts> <<( <urn:t12:s3> <urn:t12:p3> \"v3\"@es )>> . \
+                 }}"
+            ),
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        // Re-insert `claim2` triple term into target delta (base-to-delta RDF 1.2 triple term!)
+        // and add a boundary delta deletion in `sb.delta.del`.
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { \
+               <urn:t12:claim2> <urn:t12:asserts> <<( <urn:t12:s2> <urn:t12:p2> <urn:t12:o2> )>> . \
+             }; \
+             DELETE DATA { \
+               <urn:blk:s000001> <urn:blk:p> \"1\" . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sb = store.snapshot();
+        assert!(sb.perm(Perm::Gspo).blocks.len() >= 2);
+        assert_eq!(sb.lookup_iri("urn:t12:claim2").unwrap().tag(), Tag::Delta);
+
+        let bnd_fwd = assert_streaming_matches_selective(
+            &sa,
+            &sb,
+            &DiffOptions::default(),
+            "block-boundary+lang+rdf12 fwd",
+        );
+        assert_eq!(bnd_fwd.len(), 10);
+        let bnd_rev = assert_streaming_matches_selective(
+            &sb,
+            &sa,
+            &DiffOptions::default(),
+            "block-boundary+lang+rdf12 rev",
+        );
+        assert_eq!(bnd_rev.len(), 10);
+
+        // 3. Tombstoned-empty endpoint: clear all quads in a new generation's delta without
+        //    compacting (non-empty `vocab`, 0 live quads).
+        crate::sparql::update::update(&store, "CLEAR ALL", &Default::default()).unwrap();
+        let sb_tombstoned_empty = store.snapshot();
+        assert_eq!(sb_tombstoned_empty.len(), 0);
+        assert!(!sb_tombstoned_empty.generation.vocab.is_empty());
+        let tomb_fwd = assert_streaming_matches_selective(
+            &sa,
+            &sb_tombstoned_empty,
+            &DiffOptions::default(),
+            "full->tombstoned-empty",
+        );
+        assert_eq!(tomb_fwd.len(), sa.len() as usize);
+        let tomb_rev = assert_streaming_matches_selective(
+            &sb_tombstoned_empty,
+            &sa,
+            &DiffOptions::default(),
+            "tombstoned-empty->full",
+        );
+        assert_eq!(tomb_rev.len(), sa.len() as usize);
     }
 }
