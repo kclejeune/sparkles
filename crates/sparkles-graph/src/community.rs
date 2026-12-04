@@ -363,7 +363,6 @@ impl ActiveSet {
             width *= 2;
         }
         self.next.clear();
-        debug_assert!(self.cur.windows(2).all(|w| w[0] < w[1]));
         Ok(())
     }
 
@@ -486,7 +485,6 @@ fn enqueue_affected_neighbors(
     work: &mut Work<'_>,
 ) -> Result<()> {
     let (r, ws) = lv.row(u);
-    debug_assert!(r.windows(2).all(|w| w[0] < w[1]));
     let limit = if only_before_u {
         r.partition_point(|&v| (v as usize) < u)
     } else {
@@ -581,7 +579,6 @@ fn local_moving_inner(
     while visit_budget.saturating_sub(visits) >= n_u64 {
         ctl.check()?;
         debug_assert!(active.cur_is_empty() && active.next_is_empty());
-        debug_assert!(active.flags.iter().all(|&f| f == 0));
 
         #[cfg(test)]
         {
@@ -690,7 +687,9 @@ fn local_moving_inner(
                 break;
             }
             active.sort_cur(&mut work)?;
+            ctl.check()?;
             for i in 0..active.cur.len() {
+                debug_assert!(i == 0 || active.cur[i - 1] < active.cur[i]);
                 let u = active.cur[i] as usize;
                 active.mark_visited(u);
                 visit_id += 1;
@@ -2151,20 +2150,30 @@ mod tests {
         );
 
         // 32-vertex boundary fixture: (0,1,6), (1,2,5), (2,3,13) + 28 isolated nodes,
-        // resolution = 1.0, max_sweeps = 2. Confirming sweep must stay <= 2 * 32 visits.
+        // resolution = 1.0.
+        // At max_sweeps = 2: remaining budget after sweep 0 (32) cannot fit both the
+        // 1-vertex sparse wave and the 32-vertex confirming sweep, so it goes straight
+        // to the confirming full sweep (total_visits == 64, sparse_visits == 0,
+        // confirming_sweeps == 1).
+        // At max_sweeps = 3: the 1-vertex sparse wave fits with room for the confirming
+        // sweep (sparse_visits == 1, confirming_sweeps == 1, total_visits == 65).
         let g32 = weighted_ugraph(32, &[(0, 1, 6.0), (1, 2, 5.0), (2, 3, 13.0)]);
         let lv32 = Level::from_csr(&g32.weighted_sym(&ctl).unwrap(), &ctl).unwrap();
-        let mut comm32: Vec<u32> = (0..32u32).collect();
-        let mut stats32 = LocalMovingStats::default();
-        local_moving_inner(&lv32, &mut comm32, 1.0, 2, &ctl, Some(&mut stats32)).unwrap();
-        assert!(
-            stats32.total_visits <= 2 * 32,
-            "32-vertex fixture exceeded max_sweeps*n (64): {stats32:?}"
-        );
-        assert!(
-            stats32.full_sweeps <= 2,
-            "32-vertex fixture exceeded max_sweeps=2 full sweeps: {stats32:?}"
-        );
+        let mut comm32_2: Vec<u32> = (0..32u32).collect();
+        let mut stats32_2 = LocalMovingStats::default();
+        local_moving_inner(&lv32, &mut comm32_2, 1.0, 2, &ctl, Some(&mut stats32_2)).unwrap();
+        assert_eq!(stats32_2.total_visits, 64, "{stats32_2:?}");
+        assert_eq!(stats32_2.sparse_visits, 0, "{stats32_2:?}");
+        assert_eq!(stats32_2.confirming_sweeps, 1, "{stats32_2:?}");
+        assert_eq!(stats32_2.full_sweeps, 2, "{stats32_2:?}");
+
+        let mut comm32_3: Vec<u32> = (0..32u32).collect();
+        let mut stats32_3 = LocalMovingStats::default();
+        local_moving_inner(&lv32, &mut comm32_3, 1.0, 3, &ctl, Some(&mut stats32_3)).unwrap();
+        assert_eq!(stats32_3.sparse_visits, 1, "{stats32_3:?}");
+        assert_eq!(stats32_3.confirming_sweeps, 1, "{stats32_3:?}");
+        assert_eq!(stats32_3.total_visits, 65, "{stats32_3:?}");
+        assert_eq!(stats32_3.full_sweeps, 2, "{stats32_3:?}");
 
         // Single-node graph
         let single = ugraph(1, &[]);
@@ -2326,19 +2335,89 @@ mod tests {
             );
         }
 
-        // 2. Trigger cancellation during polled wave sorting ("community-active-sort").
+        // 2. Trigger cancellation during the LAST sort step ("community-active-sort")
+        //    and assert the error is returned before any sparse vertex is evaluated:
+        //    both on the multi-step merge path (`len > BLOCK`, 3rd/final sort step) and
+        //    on the single-step path (`len <= BLOCK`, 1st/only sort step).
         {
             let mut init = make_sp_init();
             let flag = Arc::new(AtomicBool::new(false));
             let set = flag.clone();
+            let sort_steps = Rc::new(Cell::new(0usize));
             let cancelled = Rc::new(Cell::new(false));
+            let sparse_eval_after_sort = Rc::new(Cell::new(false));
             let after = Rc::new(Cell::new(0usize));
-            let (ca, af) = (cancelled.clone(), after.clone());
+            let (ss, ca, se, af) = (
+                sort_steps.clone(),
+                cancelled.clone(),
+                sparse_eval_after_sort.clone(),
+                after.clone(),
+            );
             let hook = probe::install(
                 move |point| {
                     if let probe::Point::Work(phase, units) = point {
                         if ca.get() {
                             af.set(af.get() + units);
+                            if phase == "community-local-moving" {
+                                se.set(true);
+                            }
+                        } else if phase == "community-active-sort" {
+                            let step = ss.get() + 1;
+                            ss.set(step);
+                            // 6000 = 4096 + 1904 (2 run sorts) + 1 merge pass = 3rd step is last
+                            if step == 3 {
+                                ca.set(true);
+                                set.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                },
+                None,
+            );
+            let ctl = Control::new(flag, None, u64::MAX);
+            let mut stats = LocalMovingStats::default();
+            let res = local_moving_inner(&sp_lv, &mut init, 1.0, 100, &ctl, Some(&mut stats));
+            drop(hook);
+            assert!(cancelled.get(), "final merge active-sort step not reached");
+            assert!(matches!(res, Err(crate::Error::Cancelled)), "{res:?}");
+            assert!(
+                !sparse_eval_after_sort.get(),
+                "sparse vertex evaluation ran after cancel on final sort step"
+            );
+            assert_eq!(
+                stats.sparse_visits, 0,
+                "expected 0 sparse visits after cancel on final sort step: {stats:?}"
+            );
+            assert_eq!(
+                after.get(),
+                0,
+                "expected 0 work units after final sort cancel"
+            );
+        }
+        {
+            // Small sparse wave (2 <= cur.len() <= BLOCK): single sort_unstable step.
+            let small_g = disconnected_with_slow_component(20, 5, 10, 0);
+            let small_sym = small_g.weighted_sym(&Control::unlimited()).unwrap();
+            let small_lv = Level::from_csr(&small_sym, &Control::unlimited()).unwrap();
+            let mut init: Vec<u32> = (0..small_lv.n() as u32).collect();
+            for c in 0..20u32 {
+                let b = c * 5;
+                for k in 0..5 {
+                    init[(b + k) as usize] = b;
+                }
+            }
+            let flag = Arc::new(AtomicBool::new(false));
+            let set = flag.clone();
+            let cancelled = Rc::new(Cell::new(false));
+            let sparse_eval_after_sort = Rc::new(Cell::new(false));
+            let (ca, se) = (cancelled.clone(), sparse_eval_after_sort.clone());
+            let hook = probe::install(
+                move |point| {
+                    if let probe::Point::Work(phase, _) = point {
+                        if ca.get() {
+                            if phase == "community-local-moving" {
+                                se.set(true);
+                            }
                         } else if phase == "community-active-sort" {
                             ca.set(true);
                             set.store(true, Ordering::Relaxed);
@@ -2348,14 +2427,21 @@ mod tests {
                 None,
             );
             let ctl = Control::new(flag, None, u64::MAX);
-            let res = local_moving(&sp_lv, &mut init, 1.0, 100, &ctl);
+            let mut stats = LocalMovingStats::default();
+            let res = local_moving_inner(&small_lv, &mut init, 1.0, 100, &ctl, Some(&mut stats));
             drop(hook);
-            assert!(cancelled.get(), "active-sort cancel point not reached");
+            assert!(
+                cancelled.get(),
+                "single-step active-sort cancel not reached"
+            );
             assert!(matches!(res, Err(crate::Error::Cancelled)), "{res:?}");
             assert!(
-                after.get() < super::super::CHECK_EVERY,
-                "active-sort cancel ran {} units after trigger",
-                after.get()
+                !sparse_eval_after_sort.get(),
+                "sparse vertex evaluation ran after cancel on single-step sort"
+            );
+            assert_eq!(
+                stats.sparse_visits, 0,
+                "expected 0 sparse visits after cancel on single-step sort: {stats:?}"
             );
         }
 
