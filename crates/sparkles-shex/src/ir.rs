@@ -148,11 +148,6 @@ pub struct ShapeIr {
     /// the root (`None`: unbounded)
     pub max_occ: Vec<Option<u64>>,
     pub class: ShapeClass,
-    /// `true` when `root` consists solely of independently bounded triple constraints
-    /// (a single `Te::Tc` or a `{1,1}` `Te::EachOf` tree covering every `TcId` once),
-    /// eligible for the exact lower-bound flow feasibility check. Recomputed at
-    /// [`crate::CompiledSchema::from_ir`] so callers cannot pass a stale value.
-    pub(crate) flat_each_of: bool,
     pub sem_acts: Vec<SemAct>,
     /// the shapes this one extends, `None` for a shape that extends nothing
     pub ext: Option<ExtPlan>,

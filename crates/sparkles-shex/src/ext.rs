@@ -205,36 +205,35 @@ impl Cx<'_, '_, '_> {
         let error = &self.error;
         let value = |v: Id, tc: TcId| env.value(shape, tc, v, read, error);
         let saved_budget_used = self.budget.used;
-        let cache_gen = env.neigh_cache_reclaim_gen();
-        let t = match matcher::matches_budgeted(
-            shape,
-            &neigh,
-            &value,
-            &mut self.budget,
-            self.acts,
-            env.output.budget(),
-            &env.limits,
-        ) {
-            Ok(t) => t,
-            Err(err)
-                if matches!(
-                    err.downcast_ref::<sparkles_core::Error>(),
-                    Some(sparkles_core::Error::BudgetExceeded(b))
-                        if b.kind == sparkles_core::BudgetKind::Memory
-                ) && env.reclaim_neigh_cache_since(cache_gen) =>
-            {
-                self.budget.used = saved_budget_used;
-                matcher::matches_budgeted(
-                    shape,
-                    &neigh,
-                    &value,
-                    &mut self.budget,
-                    self.acts,
-                    env.output.budget(),
-                    &env.limits,
-                )?
+        let flat_each_of = env.is_flat_each_of(sid);
+        let mut cache_gen = env.neigh_cache_reclaim_gen();
+        let mut wait_deadline = None;
+        let t = loop {
+            self.budget.used = saved_budget_used;
+            match matcher::matches_budgeted(
+                shape,
+                &neigh,
+                &value,
+                &mut self.budget,
+                self.acts,
+                env.output.budget(),
+                &env.limits,
+                flat_each_of,
+            ) {
+                Ok(t) => break t,
+                Err(err)
+                    if matches!(
+                        err.downcast_ref::<sparkles_core::Error>(),
+                        Some(sparkles_core::Error::BudgetExceeded(b))
+                            if b.kind == sparkles_core::BudgetKind::Memory
+                    ) =>
+                {
+                    if !env.reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)? {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         };
         self.parts.insert(key, t);
         Ok(t)

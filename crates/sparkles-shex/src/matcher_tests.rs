@@ -649,7 +649,7 @@ proptest! {
             .filter_map(|(name, on)| on.then_some(*name))
             .collect();
         let s = b.shape(Some(root), &extra_names, closed);
-        prop_assert!(is_flat_each_of(&s));
+        prop_assert!(crate::ir::is_flat_each_of_te(&s.te, s.root, s.tcs.len()));
 
         let mut values = vec![Vec::new(); s.preds.len()];
         for (i, &(p, inv)) in arc_specs.iter().enumerate() {
@@ -690,7 +690,7 @@ fn flow_vs_backtrack_overlapping_directed_arcs_and_extra() {
     ];
     let root = b.each(kids, 1, Some(1));
     let s = b.shape(Some(root), &["p"], false);
-    assert!(is_flat_each_of(&s));
+    assert!(crate::ir::is_flat_each_of_te(&s.te, s.root, s.tcs.len()));
 
     let read = |v: Id, tc: TcId| match (v.0, tc.0) {
         // Outgoing values
@@ -737,7 +737,11 @@ fn flow_vs_backtrack_closed_and_repeating_one_of() {
     let kids = vec![b.p("p", 1, Some(1)), b.p("p", 1, Some(1))];
     let root = b.each(kids, 1, Some(1));
     let closed_shape = b.shape(Some(root), &[], true);
-    assert!(is_flat_each_of(&closed_shape));
+    assert!(crate::ir::is_flat_each_of_te(
+        &closed_shape.te,
+        closed_shape.root,
+        closed_shape.tcs.len()
+    ));
     let mut n = neigh(vec![vec![1, 2]]);
     assert_eq!(run(&closed_shape, &n, &all_ok), Tri::True);
     n.closed_violation = Some((Id(50), Id(99)));
@@ -772,7 +776,11 @@ fn flow_vs_backtrack_closed_and_repeating_one_of() {
     let kids = vec![b.p("p", 1, Some(1)), b.p("p", 1, Some(1))];
     let root = b.one(kids, 2, Some(2));
     let one_of = b.shape(Some(root), &[], false);
-    assert!(!is_flat_each_of(&one_of));
+    assert!(!crate::ir::is_flat_each_of_te(
+        &one_of.te,
+        one_of.root,
+        one_of.tcs.len()
+    ));
     let read = |v: Id, tc: TcId| match tc.0 {
         0 => Tri::from(v.0 == 1 || v.0 == 2),
         _ => Tri::from(v.0 == 2 || v.0 == 3),
@@ -800,7 +808,7 @@ fn flow_vs_backtrack_semantic_actions_and_rollback() {
     b.acts(root, act("size 2"));
     let mut s = b.shape(Some(root), &[], false);
     s.sem_acts = act("shape");
-    assert!(is_flat_each_of(&s));
+    assert!(crate::ir::is_flat_each_of_te(&s.te, s.root, s.tcs.len()));
 
     // Feasible: first assignment (1->x, 2->y) fails & rolls back, second (2->x, 1->y) passes.
     let n_ok = neigh(vec![vec![1, 2]]);
@@ -1023,7 +1031,7 @@ fn advisory_flow_precheck_preserves_finite_partition_budget_and_trace() {
     b.acts(x, act("print"));
     let root = b.each(vec![x, y], 1, Some(1));
     let s = b.shape(Some(root), &[], false);
-    assert!(is_flat_each_of(&s));
+    assert!(crate::ir::is_flat_each_of_te(&s.te, s.root, s.tcs.len()));
     let n = neigh(vec![vec![1, 2]]);
 
     let mut b_flow = Budget::new(Some(2));

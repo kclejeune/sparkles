@@ -103,7 +103,9 @@ pub fn matches(
 }
 
 /// [`matches`], charging temporary classification and flow-network buffers to `memory`
-/// before allocation and polling `limits` for cancellation and deadlines.
+/// before allocation, polling `limits` for cancellation and deadlines, and using the
+/// flow-eligibility flag precomputed from the active IR in [`crate::typing::Env`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn matches_budgeted(
     shape: &ShapeIr,
     neigh: &Neigh,
@@ -112,6 +114,7 @@ pub(crate) fn matches_budgeted(
     acts: &mut ActCtx<'_>,
     memory: &OutputBudget,
     limits: &Limits,
+    flat_each_of: bool,
 ) -> anyhow::Result<Tri> {
     matches_inner(
         shape,
@@ -123,6 +126,7 @@ pub(crate) fn matches_budgeted(
             memory: Some(memory),
             limits: Some(limits),
             use_flow: true,
+            flat_each_of: Some(flat_each_of),
         },
     )
 }
@@ -196,6 +200,9 @@ struct MatchOpts<'a> {
     memory: Option<&'a OutputBudget>,
     limits: Option<&'a Limits>,
     use_flow: bool,
+    /// Precomputed flow eligibility from [`crate::typing::Env::new`]; `None` on raw
+    /// `&ShapeIr` entry points so eligibility is always derived from the shape's IR.
+    flat_each_of: Option<bool>,
 }
 
 impl Default for MatchOpts<'_> {
@@ -204,6 +211,7 @@ impl Default for MatchOpts<'_> {
             memory: None,
             limits: None,
             use_flow: true,
+            flat_each_of: None,
         }
     }
 }
@@ -263,6 +271,7 @@ pub(crate) fn matches_with_memory<A: Acts>(
             memory: Some(memory),
             limits: None,
             use_flow: true,
+            flat_each_of: None,
         },
     )
 }
@@ -286,6 +295,7 @@ pub(crate) fn matches_with_limits<A: Acts>(
             memory: None,
             limits: Some(limits),
             use_flow: true,
+            flat_each_of: None,
         },
     )
 }
@@ -308,6 +318,7 @@ pub(crate) fn matches_backtrack<A: Acts>(
             memory: None,
             limits: None,
             use_flow: false,
+            flat_each_of: None,
         },
     )
 }
@@ -324,16 +335,35 @@ fn matches_inner<A: Acts>(
     if neigh.closed_violation.is_some() {
         return Ok(Tri::False);
     }
-    let arc_acts = shape.tcs.iter().any(|tc| !tc.sem_acts.is_empty())
-        || shape.te.iter().any(|t| match t {
-            Te::Tc(_) => false,
-            Te::EachOf { acts, .. } | Te::OneOf { acts, .. } => !acts.is_empty(),
-        });
-    let verdict = if shape.class == ShapeClass::Flat && !arc_acts && is_flat(shape) {
-        flat(shape, neigh, read, opts)?
-    } else {
-        general(shape, neigh, read, budget, acts, arc_acts, opts)?
-    };
+    let mut work = 0usize;
+    let mut check = || opts.check();
+    let mut arc_acts = false;
+    for tc in &shape.tcs {
+        poll_controls(&mut work, &mut check)?;
+        if !tc.sem_acts.is_empty() {
+            arc_acts = true;
+            break;
+        }
+    }
+    if !arc_acts {
+        for t in &shape.te {
+            poll_controls(&mut work, &mut check)?;
+            match t {
+                Te::Tc(_) => {}
+                Te::EachOf { acts, .. } | Te::OneOf { acts, .. } if !acts.is_empty() => {
+                    arc_acts = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let verdict =
+        if shape.class == ShapeClass::Flat && !arc_acts && is_flat(shape, &mut work, &mut check)? {
+            flat(shape, neigh, read, opts)?
+        } else {
+            general(shape, neigh, read, budget, acts, arc_acts, opts)?
+        };
     if verdict == Tri::True
         && !shape.sem_acts.is_empty()
         && !acts.on_shape(&shape.sem_acts, neigh.node)?
@@ -345,11 +375,11 @@ fn matches_inner<A: Acts>(
 
 /// Is the shape what the counting path assumes: a triple constraint, or an EachOf of
 /// triple constraints matched once, with one constraint per (predicate, direction)?
-fn is_flat(shape: &ShapeIr) -> bool {
-    let tcs_ok = |kids: &[TeId]| {
-        kids.iter()
-            .all(|k| matches!(shape.te[k.index()], Te::Tc(_)))
-    };
+fn is_flat(
+    shape: &ShapeIr,
+    work: &mut usize,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
     let root_ok = match shape.root {
         None => true,
         Some(r) => match &shape.te[r.index()] {
@@ -359,19 +389,55 @@ fn is_flat(shape: &ShapeIr) -> bool {
                 min: 1,
                 max: Some(1),
                 ..
-            } => tcs_ok(kids),
+            } => {
+                let mut ok = true;
+                for k in kids {
+                    poll_controls(work, check)?;
+                    if !matches!(shape.te[k.index()], Te::Tc(_)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
             _ => false,
         },
     };
-    root_ok && shape.preds.iter().all(|(_, _, tcs)| tcs.len() == 1)
+    if !root_ok {
+        return Ok(false);
+    }
+    for (_, _, tcs) in &shape.preds {
+        poll_controls(work, check)?;
+        if tcs.len() != 1 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
-/// Does `shape`'s compiled root consist solely of independently bounded triple
-/// constraints? Precomputed at compile time on [`ShapeIr::flat_each_of`] so matching
-/// allocates no eligibility buffers.
+/// Does `shape`'s root consist solely of independently bounded triple constraints?
+/// Uses the flag precomputed once in [`crate::typing::Env::new`] when available, and
+/// derives directly from `shape`'s IR on raw [`matches`] entry points so mutated IR
+/// never relies on stale cached metadata.
 #[inline]
-fn is_flat_each_of(shape: &ShapeIr) -> bool {
-    shape.flat_each_of
+fn is_flat_each_of(shape: &ShapeIr, opts: MatchOpts<'_>) -> bool {
+    opts.flat_each_of
+        .unwrap_or_else(|| crate::ir::is_flat_each_of_te(&shape.te, shape.root, shape.tcs.len()))
+}
+
+fn is_extra(
+    extra: &[String],
+    pred: &str,
+    work: &mut usize,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    for x in extra {
+        poll_controls(work, check)?;
+        if x == pred {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The value of an arc for a constraint: `True` without a value expression.
@@ -396,10 +462,11 @@ fn flat(
     let mut work = 0usize;
     let mut check = || opts.check();
     for (e, (pred, _, tcs)) in shape.preds.iter().enumerate() {
+        poll_controls(&mut work, &mut check)?;
         let tc = tcs[0];
         let t = &shape.tcs[tc.index()];
         let max = t.max.map_or(INF, u64::from);
-        let extra = shape.extra.iter().any(|x| x == pred);
+        let extra = is_extra(&shape.extra, pred, &mut work, &mut check)?;
         // arcs that must be assigned to tc, and EXTRA arcs that may be
         let (mut sure, mut maybe) = (0u64, 0u64);
         for &v in neigh.values.get(e).map_or(&[][..], |v| v) {
@@ -684,7 +751,7 @@ fn general<A: Acts>(
     let mut unknown = false;
     for (e, (pred, _, tcs)) in shape.preds.iter().enumerate() {
         poll_controls(&mut work, &mut check)?;
-        let extra = shape.extra.iter().any(|x| x == pred);
+        let extra = is_extra(&shape.extra, pred, &mut work, &mut check)?;
         for &v in neigh.values.get(e).map_or(&[][..], |v| v) {
             poll_controls(&mut work, &mut check)?;
             opts.clear();
@@ -731,7 +798,7 @@ fn general<A: Acts>(
     // non-advisory flow avoids unused allocations and scans. When semantic actions must
     // still enumerate assignments (`advisory == true`), flow only prunes infeasible
     // shapes and does not charge an extra partition.
-    if match_opts.use_flow && is_flat_each_of(shape) {
+    if match_opts.use_flow && is_flat_each_of(shape, match_opts) {
         let advisory = arc_acts && !unknown;
         let feasible = flat_each_of_feasible(shape, &fixed, classes, budget, match_opts, advisory)?;
         if !feasible {

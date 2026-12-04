@@ -193,39 +193,36 @@ impl Explainer<'_, '_, '_> {
         if self.out.len() == before {
             // nothing local: the partition, or a semantic action
             let value = |v: Id, tc| env.value(shape, tc, v, self.read, &RefCell::new(None));
-            let mut budget = Budget::new(env.max_partitions);
-            w.cx.failure = None;
-            let cache_gen = env.neigh_cache_reclaim_gen();
-            let r = match matcher::matches_budgeted(
-                shape,
-                &neigh,
-                &value,
-                &mut budget,
-                &mut w.cx,
-                env.output.budget(),
-                &env.limits,
-            ) {
-                Ok(r) => r,
-                Err(err)
-                    if matches!(
-                        err.downcast_ref::<sparkles_core::Error>(),
-                        Some(sparkles_core::Error::BudgetExceeded(b))
-                            if b.kind == sparkles_core::BudgetKind::Memory
-                    ) && env.reclaim_neigh_cache_since(cache_gen) =>
-                {
-                    let mut budget = Budget::new(env.max_partitions);
-                    w.cx.failure = None;
-                    matcher::matches_budgeted(
-                        shape,
-                        &neigh,
-                        &value,
-                        &mut budget,
-                        &mut w.cx,
-                        env.output.budget(),
-                        &env.limits,
-                    )?
+            let flat_each_of = env.is_flat_each_of(sid);
+            let mut cache_gen = env.neigh_cache_reclaim_gen();
+            let mut wait_deadline = None;
+            let r = loop {
+                let mut budget = Budget::new(env.max_partitions);
+                w.cx.failure = None;
+                match matcher::matches_budgeted(
+                    shape,
+                    &neigh,
+                    &value,
+                    &mut budget,
+                    &mut w.cx,
+                    env.output.budget(),
+                    &env.limits,
+                    flat_each_of,
+                ) {
+                    Ok(r) => break r,
+                    Err(err)
+                        if matches!(
+                            err.downcast_ref::<sparkles_core::Error>(),
+                            Some(sparkles_core::Error::BudgetExceeded(b))
+                                if b.kind == sparkles_core::BudgetKind::Memory
+                        ) =>
+                    {
+                        if !env.reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)? {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             };
             if r != Tri::True {
                 let f = match w.cx.failure.take() {

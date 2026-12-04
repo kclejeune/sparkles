@@ -23,7 +23,7 @@ use crate::matcher::{self, Budget};
 use crate::nc::NcPlan;
 use crate::neigh::{self, FetchOutcome, Neigh, SnapPlan};
 use crate::semact::{ActCtx, Registry};
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHasher};
 use sparkles_core::id::{Id, Tag};
@@ -36,7 +36,7 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Pair states in the typing.
 const UNDECIDED: u8 = 0;
@@ -54,6 +54,11 @@ const PARALLEL_MIN: usize = 512;
 const DEFAULT_NEIGH_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 /// Number of shards when the cache cap is large enough to shard cleanly.
 const NEIGH_CACHE_SHARDS: usize = 16;
+/// Maximum total time a mandatory reservation waits for in-flight pinned cache readers
+/// to drop their `Arc<CachedNeigh>` handles after memory pressure disables the cache.
+const MAX_READER_DRAIN_WAIT: Duration = Duration::from_millis(100);
+/// Control-polling slice while waiting on in-flight pinned cache readers.
+const READER_DRAIN_POLL_SLICE: Duration = Duration::from_millis(5);
 
 /// A cached raw neighbourhood (store `Id`s only, never wave-dependent value verdicts).
 enum CachedNeighData {
@@ -61,25 +66,74 @@ enum CachedNeighData {
     Ok(Neigh),
 }
 
+/// Shared reclamation generation and wake-up condvar for `NeighCache`.
+struct ReaderDrain {
+    reclaim_gen: AtomicU64,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+impl ReaderDrain {
+    fn new() -> Self {
+        Self {
+            reclaim_gen: AtomicU64::new(0),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn generation(&self) -> u64 {
+        self.reclaim_gen.load(Ordering::Acquire)
+    }
+
+    fn notify_reclaimed(&self) {
+        let _g = self.mu.lock();
+        self.reclaim_gen.fetch_add(1, Ordering::AcqRel);
+        self.cv.notify_all();
+    }
+}
+
+/// Per-shard live payload counter whose `Arc` allocation retains its own `OutputReservation`
+/// for the exact lifetime of the counter (even after `ShardTable` drops while pinned
+/// `Arc<CachedNeigh>` readers still reference it).
+struct ShardLiveBytes {
+    bytes: AtomicU64,
+    counter_bytes: u64,
+    cache_counter_bytes: Arc<AtomicU64>,
+    // Keep reservation last so credit releases only when the Arc allocation frees.
+    _reservation: Option<OutputReservation>,
+}
+
+impl Drop for ShardLiveBytes {
+    fn drop(&mut self) {
+        drop(self._reservation.take());
+        self.cache_counter_bytes
+            .fetch_sub(self.counter_bytes, Ordering::Release);
+    }
+}
+
 /// Physical payload accounting attached to the last `Arc<CachedNeigh>` owner.
 struct PayloadAccounting {
     bytes: u64,
-    shard_live_bytes: Arc<AtomicU64>,
+    shard_live_bytes: Option<Arc<ShardLiveBytes>>,
     cache_live_bytes: Arc<AtomicU64>,
-    reclaim_gen: Arc<AtomicU64>,
+    drain: Arc<ReaderDrain>,
     reservation: Option<OutputReservation>,
 }
 
 impl Drop for PayloadAccounting {
     fn drop(&mut self) {
-        // `CachedNeigh::data` drops before `_accounting`; release OutputBudget credit
-        // before decrementing local live-payload accounting and advancing `reclaim_gen`.
+        // `CachedNeigh::data` drops before `_accounting`; release payload credit and any
+        // per-shard counter reservation before advancing `reclaim_gen` and waking waiters.
         drop(self.reservation.take());
-        self.shard_live_bytes
-            .fetch_sub(self.bytes, Ordering::Release);
+        if let Some(shard_live) = self.shard_live_bytes.take() {
+            shard_live.bytes.fetch_sub(self.bytes, Ordering::Release);
+            drop(shard_live);
+        }
         self.cache_live_bytes
             .fetch_sub(self.bytes, Ordering::Release);
-        self.reclaim_gen.fetch_add(1, Ordering::AcqRel);
+        self.drain.notify_reclaimed();
     }
 }
 
@@ -89,7 +143,6 @@ struct CachedNeigh {
     _accounting: PayloadAccounting,
 }
 
-#[derive(Default)]
 struct NeighShard {
     map: FxHashMap<(Id, ShapeId), Arc<CachedNeigh>>,
     /// Monotonic physical capacity high-water mark of the current `map` allocation;
@@ -104,7 +157,7 @@ struct NeighShard {
     order: VecDeque<(Id, ShapeId)>,
     /// Live payload bytes held by entries in `map` plus any evicted entries still held
     /// by active `Arc<CachedNeigh>` readers.
-    live_payload_bytes: Arc<AtomicU64>,
+    live_payload_bytes: Arc<ShardLiveBytes>,
     /// Admitted bytes for retained `map` and `order` container storage.
     container_bytes: u64,
     // Keep container reservation last so `map` and `order` drop before credit is released.
@@ -112,6 +165,17 @@ struct NeighShard {
 }
 
 impl NeighShard {
+    fn new(live_payload_bytes: Arc<ShardLiveBytes>) -> Self {
+        Self {
+            map: FxHashMap::default(),
+            map_phys_cap: 0,
+            map_tombstones: 0,
+            order: VecDeque::new(),
+            live_payload_bytes,
+            container_bytes: 0,
+            container_reservation: None,
+        }
+    }
     fn admit_container_peak(
         &mut self,
         peak: u64,
@@ -182,7 +246,7 @@ impl NeighShard {
         // release the old backing only after `shrink_to_fit()` completes.
         if self.map_phys_cap >= 16 && self.map.len() * 4 <= self.map_phys_cap {
             let cur_actual = actual_container_bytes(self);
-            let live_payload = self.live_payload_bytes.load(Ordering::Acquire);
+            let live_payload = self.live_payload_bytes.bytes.load(Ordering::Acquire);
             if let Some(repl_map) = map_table_bytes(self.map.len())
                 && let Some(peak) = cur_actual.checked_add(repl_map)
                 && live_payload.saturating_add(peak) <= shard_cap
@@ -196,7 +260,7 @@ impl NeighShard {
         }
         if self.order.capacity() >= 16 && self.order.len() * 4 <= self.order.capacity() {
             let cur_actual = actual_container_bytes(self);
-            let live_payload = self.live_payload_bytes.load(Ordering::Acquire);
+            let live_payload = self.live_payload_bytes.bytes.load(Ordering::Acquire);
             if let Some(repl_order) = order_buf_bytes(self.order.len())
                 && let Some(peak) = cur_actual.checked_add(repl_order)
                 && live_payload.saturating_add(peak) <= shard_cap
@@ -222,13 +286,22 @@ impl NeighShard {
     }
 }
 
-fn fixed_cache_bytes(num_shards: usize) -> Option<u64> {
+fn shard_array_bytes(num_shards: usize) -> Option<u64> {
     let shard_size = std::mem::size_of::<RwLock<NeighShard>>();
-    let counter_alloc = 2usize
+    u64::try_from(num_shards.checked_mul(shard_size)?).ok()
+}
+
+fn shard_counter_bytes() -> Option<u64> {
+    let raw = 2usize
         .checked_mul(std::mem::size_of::<usize>())?
-        .checked_add(std::mem::size_of::<AtomicU64>())?;
-    let per_shard = shard_size.checked_add(counter_alloc)?;
-    u64::try_from(num_shards.checked_mul(per_shard)?).ok()
+        .checked_add(std::mem::size_of::<ShardLiveBytes>())?;
+    u64::try_from(raw).ok()
+}
+
+fn fixed_cache_bytes(num_shards: usize) -> Option<u64> {
+    let array = shard_array_bytes(num_shards)?;
+    let counters = shard_counter_bytes()?.checked_mul(u64::try_from(num_shards).ok()?)?;
+    array.checked_add(counters)
 }
 
 /// Allocated shard array paired with its upfront `OutputBudget` reservation.
@@ -244,19 +317,22 @@ struct ShardTable {
 /// discovery and refinement waves for one immutable snapshot validation.
 struct NeighCache {
     num_shards: usize,
-    fixed_bytes: u64,
+    shard_array_bytes: u64,
+    counter_bytes: u64,
     shard_cap: u64,
     table: RwLock<Option<ShardTable>>,
     /// Set once memory pressure forces a clear so racing parallel workers stop refilling
     /// the cache while mandatory matcher/explanation work retries.
     disabled: AtomicBool,
-    /// Monotonic generation bumped whenever any cache memory (shard table, unpinned
-    /// entries, container buffers, or pinned reader payloads) is released back to
-    /// `OutputBudget`.
-    reclaim_gen: Arc<AtomicU64>,
+    /// Shared reclamation generation and condvar woken whenever table or pinned reader
+    /// credit is released back to `OutputBudget`.
+    drain: Arc<ReaderDrain>,
     /// Live payload bytes held by cached entries plus evicted entries still held by
     /// active `Arc<CachedNeigh>` readers.
     live_payload_bytes: Arc<AtomicU64>,
+    /// Live `Arc<ShardLiveBytes>` counter bytes across the active table and any pinned
+    /// readers still referencing a shard counter after the table dropped.
+    live_counter_bytes: Arc<AtomicU64>,
     #[cfg(test)]
     hits: AtomicU64,
     #[cfg(test)]
@@ -267,12 +343,14 @@ impl NeighCache {
     fn disabled_empty() -> Self {
         Self {
             num_shards: 0,
-            fixed_bytes: 0,
+            shard_array_bytes: 0,
+            counter_bytes: 0,
             shard_cap: 0,
             table: RwLock::new(None),
             disabled: AtomicBool::new(true),
-            reclaim_gen: Arc::new(AtomicU64::new(0)),
+            drain: Arc::new(ReaderDrain::new()),
             live_payload_bytes: Arc::new(AtomicU64::new(0)),
+            live_counter_bytes: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             hits: AtomicU64::new(0),
             #[cfg(test)]
@@ -289,7 +367,11 @@ impl NeighCache {
         } else {
             1
         };
-        let Some(fixed_bytes) = fixed_cache_bytes(num_shards) else {
+        let (Some(array_bytes), Some(counter_bytes), Some(fixed_bytes)) = (
+            shard_array_bytes(num_shards),
+            shard_counter_bytes(),
+            fixed_cache_bytes(num_shards),
+        ) else {
             return Self::disabled_empty();
         };
         if fixed_bytes >= max_bytes {
@@ -299,12 +381,14 @@ impl NeighCache {
         let shard_cap = usable / num_shards as u64;
         Self {
             num_shards,
-            fixed_bytes,
+            shard_array_bytes: array_bytes,
+            counter_bytes,
             shard_cap,
             table: RwLock::new(None),
             disabled: AtomicBool::new(false),
-            reclaim_gen: Arc::new(AtomicU64::new(0)),
+            drain: Arc::new(ReaderDrain::new()),
             live_payload_bytes: Arc::new(AtomicU64::new(0)),
+            live_counter_bytes: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             hits: AtomicU64::new(0),
             #[cfg(test)]
@@ -324,7 +408,7 @@ impl NeighCache {
 
     #[inline]
     fn reclaim_generation(&self) -> u64 {
-        self.reclaim_gen.load(Ordering::Acquire)
+        self.drain.generation()
     }
 
     fn ensure_table(
@@ -341,7 +425,7 @@ impl NeighCache {
             return Ok(None);
         }
         if write.is_none() {
-            let fixed_reservation = match memory.reserve(self.fixed_bytes) {
+            let fixed_reservation = match memory.reserve(self.shard_array_bytes) {
                 Ok(res) => res,
                 Err(sparkles_core::Error::BudgetExceeded(ref b))
                     if b.kind == BudgetKind::Memory =>
@@ -352,7 +436,24 @@ impl NeighCache {
             };
             let mut shards = Vec::with_capacity(self.num_shards);
             for _ in 0..self.num_shards {
-                shards.push(RwLock::new(NeighShard::default()));
+                let counter_res = match memory.reserve(self.counter_bytes) {
+                    Ok(res) => res,
+                    Err(sparkles_core::Error::BudgetExceeded(ref b))
+                        if b.kind == BudgetKind::Memory =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                };
+                self.live_counter_bytes
+                    .fetch_add(self.counter_bytes, Ordering::AcqRel);
+                let live = Arc::new(ShardLiveBytes {
+                    bytes: AtomicU64::new(0),
+                    counter_bytes: self.counter_bytes,
+                    cache_counter_bytes: Arc::clone(&self.live_counter_bytes),
+                    _reservation: Some(counter_res),
+                });
+                shards.push(RwLock::new(NeighShard::new(live)));
             }
             *write = Some(ShardTable {
                 shards,
@@ -363,10 +464,13 @@ impl NeighCache {
     }
 
     fn drop_table(&self) -> bool {
-        let old = self.table.write().take();
-        if let Some(table) = old {
+        // Hold the write guard across detachment, physical drop/credit release, and
+        // `reclaim_gen` increment so concurrent callers cannot observe `None` with the
+        // old generation before credit is actually released back to `OutputBudget`.
+        let mut guard = self.table.write();
+        if let Some(table) = guard.take() {
             drop(table);
-            self.reclaim_gen.fetch_add(1, Ordering::AcqRel);
+            self.drain.notify_reclaimed();
             true
         } else {
             false
@@ -386,7 +490,7 @@ impl NeighCache {
         });
         if empty && let Some(table) = guard.take() {
             drop(table);
-            self.reclaim_gen.fetch_add(1, Ordering::AcqRel);
+            self.drain.notify_reclaimed();
         }
     }
 
@@ -448,7 +552,7 @@ impl NeighCache {
                         shard.release_container_to_actual();
                         break;
                     };
-                    let live_payload = shard.live_payload_bytes.load(Ordering::Acquire);
+                    let live_payload = shard.live_payload_bytes.bytes.load(Ordering::Acquire);
                     let total_after = live_payload
                         .saturating_add(peak_container)
                         .saturating_add(payload_bytes);
@@ -492,6 +596,7 @@ impl NeighCache {
                     };
                     shard
                         .live_payload_bytes
+                        .bytes
                         .fetch_add(payload_bytes, Ordering::AcqRel);
                     self.live_payload_bytes
                         .fetch_add(payload_bytes, Ordering::AcqRel);
@@ -499,9 +604,9 @@ impl NeighCache {
                         data,
                         _accounting: PayloadAccounting {
                             bytes: payload_bytes,
-                            shard_live_bytes: Arc::clone(&shard.live_payload_bytes),
+                            shard_live_bytes: Some(Arc::clone(&shard.live_payload_bytes)),
                             cache_live_bytes: Arc::clone(&self.live_payload_bytes),
-                            reclaim_gen: Arc::clone(&self.reclaim_gen),
+                            drain: Arc::clone(&self.drain),
                             reservation: Some(payload_res),
                         },
                     });
@@ -546,7 +651,48 @@ impl NeighCache {
     fn reclaim_since(&self, gen_before: u64) -> bool {
         self.disabled.store(true, Ordering::Release);
         let freed_here = self.drop_table();
-        freed_here || self.reclaim_gen.load(Ordering::Acquire) != gen_before
+        freed_here || self.drain.generation() != gen_before
+    }
+
+    /// Wait up to `deadline` (polling `limits` and `memory` every slice) for an in-flight
+    /// pinned `Arc<CachedNeigh>` reader to release its payload credit after the cache has
+    /// been disabled under memory pressure.
+    fn wait_for_reader_release(
+        &self,
+        gen_before: u64,
+        limits: &Limits,
+        memory: &OutputBudget,
+        deadline: Instant,
+    ) -> sparkles_core::Result<bool> {
+        loop {
+            limits.check()?;
+            memory.check()?;
+            if self.drain.generation() != gen_before {
+                return Ok(true);
+            }
+            if self.live_payload_bytes.load(Ordering::Acquire) == 0 {
+                return Ok(self.drain.generation() != gen_before);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(READER_DRAIN_POLL_SLICE);
+            let mut g = self.drain.mu.lock();
+            if self.drain.generation() != gen_before {
+                return Ok(true);
+            }
+            if self.live_payload_bytes.load(Ordering::Acquire) == 0 {
+                return Ok(self.drain.generation() != gen_before);
+            }
+            self.drain.cv.wait_for(&mut g, slice);
+        }
+    }
+
+    fn live_payload_bytes_now(&self) -> u64 {
+        self.live_payload_bytes.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -560,7 +706,7 @@ impl NeighCache {
     }
 
     #[cfg(test)]
-    fn fixed_bytes(&self) -> u64 {
+    fn table_array_bytes(&self) -> u64 {
         self.table
             .read()
             .as_ref()
@@ -568,12 +714,24 @@ impl NeighCache {
     }
 
     #[cfg(test)]
+    fn live_counter_bytes(&self) -> u64 {
+        self.live_counter_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn fixed_bytes(&self) -> u64 {
+        self.table_array_bytes()
+            .saturating_add(self.live_counter_bytes())
+    }
+
+    #[cfg(test)]
     fn live_bytes(&self) -> u64 {
-        let (fixed, containers) = self.table.read().as_ref().map_or((0u64, 0u64), |t| {
+        let (array, containers) = self.table.read().as_ref().map_or((0u64, 0u64), |t| {
             let containers: u64 = t.shards.iter().map(|s| s.read().container_bytes).sum();
             (t._fixed_reservation.bytes(), containers)
         });
-        fixed
+        array
+            .saturating_add(self.live_counter_bytes())
             .saturating_add(containers)
             .saturating_add(self.live_payload_bytes.load(Ordering::Acquire))
     }
@@ -794,6 +952,9 @@ pub struct Env<'a> {
     /// per shape expression: no reference or shape below it, so it is evaluated at the
     /// value instead of through a pair
     pure: Vec<bool>,
+    /// per shape: derived from `ir.shapes` at `Env::new` so callers mutating raw `Ir`
+    /// never inherit stale flow eligibility
+    flat_each_of: Vec<bool>,
     /// the predicates whose incoming arcs a shape that extends others reads (empty when
     /// no shape does)
     pub(crate) ext_inverse: Vec<Id>,
@@ -880,6 +1041,11 @@ impl<'a> Env<'a> {
             parallel: opts.parallel,
             pool: opts.pool.clone(),
             pure: pure.into_iter().map(|p| p.unwrap_or(false)).collect(),
+            flat_each_of: ir
+                .shapes
+                .iter()
+                .map(|s| crate::ir::is_flat_each_of_te(&s.te, s.root, s.tcs.len()))
+                .collect(),
             ext_inverse: if ir.shapes.iter().any(|s| s.ext.is_some()) {
                 Env::inverse_predicates(ir, snap)
             } else {
@@ -896,17 +1062,45 @@ impl<'a> Env<'a> {
         self
     }
 
+    /// Whether shape `sid` is eligible for exact lower-bound flow feasibility (derived
+    /// from the active `Ir` in [`Env::new`]).
+    #[inline]
+    pub(crate) fn is_flat_each_of(&self, sid: ShapeId) -> bool {
+        self.flat_each_of[sid.index()]
+    }
+
     /// Snapshot the cache's reclamation generation before a mandatory memory reservation.
     #[inline]
     pub(crate) fn neigh_cache_reclaim_gen(&self) -> u64 {
         self.neigh_cache.reclaim_generation()
     }
 
-    /// Disable further cache admissions, drop the shard table (releasing every unpinned
-    /// entry, container buffer, and fixed shard reservation), and report whether any
-    /// cache memory was reclaimed by this call or concurrently since `gen_before`.
-    pub(crate) fn reclaim_neigh_cache_since(&self, gen_before: u64) -> bool {
-        self.neigh_cache.reclaim_since(gen_before)
+    /// Disable and drain the optional neighbourhood cache on memory pressure; if no
+    /// credit was released yet and in-flight pinned readers still hold cache bytes, wait
+    /// briefly with control polling for a reader to release its handle before failing.
+    pub(crate) fn reclaim_or_wait_neigh_cache(
+        &self,
+        cache_gen: &mut u64,
+        wait_deadline: &mut Option<Instant>,
+    ) -> sparkles_core::Result<bool> {
+        if self.neigh_cache.reclaim_since(*cache_gen) {
+            *cache_gen = self.neigh_cache.reclaim_generation();
+            return Ok(true);
+        }
+        if self.neigh_cache.live_payload_bytes_now() > 0 {
+            let deadline =
+                *wait_deadline.get_or_insert_with(|| Instant::now() + MAX_READER_DRAIN_WAIT);
+            if self.neigh_cache.wait_for_reader_release(
+                *cache_gen,
+                &self.limits,
+                self.output.budget(),
+                deadline,
+            )? {
+                *cache_gen = self.neigh_cache.reclaim_generation();
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The term of a node id (map nodes not in the store included).
@@ -916,35 +1110,42 @@ impl<'a> Env<'a> {
         {
             return Ok(t.clone());
         }
-        let cache_gen = self.neigh_cache.reclaim_generation();
-        let decoded = match self.output.term(id) {
-            Ok(value) => value,
-            Err(sparkles_core::Error::BudgetExceeded(ref b))
-                if b.kind == BudgetKind::Memory && self.neigh_cache.reclaim_since(cache_gen) =>
-            {
-                self.output.term(id)?
+        let mut cache_gen = self.neigh_cache.reclaim_generation();
+        let mut wait_deadline = None;
+        let decoded = loop {
+            match self.output.term(id) {
+                Ok(value) => break value,
+                Err(sparkles_core::Error::BudgetExceeded(ref b))
+                    if b.kind == BudgetKind::Memory =>
+                {
+                    if !self.reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)? {
+                        return Err(sparkles_core::Error::BudgetExceeded(*b));
+                    }
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         match decoded {
             Some(value) => Ok(value),
             None => {
-                let cache_gen = self.neigh_cache.reclaim_generation();
-                match self
-                    .output
-                    .budget()
-                    .copy_term(oxrdf::NamedNodeRef::new_unchecked("urn:x-sparkles:unknown").into())
-                {
-                    Ok(term) => Ok(term),
-                    Err(sparkles_core::Error::BudgetExceeded(ref b))
-                        if b.kind == BudgetKind::Memory
-                            && self.neigh_cache.reclaim_since(cache_gen) =>
-                    {
-                        self.output.budget().copy_term(
-                            oxrdf::NamedNodeRef::new_unchecked("urn:x-sparkles:unknown").into(),
-                        )
+                let mut cache_gen = self.neigh_cache.reclaim_generation();
+                let mut wait_deadline = None;
+                loop {
+                    match self.output.budget().copy_term(
+                        oxrdf::NamedNodeRef::new_unchecked("urn:x-sparkles:unknown").into(),
+                    ) {
+                        Ok(term) => return Ok(term),
+                        Err(sparkles_core::Error::BudgetExceeded(ref b))
+                            if b.kind == BudgetKind::Memory =>
+                        {
+                            if !self
+                                .reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)?
+                            {
+                                return Err(sparkles_core::Error::BudgetExceeded(*b));
+                            }
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => Err(e),
                 }
             }
         }
@@ -1041,8 +1242,9 @@ impl<'a> Env<'a> {
             return self.ext_shape(sid, node, read, w);
         }
         let shape = &self.ir.shapes[sid.index()];
+        let flat_each_of = self.is_flat_each_of(sid);
         let key = (node, sid);
-        let cache_gen = self.neigh_cache.reclaim_generation();
+        let mut cache_gen = self.neigh_cache.reclaim_generation();
         let fetched = if let Some(entry) = self.neigh_cache.get(key) {
             match &entry.data {
                 CachedNeighData::FailFast => return Ok(Tri::False),
@@ -1065,13 +1267,15 @@ impl<'a> Env<'a> {
                 },
                 None => &w.neigh,
             };
-            self.match_shape(shape, neigh, read, &mut w.cx)
+            self.match_shape(shape, flat_each_of, neigh, read, &mut w.cx)
         };
         match matched {
             Err(err) if is_memory_budget_error(&err) => {
                 let had_cached = fetched.is_some();
                 drop(fetched);
-                let reclaimed = self.neigh_cache.reclaim_since(cache_gen);
+                let mut wait_deadline = None;
+                let reclaimed =
+                    self.reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)?;
                 if !had_cached && !reclaimed {
                     return Err(err);
                 }
@@ -1081,7 +1285,19 @@ impl<'a> Env<'a> {
                 {
                     return Ok(Tri::False);
                 }
-                self.match_shape(shape, &w.neigh, read, &mut w.cx)
+                loop {
+                    match self.match_shape(shape, flat_each_of, &w.neigh, read, &mut w.cx) {
+                        Ok(t) => return Ok(t),
+                        Err(retry_err) if is_memory_budget_error(&retry_err) => {
+                            if !self
+                                .reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)?
+                            {
+                                return Err(retry_err);
+                            }
+                        }
+                        Err(retry_err) => return Err(retry_err),
+                    }
+                }
             }
             other => other,
         }
@@ -1090,6 +1306,7 @@ impl<'a> Env<'a> {
     fn match_shape(
         &self,
         shape: &crate::ir::ShapeIr,
+        flat_each_of: bool,
         neigh: &Neigh,
         read: &Read<'_>,
         cx: &mut ActCtx<'_>,
@@ -1105,6 +1322,7 @@ impl<'a> Env<'a> {
             cx,
             self.output.budget(),
             &self.limits,
+            flat_each_of,
         )?;
         match error.into_inner() {
             Some(e) => Err(e),
@@ -2462,71 +2680,231 @@ mod tests {
         let extra1_id = iri_id(&snap, "extra1");
         let read_ref = &read;
 
-        let (peer_had_reader, peer_racing_entries, verdict, disabled, fixed_after, pinned_live) =
-            std::thread::scope(|scope| {
-                let handle = scope.spawn(move || {
-                    let reader = env_ref.neigh_cache.get(pinned_key);
-                    let had_reader = reader.is_some();
-                    let _ = pinned_tx.send(had_reader);
-                    drop(pinned_tx);
-                    // Wait until main releases us (or unwinds and drops `release_tx`).
-                    let _ = release_rx.recv();
-                    // Racing worker trying to re-fill after pressure disable must be a no-op.
-                    let mut racing_w = Worker::new(&env_ref.registry, snap_ref);
-                    let _ = env_ref.eval(small_se, extra1_id, read_ref, &mut racing_w);
-                    let racing_entries = env_ref.neigh_cache.entry_count();
-                    drop(reader);
-                    (had_reader, racing_entries)
-                });
-
-                let peer_ok = pinned_rx.recv().unwrap_or(false);
-                let mut match_w = Worker::new(&env.registry, &snap);
-                let verdict = env.eval(
-                    schema.ir().pairs[target_kind.index()].se,
-                    iri_id(&snap, "target"),
-                    &read,
-                    &mut match_w,
-                );
-                let disabled = env.neigh_cache.is_disabled();
-                let fixed_after = env.neigh_cache.fixed_bytes();
-                let pinned_live = env.neigh_cache.live_payload_bytes();
-                // Always release peer before asserting so test failures never hang.
-                let _ = release_tx.send(());
-                drop(release_tx);
-                let (had_reader, racing_entries) = handle.join().expect("reader thread panicked");
-                assert!(peer_ok, "reader thread failed to acquire pinned entry");
-                (
-                    had_reader,
-                    racing_entries,
-                    verdict,
-                    disabled,
-                    fixed_after,
-                    pinned_live,
-                )
+        let (
+            peer_had_reader,
+            peer_racing_entries,
+            verdict,
+            disabled,
+            table_array_after,
+            counter_after,
+            pinned_live,
+        ) = std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                let reader = env_ref.neigh_cache.get(pinned_key);
+                let had_reader = reader.is_some();
+                let _ = pinned_tx.send(had_reader);
+                drop(pinned_tx);
+                // Wait until main releases us (or unwinds and drops `release_tx`).
+                let _ = release_rx.recv();
+                // Racing worker trying to re-fill after pressure disable must be a no-op.
+                let mut racing_w = Worker::new(&env_ref.registry, snap_ref);
+                let _ = env_ref.eval(small_se, extra1_id, read_ref, &mut racing_w);
+                let racing_entries = env_ref.neigh_cache.entry_count();
+                drop(reader);
+                (had_reader, racing_entries)
             });
+
+            let peer_ok = pinned_rx.recv().unwrap_or(false);
+            let mut match_w = Worker::new(&env.registry, &snap);
+            let verdict = env.eval(
+                schema.ir().pairs[target_kind.index()].se,
+                iri_id(&snap, "target"),
+                &read,
+                &mut match_w,
+            );
+            let disabled = env.neigh_cache.is_disabled();
+            let table_array_after = env.neigh_cache.table_array_bytes();
+            let counter_after = env.neigh_cache.live_counter_bytes();
+            let pinned_live = env.neigh_cache.live_payload_bytes();
+            // Always release peer before asserting so test failures never hang.
+            let _ = release_tx.send(());
+            drop(release_tx);
+            let (had_reader, racing_entries) = handle.join().expect("reader thread panicked");
+            assert!(peer_ok, "reader thread failed to acquire pinned entry");
+            (
+                had_reader,
+                racing_entries,
+                verdict,
+                disabled,
+                table_array_after,
+                counter_after,
+                pinned_live,
+            )
+        });
 
         assert!(peer_had_reader);
         assert_eq!(verdict.unwrap(), Tri::True);
         assert!(disabled);
         assert_eq!(
-            fixed_after, 0,
-            "fixed shard reservation must drop on disable"
+            table_array_after, 0,
+            "fixed shard array reservation must drop on disable"
+        );
+        assert_eq!(
+            counter_after,
+            shard_counter_bytes().unwrap(),
+            "pinned reader's per-shard Arc counter must stay charged until Arc drops"
         );
         assert!(
             pinned_live > 0,
             "pinned reader credit must remain charged until Arc drops"
         );
         assert_eq!(peer_racing_entries, 0);
-        // After the pinned reader dropped, live payload and total cache bytes reach 0.
+        // After the pinned reader dropped, counter, payload, and total cache bytes reach 0.
+        assert_eq!(env.neigh_cache.live_counter_bytes(), 0);
         assert_eq!(env.neigh_cache.live_payload_bytes(), 0);
         assert_eq!(env.neigh_cache.live_bytes(), 0);
         // A concurrent worker that observed `gen_before_clear` before another thread
-        // drained the cache still gets `true` from `reclaim_neigh_cache_since`, while a
-        // fresh generation observes no new reclamation.
-        assert!(env.reclaim_neigh_cache_since(gen_before_clear));
+        // drained the cache still gets `true` from `reclaim_since`, while a fresh
+        // generation observes no new reclamation.
+        assert!(env.neigh_cache.reclaim_since(gen_before_clear));
         let gen_settled = env.neigh_cache_reclaim_gen();
-        assert!(!env.reclaim_neigh_cache_since(gen_settled));
+        assert!(!env.neigh_cache.reclaim_since(gen_settled));
         drop(held);
+
+        // Part A2: ultra-tight boundary where ONLY releasing an in-flight pinned reader
+        // makes mandatory `ex:Target` fit; mandatory worker waits via `ReaderDrain`, wakes
+        // when the reader drops, retries, and succeeds.
+        let root_drain = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env_drain = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root_drain,
+        );
+        let mut w_drain = Worker::new(&env_drain.registry, &snap);
+        // Populate ONLY `ex:extra0` (large ~1.7 KiB payload) and pin it.
+        assert_eq!(
+            env_drain
+                .eval(small_se, iri_id(&snap, "extra0"), &read, &mut w_drain)
+                .unwrap(),
+            Tri::True
+        );
+        let pinned_big_key = (iri_id(&snap, "extra0"), small_sid);
+        let reader_big = env_drain
+            .neigh_cache
+            .get(pinned_big_key)
+            .expect("big entry cached");
+        // Drop the shard table so ONLY `reader_big` (~1.7 KiB) remains charged on cache.
+        assert!(env_drain.neigh_cache.reclaim_since(0));
+        let pinned_big_bytes = env_drain.neigh_cache.live_bytes();
+        assert!(pinned_big_bytes >= 1500);
+        // Reserve spare budget so ~3.2 KiB remain free while `reader_big` is pinned
+        // (< ClassStore + FlowNet ~4.0 KiB), and ~4.9 KiB once `reader_big` drops!
+        let free_with_pinned = {
+            let mut lo = 0u64;
+            let mut hi = limit;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if let Ok(r) = root_drain.budget().reserve(mid) {
+                    drop(r);
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        };
+        let tight_hold = root_drain
+            .budget()
+            .reserve(free_with_pinned - 3000)
+            .unwrap();
+        let (drain_ready_tx, drain_ready_rx) = std::sync::mpsc::channel::<()>();
+        let drain_verdict = std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                let _ = drain_ready_tx.send(());
+                drop(drain_ready_tx);
+                std::thread::sleep(Duration::from_millis(15));
+                drop(reader_big);
+            });
+            let _ = drain_ready_rx.recv();
+            let mut match_w = Worker::new(&env_drain.registry, &snap);
+            let res = env_drain.eval(
+                schema.ir().pairs[target_kind.index()].se,
+                iri_id(&snap, "target"),
+                &read,
+                &mut match_w,
+            );
+            handle.join().expect("drain peer panicked");
+            res
+        });
+        assert_eq!(
+            drain_verdict.unwrap(),
+            Tri::True,
+            "mandatory evaluation should wait briefly for in-flight pinned reader release and succeed"
+        );
+        assert_eq!(env_drain.neigh_cache.live_bytes(), 0);
+        drop(tight_hold);
+
+        // Part A3: cancellation tripped while waiting on a pinned reader returns Cancelled
+        // promptly instead of hanging.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_opts = ValidateOptions {
+            parallel: true,
+            cancel: Some(Arc::clone(&cancel_flag)),
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root_cancel = crate::shapemap::output_root(&snap, &cancel_opts, None).unwrap();
+        let env_cancel = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &cancel_opts,
+            &root_cancel,
+        );
+        let mut w_cancel = Worker::new(&env_cancel.registry, &snap);
+        assert_eq!(
+            env_cancel
+                .eval(small_se, iri_id(&snap, "extra0"), &read, &mut w_cancel)
+                .unwrap(),
+            Tri::True
+        );
+        let pinned_forever = env_cancel.neigh_cache.get(pinned_big_key).unwrap();
+        assert!(env_cancel.neigh_cache.reclaim_since(0));
+        let mut cancel_drain = Vec::new();
+        let mut step = 256 * 1024u64;
+        while step >= 64 {
+            while let Ok(r) = root_cancel.budget().reserve(step) {
+                cancel_drain.push(r);
+            }
+            step /= 2;
+        }
+        let cancel_ref = Arc::clone(&cancel_flag);
+        let cancel_res = std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                cancel_ref.store(true, Ordering::Relaxed);
+            });
+            let mut match_w = Worker::new(&env_cancel.registry, &snap);
+            let res = env_cancel.eval(
+                schema.ir().pairs[target_kind.index()].se,
+                iri_id(&snap, "target"),
+                &read,
+                &mut match_w,
+            );
+            handle.join().expect("cancel peer panicked");
+            res
+        });
+        assert!(
+            matches!(
+                cancel_res
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<sparkles_core::Error>()),
+                Some(sparkles_core::Error::Cancelled)
+            ),
+            "expected Cancelled while waiting on pinned reader, got {cancel_res:?}"
+        );
+        drop(pinned_forever);
+        drop(cancel_drain);
 
         // Part B: force refusal specifically on a `FailFast` cache entry (fresh enabled cache
         // with < 64 B free on `OutputBudget`).
@@ -2565,13 +2943,14 @@ mod tests {
 
     #[test]
     fn raw_neigh_cache_partial_fifo_eviction_tracks_physical_map_capacity() {
-        // Round 2 P2 #4 + Round 3 P2 #2:
-        // (A) Under repeated partial-FIFO evictions, `HashMap::capacity()` shrinks as
-        //     tombstones accumulate while the physical table remains allocated, and
-        //     tombstone-triggered rehashing pre-admits old + replacement backings.
-        // (B) Growth/rehash refuses when OutputBudget can fit only `new - old` but NOT
-        //     simultaneous `old + new` backings, and succeeds once headroom covers both,
-        //     then releases the transient old backing after rehash completes.
+        // Round 2 P2 #4 + Round 3 P2 #2 + Round 4 P3 #5:
+        // (A) Under repeated partial-FIFO evictions, tombstones trigger conservative
+        //     old+replacement peak admission even when `len < map.capacity()`.
+        // (B) At `len == map.capacity() == 14` with `order.len() < order.capacity()` (so
+        //     only `map` grows from 16 -> 32 buckets), clamp OutputBudget headroom into
+        //     `(steady_delta + payload, peak_container_delta)` BEFORE any FIFO eviction
+        //     alters state, proving steady-state growth + payload fits while simultaneous
+        //     old + replacement peak admission refuses, and then succeeds once restored.
         let store = Store::in_memory(StoreOptions::default());
         let snap = store.snapshot();
         let limit = 64 * 1024;
@@ -2641,71 +3020,100 @@ mod tests {
         assert_eq!(cache.fixed_bytes(), 0);
         assert_eq!(cache.live_bytes(), 0);
 
-        // Part B: verify simultaneous old + replacement table peak admission on growth.
+        // Part B: exact-byte simultaneous old + replacement peak admission check BEFORE
+        // any FIFO eviction alters shard state.
         let root2 = crate::shapemap::output_root(&snap, &opts, None).unwrap();
         let cache2 = NeighCache::new(16 * 1024);
+        let empty = Neigh::default();
         let mut next_id = 0u64;
-        // Fill until `map.len() == map.capacity()` with `map_phys_cap >= 7` (right before
-        // doubling from 8 buckets -> 16 buckets).
+        // Fill `FailFast` entries until `map.len() == map.capacity() == 14` (16 buckets
+        // about to double to 32 buckets) while `order.len() (14) < order.capacity() (15)`.
         loop {
-            let n = make_neigh(next_id);
             cache2
                 .insert(
                     (Id(next_id), ShapeId(0)),
-                    FetchOutcome::Ok,
-                    &n,
+                    FetchOutcome::FailFast,
+                    &empty,
                     root2.budget(),
                 )
                 .unwrap();
             next_id += 1;
             let (len, map_cap, phys_cap, _, _) = cache2.shard0_metrics().unwrap();
-            if len == map_cap && phys_cap >= 7 {
+            if len == map_cap && phys_cap >= 14 {
                 break;
             }
             assert!(next_id < 64);
         }
         let (_, _, phys_before, _, container_before) = cache2.shard0_metrics().unwrap();
+        let (order_len, order_cap, peak_projected) = {
+            let guard = cache2.table.read();
+            let shard = guard.as_ref().unwrap().shards[0].read();
+            (
+                shard.order.len(),
+                shard.order.capacity(),
+                projected_peak_container_bytes(&shard).unwrap(),
+            )
+        };
+        assert!(
+            order_len < order_cap,
+            "expected order ring buffer not to grow at len={order_len} cap={order_cap}"
+        );
         let old_map = map_table_bytes(phys_before).unwrap();
         let new_map = map_table_bytes(phys_before * 2).unwrap();
-        let naive_delta = new_map - old_map;
-        let payload_one =
-            cached_neigh_payload_bytes(FetchOutcome::Ok, &make_neigh(next_id)).unwrap();
-        // Drain spare budget, then release just enough for `naive_delta + payload_one`
-        // (strictly LESS than the simultaneous old + replacement peak delta `new_map`).
-        assert!(naive_delta < new_map);
-        let mut drain = Vec::new();
-        let mut step = 32 * 1024u64;
-        while step >= 32 {
-            while let Ok(r) = root2.budget().reserve(step) {
-                drain.push(r);
+        let steady_delta = new_map - old_map;
+        let payload_one = cached_neigh_payload_bytes(FetchOutcome::FailFast, &empty).unwrap();
+        let steady_needed = steady_delta + payload_one;
+        let peak_container_delta = peak_projected - container_before;
+        assert_eq!(peak_container_delta, new_map);
+        assert!(
+            steady_needed + 64 < peak_container_delta,
+            "expected clean gap between steady growth+payload ({steady_needed}) and peak container delta ({peak_container_delta})"
+        );
+
+        // Measure exact remaining free bytes on `root2.budget()` via binary search and
+        // reserve a single blocker leaving `target_free` strictly inside
+        // `(steady_needed, peak_container_delta)`.
+        let free_now = {
+            let mut lo = 0u64;
+            let mut hi = limit;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if let Ok(r) = root2.budget().reserve(mid) {
+                    drop(r);
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
             }
-            step /= 2;
-        }
-        let leave = (naive_delta + payload_one).min(new_map.saturating_sub(64));
-        let mut released = 0u64;
-        while released < leave {
-            if let Some(r) = drain.pop() {
-                released += r.bytes();
-                drop(r);
-            } else {
-                break;
-            }
-        }
-        // Re-clamp free space to strictly below `new_map` (so simultaneous old+new cannot fit).
-        while let Ok(r) = root2.budget().reserve(64) {
-            if released <= leave {
-                drop(r);
-                break;
-            }
-            released = released.saturating_sub(64);
-            drain.push(r);
-        }
-        let trigger_n = make_neigh(next_id);
+            lo
+        };
+        let target_free = steady_needed + 64;
+        assert!(target_free > steady_needed && target_free < peak_container_delta);
+        let blocker = root2.budget().reserve(free_now - target_free).unwrap();
+
+        // Pre-eviction proof: steady-state growth + payload WOULD fit, whereas peak
+        // (old + replacement) container admission is refused before FIFO eviction runs.
+        let steady_probe = root2.budget().reserve(steady_needed);
+        assert!(
+            steady_probe.is_ok(),
+            "expected steady-state growth + payload ({steady_needed} B) to fit in {target_free} B"
+        );
+        drop(steady_probe);
+        let peak_probe = root2.budget().reserve(peak_container_delta);
+        assert!(
+            matches!(
+                peak_probe,
+                Err(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+            ),
+            "expected simultaneous old + replacement peak ({peak_container_delta} B) to be refused in {target_free} B"
+        );
+
+        // Now run `insert` under the blocker: map must NOT grow un-admitted.
         cache2
             .insert(
                 (Id(next_id), ShapeId(0)),
-                FetchOutcome::Ok,
-                &trigger_n,
+                FetchOutcome::FailFast,
+                &empty,
                 root2.budget(),
             )
             .unwrap();
@@ -2715,16 +3123,17 @@ mod tests {
             "table must not grow when simultaneous old + replacement backing cannot be admitted"
         );
         assert!(container_blocked <= container_before);
-        // Release the temporary blocker: now simultaneous old + replacement peak fits,
-        // growth succeeds once live entries exceed `phys_before`, and transient old-table
-        // credit is released back to steady-state.
-        drop(drain);
+
+        // Release the blocker: now simultaneous old + replacement peak fits, growth
+        // succeeds once live entries exceed `phys_before`, and transient old-table credit
+        // is released back to steady-state.
+        drop(blocker);
         for k in 1..=(phys_before as u64 + 2) {
             cache2
                 .insert(
                     (Id(next_id + k), ShapeId(0)),
-                    FetchOutcome::Ok,
-                    &make_neigh(next_id + k),
+                    FetchOutcome::FailFast,
+                    &empty,
                     root2.budget(),
                 )
                 .unwrap();
@@ -2733,10 +3142,6 @@ mod tests {
         assert!(
             phys_after > phys_before,
             "expected map growth after headroom restored"
-        );
-        assert!(
-            container_after < old_map + new_map + 1024,
-            "expected transient old backing to be released after rehash"
         );
         assert_eq!(
             container_after,
@@ -2752,15 +3157,25 @@ mod tests {
     }
 
     #[test]
-    fn from_ir_recomputes_flat_each_of_after_mutating_each_of_to_one_of() {
-        // Round 3 P2 #3: mutating a compiled `EachOf` IR to `OneOf` and passing it through
-        // `CompiledSchema::from_ir` must recompute `flat_each_of` from the final IR rather
-        // than trusting the stale flag.
-        let schema = make_schema("ex:S { ex:p xsd:integer {1,1} ; ex:q xsd:integer {1,1} }");
-        assert!(
-            schema.ir().shapes[0].flat_each_of,
-            "original EachOf shape should be flow-eligible"
+    fn mutated_each_of_to_one_of_overlapping_predicates_never_uses_stale_flow_eligibility() {
+        // Round 3 P2 #3 + Round 4 P2 #2: mutating a compiled overlapping-predicate `EachOf`
+        // (`ShapeClass != Flat`, so it routes through `general()` and the flow check) to
+        // `OneOf` must produce the exact `OneOf` verdict across ALL entry points:
+        // (1) `CompiledSchema::from_ir`, (2) raw `Env::new(&ir, ...)`, and
+        // (3) raw `matcher::matches(&ir.shapes[0], ...)`.
+        let schema = make_schema(
+            "ex:S { ex:p xsd:integer MAXINCLUSIVE 5 {1,1} ; ex:p xsd:integer MININCLUSIVE 3 {1,1} }",
         );
+        assert_ne!(
+            schema.ir().shapes[0].class,
+            crate::ir::ShapeClass::Flat,
+            "overlapping predicates must route through general()/flow rather than flat()"
+        );
+        assert!(crate::ir::is_flat_each_of_te(
+            &schema.ir().shapes[0].te,
+            schema.ir().shapes[0].root,
+            schema.ir().shapes[0].tcs.len(),
+        ));
 
         let mut ir = schema.ir().clone();
         let root_te = ir.shapes[0].root.expect("shape root");
@@ -2781,27 +3196,130 @@ mod tests {
             }
             other => panic!("expected EachOf root, got {other:?}"),
         }
-        // Leave `flat_each_of` stale as `true` before calling `from_ir`.
-        assert!(ir.shapes[0].flat_each_of);
 
+        let snap = make_store(
+            "ex:oneArc ex:p 4 .\n\
+             ex:twoArcs ex:p 1 , 6 .\n",
+        );
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let opts = ValidateOptions::default();
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let read = |_: Id, _: PairKind| Tri::True;
+        let s_kind = schema.label(&format!("{EX}S")).unwrap();
+        let se = ir.pairs[s_kind.index()].se;
+
+        // Sanity: original `EachOf` rejects `ex:oneArc` (1 arc) and accepts `ex:twoArcs` (2 arcs).
+        let env_orig = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        );
+        assert!(env_orig.is_flat_each_of(ShapeId(0)));
+        let mut w_orig = Worker::new(&env_orig.registry, &snap);
+        assert_eq!(
+            env_orig
+                .eval(se, iri_id(&snap, "oneArc"), &read, &mut w_orig)
+                .unwrap(),
+            Tri::False
+        );
+        assert_eq!(
+            env_orig
+                .eval(se, iri_id(&snap, "twoArcs"), &read, &mut w_orig)
+                .unwrap(),
+            Tri::True
+        );
+
+        // (1) Raw `Env::new(&ir, ...)` directly on the mutated IR (bypassing `from_ir`).
+        let env_raw = Env::new(
+            &ir,
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        );
+        assert!(!env_raw.is_flat_each_of(ShapeId(0)));
+        let mut w_raw = Worker::new(&env_raw.registry, &snap);
+        assert_eq!(
+            env_raw
+                .eval(se, iri_id(&snap, "oneArc"), &read, &mut w_raw)
+                .unwrap(),
+            Tri::True,
+            "raw Env::new must accept ex:oneArc under mutated OneOf"
+        );
+        assert_eq!(
+            env_raw
+                .eval(se, iri_id(&snap, "twoArcs"), &read, &mut w_raw)
+                .unwrap(),
+            Tri::False,
+            "raw Env::new must reject ex:twoArcs under mutated OneOf"
+        );
+
+        // (2) Raw `matcher::matches(&ir.shapes[0], ...)` directly on the mutated ShapeIr.
+        let mut n_one = Neigh::default();
+        assert_eq!(
+            neigh::fetch(
+                &data,
+                &env_raw.plan,
+                iri_id(&snap, "oneArc"),
+                ShapeId(0),
+                &mut n_one
+            )
+            .unwrap(),
+            FetchOutcome::Ok
+        );
+        let mut n_two = Neigh::default();
+        assert_eq!(
+            neigh::fetch(
+                &data,
+                &env_raw.plan,
+                iri_id(&snap, "twoArcs"),
+                ShapeId(0),
+                &mut n_two
+            )
+            .unwrap(),
+            FetchOutcome::Ok
+        );
+        let err_cell = RefCell::new(None);
+        let val_fn = |v: Id, tc: TcId| env_raw.value(&ir.shapes[0], tc, v, &read, &err_cell);
+        let mut acts = ActCtx::new(&env_raw.registry, &snap);
+        assert_eq!(
+            matcher::matches(
+                &ir.shapes[0],
+                &n_one,
+                &val_fn,
+                &mut Budget::new(None),
+                &mut acts
+            )
+            .unwrap(),
+            Tri::True,
+            "raw matcher::matches must accept ex:oneArc under mutated OneOf"
+        );
+        assert_eq!(
+            matcher::matches(
+                &ir.shapes[0],
+                &n_two,
+                &val_fn,
+                &mut Budget::new(None),
+                &mut acts
+            )
+            .unwrap(),
+            Tri::False,
+            "raw matcher::matches must reject ex:twoArcs under mutated OneOf"
+        );
+
+        // (3) `CompiledSchema::from_ir` -> `Env::new`.
         let mutated = crate::CompiledSchema::from_ir(
             ir,
             schema.prefixes().clone(),
             schema.base().map(str::to_string),
         );
-        assert!(
-            !mutated.ir().shapes[0].flat_each_of,
-            "from_ir must recompute flat_each_of from the mutated OneOf IR"
-        );
-
-        let snap = make_store(
-            "ex:onlyP ex:p 1 .\n\
-             ex:bothPQ ex:p 1 ; ex:q 2 .\n",
-        );
-        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
-        let opts = ValidateOptions::default();
-        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
-        let env = Env::new(
+        let env_compiled = Env::new(
             mutated.ir(),
             &snap,
             &data,
@@ -2810,21 +3328,21 @@ mod tests {
             &opts,
             &root,
         );
-        let s_kind = mutated.label(&format!("{EX}S")).unwrap();
-        let se = mutated.ir().pairs[s_kind.index()].se;
-        let read = |_: Id, _: PairKind| Tri::True;
-        let mut w = Worker::new(&env.registry, &snap);
-
+        assert!(!env_compiled.is_flat_each_of(ShapeId(0)));
+        let mut w_compiled = Worker::new(&env_compiled.registry, &snap);
         assert_eq!(
-            env.eval(se, iri_id(&snap, "onlyP"), &read, &mut w).unwrap(),
+            env_compiled
+                .eval(se, iri_id(&snap, "oneArc"), &read, &mut w_compiled)
+                .unwrap(),
             Tri::True,
-            "OneOf should accept ex:onlyP"
+            "CompiledSchema::from_ir must accept ex:oneArc under mutated OneOf"
         );
         assert_eq!(
-            env.eval(se, iri_id(&snap, "bothPQ"), &read, &mut w)
+            env_compiled
+                .eval(se, iri_id(&snap, "twoArcs"), &read, &mut w_compiled)
                 .unwrap(),
             Tri::False,
-            "OneOf must reject ex:bothPQ"
+            "CompiledSchema::from_ir must reject ex:twoArcs under mutated OneOf"
         );
     }
 }
