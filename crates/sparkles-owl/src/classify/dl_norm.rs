@@ -27,6 +27,7 @@
 //! Irresistible SROIQ*, KR 2006), a fresh class for each state, with the Horn tier's role
 //! box. A run whose role inclusions are not regular takes nothing.
 
+use super::dl_card::{CardAx, CardKind, CardPremise, CardQuery, CardTarget, FillerExpr};
 use super::horn::RoleBox;
 use super::index::{Axioms, BOTTOM, Ex, Halt, Interner, NO_ROLE, Node, Role, RoleName, Scope, TOP};
 use crate::model::*;
@@ -93,6 +94,8 @@ pub struct DlAx {
     /// its own `S_B`-neighbour, `S(x, x) ∧ B(x)`: the diagonal of S, or its conjunction
     /// with B
     pub self_counts: Vec<(Role, Ex, Ex)>,
+    /// Algebraic cardinality premises, negative targets, and filler atom table (item 603).
+    pub(crate) card: CardAx,
 }
 
 impl DlAx {
@@ -136,6 +139,7 @@ impl DlAx {
             tick(1)?;
             total += v.capacity() * 4;
         }
+        total = total.saturating_add(self.card.bytes_poll(tick)?);
         Ok(total)
     }
 
@@ -172,6 +176,7 @@ impl DlAx {
                 .values()
                 .map(|v| v.len() * 4)
                 .sum::<usize>()
+            + self.card.logical_bytes()
     }
 }
 
@@ -377,8 +382,15 @@ struct Out {
     functional: Vec<Role>,
     /// the disjoint pairs of checker properties of such a run (roadmap item 1388)
     dt_disjoint: Vec<(Role, Role)>,
+    /// Algebraic cardinality premises, targets, universals, ranges, and max-0 simple-role checks
+    /// recorded when algebraic mode is enabled.
+    card_premises: Vec<CardPremise>,
+    card_targets: Vec<CardTarget>,
+    card_universals: Vec<(Ex, Role, FillerExpr)>,
+    card_ranges: Vec<(Role, FillerExpr)>,
+    card_max0_roles: Vec<Role>,
     /// Incrementally maintained inner-buffer bytes matching [`Out::bytes_poll`] for
-    /// `disjoint`, `chains`, `clauses`, `ne`, and `lazy`.
+    /// `disjoint`, `chains`, `clauses`, `ne`, `lazy`, and algebraic card buffers.
     inner_bytes: usize,
 }
 
@@ -402,6 +414,11 @@ struct OutMark {
     dt_ranges: usize,
     functional: usize,
     dt_disjoint: usize,
+    card_premises: usize,
+    card_targets: usize,
+    card_universals: usize,
+    card_ranges: usize,
+    card_max0_roles: usize,
     inner_bytes: usize,
 }
 
@@ -458,6 +475,11 @@ impl Out {
             dt_ranges: self.dt_ranges.len(),
             functional: self.functional.len(),
             dt_disjoint: self.dt_disjoint.len(),
+            card_premises: self.card_premises.len(),
+            card_targets: self.card_targets.len(),
+            card_universals: self.card_universals.len(),
+            card_ranges: self.card_ranges.len(),
+            card_max0_roles: self.card_max0_roles.len(),
             inner_bytes: self.inner_bytes,
         }
     }
@@ -481,6 +503,11 @@ impl Out {
         self.dt_ranges.truncate(m.dt_ranges);
         self.functional.truncate(m.functional);
         self.dt_disjoint.truncate(m.dt_disjoint);
+        self.card_premises.truncate(m.card_premises);
+        self.card_targets.truncate(m.card_targets);
+        self.card_universals.truncate(m.card_universals);
+        self.card_ranges.truncate(m.card_ranges);
+        self.card_max0_roles.truncate(m.card_max0_roles);
         self.inner_bytes = m.inner_bytes;
     }
 
@@ -522,6 +549,29 @@ impl Out {
         self.lazy.push(ax);
     }
 
+    fn push_card_premise(&mut self, p: CardPremise) {
+        self.inner_bytes = self.inner_bytes.saturating_add(p.filler.bytes());
+        self.card_premises.push(p);
+    }
+
+    fn push_card_target(&mut self, t: CardTarget) {
+        self.inner_bytes = self
+            .inner_bytes
+            .saturating_add(t.query.filler().bytes())
+            .saturating_add(t.head.capacity().saturating_mul(4));
+        self.card_targets.push(t);
+    }
+
+    fn push_card_universal(&mut self, holder: Ex, role: Role, forbidden: FillerExpr) {
+        self.inner_bytes = self.inner_bytes.saturating_add(forbidden.bytes());
+        self.card_universals.push((holder, role, forbidden));
+    }
+
+    fn push_card_range(&mut self, role: Role, filler: FillerExpr) {
+        self.inner_bytes = self.inner_bytes.saturating_add(filler.bytes());
+        self.card_ranges.push((role, filler));
+    }
+
     fn flat_bytes(&self) -> usize {
         self.subs.capacity() * 8
             + self.disjoint.capacity() * 24
@@ -539,6 +589,11 @@ impl Out {
             + self.dt_ranges.capacity() * 8
             + self.functional.capacity() * 4
             + self.dt_disjoint.capacity() * 8
+            + self.card_premises.capacity() * std::mem::size_of::<CardPremise>()
+            + self.card_targets.capacity() * std::mem::size_of::<CardTarget>()
+            + self.card_universals.capacity() * std::mem::size_of::<(Ex, Role, FillerExpr)>()
+            + self.card_ranges.capacity() * std::mem::size_of::<(Role, FillerExpr)>()
+            + self.card_max0_roles.capacity() * std::mem::size_of::<Role>()
     }
 
     fn bytes_fast(&self) -> usize {
@@ -573,6 +628,11 @@ impl Out {
         {
             add(vec_grow_for(&self.dt_disjoint, o.dt_disjoint.len()))?;
         }
+        add(vec_grow_for(&self.card_premises, o.card_premises.len()))?;
+        add(vec_grow_for(&self.card_targets, o.card_targets.len()))?;
+        add(vec_grow_for(&self.card_universals, o.card_universals.len()))?;
+        add(vec_grow_for(&self.card_ranges, o.card_ranges.len()))?;
+        add(vec_grow_for(&self.card_max0_roles, o.card_max0_roles.len()))?;
         Some(total)
     }
 
@@ -604,6 +664,24 @@ impl Out {
             tick(1)?;
             total += head.capacity() * 4;
         }
+        for p in &self.card_premises {
+            tick(1)?;
+            total = total.saturating_add(p.filler.bytes());
+        }
+        for t in &self.card_targets {
+            tick(1)?;
+            total = total
+                .saturating_add(t.query.filler().bytes())
+                .saturating_add(t.head.capacity() * 4);
+        }
+        for (_, _, expr) in &self.card_universals {
+            tick(1)?;
+            total = total.saturating_add(expr.bytes());
+        }
+        for (_, expr) in &self.card_ranges {
+            tick(1)?;
+            total = total.saturating_add(expr.bytes());
+        }
         Ok(total)
     }
 
@@ -634,6 +712,11 @@ impl Out {
         } else {
             self.dt_disjoint.extend(o.dt_disjoint);
         }
+        self.card_premises.extend(o.card_premises);
+        self.card_targets.extend(o.card_targets);
+        self.card_universals.extend(o.card_universals);
+        self.card_ranges.extend(o.card_ranges);
+        self.card_max0_roles.extend(o.card_max0_roles);
         self.inner_bytes = self.inner_bytes.saturating_add(o.inner_bytes);
     }
 }
@@ -669,6 +752,194 @@ enum SubRhs<'e> {
     ),
 }
 
+/// Interner for exact filler concept atoms used by algebraic cardinality reasoning.
+#[derive(Default)]
+struct CardAtomInterner {
+    ex_to_atom: FxHashMap<Ex, u32>,
+    expr_to_atom: FxHashMap<ClassExpression, u32>,
+    atom_to_ex: Vec<Option<Ex>>,
+    nominal_atoms: Vec<u32>,
+    opaque_bytes: usize,
+}
+
+impl CardAtomInterner {
+    fn bytes(&self) -> usize {
+        super::dl_card::hash_table_bytes(self.ex_to_atom.capacity(), size_of::<(Ex, u32)>())
+            .saturating_add(super::dl_card::hash_table_bytes(
+                self.expr_to_atom.capacity(),
+                size_of::<(ClassExpression, u32)>(),
+            ))
+            .saturating_add(
+                self.atom_to_ex
+                    .capacity()
+                    .saturating_mul(size_of::<Option<Ex>>()),
+            )
+            .saturating_add(
+                self.nominal_atoms
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
+            .saturating_add(self.opaque_bytes)
+    }
+
+    fn intern_ex(
+        &mut self,
+        it: &Interner,
+        ex: Ex,
+        admit: &mut impl FnMut(&Interner, usize) -> Result<(), Why>,
+    ) -> Result<u32, Why> {
+        if let Some(&id) = self.ex_to_atom.get(&ex) {
+            return Ok(id);
+        }
+        let grow = vec_grow_for(&self.atom_to_ex, 1).unwrap_or(usize::MAX);
+        let map_extra = if self.ex_to_atom.len() == self.ex_to_atom.capacity() {
+            super::dl_card::hash_table_bytes(
+                self.ex_to_atom.capacity().saturating_mul(2).max(4),
+                size_of::<(Ex, u32)>(),
+            )
+        } else {
+            0
+        };
+        admit(it, grow.saturating_add(map_extra))?;
+        let id = self.atom_to_ex.len() as u32;
+        self.atom_to_ex.push(Some(ex));
+        self.ex_to_atom.insert(ex, id);
+        Ok(id)
+    }
+
+    fn intern_nominal(
+        &mut self,
+        it: &Interner,
+        ex: Ex,
+        admit: &mut impl FnMut(&Interner, usize) -> Result<(), Why>,
+    ) -> Result<u32, Why> {
+        let already = self.ex_to_atom.contains_key(&ex);
+        let id = self.intern_ex(it, ex, admit)?;
+        if !already || !self.nominal_atoms.contains(&id) {
+            let grow = vec_grow_for(&self.nominal_atoms, 1).unwrap_or(usize::MAX);
+            admit(it, grow)?;
+            self.nominal_atoms.push(id);
+        }
+        Ok(id)
+    }
+
+    fn intern_opaque(
+        &mut self,
+        it: &Interner,
+        expr: &ClassExpression,
+        admit: &mut impl FnMut(&Interner, usize) -> Result<(), Why>,
+    ) -> Result<u32, Why> {
+        if let Some(&id) = self.expr_to_atom.get(expr) {
+            return Ok(id);
+        }
+        let ce_bytes = super::dl_reduce::ce_retained_bytes(expr);
+        let grow = vec_grow_for(&self.atom_to_ex, 1).unwrap_or(usize::MAX);
+        let map_extra = if self.expr_to_atom.len() == self.expr_to_atom.capacity() {
+            super::dl_card::hash_table_bytes(
+                self.expr_to_atom.capacity().saturating_mul(2).max(4),
+                size_of::<(ClassExpression, u32)>(),
+            )
+        } else {
+            0
+        };
+        admit(it, ce_bytes.saturating_add(grow).saturating_add(map_extra))?;
+        let id = self.atom_to_ex.len() as u32;
+        self.atom_to_ex.push(None);
+        self.expr_to_atom.insert(expr.clone(), id);
+        self.opaque_bytes = self.opaque_bytes.saturating_add(ce_bytes);
+        Ok(id)
+    }
+
+    fn lower_filler(
+        &mut self,
+        it: &mut Interner,
+        rooted: bool,
+        c: Option<&ClassExpression>,
+        depth: usize,
+        admit: &mut impl FnMut(&Interner, usize) -> Result<(), Why>,
+    ) -> Result<FillerExpr, Why> {
+        let Some(c) = c else {
+            return Ok(FillerExpr::Top);
+        };
+        self.lower_expr(it, rooted, c, depth, admit)
+    }
+
+    fn lower_expr(
+        &mut self,
+        it: &mut Interner,
+        rooted: bool,
+        c: &ClassExpression,
+        depth: usize,
+        admit: &mut impl FnMut(&Interner, usize) -> Result<(), Why>,
+    ) -> Result<FillerExpr, Why> {
+        if depth > 64 {
+            return Ok(FillerExpr::Atom(self.intern_opaque(it, c, admit)?));
+        }
+        use ClassExpression as C;
+        match c {
+            C::Class(cls) => match cls.as_str() {
+                vocab::OWL_THING => Ok(FillerExpr::Top),
+                vocab::OWL_NOTHING => Ok(FillerExpr::Bot),
+                _ => {
+                    let ex = it.class(cls);
+                    Ok(FillerExpr::Atom(self.intern_ex(it, ex, admit)?))
+                }
+            },
+            C::ObjectComplementOf(inner) => {
+                let sub = self.lower_expr(it, rooted, inner, depth + 1, admit)?;
+                admit(it, size_of::<FillerExpr>())?;
+                Ok(FillerExpr::not(sub))
+            }
+            C::ObjectIntersectionOf(cs) => {
+                admit(
+                    it,
+                    cs.len()
+                        .saturating_mul(size_of::<FillerExpr>())
+                        .saturating_mul(2),
+                )?;
+                let mut parts = Vec::with_capacity(cs.len());
+                for x in cs {
+                    parts.push(self.lower_expr(it, rooted, x, depth + 1, admit)?);
+                }
+                Ok(FillerExpr::and(parts))
+            }
+            C::ObjectUnionOf(cs) => {
+                admit(
+                    it,
+                    cs.len()
+                        .saturating_mul(size_of::<FillerExpr>())
+                        .saturating_mul(2),
+                )?;
+                let mut parts = Vec::with_capacity(cs.len());
+                for x in cs {
+                    parts.push(self.lower_expr(it, rooted, x, depth + 1, admit)?);
+                }
+                Ok(FillerExpr::or(parts))
+            }
+            C::ObjectOneOf(is) if rooted => {
+                if is.is_empty() {
+                    return Ok(FillerExpr::Bot);
+                }
+                admit(
+                    it,
+                    is.len()
+                        .saturating_mul(size_of::<FillerExpr>())
+                        .saturating_mul(2),
+                )?;
+                let mut parts = Vec::with_capacity(is.len());
+                for ind in is {
+                    let ex = it.individual(ind);
+                    let aid = self.intern_nominal(it, ex, admit)?;
+                    parts.push(FillerExpr::Atom(aid));
+                }
+                Ok(FillerExpr::or(parts))
+            }
+            C::ObjectMinCardinality(0, ..) => Ok(FillerExpr::Top),
+            other => Ok(FillerExpr::Atom(self.intern_opaque(it, other, admit)?)),
+        }
+    }
+}
+
 struct Norm<'a, 'b> {
     it: &'a mut Interner,
     out: Out,
@@ -689,6 +960,9 @@ struct Norm<'a, 'b> {
     /// whether the run's data properties are all the checker's, whose restrictions are
     /// atoms of the clauses (roadmap item 768)
     data: bool,
+    /// When `Some`, records algebraic cardinality premises/targets and accepts large
+    /// cardinality bounds (`n > MAX_MIN`) via compact algebraic encoding.
+    card_atoms: Option<&'a mut CardAtomInterner>,
     budget: Option<&'a mut super::horn::PairBudget<'b>>,
     /// Live scratch buffer bytes held by enclosing normalization frames on the call stack.
     scratch_bytes: usize,
@@ -765,7 +1039,9 @@ fn needs_counting(
             needs_counting(f, pos, rooted, t)?
         }
         C::ObjectMinCardinality(0, ..) => false,
-        C::ObjectMinCardinality(n, _, f) => ((!pos || rooted) && *n >= 2) || sub(f, pos, t)?,
+        C::ObjectMinCardinality(n, _, f) => {
+            ((!pos || rooted) && *n >= 2) || *n > MAX_MIN || sub(f, pos, t)?
+        }
         C::ObjectMaxCardinality(n, _, f) => ((pos || rooted) && *n >= 1) || sub(f, !pos, t)?,
         C::ObjectExactCardinality(0, _, f) => sub(f, !pos, t)?,
         C::ObjectExactCardinality(n, _, f) => *n >= 1 || sub(f, pos, t)? || sub(f, !pos, t)?,
@@ -1031,9 +1307,14 @@ impl Norm<'_, '_> {
         if !budget.is_bounded() {
             return Ok(());
         }
+        let card_bytes = self
+            .card_atoms
+            .as_deref()
+            .map_or(0, CardAtomInterner::bytes);
         let Some(extra) = extra
             .and_then(|e| self.scratch_bytes.checked_add(e))
             .and_then(|e| self.out.bytes_fast().checked_add(e))
+            .and_then(|e| card_bytes.checked_add(e))
         else {
             self.halt = Some(Halt::Memory(usize::MAX));
             return Err("memory limit");
@@ -1264,13 +1545,18 @@ impl Norm<'_, '_> {
             }
             C::ObjectComplementOf(f) => self.not(f, d)?,
             C::ObjectSomeValuesFrom(p, f) => self.some(p, f, d)?,
-            C::ObjectAllValuesFrom(p, f) => {
+            C::ObjectAllValuesFrom(p, orig_f) => {
                 let r = self.role(p)?;
-                let f = self.pos(f, d)?;
+                let f = self.pos(orig_f, d)?;
                 if f == TOP {
                     TOP
                 } else {
-                    self.it.node(Node::Forall(r, f))
+                    let node = self.node_checked(Node::Forall(r, f), Some(0))?;
+                    if let Some(filler) = self.lower_card_filler(Some(orig_f))? {
+                        let forbidden = FillerExpr::not(filler);
+                        self.record_card_universal(node, r, forbidden)?;
+                    }
+                    node
                 }
             }
             C::ObjectMinCardinality(n, p, f) => self.pos_min_card_at(*n, p, f.as_deref(), d)?,
@@ -1349,6 +1635,13 @@ impl Norm<'_, '_> {
         if n == 0 {
             return Ok(TOP);
         }
+        // Compact minimum cardinalities (`n > MAX_MIN`) always require a simple role in OWL 2 DL,
+        // even when the ontology has no upper bounds and `self.counting` is false.
+        if n > MAX_MIN {
+            let r = self.role(p)?;
+            self.check_budget(vec_grow_for(&self.out.card_max0_roles, 1))?;
+            self.out.card_max0_roles.push(r);
+        }
         if self.counting && n >= 2 {
             return self.at_least(n, p, f, d);
         }
@@ -1391,16 +1684,24 @@ impl Norm<'_, '_> {
         d: usize,
     ) -> Result<Ex, Why> {
         if n == 0 {
-            // ≤0 r.F is ∀r.¬F
+            // ≤0 r.F is ∀r.¬F; also requires `r` to be simple in OWL 2 DL.
             let r = self.role(p)?;
             let nf = match f {
                 Some(f) => self.not(f, d)?,
                 None => BOTTOM,
             };
+            if self.card_atoms.is_some() {
+                self.check_budget(vec_grow_for(&self.out.card_max0_roles, 1))?;
+                self.out.card_max0_roles.push(r);
+            }
             return Ok(if nf == TOP {
                 TOP
             } else {
-                self.it.node(Node::Forall(r, nf))
+                let node = self.node_checked(Node::Forall(r, nf), Some(0))?;
+                if let Some(forbidden) = self.lower_card_filler(f)? {
+                    self.record_card_universal(node, r, forbidden)?;
+                }
+                node
             });
         }
         if self.counting {
@@ -1413,10 +1714,168 @@ impl Norm<'_, '_> {
                 let m = self.fresh_class_checked(Some(0))?;
                 self.check_budget(vec_grow_for(&self.out.atmost, 1))?;
                 self.out.atmost.push((m, n, r, b));
+                self.record_card_premise(m, r, f, CardKind::Max, u64::from(n))?;
                 m
             });
         }
         Err("a maximum cardinality above zero in a positive position")
+    }
+
+    fn lower_card_filler(
+        &mut self,
+        f: Option<&ClassExpression>,
+    ) -> Result<Option<FillerExpr>, Why> {
+        let Some(atoms) = self.card_atoms.as_deref_mut() else {
+            return Ok(None);
+        };
+        let rooted = self.rooted;
+        let scratch = self.scratch_bytes;
+        let out_bytes = self.out.bytes_fast();
+        let base_card_bytes = atoms.bytes();
+        let it = &mut *self.it;
+        let mut budget = self.budget.as_deref_mut();
+        let halt = &mut self.halt;
+        let mut admit = |interner: &Interner, extra: usize| -> Result<(), Why> {
+            let Some(b) = budget.as_deref_mut() else {
+                return Ok(());
+            };
+            if !b.is_bounded() {
+                return Ok(());
+            }
+            let Some(total) = scratch
+                .checked_add(out_bytes)
+                .and_then(|s| s.checked_add(base_card_bytes))
+                .and_then(|s| s.checked_add(extra))
+            else {
+                *halt = Some(Halt::Memory(usize::MAX));
+                return Err("memory limit");
+            };
+            if let Err(h) = b.check(interner, total) {
+                *halt = Some(h);
+                return Err("memory limit");
+            }
+            Ok(())
+        };
+        let expr = atoms.lower_filler(it, rooted, f, 0, &mut admit)?;
+        Ok(Some(expr))
+    }
+
+    fn record_card_universal(
+        &mut self,
+        holder: Ex,
+        role: Role,
+        forbidden: FillerExpr,
+    ) -> Result<(), Why> {
+        if self.card_atoms.is_none() || forbidden == FillerExpr::Bot {
+            return Ok(());
+        }
+        let extra = sum_bytes(&[
+            vec_grow_for(&self.out.card_universals, 1),
+            Some(forbidden.bytes()),
+        ]);
+        self.check_budget(extra)?;
+        self.out.push_card_universal(holder, role, forbidden);
+        Ok(())
+    }
+
+    fn record_card_range(&mut self, role: Role, filler: FillerExpr) -> Result<(), Why> {
+        if self.card_atoms.is_none() || filler == FillerExpr::Top {
+            return Ok(());
+        }
+        let extra = sum_bytes(&[vec_grow_for(&self.out.card_ranges, 1), Some(filler.bytes())]);
+        self.check_budget(extra)?;
+        self.out.push_card_range(role, filler);
+        Ok(())
+    }
+
+    fn record_card_premise(
+        &mut self,
+        holder: Ex,
+        role: Role,
+        f: Option<&ClassExpression>,
+        kind: CardKind,
+        n: u64,
+    ) -> Result<(), Why> {
+        let Some(filler) = self.lower_card_filler(f)? else {
+            return Ok(());
+        };
+        let extra = sum_bytes(&[
+            vec_grow_for(&self.out.card_premises, 1),
+            Some(filler.bytes()),
+        ]);
+        self.check_budget(extra)?;
+        self.out.push_card_premise(CardPremise {
+            holder,
+            role,
+            filler,
+            kind,
+            n,
+        });
+        Ok(())
+    }
+
+    fn record_card_target(
+        &mut self,
+        guard: Option<Ex>,
+        query: CardQuery,
+        head: Vec<Ex>,
+    ) -> Result<(), Why> {
+        if self.card_atoms.is_none() || head.is_empty() {
+            return Ok(());
+        }
+        let extra = sum_bytes(&[
+            vec_grow_for(&self.out.card_targets, 1),
+            Some(query.filler().bytes()),
+            vec_bytes(&head),
+        ]);
+        self.check_budget(extra)?;
+        self.out.push_card_target(CardTarget { guard, query, head });
+        Ok(())
+    }
+
+    fn rhs_dual_query(&mut self, item: SubRhs<'_>) -> Result<Option<CardQuery>, Why> {
+        if self.card_atoms.is_none() || !self.counting {
+            return Ok(None);
+        }
+        use ClassExpression as C;
+        Ok(match item {
+            SubRhs::Dual(C::ObjectMaxCardinality(n, p, f)) => {
+                let r = self.role(p)?;
+                self.lower_card_filler(f.as_deref())?
+                    .map(|filler| CardQuery::AtMost {
+                        role: r,
+                        filler,
+                        n: u64::from(*n),
+                    })
+            }
+            SubRhs::Dual(C::ObjectMinCardinality(n, p, f)) if *n >= 2 => {
+                let r = self.role(p)?;
+                self.lower_card_filler(f.as_deref())?
+                    .map(|filler| CardQuery::AtLeast {
+                        role: r,
+                        filler,
+                        n: u64::from(*n),
+                    })
+            }
+            SubRhs::Dual(C::ObjectAllValuesFrom(p, f)) => {
+                let r = self.role(p)?;
+                self.lower_card_filler(Some(f))?
+                    .map(|filler| CardQuery::AtMost {
+                        role: r,
+                        filler: FillerExpr::not(filler),
+                        n: 0,
+                    })
+            }
+            SubRhs::MinCard(n1, p, f) if n1 >= 1 => {
+                let r = self.role(p)?;
+                self.lower_card_filler(f)?.map(|filler| CardQuery::AtMost {
+                    role: r,
+                    filler,
+                    n: u64::from(n1 - 1),
+                })
+            }
+            _ => None,
+        })
     }
 
     fn pos_rhs(&mut self, rhs: SubRhs<'_>, d: usize) -> Result<Ex, Why> {
@@ -1532,7 +1991,25 @@ impl Norm<'_, '_> {
     ) -> Result<Ex, Why> {
         self.poll()?;
         if n > MAX_MIN {
-            return Err("a minimum cardinality above 64");
+            if self.card_atoms.is_none() {
+                return Err("a minimum cardinality above 64");
+            }
+            // Compact algebraic encoding: 1 holder + 1 existential witness (O(1) in `n`)
+            // plus an exact algebraic cardinality premise `holder ⊑ ≥n r.F`.
+            let r = self.role(p)?;
+            let fill = match f {
+                Some(f) => self.pos(f, d)?,
+                None => TOP,
+            };
+            if fill == BOTTOM {
+                return Ok(BOTTOM);
+            }
+            let g = self.fresh_class_checked(Some(0))?;
+            let e = self.node_checked(Node::Exist(r, fill), Some(0))?;
+            self.check_budget(vec_grow_for(&self.out.subs, 1))?;
+            self.out.subs.push((g, e));
+            self.record_card_premise(g, r, f, CardKind::Min, u64::from(n))?;
+            return Ok(g);
         }
         let r = self.role(p)?;
         let fill = match f {
@@ -1613,6 +2090,7 @@ impl Norm<'_, '_> {
             ]))?;
             self.out.subs.push((m, all));
             self.out.push_ne(m, es);
+            self.record_card_premise(m, r, f, CardKind::Min, u64::from(n))?;
             return Ok(m);
         }
         self.out.witnesses |= n >= 2;
@@ -1624,6 +2102,7 @@ impl Norm<'_, '_> {
         self.out.push_disjoint(bs);
         let h = self.conj_checked(es, Some(0))?;
         if !self.order {
+            self.record_card_premise(h, r, f, CardKind::Min, u64::from(n))?;
             return Ok(h);
         }
         // a name of the minimum's own, which no rule builds from the witnesses, so that
@@ -1635,6 +2114,7 @@ impl Norm<'_, '_> {
         )?;
         self.out.subs.push((g, h));
         self.out.least.push((g, h, n, r, fill));
+        self.record_card_premise(g, r, f, CardKind::Min, u64::from(n))?;
         Ok(g)
     }
 
@@ -1831,8 +2311,24 @@ impl Norm<'_, '_> {
             C::ObjectMinCardinality(n, p, f) if self.counting && self.rooted => {
                 // ≥n p.f ⊑ y is ⊤ ⊑ y ⊔ ≤(n-1) p.f, with a holder for the maximum: a rooted
                 // run keeps its rules (F24, item 728)
+                let r = self.role(p)?;
                 let m = self.pos_max_card(n - 1, p, f.as_deref(), d)?;
-                self.global_or(m)?
+                let y = self.global_or(m)?;
+                if y != TOP
+                    && y != BOTTOM
+                    && let Some(filler) = self.lower_card_filler(f.as_deref())?
+                {
+                    self.record_card_target(
+                        None,
+                        CardQuery::AtLeast {
+                            role: r,
+                            filler,
+                            n: u64::from(*n),
+                        },
+                        vec![y],
+                    )?;
+                }
+                y
             }
             C::ObjectMinCardinality(n, p, f) if self.counting => {
                 // ≥n p.f ⊑ y is ⊤ ⊑ y ⊔ ≤(n-1) p.f, written as the paper's at-most clause
@@ -1849,6 +2345,17 @@ impl Norm<'_, '_> {
                 ]);
                 self.check_budget(lazy_grow)?;
                 self.out.push_lazy((None, n - 1, r, b, vec![y]));
+                if let Some(filler) = self.lower_card_filler(f.as_deref())? {
+                    self.record_card_target(
+                        None,
+                        CardQuery::AtLeast {
+                            role: r,
+                            filler,
+                            n: u64::from(*n),
+                        },
+                        vec![y],
+                    )?;
+                }
                 y
             }
             C::ObjectMinCardinality(..) => {
@@ -1870,6 +2377,19 @@ impl Norm<'_, '_> {
                 ]);
                 self.check_budget(clause_grow)?;
                 self.out.push_clause(Vec::new(), vec![e, y]);
+                if self.counting
+                    && let Some(filler) = self.lower_card_filler(Some(f))?
+                {
+                    self.record_card_target(
+                        None,
+                        CardQuery::AtMost {
+                            role: r,
+                            filler: FillerExpr::not(filler),
+                            n: 0,
+                        },
+                        vec![y],
+                    )?;
+                }
                 y
             }
             C::ObjectMaxCardinality(n, p, f) => {
@@ -1880,16 +2400,51 @@ impl Norm<'_, '_> {
                     None if self.counting => return Err("a cardinality too large"),
                     None => *n,
                 };
+                let r = self.role(p)?;
                 let m = self.pos_min_card(n1, p, f.as_deref(), d)?;
-                self.global_or(m)?
+                let y = self.global_or(m)?;
+                if self.counting
+                    && y != TOP
+                    && y != BOTTOM
+                    && let Some(filler) = self.lower_card_filler(f.as_deref())?
+                {
+                    self.record_card_target(
+                        None,
+                        CardQuery::AtMost {
+                            role: r,
+                            filler,
+                            n: u64::from(*n),
+                        },
+                        vec![y],
+                    )?;
+                }
+                y
             }
             C::ObjectExactCardinality(0, p, f) => {
+                let r = self.role(p)?;
                 let m = self.pos_min_card(1, p, f.as_deref(), d)?;
-                self.global_or(m)?
+                let y = self.global_or(m)?;
+                if self.counting
+                    && y != TOP
+                    && y != BOTTOM
+                    && let Some(filler) = self.lower_card_filler(f.as_deref())?
+                {
+                    self.record_card_target(
+                        None,
+                        CardQuery::AtMost {
+                            role: r,
+                            filler,
+                            n: 0,
+                        },
+                        vec![y],
+                    )?;
+                }
+                y
             }
             C::ObjectExactCardinality(n, p, f) if self.counting && self.rooted => {
                 // =n p.f ⊑ y is ⊤ ⊑ y ⊔ ≤(n-1) p.f ⊔ ≥(n+1) p.f, with a holder for the
                 // maximum: a rooted run keeps its rules (F24, item 728)
+                let r = self.role(p)?;
                 let lo = self.pos_max_card(n - 1, p, f.as_deref(), d)?;
                 let n1 = n.checked_add(1).ok_or("a cardinality too large")?;
                 let hi = self.pos_min_card(n1, p, f.as_deref(), d)?;
@@ -1916,6 +2471,17 @@ impl Norm<'_, '_> {
                 ]);
                 self.check_budget(clause_grow)?;
                 self.out.push_clause(Vec::new(), head);
+                if let Some(filler) = self.lower_card_filler(f.as_deref())? {
+                    self.record_card_target(
+                        None,
+                        CardQuery::Exact {
+                            role: r,
+                            filler,
+                            n: u64::from(*n),
+                        },
+                        vec![y],
+                    )?;
+                }
                 y
             }
             C::ObjectExactCardinality(n, p, f) if self.counting => {
@@ -1966,6 +2532,17 @@ impl Norm<'_, '_> {
                     let lazy_grow = sum_bytes(&[vec_grow_for(&self.out.lazy, 1), vec_bytes(&head)]);
                     self.check_budget(lazy_grow)?;
                     self.out.push_lazy((None, n - 1, r, b, head));
+                }
+                if let Some(filler) = self.lower_card_filler(f.as_deref())? {
+                    self.record_card_target(
+                        None,
+                        CardQuery::Exact {
+                            role: r,
+                            filler,
+                            n: u64::from(*n),
+                        },
+                        vec![y],
+                    )?;
                 }
                 y
             }
@@ -2256,13 +2833,22 @@ impl Norm<'_, '_> {
                 Ok(body)
             })?;
         drop(left);
+        let mut dual_targets: Vec<(CardQuery, Ex)> = Vec::new();
         let mut head =
             self.with_scratch(sum_bytes(&[vec_bytes(&body), vec_bytes(&right)]), |this| {
                 let mut head = this.alloc_vec(right.len())?;
                 let head_bytes = vec_bytes(&head);
                 this.with_scratch(head_bytes, |this| {
                     for &item in &right {
-                        head.push(this.pos_rhs(item, 0)?);
+                        let h = this.pos_rhs(item, 0)?;
+                        head.push(h);
+                        if let Some(q) = this.rhs_dual_query(item)? {
+                            this.check_budget(sum_bytes(&[
+                                vec_grow_for(&dual_targets, 1),
+                                Some(q.filler().bytes()),
+                            ]))?;
+                            dual_targets.push((q, h));
+                        }
                     }
                     Ok(())
                 })?;
@@ -2280,6 +2866,15 @@ impl Norm<'_, '_> {
         body.dedup();
         if head.iter().any(|h| body.contains(h)) {
             return Ok(());
+        }
+        if !dual_targets.is_empty() && body.len() <= 1 && head.len() >= 2 {
+            let guard = body.first().copied();
+            for (q, h_dual) in dual_targets {
+                let rest: Vec<Ex> = head.iter().copied().filter(|&x| x != h_dual).collect();
+                if !rest.is_empty() {
+                    self.record_card_target(guard, q, rest)?;
+                }
+            }
         }
         if head.len() <= 1 {
             let x = head.first().copied().unwrap_or(BOTTOM);
@@ -2544,6 +3139,7 @@ impl Norm<'_, '_> {
             }
             "memory limit"
         })?;
+        let mut min_queries: Vec<((u32, Role, Ex), CardQuery, Option<Ex>)> = Vec::new();
         let mut norm_mins: Vec<(u32, Role, Ex)> = self.with_scratch(
             sum_bytes(&[
                 vec_bytes(&mins_l),
@@ -2559,6 +3155,21 @@ impl Norm<'_, '_> {
                         let r = this.role(p)?;
                         let b = this.qualifier(f, cd)?;
                         norm_mins.push((n, r, b));
+                        if let Some(filler) = this.lower_card_filler(f)? {
+                            this.check_budget(sum_bytes(&[
+                                vec_grow_for(&min_queries, 1),
+                                Some(filler.bytes()),
+                            ]))?;
+                            min_queries.push((
+                                (n, r, b),
+                                CardQuery::AtLeast {
+                                    role: r,
+                                    filler,
+                                    n: u64::from(n),
+                                },
+                                None,
+                            ));
+                        }
                     }
                     Ok(())
                 })?;
@@ -2572,6 +3183,7 @@ impl Norm<'_, '_> {
             }
             "memory limit"
         })?;
+        let mut dual_targets: Vec<(CardQuery, Ex)> = Vec::new();
         let mut head = self.with_scratch(
             sum_bytes(&[
                 vec_bytes(&exacts_l),
@@ -2586,6 +3198,13 @@ impl Norm<'_, '_> {
                     for &(item, cd) in &right {
                         let h = this.pos_rhs(item, cd)?;
                         head.push(h);
+                        if let Some(q) = this.rhs_dual_query(item)? {
+                            this.check_budget(sum_bytes(&[
+                                vec_grow_for(&dual_targets, 1),
+                                Some(q.filler().bytes()),
+                            ]))?;
+                            dual_targets.push((q, h));
+                        }
                     }
                     Ok(())
                 })?;
@@ -2617,6 +3236,21 @@ impl Norm<'_, '_> {
                     body.push(this.node_checked(Node::Exist(r, b), Some(0))?);
                 } else {
                     norm_mins.push((n, r, b));
+                    if let Some(filler) = this.lower_card_filler(f)? {
+                        this.check_budget(sum_bytes(&[
+                            vec_grow_for(&min_queries, 1),
+                            Some(filler.bytes()),
+                        ]))?;
+                        min_queries.push((
+                            (n, r, b),
+                            CardQuery::Exact {
+                                role: r,
+                                filler,
+                                n: u64::from(n),
+                            },
+                            Some(h),
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -2655,6 +3289,15 @@ impl Norm<'_, '_> {
         };
         if norm_mins.is_empty() {
             drop(norm_mins);
+            if !dual_targets.is_empty() && body.len() <= 1 && head.len() >= 2 {
+                let guard = body.first().copied();
+                for (q, h_dual) in dual_targets {
+                    let rest: Vec<Ex> = head.iter().copied().filter(|&x| x != h_dual).collect();
+                    if !rest.is_empty() {
+                        self.record_card_target(guard, q, rest)?;
+                    }
+                }
+            }
             if head.len() <= 1 {
                 let x = head.first().copied().unwrap_or(BOTTOM);
                 drop(head);
@@ -2697,6 +3340,14 @@ impl Norm<'_, '_> {
             self.check_budget(step_grow)?;
             self.out
                 .push_lazy((base_guard, n_i - 1, r_i, b_i, vec![y_i]));
+            if let Some((_, q, _)) = min_queries.iter().find(|(k, _, _)| *k == (n_i, r_i, b_i)) {
+                let q_at_least = CardQuery::AtLeast {
+                    role: q.role(),
+                    filler: q.filler().clone(),
+                    n: u64::from(n_i),
+                };
+                self.record_card_target(base_guard, q_at_least, vec![y_i])?;
+            }
             body.push(y_i);
         }
         let (n_0, r_0, b_0) = norm_mins[0];
@@ -2707,6 +3358,22 @@ impl Norm<'_, '_> {
         } else {
             Some(self.conj_checked(body, vec_bytes(&head))?)
         };
+        if let Some((_, q, drop_hi)) = min_queries.iter().find(|(k, _, _)| *k == (n_0, r_0, b_0)) {
+            let target_head: Vec<Ex> = match drop_hi {
+                Some(hi) => {
+                    let rest: Vec<Ex> = head.iter().copied().filter(|&x| x != *hi).collect();
+                    if rest.is_empty() { vec![BOTTOM] } else { rest }
+                }
+                None => {
+                    if head.is_empty() {
+                        vec![BOTTOM]
+                    } else {
+                        head.clone()
+                    }
+                }
+            };
+            self.record_card_target(primary_guard, q.clone(), target_head)?;
+        }
         let lazy_grow = sum_bytes(&[vec_grow_for(&self.out.lazy, 1), vec_bytes(&head)]);
         self.check_budget(lazy_grow)?;
         self.out.push_lazy((primary_guard, n_0 - 1, r_0, b_0, head));
@@ -2811,6 +3478,7 @@ impl Norm<'_, '_> {
                 let m = self.it.fresh_class();
                 self.out.atmost.push((m, 1, r, TOP));
                 self.out.subs.push((TOP, m));
+                self.record_card_premise(m, r, None, CardKind::Max, 1)?;
             }
             K::DisjointObjectProperties(ps) => {
                 let other_bytes = self
@@ -2952,12 +3620,15 @@ impl Norm<'_, '_> {
                     this.sub(&[&dom], &[c])
                 })
             }
-            K::ObjectPropertyRange(p, c) => {
+            K::ObjectPropertyRange(p, orig_c) => {
                 let r = self.role(p)?;
-                let c = self.pos(c, 0)?;
+                let c = self.pos(orig_c, 0)?;
                 if c != TOP {
                     self.check_budget(vec_grow_for(&self.out.ranges, 1))?;
                     self.out.ranges.push((r, c));
+                    if let Some(filler) = self.lower_card_filler(Some(orig_c))? {
+                        self.record_card_range(r, filler)?;
+                    }
                 }
                 Ok(())
             }
@@ -3149,6 +3820,8 @@ pub struct Allowed {
     /// the data restrictions and data axioms of a run whose data properties are all the
     /// datatype checker's, as atoms that [`super::dl_data`] relates (roadmap item 768)
     pub data: bool,
+    /// Enable algebraic cardinality reasoning and compact encoding of large cardinalities (`n > MAX_MIN`).
+    pub algebraic: bool,
 }
 
 impl Default for Allowed {
@@ -3160,6 +3833,7 @@ impl Default for Allowed {
             per_holder: true,
             automata: 2,
             data: false,
+            algebraic: false,
         }
     }
 }
@@ -3304,6 +3978,7 @@ fn normalize_within(
     if per_holder {
         emit_per_holder_phase(PerHolderPhase::RolePassEntry);
     }
+    let mut card_atoms = (counting && allowed.algebraic).then(CardAtomInterner::default);
     for (i, k) in axioms.iter().enumerate() {
         poll_step(&mut work, stop)?;
         if !Norm::is_role_axiom(k) {
@@ -3326,6 +4001,7 @@ fn normalize_within(
             per_holder,
             order,
             data: allowed.data,
+            card_atoms: card_atoms.as_mut(),
             budget: Some(&mut budget),
             scratch_bytes: 0,
             stop,
@@ -3367,7 +4043,8 @@ fn normalize_within(
             if budget.is_bounded() {
                 budget.set_accum(
                     all.bytes_fast()
-                        .saturating_add(irreflexive.capacity().saturating_mul(size_of::<Role>())),
+                        .saturating_add(irreflexive.capacity().saturating_mul(size_of::<Role>()))
+                        .saturating_add(card_atoms.as_ref().map_or(0, CardAtomInterner::bytes)),
                 );
             }
             taken[i] = true;
@@ -3405,6 +4082,7 @@ fn normalize_within(
             per_holder,
             order,
             data: allowed.data,
+            card_atoms: card_atoms.as_mut(),
             budget: Some(&mut budget),
             scratch_bytes: 0,
             stop,
@@ -3433,7 +4111,8 @@ fn normalize_within(
             if budget.is_bounded() {
                 budget.set_accum(
                     all.bytes_fast()
-                        .saturating_add(irreflexive.capacity().saturating_mul(size_of::<Role>())),
+                        .saturating_add(irreflexive.capacity().saturating_mul(size_of::<Role>()))
+                        .saturating_add(card_atoms.as_ref().map_or(0, CardAtomInterner::bytes)),
                 );
             }
             taken[i] = true;
@@ -3445,7 +4124,11 @@ fn normalize_within(
         let scanned = all.bytes_poll(&mut |_| poll_step(&mut dbg_work, stop))?;
         debug_assert_eq!(all.bytes_fast(), scanned);
     }
-    if disjunctive == 0 {
+    let has_compact_min = all
+        .card_premises
+        .iter()
+        .any(|p| p.kind == CardKind::Min && p.n > u64::from(MAX_MIN));
+    if disjunctive == 0 && !has_compact_min {
         return Ok(None);
     }
     // The Nom rule is needed when nominals, inverses and upper bounds meet. A rooted run
@@ -3493,6 +4176,11 @@ fn normalize_within(
     // Number restrictions and role clashes require simple roles.
     let non_simple = all.atmost.iter().any(|&(_, _, r, _)| !rb.simple(r))
         || all.lazy.iter().any(|&(_, _, r, _, _)| !rb.simple(r))
+        || all
+            .card_premises
+            .iter()
+            .any(|p| p.kind == CardKind::Min && p.n > u64::from(MAX_MIN) && !rb.simple(p.role))
+        || all.card_max0_roles.iter().any(|&r| !rb.simple(r))
         || all
             .rdis
             .iter()
@@ -3595,6 +4283,761 @@ fn normalize_within(
             )?;
         }
     }
+    // Pre-intern signed filler-cube existentials (positive singletons, pairs, triples,
+    // 4-tuples, TBox conjunctions, and signed cubes with negated atoms `¬D` when upper bounds
+    // or negations exist) for roles carrying compact minima, admitting all staging maps,
+    // interner nodes, disjointness pairs, and output list growth through `budget` BEFORE allocation.
+    let mut subset_exists: Vec<super::dl_card::SignedOverlap> = Vec::new();
+    let mut subset_inner_bytes = 0usize;
+    let mut subset_bytes = 0usize;
+    if let Some(atoms) = card_atoms.as_ref()
+        && !all.card_premises.is_empty()
+    {
+        use super::dl_card::{SignedOverlap, hash_table_bytes};
+        fn filler_has_not(expr: &FillerExpr) -> bool {
+            match expr {
+                FillerExpr::Top | FillerExpr::Bot | FillerExpr::Atom(_) => false,
+                FillerExpr::Not(_) => true,
+                FillerExpr::And(ps) | FillerExpr::Or(ps) => ps.iter().any(filler_has_not),
+            }
+        }
+        fn collect_not_atoms(expr: &FillerExpr, under_not: bool, out: &mut Vec<u32>) {
+            match expr {
+                FillerExpr::Top | FillerExpr::Bot => {}
+                FillerExpr::Atom(a) => {
+                    if under_not {
+                        out.push(*a);
+                    }
+                }
+                FillerExpr::Not(inner) => collect_not_atoms(inner, true, out),
+                FillerExpr::And(ps) | FillerExpr::Or(ps) => {
+                    for p in ps {
+                        collect_not_atoms(p, under_not, out);
+                    }
+                }
+            }
+        }
+        let max_roles = all
+            .card_premises
+            .len()
+            .saturating_add(all.card_universals.len())
+            .saturating_add(all.card_ranges.len())
+            .saturating_add(role_subs.len());
+        let conj_count = it
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, Node::Conj(..)))
+            .count();
+        let mut staging_bytes = hash_table_bytes(max_roles, size_of::<(Role, Vec<(u32, Ex)>)>())
+            .saturating_add(hash_table_bytes(max_roles, size_of::<Role>()))
+            .saturating_add(hash_table_bytes(
+                atoms.atom_to_ex.len(),
+                size_of::<(u32, Ex)>(),
+            ))
+            .saturating_add(conj_count.saturating_mul(size_of::<Ex>()));
+        if budget.is_bounded() {
+            budget.check(it, staging_bytes)?;
+        }
+
+        let mut role_atoms: FxHashMap<Role, Vec<(u32, Ex)>> = FxHashMap::default();
+        let mut role_has_large_min: FxHashSet<Role> = FxHashSet::default();
+        let mut role_atom_inner_bytes = 0usize;
+        let mut global_neg_atoms: FxHashSet<u32> = FxHashSet::default();
+        for &naid in &atoms.nominal_atoms {
+            global_neg_atoms.insert(naid);
+        }
+        for p in &all.card_premises {
+            if !rb.simple(p.role) {
+                continue;
+            }
+            if p.kind == CardKind::Min && p.n > u64::from(MAX_MIN) {
+                role_has_large_min.insert(p.role);
+            }
+            let mut ids = Vec::new();
+            p.filler.collect_atoms(&mut ids);
+            if p.kind == CardKind::Max && !matches!(p.filler, FillerExpr::Top) {
+                for &aid in &ids {
+                    global_neg_atoms.insert(aid);
+                }
+            } else if filler_has_not(&p.filler) {
+                let mut nids = Vec::new();
+                collect_not_atoms(&p.filler, false, &mut nids);
+                for aid in nids {
+                    global_neg_atoms.insert(aid);
+                }
+            }
+            let entry = role_atoms.entry(p.role).or_default();
+            for aid in ids {
+                if let Some(Some(ex)) = atoms.atom_to_ex.get(aid as usize)
+                    && *ex != TOP
+                    && *ex != BOTTOM
+                    && !entry.iter().any(|&(a, _)| a == aid)
+                {
+                    if budget.is_bounded() && entry.len() == entry.capacity() {
+                        let grow = vec_grow_for(entry, 1).unwrap_or(usize::MAX);
+                        budget.check(
+                            it,
+                            staging_bytes
+                                .saturating_add(role_atom_inner_bytes)
+                                .saturating_add(grow),
+                        )?;
+                    }
+                    let before = entry.capacity();
+                    entry.push((aid, *ex));
+                    let added = entry
+                        .capacity()
+                        .saturating_sub(before)
+                        .saturating_mul(size_of::<(u32, Ex)>());
+                    role_atom_inner_bytes = role_atom_inner_bytes.saturating_add(added);
+                }
+            }
+        }
+        // Include superroles and subroles of roles with large minima so range/universal/subrole
+        // atoms propagate across the connected role hierarchy.
+        let mut expanded = true;
+        while expanded {
+            expanded = false;
+            for &(sub_r, sup_r) in &role_subs {
+                if role_has_large_min.contains(&sub_r)
+                    && rb.simple(sup_r)
+                    && role_has_large_min.insert(sup_r)
+                {
+                    expanded = true;
+                }
+                if role_has_large_min.contains(&sup_r)
+                    && rb.simple(sub_r)
+                    && role_has_large_min.insert(sub_r)
+                {
+                    expanded = true;
+                }
+            }
+        }
+        // Propagate tracked atoms downward from superroles to subroles in `role_has_large_min`
+        // so subrole overlap regions (e.g. `s ⊑ r` with `≥100 r.B` and `s(a, b), ¬B(b)`) stay covered.
+        let mut atom_expanded = true;
+        while atom_expanded {
+            atom_expanded = false;
+            for &(sub_r, sup_r) in &role_subs {
+                if !role_has_large_min.contains(&sub_r) || !role_has_large_min.contains(&sup_r) {
+                    continue;
+                }
+                let Some(sup_atoms) = role_atoms.get(&sup_r).cloned() else {
+                    continue;
+                };
+                let entry = role_atoms.entry(sub_r).or_default();
+                for (aid, ex) in sup_atoms {
+                    if !entry.iter().any(|&(a, _)| a == aid) {
+                        if budget.is_bounded() && entry.len() == entry.capacity() {
+                            let grow = vec_grow_for(entry, 1).unwrap_or(usize::MAX);
+                            budget.check(
+                                it,
+                                staging_bytes
+                                    .saturating_add(role_atom_inner_bytes)
+                                    .saturating_add(grow),
+                            )?;
+                        }
+                        let before = entry.capacity();
+                        entry.push((aid, ex));
+                        let added = entry
+                            .capacity()
+                            .saturating_sub(before)
+                            .saturating_mul(size_of::<(u32, Ex)>());
+                        role_atom_inner_bytes = role_atom_inner_bytes.saturating_add(added);
+                        atom_expanded = true;
+                    }
+                }
+            }
+        }
+        for &(_, r, ref expr) in &all.card_universals {
+            if !role_has_large_min.contains(&r) {
+                continue;
+            }
+            let mut ids = Vec::new();
+            expr.collect_atoms(&mut ids);
+            for &aid in &ids {
+                global_neg_atoms.insert(aid);
+            }
+            let entry = role_atoms.entry(r).or_default();
+            for aid in ids {
+                if let Some(Some(ex)) = atoms.atom_to_ex.get(aid as usize)
+                    && *ex != TOP
+                    && *ex != BOTTOM
+                    && !entry.iter().any(|&(a, _)| a == aid)
+                {
+                    if budget.is_bounded() && entry.len() == entry.capacity() {
+                        let grow = vec_grow_for(entry, 1).unwrap_or(usize::MAX);
+                        budget.check(
+                            it,
+                            staging_bytes
+                                .saturating_add(role_atom_inner_bytes)
+                                .saturating_add(grow),
+                        )?;
+                    }
+                    let before = entry.capacity();
+                    entry.push((aid, *ex));
+                    let added = entry
+                        .capacity()
+                        .saturating_sub(before)
+                        .saturating_mul(size_of::<(u32, Ex)>());
+                    role_atom_inner_bytes = role_atom_inner_bytes.saturating_add(added);
+                }
+            }
+        }
+        for &(r, ref expr) in &all.card_ranges {
+            if !role_has_large_min.contains(&r) {
+                continue;
+            }
+            let mut ids = Vec::new();
+            expr.collect_atoms(&mut ids);
+            if filler_has_not(expr) {
+                let mut nids = Vec::new();
+                collect_not_atoms(expr, false, &mut nids);
+                for aid in nids {
+                    global_neg_atoms.insert(aid);
+                }
+            }
+            let entry = role_atoms.entry(r).or_default();
+            for aid in ids {
+                if let Some(Some(ex)) = atoms.atom_to_ex.get(aid as usize)
+                    && *ex != TOP
+                    && *ex != BOTTOM
+                    && !entry.iter().any(|&(a, _)| a == aid)
+                {
+                    if budget.is_bounded() && entry.len() == entry.capacity() {
+                        let grow = vec_grow_for(entry, 1).unwrap_or(usize::MAX);
+                        budget.check(
+                            it,
+                            staging_bytes
+                                .saturating_add(role_atom_inner_bytes)
+                                .saturating_add(grow),
+                        )?;
+                    }
+                    let before = entry.capacity();
+                    entry.push((aid, *ex));
+                    let added = entry
+                        .capacity()
+                        .saturating_sub(before)
+                        .saturating_mul(size_of::<(u32, Ex)>());
+                    role_atom_inner_bytes = role_atom_inner_bytes.saturating_add(added);
+                }
+            }
+        }
+        staging_bytes = staging_bytes.saturating_add(role_atom_inner_bytes);
+        // Admit `sorted_roles` alongside `role_atoms` before consuming `role_atoms`.
+        let sorted_vec_bytes = role_atoms
+            .len()
+            .saturating_mul(size_of::<(Role, Vec<(u32, Ex)>)>());
+        staging_bytes = staging_bytes.saturating_add(sorted_vec_bytes);
+        if budget.is_bounded() {
+            budget.check(it, staging_bytes)?;
+        }
+
+        // Collect existing higher-arity conjunctions from `it.nodes` for TBox-mentioned overlaps.
+        let mut existing_conjs: Vec<Ex> = Vec::with_capacity(conj_count);
+        for (idx, node) in it.nodes.iter().enumerate() {
+            if matches!(node, Node::Conj(..)) {
+                existing_conjs.push(idx as Ex);
+            }
+        }
+
+        // Fresh disjoint complement classes `NotA` (with `Disjoint(A, NotA)`) allocated lazily
+        // for signed cubes when a role with a compact minimum also sees upper bounds or negations.
+        // Keep `budget`'s accumulated output bytes in sync after every `all.push_disjoint` so
+        // subsequent complement and signed-cube checks include all retained disjointness buffers
+        // and charge old + prospective outer capacity together on growth.
+        let base_non_out_accum = irreflexive
+            .capacity()
+            .saturating_mul(size_of::<Role>())
+            .saturating_add(atoms.bytes());
+        let mut not_class_for_atom: FxHashMap<u32, Ex> = FxHashMap::default();
+        let mut get_or_make_not_class = |it: &mut Interner,
+                                         all: &mut Out,
+                                         budget: &mut super::horn::PairBudget,
+                                         subset_bytes: usize,
+                                         extra_staging: usize,
+                                         aid: u32,
+                                         atom_ex: Ex|
+         -> Result<Ex, Halt> {
+            if let Some(&nx) = not_class_for_atom.get(&aid) {
+                return Ok(nx);
+            }
+            if stop() {
+                return Err(Halt::Stopped);
+            }
+            if budget.is_bounded() {
+                let fc_g = it.fresh_class_growth().unwrap_or(usize::MAX);
+                let dj_g = vec_grow_for(&all.disjoint, 1).unwrap_or(usize::MAX);
+                let pair_g = 24usize.saturating_add(2usize.saturating_mul(size_of::<Ex>()));
+                budget.check(
+                    it,
+                    staging_bytes
+                        .saturating_add(extra_staging)
+                        .saturating_add(subset_bytes)
+                        .saturating_add(fc_g)
+                        .saturating_add(dj_g)
+                        .saturating_add(pair_g),
+                )?;
+            }
+            let nx = it.fresh_class();
+            all.push_disjoint(vec![atom_ex, nx]);
+            if budget.is_bounded() {
+                budget.set_accum(all.bytes_fast().saturating_add(base_non_out_accum));
+            }
+            not_class_for_atom.insert(aid, nx);
+            Ok(nx)
+        };
+
+        let mut push_subset = |it: &mut Interner,
+                               budget: &mut super::horn::PairBudget,
+                               subset_bytes: &mut usize,
+                               r: Role,
+                               pos_subset: Vec<u32>,
+                               neg_subset: Vec<u32>,
+                               exes: &[Ex],
+                               extra_staging: usize|
+         -> Result<(), Halt> {
+            if stop() {
+                return Err(Halt::Stopped);
+            }
+            let inner_g = pos_subset
+                .capacity()
+                .saturating_add(neg_subset.capacity())
+                .saturating_mul(size_of::<u32>());
+            let base = staging_bytes
+                .saturating_add(extra_staging)
+                .saturating_add(*subset_bytes)
+                .saturating_add(inner_g);
+            // Admit interner node growth for each binary `conj` + final `Exist` + vector growth.
+            let mut acc = exes[0];
+            for &next_ex in &exes[1..] {
+                if budget.is_bounded() {
+                    let g = it
+                        .node_growth_checked(&Node::Conj(acc.min(next_ex), acc.max(next_ex)))
+                        .unwrap_or(usize::MAX);
+                    budget.check(it, base.saturating_add(g))?;
+                }
+                acc = it.conj(acc, next_ex);
+            }
+            if budget.is_bounded() {
+                let node_g = it
+                    .node_growth_checked(&Node::Exist(r, acc))
+                    .unwrap_or(usize::MAX);
+                let vec_g = vec_grow_for(&subset_exists, 1).unwrap_or(usize::MAX);
+                budget.check(it, base.saturating_add(node_g).saturating_add(vec_g))?;
+            }
+            let exist = it.node(Node::Exist(r, acc));
+            subset_exists.push((r, pos_subset, neg_subset, exist));
+            subset_inner_bytes = subset_inner_bytes.saturating_add(inner_g);
+            *subset_bytes = subset_exists
+                .capacity()
+                .saturating_mul(size_of::<SignedOverlap>())
+                .saturating_add(subset_inner_bytes);
+            Ok(())
+        };
+
+        let mut sorted_roles: Vec<(Role, Vec<(u32, Ex)>)> = role_atoms.into_iter().collect();
+        sorted_roles.sort_unstable_by_key(|&(r, _)| r);
+        for (r, mut list) in sorted_roles {
+            if !role_has_large_min.contains(&r) || list.is_empty() {
+                continue;
+            }
+            list.sort_unstable_by_key(|&(aid, _)| aid);
+            // 1. Singletons (up to 16 atoms; already unique because `list` is sorted and deduped).
+            if list.len() <= 16 {
+                for &(a1, ex1) in &list {
+                    push_subset(
+                        it,
+                        &mut budget,
+                        &mut subset_bytes,
+                        r,
+                        vec![a1],
+                        Vec::new(),
+                        &[ex1],
+                        0,
+                    )?;
+                }
+            }
+            // 2. Pairs (up to 12 atoms; `i < j` guarantees unique sorted pairs).
+            if list.len() >= 2 && list.len() <= 12 {
+                for i in 0..list.len() {
+                    for j in (i + 1)..list.len() {
+                        let (a1, ex1) = list[i];
+                        let (a2, ex2) = list[j];
+                        push_subset(
+                            it,
+                            &mut budget,
+                            &mut subset_bytes,
+                            r,
+                            vec![a1, a2],
+                            Vec::new(),
+                            &[ex1, ex2],
+                            0,
+                        )?;
+                    }
+                }
+            }
+            // 3. Triples (up to 8 atoms; `i < j < k` guarantees unique sorted triples).
+            if list.len() >= 3 && list.len() <= 8 {
+                for i in 0..list.len() {
+                    for j in (i + 1)..list.len() {
+                        for k in (j + 1)..list.len() {
+                            let (a1, ex1) = list[i];
+                            let (a2, ex2) = list[j];
+                            let (a3, ex3) = list[k];
+                            push_subset(
+                                it,
+                                &mut budget,
+                                &mut subset_bytes,
+                                r,
+                                vec![a1, a2, a3],
+                                Vec::new(),
+                                &[ex1, ex2, ex3],
+                                0,
+                            )?;
+                        }
+                    }
+                }
+            }
+            // 4. 4-tuples (up to 6 atoms, at most C(6, 4) = 15 subsets; `i < j < k < l` unique).
+            if list.len() >= 4 && list.len() <= 6 {
+                for i in 0..list.len() {
+                    for j in (i + 1)..list.len() {
+                        for k in (j + 1)..list.len() {
+                            for l in (k + 1)..list.len() {
+                                let (a1, ex1) = list[i];
+                                let (a2, ex2) = list[j];
+                                let (a3, ex3) = list[k];
+                                let (a4, ex4) = list[l];
+                                push_subset(
+                                    it,
+                                    &mut budget,
+                                    &mut subset_bytes,
+                                    r,
+                                    vec![a1, a2, a3, a4],
+                                    Vec::new(),
+                                    &[ex1, ex2, ex3, ex4],
+                                    0,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            // 5. Higher-arity conjunctions already present in the TBox over tracked atoms on `r`.
+            let min_extra_arity = if list.len() <= 6 { 5 } else { 4 };
+            if list.len() >= min_extra_arity && !existing_conjs.is_empty() {
+                let mut extra_stage = hash_table_bytes(list.len(), size_of::<(Ex, u32)>());
+                if budget.is_bounded() {
+                    budget.check(
+                        it,
+                        staging_bytes
+                            .saturating_add(subset_bytes)
+                            .saturating_add(extra_stage),
+                    )?;
+                }
+                let ex_map: FxHashMap<Ex, u32> = list.iter().map(|&(a, e)| (e, a)).collect();
+                let mut seen_4plus: FxHashSet<Vec<u32>> = FxHashSet::default();
+                let mut seen_4plus_bytes = 0usize;
+                for &conj_ex in &existing_conjs {
+                    let mut leaves = Vec::new();
+                    let mut stack = vec![conj_ex];
+                    let mut all_tracked = true;
+                    while let Some(u) = stack.pop() {
+                        match it.nodes[u as usize] {
+                            Node::Conj(a, b) => {
+                                stack.push(a);
+                                stack.push(b);
+                            }
+                            _ => {
+                                if let Some(&aid) = ex_map.get(&u) {
+                                    leaves.push((aid, u));
+                                } else {
+                                    all_tracked = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if all_tracked && leaves.len() >= min_extra_arity {
+                        leaves.sort_unstable_by_key(|&(aid, _)| aid);
+                        leaves.dedup_by_key(|x| x.0);
+                        let sub: Vec<u32> = leaves.iter().map(|&(a, _)| a).collect();
+                        let exes: Vec<Ex> = leaves.iter().map(|&(_, e)| e).collect();
+                        if sub.len() >= min_extra_arity && !seen_4plus.contains(&sub) {
+                            let key_add = sub
+                                .capacity()
+                                .saturating_mul(size_of::<u32>())
+                                .saturating_add(
+                                    hash_table_bytes(
+                                        seen_4plus.len().saturating_add(1),
+                                        size_of::<Vec<u32>>(),
+                                    )
+                                    .saturating_sub(
+                                        hash_table_bytes(seen_4plus.len(), size_of::<Vec<u32>>()),
+                                    ),
+                                );
+                            if budget.is_bounded() {
+                                budget.check(
+                                    it,
+                                    staging_bytes
+                                        .saturating_add(subset_bytes)
+                                        .saturating_add(extra_stage)
+                                        .saturating_add(seen_4plus_bytes)
+                                        .saturating_add(key_add),
+                                )?;
+                            }
+                            seen_4plus.insert(sub.clone());
+                            seen_4plus_bytes = seen_4plus_bytes.saturating_add(key_add);
+                            extra_stage = extra_stage.saturating_add(key_add);
+                            push_subset(
+                                it,
+                                &mut budget,
+                                &mut subset_bytes,
+                                r,
+                                sub,
+                                Vec::new(),
+                                &exes,
+                                extra_stage,
+                            )?;
+                        }
+                    }
+                }
+            }
+            // 6. Signed cubes `(pos, neg)` with non-empty `neg` when upper bounds, universals,
+            // nominals, or negated fillers exist on atoms of `r`.
+            let any_max_or_neg = !global_neg_atoms.is_empty()
+                || all.card_premises.iter().any(|p| p.kind == CardKind::Max);
+            if any_max_or_neg {
+                if list.len() <= 4 {
+                    let k = list.len();
+                    let cube_scratch = k.saturating_mul(size_of::<Ex>()).saturating_mul(2);
+                    if budget.is_bounded() {
+                        budget.check(
+                            it,
+                            staging_bytes
+                                .saturating_add(subset_bytes)
+                                .saturating_add(cube_scratch),
+                        )?;
+                    }
+                    let mut not_exes = Vec::with_capacity(k);
+                    let mut exes = Vec::with_capacity(k);
+                    for &(aid, ex) in &list {
+                        let nx = get_or_make_not_class(
+                            it,
+                            &mut all,
+                            &mut budget,
+                            subset_bytes,
+                            cube_scratch,
+                            aid,
+                            ex,
+                        )?;
+                        not_exes.push(nx);
+                    }
+                    let total_states = 3usize.pow(k as u32);
+                    for state in 1..total_states {
+                        let mut s = state;
+                        let mut pos_len = 0usize;
+                        let mut neg_len = 0usize;
+                        for _ in 0..k {
+                            let digit = s % 3;
+                            s /= 3;
+                            if digit == 1 {
+                                pos_len += 1;
+                            } else if digit == 2 {
+                                neg_len += 1;
+                            }
+                        }
+                        if neg_len == 0 {
+                            continue;
+                        }
+                        let pair_scratch = pos_len
+                            .saturating_add(neg_len)
+                            .saturating_mul(size_of::<u32>());
+                        if budget.is_bounded() {
+                            budget.check(
+                                it,
+                                staging_bytes
+                                    .saturating_add(subset_bytes)
+                                    .saturating_add(cube_scratch)
+                                    .saturating_add(pair_scratch),
+                            )?;
+                        }
+                        let mut pos = Vec::with_capacity(pos_len);
+                        let mut neg = Vec::with_capacity(neg_len);
+                        exes.clear();
+                        let mut s = state;
+                        for idx in 0..k {
+                            let digit = s % 3;
+                            s /= 3;
+                            let (aid, ex) = list[idx];
+                            if digit == 1 {
+                                pos.push(aid);
+                                exes.push(ex);
+                            } else if digit == 2 {
+                                neg.push(aid);
+                                exes.push(not_exes[idx]);
+                            }
+                        }
+                        push_subset(
+                            it,
+                            &mut budget,
+                            &mut subset_bytes,
+                            r,
+                            pos,
+                            neg,
+                            &exes,
+                            cube_scratch,
+                        )?;
+                    }
+                } else if list.len() <= 8 {
+                    let nk = list
+                        .iter()
+                        .filter(|&&(aid, _)| global_neg_atoms.contains(&aid))
+                        .count();
+                    if nk > 0 && nk <= 3 {
+                        let branch_scratch = nk
+                            .saturating_mul(size_of::<(u32, Ex)>())
+                            .saturating_add(nk.saturating_mul(size_of::<Ex>()).saturating_mul(2))
+                            .saturating_add(nk.saturating_mul(size_of::<u32>()))
+                            .saturating_add(list.len().saturating_mul(size_of::<(u32, Ex)>()))
+                            .saturating_add(nk.saturating_add(2).saturating_mul(size_of::<Ex>()));
+                        if budget.is_bounded() {
+                            budget.check(
+                                it,
+                                staging_bytes
+                                    .saturating_add(subset_bytes)
+                                    .saturating_add(branch_scratch),
+                            )?;
+                        }
+                        let mut neg_list: Vec<(u32, Ex)> = Vec::with_capacity(nk);
+                        for &(aid, ex) in &list {
+                            if global_neg_atoms.contains(&aid) {
+                                neg_list.push((aid, ex));
+                            }
+                        }
+                        let mut not_exes = Vec::with_capacity(nk);
+                        for &(aid, ex) in &neg_list {
+                            let nx = get_or_make_not_class(
+                                it,
+                                &mut all,
+                                &mut budget,
+                                subset_bytes,
+                                branch_scratch,
+                                aid,
+                                ex,
+                            )?;
+                            not_exes.push(nx);
+                        }
+                        let mut neg_base: Vec<u32> = Vec::with_capacity(nk);
+                        let mut neg_ex_base: Vec<Ex> = Vec::with_capacity(nk);
+                        let mut pos_cands: Vec<(u32, Ex)> = Vec::with_capacity(list.len());
+                        let mut exes: Vec<Ex> = Vec::with_capacity(2 + nk);
+                        for nmask in 1u32..(1u32 << nk) {
+                            neg_base.clear();
+                            neg_ex_base.clear();
+                            for b in 0..nk {
+                                if (nmask >> b) & 1 != 0 {
+                                    neg_base.push(neg_list[b].0);
+                                    neg_ex_base.push(not_exes[b]);
+                                }
+                            }
+                            pos_cands.clear();
+                            for &(aid, ex) in &list {
+                                if !neg_base.contains(&aid) {
+                                    pos_cands.push((aid, ex));
+                                }
+                            }
+                            let neg_clone_bytes = neg_base.len().saturating_mul(size_of::<u32>());
+                            // 0 positive atoms: `( [], neg )`
+                            if budget.is_bounded() {
+                                budget.check(
+                                    it,
+                                    staging_bytes
+                                        .saturating_add(subset_bytes)
+                                        .saturating_add(branch_scratch)
+                                        .saturating_add(neg_clone_bytes),
+                                )?;
+                            }
+                            let mut neg_copy = Vec::with_capacity(neg_base.len());
+                            neg_copy.extend_from_slice(&neg_base);
+                            push_subset(
+                                it,
+                                &mut budget,
+                                &mut subset_bytes,
+                                r,
+                                Vec::new(),
+                                neg_copy,
+                                &neg_ex_base,
+                                branch_scratch,
+                            )?;
+                            // 1 positive atom: `( [a1], neg )`
+                            for &(a1, ex1) in &pos_cands {
+                                let pair_bytes = neg_clone_bytes.saturating_add(size_of::<u32>());
+                                if budget.is_bounded() {
+                                    budget.check(
+                                        it,
+                                        staging_bytes
+                                            .saturating_add(subset_bytes)
+                                            .saturating_add(branch_scratch)
+                                            .saturating_add(pair_bytes),
+                                    )?;
+                                }
+                                exes.clear();
+                                exes.push(ex1);
+                                exes.extend_from_slice(&neg_ex_base);
+                                let mut neg_copy = Vec::with_capacity(neg_base.len());
+                                neg_copy.extend_from_slice(&neg_base);
+                                push_subset(
+                                    it,
+                                    &mut budget,
+                                    &mut subset_bytes,
+                                    r,
+                                    vec![a1],
+                                    neg_copy,
+                                    &exes,
+                                    branch_scratch,
+                                )?;
+                            }
+                            // 2 positive atoms: `( [a1, a2], neg )`
+                            for i in 0..pos_cands.len() {
+                                for j in (i + 1)..pos_cands.len() {
+                                    let (a1, ex1) = pos_cands[i];
+                                    let (a2, ex2) = pos_cands[j];
+                                    let pair_bytes = neg_clone_bytes
+                                        .saturating_add(2usize.saturating_mul(size_of::<u32>()));
+                                    if budget.is_bounded() {
+                                        budget.check(
+                                            it,
+                                            staging_bytes
+                                                .saturating_add(subset_bytes)
+                                                .saturating_add(branch_scratch)
+                                                .saturating_add(pair_bytes),
+                                        )?;
+                                    }
+                                    exes.clear();
+                                    exes.push(ex1);
+                                    exes.push(ex2);
+                                    exes.extend_from_slice(&neg_ex_base);
+                                    let mut neg_copy = Vec::with_capacity(neg_base.len());
+                                    neg_copy.extend_from_slice(&neg_base);
+                                    push_subset(
+                                        it,
+                                        &mut budget,
+                                        &mut subset_bytes,
+                                        r,
+                                        vec![a1, a2],
+                                        neg_copy,
+                                        &exes,
+                                        branch_scratch,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // the clauses read their atoms in place, so the axioms commit now
     ax.role_subs = role_subs;
     drop(std::mem::take(&mut all.role_subs));
@@ -3667,6 +5110,30 @@ fn normalize_within(
         Default::default()
     };
     let seen = unfold(it, ax, &all.clauses, &all.lazy, &mut rb, allowed.automata);
+    // Keep only algebraic cardinality premises/targets on simple roles and package
+    // universal/range fillers, nominal capacities, and pre-interned overlap existentials.
+    let card = if let Some(atoms) = card_atoms {
+        let mut premises = std::mem::take(&mut all.card_premises);
+        let mut targets = std::mem::take(&mut all.card_targets);
+        let universals = std::mem::take(&mut all.card_universals);
+        let ranges = std::mem::take(&mut all.card_ranges);
+        premises.retain(|p| rb.simple(p.role));
+        targets.retain(|t| rb.simple(t.query.role()));
+        let mut nominal_atoms = atoms.nominal_atoms;
+        nominal_atoms.sort_unstable();
+        nominal_atoms.dedup();
+        CardAx {
+            premises,
+            targets,
+            universals,
+            ranges,
+            atom_to_ex: atoms.atom_to_ex,
+            nominal_atoms,
+            subset_exists,
+        }
+    } else {
+        CardAx::default()
+    };
     drop(rb);
     let self_counts = if diagonal_rules {
         #[cfg(test)]
@@ -3712,6 +5179,7 @@ fn normalize_within(
             .map(|l| (l.0, (!spared.contains(&l.0)).then_some(l.1)))
             .collect(),
         self_counts,
+        card,
         per_holder,
         ..DlAx::default()
     };
@@ -3733,6 +5201,53 @@ fn normalize_within(
         dl.root = Some(it.fresh_class());
     }
     Ok(Some((taken, dl)))
+}
+
+/// Whether `k` contains a compact object minimum/exact cardinality (`n > MAX_MIN`) that
+/// Horn unfolding (`MAX_AT_LEAST = 64`) cannot unfold and that Tier D algebraic cardinality handles.
+pub(super) fn has_compact_min_card(k: &AxiomKind) -> bool {
+    let mut stack: Vec<&ClassExpression> = Vec::new();
+    match k {
+        AxiomKind::SubClassOf(a, b) => {
+            stack.push(a);
+            stack.push(b);
+        }
+        AxiomKind::EquivalentClasses(cs) => stack.extend(cs.iter()),
+        AxiomKind::DisjointClasses(cs) | AxiomKind::DisjointUnion(_, cs) => stack.extend(cs.iter()),
+        AxiomKind::ObjectPropertyDomain(_, c)
+        | AxiomKind::ObjectPropertyRange(_, c)
+        | AxiomKind::DataPropertyDomain(_, c)
+        | AxiomKind::ClassAssertion(c, _)
+        | AxiomKind::HasKey(c, _, _) => stack.push(c),
+        _ => return false,
+    }
+    let mut steps = 0usize;
+    while let Some(c) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            return false;
+        }
+        match c {
+            ClassExpression::ObjectMinCardinality(n, _, f)
+            | ClassExpression::ObjectExactCardinality(n, _, f) => {
+                if *n > MAX_MIN {
+                    return true;
+                }
+                if let Some(f) = f {
+                    stack.push(f);
+                }
+            }
+            ClassExpression::ObjectIntersectionOf(cs) | ClassExpression::ObjectUnionOf(cs) => {
+                stack.extend(cs.iter());
+            }
+            ClassExpression::ObjectComplementOf(f)
+            | ClassExpression::ObjectSomeValuesFrom(_, f)
+            | ClassExpression::ObjectAllValuesFrom(_, f) => stack.push(f),
+            ClassExpression::ObjectMaxCardinality(_, _, Some(f)) => stack.push(f),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether a conjunction contains an exact cardinality or a minimum cardinality `>= 2`
@@ -7776,6 +9291,7 @@ mod tests {
             per_holder: true,
             order: false,
             data: false,
+            card_atoms: None,
             budget: Some(&mut budget_u),
             scratch_bytes: 0,
             stop: &|| false,
@@ -7815,6 +9331,7 @@ mod tests {
             per_holder: true,
             order: false,
             data: false,
+            card_atoms: None,
             budget: Some(&mut budget_ur),
             scratch_bytes: 0,
             stop: &|| false,
@@ -7853,6 +9370,7 @@ mod tests {
             per_holder: true,
             order: false,
             data: false,
+            card_atoms: None,
             budget: Some(&mut budget_o),
             scratch_bytes: 0,
             stop: &|| false,
@@ -7908,6 +9426,7 @@ mod tests {
             per_holder: true,
             order: false,
             data: false,
+            card_atoms: None,
             budget: Some(&mut budget_p),
             scratch_bytes: 0,
             stop: &|| false,
@@ -8045,5 +9564,318 @@ mod tests {
             interned_plain, 0,
             "second negative-intersection pass must poll stop before normalizing plain operands, but {interned_plain} plain classes were already interned"
         );
+    }
+
+    #[test]
+    fn r4_p1_signed_cube_normalization_respects_tight_memory_budget() {
+        let r = self::role("r");
+        let r_prop = ObjectProperty::new("http://ex.org/r");
+        let allowed = Allowed {
+            counting: true,
+            order: false,
+            algebraic: true,
+            ..Allowed::default()
+        };
+
+        // Non-Horn witness axiom so both positive-only baseline and signed ontologies take Tier D.
+        let non_horn = AxiomKind::SubClassOf(
+            c("S"),
+            ClassExpression::ObjectUnionOf([c("A"), c("B")].into_iter().collect()),
+        );
+
+        // Case A: `<= 4`-atom signed-cube branch (4 atoms `A, B, C, D` => 4 lazy complements).
+        let small_names = ["S", "A", "B", "C", "D"];
+        let small_pos_only = [
+            non_horn.clone(),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("A")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("B")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("C")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("D")))),
+            ),
+        ];
+        let small_signed = [
+            non_horn.clone(),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("A")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("B")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("C")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMaxCardinality(100, r.clone(), Some(Box::new(c("D")))),
+            ),
+        ];
+
+        // Case B: `5..=8`-atom signed-cube branch (6 atoms `A..F`, 3 under `Max` => `nk = 3`
+        // lazy complements retained in `all.disjoint`).
+        let mid_names = ["S", "A", "B", "C", "D", "E", "F"];
+        let mid_pos_only = [
+            non_horn.clone(),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("A")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("B")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("C")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("D")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("E")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("F")))),
+            ),
+        ];
+        let mid_signed = [
+            non_horn,
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("A")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("B")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("C")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMaxCardinality(100, r.clone(), Some(Box::new(c("D")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMaxCardinality(100, r.clone(), Some(Box::new(c("E")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMaxCardinality(100, r.clone(), Some(Box::new(c("F")))),
+            ),
+        ];
+
+        for (label, names, pos_only, signed_axs, min_complements) in [
+            (
+                "<=4 atoms",
+                &small_names[..],
+                &small_pos_only[..],
+                &small_signed[..],
+                4usize,
+            ),
+            (
+                "5..=8 atoms",
+                &mid_names[..],
+                &mid_pos_only[..],
+                &mid_signed[..],
+                3usize,
+            ),
+        ] {
+            let mk_state = || {
+                let mut it = Interner::new();
+                let ax = Axioms::default();
+                for name in names {
+                    it.class(&Class::new(format!("http://ex.org/{name}")));
+                }
+                it.role(RoleName::Object(r_prop.clone()));
+                it.role(RoleName::Inverse(r_prop.clone()));
+                (it, ax)
+            };
+
+            // Measure baseline fresh class count for positive-only normalization (no lazy `NotA`).
+            let (mut it_pos, mut ax_pos) = mk_state();
+            let pos_refs: Vec<&AxiomKind> = pos_only.iter().collect();
+            let pos_norm = normalize_within(
+                &pos_refs,
+                &mut it_pos,
+                &mut ax_pos,
+                None,
+                &|| false,
+                allowed,
+                ORDER_RELATIONS,
+                true,
+                true,
+            )
+            .expect("positive-only normalization must succeed")
+            .expect("positive-only normalization must return Norm");
+            // Subtract post-subset `hyp` fresh classes to get the exact fresh-class count
+            // right before the signed-cube complement pass begins.
+            let pos_fresh = it_pos
+                .nodes
+                .iter()
+                .filter(|n| matches!(n, Node::Fresh(_)))
+                .count();
+            let pre_complement_classes = pos_fresh.saturating_sub(pos_norm.1.hyp.len());
+
+            // Confirm unbounded signed run creates all `min_complements` lazy complement classes
+            // and retains them in `ax.disjoint`.
+            let signed_refs: Vec<&AxiomKind> = signed_axs.iter().collect();
+            let (mut it_full, mut ax_full) = mk_state();
+            let full_norm = normalize_within(
+                &signed_refs,
+                &mut it_full,
+                &mut ax_full,
+                None,
+                &|| false,
+                allowed,
+                ORDER_RELATIONS,
+                true,
+                true,
+            )
+            .expect("unbounded signed normalization must succeed")
+            .expect("signed normalization must return Norm");
+            let full_non_hyp_fresh = it_full
+                .nodes
+                .iter()
+                .filter(|n| matches!(n, Node::Fresh(_)))
+                .count()
+                .saturating_sub(full_norm.1.hyp.len());
+            assert!(
+                full_non_hyp_fresh >= pre_complement_classes + min_complements,
+                "{label}: expected >= {min_complements} lazy complement classes (pre={pre_complement_classes}, full_non_hyp={full_non_hyp_fresh})"
+            );
+            assert!(
+                ax_full.disjoint.len() >= min_complements,
+                "{label}: expected >= {min_complements} disjointness pairs, got {}",
+                ax_full.disjoint.len()
+            );
+            assert!(
+                full_norm
+                    .1
+                    .card
+                    .subset_exists
+                    .iter()
+                    .any(|(_, _, neg, _)| !neg.is_empty()),
+                "{label}: expected signed overlap cubes with non-empty neg"
+            );
+
+            // Walk the exact cap-boundary staircase (`cap = next_used`) and verify that:
+            // (1) we hit `Halt::Memory` STRICTLY AFTER the first complement class has been
+            //     allocated and retained in `all.disjoint` (more `Node::Fresh` entries than
+            //     `pre_complement_classes`, before `hyp` runs),
+            // (2) subsequent caps strictly increase past the retained disjointness delta, and
+            // (3) advancing past the final watermark succeeds with `Ok(Some(_))`.
+            let mut cap = 1usize;
+            let mut post_first_comp_halts: Vec<(usize, usize, usize)> = Vec::new();
+            let mut reached_ok = false;
+            for _step in 0..512 {
+                let (mut it, mut ax) = mk_state();
+                match normalize_within(
+                    &signed_refs,
+                    &mut it,
+                    &mut ax,
+                    Some(cap),
+                    &|| false,
+                    allowed,
+                    ORDER_RELATIONS,
+                    true,
+                    true,
+                ) {
+                    Ok(Some(_)) => {
+                        reached_ok = true;
+                        break;
+                    }
+                    Ok(None) => panic!("{label}: unexpected Ok(None) at cap={cap}"),
+                    Err(Halt::Memory(used)) => {
+                        assert!(
+                            used > cap,
+                            "{label}: Halt::Memory({used}) must exceed cap={cap}"
+                        );
+                        let cls_count = it
+                            .nodes
+                            .iter()
+                            .filter(|n| matches!(n, Node::Fresh(_)))
+                            .count();
+                        if cls_count > pre_complement_classes
+                            && cls_count <= pre_complement_classes + min_complements
+                        {
+                            post_first_comp_halts.push((cap, used, cls_count));
+                        }
+                        cap = used;
+                    }
+                    Err(other) => panic!("{label}: unexpected halt at cap={cap}: {other:?}"),
+                }
+            }
+            assert!(
+                reached_ok,
+                "{label}: staircase walk must reach Ok(Some(_)) (stopped at cap={cap})"
+            );
+            assert!(
+                post_first_comp_halts.len() >= 2,
+                "{label}: expected >= 2 distinct cap-boundary halts after 1st complement is retained (pre={pre_complement_classes}, full_non_hyp={full_non_hyp_fresh}), got {post_first_comp_halts:?}"
+            );
+            // At the first post-complement halt, verify that stepping cap down by 1 byte
+            // from `used` still refuses with `Halt::Memory(used)` while `used` itself advances
+            // strictly further (proving exact boundary sensitivity to retained `all.disjoint`).
+            let (_, boundary_used, boundary_cls) = post_first_comp_halts[0];
+            let (mut it_below, mut ax_below) = mk_state();
+            let below = normalize_within(
+                &signed_refs,
+                &mut it_below,
+                &mut ax_below,
+                Some(boundary_used - 1),
+                &|| false,
+                allowed,
+                ORDER_RELATIONS,
+                true,
+                true,
+            );
+            assert!(
+                matches!(below, Err(Halt::Memory(u)) if u == boundary_used),
+                "{label}: cap={} (1 B below boundary {boundary_used}) must halt at exact {boundary_used}, got {:?}",
+                boundary_used - 1,
+                below.err()
+            );
+            let (mut it_at, mut ax_at) = mk_state();
+            let at = normalize_within(
+                &signed_refs,
+                &mut it_at,
+                &mut ax_at,
+                Some(boundary_used),
+                &|| false,
+                allowed,
+                ORDER_RELATIONS,
+                true,
+                true,
+            );
+            match at {
+                Ok(Some(_)) => {}
+                Err(Halt::Memory(next_u)) => {
+                    assert!(
+                        next_u > boundary_used,
+                        "{label}: cap={boundary_used} must advance past boundary (got {next_u}, cls={boundary_cls})"
+                    );
+                }
+                Ok(None) => panic!("{label}: unexpected Ok(None) at cap={boundary_used}"),
+                Err(other) => panic!("{label}: unexpected halt at cap={boundary_used}: {other:?}"),
+            }
+        }
     }
 }

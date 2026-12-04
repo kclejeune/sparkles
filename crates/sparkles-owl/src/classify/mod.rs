@@ -79,6 +79,7 @@ mod copy;
 mod coverage_memory_tests;
 mod data;
 mod dl;
+mod dl_card;
 mod dl_clause;
 mod dl_data;
 mod dl_eq;
@@ -11536,7 +11537,8 @@ impl Saturation {
                 && !limits.el_only
                 && !self.skip_dl
                 && (self.disj_allowed(&ax) || rooted)
-                && candidates.iter().any(|k| !dl::shape(k).horn)
+                && (candidates.iter().any(|k| !dl::shape(k).horn)
+                    || (counts && candidates.iter().any(|k| dl_norm::has_compact_min_card(k))))
                 && dl_norm::eligible(&self.interner, &ax, rooted)
         };
         // A data attempt declines as a whole when the EL normalization used an axiom in
@@ -11774,6 +11776,7 @@ impl Saturation {
                     per_holder: !self.no_per_holder,
                     automata: limits.dl_automata_level(),
                     data: data_attempt,
+                    algebraic: counts,
                 },
             );
             if let Some(err) = stopped.into_inner() {
@@ -13511,7 +13514,7 @@ impl Saturation {
         }
         let tier_d_disjunctive = outside.iter().any(|&(i, _)| {
             let k = axioms[i];
-            !dl::shape(k).horn && dl_norm::may_accept(k)
+            (!dl::shape(k).horn || dl_norm::has_compact_min_card(k)) && dl_norm::may_accept(k)
         });
         drop(outside);
         // the disjointness sets by their numbers in this index, beside those of the
@@ -20048,9 +20051,9 @@ impl Saturation {
             .filter(|a| logical(a) && el_break(a).is_some())
             .collect();
         let disj_in_play = k.disjunctive
-            || outside
-                .iter()
-                .any(|a| !dl::shape(a).horn && dl_norm::may_accept(a));
+            || outside.iter().any(|a| {
+                (!dl::shape(a).horn || dl_norm::has_compact_min_card(a)) && dl_norm::may_accept(a)
+            });
         if disj_in_play && (self.stale_tier || changed().any(|a| logical(a) && !tier_neutral(a))) {
             return true;
         }
