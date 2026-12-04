@@ -1,12 +1,15 @@
 use super::{
     AssessmentInput, BlankAnchor, ClaimInput, Confidence, ConfidenceFacets, EvidenceInput,
-    EvidenceRefTarget, GraphIdentity, IdentityInput, IdentityRelation, MethodRef, RecordKind,
-    RecordRef, RenditionContent, Sha256Digest, SourceContent,
+    GraphIdentity, IdentityInput, IdentityRelation, MethodRef, RecordKind, Sha256Digest,
     canonical::FrameHash,
     model::{BoundaryInput, NormalizationInput, NormalizationStatus, ValidityInput},
     primitives::validate_iri,
 };
-use crate::{ControlCheck, DefaultPrimitives, Error, Primitives, Result};
+use crate::{
+    AsEvidenceRefTarget, AsRecordRef, AsRenditionContent, AsSourceContent, ControlCheck,
+    DefaultPrimitives, Error, EvidenceRefTargetView, Primitives, RecordRefView,
+    RenditionContentView, Result, SourceContentView,
+};
 use oxrdf::{Literal, NamedOrBlankNode, Term, Triple, vocab::xsd};
 use oxsdatatypes::{DateTime, TimezoneOffset};
 use std::collections::BTreeMap;
@@ -169,21 +172,21 @@ pub fn prepare_input_with<'a, P: Primitives>(
         preparation.node(&source.source)?;
         preparation.text(source.source_key.as_ref())?;
         preparation.optional_text(source.upstream_version.as_ref().map(AsRef::as_ref))?;
-        let (digest, retained) = match &source.content {
-            SourceContent::Retained {
+        let (digest, retained) = match source.content.view() {
+            SourceContentView::Retained {
                 bytes,
                 expected_digest,
             } => {
                 preparation.frame.charge_content(bytes.len())?;
                 let actual = P::Digest::from(*Sha256Digest::of_bytes(bytes, control)?.as_bytes());
-                expected_digest_matches(*expected_digest, actual)?;
+                expected_digest_matches(expected_digest, actual)?;
                 preparation.number(1)?;
-                preparation.optional_digest(*expected_digest)?;
+                preparation.optional_digest(expected_digest)?;
                 (actual, true)
             }
-            SourceContent::MetadataOnly { digest } => {
+            SourceContentView::MetadataOnly { digest } => {
                 preparation.number(0)?;
-                (*digest, false)
+                (digest, false)
             }
         };
         preparation.digest(digest)?;
@@ -233,10 +236,14 @@ pub fn prepare_input_with<'a, P: Primitives>(
                 control.check()?;
                 state[cur] = 1;
                 path.push(cur);
-                let Some(RecordRef::Local(key)) = &input.revisions[cur].was_revision_of else {
+                let Some(RecordRefView::Local(key)) = input.revisions[cur]
+                    .was_revision_of
+                    .as_ref()
+                    .map(AsRecordRef::view)
+                else {
                     break;
                 };
-                let next = preparation.local_index(key.as_ref());
+                let next = preparation.local_index(key);
                 if next == cur {
                     return Err(Error::invalid(
                         "revisions.wasRevisionOf: a source revision cannot revise itself",
@@ -267,8 +274,8 @@ pub fn prepare_input_with<'a, P: Primitives>(
         }
         preparation.text(&rendition.media_type)?;
         preparation.optional_text(rendition.language.as_deref())?;
-        let (digest, retained, kind) = match &rendition.content {
-            RenditionContent::NormalizedText(text) => {
+        let (digest, retained, kind) = match rendition.content.view() {
+            RenditionContentView::NormalizedText(text) => {
                 preparation.frame.charge_content(text.len())?;
                 (
                     P::Digest::from(*Sha256Digest::of_bytes(text.as_bytes(), control)?.as_bytes()),
@@ -276,7 +283,7 @@ pub fn prepare_input_with<'a, P: Primitives>(
                     1,
                 )
             }
-            RenditionContent::RetainedBytes(bytes) => {
+            RenditionContentView::RetainedBytes(bytes) => {
                 preparation.frame.charge_content(bytes.len())?;
                 (
                     P::Digest::from(*Sha256Digest::of_bytes(bytes, control)?.as_bytes()),
@@ -284,7 +291,7 @@ pub fn prepare_input_with<'a, P: Primitives>(
                     2,
                 )
             }
-            RenditionContent::MetadataOnly(digest) => (*digest, false, 0),
+            RenditionContentView::MetadataOnly(digest) => (digest, false, 0),
         };
         expected_digest_matches(rendition.expected_digest, digest)?;
         preparation.number(kind)?;
@@ -308,8 +315,8 @@ pub fn prepare_input_with<'a, P: Primitives>(
         preparation.number(passage.end)?;
         preparation.digest(passage.text_digest)?;
         preparation.optional_text(passage.quote.as_deref())?;
-        if let RecordRef::Local(key) = &passage.rendition {
-            let rendition_index = preparation.local_index(key.as_ref());
+        if let RecordRefView::Local(key) = passage.rendition.view() {
+            let rendition_index = preparation.local_index(key);
             let rendition = &input.renditions[rendition_index];
             if rendition.revision != passage.revision {
                 preparation
@@ -318,8 +325,8 @@ pub fn prepare_input_with<'a, P: Primitives>(
                         passage_key: passage.key.as_ref().into(),
                     });
             }
-            match &rendition.content {
-                RenditionContent::NormalizedText(_) => {
+            match rendition.content.view() {
+                RenditionContentView::NormalizedText(_) => {
                     let group = passage_groups.entry(rendition_index).or_default();
                     group.passages.push(passage_index);
                     group.offsets.extend([passage.start, passage.end]);
@@ -348,8 +355,8 @@ pub fn prepare_input_with<'a, P: Primitives>(
     for (reference_index, reference) in input.references.iter().enumerate() {
         preparation.start(RecordKind::EvidenceRef, reference.key.as_ref())?;
         preparation.text(reference.occurrence_key.as_ref())?;
-        match &reference.target {
-            EvidenceRefTarget::StoredFact(fact) => {
+        match reference.target.view() {
+            EvidenceRefTargetView::StoredFact(fact) => {
                 preparation.number(1)?;
                 preparation.frame.field(30, fact.dataset.as_bytes())?;
                 preparation.frame.field(31, fact.branch.as_bytes())?;
@@ -384,7 +391,7 @@ pub fn prepare_input_with<'a, P: Primitives>(
                         reference_key: reference.key.as_ref().into(),
                     });
             }
-            EvidenceRefTarget::Passage {
+            EvidenceRefTargetView::Passage {
                 revision,
                 rendition,
                 passage,
@@ -393,8 +400,8 @@ pub fn prepare_input_with<'a, P: Primitives>(
                 preparation.reference(revision, &[RecordKind::SourceRevision])?;
                 preparation.reference(rendition, &[RecordKind::Rendition])?;
                 preparation.reference(passage, &[RecordKind::Passage])?;
-                if let RecordRef::Local(key) = passage {
-                    let selected = &input.passages[preparation.local_index(key.as_ref())];
+                if let RecordRefView::Local(key) = passage.view() {
+                    let selected = &input.passages[preparation.local_index(key)];
                     if &selected.revision != revision || &selected.rendition != rendition {
                         preparation.requirements.push(
                             ResolutionRequirement::PassageReferenceIdentity {
@@ -410,7 +417,7 @@ pub fn prepare_input_with<'a, P: Primitives>(
                     );
                 }
             }
-            EvidenceRefTarget::Structured {
+            EvidenceRefTargetView::Structured {
                 revision,
                 pointer,
                 method,
@@ -421,16 +428,16 @@ pub fn prepare_input_with<'a, P: Primitives>(
                 super::structured::validate_pointer(pointer, control)?;
                 preparation.text(pointer)?;
                 preparation.method(method)?;
-                preparation.digest(*value_digest)?;
+                preparation.digest(value_digest)?;
                 let verified = if method.method.as_str() == super::JSON_LEXICAL_UTF8_V1
                     && method.version.as_ref() == super::JSON_LEXICAL_UTF8_VERSION
-                    && let RecordRef::Local(key) = revision
+                    && let RecordRefView::Local(key) = revision.view()
                     && matches!(
-                        &input.revisions[preparation.local_index(key.as_ref())].content,
-                        SourceContent::Retained { .. }
+                        input.revisions[preparation.local_index(key)].content.view(),
+                        SourceContentView::Retained { .. }
                     ) {
                     structured_groups
-                        .entry(preparation.local_index(key.as_ref()))
+                        .entry(preparation.local_index(key))
                         .or_default()
                         .push(reference_index);
                     true
@@ -562,16 +569,12 @@ impl Preparation<'_> {
             .index
     }
 
-    fn reference<P: Primitives>(
-        &mut self,
-        reference: &RecordRef<P>,
-        allowed: &[RecordKind],
-    ) -> Result<()> {
-        match reference {
-            RecordRef::Local(key) => {
+    fn reference<R: AsRecordRef>(&mut self, reference: &R, allowed: &[RecordKind]) -> Result<()> {
+        match reference.view() {
+            RecordRefView::Local(key) => {
                 let record = self
                     .aliases
-                    .get(key.as_ref())
+                    .get(key)
                     .ok_or_else(|| Error::invalid("unknown batch-local record alias"))?;
                 if !allowed.contains(&record.kind) {
                     return Err(Error::invalid(
@@ -579,9 +582,9 @@ impl Preparation<'_> {
                     ));
                 }
                 self.number(0)?;
-                self.text(key.as_ref())
+                self.text(key)
             }
-            RecordRef::Existing(node) => {
+            RecordRefView::Existing(node) => {
                 self.requirements
                     .push(ResolutionRequirement::ExistingRecord {
                         record: node.clone(),
@@ -934,7 +937,8 @@ fn verify_local_structured<P: Primitives>(
 ) -> Result<()> {
     for (revision, references) in groups {
         control.check()?;
-        let SourceContent::Retained { bytes, .. } = &input.revisions[revision].content else {
+        let SourceContentView::Retained { bytes, .. } = input.revisions[revision].content.view()
+        else {
             unreachable!("only retained local revisions are grouped");
         };
         let json = std::str::from_utf8(bytes)
@@ -942,19 +946,19 @@ fn verify_local_structured<P: Primitives>(
         let pointers: Vec<_> = references
             .iter()
             .map(|index| {
-                let EvidenceRefTarget::Structured { pointer, .. } =
-                    &input.references[*index].target
+                let EvidenceRefTargetView::Structured { pointer, .. } =
+                    input.references[*index].target.view()
                 else {
                     unreachable!("only structured references are grouped");
                 };
-                pointer.as_str()
+                pointer
             })
             .collect();
         let selected = super::structured::select_json_lexical_utf8_batch(json, &pointers, control)?;
         for (index, selected) in references.into_iter().zip(selected) {
             control.check()?;
-            let EvidenceRefTarget::Structured { value_digest, .. } =
-                &input.references[index].target
+            let EvidenceRefTargetView::Structured { value_digest, .. } =
+                input.references[index].target.view()
             else {
                 unreachable!("only structured references are grouped");
             };
@@ -981,7 +985,8 @@ fn verify_local_passages<P: Primitives>(
 ) -> Result<()> {
     for (rendition, mut group) in groups {
         control.check()?;
-        let RenditionContent::NormalizedText(text) = &input.renditions[rendition].content else {
+        let RenditionContentView::NormalizedText(text) = input.renditions[rendition].content.view()
+        else {
             unreachable!("only normalized local renditions are grouped");
         };
         group.offsets.sort_unstable();

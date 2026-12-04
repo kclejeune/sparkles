@@ -17,7 +17,7 @@ use super::write::{
     Operation, PlannedRecord, Record, Stamp, ev, integer, no_blank, prov, publish_quads,
     record_digest, string,
 };
-use super::{ConflictMode, IdentityNamespace, RecordKey, RecordKind, Sha256Digest};
+use super::{ConflictMode, IdentityNamespace, RecordKind, Sha256Digest};
 use crate::{ControlCheck, DefaultPrimitives, Error, Primitives, Result};
 use oxrdf::{NamedNode, Quad, Term, Triple};
 use uuid::Uuid;
@@ -225,12 +225,7 @@ fn mint(
     occurrence: &str,
     control: &dyn ControlCheck,
 ) -> Result<NamedNode> {
-    IdentityNamespace::new(dataset, agent.clone())?.record_id(
-        kind,
-        &RecordKey::new(scope)?,
-        &RecordKey::new(occurrence)?,
-        control,
-    )
+    IdentityNamespace::new(dataset, agent.clone())?.record_id_str(kind, scope, occurrence, control)
 }
 
 /// The decision `d` of the operation `operation` by `principal` under the policy

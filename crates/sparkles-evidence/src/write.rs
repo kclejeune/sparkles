@@ -46,12 +46,15 @@ use super::canonical::FrameHash;
 use super::prepare::PreparedInput;
 use super::settings::SettingsRef;
 use super::{
-    BlankAnchor, ClaimKind, Confidence, EvidenceRefTarget, EvidenceRelation, GraphIdentity,
-    IdentityNamespace, MethodRef, Polarity, RecordKey, RecordKind, RecordRef, RenditionContent,
-    Settings, Sha256Digest, SourceContent,
+    BlankAnchor, ClaimKind, Confidence, EvidenceRelation, GraphIdentity, IdentityNamespace,
+    MethodRef, Polarity, RecordKind, Settings, Sha256Digest,
     model::{BoundaryInput, ValidityInput},
 };
-use crate::{ControlCheck, DefaultPrimitives, Error, Primitives, Result};
+use crate::{
+    AsEvidenceRefTarget, AsRecordRef, AsRenditionContent, AsSourceContent, ControlCheck,
+    DefaultPrimitives, Error, EvidenceRefTargetView, Primitives, RecordRefView,
+    RenditionContentView, Result, SourceContentView,
+};
 use base64::Engine as _;
 use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
 use sha1::{Digest as _, Sha1};
@@ -211,7 +214,7 @@ impl<P: Primitives> PlannedRecord<P> {
     pub fn matches_recorded_digest(
         &self,
         recorded: P::Digest,
-        control: &P::Control,
+        control: P::Control<'_>,
     ) -> std::result::Result<bool, P::Error> {
         if recorded == self.digest {
             return Ok(true);
@@ -316,10 +319,6 @@ pub fn no_blank(field: &str, term: &Term) -> Result<()> {
     Ok(())
 }
 
-fn key(value: impl Into<String>) -> Result<RecordKey> {
-    RecordKey::new(value)
-}
-
 struct Builder<'i, 'c> {
     ns: IdentityNamespace,
     control: &'c dyn ControlCheck,
@@ -328,18 +327,17 @@ struct Builder<'i, 'c> {
 
 impl Builder<'_, '_> {
     fn mint(&self, kind: RecordKind, scope: &str, occurrence: &str) -> Result<NamedNode> {
-        self.ns
-            .record_id(kind, &key(scope)?, &key(occurrence)?, self.control)
+        self.ns.record_id_str(kind, scope, occurrence, self.control)
     }
 
-    fn resolve<P: Primitives>(&self, reference: &RecordRef<P>) -> Result<NamedNode> {
-        match reference {
-            RecordRef::Existing(iri) => Ok(iri.clone()),
-            RecordRef::Local(k) => self
+    fn resolve<R: AsRecordRef>(&self, reference: &R) -> Result<NamedNode> {
+        match reference.view() {
+            RecordRefView::Existing(iri) => Ok(iri.clone()),
+            RecordRefView::Local(k) => self
                 .local
-                .get(k.as_ref())
+                .get(k)
                 .cloned()
-                .ok_or_else(|| Error::invalid(format!("unknown batch record {}", k.as_ref()))),
+                .ok_or_else(|| Error::invalid(format!("unknown batch record {k}"))),
         }
     }
 }
@@ -803,7 +801,7 @@ pub fn plan_with<'i, P: Primitives>(
         if let Some(predecessor) = &source.was_revision_of {
             r.add(prov("wasRevisionOf"), b.resolve(predecessor)?);
         }
-        if let SourceContent::Retained { bytes, .. } = &source.content {
+        if let SourceContentView::Retained { bytes, .. } = source.content.view() {
             r.add(ev("retainedBytes"), base64_literal(bytes));
         }
         for locator in &source.metadata.locators {
@@ -850,12 +848,12 @@ pub fn plan_with<'i, P: Primitives>(
         if let Some(l) = &rendition.language {
             r.add(ev("language"), string(l));
         }
-        match &rendition.content {
-            RenditionContent::NormalizedText(text) => r.add(ev("normalizedText"), string(text)),
-            RenditionContent::RetainedBytes(bytes) => {
+        match rendition.content.view() {
+            RenditionContentView::NormalizedText(text) => r.add(ev("normalizedText"), string(text)),
+            RenditionContentView::RetainedBytes(bytes) => {
                 r.add(ev("retainedBytes"), base64_literal(bytes))
             }
-            RenditionContent::MetadataOnly(_) => {}
+            RenditionContentView::MetadataOnly(_) => {}
         }
         b.local.insert(rendition.key.as_ref(), iri);
         push(
@@ -899,8 +897,9 @@ pub fn plan_with<'i, P: Primitives>(
     let mut held = Vec::new();
     for reference in &input.references {
         control.check()?;
-        let (scope, mut r_fields): (String, Vec<(NamedNode, Term)>) = match &reference.target {
-            EvidenceRefTarget::StoredFact(fact) => {
+        let (scope, mut r_fields): (String, Vec<(NamedNode, Term)>) = match reference.target.view()
+        {
+            EvidenceRefTargetView::StoredFact(fact) => {
                 held.push(DatasetHeldCommit {
                     dataset: fact.dataset,
                     commit: HeldCommit {
@@ -941,7 +940,7 @@ pub fn plan_with<'i, P: Primitives>(
                     fields,
                 )
             }
-            EvidenceRefTarget::Passage {
+            EvidenceRefTargetView::Passage {
                 revision,
                 rendition,
                 passage,
@@ -956,7 +955,7 @@ pub fn plan_with<'i, P: Primitives>(
                     ],
                 )
             }
-            EvidenceRefTarget::Structured {
+            EvidenceRefTargetView::Structured {
                 revision,
                 pointer,
                 method,
@@ -1452,13 +1451,13 @@ pub struct RecordedOperationDetails<P: Primitives = DefaultPrimitives> {
 
 /// A record identity found in a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExistingRecord<P: Primitives = DefaultPrimitives> {
+pub enum ExistingRecord {
     Absent,
     /// The identity has content in `graph`, and nowhere else among the graphs looked at.
     Present {
         graph: NamedNode,
         /// Its `ev:recordDigest`, when it has exactly one.
-        digest: Option<P::Digest>,
+        digest: Option<Sha256Digest>,
         /// Whether its receipt carries the graph's current protection nonce.
         authenticated: bool,
     },

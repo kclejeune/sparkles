@@ -36,10 +36,14 @@ pub struct CorePrimitives;
 
 impl sparkles_evidence::Primitives for CorePrimitives {
     type Error = Error;
-    type Control = Control;
+    type Control<'a> = &'a Control;
     type Version = RecordVersion;
     type Digest = Sha256Digest;
     type Key = RecordKey;
+    type RecordRef = RecordRef;
+    type SourceContent = SourceContent;
+    type RenditionContent = RenditionContent;
+    type EvidenceRefTarget = EvidenceRefTarget;
 }
 
 /// Version of the managed record encoding, independent of RDF resource revisions.
@@ -335,17 +339,131 @@ impl CanonicalSettings {
     }
 }
 
+/// A batch-local alias or an existing record that still needs typed resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordRef {
+    Local(RecordKey),
+    Existing(NamedNode),
+}
+
+impl sparkles_evidence::AsRecordRef for RecordRef {
+    #[inline]
+    fn view(&self) -> sparkles_evidence::RecordRefView<'_> {
+        match self {
+            RecordRef::Local(key) => sparkles_evidence::RecordRefView::Local(key.as_str()),
+            RecordRef::Existing(iri) => sparkles_evidence::RecordRefView::Existing(iri),
+        }
+    }
+}
+
+/// Exact retained bytes or explicit metadata-only availability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceContent {
+    Retained {
+        bytes: Vec<u8>,
+        expected_digest: Option<Sha256Digest>,
+    },
+    MetadataOnly {
+        digest: Sha256Digest,
+    },
+}
+
+impl sparkles_evidence::AsSourceContent<Sha256Digest> for SourceContent {
+    #[inline]
+    fn view(&self) -> sparkles_evidence::SourceContentView<'_, Sha256Digest> {
+        match self {
+            SourceContent::Retained {
+                bytes,
+                expected_digest,
+            } => sparkles_evidence::SourceContentView::Retained {
+                bytes,
+                expected_digest: *expected_digest,
+            },
+            SourceContent::MetadataOnly { digest } => {
+                sparkles_evidence::SourceContentView::MetadataOnly { digest: *digest }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenditionContent {
+    NormalizedText(String),
+    RetainedBytes(Vec<u8>),
+    MetadataOnly(Sha256Digest),
+}
+
+impl sparkles_evidence::AsRenditionContent<Sha256Digest> for RenditionContent {
+    #[inline]
+    fn view(&self) -> sparkles_evidence::RenditionContentView<'_, Sha256Digest> {
+        match self {
+            RenditionContent::NormalizedText(text) => {
+                sparkles_evidence::RenditionContentView::NormalizedText(text)
+            }
+            RenditionContent::RetainedBytes(bytes) => {
+                sparkles_evidence::RenditionContentView::RetainedBytes(bytes)
+            }
+            RenditionContent::MetadataOnly(digest) => {
+                sparkles_evidence::RenditionContentView::MetadataOnly(*digest)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EvidenceRefTarget {
+    StoredFact(StoredFactRef),
+    Passage {
+        revision: RecordRef,
+        rendition: RecordRef,
+        passage: RecordRef,
+    },
+    Structured {
+        revision: RecordRef,
+        pointer: String,
+        method: MethodRef,
+        value_digest: Sha256Digest,
+    },
+}
+
+impl sparkles_evidence::AsEvidenceRefTarget<CorePrimitives> for EvidenceRefTarget {
+    #[inline]
+    fn view(&self) -> sparkles_evidence::EvidenceRefTargetView<'_, CorePrimitives> {
+        match self {
+            EvidenceRefTarget::StoredFact(fact) => {
+                sparkles_evidence::EvidenceRefTargetView::StoredFact(fact)
+            }
+            EvidenceRefTarget::Passage {
+                revision,
+                rendition,
+                passage,
+            } => sparkles_evidence::EvidenceRefTargetView::Passage {
+                revision,
+                rendition,
+                passage,
+            },
+            EvidenceRefTarget::Structured {
+                revision,
+                pointer,
+                method,
+                value_digest,
+            } => sparkles_evidence::EvidenceRefTargetView::Structured {
+                revision,
+                pointer,
+                method,
+                value_digest: *value_digest,
+            },
+        }
+    }
+}
+
 pub type MethodRef = sparkles_evidence::MethodRef<CorePrimitives>;
 pub type Confidence = sparkles_evidence::Confidence<CorePrimitives>;
 pub type ConfidenceFacets = sparkles_evidence::ConfidenceFacets<CorePrimitives>;
-pub type RecordRef = sparkles_evidence::RecordRef<CorePrimitives>;
-pub type SourceContent = sparkles_evidence::SourceContent<CorePrimitives>;
 pub type SourceLineage = sparkles_evidence::SourceLineage<CorePrimitives>;
 pub type SourceRevisionInput = sparkles_evidence::SourceRevisionInput<CorePrimitives>;
-pub type RenditionContent = sparkles_evidence::RenditionContent<CorePrimitives>;
 pub type RenditionInput = sparkles_evidence::RenditionInput<CorePrimitives>;
 pub type PassageInput = sparkles_evidence::PassageInput<CorePrimitives>;
-pub type EvidenceRefTarget = sparkles_evidence::EvidenceRefTarget<CorePrimitives>;
 pub type EvidenceRefInput = sparkles_evidence::EvidenceRefInput<CorePrimitives>;
 pub type ClaimInput = sparkles_evidence::ClaimInput<CorePrimitives>;
 pub type EvidenceLinkInput = sparkles_evidence::EvidenceLinkInput<CorePrimitives>;

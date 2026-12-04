@@ -166,7 +166,8 @@ let
   ];
 
   # Transitive default-feature + dev-dependency closure of
-  # `cargo test --locked -p sparkles-core -p sparkles --lib` (`checks.sparkles-tests`).
+  # `cargo test --locked -p sparkles-io -p sparkles-evidence -p sparkles-core -p sparkles --lib`
+  # (`checks.sparkles-tests`).
   unitTestCrates = [
     "sparkles-alloc"
     "sparkles-budget"
@@ -220,6 +221,8 @@ let
   # root crate from its overlay list fails evaluation immediately.
   cliRoots = [ "sparkles-server" ];
   unitTestRoots = [
+    "sparkles-io"
+    "sparkles-evidence"
     "sparkles-core"
     "sparkles"
   ];

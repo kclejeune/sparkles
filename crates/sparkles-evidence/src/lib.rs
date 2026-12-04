@@ -137,18 +137,82 @@ impl<T: ControlCheck + ?Sized> ControlCheck for &T {
     }
 }
 
+/// Borrowed view of a [`RecordRef`] for generic preparation and planning.
+#[doc(hidden)]
+pub enum RecordRefView<'a> {
+    Local(&'a str),
+    Existing(&'a oxrdf::NamedNode),
+}
+
+/// Borrowed view of a [`SourceContent`] for generic preparation and planning.
+#[doc(hidden)]
+pub enum SourceContentView<'a, D> {
+    Retained {
+        bytes: &'a [u8],
+        expected_digest: Option<D>,
+    },
+    MetadataOnly {
+        digest: D,
+    },
+}
+
+/// Borrowed view of a [`RenditionContent`] for generic preparation and planning.
+#[doc(hidden)]
+pub enum RenditionContentView<'a, D> {
+    NormalizedText(&'a str),
+    RetainedBytes(&'a [u8]),
+    MetadataOnly(D),
+}
+
+/// Borrowed view of an [`EvidenceRefTarget`] for generic preparation and planning.
+#[doc(hidden)]
+pub enum EvidenceRefTargetView<'a, P: Primitives> {
+    StoredFact(&'a StoredFactRef),
+    Passage {
+        revision: &'a P::RecordRef,
+        rendition: &'a P::RecordRef,
+        passage: &'a P::RecordRef,
+    },
+    Structured {
+        revision: &'a P::RecordRef,
+        pointer: &'a str,
+        method: &'a MethodRef<P>,
+        value_digest: P::Digest,
+    },
+}
+
+#[doc(hidden)]
+pub trait AsRecordRef {
+    fn view(&self) -> RecordRefView<'_>;
+}
+
+#[doc(hidden)]
+pub trait AsSourceContent<D> {
+    fn view(&self) -> SourceContentView<'_, D>;
+}
+
+#[doc(hidden)]
+pub trait AsRenditionContent<D> {
+    fn view(&self) -> RenditionContentView<'_, D>;
+}
+
+#[doc(hidden)]
+pub trait AsEvidenceRefTarget<P: Primitives> {
+    fn view(&self) -> EvidenceRefTargetView<'_, P>;
+}
+
 /// Primitive types and error/control bindings for evidence data models.
 ///
 /// Standalone callers use [`DefaultPrimitives`]; embedding crates such as
-/// `sparkles-core` supply their own newtypes, error type, and control type so every
-/// public struct, enum, and method exposes the host crate's concrete types without
-/// copying input payloads.
+/// `sparkles-core` supply their own newtypes, concrete enums, error type, and control
+/// type so every public struct, enum, and method exposes the host crate's concrete
+/// types without copying input payloads.
 #[doc(hidden)]
 pub trait Primitives:
     Clone + Copy + std::fmt::Debug + Default + PartialEq + Eq + std::hash::Hash + Sized
 {
     type Error: From<Error>;
-    type Control: ControlCheck + ?Sized;
+    type Control<'a>: ControlCheck;
     type Version: Copy + Eq + std::fmt::Debug + Into<u32>;
     type Digest: Copy
         + Eq
@@ -158,6 +222,14 @@ pub trait Primitives:
         + AsRef<[u8; 32]>
         + From<[u8; 32]>;
     type Key: Clone + Eq + std::hash::Hash + std::fmt::Debug + AsRef<str>;
+    type RecordRef: Clone + PartialEq + Eq + std::fmt::Debug + AsRecordRef;
+    type SourceContent: Clone + PartialEq + Eq + std::fmt::Debug + AsSourceContent<Self::Digest>;
+    type RenditionContent: Clone
+        + PartialEq
+        + Eq
+        + std::fmt::Debug
+        + AsRenditionContent<Self::Digest>;
+    type EvidenceRefTarget: Clone + PartialEq + Eq + std::fmt::Debug + AsEvidenceRefTarget<Self>;
 }
 
 /// Default [`Primitives`] using this crate's own primitive, error, and control types.
@@ -167,10 +239,14 @@ pub struct DefaultPrimitives;
 
 impl Primitives for DefaultPrimitives {
     type Error = Error;
-    type Control = dyn ControlCheck;
+    type Control<'a> = &'a dyn ControlCheck;
     type Version = RecordVersion;
     type Digest = Sha256Digest;
     type Key = RecordKey;
+    type RecordRef = RecordRef;
+    type SourceContent = SourceContent;
+    type RenditionContent = RenditionContent;
+    type EvidenceRefTarget = EvidenceRefTarget;
 }
 
 #[cfg(test)]

@@ -16,7 +16,22 @@ pub type Plan = sparkles_evidence::write::Plan<super::CorePrimitives>;
 pub type RecordedOperation = sparkles_evidence::write::RecordedOperation<super::CorePrimitives>;
 pub type RecordedOperationDetails =
     sparkles_evidence::write::RecordedOperationDetails<super::CorePrimitives>;
-pub type ExistingRecord = sparkles_evidence::write::ExistingRecord<super::CorePrimitives>;
+
+/// A record identity found in a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExistingRecord {
+    Absent,
+    /// The identity has content in `graph`, and nowhere else among the graphs looked at.
+    Present {
+        graph: NamedNode,
+        /// Its `ev:recordDigest`, when it has exactly one.
+        digest: Option<Sha256Digest>,
+        /// Whether its receipt carries the graph's current protection nonce.
+        authenticated: bool,
+    },
+    /// The identity has content in more than one graph.
+    Many,
+}
 
 #[cfg(test)]
 use super::{ClaimKind, Polarity, RecordKey, RecordRef, SourceContent};

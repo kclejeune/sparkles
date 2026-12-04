@@ -174,3 +174,62 @@ fn evidence_public_api_preserves_core_result_and_control_signatures() {
         Sha256Digest::of_bytes(canonical.bytes(), &Control::none()).unwrap()
     );
 }
+
+#[test]
+fn evidence_enum_variants_are_directly_importable() {
+    use sparkles_core::evidence::EvidenceRefTarget::{Passage, StoredFact, Structured};
+    use sparkles_core::evidence::RecordRef::{Existing, Local};
+    use sparkles_core::evidence::RenditionContent::{
+        MetadataOnly as RenditionMetadataOnly, NormalizedText, RetainedBytes,
+    };
+    use sparkles_core::evidence::SourceContent::{MetadataOnly, Retained};
+    use sparkles_core::evidence::write::ExistingRecord::{Absent, Many, Present};
+    use sparkles_core::evidence::{GraphIdentity, MethodRef, StoredFactRef};
+
+    let digest = Sha256Digest::of_bytes(b"payload", &Control::none()).unwrap();
+    let iri = NamedNode::new_unchecked("urn:example:item");
+    let local = Local(RecordKey::new("k1").unwrap());
+    let existing = Existing(iri.clone());
+    assert_ne!(local, existing);
+
+    let _retained = Retained {
+        bytes: b"payload".to_vec(),
+        expected_digest: Some(digest),
+    };
+    let _meta = MetadataOnly { digest };
+
+    let _norm = NormalizedText("hello".into());
+    let _bytes = RetainedBytes(vec![1, 2, 3]);
+    let _rend_meta = RenditionMetadataOnly(digest);
+
+    let _passage = Passage {
+        revision: local.clone(),
+        rendition: existing.clone(),
+        passage: local.clone(),
+    };
+    let _structured = Structured {
+        revision: local,
+        pointer: "/a".into(),
+        method: MethodRef {
+            method: iri.clone(),
+            version: RecordKey::new("1").unwrap(),
+        },
+        value_digest: digest,
+    };
+    let _stored_fact = StoredFact(StoredFactRef {
+        dataset: Uuid::nil(),
+        branch: Uuid::nil(),
+        commit: 1,
+        graph: GraphIdentity::Default,
+        expected: Triple::new(iri.clone(), iri.clone(), iri.clone()),
+        anchor: None,
+    });
+
+    let _absent = Absent;
+    let _many = Many;
+    let _present = Present {
+        graph: iri,
+        digest: Some(digest),
+        authenticated: true,
+    };
+}

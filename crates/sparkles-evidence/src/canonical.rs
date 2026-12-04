@@ -31,16 +31,39 @@ impl IdentityNamespace {
         occurrence_key: &RecordKey,
         control: &dyn ControlCheck,
     ) -> Result<NamedNode> {
+        self.record_id_validated(
+            kind,
+            revision_key.as_str(),
+            occurrence_key.as_str(),
+            control,
+        )
+    }
+
+    pub(crate) fn record_id_str(
+        &self,
+        kind: RecordKind,
+        revision_key: &str,
+        occurrence_key: &str,
+        control: &dyn ControlCheck,
+    ) -> Result<NamedNode> {
+        RecordKey::validate(revision_key)?;
+        RecordKey::validate(occurrence_key)?;
+        self.record_id_validated(kind, revision_key, occurrence_key, control)
+    }
+
+    fn record_id_validated(
+        &self,
+        kind: RecordKind,
+        revision_key: &str,
+        occurrence_key: &str,
+        control: &dyn ControlCheck,
+    ) -> Result<NamedNode> {
         control.check()?;
         let mut hash = Sha1::new();
         hash.update(self.dataset.as_bytes());
         hash.update(b"sparkles-evidence-id-v1\0");
         hash.update([kind.tag()]);
-        for field in [
-            self.importer.as_str(),
-            revision_key.as_str(),
-            occurrence_key.as_str(),
-        ] {
+        for field in [self.importer.as_str(), revision_key, occurrence_key] {
             control.check()?;
             hash.update((field.len() as u64).to_be_bytes());
             for chunk in field.as_bytes().chunks(64 * 1024) {

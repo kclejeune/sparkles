@@ -114,7 +114,7 @@ let
       pname = "sparkles-tests-deps";
       src = sources.workspaceDummySrc;
       cargoArtifacts = deps3p;
-      buildPhaseCargoCommand = "cargoWithProfile test --locked -p sparkles-core -p sparkles --lib --no-run";
+      buildPhaseCargoCommand = "cargoWithProfile test --locked -p sparkles-io -p sparkles-evidence -p sparkles-core -p sparkles --lib --no-run";
       doCheck = false;
       doInstallCargoArtifacts = true;
     }
@@ -142,7 +142,7 @@ let
     // {
       src = testSrc;
       cargoArtifacts = testsDeps;
-      cargoTestExtraArgs = "-p sparkles-core -p sparkles --lib";
+      cargoTestExtraArgs = "-p sparkles-io -p sparkles-evidence -p sparkles-core -p sparkles --lib";
       doInstallCargoArtifacts = false;
     }
   );

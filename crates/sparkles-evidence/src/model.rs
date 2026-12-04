@@ -1,32 +1,66 @@
-use super::{ClaimKind, Confidence, EvidenceRelation, GraphIdentity, MethodRef, Polarity};
-use crate::{DefaultPrimitives, Primitives};
+use super::{
+    ClaimKind, Confidence, EvidenceRelation, GraphIdentity, MethodRef, Polarity, RecordKey,
+    Sha256Digest,
+};
+use crate::{
+    AsEvidenceRefTarget, AsRecordRef, AsRenditionContent, AsSourceContent, DefaultPrimitives,
+    EvidenceRefTargetView, Primitives, RecordRefView, RenditionContentView, SourceContentView,
+};
 use oxrdf::{Literal, NamedNode, Term, Triple};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// A batch-local alias or an existing record that still needs typed resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RecordRef<P: Primitives = DefaultPrimitives> {
-    Local(P::Key),
+pub enum RecordRef {
+    Local(RecordKey),
     Existing(NamedNode),
+}
+
+impl AsRecordRef for RecordRef {
+    #[inline]
+    fn view(&self) -> RecordRefView<'_> {
+        match self {
+            RecordRef::Local(key) => RecordRefView::Local(key.as_str()),
+            RecordRef::Existing(iri) => RecordRefView::Existing(iri),
+        }
+    }
 }
 
 /// Exact retained bytes or explicit metadata-only availability.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SourceContent<P: Primitives = DefaultPrimitives> {
+pub enum SourceContent {
     Retained {
         bytes: Vec<u8>,
-        expected_digest: Option<P::Digest>,
+        expected_digest: Option<Sha256Digest>,
     },
     MetadataOnly {
-        digest: P::Digest,
+        digest: Sha256Digest,
     },
+}
+
+impl AsSourceContent<Sha256Digest> for SourceContent {
+    #[inline]
+    fn view(&self) -> SourceContentView<'_, Sha256Digest> {
+        match self {
+            SourceContent::Retained {
+                bytes,
+                expected_digest,
+            } => SourceContentView::Retained {
+                bytes,
+                expected_digest: *expected_digest,
+            },
+            SourceContent::MetadataOnly { digest } => {
+                SourceContentView::MetadataOnly { digest: *digest }
+            }
+        }
+    }
 }
 
 /// Declared lineage never claims that missing origins are independent sources.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceLineage<P: Primitives = DefaultPrimitives> {
-    pub upstream_revisions: Vec<RecordRef<P>>,
+    pub upstream_revisions: Vec<P::RecordRef>,
     pub families: Vec<NamedNode>,
 }
 
@@ -61,21 +95,32 @@ pub struct SourceRevisionInput<P: Primitives = DefaultPrimitives> {
     pub source: NamedNode,
     pub source_key: P::Key,
     pub upstream_version: Option<P::Key>,
-    pub content: SourceContent<P>,
+    pub content: P::SourceContent,
     pub metadata: SourceMetadata,
     pub times: SourceTimes,
     pub lineage: SourceLineage<P>,
     /// The predecessor source revision this revision supersedes, written as
     /// `prov:wasRevisionOf`. Framed only when present so that earlier record
     /// and payload digests stay unchanged.
-    pub was_revision_of: Option<RecordRef<P>>,
+    pub was_revision_of: Option<P::RecordRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RenditionContent<P: Primitives = DefaultPrimitives> {
+pub enum RenditionContent {
     NormalizedText(String),
     RetainedBytes(Vec<u8>),
-    MetadataOnly(P::Digest),
+    MetadataOnly(Sha256Digest),
+}
+
+impl AsRenditionContent<Sha256Digest> for RenditionContent {
+    #[inline]
+    fn view(&self) -> RenditionContentView<'_, Sha256Digest> {
+        match self {
+            RenditionContent::NormalizedText(text) => RenditionContentView::NormalizedText(text),
+            RenditionContent::RetainedBytes(bytes) => RenditionContentView::RetainedBytes(bytes),
+            RenditionContent::MetadataOnly(digest) => RenditionContentView::MetadataOnly(*digest),
+        }
+    }
 }
 
 /// A translation is another rendition with its own key and conversion method.
@@ -83,12 +128,12 @@ pub enum RenditionContent<P: Primitives = DefaultPrimitives> {
 pub struct RenditionInput<P: Primitives = DefaultPrimitives> {
     pub version: P::Version,
     pub key: P::Key,
-    pub revision: RecordRef<P>,
+    pub revision: P::RecordRef,
     pub occurrence_key: P::Key,
     pub conversion: MethodRef<P>,
     pub media_type: String,
     pub language: Option<String>,
-    pub content: RenditionContent<P>,
+    pub content: P::RenditionContent,
     pub expected_digest: Option<P::Digest>,
 }
 
@@ -96,8 +141,8 @@ pub struct RenditionInput<P: Primitives = DefaultPrimitives> {
 pub struct PassageInput<P: Primitives = DefaultPrimitives> {
     pub version: P::Version,
     pub key: P::Key,
-    pub revision: RecordRef<P>,
-    pub rendition: RecordRef<P>,
+    pub revision: P::RecordRef,
+    pub rendition: P::RecordRef,
     pub occurrence_key: P::Key,
     /// Half-open Unicode code point offsets, not UTF-8 byte offsets.
     pub start: u64,
@@ -124,19 +169,48 @@ pub struct StoredFactRef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EvidenceRefTarget<P: Primitives = DefaultPrimitives> {
+pub enum EvidenceRefTarget {
     StoredFact(StoredFactRef),
     Passage {
-        revision: RecordRef<P>,
-        rendition: RecordRef<P>,
-        passage: RecordRef<P>,
+        revision: RecordRef,
+        rendition: RecordRef,
+        passage: RecordRef,
     },
     Structured {
-        revision: RecordRef<P>,
+        revision: RecordRef,
         pointer: String,
-        method: MethodRef<P>,
-        value_digest: P::Digest,
+        method: MethodRef,
+        value_digest: Sha256Digest,
     },
+}
+
+impl AsEvidenceRefTarget<DefaultPrimitives> for EvidenceRefTarget {
+    #[inline]
+    fn view(&self) -> EvidenceRefTargetView<'_, DefaultPrimitives> {
+        match self {
+            EvidenceRefTarget::StoredFact(fact) => EvidenceRefTargetView::StoredFact(fact),
+            EvidenceRefTarget::Passage {
+                revision,
+                rendition,
+                passage,
+            } => EvidenceRefTargetView::Passage {
+                revision,
+                rendition,
+                passage,
+            },
+            EvidenceRefTarget::Structured {
+                revision,
+                pointer,
+                method,
+                value_digest,
+            } => EvidenceRefTargetView::Structured {
+                revision,
+                pointer,
+                method,
+                value_digest: *value_digest,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,7 +218,7 @@ pub struct EvidenceRefInput<P: Primitives = DefaultPrimitives> {
     pub version: P::Version,
     pub key: P::Key,
     pub occurrence_key: P::Key,
-    pub target: EvidenceRefTarget<P>,
+    pub target: P::EvidenceRefTarget,
 }
 
 /// Domain scope stays distinct from structural profile and creation metadata.
@@ -173,7 +247,7 @@ pub struct ClaimInput<P: Primitives = DefaultPrimitives> {
     pub version: P::Version,
     pub key: P::Key,
     pub occurrence_key: P::Key,
-    pub revision: RecordRef<P>,
+    pub revision: P::RecordRef,
     pub proposition: Triple,
     pub kind: ClaimKind,
     pub polarity: Polarity,
@@ -270,8 +344,8 @@ pub struct EvidenceLinkInput<P: Primitives = DefaultPrimitives> {
     pub version: P::Version,
     pub key: P::Key,
     pub occurrence_key: P::Key,
-    pub target: RecordRef<P>,
-    pub evidence: RecordRef<P>,
+    pub target: P::RecordRef,
+    pub evidence: P::RecordRef,
     pub relation: EvidenceRelation,
     pub attributed_author: NamedNode,
 }
@@ -282,7 +356,7 @@ pub struct AssessmentInput<P: Primitives = DefaultPrimitives> {
     pub version: P::Version,
     pub key: P::Key,
     pub occurrence_key: P::Key,
-    pub target: RecordRef<P>,
+    pub target: P::RecordRef,
     pub conclusion: Term,
     pub method: MethodRef<P>,
     pub configuration_digest: P::Digest,
@@ -292,7 +366,7 @@ pub struct AssessmentInput<P: Primitives = DefaultPrimitives> {
     pub scope: Scope,
     /// The records the evaluation consumed, written as `prov:used`. A dependent of a
     /// changed record is found through them.
-    pub inputs: Vec<RecordRef<P>>,
+    pub inputs: Vec<P::RecordRef>,
 }
 
 /// The relation an identity proposal proposes between its entities.
