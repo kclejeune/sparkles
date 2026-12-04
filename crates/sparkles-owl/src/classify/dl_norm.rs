@@ -1039,7 +1039,9 @@ fn needs_counting(
             needs_counting(f, pos, rooted, t)?
         }
         C::ObjectMinCardinality(0, ..) => false,
-        C::ObjectMinCardinality(n, _, f) => ((!pos || rooted) && *n >= 2) || sub(f, pos, t)?,
+        C::ObjectMinCardinality(n, _, f) => {
+            ((!pos || rooted) && *n >= 2) || *n > MAX_MIN || sub(f, pos, t)?
+        }
         C::ObjectMaxCardinality(n, _, f) => ((pos || rooted) && *n >= 1) || sub(f, !pos, t)?,
         C::ObjectExactCardinality(0, _, f) => sub(f, !pos, t)?,
         C::ObjectExactCardinality(n, _, f) => *n >= 1 || sub(f, pos, t)? || sub(f, !pos, t)?,
@@ -4122,7 +4124,11 @@ fn normalize_within(
         let scanned = all.bytes_poll(&mut |_| poll_step(&mut dbg_work, stop))?;
         debug_assert_eq!(all.bytes_fast(), scanned);
     }
-    if disjunctive == 0 {
+    let has_compact_min = all
+        .card_premises
+        .iter()
+        .any(|p| p.kind == CardKind::Min && p.n > u64::from(MAX_MIN));
+    if disjunctive == 0 && !has_compact_min {
         return Ok(None);
     }
     // The Nom rule is needed when nominals, inverses and upper bounds meet. A rooted run
@@ -4278,15 +4284,36 @@ fn normalize_within(
         }
     }
     // Pre-intern filler-subset existentials (singletons, pairs, triples, and TBox conjunctions)
-    // for roles carrying compact minima, admitting all interner and list growth through `budget`.
+    // for roles carrying compact minima, admitting all staging maps, interner nodes, and output
+    // list growth through `budget` BEFORE allocation.
     let mut subset_exists: Vec<(Role, Vec<u32>, Ex)> = Vec::new();
     let mut subset_inner_bytes = 0usize;
     let mut subset_bytes = 0usize;
     if let Some(atoms) = card_atoms.as_ref()
         && !all.card_premises.is_empty()
     {
+        use super::dl_card::hash_table_bytes;
+        let max_roles = all
+            .card_premises
+            .len()
+            .saturating_add(all.card_universals.len())
+            .saturating_add(all.card_ranges.len())
+            .saturating_add(role_subs.len());
+        let conj_count = it
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, Node::Conj(..)))
+            .count();
+        let mut staging_bytes = hash_table_bytes(max_roles, size_of::<(Role, Vec<(u32, Ex)>)>())
+            .saturating_add(hash_table_bytes(max_roles, size_of::<Role>()))
+            .saturating_add(conj_count.saturating_mul(size_of::<Ex>()));
+        if budget.is_bounded() {
+            budget.check(it, staging_bytes)?;
+        }
+
         let mut role_atoms: FxHashMap<Role, Vec<(u32, Ex)>> = FxHashMap::default();
         let mut role_has_large_min: FxHashSet<Role> = FxHashSet::default();
+        let mut role_atom_inner_bytes = 0usize;
         for p in &all.card_premises {
             if !rb.simple(p.role) {
                 continue;
@@ -4303,7 +4330,22 @@ fn normalize_within(
                     && *ex != BOTTOM
                     && !entry.iter().any(|&(a, _)| a == aid)
                 {
+                    if budget.is_bounded() && entry.len() == entry.capacity() {
+                        let grow = vec_grow_for(entry, 1).unwrap_or(usize::MAX);
+                        budget.check(
+                            it,
+                            staging_bytes
+                                .saturating_add(role_atom_inner_bytes)
+                                .saturating_add(grow),
+                        )?;
+                    }
+                    let before = entry.capacity();
                     entry.push((aid, *ex));
+                    let added = entry
+                        .capacity()
+                        .saturating_sub(before)
+                        .saturating_mul(size_of::<(u32, Ex)>());
+                    role_atom_inner_bytes = role_atom_inner_bytes.saturating_add(added);
                 }
             }
         }
@@ -4333,7 +4375,22 @@ fn normalize_within(
                     && *ex != BOTTOM
                     && !entry.iter().any(|&(a, _)| a == aid)
                 {
+                    if budget.is_bounded() && entry.len() == entry.capacity() {
+                        let grow = vec_grow_for(entry, 1).unwrap_or(usize::MAX);
+                        budget.check(
+                            it,
+                            staging_bytes
+                                .saturating_add(role_atom_inner_bytes)
+                                .saturating_add(grow),
+                        )?;
+                    }
+                    let before = entry.capacity();
                     entry.push((aid, *ex));
+                    let added = entry
+                        .capacity()
+                        .saturating_sub(before)
+                        .saturating_mul(size_of::<(u32, Ex)>());
+                    role_atom_inner_bytes = role_atom_inner_bytes.saturating_add(added);
                 }
             }
         }
@@ -4350,55 +4407,91 @@ fn normalize_within(
                     && *ex != BOTTOM
                     && !entry.iter().any(|&(a, _)| a == aid)
                 {
+                    if budget.is_bounded() && entry.len() == entry.capacity() {
+                        let grow = vec_grow_for(entry, 1).unwrap_or(usize::MAX);
+                        budget.check(
+                            it,
+                            staging_bytes
+                                .saturating_add(role_atom_inner_bytes)
+                                .saturating_add(grow),
+                        )?;
+                    }
+                    let before = entry.capacity();
                     entry.push((aid, *ex));
+                    let added = entry
+                        .capacity()
+                        .saturating_sub(before)
+                        .saturating_mul(size_of::<(u32, Ex)>());
+                    role_atom_inner_bytes = role_atom_inner_bytes.saturating_add(added);
                 }
             }
         }
-        // Collect existing higher-arity conjunctions from `it.nodes` for TBox-mentioned overlaps.
-        let existing_conjs: Vec<Ex> = (0..it.nodes.len() as Ex)
-            .filter(|&e| matches!(it.nodes[e as usize], Node::Conj(..)))
-            .collect();
+        staging_bytes = staging_bytes.saturating_add(role_atom_inner_bytes);
+        // Admit `sorted_roles` alongside `role_atoms` before consuming `role_atoms`.
+        let sorted_vec_bytes = role_atoms
+            .len()
+            .saturating_mul(size_of::<(Role, Vec<(u32, Ex)>)>());
+        staging_bytes = staging_bytes.saturating_add(sorted_vec_bytes);
+        if budget.is_bounded() {
+            budget.check(it, staging_bytes)?;
+        }
 
-        let mut push_subset =
-            |it: &mut Interner, r: Role, subset: Vec<u32>, exes: &[Ex]| -> Result<(), Halt> {
-                if stop() {
-                    return Err(Halt::Stopped);
-                }
-                // Admit interner node growth for each binary `conj` + final `Exist` + vector growth.
-                let mut acc = exes[0];
-                for &next_ex in &exes[1..] {
-                    if budget.is_bounded() {
-                        let g = it
-                            .node_growth_checked(&Node::Conj(acc.min(next_ex), acc.max(next_ex)))
-                            .unwrap_or(usize::MAX);
-                        budget.check(it, subset_bytes.saturating_add(g))?;
-                    }
-                    acc = it.conj(acc, next_ex);
-                }
+        // Collect existing higher-arity conjunctions from `it.nodes` for TBox-mentioned overlaps.
+        let mut existing_conjs: Vec<Ex> = Vec::with_capacity(conj_count);
+        for (idx, node) in it.nodes.iter().enumerate() {
+            if matches!(node, Node::Conj(..)) {
+                existing_conjs.push(idx as Ex);
+            }
+        }
+
+        let mut push_subset = |it: &mut Interner,
+                               budget: &mut super::horn::PairBudget,
+                               subset_bytes: &mut usize,
+                               r: Role,
+                               subset: Vec<u32>,
+                               exes: &[Ex],
+                               extra_staging: usize|
+         -> Result<(), Halt> {
+            if stop() {
+                return Err(Halt::Stopped);
+            }
+            let base = staging_bytes
+                .saturating_add(extra_staging)
+                .saturating_add(*subset_bytes);
+            // Admit interner node growth for each binary `conj` + final `Exist` + vector growth.
+            let mut acc = exes[0];
+            for &next_ex in &exes[1..] {
                 if budget.is_bounded() {
-                    let node_g = it
-                        .node_growth_checked(&Node::Exist(r, acc))
+                    let g = it
+                        .node_growth_checked(&Node::Conj(acc.min(next_ex), acc.max(next_ex)))
                         .unwrap_or(usize::MAX);
-                    let vec_g = vec_grow_for(&subset_exists, 1).unwrap_or(usize::MAX);
-                    let inner_g = subset.capacity().saturating_mul(size_of::<u32>());
-                    budget.check(
-                        it,
-                        subset_bytes
-                            .saturating_add(node_g)
-                            .saturating_add(vec_g)
-                            .saturating_add(inner_g),
-                    )?;
+                    budget.check(it, base.saturating_add(g))?;
                 }
-                let exist = it.node(Node::Exist(r, acc));
+                acc = it.conj(acc, next_ex);
+            }
+            if budget.is_bounded() {
+                let node_g = it
+                    .node_growth_checked(&Node::Exist(r, acc))
+                    .unwrap_or(usize::MAX);
+                let vec_g = vec_grow_for(&subset_exists, 1).unwrap_or(usize::MAX);
                 let inner_g = subset.capacity().saturating_mul(size_of::<u32>());
-                subset_exists.push((r, subset, exist));
-                subset_inner_bytes = subset_inner_bytes.saturating_add(inner_g);
-                subset_bytes = subset_exists
-                    .capacity()
-                    .saturating_mul(size_of::<(Role, Vec<u32>, Ex)>())
-                    .saturating_add(subset_inner_bytes);
-                Ok(())
-            };
+                budget.check(
+                    it,
+                    base.saturating_add(node_g)
+                        .saturating_add(vec_g)
+                        .saturating_add(inner_g),
+                )?;
+            }
+            let exist = it.node(Node::Exist(r, acc));
+            let inner_g = subset.capacity().saturating_mul(size_of::<u32>());
+            subset_exists.push((r, subset, exist));
+            subset_inner_bytes = subset_inner_bytes.saturating_add(inner_g);
+            *subset_bytes = subset_exists
+                .capacity()
+                .saturating_mul(size_of::<(Role, Vec<u32>, Ex)>())
+                .saturating_add(subset_inner_bytes);
+            Ok(())
+        };
 
         let mut sorted_roles: Vec<(Role, Vec<(u32, Ex)>)> = role_atoms.into_iter().collect();
         sorted_roles.sort_unstable_by_key(|&(r, _)| r);
@@ -4407,30 +4500,31 @@ fn normalize_within(
                 continue;
             }
             list.sort_unstable_by_key(|&(aid, _)| aid);
-            let mut seen_subsets: FxHashSet<Vec<u32>> = FxHashSet::default();
-            // 1. Singletons (up to 16 atoms).
+            // 1. Singletons (up to 16 atoms; already unique because `list` is sorted and deduped).
             if list.len() <= 16 {
                 for &(a1, ex1) in &list {
-                    let sub = vec![a1];
-                    if seen_subsets.insert(sub.clone()) {
-                        push_subset(it, r, sub, &[ex1])?;
-                    }
+                    push_subset(it, &mut budget, &mut subset_bytes, r, vec![a1], &[ex1], 0)?;
                 }
             }
-            // 2. Pairs (up to 12 atoms).
+            // 2. Pairs (up to 12 atoms; `i < j` guarantees unique sorted pairs).
             if list.len() >= 2 && list.len() <= 12 {
                 for i in 0..list.len() {
                     for j in (i + 1)..list.len() {
                         let (a1, ex1) = list[i];
                         let (a2, ex2) = list[j];
-                        let sub = vec![a1, a2];
-                        if seen_subsets.insert(sub.clone()) {
-                            push_subset(it, r, sub, &[ex1, ex2])?;
-                        }
+                        push_subset(
+                            it,
+                            &mut budget,
+                            &mut subset_bytes,
+                            r,
+                            vec![a1, a2],
+                            &[ex1, ex2],
+                            0,
+                        )?;
                     }
                 }
             }
-            // 3. Triples (up to 8 atoms).
+            // 3. Triples (up to 8 atoms; `i < j < k` guarantees unique sorted triples).
             if list.len() >= 3 && list.len() <= 8 {
                 for i in 0..list.len() {
                     for j in (i + 1)..list.len() {
@@ -4438,17 +4532,58 @@ fn normalize_within(
                             let (a1, ex1) = list[i];
                             let (a2, ex2) = list[j];
                             let (a3, ex3) = list[k];
-                            let sub = vec![a1, a2, a3];
-                            if seen_subsets.insert(sub.clone()) {
-                                push_subset(it, r, sub, &[ex1, ex2, ex3])?;
+                            push_subset(
+                                it,
+                                &mut budget,
+                                &mut subset_bytes,
+                                r,
+                                vec![a1, a2, a3],
+                                &[ex1, ex2, ex3],
+                                0,
+                            )?;
+                        }
+                    }
+                }
+            }
+            // 4. 4-tuples (up to 6 atoms, at most C(6, 4) = 15 subsets; `i < j < k < l` unique).
+            if list.len() >= 4 && list.len() <= 6 {
+                for i in 0..list.len() {
+                    for j in (i + 1)..list.len() {
+                        for k in (j + 1)..list.len() {
+                            for l in (k + 1)..list.len() {
+                                let (a1, ex1) = list[i];
+                                let (a2, ex2) = list[j];
+                                let (a3, ex3) = list[k];
+                                let (a4, ex4) = list[l];
+                                push_subset(
+                                    it,
+                                    &mut budget,
+                                    &mut subset_bytes,
+                                    r,
+                                    vec![a1, a2, a3, a4],
+                                    &[ex1, ex2, ex3, ex4],
+                                    0,
+                                )?;
                             }
                         }
                     }
                 }
             }
-            // 4. Higher-arity conjunctions already present in the TBox over tracked atoms on `r`.
-            if list.len() >= 4 {
+            // 5. Higher-arity conjunctions already present in the TBox over tracked atoms on `r`.
+            let min_extra_arity = if list.len() <= 6 { 5 } else { 4 };
+            if list.len() >= min_extra_arity && !existing_conjs.is_empty() {
+                let mut extra_stage = hash_table_bytes(list.len(), size_of::<(Ex, u32)>());
+                if budget.is_bounded() {
+                    budget.check(
+                        it,
+                        staging_bytes
+                            .saturating_add(subset_bytes)
+                            .saturating_add(extra_stage),
+                    )?;
+                }
                 let ex_map: FxHashMap<Ex, u32> = list.iter().map(|&(a, e)| (e, a)).collect();
+                let mut seen_4plus: FxHashSet<Vec<u32>> = FxHashSet::default();
+                let mut seen_4plus_bytes = 0usize;
                 for &conj_ex in &existing_conjs {
                     let mut leaves = Vec::new();
                     let mut stack = vec![conj_ex];
@@ -4469,13 +4604,46 @@ fn normalize_within(
                             }
                         }
                     }
-                    if all_tracked && leaves.len() >= 4 {
+                    if all_tracked && leaves.len() >= min_extra_arity {
                         leaves.sort_unstable_by_key(|&(aid, _)| aid);
                         leaves.dedup_by_key(|x| x.0);
                         let sub: Vec<u32> = leaves.iter().map(|&(a, _)| a).collect();
                         let exes: Vec<Ex> = leaves.iter().map(|&(_, e)| e).collect();
-                        if sub.len() >= 4 && seen_subsets.insert(sub.clone()) {
-                            push_subset(it, r, sub, &exes)?;
+                        if sub.len() >= min_extra_arity && !seen_4plus.contains(&sub) {
+                            let key_add = sub
+                                .capacity()
+                                .saturating_mul(size_of::<u32>())
+                                .saturating_add(
+                                    hash_table_bytes(
+                                        seen_4plus.len().saturating_add(1),
+                                        size_of::<Vec<u32>>(),
+                                    )
+                                    .saturating_sub(
+                                        hash_table_bytes(seen_4plus.len(), size_of::<Vec<u32>>()),
+                                    ),
+                                );
+                            if budget.is_bounded() {
+                                budget.check(
+                                    it,
+                                    staging_bytes
+                                        .saturating_add(subset_bytes)
+                                        .saturating_add(extra_stage)
+                                        .saturating_add(seen_4plus_bytes)
+                                        .saturating_add(key_add),
+                                )?;
+                            }
+                            seen_4plus.insert(sub.clone());
+                            seen_4plus_bytes = seen_4plus_bytes.saturating_add(key_add);
+                            extra_stage = extra_stage.saturating_add(key_add);
+                            push_subset(
+                                it,
+                                &mut budget,
+                                &mut subset_bytes,
+                                r,
+                                sub,
+                                &exes,
+                                extra_stage,
+                            )?;
                         }
                     }
                 }
@@ -4645,6 +4813,53 @@ fn normalize_within(
         dl.root = Some(it.fresh_class());
     }
     Ok(Some((taken, dl)))
+}
+
+/// Whether `k` contains a compact object minimum/exact cardinality (`n > MAX_MIN`) that
+/// Horn unfolding (`MAX_AT_LEAST = 64`) cannot unfold and that Tier D algebraic cardinality handles.
+pub(super) fn has_compact_min_card(k: &AxiomKind) -> bool {
+    let mut stack: Vec<&ClassExpression> = Vec::new();
+    match k {
+        AxiomKind::SubClassOf(a, b) => {
+            stack.push(a);
+            stack.push(b);
+        }
+        AxiomKind::EquivalentClasses(cs) => stack.extend(cs.iter()),
+        AxiomKind::DisjointClasses(cs) | AxiomKind::DisjointUnion(_, cs) => stack.extend(cs.iter()),
+        AxiomKind::ObjectPropertyDomain(_, c)
+        | AxiomKind::ObjectPropertyRange(_, c)
+        | AxiomKind::DataPropertyDomain(_, c)
+        | AxiomKind::ClassAssertion(c, _)
+        | AxiomKind::HasKey(c, _, _) => stack.push(c),
+        _ => return false,
+    }
+    let mut steps = 0usize;
+    while let Some(c) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            return false;
+        }
+        match c {
+            ClassExpression::ObjectMinCardinality(n, _, f)
+            | ClassExpression::ObjectExactCardinality(n, _, f) => {
+                if *n > MAX_MIN {
+                    return true;
+                }
+                if let Some(f) = f {
+                    stack.push(f);
+                }
+            }
+            ClassExpression::ObjectIntersectionOf(cs) | ClassExpression::ObjectUnionOf(cs) => {
+                stack.extend(cs.iter());
+            }
+            ClassExpression::ObjectComplementOf(f)
+            | ClassExpression::ObjectSomeValuesFrom(_, f)
+            | ClassExpression::ObjectAllValuesFrom(_, f) => stack.push(f),
+            ClassExpression::ObjectMaxCardinality(_, _, Some(f)) => stack.push(f),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether a conjunction contains an exact cardinality or a minimum cardinality `>= 2`

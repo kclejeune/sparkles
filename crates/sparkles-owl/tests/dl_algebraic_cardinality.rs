@@ -1082,3 +1082,246 @@ fn incremental_background_edits_match_fresh_under_memory_limit() {
         );
     }
 }
+
+#[test]
+fn r2_p1_1_intrinsic_nominal_and_disjoint_superrole_upper_bounds() {
+    // 1. Unit compact minimum over a singleton nominal with NO explicit `<= m` axiom.
+    let unit_nom = "
+        SubClassOf(:A ObjectMinCardinality(100 :r ObjectOneOf(:o)))
+        ClassAssertion(:A :a)
+    ";
+    let (k1, r1) = classify_strict(unit_nom);
+    let o1 = r1.expect("unit nominal intrinsic upper bound must succeed in strict mode");
+    assert!(o1.complete, "excluded={:?}", k1.excluded());
+    assert_eq!(o1.consistency, Consistency::Inconsistent);
+
+    // 2. Conditional compact minima over singleton nominals with NO explicit `<= m` axiom.
+    let cond_nom = "
+        SubClassOf(:A ObjectUnionOf(
+            ObjectMinCardinality(100 :r ObjectOneOf(:o))
+            ObjectMinCardinality(100 :r ObjectOneOf(:p))
+        ))
+        ClassAssertion(:A :a)
+    ";
+    let (k2, r2) = classify_strict(cond_nom);
+    let o2 = r2.expect("conditional nominal intrinsic upper bound must succeed in strict mode");
+    assert!(o2.complete, "excluded={:?}", k2.excluded());
+    assert_eq!(o2.consistency, Consistency::Inconsistent);
+
+    // 3. Conditional nominal + unsatisfiable alternative => inconsistent.
+    let cond_nom_unsat_alt = "
+        DisjointClasses(:A :Goal)
+        SubClassOf(:A ObjectUnionOf(
+            ObjectMinCardinality(100 :r ObjectOneOf(:o))
+            :Goal
+        ))
+        ClassAssertion(:A :a)
+    ";
+    let (k3, r3) = classify_strict(cond_nom_unsat_alt);
+    let o3 = r3.expect("conditional nominal + disjoint alternative must succeed");
+    assert!(o3.complete, "excluded={:?}", k3.excluded());
+    assert_eq!(o3.consistency, Consistency::Inconsistent);
+
+    // 4. Surviving satisfiable alternative stays consistent and entails `A ⊑ Goal`.
+    let cond_nom_survives = "
+        SubClassOf(:A ObjectUnionOf(
+            ObjectMinCardinality(100 :r ObjectOneOf(:o))
+            :Goal
+        ))
+        ClassAssertion(:A :a)
+    ";
+    let (k4, r4) = classify_strict(cond_nom_survives);
+    let o4 = r4.expect("conditional nominal with surviving alternative must succeed");
+    assert!(o4.complete, "excluded={:?}", k4.excluded());
+    assert_eq!(o4.consistency, Consistency::Consistent);
+    assert!(!o4.taxonomy.is_subclass(&c("A"), &Class::nothing()));
+    assert!(o4.taxonomy.is_subclass(&c("A"), &c("Goal")));
+
+    // 5. Standalone disjoint superroles with NO explicit `<= m` axiom.
+    let standalone_disjoint = "
+        SubObjectPropertyOf(:r :p)
+        SubObjectPropertyOf(:r :q)
+        DisjointObjectProperties(:p :q)
+        SubClassOf(:A ObjectMinCardinality(100 :r :B))
+    ";
+    let (k5, r5) = classify_strict(standalone_disjoint);
+    let o5 = r5.expect("standalone disjoint superroles must succeed in strict mode");
+    assert!(o5.complete, "excluded={:?}", k5.excluded());
+    assert!(o5.taxonomy.is_subclass(&c("A"), &Class::nothing()));
+}
+
+#[test]
+fn r2_p1_2_disjunctive_overlap_obligations_and_conditional_triple() {
+    // 1. Conditionally covered positive overlaps: every witness of `>=100 r.(C ⊔ D)` overlaps
+    //    `>=100 r.B` under `<=100 r.Thing`, forcing `(∃r.(B ⊓ C)) ⊔ (∃r.(B ⊓ D))`, both of which
+    //    clash with range `H ⊑ ∀s.¬P`.
+    let disj_overlap = "
+        SubClassOf(ObjectIntersectionOf(:B :C) ObjectSomeValuesFrom(:s :P))
+        SubClassOf(ObjectIntersectionOf(:B :D) ObjectSomeValuesFrom(:s :P))
+        ObjectPropertyRange(:r :H)
+        SubClassOf(:H ObjectAllValuesFrom(:s ObjectComplementOf(:P)))
+        SubClassOf(:A ObjectMinCardinality(100 :r :B))
+        SubClassOf(:A ObjectMinCardinality(100 :r ObjectUnionOf(:C :D)))
+        SubClassOf(:A ObjectMaxCardinality(100 :r owl:Thing))
+    ";
+    let (k1, r1) = classify_strict(disj_overlap);
+    let o1 = r1.expect("disjunctive overlap clash must succeed in strict mode");
+    assert!(o1.complete, "excluded={:?}", k1.excluded());
+    assert!(
+        o1.taxonomy.is_subclass(&c("A"), &Class::nothing()),
+        "forced disjunctive overlap (B ⊓ C) ⊔ (B ⊓ D) must derive A ⊑ ⊥"
+    );
+
+    // 2. Satisfiable control: dropping `B ⊓ D ⊑ ∃s.P` leaves `B ⊓ D` satisfiable in range `H`.
+    let disj_overlap_sat = "
+        SubClassOf(ObjectIntersectionOf(:B :C) ObjectSomeValuesFrom(:s :P))
+        ObjectPropertyRange(:r :H)
+        SubClassOf(:H ObjectAllValuesFrom(:s ObjectComplementOf(:P)))
+        SubClassOf(:A ObjectMinCardinality(100 :r :B))
+        SubClassOf(:A ObjectMinCardinality(100 :r ObjectUnionOf(:C :D)))
+        SubClassOf(:A ObjectMaxCardinality(100 :r owl:Thing))
+    ";
+    let (k2, r2) = classify_strict(disj_overlap_sat);
+    let o2 = r2.expect("satisfiable disjunctive overlap control must succeed");
+    assert!(o2.complete, "excluded={:?}", k2.excluded());
+    assert!(
+        !o2.taxonomy.is_subclass(&c("A"), &Class::nothing()),
+        "satisfiable control must keep A satisfiable"
+    );
+
+    // 3. Conditional triple: `(>=100 r.D) ⊔ (>=100 r.E)` with `E ⊑ D`, `>=100 r.B`, `>=100 r.C`,
+    //    `<=100 r.Thing`, and `B ⊓ C ⊓ D ⊑ ∃s.P` clashing with range `H ⊑ ∀s.¬P`.
+    let cond_triple = "
+        SubClassOf(ObjectIntersectionOf(:B :C :D) ObjectSomeValuesFrom(:s :P))
+        ObjectPropertyRange(:r :H)
+        SubClassOf(:H ObjectAllValuesFrom(:s ObjectComplementOf(:P)))
+        SubClassOf(:E :D)
+        SubClassOf(:A ObjectMinCardinality(100 :r :B))
+        SubClassOf(:A ObjectMinCardinality(100 :r :C))
+        SubClassOf(:A ObjectMaxCardinality(100 :r owl:Thing))
+        SubClassOf(:A ObjectUnionOf(
+            ObjectMinCardinality(100 :r :D)
+            ObjectMinCardinality(100 :r :E)
+        ))
+    ";
+    let (k3, r3) = classify_strict(cond_triple);
+    let o3 = r3.expect("conditional triple overlap clash must succeed in strict mode");
+    assert!(o3.complete, "excluded={:?}", k3.excluded());
+    assert!(
+        o3.taxonomy.is_subclass(&c("A"), &Class::nothing()),
+        "conditional triple must propagate overlap obligation and derive A ⊑ ⊥"
+    );
+}
+
+#[test]
+fn r2_p1_3_distinct_rooted_and_ordinary_successors() {
+    // 1. Rooted possible-alias control: `b` and `c` may be equal, so 100 `B` + 1 `{b=c}` <= 101 is SAT.
+    let rooted_alias_control = "
+        SubObjectPropertyOf(:s :r)
+        ClassAssertion(:A :a)
+        ObjectPropertyAssertion(:s :a :b)
+        ObjectPropertyAssertion(:s :a :c)
+        ClassAssertion(ObjectComplementOf(:B) :b)
+        ClassAssertion(ObjectComplementOf(:B) :c)
+        SubClassOf(:A ObjectMinCardinality(100 :r :B))
+        SubClassOf(:A ObjectMaxCardinality(101 :r owl:Thing))
+    ";
+    let (k1, r1) = classify_strict(rooted_alias_control);
+    let o1 = r1.expect("rooted alias control must succeed in strict mode");
+    assert!(o1.complete, "excluded={:?}", k1.excluded());
+    assert_eq!(o1.consistency, Consistency::Consistent);
+
+    // 2. Rooted asserted-distinct: adding `DifferentIndividuals(:b :c)` forces 100 + 2 = 102 > 101.
+    let rooted_distinct = format!("{rooted_alias_control}\nDifferentIndividuals(:b :c)");
+    let (k2, r2) = classify_strict(&rooted_distinct);
+    let o2 = r2.expect("rooted asserted-distinct clash must succeed in strict mode");
+    assert!(o2.complete, "excluded={:?}", k2.excluded());
+    assert_eq!(o2.consistency, Consistency::Inconsistent);
+
+    // 3. Cross-subrole rooted asserted-distinct: `s1(a, b)` and `s2(a, c)` with `s1, s2 ⊑ r`.
+    let cross_subrole_distinct = "
+        SubObjectPropertyOf(:s1 :r)
+        SubObjectPropertyOf(:s2 :r)
+        ClassAssertion(:A :a)
+        ObjectPropertyAssertion(:s1 :a :b)
+        ObjectPropertyAssertion(:s2 :a :c)
+        DifferentIndividuals(:b :c)
+        ClassAssertion(ObjectComplementOf(:B) :b)
+        ClassAssertion(ObjectComplementOf(:B) :c)
+        SubClassOf(:A ObjectMinCardinality(100 :r :B))
+        SubClassOf(:A ObjectMaxCardinality(101 :r owl:Thing))
+    ";
+    let (k3, r3) = classify_strict(cross_subrole_distinct);
+    let o3 = r3.expect("cross-subrole rooted distinct clash must succeed in strict mode");
+    assert!(o3.complete, "excluded={:?}", k3.excluded());
+    assert_eq!(o3.consistency, Consistency::Inconsistent);
+
+    // 4. Two ordinary existential successors with mutually disjoint untracked fillers `C` and `D`:
+    //    `Disjoint(B, C, D)`, `A ⊑ ∃r.C`, `A ⊑ ∃r.D`, `A ⊑ ≥100 r.B`, `A ⊑ ≤101 r.Thing` => 102 > 101.
+    let ordinary_disjoint_fillers = "
+        DisjointClasses(:B :C :D)
+        SubClassOf(:A ObjectSomeValuesFrom(:r :C))
+        SubClassOf(:A ObjectSomeValuesFrom(:r :D))
+        SubClassOf(:A ObjectMinCardinality(100 :r :B))
+        SubClassOf(:A ObjectMaxCardinality(101 :r owl:Thing))
+    ";
+    let (k4, r4) = classify_strict(ordinary_disjoint_fillers);
+    let o4 = r4.expect("ordinary disjoint successors clash must succeed in strict mode");
+    assert!(o4.complete, "excluded={:?}", k4.excluded());
+    assert!(
+        o4.taxonomy.is_subclass(&c("A"), &Class::nothing()),
+        "two disjoint ordinary existentials plus >=100 r.B must violate <=101 r.Thing"
+    );
+}
+
+#[test]
+fn r2_p2_cumulative_solver_work_exhausts_dl_work_across_small_solves() {
+    // Construct many small independent algebraic cardinality contexts so each individual solve
+    // is tiny, while cumulative algebraic solver reads bill `WORK_READS` chunks against `dl_work`.
+    let mut body = String::new();
+    for i in 0..48 {
+        body.push_str(&format!(
+            "DisjointClasses(:B{i} :C{i})\n\
+             SubClassOf(:A{i} ObjectMinCardinality(100 :r{i} :B{i}))\n\
+             SubClassOf(:A{i} ObjectMinCardinality(100 :r{i} :C{i}))\n\
+             SubClassOf(:A{i} ObjectMaxCardinality(199 :r{i} owl:Thing))\n"
+        ));
+    }
+    let ax = parse(&body);
+    let mut k_full = Classifier::of(&ax);
+    let full = k_full
+        .classify(&Limits {
+            threads: 1,
+            ..Limits::default()
+        })
+        .expect("full classification succeeds");
+    assert!(full.complete);
+    for i in 0..48 {
+        assert!(
+            full.taxonomy
+                .is_subclass(&c(&format!("A{i}")), &Class::nothing())
+        );
+    }
+    assert!(
+        full.stats.dl_work >= 48,
+        "cumulative small algebraic solves must bill dl_work, got {}",
+        full.stats.dl_work
+    );
+
+    // Setting `dl_work` strictly below the full cumulative work must trip the work budget.
+    let tight_work = (full.stats.dl_work / 3).max(1);
+    let mut k_tight = Classifier::of(&ax);
+    let tight = k_tight
+        .classify(&Limits {
+            threads: 1,
+            dl_work: Some(tight_work),
+            ..Limits::default()
+        })
+        .expect("non-strict classification falls back on tight dl_work");
+    assert!(
+        tight.stats.dl_over_budget || tight.stats.dl_counting_over || !tight.complete,
+        "tight dl_work={tight_work} (full={}) must exhaust cumulative work budget; stats={:?}",
+        full.stats.dl_work,
+        tight.stats
+    );
+}

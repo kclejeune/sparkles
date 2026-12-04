@@ -529,6 +529,46 @@ impl Rat {
         self.num.heap_bytes().saturating_add(self.den.heap_bytes())
     }
 
+    #[inline]
+    fn exact_limbs(x: &ExactInt) -> usize {
+        match x {
+            ExactInt::Small(_) => 2,
+            ExactInt::Big { limbs, .. } => limbs.len().max(2),
+        }
+    }
+
+    /// Conservative upper bound on transient heap bytes simultaneously live during a binary
+    /// rational operation (`+`, `-`, `*`, `/`, `cmp`, `frac_distance`, `floor`/`ceil`).
+    fn binop_scratch(&self, other: &Self) -> usize {
+        let na = Self::exact_limbs(&self.num);
+        let da = Self::exact_limbs(&self.den);
+        let nb = Self::exact_limbs(&other.num);
+        let db = Self::exact_limbs(&other.den);
+        let l = (na.saturating_add(db))
+            .max(nb.saturating_add(da))
+            .max(na.saturating_add(nb))
+            .max(da.saturating_add(db))
+            .saturating_add(2);
+        l.saturating_mul(12).saturating_mul(size_of::<u64>())
+    }
+
+    /// Conservative upper bound on transient heap bytes simultaneously live during
+    /// `self - (factor * prow)`.
+    fn mul_sub_scratch(&self, factor: &Self, prow: &Self) -> usize {
+        let mul_limbs = Self::exact_limbs(&factor.num)
+            .saturating_add(Self::exact_limbs(&prow.num))
+            .max(Self::exact_limbs(&factor.den).saturating_add(Self::exact_limbs(&prow.den)))
+            .saturating_add(2);
+        let mul_result_bytes = mul_limbs.saturating_mul(2).saturating_mul(size_of::<u64>());
+        let s1 = factor.binop_scratch(prow);
+        let lc = Self::exact_limbs(&self.num)
+            .max(Self::exact_limbs(&self.den))
+            .saturating_add(mul_limbs)
+            .saturating_add(2);
+        let s2 = lc.saturating_mul(12).saturating_mul(size_of::<u64>());
+        mul_result_bytes.saturating_add(s1.max(s2))
+    }
+
     /// Exact floor as `ExactInt` (for non-negative values, fits in `u128` when bounded).
     fn floor_int(&self) -> ExactInt {
         if self.is_int() {
@@ -1014,18 +1054,38 @@ impl SimplexTableau {
         let mut limb_bytes = 0usize;
 
         for (i, c) in active.iter().enumerate() {
-            for &(v, coeff) in &c.terms {
-                debug_assert!(v < nvars);
-                rows[i][v] = Rat::from_i128(i128::from(coeff));
-            }
-            let rhs_rat = Rat::from_u128(c.rhs);
-            let rhs_heap = rhs_rat.heap_bytes();
-            if rhs_heap > 0 && !hooks.take(rhs_heap) {
+            if hooks.poll(c.terms.len().max(1)) {
                 drop(rows);
                 drop(basis);
                 drop(active);
                 hooks.release_to(entry_mark);
                 return Err(LpStatus::Stopped);
+            }
+            for &(v, coeff) in &c.terms {
+                debug_assert!(v < nvars);
+                rows[i][v] = Rat::from_i128(i128::from(coeff));
+            }
+            let rhs_pre = if c.rhs > i128::MAX as u128 { 64 } else { 0 };
+            if rhs_pre > 0 && !hooks.take(rhs_pre) {
+                drop(rows);
+                drop(basis);
+                drop(active);
+                hooks.release_to(entry_mark);
+                return Err(LpStatus::Stopped);
+            }
+            let rhs_rat = Rat::from_u128(c.rhs);
+            let rhs_heap = rhs_rat.heap_bytes();
+            if rhs_heap > rhs_pre {
+                if !hooks.take(rhs_heap - rhs_pre) {
+                    drop(rhs_rat);
+                    drop(rows);
+                    drop(basis);
+                    drop(active);
+                    hooks.release_to(entry_mark);
+                    return Err(LpStatus::Stopped);
+                }
+            } else if rhs_pre > rhs_heap {
+                hooks.release(rhs_pre - rhs_heap);
             }
             limb_bytes = limb_bytes.saturating_add(rhs_heap);
             rows[i][total_cols] = rhs_rat;
@@ -1087,11 +1147,28 @@ impl SimplexTableau {
         // Eliminate basic artificial variables from the Phase I objective row.
         for (i, &b) in basis.iter().enumerate() {
             if b >= real_cols {
+                if hooks.poll(width) {
+                    drop(obj);
+                    drop(rows);
+                    drop(basis);
+                    hooks.release_to(entry_mark);
+                    return Err(LpStatus::Stopped);
+                }
                 for (oc, rc) in obj.iter_mut().zip(rows[i].iter()) {
                     if !rc.is_zero() {
+                        let op_scratch = oc.binop_scratch(rc);
+                        if !hooks.take(op_scratch) {
+                            drop(obj);
+                            drop(rows);
+                            drop(basis);
+                            hooks.release_to(entry_mark);
+                            return Err(LpStatus::Stopped);
+                        }
                         let old_h = oc.heap_bytes();
                         let next_val = &*oc - rc;
                         let new_h = next_val.heap_bytes();
+                        *oc = next_val;
+                        hooks.release(op_scratch);
                         if new_h > old_h {
                             let delta = new_h - old_h;
                             if !hooks.take(delta) {
@@ -1107,7 +1184,6 @@ impl SimplexTableau {
                             limb_bytes = limb_bytes.saturating_sub(back);
                             hooks.release(back);
                         }
-                        *oc = next_val;
                     }
                 }
             }
@@ -1282,32 +1358,44 @@ impl SimplexTableau {
         limb_bytes: &mut usize,
         hooks: &mut HookTracker<'_>,
     ) -> bool {
-        let pval = rows[pivot_row][pivot_col].clone();
-        let pval_heap = pval.heap_bytes();
+        let pval_heap = rows[pivot_row][pivot_col].heap_bytes();
         if pval_heap > 0 && !hooks.take(pval_heap) {
             return false;
         }
+        let pval = rows[pivot_row][pivot_col].clone();
         debug_assert!(!pval.is_zero());
         if pval != Rat::ONE {
             for cell in &mut rows[pivot_row] {
                 if !cell.is_zero() {
+                    let op_scratch = cell.binop_scratch(&pval);
+                    if !hooks.take(op_scratch) {
+                        drop(pval);
+                        hooks.release(pval_heap);
+                        return false;
+                    }
                     let old_h = cell.heap_bytes();
                     let next_val = &*cell / &pval;
                     let new_h = next_val.heap_bytes();
                     if new_h > old_h {
                         let delta = new_h - old_h;
                         if !hooks.take(delta) {
+                            drop(next_val);
+                            hooks.release(op_scratch);
                             drop(pval);
                             hooks.release(pval_heap);
                             return false;
                         }
                         *limb_bytes = limb_bytes.saturating_add(delta);
-                    } else if old_h > new_h {
-                        let back = old_h - new_h;
-                        *limb_bytes = limb_bytes.saturating_sub(back);
-                        hooks.release(back);
+                        *cell = next_val;
+                    } else {
+                        *cell = next_val;
+                        if old_h > new_h {
+                            let back = old_h - new_h;
+                            *limb_bytes = limb_bytes.saturating_sub(back);
+                            hooks.release(back);
+                        }
                     }
-                    *cell = next_val;
+                    hooks.release(op_scratch);
                 }
             }
         }
@@ -1336,15 +1424,23 @@ impl SimplexTableau {
             if row[pivot_col].is_zero() {
                 continue;
             }
-            let factor = row[pivot_col].clone();
-            let f_heap = factor.heap_bytes();
+            let f_heap = row[pivot_col].heap_bytes();
             if f_heap > 0 && !hooks.take(f_heap) {
                 drop(prow);
                 hooks.release(prow_bytes);
                 return false;
             }
+            let factor = row[pivot_col].clone();
             for c in 0..width {
                 if !prow[c].is_zero() {
+                    let op_scratch = row[c].mul_sub_scratch(&factor, &prow[c]);
+                    if !hooks.take(op_scratch) {
+                        drop(factor);
+                        hooks.release(f_heap);
+                        drop(prow);
+                        hooks.release(prow_bytes);
+                        return false;
+                    }
                     let old_h = row[c].heap_bytes();
                     let delta = &factor * &prow[c];
                     let next_val = &row[c] - &delta;
@@ -1353,6 +1449,8 @@ impl SimplexTableau {
                     if new_h > old_h {
                         let add = new_h - old_h;
                         if !hooks.take(add) {
+                            drop(next_val);
+                            hooks.release(op_scratch);
                             drop(factor);
                             hooks.release(f_heap);
                             drop(prow);
@@ -1366,6 +1464,7 @@ impl SimplexTableau {
                         hooks.release(back);
                     }
                     row[c] = next_val;
+                    hooks.release(op_scratch);
                 }
             }
             let old_p = row[pivot_col].heap_bytes();
@@ -1380,15 +1479,23 @@ impl SimplexTableau {
         if let Some(obj_row) = obj
             && !obj_row[pivot_col].is_zero()
         {
-            let factor = obj_row[pivot_col].clone();
-            let f_heap = factor.heap_bytes();
+            let f_heap = obj_row[pivot_col].heap_bytes();
             if f_heap > 0 && !hooks.take(f_heap) {
                 drop(prow);
                 hooks.release(prow_bytes);
                 return false;
             }
+            let factor = obj_row[pivot_col].clone();
             for c in 0..width {
                 if !prow[c].is_zero() {
+                    let op_scratch = obj_row[c].mul_sub_scratch(&factor, &prow[c]);
+                    if !hooks.take(op_scratch) {
+                        drop(factor);
+                        hooks.release(f_heap);
+                        drop(prow);
+                        hooks.release(prow_bytes);
+                        return false;
+                    }
                     let old_h = obj_row[c].heap_bytes();
                     let delta = &factor * &prow[c];
                     let next_val = &obj_row[c] - &delta;
@@ -1397,6 +1504,8 @@ impl SimplexTableau {
                     if new_h > old_h {
                         let add = new_h - old_h;
                         if !hooks.take(add) {
+                            drop(next_val);
+                            hooks.release(op_scratch);
                             drop(factor);
                             hooks.release(f_heap);
                             drop(prow);
@@ -1410,6 +1519,7 @@ impl SimplexTableau {
                         hooks.release(back);
                     }
                     obj_row[c] = next_val;
+                    hooks.release(op_scratch);
                 }
             }
             let old_p = obj_row[pivot_col].heap_bytes();
@@ -1450,9 +1560,23 @@ impl SimplexTableau {
             *pivots_left -= 1;
             // Minimum ratio test with Bland's tie-break (smallest basic variable index).
             let mut best: Option<(usize, Rat)> = None;
+            let mut best_heap = 0usize;
             for (i, row) in rows.iter().enumerate() {
                 if !row[enter].is_pos() {
                     continue;
+                }
+                let cmp_extra = best.as_ref().map_or(0, |(_, br)| {
+                    row[ncols]
+                        .binop_scratch(br)
+                        .saturating_add(row[enter].binop_scratch(br))
+                });
+                let op_scratch = row[ncols]
+                    .binop_scratch(&row[enter])
+                    .saturating_add(cmp_extra);
+                if !hooks.take(op_scratch) {
+                    drop(best);
+                    hooks.release(best_heap);
+                    return SimplexLoop::Stopped;
                 }
                 let ratio = &row[ncols] / &row[enter];
                 let replace = match &best {
@@ -1464,11 +1588,37 @@ impl SimplexTableau {
                     },
                 };
                 if replace {
+                    let new_h = ratio.heap_bytes();
+                    if new_h > best_heap {
+                        let add = new_h - best_heap;
+                        if !hooks.take(add) {
+                            drop(ratio);
+                            hooks.release(op_scratch);
+                            drop(best);
+                            hooks.release(best_heap);
+                            return SimplexLoop::Stopped;
+                        }
+                        best_heap = new_h;
+                    } else if best_heap > new_h {
+                        hooks.release(best_heap - new_h);
+                        best_heap = new_h;
+                    }
                     best = Some((i, ratio));
+                } else {
+                    drop(ratio);
                 }
+                hooks.release(op_scratch);
             }
-            let Some((leave, _)) = best else {
-                return SimplexLoop::Unbounded;
+            let leave = match best {
+                Some((leave, r)) => {
+                    drop(r);
+                    hooks.release(best_heap);
+                    leave
+                }
+                None => {
+                    hooks.release(best_heap);
+                    return SimplexLoop::Unbounded;
+                }
             };
             if !Self::pivot(rows, Some(obj), basis, leave, enter, limb_bytes, hooks) {
                 return SimplexLoop::Stopped;
@@ -1538,10 +1688,34 @@ impl SimplexTableau {
         }
         // Eliminate basic variables from the objective row.
         for (i, &b) in basis.iter().enumerate() {
-            let factor = obj[b].clone();
-            if !factor.is_zero() {
+            if !obj[b].is_zero() {
+                if hooks.poll(width) {
+                    drop(obj);
+                    drop(rows);
+                    drop(basis);
+                    hooks.release_to(entry_mark);
+                    return LpStatus::Stopped;
+                }
+                let f_heap = obj[b].heap_bytes();
+                if f_heap > 0 && !hooks.take(f_heap) {
+                    drop(obj);
+                    drop(rows);
+                    drop(basis);
+                    hooks.release_to(entry_mark);
+                    return LpStatus::Stopped;
+                }
+                let factor = obj[b].clone();
                 for (oc, rc) in obj.iter_mut().zip(rows[i].iter()) {
                     if !rc.is_zero() {
+                        let op_scratch = oc.mul_sub_scratch(&factor, rc);
+                        if !hooks.take(op_scratch) {
+                            drop(factor);
+                            drop(obj);
+                            drop(rows);
+                            drop(basis);
+                            hooks.release_to(entry_mark);
+                            return LpStatus::Stopped;
+                        }
                         let old_h = oc.heap_bytes();
                         let delta = &factor * rc;
                         let next_val = &*oc - &delta;
@@ -1550,6 +1724,9 @@ impl SimplexTableau {
                         if new_h > old_h {
                             let add = new_h - old_h;
                             if !hooks.take(add) {
+                                drop(next_val);
+                                hooks.release(op_scratch);
+                                drop(factor);
                                 drop(obj);
                                 drop(rows);
                                 drop(basis);
@@ -1563,6 +1740,7 @@ impl SimplexTableau {
                             hooks.release(back);
                         }
                         *oc = next_val;
+                        hooks.release(op_scratch);
                     }
                 }
                 let old_b = obj[b].heap_bytes();
@@ -1571,6 +1749,8 @@ impl SimplexTableau {
                     limb_bytes = limb_bytes.saturating_sub(old_b);
                     hooks.release(old_b);
                 }
+                drop(factor);
+                hooks.release(f_heap);
             }
         }
 
@@ -1800,8 +1980,19 @@ fn solve_ilp_tracked(
         return IlpStatus::Stopped;
     }
     let entry_mark = hooks.held();
+    let int_sol_bytes = match nvars.checked_mul(size_of::<u128>()) {
+        Some(b) => b,
+        None => return IlpStatus::Stopped,
+    };
     match quick_presolve(nvars, constraints, hooks) {
-        PresolveOutcome::Sat => return IlpStatus::Sat(vec![0; nvars]),
+        PresolveOutcome::Sat => {
+            if int_sol_bytes > 0 && !hooks.take(int_sol_bytes) {
+                return IlpStatus::Stopped;
+            }
+            let out = vec![0; nvars];
+            hooks.release_to(entry_mark);
+            return IlpStatus::Sat(out);
+        }
         PresolveOutcome::Unsat => return IlpStatus::Unsat,
         PresolveOutcome::Stopped => return IlpStatus::Stopped,
         PresolveOutcome::NeedSimplex => {}
@@ -1853,7 +2044,12 @@ fn solve_ilp_tracked(
                 drop(cur);
                 drop(stack);
                 hooks.release_to(entry_mark);
-                return IlpStatus::Sat(vec![0; nvars]);
+                if int_sol_bytes > 0 && !hooks.take(int_sol_bytes) {
+                    return IlpStatus::Stopped;
+                }
+                let out = vec![0; nvars];
+                hooks.release_to(entry_mark);
+                return IlpStatus::Sat(out);
             }
             PresolveOutcome::NeedSimplex => {}
         }
@@ -1896,37 +2092,103 @@ fn solve_ilp_tracked(
 
         // Find the most fractional variable (closest to 0.5).
         let mut best_frac: Option<(usize, Rat)> = None;
+        let mut best_frac_heap = 0usize;
         for (v, val) in sol.iter().enumerate() {
             if !val.is_int() {
-                let d = val.frac_distance();
-                if best_frac.as_ref().is_none_or(|(_, bd)| d > *bd) {
-                    best_frac = Some((v, d));
+                let cmp_extra = best_frac
+                    .as_ref()
+                    .map_or(0, |(_, bd)| val.binop_scratch(bd));
+                let op_scratch = val.binop_scratch(&Rat::ONE).saturating_add(cmp_extra);
+                if !hooks.take(op_scratch) {
+                    drop(best_frac);
+                    drop(sol);
+                    drop(cur);
+                    drop(stack);
+                    hooks.release_to(entry_mark);
+                    return IlpStatus::Stopped;
                 }
+                let d = val.frac_distance();
+                let better = best_frac.as_ref().is_none_or(|(_, bd)| d > *bd);
+                if better {
+                    let new_h = d.heap_bytes();
+                    if new_h > best_frac_heap {
+                        if !hooks.take(new_h - best_frac_heap) {
+                            drop(d);
+                            hooks.release(op_scratch);
+                            drop(best_frac);
+                            drop(sol);
+                            drop(cur);
+                            drop(stack);
+                            hooks.release_to(entry_mark);
+                            return IlpStatus::Stopped;
+                        }
+                        best_frac_heap = new_h;
+                    } else if best_frac_heap > new_h {
+                        hooks.release(best_frac_heap - new_h);
+                        best_frac_heap = new_h;
+                    }
+                    best_frac = Some((v, d));
+                } else {
+                    drop(d);
+                }
+                hooks.release(op_scratch);
             }
         }
 
         let Some((branch_var, _)) = best_frac else {
             // Every variable is a non-negative integer!
+            // Drop `cur` and `stack` first so only `sol` + `int_sol` overlap, then admit
+            // `int_sol` and integer-conversion temporaries before allocating.
+            drop(cur);
+            drop(stack);
+            hooks.release_to(
+                entry_mark.saturating_add(
+                    sol.capacity()
+                        .saturating_mul(size_of::<Rat>())
+                        .saturating_add(sol.iter().map(Rat::heap_bytes).sum::<usize>()),
+                ),
+            );
+            if int_sol_bytes > 0 && !hooks.take(int_sol_bytes) {
+                drop(sol);
+                hooks.release_to(entry_mark);
+                return IlpStatus::Stopped;
+            }
             let mut int_sol = Vec::with_capacity(nvars);
             for val in &sol {
-                let Some(u) = val.floor_u128() else {
+                let op_scratch = val.binop_scratch(&Rat::ONE);
+                if !hooks.take(op_scratch) {
+                    drop(int_sol);
                     drop(sol);
-                    drop(cur);
-                    drop(stack);
+                    hooks.release_to(entry_mark);
+                    return IlpStatus::Stopped;
+                }
+                let u = val.floor_u128();
+                hooks.release(op_scratch);
+                let Some(u) = u else {
+                    drop(int_sol);
+                    drop(sol);
                     hooks.release_to(entry_mark);
                     return IlpStatus::Budget;
                 };
                 int_sol.push(u);
             }
             drop(sol);
-            drop(cur);
-            drop(stack);
             hooks.release_to(entry_mark);
             return IlpStatus::Sat(int_sol);
         };
 
+        let op_scratch = sol[branch_var].binop_scratch(&Rat::ONE);
+        if !hooks.take(op_scratch) {
+            drop(best_frac);
+            drop(sol);
+            drop(cur);
+            drop(stack);
+            hooks.release_to(entry_mark);
+            return IlpStatus::Stopped;
+        }
         let fl = sol[branch_var].floor_u128();
         let ce = sol[branch_var].ceil_u128();
+        hooks.release(op_scratch);
         drop(best_frac);
         drop(sol);
         hooks.release_to(node_mark);
@@ -1939,39 +2201,39 @@ fn solve_ilp_tracked(
         };
 
         // Admit the sibling clone, the two added branch constraints, and any stack growth
-        // BEFORE allocating them.
+        // (including Vec reallocation overlap and MIN_NON_ZERO_CAP = 4) BEFORE allocating them.
         let one_con_bytes = size_of::<LinConstraint>().saturating_add(size_of::<(usize, i64)>());
         let next_len = cur.len().saturating_add(1);
         let right_bytes = cur_bytes.saturating_add(one_con_bytes);
+        let left_old_vec = cur.capacity().saturating_mul(size_of::<LinConstraint>());
         let left_grow_bytes = if cur.len() == cur.capacity() {
-            let next_cap = cur.capacity().saturating_mul(2).max(next_len);
+            let next_cap = cur.capacity().saturating_mul(2).max(4).max(next_len);
             next_cap
                 .saturating_mul(size_of::<LinConstraint>())
                 .saturating_add(size_of::<(usize, i64)>())
         } else {
             one_con_bytes
         };
-        let stack_grow = if stack.len().saturating_add(2) > stack.capacity() {
+        let stack_will_grow = stack.len().saturating_add(2) > stack.capacity();
+        let stack_new_cap_bytes = if stack_will_grow {
             let next_cap = stack
                 .capacity()
                 .saturating_mul(2)
+                .max(4)
                 .max(stack.len().saturating_add(2));
-            next_cap
-                .saturating_mul(size_of::<(Vec<LinConstraint>, usize)>())
-                .saturating_sub(stack_cap_bytes)
+            next_cap.saturating_mul(size_of::<(Vec<LinConstraint>, usize)>())
         } else {
             0
         };
         let branch_need = right_bytes
             .saturating_add(left_grow_bytes)
-            .saturating_add(stack_grow);
+            .saturating_add(stack_new_cap_bytes);
         if !hooks.take(branch_need) {
             drop(cur);
             drop(stack);
             hooks.release_to(entry_mark);
             return IlpStatus::Stopped;
         }
-        stack_cap_bytes = stack_cap_bytes.saturating_add(stack_grow);
 
         let mut right = Vec::with_capacity(next_len);
         right.extend(cur.iter().cloned());
@@ -1980,15 +2242,33 @@ fn solve_ilp_tracked(
             sense: Sense::Ge,
             rhs: ce,
         });
+        let left_did_realloc = cur.len() == cur.capacity();
         let mut left = cur;
         left.push(LinConstraint {
             terms: vec![(branch_var, 1)],
             sense: Sense::Le,
             rhs: fl,
         });
-        let left_bytes = cur_bytes.saturating_add(left_grow_bytes);
+        let left_bytes = if left_did_realloc {
+            hooks.release(left_old_vec);
+            cur_bytes
+                .saturating_sub(left_old_vec)
+                .saturating_add(left_grow_bytes)
+        } else {
+            cur_bytes.saturating_add(left_grow_bytes)
+        };
         stack.push((right, right_bytes));
         stack.push((left, left_bytes));
+        if stack_will_grow {
+            // Old stack buffer is freed after reallocation; keep only the new stack capacity charged.
+            hooks.release(stack_cap_bytes);
+            stack_cap_bytes = stack
+                .capacity()
+                .saturating_mul(size_of::<(Vec<LinConstraint>, usize)>());
+            if stack_new_cap_bytes > stack_cap_bytes {
+                hooks.release(stack_new_cap_bytes - stack_cap_bytes);
+            }
+        }
     }
 
     drop(stack);
@@ -2408,10 +2688,13 @@ pub(crate) enum QcrOutcome {
     /// The active cardinality constraints are unsatisfiable (clash / `⊥`).
     Unsat,
     /// Satisfiable (or partially solved); every index in `entailed` is soundly proved.
+    /// `forced_overlap_disjs` lists sound disjunctions of covered overlap existentials such
+    /// that every feasible integer model requires at least one existential from each group.
     /// When `incomplete` is `Some(reason)`, at least one component or query was not
     /// completely decided due to cancellation/memory (`Stopped`) or a budget limit (`Budget`).
     Sat {
         entailed: Vec<usize>,
+        forced_overlap_disjs: Vec<Vec<Ex>>,
         incomplete: Option<QcrIncomplete>,
     },
 }
@@ -2424,17 +2707,25 @@ pub(crate) struct ForcedSelf {
     pub(crate) filler: FillerExpr,
 }
 
+/// Weighted witness in a pairwise-distinct clique (all items in the same clique cannot alias
+/// to the same domain element).
+pub(crate) type DistinctItem = (Role, FillerExpr, u64);
+
 /// Additional context passed from Tier D saturation into [`solve_qcr_with_hooks`].
 #[derive(Clone, Copy, Default)]
 pub(crate) struct QcrExtra<'a> {
     pub(crate) forced_self: Option<&'a ForcedSelf>,
-    /// When `Some`, lists `(role, sorted_atoms)` subsets that have pre-interned existential
-    /// feedback checks; if an integer solution requires an uncovered multi-atom overlap on a
-    /// role with a compact minimum, the solver verifies whether an alternative solution avoids
-    /// it and reports `QcrIncomplete::Budget` if not.
-    pub(crate) covered_overlaps: Option<&'a [(Role, Vec<u32>)]>,
-    /// Whether to run the uncovered-overlap soundness check (only needed when a compact
-    /// minimum and an upper bound coexist).
+    /// When `Some`, lists `(role, sorted_atoms, exist_ex)` subsets that have pre-interned
+    /// existential feedback checks.
+    pub(crate) covered_overlaps: Option<&'a [(Role, Vec<u32>, Ex)]>,
+    /// Already-active unit `Ex` atoms in the current context (overlaps whose existential is
+    /// already active do not need to be re-emitted).
+    pub(crate) already_active_ex: Option<&'a super::saturate::Subs>,
+    /// Cross-bucket cliques of provably distinct ordinary/rooted witnesses enforced via
+    /// Hall's subset lower bounds (`∑_{v ∈ ⋃_{i ∈ S} V_i} x_v ≥ ∑_{i ∈ S} w_i`).
+    pub(crate) distinct_cliques: &'a [Vec<DistinctItem>],
+    /// Whether to run the overlap soundness & forced-disjunction check (needed when a compact
+    /// minimum coexists with an explicit or intrinsic upper bound).
     pub(crate) verify_overlaps: bool,
 }
 
@@ -2510,11 +2801,13 @@ fn solve_qcr_tracked(
     extra: QcrExtra<'_>,
     hooks: &mut HookTracker<'_>,
 ) -> QcrOutcome {
+    let empty_sat = |incomplete: Option<QcrIncomplete>| QcrOutcome::Sat {
+        entailed: Vec::new(),
+        forced_overlap_disjs: Vec::new(),
+        incomplete,
+    };
     if hooks.poll(1) {
-        return QcrOutcome::Sat {
-            entailed: Vec::new(),
-            incomplete: Some(QcrIncomplete::Stopped),
-        };
+        return empty_sat(Some(QcrIncomplete::Stopped));
     }
     let entry_mark = hooks.held();
     let base_incomplete = if bg.projection_incomplete {
@@ -2523,7 +2816,7 @@ fn solve_qcr_tracked(
         None
     };
 
-    if constraints.is_empty() && extra.forced_self.is_none() {
+    if constraints.is_empty() && extra.forced_self.is_none() && extra.distinct_cliques.is_empty() {
         // Without active constraints, check only trivial queries (e.g., `≥ 0`, `≤ m r.⊥`).
         let mut entailed = Vec::new();
         for (qi, q) in queries.iter().enumerate() {
@@ -2543,19 +2836,19 @@ fn solve_qcr_tracked(
         }
         return QcrOutcome::Sat {
             entailed,
+            forced_overlap_disjs: Vec::new(),
             incomplete: base_incomplete,
         };
     }
 
-    // Collect all roles present in active constraints and forced self-neighbor.
+    // Collect all roles present in active constraints, forced self-neighbor, and distinct cliques.
+    let clique_roles_len: usize = extra.distinct_cliques.iter().map(Vec::len).sum();
     let role_cap = constraints
         .len()
-        .saturating_add(extra.forced_self.map_or(0, |s| s.roles.len()));
+        .saturating_add(extra.forced_self.map_or(0, |s| s.roles.len()))
+        .saturating_add(clique_roles_len);
     if !hooks.take(role_cap.saturating_mul(size_of::<Role>())) {
-        return QcrOutcome::Sat {
-            entailed: Vec::new(),
-            incomplete: Some(QcrIncomplete::Stopped),
-        };
+        return empty_sat(Some(QcrIncomplete::Stopped));
     }
     let mut active_roles: Vec<Role> = Vec::with_capacity(role_cap);
     for c in constraints {
@@ -2564,40 +2857,69 @@ fn solve_qcr_tracked(
     if let Some(fs) = extra.forced_self {
         active_roles.extend(fs.roles.iter().copied());
     }
+    for clq in extra.distinct_cliques {
+        for (r, _, _) in clq {
+            active_roles.push(*r);
+        }
+    }
     active_roles.sort_unstable();
     active_roles.dedup();
 
     // Precompute closed superroles for every active role (and query role).
-    let mut role_supers_cache: FxHashMap<Role, Vec<Role>> = FxHashMap::default();
     let cache_cap = active_roles.len().saturating_add(queries.len());
     if !hooks.take(hash_table_bytes(cache_cap, size_of::<(Role, Vec<Role>)>())) {
         hooks.release_to(entry_mark);
-        return QcrOutcome::Sat {
-            entailed: Vec::new(),
-            incomplete: Some(QcrIncomplete::Stopped),
-        };
+        return empty_sat(Some(QcrIncomplete::Stopped));
     }
+    let mut role_supers_cache: FxHashMap<Role, Vec<Role>> =
+        FxHashMap::with_capacity_and_hasher(cache_cap, Default::default());
     for &r in &active_roles {
-        let sups = closed_role_supers(r, bg);
-        if !hooks.take(sups.capacity().saturating_mul(size_of::<Role>())) {
+        let est = bg
+            .role_supers
+            .get(&r)
+            .map_or(1, |s| s.len().saturating_add(1))
+            .max(4)
+            .saturating_mul(size_of::<Role>());
+        if !hooks.take(est) {
             hooks.release_to(entry_mark);
-            return QcrOutcome::Sat {
-                entailed: Vec::new(),
-                incomplete: Some(QcrIncomplete::Stopped),
-            };
+            return empty_sat(Some(QcrIncomplete::Stopped));
+        }
+        let sups = closed_role_supers(r, bg);
+        let actual = sups.capacity().saturating_mul(size_of::<Role>());
+        if actual > est {
+            if !hooks.take(actual - est) {
+                drop(sups);
+                hooks.release_to(entry_mark);
+                return empty_sat(Some(QcrIncomplete::Stopped));
+            }
+        } else if est > actual {
+            hooks.release(est - actual);
         }
         role_supers_cache.insert(r, sups);
     }
     for q in queries {
         let qr = q.role();
         if let std::collections::hash_map::Entry::Vacant(e) = role_supers_cache.entry(qr) {
-            let sups = closed_role_supers(qr, bg);
-            if !hooks.take(sups.capacity().saturating_mul(size_of::<Role>())) {
+            let est = bg
+                .role_supers
+                .get(&qr)
+                .map_or(1, |s| s.len().saturating_add(1))
+                .max(4)
+                .saturating_mul(size_of::<Role>());
+            if !hooks.take(est) {
                 hooks.release_to(entry_mark);
-                return QcrOutcome::Sat {
-                    entailed: Vec::new(),
-                    incomplete: Some(QcrIncomplete::Stopped),
-                };
+                return empty_sat(Some(QcrIncomplete::Stopped));
+            }
+            let sups = closed_role_supers(qr, bg);
+            let actual = sups.capacity().saturating_mul(size_of::<Role>());
+            if actual > est {
+                if !hooks.take(actual - est) {
+                    drop(sups);
+                    hooks.release_to(entry_mark);
+                    return empty_sat(Some(QcrIncomplete::Stopped));
+                }
+            } else if est > actual {
+                hooks.release(est - actual);
             }
             e.insert(sups);
         }
@@ -2618,13 +2940,38 @@ fn solve_qcr_tracked(
                 return true;
             }
         }
-        supers_disjoint(sa, sb, bg)
+        if supers_disjoint(sa, sb, bg) {
+            return true;
+        }
+        extra
+            .distinct_cliques
+            .iter()
+            .any(|clq| clq.iter().any(|(r, _, _)| *r == a) && clq.iter().any(|(r, _, _)| *r == b))
     };
 
     // Build connected components over active roles linked by subrole, inherited disjointness,
-    // or simultaneous presence in `forced_self`.
-    let mut role_to_comp: FxHashMap<Role, usize> = FxHashMap::default();
-    let mut comp_roles: Vec<Vec<Role>> = Vec::new();
+    // simultaneous presence in `forced_self`, or shared distinctness cliques.
+    let comp_meta_bytes = hash_table_bytes(active_roles.len(), size_of::<(Role, usize)>())
+        .saturating_add(
+            active_roles
+                .len()
+                .max(4)
+                .saturating_mul(size_of::<Vec<Role>>()),
+        )
+        .saturating_add(
+            active_roles
+                .len()
+                .max(4)
+                .saturating_mul(size_of::<Role>())
+                .saturating_mul(2),
+        );
+    if !hooks.take(comp_meta_bytes) {
+        hooks.release_to(entry_mark);
+        return empty_sat(Some(QcrIncomplete::Stopped));
+    }
+    let mut role_to_comp: FxHashMap<Role, usize> =
+        FxHashMap::with_capacity_and_hasher(active_roles.len(), Default::default());
+    let mut comp_roles: Vec<Vec<Role>> = Vec::with_capacity(active_roles.len());
     let self_roles_slice = extra.forced_self.map_or(&[][..], |fs| fs.roles.as_slice());
 
     for &r in &active_roles {
@@ -2633,15 +2980,12 @@ fn solve_qcr_tracked(
         }
         let cid = comp_roles.len();
         let mut stack = vec![r];
-        let mut members = Vec::new();
+        let mut members = Vec::with_capacity(1);
         role_to_comp.insert(r, cid);
         while let Some(u) = stack.pop() {
             if hooks.poll(1) {
                 hooks.release_to(entry_mark);
-                return QcrOutcome::Sat {
-                    entailed: Vec::new(),
-                    incomplete: Some(QcrIncomplete::Stopped),
-                };
+                return empty_sat(Some(QcrIncomplete::Stopped));
             }
             members.push(u);
             let u_in_self = self_roles_slice.contains(&u);
@@ -2658,8 +3002,33 @@ fn solve_qcr_tracked(
         comp_roles.push(members);
     }
 
-    // Group constraints and queries by component.
+    // Group constraints, distinct cliques, and queries by component.
     let ncomp = comp_roles.len();
+    let group_bytes = ncomp
+        .saturating_mul(
+            size_of::<Vec<&CardConstraint>>().saturating_add(size_of::<Vec<(usize, &CardQuery)>>()),
+        )
+        .saturating_add(
+            constraints
+                .len()
+                .max(ncomp.saturating_mul(4))
+                .saturating_mul(size_of::<&CardConstraint>()),
+        )
+        .saturating_add(
+            queries
+                .len()
+                .max(if queries.is_empty() {
+                    0
+                } else {
+                    ncomp.saturating_mul(4)
+                })
+                .saturating_mul(size_of::<(usize, &CardQuery)>()),
+        )
+        .saturating_add(queries.len().saturating_mul(size_of::<usize>()));
+    if !hooks.take(group_bytes) {
+        hooks.release_to(entry_mark);
+        return empty_sat(Some(QcrIncomplete::Stopped));
+    }
     let mut comp_cons: Vec<Vec<&CardConstraint>> = vec![Vec::new(); ncomp];
     for c in constraints {
         let cid = role_to_comp[&c.role];
@@ -2676,18 +3045,13 @@ fn solve_qcr_tracked(
         if let Some(&cid) = role_to_comp.get(&qr) {
             comp_queries[cid].push((qi, q));
         } else {
-            // Query role might be related (superrole, subrole, or disjoint) to a component.
             let mut matching_cids = Vec::new();
             for (cid, members) in comp_roles.iter().enumerate() {
                 if members.iter().any(|&m| related(m, qr)) {
                     matching_cids.push(cid);
                 }
             }
-            if matching_cids.len() == 1 {
-                comp_queries[matching_cids[0]].push((qi, q));
-            } else if matching_cids.len() > 1 {
-                // Attach to first matching component; if multiple active components connect
-                // through `qr`, evaluate this query against their combined constraints below.
+            if !matching_cids.is_empty() {
                 comp_queries[matching_cids[0]].push((qi, q));
             } else {
                 unmatched_queries.push(qi);
@@ -2696,6 +3060,7 @@ fn solve_qcr_tracked(
     }
 
     let mut all_entailed = Vec::new();
+    let mut all_forced_overlaps: Vec<Vec<Ex>> = Vec::new();
     for qi in unmatched_queries {
         match &queries[qi] {
             CardQuery::AtLeast { n: 0, .. } => all_entailed.push(qi),
@@ -2727,6 +3092,8 @@ fn solve_qcr_tracked(
         let comp_extra = QcrExtra {
             forced_self: comp_self,
             covered_overlaps: extra.covered_overlaps,
+            already_active_ex: extra.already_active_ex,
+            distinct_cliques: extra.distinct_cliques,
             verify_overlaps: extra.verify_overlaps,
         };
         match solve_component(
@@ -2744,9 +3111,11 @@ fn solve_qcr_tracked(
             }
             QcrOutcome::Sat {
                 entailed,
+                forced_overlap_disjs,
                 incomplete,
             } => {
                 all_entailed.extend(entailed);
+                all_forced_overlaps.extend(forced_overlap_disjs);
                 overall_incomplete = QcrIncomplete::merge(overall_incomplete, incomplete);
                 if overall_incomplete == Some(QcrIncomplete::Stopped) {
                     break;
@@ -2755,11 +3124,20 @@ fn solve_qcr_tracked(
         }
     }
 
+    drop(comp_queries);
+    drop(comp_cons);
+    drop(comp_roles);
+    drop(role_to_comp);
+    drop(role_supers_cache);
+    drop(active_roles);
     hooks.release_to(entry_mark);
     all_entailed.sort_unstable();
     all_entailed.dedup();
+    all_forced_overlaps.sort_unstable();
+    all_forced_overlaps.dedup();
     QcrOutcome::Sat {
         entailed: all_entailed,
+        forced_overlap_disjs: all_forced_overlaps,
         incomplete: overall_incomplete,
     }
 }
@@ -2786,6 +3164,23 @@ fn build_role_masks(
         return RoleMaskBuild::Budget;
     }
     let nr = roles.len();
+    let role_meta_bytes = hash_table_bytes(nr, size_of::<(Role, usize)>())
+        .saturating_add(nr.saturating_mul(size_of::<Vec<Role>>()))
+        .saturating_add(nr.saturating_mul(size_of::<u64>()))
+        .saturating_add(
+            roles
+                .iter()
+                .map(|r| {
+                    bg.role_supers
+                        .get(r)
+                        .map_or(4, |s| s.len().max(4))
+                        .saturating_mul(size_of::<Role>())
+                })
+                .sum::<usize>(),
+        );
+    if !hooks.take(role_meta_bytes) {
+        return RoleMaskBuild::Stopped;
+    }
     let role_idx: FxHashMap<Role, usize> = roles.iter().enumerate().map(|(i, &r)| (r, i)).collect();
 
     // Closed superroles per local role (including superroles outside `roles` for disjointness).
@@ -2808,6 +3203,16 @@ fn build_role_masks(
     for i in 0..nr {
         for j in i..nr {
             if supers_disjoint(&full_supers[i], &full_supers[j], bg) {
+                if local_rdis.len() == local_rdis.capacity() {
+                    let grow = local_rdis
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(4)
+                        .saturating_mul(size_of::<(usize, usize)>());
+                    if !hooks.take(grow) {
+                        return RoleMaskBuild::Stopped;
+                    }
+                }
                 local_rdis.push((i, j));
             }
         }
@@ -2837,8 +3242,15 @@ fn build_role_masks(
             return RoleMaskBuild::Stopped;
         }
         if rec_roles(m) {
-            if !hooks.take(size_of::<u64>()) {
-                return RoleMaskBuild::Stopped;
+            if role_masks.len() == role_masks.capacity() {
+                let grow = role_masks
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(4)
+                    .saturating_mul(size_of::<u64>());
+                if !hooks.take(grow) {
+                    return RoleMaskBuild::Stopped;
+                }
             }
             role_masks.push(m);
             if role_masks.len() > budget.max_regions {
@@ -2865,10 +3277,12 @@ fn build_role_masks(
 }
 
 /// Collects sorted deduplicated concept atoms appearing in `cons`, `forced_self`,
-/// `comp_ranges`, and optional `queries`.
+/// `distinct_cliques`, `comp_ranges`, and optional `queries`.
 fn collect_local_atoms(
+    roles: &[Role],
     cons: &[&CardConstraint],
     forced_self: Option<&ForcedSelf>,
+    distinct_cliques: &[Vec<DistinctItem>],
     comp_ranges: &[(usize, usize)],
     queries: &[(usize, &CardQuery)],
     bg: &QcrBackground,
@@ -2879,6 +3293,13 @@ fn collect_local_atoms(
     }
     if let Some(fs) = forced_self {
         fs.filler.collect_atoms(&mut atoms);
+    }
+    for clq in distinct_cliques {
+        if clq.iter().all(|(r, _, _)| roles.binary_search(r).is_ok()) {
+            for (_, f, _) in clq {
+                f.collect_atoms(&mut atoms);
+            }
+        }
     }
     for &(_, ridx) in comp_ranges {
         bg.role_ranges[ridx].1.collect_atoms(&mut atoms);
@@ -2928,6 +3349,16 @@ fn solve_component(
     if let Some(fs) = extra.forced_self {
         fs.filler.collect_atoms(&mut core_only_atoms);
     }
+    for clq in extra.distinct_cliques {
+        if clq
+            .iter()
+            .all(|(r, _, _)| core_roles.binary_search(r).is_ok())
+        {
+            for (_, f, _) in clq {
+                f.collect_atoms(&mut core_only_atoms);
+            }
+        }
+    }
     core_only_atoms.sort_unstable();
     core_only_atoms.dedup();
 
@@ -2941,10 +3372,6 @@ fn solve_component(
         .iter()
         .any(|a| core_only_atoms.binary_search(a).is_err());
 
-    // Try solving combined `(all_roles, cons, queries)` directly when it fits cleanly.
-    // If queries add extra roles or atoms and combined hits a structural budget (role/atom/region),
-    // fall back to solving core clash FIRST, then evaluating queries individually so query
-    // clutter can NEVER mask a core clash or blow up unrelated queries!
     if !queries_add_roles && !queries_add_atoms {
         let out = solve_role_set(&all_roles, cons, queries, bg, budget, extra, hooks);
         hooks.release_to(entry_mark);
@@ -2952,68 +3379,70 @@ fn solve_component(
     }
 
     // Queries add extra roles or atoms: first check core feasibility on `core_roles` alone!
-    // This guarantees a core clash is ALWAYS detected on the minimal core (even if 8 queries
+    // This guarantees a core clash is ALWAYS detected on the minimal core (even if queries
     // would push the combined region count over `max_regions`), and also checks overlap coverage.
     let core_out = solve_role_set(core_roles, cons, &[], bg, budget, extra, hooks);
     hooks.release_to(entry_mark);
-    let core_incomplete = match core_out {
+    let (core_forced_overlaps, core_incomplete) = match core_out {
         QcrOutcome::Unsat => return QcrOutcome::Unsat,
         QcrOutcome::Sat {
+            forced_overlap_disjs,
             incomplete: Some(QcrIncomplete::Stopped),
             ..
         } => {
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
+                forced_overlap_disjs,
                 incomplete: Some(QcrIncomplete::Stopped),
             };
         }
-        QcrOutcome::Sat { incomplete, .. } => incomplete,
+        QcrOutcome::Sat {
+            forced_overlap_disjs,
+            incomplete,
+            ..
+        } => (forced_overlap_disjs, incomplete),
     };
 
     // Core is feasible (or core itself hit budget). Try combined solve with all queries at once
     // if combined role/atom counts are within budget; if combined hits region/atom/role budget,
     // evaluate each query separately against the core!
-    let combined = solve_role_set(
-        &all_roles,
-        cons,
-        queries,
-        bg,
-        budget,
-        QcrExtra {
-            forced_self: extra.forced_self,
-            covered_overlaps: None,
-            verify_overlaps: false,
-        },
-        hooks,
-    );
+    let query_extra = QcrExtra {
+        forced_self: extra.forced_self,
+        covered_overlaps: None,
+        already_active_ex: None,
+        distinct_cliques: extra.distinct_cliques,
+        verify_overlaps: false,
+    };
+    let combined = solve_role_set(&all_roles, cons, queries, bg, budget, query_extra, hooks);
     hooks.release_to(entry_mark);
     match combined {
         QcrOutcome::Unsat => return QcrOutcome::Unsat,
         QcrOutcome::Sat {
             entailed,
             incomplete: None,
+            ..
         } => {
             return QcrOutcome::Sat {
                 entailed,
+                forced_overlap_disjs: core_forced_overlaps,
                 incomplete: core_incomplete,
             };
         }
         QcrOutcome::Sat {
             entailed,
             incomplete: Some(QcrIncomplete::Stopped),
+            ..
         } => {
             return QcrOutcome::Sat {
                 entailed,
+                forced_overlap_disjs: core_forced_overlaps,
                 incomplete: Some(QcrIncomplete::Stopped),
             };
         }
         QcrOutcome::Sat {
-            entailed: _,
             incomplete: Some(QcrIncomplete::Budget),
-        } => {
-            // Combined exceeded budget (e.g. too many query atoms/roles at once):
-            // evaluate each query individually on `(core_roles ∪ {q.role}, core_atoms ∪ q.atoms)`.
-        }
+            ..
+        } => {}
     }
 
     let mut all_entailed = Vec::new();
@@ -3028,25 +3457,14 @@ fn solve_component(
             q_roles.push(q.role());
             q_roles.sort_unstable();
         }
-        let single_out = solve_role_set(
-            &q_roles,
-            cons,
-            &[(qi, q)],
-            bg,
-            budget,
-            QcrExtra {
-                forced_self: extra.forced_self,
-                covered_overlaps: None,
-                verify_overlaps: false,
-            },
-            hooks,
-        );
+        let single_out = solve_role_set(&q_roles, cons, &[(qi, q)], bg, budget, query_extra, hooks);
         hooks.release_to(entry_mark);
         match single_out {
             QcrOutcome::Unsat => return QcrOutcome::Unsat,
             QcrOutcome::Sat {
                 entailed,
                 incomplete,
+                ..
             } => {
                 all_entailed.extend(entailed);
                 inc = QcrIncomplete::merge(inc, incomplete);
@@ -3058,6 +3476,7 @@ fn solve_component(
     }
     QcrOutcome::Sat {
         entailed: all_entailed,
+        forced_overlap_disjs: core_forced_overlaps,
         incomplete: inc,
     }
 }
@@ -3082,6 +3501,7 @@ fn solve_role_set(
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
                 incomplete: Some(QcrIncomplete::Budget),
             };
         }
@@ -3089,16 +3509,26 @@ fn solve_role_set(
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
                 incomplete: Some(QcrIncomplete::Stopped),
             };
         }
     };
 
-    let atoms = collect_local_atoms(cons, extra.forced_self, &comp_ranges, queries, bg);
+    let atoms = collect_local_atoms(
+        roles,
+        cons,
+        extra.forced_self,
+        extra.distinct_cliques,
+        &comp_ranges,
+        queries,
+        bg,
+    );
     if atoms.len() > budget.max_atoms.min(63) {
         hooks.release_to(entry_mark);
         return QcrOutcome::Sat {
             entailed: Vec::new(),
+            forced_overlap_disjs: Vec::new(),
             incomplete: Some(QcrIncomplete::Budget),
         };
     }
@@ -3225,6 +3655,7 @@ fn project_clauses_dp<E>(
         let mut neg_cnt: FxHashMap<u32, usize> = FxHashMap::default();
         let mut elim_vars: FxHashSet<u32> = FxHashSet::default();
         for (b, h) in &clauses {
+            op(DpOp::Tick(b.len().saturating_add(h.len()).max(1)))?;
             for &v in b {
                 if !keep.contains(&v) {
                     *neg_cnt.entry(v).or_default() += 1;
@@ -3245,6 +3676,7 @@ fn project_clauses_dp<E>(
         // First eliminate all pure literals (variables appearing only positively or only negatively).
         let mut pure: FxHashSet<u32> = FxHashSet::default();
         for &v in &elim_vars {
+            op(DpOp::Tick(1))?;
             let p = pos_cnt.get(&v).copied().unwrap_or(0);
             let n = neg_cnt.get(&v).copied().unwrap_or(0);
             if p == 0 || n == 0 {
@@ -3252,9 +3684,14 @@ fn project_clauses_dp<E>(
             }
         }
         if !pure.is_empty() {
-            clauses.retain(|(b, h)| {
-                !b.iter().any(|v| pure.contains(v)) && !h.iter().any(|v| pure.contains(v))
-            });
+            let mut next_clauses = Vec::with_capacity(clauses.len());
+            for (b, h) in clauses {
+                op(DpOp::Tick(b.len().saturating_add(h.len()).max(1)))?;
+                if !b.iter().any(|v| pure.contains(v)) && !h.iter().any(|v| pure.contains(v)) {
+                    next_clauses.push((b, h));
+                }
+            }
+            clauses = next_clauses;
             continue;
         }
 
@@ -3570,6 +4007,7 @@ fn solve_component_with_atoms(
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Sat {
                     entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
                     incomplete: Some(QcrIncomplete::Stopped),
                 };
             }
@@ -3636,6 +4074,7 @@ fn solve_component_with_atoms(
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
                 incomplete: Some(QcrIncomplete::Budget),
             };
         }
@@ -3643,6 +4082,7 @@ fn solve_component_with_atoms(
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
                 incomplete: Some(QcrIncomplete::Stopped),
             };
         }
@@ -3666,6 +4106,7 @@ fn solve_component_with_atoms(
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Sat {
                     entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
                     incomplete: Some(QcrIncomplete::Stopped),
                 };
             }
@@ -3683,18 +4124,27 @@ fn solve_component_with_atoms(
             if zeroed {
                 continue;
             }
-            if !hooks.take(size_of::<(u64, u64)>()) {
-                hooks.release_to(entry_mark);
-                return QcrOutcome::Sat {
-                    entailed: Vec::new(),
-                    incomplete: Some(QcrIncomplete::Stopped),
-                };
+            if regions.len() == regions.capacity() {
+                let grow = regions
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(4)
+                    .saturating_mul(size_of::<(u64, u64)>());
+                if !hooks.take(grow) {
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
             }
             regions.push((rm, cm));
             if regions.len() > budget.max_regions {
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Sat {
                     entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
                     incomplete: Some(QcrIncomplete::Budget),
                 };
             }
@@ -3714,19 +4164,93 @@ fn solve_component_with_atoms(
     };
 
     // Build linear constraints over `x_0..x_{nvars-1} >= 0`, coalescing tight `(min, max)`
-    // bounds on identical variable sets into a single `Sense::Eq` row (e.g. `=n R.C`).
+    // bounds on identical variable sets into a single `Sense::Eq` row (e.g. `=n R.C`),
+    // admitting staging maps/lists BEFORE allocating and dropping them before releasing credit.
+    let staging_mark = hooks.held();
+    let stage_est = cons
+        .len()
+        .saturating_add(bg.atom_caps.len())
+        .saturating_add(1);
+    let stage_init_bytes = hash_table_bytes(stage_est, size_of::<(Vec<usize>, (u128, u128))>())
+        .saturating_add(stage_est.saturating_mul(size_of::<Vec<usize>>()));
+    if !hooks.take(stage_init_bytes) {
+        hooks.release_to(entry_mark);
+        return QcrOutcome::Sat {
+            entailed: Vec::new(),
+            forced_overlap_disjs: Vec::new(),
+            incomplete: Some(QcrIncomplete::Stopped),
+        };
+    }
     let mut bounds_by_vars: FxHashMap<Vec<usize>, (u128, u128)> = FxHashMap::default();
-    let mut var_order: Vec<Vec<usize>> = Vec::with_capacity(cons.len() + bg.atom_caps.len() + 1);
+    let mut var_order: Vec<Vec<usize>> = Vec::with_capacity(stage_est);
+    let mut bounds_cap = 0usize;
+
+    let record_bound = |vars: Vec<usize>,
+                        is_min: bool,
+                        bound: u128,
+                        bounds_by_vars: &mut FxHashMap<Vec<usize>, (u128, u128)>,
+                        var_order: &mut Vec<Vec<usize>>,
+                        bounds_cap: &mut usize,
+                        hooks: &mut HookTracker<'_>|
+     -> bool {
+        if let Some(entry) = bounds_by_vars.get_mut(&vars) {
+            if is_min {
+                entry.0 = entry.0.max(bound);
+            } else {
+                entry.1 = entry.1.min(bound);
+            }
+            return true;
+        }
+        let key_bytes = vars
+            .len()
+            .saturating_mul(size_of::<usize>())
+            .saturating_mul(2);
+        let order_grow = if var_order.len() == var_order.capacity() {
+            var_order
+                .capacity()
+                .saturating_mul(2)
+                .max(4)
+                .saturating_mul(size_of::<Vec<usize>>())
+        } else {
+            0
+        };
+        let next_map_cap = bounds_by_vars.len().saturating_add(1);
+        let map_grow = if next_map_cap > *bounds_cap {
+            let new_t = hash_table_bytes(next_map_cap, size_of::<(Vec<usize>, (u128, u128))>());
+            let old_t = hash_table_bytes(*bounds_cap, size_of::<(Vec<usize>, (u128, u128))>());
+            *bounds_cap = next_map_cap.next_power_of_two().max(4);
+            new_t.saturating_sub(old_t)
+        } else {
+            0
+        };
+        let need = key_bytes
+            .saturating_add(order_grow)
+            .saturating_add(map_grow);
+        if need > 0 && !hooks.take(need) {
+            return false;
+        }
+        let init = if is_min {
+            (bound, u128::MAX)
+        } else {
+            (0, bound)
+        };
+        bounds_by_vars.insert(vars.clone(), init);
+        var_order.push(vars);
+        true
+    };
+
     for (ci, c) in cons.iter().enumerate() {
         if ci.is_multiple_of(32) && hooks.poll(1) {
+            drop(bounds_by_vars);
+            drop(var_order);
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
                 incomplete: Some(QcrIncomplete::Stopped),
             };
         }
         if c.kind == CardKind::Max && c.n == 0 {
-            // Already enforced by pruning zeroed regions above.
             continue;
         }
         let vars = matching_vars(c.role, &c.filler);
@@ -3736,24 +4260,52 @@ fn solve_component_with_atoms(
                     continue;
                 }
                 if vars.is_empty() {
+                    drop(bounds_by_vars);
+                    drop(var_order);
                     hooks.release_to(entry_mark);
                     return QcrOutcome::Unsat;
                 }
-                let entry = bounds_by_vars.entry(vars.clone()).or_insert_with(|| {
-                    var_order.push(vars);
-                    (0, u128::MAX)
-                });
-                entry.0 = entry.0.max(u128::from(c.n));
+                if !record_bound(
+                    vars,
+                    true,
+                    u128::from(c.n),
+                    &mut bounds_by_vars,
+                    &mut var_order,
+                    &mut bounds_cap,
+                    hooks,
+                ) {
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
             }
             CardKind::Max => {
                 if vars.is_empty() {
                     continue;
                 }
-                let entry = bounds_by_vars.entry(vars.clone()).or_insert_with(|| {
-                    var_order.push(vars);
-                    (0, u128::MAX)
-                });
-                entry.1 = entry.1.min(u128::from(c.n));
+                if !record_bound(
+                    vars,
+                    false,
+                    u128::from(c.n),
+                    &mut bounds_by_vars,
+                    &mut var_order,
+                    &mut bounds_cap,
+                    hooks,
+                ) {
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
             }
         }
     }
@@ -3775,14 +4327,182 @@ fn solve_component_with_atoms(
                 }
             }
             if vars.is_empty() {
+                drop(bounds_by_vars);
+                drop(var_order);
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Unsat;
             }
-            let entry = bounds_by_vars.entry(vars.clone()).or_insert_with(|| {
-                var_order.push(vars);
-                (0, u128::MAX)
-            });
-            entry.0 = entry.0.max(1);
+            if !record_bound(
+                vars,
+                true,
+                1,
+                &mut bounds_by_vars,
+                &mut var_order,
+                &mut bounds_cap,
+                hooks,
+            ) {
+                drop(bounds_by_vars);
+                drop(var_order);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            }
+        }
+    }
+
+    // Add Hall's subset lower bounds for cross-bucket cliques of provably distinct witnesses:
+    // merge items with identical region sets `V_i == V_j` by summing weights, then partition into
+    // connected components of the intersection graph `V_i ∩ V_j ≠ ∅`. Singleton components are
+    // already enforced by their single bound, while overlapping components (`2 <= m <= 6`) emit
+    // exact Hall subset bounds `sum(⋃_{i ∈ S} V_i) >= ∑ w_i`.
+    for clq in extra.distinct_cliques {
+        if !clq.iter().all(|(r, _, _)| role_idx.contains_key(r)) {
+            continue;
+        }
+        if clq.len() < 2 {
+            continue;
+        }
+        let mut merged: Vec<(Vec<usize>, u128)> = Vec::new();
+        for (r, f, w) in clq {
+            let mut vs = matching_vars(*r, f);
+            vs.sort_unstable();
+            vs.dedup();
+            if vs.is_empty() {
+                drop(merged);
+                drop(bounds_by_vars);
+                drop(var_order);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Unsat;
+            }
+            if let Some((_, existing_w)) = merged.iter_mut().find(|(evs, _)| *evs == vs) {
+                *existing_w = existing_w.saturating_add(u128::from(*w));
+            } else {
+                merged.push((vs, u128::from(*w)));
+            }
+        }
+
+        // Partition `merged` into connected components of the variable-set intersection graph.
+        let m = merged.len();
+        let mut seen_item = vec![false; m];
+        let mut stack: Vec<usize> = Vec::new();
+        let mut comp: Vec<usize> = Vec::new();
+        for start in 0..m {
+            if seen_item[start] {
+                continue;
+            }
+            seen_item[start] = true;
+            comp.clear();
+            stack.clear();
+            stack.push(start);
+            while let Some(u) = stack.pop() {
+                comp.push(u);
+                for v in 0..m {
+                    if !seen_item[v] {
+                        let a = &merged[u].0;
+                        let b = &merged[v].0;
+                        let mut ia = 0usize;
+                        let mut ib = 0usize;
+                        let mut overlaps = false;
+                        while ia < a.len() && ib < b.len() {
+                            match a[ia].cmp(&b[ib]) {
+                                std::cmp::Ordering::Equal => {
+                                    overlaps = true;
+                                    break;
+                                }
+                                std::cmp::Ordering::Less => ia += 1,
+                                std::cmp::Ordering::Greater => ib += 1,
+                            }
+                        }
+                        if overlaps {
+                            seen_item[v] = true;
+                            stack.push(v);
+                        }
+                    }
+                }
+            }
+            if comp.len() == 1 {
+                let (ref vs, w) = merged[comp[0]];
+                if !record_bound(
+                    vs.clone(),
+                    true,
+                    w,
+                    &mut bounds_by_vars,
+                    &mut var_order,
+                    &mut bounds_cap,
+                    hooks,
+                ) {
+                    drop(merged);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
+                continue;
+            }
+            const MAX_HALL_CLIQUE: usize = 6;
+            if comp.len() > MAX_HALL_CLIQUE {
+                local_incomplete =
+                    QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Budget));
+                continue;
+            }
+            let k = comp.len();
+            for mask in 1u32..(1u32 << k) {
+                if hooks.poll(1) {
+                    drop(merged);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
+                let mut union_vars: Vec<usize> = Vec::new();
+                let mut sum_w = 0u128;
+                for (bit, &ci) in comp.iter().enumerate() {
+                    if (mask >> bit) & 1 != 0 {
+                        let (ref vs, w) = merged[ci];
+                        union_vars.extend_from_slice(vs);
+                        sum_w = sum_w.saturating_add(w);
+                    }
+                }
+                union_vars.sort_unstable();
+                union_vars.dedup();
+                if union_vars.is_empty() {
+                    drop(merged);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Unsat;
+                }
+                if !record_bound(
+                    union_vars,
+                    true,
+                    sum_w,
+                    &mut bounds_by_vars,
+                    &mut var_order,
+                    &mut bounds_cap,
+                    hooks,
+                ) {
+                    drop(merged);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
+            }
         }
     }
 
@@ -3795,23 +4515,68 @@ fn solve_component_with_atoms(
                 .filter(|&(_, &(_, cm))| (cm >> bit) & 1 != 0)
                 .map(|(vi, _)| vi)
                 .collect();
-            if !vars.is_empty() {
-                let entry = bounds_by_vars.entry(vars.clone()).or_insert_with(|| {
-                    var_order.push(vars);
-                    (0, u128::MAX)
-                });
-                entry.1 = entry.1.min(u128::from(cap));
+            if !vars.is_empty()
+                && !record_bound(
+                    vars,
+                    false,
+                    u128::from(cap),
+                    &mut bounds_by_vars,
+                    &mut var_order,
+                    &mut bounds_cap,
+                    hooks,
+                )
+            {
+                drop(bounds_by_vars);
+                drop(var_order);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
             }
         }
     }
 
-    let mut lin_cons: Vec<LinConstraint> = Vec::with_capacity(var_order.len() * 2);
-    for vars in var_order {
-        let (lb, ub) = bounds_by_vars[&vars];
+    // Pre-compute and admit exact `lin_cons` storage BEFORE allocating it, then drop staging maps.
+    let mut lin_cap = 0usize;
+    let mut lin_term_bytes = 0usize;
+    for vars in &var_order {
+        let (lb, ub) = bounds_by_vars[vars];
         if lb > ub {
+            drop(bounds_by_vars);
+            drop(var_order);
             hooks.release_to(entry_mark);
             return QcrOutcome::Unsat;
         }
+        let rows_for = if lb == ub {
+            1
+        } else {
+            usize::from(lb > 0) + usize::from(ub < u128::MAX)
+        };
+        lin_cap = lin_cap.saturating_add(rows_for);
+        lin_term_bytes = lin_term_bytes.saturating_add(
+            rows_for
+                .saturating_mul(vars.len())
+                .saturating_mul(size_of::<(usize, i64)>()),
+        );
+    }
+    let lin_bytes = lin_cap
+        .saturating_mul(size_of::<LinConstraint>())
+        .saturating_add(lin_term_bytes);
+    if !hooks.take(lin_bytes) {
+        drop(bounds_by_vars);
+        drop(var_order);
+        hooks.release_to(entry_mark);
+        return QcrOutcome::Sat {
+            entailed: Vec::new(),
+            forced_overlap_disjs: Vec::new(),
+            incomplete: Some(QcrIncomplete::Stopped),
+        };
+    }
+    let mut lin_cons: Vec<LinConstraint> = Vec::with_capacity(lin_cap);
+    for vars in var_order {
+        let (lb, ub) = bounds_by_vars[&vars];
         if lb == ub {
             lin_cons.push(LinConstraint::unit_sum(&vars, Sense::Eq, lb));
         } else {
@@ -3823,48 +4588,80 @@ fn solve_component_with_atoms(
             }
         }
     }
-    let lin_bytes = lin_cons_bytes(&lin_cons);
-    if !hooks.take(lin_bytes) {
-        hooks.release_to(entry_mark);
-        return QcrOutcome::Sat {
-            entailed: Vec::new(),
-            incomplete: Some(QcrIncomplete::Stopped),
-        };
-    }
+    drop(bounds_by_vars);
+    // Keep only `lin_bytes` above `staging_mark` now that staging maps are dropped.
+    hooks.release_to(staging_mark.saturating_add(lin_bytes));
 
     // 1. Check exact integer feasibility (clash detection).
     let sat_witness = match solve_ilp_tracked(nvars, &lin_cons, budget, hooks) {
         IlpStatus::Unsat => {
+            drop(lin_cons);
             hooks.release_to(entry_mark);
             return QcrOutcome::Unsat;
         }
-        IlpStatus::Sat(w) => w,
+        IlpStatus::Sat(w) => {
+            let w_bytes = w.capacity().saturating_mul(size_of::<u128>());
+            if w_bytes > 0 && !hooks.take(w_bytes) {
+                drop(w);
+                drop(lin_cons);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            }
+            w
+        }
         IlpStatus::Budget => {
+            drop(lin_cons);
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
                 incomplete: Some(QcrIncomplete::Budget),
             };
         }
         IlpStatus::Stopped => {
+            drop(lin_cons);
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
                 incomplete: Some(QcrIncomplete::Stopped),
             };
         }
     };
 
-    // 1b. Optional soundness check for uncovered high-arity positive overlaps:
-    // If the integer witness uses a region with `>= 2` positive atoms whose overlap subset
-    // has no pre-interned existential check in `covered_overlaps`, test whether a feasible
-    // integer solution exists that avoids ALL uncovered multi-atom regions. If not, an
-    // unchecked overlap is forced and we must report `QcrIncomplete::Budget`.
+    // 1b. Soundness & forced-disjunction check for positive multi-atom overlaps (`>= 2` atoms):
+    // Classify every multi-atom region into covered (mapped to its pre-interned overlap
+    // existentials not yet in `already_active_ex`) vs uncovered. If the integer witness uses any
+    // unchecked multi-atom region and no model avoids all of them, either emit a sound minimal
+    // forced disjunction of covered overlap existentials or report `QcrIncomplete::Budget`.
+    let mut forced_overlap_disjs: Vec<Vec<Ex>> = Vec::new();
     if extra.verify_overlaps
         && let Some(covered) = extra.covered_overlaps
     {
-        let mut uncovered_vars = Vec::new();
-        let mut witness_uses_uncovered = false;
+        let mut uncovered_vars: Vec<usize> = Vec::new();
+        let mut covered_vars: Vec<usize> = Vec::new();
+        let mut covered_by_ex: FxHashMap<Ex, Vec<usize>> = FxHashMap::default();
+        let mut partial_by_ex: FxHashMap<Ex, Vec<usize>> = FxHashMap::default();
+        let mut witness_uses_unchecked = false;
+
+        let is_sorted_subset = |sub: &[u32], sup: &[u32]| -> bool {
+            let mut j = 0usize;
+            for &x in sub {
+                while j < sup.len() && sup[j] < x {
+                    j += 1;
+                }
+                if j >= sup.len() || sup[j] != x {
+                    return false;
+                }
+                j += 1;
+            }
+            true
+        };
+
         for (vi, &(rm, cm)) in regions.iter().enumerate() {
             if cm.count_ones() < 2 {
                 continue;
@@ -3875,70 +4672,296 @@ fn solve_component_with_atoms(
                     pos_atoms.push(a);
                 }
             }
-            // A region's multi-atom overlap is covered if every active role in `rm` has
-            // `pos_atoms` (or a superset) registered in `covered`.
-            let is_covered = (0..roles.len()).all(|ri| {
+            let mut region_exes: Vec<Ex> = Vec::new();
+            let mut all_roles_covered = true;
+            for (ri, &r) in roles.iter().enumerate() {
                 if (rm >> ri) & 1 == 0 {
-                    return true;
+                    continue;
                 }
-                let r = roles[ri];
-                covered
+                if let Some(&(_, _, ex)) = covered
                     .iter()
-                    .any(|(cr, subset)| *cr == r && subset == &pos_atoms)
-            });
-            if !is_covered {
+                    .find(|(cr, subset, _)| *cr == r && subset == &pos_atoms)
+                {
+                    if !region_exes.contains(&ex) {
+                        region_exes.push(ex);
+                    }
+                } else {
+                    all_roles_covered = false;
+                }
+            }
+            if !all_roles_covered {
                 uncovered_vars.push(vi);
                 if sat_witness[vi] > 0 {
-                    witness_uses_uncovered = true;
+                    witness_uses_unchecked = true;
+                }
+                // Record maximal covered multi-atom strict subsets (`subset ⊂ pos_atoms`) so
+                // even an uncovered 4+-atom overlap still propagates any clashing covered subset.
+                for (ri, &r) in roles.iter().enumerate() {
+                    if (rm >> ri) & 1 == 0 {
+                        continue;
+                    }
+                    let mut matching: Vec<(&[u32], Ex)> = covered
+                        .iter()
+                        .filter(|(cr, sub, _)| {
+                            *cr == r
+                                && sub.len() >= 2
+                                && sub.len() < pos_atoms.len()
+                                && is_sorted_subset(sub, &pos_atoms)
+                        })
+                        .map(|(_, sub, ex)| (sub.as_slice(), *ex))
+                        .collect();
+                    let max_len = matching.iter().map(|(s, _)| s.len()).max().unwrap_or(0);
+                    matching.retain(|(s, _)| s.len() == max_len);
+                    for (_, ex) in matching {
+                        if extra.already_active_ex.is_none_or(|act| !act.contains(&ex)) {
+                            let entry = partial_by_ex.entry(ex).or_default();
+                            if !entry.contains(&vi) {
+                                entry.push(vi);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let pending: Vec<Ex> = region_exes
+                    .into_iter()
+                    .filter(|ex| extra.already_active_ex.is_none_or(|act| !act.contains(ex)))
+                    .collect();
+                if !pending.is_empty() {
+                    covered_vars.push(vi);
+                    for ex in pending {
+                        covered_by_ex.entry(ex).or_default().push(vi);
+                    }
+                    if sat_witness[vi] > 0 {
+                        witness_uses_unchecked = true;
+                    }
                 }
             }
         }
-        if witness_uses_uncovered && !uncovered_vars.is_empty() {
-            let mark = hooks.held();
-            let check_bytes = lin_cons_bytes(&lin_cons)
-                .saturating_add(size_of::<LinConstraint>())
-                .saturating_add(
-                    uncovered_vars
-                        .len()
-                        .saturating_mul(size_of::<(usize, i64)>()),
-                );
-            if !hooks.take(check_bytes) {
-                hooks.release_to(entry_mark);
-                return QcrOutcome::Sat {
-                    entailed: Vec::new(),
-                    incomplete: Some(QcrIncomplete::Stopped),
-                };
-            }
-            let mut check = Vec::with_capacity(lin_cons.len() + 1);
-            check.extend(lin_cons.iter().cloned());
-            check.push(LinConstraint::unit_sum(&uncovered_vars, Sense::Eq, 0));
-            match solve_ilp_tracked(nvars, &check, budget, hooks) {
-                IlpStatus::Sat(_) => {
-                    // An integer solution exists using only covered overlaps.
+
+        if witness_uses_unchecked {
+            let test_zero_vars = |zero_vars: &[usize], hooks: &mut HookTracker<'_>| -> IlpStatus {
+                if zero_vars.is_empty() {
+                    return IlpStatus::Sat(Vec::new());
                 }
-                IlpStatus::Unsat | IlpStatus::Budget => {
-                    local_incomplete =
-                        QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Budget));
+                let mark = hooks.held();
+                let check_bytes = lin_cons_bytes(&lin_cons)
+                    .saturating_add(size_of::<LinConstraint>())
+                    .saturating_add(zero_vars.len().saturating_mul(size_of::<(usize, i64)>()));
+                if !hooks.take(check_bytes) {
+                    return IlpStatus::Stopped;
+                }
+                let mut check = Vec::with_capacity(lin_cons.len() + 1);
+                check.extend(lin_cons.iter().cloned());
+                check.push(LinConstraint::unit_sum(zero_vars, Sense::Eq, 0));
+                let res = solve_ilp_tracked(nvars, &check, budget, hooks);
+                drop(check);
+                hooks.release_to(mark);
+                res
+            };
+
+            let mut all_unchecked = Vec::with_capacity(covered_vars.len() + uncovered_vars.len());
+            all_unchecked.extend_from_slice(&covered_vars);
+            all_unchecked.extend_from_slice(&uncovered_vars);
+            all_unchecked.sort_unstable();
+            all_unchecked.dedup();
+
+            match test_zero_vars(&all_unchecked, hooks) {
+                IlpStatus::Sat(_) => {
+                    // A feasible integer model avoids every unchecked multi-atom overlap.
                 }
                 IlpStatus::Stopped => {
-                    drop(check);
+                    drop(sat_witness);
+                    drop(lin_cons);
                     hooks.release_to(entry_mark);
                     return QcrOutcome::Sat {
                         entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
                         incomplete: Some(QcrIncomplete::Stopped),
                     };
                 }
+                IlpStatus::Budget => {
+                    local_incomplete =
+                        QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Budget));
+                }
+                IlpStatus::Unsat => {
+                    // Every feasible integer solution uses at least one unchecked multi-atom region.
+                    let mut must_emit_covered = false;
+                    let mut uncovered_unavoidable = false;
+                    if uncovered_vars.is_empty() {
+                        must_emit_covered = true;
+                    } else {
+                        // First check whether uncovered overlaps themselves are unavoidable.
+                        match test_zero_vars(&uncovered_vars, hooks) {
+                            IlpStatus::Stopped => {
+                                drop(sat_witness);
+                                drop(lin_cons);
+                                hooks.release_to(entry_mark);
+                                return QcrOutcome::Sat {
+                                    entailed: Vec::new(),
+                                    forced_overlap_disjs: Vec::new(),
+                                    incomplete: Some(QcrIncomplete::Stopped),
+                                };
+                            }
+                            IlpStatus::Unsat => {
+                                uncovered_unavoidable = true;
+                                local_incomplete = QcrIncomplete::merge(
+                                    local_incomplete,
+                                    Some(QcrIncomplete::Budget),
+                                );
+                            }
+                            IlpStatus::Budget => {
+                                local_incomplete = QcrIncomplete::merge(
+                                    local_incomplete,
+                                    Some(QcrIncomplete::Budget),
+                                );
+                            }
+                            IlpStatus::Sat(_) => {
+                                // Check whether covered overlaps are STILL required even with
+                                // uncovered overlaps allowed.
+                                match test_zero_vars(&covered_vars, hooks) {
+                                    IlpStatus::Stopped => {
+                                        drop(sat_witness);
+                                        drop(lin_cons);
+                                        hooks.release_to(entry_mark);
+                                        return QcrOutcome::Sat {
+                                            entailed: Vec::new(),
+                                            forced_overlap_disjs: Vec::new(),
+                                            incomplete: Some(QcrIncomplete::Stopped),
+                                        };
+                                    }
+                                    IlpStatus::Unsat => {
+                                        must_emit_covered = true;
+                                    }
+                                    IlpStatus::Sat(_) | IlpStatus::Budget => {
+                                        local_incomplete = QcrIncomplete::merge(
+                                            local_incomplete,
+                                            Some(QcrIncomplete::Budget),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if uncovered_unavoidable && !partial_by_ex.is_empty() {
+                        // Propagate sound forced maximal covered subsets of the unavoidable
+                        // uncovered regions so any clashing pair/triple refutes the branch.
+                        let mut pgroups: Vec<(Ex, Vec<usize>)> =
+                            partial_by_ex.into_iter().collect();
+                        pgroups.sort_unstable_by_key(|&(ex, _)| ex);
+                        const MAX_PARTIAL_CHECK: usize = 16;
+                        if pgroups.len() <= MAX_PARTIAL_CHECK {
+                            let mut any_unit = false;
+                            for (ex, vs) in &pgroups {
+                                // Include covered regions that also satisfy `ex`, if any.
+                                let mut all_for_ex = vs.clone();
+                                if let Some(cov_vs) = covered_by_ex.get(ex) {
+                                    all_for_ex.extend_from_slice(cov_vs);
+                                    all_for_ex.sort_unstable();
+                                    all_for_ex.dedup();
+                                }
+                                match test_zero_vars(&all_for_ex, hooks) {
+                                    IlpStatus::Unsat => {
+                                        forced_overlap_disjs.push(vec![*ex]);
+                                        any_unit = true;
+                                    }
+                                    IlpStatus::Stopped => {
+                                        drop(sat_witness);
+                                        drop(lin_cons);
+                                        hooks.release_to(entry_mark);
+                                        return QcrOutcome::Sat {
+                                            entailed: Vec::new(),
+                                            forced_overlap_disjs: Vec::new(),
+                                            incomplete: Some(QcrIncomplete::Stopped),
+                                        };
+                                    }
+                                    IlpStatus::Sat(_) | IlpStatus::Budget => {}
+                                }
+                            }
+                            if !any_unit {
+                                let mut all_pvars: Vec<usize> = Vec::new();
+                                for (ex, vs) in &pgroups {
+                                    all_pvars.extend_from_slice(vs);
+                                    if let Some(cov_vs) = covered_by_ex.get(ex) {
+                                        all_pvars.extend_from_slice(cov_vs);
+                                    }
+                                }
+                                all_pvars.sort_unstable();
+                                all_pvars.dedup();
+                                if matches!(test_zero_vars(&all_pvars, hooks), IlpStatus::Unsat) {
+                                    let disj: Vec<Ex> =
+                                        pgroups.into_iter().map(|(ex, _)| ex).collect();
+                                    if !disj.is_empty() {
+                                        forced_overlap_disjs.push(disj);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if must_emit_covered && !covered_by_ex.is_empty() {
+                        let mut groups: Vec<(Ex, Vec<usize>)> = covered_by_ex.into_iter().collect();
+                        groups.sort_unstable_by_key(|&(ex, _)| ex);
+                        const MAX_OVERLAP_DISJ: usize = 16;
+                        if groups.len() > MAX_OVERLAP_DISJ {
+                            local_incomplete =
+                                QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Budget));
+                        } else {
+                            // Shrink `groups` by greedy deletion so unreachable satisfiable
+                            // overlaps never weaken the forced disjunction.
+                            let mut idx = 0;
+                            let mut stopped = false;
+                            while idx < groups.len() && groups.len() > 1 {
+                                let mut rem_vars: Vec<usize> = Vec::new();
+                                for (j, (_, vs)) in groups.iter().enumerate() {
+                                    if j != idx {
+                                        rem_vars.extend_from_slice(vs);
+                                    }
+                                }
+                                rem_vars.sort_unstable();
+                                rem_vars.dedup();
+                                match test_zero_vars(&rem_vars, hooks) {
+                                    IlpStatus::Unsat => {
+                                        groups.remove(idx);
+                                    }
+                                    IlpStatus::Stopped => {
+                                        stopped = true;
+                                        break;
+                                    }
+                                    IlpStatus::Sat(_) | IlpStatus::Budget => {
+                                        idx += 1;
+                                    }
+                                }
+                            }
+                            if stopped {
+                                drop(sat_witness);
+                                drop(lin_cons);
+                                hooks.release_to(entry_mark);
+                                return QcrOutcome::Sat {
+                                    entailed: Vec::new(),
+                                    forced_overlap_disjs: Vec::new(),
+                                    incomplete: Some(QcrIncomplete::Stopped),
+                                };
+                            }
+                            let disj: Vec<Ex> = groups.into_iter().map(|(ex, _)| ex).collect();
+                            if !disj.is_empty() {
+                                forced_overlap_disjs.push(disj);
+                            }
+                        }
+                    }
+                }
             }
-            drop(check);
-            hooks.release_to(mark);
         }
     }
 
     // 2. If there are no queries to evaluate, we are done!
     if queries.is_empty() {
+        drop(sat_witness);
+        drop(lin_cons);
         hooks.release_to(entry_mark);
         return QcrOutcome::Sat {
             entailed: Vec::new(),
+            forced_overlap_disjs,
             incomplete: local_incomplete,
         };
     }
@@ -3948,29 +4971,63 @@ fn solve_component_with_atoms(
     let tab = match SimplexTableau::phase_one(nvars, &lin_cons, budget.max_pivots, hooks) {
         Ok(t) => t,
         Err(LpStatus::Infeasible) => {
+            drop(sat_witness);
+            drop(lin_cons);
             hooks.release_to(entry_mark);
             return QcrOutcome::Unsat;
         }
         Err(LpStatus::Stopped) => {
+            drop(sat_witness);
+            drop(lin_cons);
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
+                forced_overlap_disjs,
                 incomplete: Some(QcrIncomplete::Stopped),
             };
         }
         Err(LpStatus::Budget | LpStatus::Optimal(_) | LpStatus::Unbounded) => {
+            drop(sat_witness);
+            drop(lin_cons);
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
+                forced_overlap_disjs,
                 incomplete: Some(QcrIncomplete::Budget),
             };
         }
     };
 
     let mut entailed = Vec::new();
-    // Memoize `(is_at_least, vars, target) -> QueryProof` across queries in this component so
-    // an `Exact(n)` and `AtLeast(n)` / `AtMost(n)` on the same variables share proofs.
+    // Memoize `(is_at_least, vars, target) -> QueryProof` across queries in this component,
+    // admitting every cached key and table growth through `hooks`.
     let mut proof_cache: FxHashMap<(bool, Vec<usize>, u128), QueryProof> = FxHashMap::default();
+    let mut proof_cache_cap = 0usize;
+    let insert_proof = |cache: &mut FxHashMap<(bool, Vec<usize>, u128), QueryProof>,
+                        cap: &mut usize,
+                        key: (bool, Vec<usize>, u128),
+                        val: QueryProof,
+                        hooks: &mut HookTracker<'_>|
+     -> bool {
+        let key_bytes = key.1.capacity().saturating_mul(size_of::<usize>());
+        let next_len = cache.len().saturating_add(1);
+        let table_grow = if next_len > *cap {
+            let new_t = hash_table_bytes(
+                next_len,
+                size_of::<((bool, Vec<usize>, u128), QueryProof)>(),
+            );
+            let old_t = hash_table_bytes(*cap, size_of::<((bool, Vec<usize>, u128), QueryProof)>());
+            *cap = next_len.next_power_of_two().max(4);
+            new_t.saturating_sub(old_t)
+        } else {
+            0
+        };
+        if !hooks.take(key_bytes.saturating_add(table_grow)) {
+            return false;
+        }
+        cache.insert(key, val);
+        true
+    };
 
     for &(qi, q) in queries {
         if hooks.poll(1) {
@@ -3996,8 +5053,11 @@ fn solve_component_with_atoms(
                         budget,
                         hooks,
                     );
-                    proof_cache.insert(key, p);
-                    p
+                    if !insert_proof(&mut proof_cache, &mut proof_cache_cap, key, p, hooks) {
+                        QueryProof::Incomplete(QcrIncomplete::Stopped)
+                    } else {
+                        p
+                    }
                 }
             }
             CardQuery::AtMost { n, .. } => {
@@ -4016,8 +5076,11 @@ fn solve_component_with_atoms(
                         budget,
                         hooks,
                     );
-                    proof_cache.insert(key, p);
-                    p
+                    if !insert_proof(&mut proof_cache, &mut proof_cache_cap, key, p, hooks) {
+                        QueryProof::Incomplete(QcrIncomplete::Stopped)
+                    } else {
+                        p
+                    }
                 }
             }
             CardQuery::Exact { n, .. } => {
@@ -4036,8 +5099,11 @@ fn solve_component_with_atoms(
                         budget,
                         hooks,
                     );
-                    proof_cache.insert(lb_key, p);
-                    p
+                    if !insert_proof(&mut proof_cache, &mut proof_cache_cap, lb_key, p, hooks) {
+                        QueryProof::Incomplete(QcrIncomplete::Stopped)
+                    } else {
+                        p
+                    }
                 };
                 match lb_proof {
                     QueryProof::NotEntailed => QueryProof::NotEntailed,
@@ -4059,8 +5125,17 @@ fn solve_component_with_atoms(
                                 budget,
                                 hooks,
                             );
-                            proof_cache.insert(ub_key, p);
-                            p
+                            if !insert_proof(
+                                &mut proof_cache,
+                                &mut proof_cache_cap,
+                                ub_key,
+                                p,
+                                hooks,
+                            ) {
+                                QueryProof::Incomplete(QcrIncomplete::Stopped)
+                            } else {
+                                p
+                            }
                         };
                         match (lb_proof, ub_proof) {
                             (_, QueryProof::NotEntailed) => QueryProof::NotEntailed,
@@ -4086,11 +5161,15 @@ fn solve_component_with_atoms(
         }
     }
 
+    drop(proof_cache);
     drop(tab);
     hooks.release_to(tab_mark);
+    drop(sat_witness);
+    drop(lin_cons);
     hooks.release_to(entry_mark);
     QcrOutcome::Sat {
         entailed,
+        forced_overlap_disjs,
         incomplete: local_incomplete,
     }
 }
@@ -4143,10 +5222,17 @@ fn enumerate_concept_masks(
         }
 
         if idx == na {
-            if !hooks.take(size_of::<u64>()) {
-                drop(stack);
-                hooks.release_to(mark);
-                return EnumMasksResult::Stopped;
+            if out.len() == out.capacity() {
+                let grow = out
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(4)
+                    .saturating_mul(size_of::<u64>());
+                if !hooks.take(grow) {
+                    drop(stack);
+                    hooks.release_to(mark);
+                    return EnumMasksResult::Stopped;
+                }
             }
             out.push(trues);
             if out.len() > max_masks {
@@ -4330,13 +5416,15 @@ pub(crate) struct CardIx {
     /// Universal holders `(forall_ex -> (role, forbidden_filler))` representing `≤0 role.forbidden`.
     pub(crate) universals: FxHashMap<Ex, (Role, FillerExpr)>,
     pub(crate) subset_exists: Vec<(Role, Vec<u32>, Ex)>,
-    /// Multi-atom subsets (`len >= 2`) covered by `subset_exists`, used to detect unchecked overlaps.
-    pub(crate) covered_overlaps: Vec<(Role, Vec<u32>)>,
     pub(crate) ex_to_atom: FxHashMap<Ex, u32>,
     /// Projected filler constraints for ordinary existential fillers `f` not in `ex_to_atom`.
     pub(crate) exist_filler: FxHashMap<Ex, FillerExpr>,
     /// Tracked atoms known disjoint from an `Ex` (for self-neighbors and rooted constants).
     pub(crate) disjoint_with_atom: FxHashMap<Ex, Vec<u32>>,
+    /// Disjoint-set memberships `(set_id, member_slot)` reachable from each `Ex` via told
+    /// subsumptions and conjunction projections, preserving proven pairwise distinctness
+    /// between untracked existential fillers and `DifferentIndividuals` nominals.
+    pub(crate) filler_disj_tags: FxHashMap<Ex, Vec<(u32, u32)>>,
     pub(crate) bg: QcrBackground,
     /// Set of roles participating in premises/targets, closed BOTH upward (superroles)
     /// and downward (subroles).
@@ -4348,9 +5436,45 @@ impl CardIx {
         self.premises.is_empty()
     }
 
+    /// Returns `true` when `a` and `b` are provably disjoint classes or distinct individuals
+    /// in the indexed TBox/ABox background (including `DifferentIndividuals` and disjoint
+    /// untracked existential fillers).
+    pub(crate) fn fillers_disjoint(&self, a: Ex, b: Ex) -> bool {
+        if a == b {
+            return false;
+        }
+        if let (Some(ta), Some(tb)) = (self.filler_disj_tags.get(&a), self.filler_disj_tags.get(&b))
+        {
+            for &(sa, slota) in ta {
+                for &(sb, slotb) in tb {
+                    if sa == sb && slota != slotb {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(&aid) = self.ex_to_atom.get(&a)
+            && self
+                .disjoint_with_atom
+                .get(&b)
+                .is_some_and(|v| v.binary_search(&aid).is_ok())
+        {
+            return true;
+        }
+        if let Some(&bid) = self.ex_to_atom.get(&b)
+            && self
+                .disjoint_with_atom
+                .get(&a)
+                .is_some_and(|v| v.binary_search(&bid).is_ok())
+        {
+            return true;
+        }
+        false
+    }
+
     /// Builds `CardIx` from normalized `CardAx` plus closed role hierarchy, disjointness,
     /// ranges, and TBox subsumption/disjointness/clause background, polling `tick` and
-    /// admitting transient and retained allocations through `admit`.
+    /// admitting transient and retained allocations BEFORE they grow through `admit`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_admitted<E>(
         card: &CardAx,
@@ -4382,9 +5506,34 @@ impl CardIx {
                 Ok(())
             };
 
-        let mut by_holder: FxHashMap<Ex, Vec<u32>> = FxHashMap::default();
-        let mut compact_min_holders: FxHashSet<Ex> = FxHashSet::default();
-        let mut tracked_roles: FxHashSet<Role> = FxHashSet::default();
+        // Pre-admit initial premise/target/atom lookup maps BEFORE allocating any of them.
+        let init_est = hash_table_bytes(card.premises.len(), size_of::<(Ex, Vec<u32>)>())
+            .saturating_add(card.premises.len().saturating_mul(size_of::<u32>() * 4))
+            .saturating_add(hash_table_bytes(card.premises.len(), size_of::<Ex>()))
+            .saturating_add(hash_table_bytes(
+                card.premises.len().saturating_add(card.targets.len()),
+                size_of::<Role>(),
+            ))
+            .saturating_add(hash_table_bytes(
+                card.targets.len(),
+                size_of::<(Role, Vec<u32>)>(),
+            ))
+            .saturating_add(card.targets.len().saturating_mul(size_of::<u32>() * 4))
+            .saturating_add(hash_table_bytes(card.targets.len(), size_of::<Ex>()))
+            .saturating_add(hash_table_bytes(
+                card.atom_to_ex.len(),
+                size_of::<(Ex, u32)>(),
+            ));
+        take_scratch(init_est, admit)?;
+
+        let mut by_holder: FxHashMap<Ex, Vec<u32>> =
+            FxHashMap::with_capacity_and_hasher(card.premises.len(), Default::default());
+        let mut compact_min_holders: FxHashSet<Ex> =
+            FxHashSet::with_capacity_and_hasher(card.premises.len(), Default::default());
+        let mut tracked_roles: FxHashSet<Role> = FxHashSet::with_capacity_and_hasher(
+            card.premises.len().saturating_add(card.targets.len()),
+            Default::default(),
+        );
         for (i, p) in card.premises.iter().enumerate() {
             tick(1)?;
             by_holder.entry(p.holder).or_default().push(i as u32);
@@ -4393,8 +5542,10 @@ impl CardIx {
             }
             tracked_roles.insert(p.role);
         }
-        let mut targets_by_role: FxHashMap<Role, Vec<u32>> = FxHashMap::default();
-        let mut target_guards: FxHashSet<Ex> = FxHashSet::default();
+        let mut targets_by_role: FxHashMap<Role, Vec<u32>> =
+            FxHashMap::with_capacity_and_hasher(card.targets.len(), Default::default());
+        let mut target_guards: FxHashSet<Ex> =
+            FxHashSet::with_capacity_and_hasher(card.targets.len(), Default::default());
         for (i, t) in card.targets.iter().enumerate() {
             tick(1)?;
             targets_by_role
@@ -4407,7 +5558,8 @@ impl CardIx {
             }
         }
 
-        let mut ex_to_atom: FxHashMap<Ex, u32> = FxHashMap::default();
+        let mut ex_to_atom: FxHashMap<Ex, u32> =
+            FxHashMap::with_capacity_and_hasher(card.atom_to_ex.len(), Default::default());
         for (aid, maybe_ex) in card.atom_to_ex.iter().enumerate() {
             tick(1)?;
             if let Some(ex) = maybe_ex {
@@ -4415,21 +5567,62 @@ impl CardIx {
             }
         }
 
-        // Expand tracked roles BOTH upward (superroles) AND downward (subroles) so
-        // superrole ranges/disjointness and subrole ordinary existentials all enter the system.
-        let mut role_supers_map: FxHashMap<Role, Vec<Role>> = FxHashMap::default();
-        // First add all subroles whose superrole list intersects `tracked_roles`.
-        let mut sub_roles: Vec<Role> = Vec::new();
+        // Expand tracked roles BOTH upward (superroles) AND downward (subroles), admitting
+        // role-closure storage BEFORE allocating/cloning superrole vectors.
+        let mut sub_count = 0usize;
+        for sups in role_supers {
+            tick(1)?;
+            if sups.iter().any(|s| tracked_roles.contains(s)) {
+                sub_count = sub_count.saturating_add(1);
+            }
+        }
+        let sub_est = sub_count
+            .saturating_mul(size_of::<Role>())
+            .saturating_add(hash_table_bytes(
+                tracked_roles.len().saturating_add(sub_count),
+                size_of::<Role>(),
+            ));
+        take_scratch(sub_est, admit)?;
+
+        let mut sub_roles: Vec<Role> = Vec::with_capacity(sub_count);
         for (r_idx, sups) in role_supers.iter().enumerate() {
             tick(1)?;
             if sups.iter().any(|s| tracked_roles.contains(s)) {
                 sub_roles.push(r_idx as Role);
             }
         }
+        tracked_roles.reserve(sub_roles.len());
         for r in sub_roles {
             tracked_roles.insert(r);
         }
-        // Now expand upward to all superroles of every tracked role.
+
+        // Admit `seed_roles`, superrole expansion, and `role_supers_map` before cloning.
+        let mut supers_vec_bytes = 0usize;
+        let mut max_expanded_roles = tracked_roles.len();
+        for &r in &tracked_roles {
+            tick(1)?;
+            let slen = role_supers
+                .get(r as usize)
+                .map_or(1, |s| s.len().saturating_add(1));
+            supers_vec_bytes =
+                supers_vec_bytes.saturating_add(slen.saturating_mul(size_of::<Role>()));
+            max_expanded_roles = max_expanded_roles.saturating_add(slen);
+        }
+        let role_map_cap = max_expanded_roles.min(role_supers.len().max(tracked_roles.len()));
+        let role_map_est = tracked_roles
+            .len()
+            .saturating_mul(size_of::<Role>())
+            .saturating_add(hash_table_bytes(
+                role_map_cap,
+                size_of::<(Role, Vec<Role>)>(),
+            ))
+            .saturating_add(hash_table_bytes(role_map_cap, size_of::<Role>()))
+            .saturating_add(supers_vec_bytes);
+        take_scratch(role_map_est, admit)?;
+
+        let mut role_supers_map: FxHashMap<Role, Vec<Role>> =
+            FxHashMap::with_capacity_and_hasher(role_map_cap, Default::default());
+        tracked_roles.reserve(role_map_cap.saturating_sub(tracked_roles.len()));
         let seed_roles: Vec<Role> = tracked_roles.iter().copied().collect();
         for r in seed_roles {
             tick(1)?;
@@ -4446,10 +5639,16 @@ impl CardIx {
             }
             role_supers_map.insert(r, sups);
         }
+        let all_tracked_est = tracked_roles.len().saturating_mul(size_of::<Role>());
+        take_scratch(all_tracked_est, admit)?;
         let all_tracked: Vec<Role> = tracked_roles.iter().copied().collect();
         for r in all_tracked {
             tick(1)?;
-            role_supers_map.entry(r).or_insert_with(|| {
+            if let std::collections::hash_map::Entry::Vacant(e) = role_supers_map.entry(r) {
+                let slen = role_supers
+                    .get(r as usize)
+                    .map_or(1, |s| s.len().saturating_add(1));
+                take_scratch(slen.saturating_mul(size_of::<Role>()), admit)?;
                 let mut sups = role_supers
                     .get(r as usize)
                     .cloned()
@@ -4458,19 +5657,33 @@ impl CardIx {
                     sups.push(r);
                     sups.sort_unstable();
                 }
-                sups
-            });
+                e.insert(sups);
+            }
         }
 
         // Collect disjoint role pairs and propagate inherited superrole disjointness down
-        // to every pair `(u, v)` of tracked roles (including `u == v` for self-disjoint roles).
-        let base_rdis: Vec<(Role, Role)> = role_disjoint
+        // to every pair `(u, v)` of tracked roles (including `u == v` for self-disjoint roles),
+        // admitting buffer growth BEFORE pushing so quadratic role-pair blowups refuse cleanly.
+        let base_count = role_disjoint
             .iter()
-            .copied()
             .filter(|(a, b)| tracked_roles.contains(a) && tracked_roles.contains(b))
-            .collect();
-        let mut rdis: Vec<(Role, Role)> = base_rdis.clone();
+            .count();
+        take_scratch(
+            base_count
+                .saturating_mul(size_of::<(Role, Role)>())
+                .saturating_mul(2),
+            admit,
+        )?;
+        let mut base_rdis: Vec<(Role, Role)> = Vec::with_capacity(base_count);
+        for &(a, b) in role_disjoint {
+            if tracked_roles.contains(&a) && tracked_roles.contains(&b) {
+                base_rdis.push((a, b));
+            }
+        }
+        let mut rdis: Vec<(Role, Role)> = Vec::with_capacity(base_count);
+        rdis.extend_from_slice(&base_rdis);
         if !base_rdis.is_empty() {
+            take_scratch(tracked_roles.len().saturating_mul(size_of::<Role>()), admit)?;
             let tracked_vec: Vec<Role> = tracked_roles.iter().copied().collect();
             for &u in &tracked_vec {
                 let su = &role_supers_map[&u];
@@ -4482,6 +5695,11 @@ impl CardIx {
                             || (su.binary_search(&q).is_ok() && sv.binary_search(&p).is_ok())
                     });
                     if inherits {
+                        if rdis.len() == rdis.capacity() {
+                            let next_cap = rdis.capacity().saturating_mul(2).max(16);
+                            let grow = next_cap.saturating_mul(size_of::<(Role, Role)>());
+                            take_scratch(grow, admit)?;
+                        }
                         rdis.push((u, v));
                     }
                 }
@@ -4489,6 +5707,7 @@ impl CardIx {
             rdis.sort_unstable();
             rdis.dedup();
         }
+        drop(base_rdis);
 
         // Build adjacency of told subsumptions and conjunction projections (forward and reverse).
         let adj_est = hash_table_bytes(
@@ -4933,6 +6152,94 @@ impl CardIx {
             v.dedup();
         }
 
+        // Build `filler_disj_tags`: propagate `(disjoint_set_id, member_slot)` backward along
+        // `rev_adj` from every disjoint set, bottom-reaching binary conjunction, and binary
+        // negative DL clause so untracked existential fillers and `DifferentIndividuals` nominals
+        // preserve pairwise distinctness in O(linear) memory.
+        let mut filler_disj_tags: FxHashMap<Ex, Vec<(u32, u32)>> = FxHashMap::default();
+        {
+            let mut next_set_id = 0u32;
+            let mut tag_seeds: Vec<(u32, u32, Ex)> = Vec::new();
+            let raw_seed_cnt: usize = disjoint_sets
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>()
+                .saturating_add(conj_operands.len().saturating_mul(2))
+                .saturating_add(dl_clauses.len().saturating_mul(2));
+            take_scratch(
+                raw_seed_cnt
+                    .saturating_mul(size_of::<(u32, u32, Ex)>())
+                    .saturating_add(hash_table_bytes(
+                        raw_seed_cnt,
+                        size_of::<(Ex, Vec<(u32, u32)>)>(),
+                    )),
+                admit,
+            )?;
+            for set in disjoint_sets {
+                let sid = next_set_id;
+                next_set_id = next_set_id.saturating_add(1);
+                for (slot, &e) in set.iter().enumerate() {
+                    if e != top_ex && e != bottom_ex {
+                        tag_seeds.push((sid, slot as u32, e));
+                    }
+                }
+            }
+            for &(c, a, b) in conj_operands {
+                if bottom_reaching.contains(&c)
+                    && a != b
+                    && a != top_ex
+                    && b != top_ex
+                    && a != bottom_ex
+                    && b != bottom_ex
+                {
+                    let sid = next_set_id;
+                    next_set_id = next_set_id.saturating_add(1);
+                    tag_seeds.push((sid, 0, a));
+                    tag_seeds.push((sid, 1, b));
+                }
+            }
+            for (body, head) in dl_clauses {
+                if head.is_empty()
+                    && body.len() == 2
+                    && body[0] != body[1]
+                    && body[0] != top_ex
+                    && body[1] != top_ex
+                    && body[0] != bottom_ex
+                    && body[1] != bottom_ex
+                {
+                    let sid = next_set_id;
+                    next_set_id = next_set_id.saturating_add(1);
+                    tag_seeds.push((sid, 0, body[0]));
+                    tag_seeds.push((sid, 1, body[1]));
+                }
+            }
+            for (sid, slot, seed_ex) in tag_seeds {
+                let mut seen: FxHashSet<Ex> = FxHashSet::default();
+                let mut stack = vec![seed_ex];
+                seen.insert(seed_ex);
+                while let Some(u) = stack.pop() {
+                    tick(1)?;
+                    let entry = filler_disj_tags.entry(u).or_default();
+                    if entry.len() == entry.capacity() {
+                        let next_cap = entry.capacity().saturating_mul(2).max(4);
+                        take_scratch(next_cap.saturating_mul(size_of::<(u32, u32)>()), admit)?;
+                    }
+                    entry.push((sid, slot));
+                    if let Some(preds) = rev_adj.get(&u) {
+                        for &p in preds {
+                            if p != top_ex && p != bottom_ex && seen.insert(p) {
+                                stack.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            for v in filler_disj_tags.values_mut() {
+                v.sort_unstable();
+                v.dedup();
+            }
+        }
+
         // Finalize `exist_filler` from projected parts (plus `disjoint_with_atom` fallback).
         let mut exist_filler: FxHashMap<Ex, FillerExpr> = FxHashMap::default();
         for (f, parts) in exist_filler_parts {
@@ -4966,7 +6273,13 @@ impl CardIx {
         let mut atom_caps: Vec<(u32, u64)> = atom_caps_map.into_iter().collect();
         atom_caps.sort_unstable();
 
-        // Build universal lookup map.
+        // Admit universal lookup map and cloned `CardAx` fields BEFORE cloning them.
+        let clone_est = card.bytes_poll(tick)?.saturating_add(hash_table_bytes(
+            card.universals.len(),
+            size_of::<(Ex, (Role, FillerExpr))>(),
+        ));
+        take_scratch(clone_est, admit)?;
+
         let mut universals: FxHashMap<Ex, (Role, FillerExpr)> = FxHashMap::default();
         for &(holder, role, ref forbidden) in &card.universals {
             tick(1)?;
@@ -4975,15 +6288,7 @@ impl CardIx {
             }
         }
 
-        // Build covered multi-atom overlaps list.
-        let covered_overlaps: Vec<(Role, Vec<u32>)> = card
-            .subset_exists
-            .iter()
-            .filter(|(_, atoms, _)| atoms.len() >= 2)
-            .map(|(r, atoms, _)| (*r, atoms.clone()))
-            .collect();
-
-        // Release temporary build scratch before admitting the final retained `CardIx`.
+        // Drop all temporary build scratch BEFORE reconciling `scratch_live` with `retained`.
         drop(adj);
         drop(rev_adj);
         drop(range_markers);
@@ -4991,9 +6296,6 @@ impl CardIx {
         drop(seen_exist_f);
         drop(keep_vars);
         drop(bottom_reaching);
-        if scratch_live > 0 {
-            admit(scratch_live, false)?;
-        }
 
         let built = Self {
             premises: card.premises.clone(),
@@ -5004,10 +6306,10 @@ impl CardIx {
             target_guards,
             universals,
             subset_exists: card.subset_exists.clone(),
-            covered_overlaps,
             ex_to_atom,
             exist_filler,
             disjoint_with_atom,
+            filler_disj_tags,
             bg: QcrBackground {
                 role_supers: role_supers_map,
                 role_disjoint: rdis,
@@ -5021,7 +6323,11 @@ impl CardIx {
             tracked_roles,
         };
         let retained = built.bytes_poll(tick)?;
-        admit(retained, true)?;
+        if retained > scratch_live {
+            admit(retained - scratch_live, true)?;
+        } else if scratch_live > retained {
+            admit(scratch_live - retained, false)?;
+        }
         Ok((built, retained))
     }
 
@@ -5063,11 +6369,6 @@ impl CardIx {
                 Vec<u32>,
                 Ex,
             )>()))
-            .saturating_add(
-                self.covered_overlaps
-                    .capacity()
-                    .saturating_mul(size_of::<(Role, Vec<u32>)>()),
-            )
             .saturating_add(hash_table_bytes(
                 self.ex_to_atom.capacity(),
                 size_of::<(Ex, u32)>(),
@@ -5079,6 +6380,10 @@ impl CardIx {
             .saturating_add(hash_table_bytes(
                 self.disjoint_with_atom.capacity(),
                 size_of::<(Ex, Vec<u32>)>(),
+            ))
+            .saturating_add(hash_table_bytes(
+                self.filler_disj_tags.capacity(),
+                size_of::<(Ex, Vec<(u32, u32)>)>(),
             ))
             .saturating_add(hash_table_bytes(
                 self.tracked_roles.capacity(),
@@ -5111,10 +6416,6 @@ impl CardIx {
             tick(1)?;
             total = total.saturating_add(atoms.capacity().saturating_mul(size_of::<u32>()));
         }
-        for (_, atoms) in &self.covered_overlaps {
-            tick(1)?;
-            total = total.saturating_add(atoms.capacity().saturating_mul(size_of::<u32>()));
-        }
         for expr in self.exist_filler.values() {
             tick(1)?;
             total = total.saturating_add(expr.bytes());
@@ -5122,6 +6423,10 @@ impl CardIx {
         for v in self.disjoint_with_atom.values() {
             tick(1)?;
             total = total.saturating_add(v.capacity().saturating_mul(size_of::<u32>()));
+        }
+        for v in self.filler_disj_tags.values() {
+            tick(1)?;
+            total = total.saturating_add(v.capacity().saturating_mul(size_of::<(u32, u32)>()));
         }
         total = total.saturating_add(self.bg.bytes_poll(tick)?);
         Ok(total)
@@ -5159,11 +6464,6 @@ impl CardIx {
                 .iter()
                 .map(|(_, a, _)| size_of::<(Role, Vec<u32>, Ex)>() + a.len() * size_of::<u32>())
                 .sum::<usize>()
-            + self
-                .covered_overlaps
-                .iter()
-                .map(|(_, a)| size_of::<(Role, Vec<u32>)>() + a.len() * size_of::<u32>())
-                .sum::<usize>()
             + self.ex_to_atom.len() * size_of::<(Ex, u32)>()
             + self
                 .exist_filler
@@ -5174,6 +6474,11 @@ impl CardIx {
                 .disjoint_with_atom
                 .values()
                 .map(|v| size_of::<(Ex, Vec<u32>)>() + v.len() * size_of::<u32>())
+                .sum::<usize>()
+            + self
+                .filler_disj_tags
+                .values()
+                .map(|v| size_of::<(Ex, Vec<(u32, u32)>)>() + v.len() * size_of::<(u32, u32)>())
                 .sum::<usize>()
             + self.tracked_roles.len() * size_of::<Role>()
             + self.bg.logical_bytes()
@@ -5309,6 +6614,7 @@ mod tests {
             res,
             QcrOutcome::Sat {
                 entailed: vec![0, 2],
+                forced_overlap_disjs: Vec::new(),
                 incomplete: None,
             }
         );
@@ -5383,6 +6689,7 @@ mod tests {
             solve_qcr(&cons2, &q, &bg, SolveBudget::default(), &|| false),
             QcrOutcome::Sat {
                 entailed: vec![0],
+                forced_overlap_disjs: Vec::new(),
                 incomplete: None,
             }
         );
@@ -5518,6 +6825,7 @@ mod tests {
             got,
             QcrOutcome::Sat {
                 entailed: vec![0, 1],
+                forced_overlap_disjs: Vec::new(),
                 incomplete: None,
             }
         );
@@ -5577,6 +6885,7 @@ mod tests {
             res_mixed,
             QcrOutcome::Sat {
                 entailed: vec![0],
+                forced_overlap_disjs: Vec::new(),
                 incomplete: Some(QcrIncomplete::Budget),
             }
         );
@@ -5593,6 +6902,7 @@ mod tests {
             cancelled,
             QcrOutcome::Sat {
                 entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
                 incomplete: Some(QcrIncomplete::Stopped),
             }
         );
@@ -5719,6 +7029,7 @@ mod tests {
                 got,
                 QcrOutcome::Sat {
                     entailed: vec![0, 1],
+                    forced_overlap_disjs: Vec::new(),
                     incomplete: None,
                 },
                 "groups={groups} must entail both Exact({n}) and AtLeast({n})"
@@ -5852,5 +7163,183 @@ mod tests {
             solve_ilp(3, &even, SolveBudget::default(), &|| false),
             IlpStatus::Sat(vec![u128::MAX / 2; 3])
         );
+    }
+
+    #[test]
+    fn card_ix_build_admitted_refuses_before_quadratic_role_pairs() {
+        use crate::classify::numeric::tests::{admit_add, admit_begin, admit_end, measure};
+
+        let card = CardAx {
+            premises: vec![CardPremise {
+                holder: 2,
+                role: 0,
+                filler: FillerExpr::Top,
+                kind: CardKind::Min,
+                n: 100,
+            }],
+            ..CardAx::default()
+        };
+        let supers: Vec<Vec<Role>> = (0..500)
+            .map(|r| if r < 2 { vec![r] } else { vec![0, 1, r] })
+            .collect();
+        let nom = FxHashSet::default();
+
+        // 1. Immediate refusal on first admission request must happen before ANY heap growth.
+        let (res, peak_before_first) = measure(|| {
+            CardIx::build_admitted(
+                &card,
+                &supers,
+                &[(0, 1)],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &nom,
+                64,
+                &mut |_| Ok(()),
+                &mut |_, _| Err(()),
+            )
+        });
+        assert!(res.is_err(), "must refuse on first admission request");
+        assert_eq!(
+            peak_before_first.peak, 0,
+            "CardIx::build_admitted allocated {} bytes before its first admission",
+            peak_before_first.peak
+        );
+
+        // 2. Cap below quadratic inherited role-disjointness pair table (250k pairs * 8 B = 2 MiB)
+        //    must refuse BEFORE materializing the table with zero unadmitted overrun.
+        let cap = 128 * 1024usize;
+        let mut held = 0usize;
+        admit_begin();
+        let (capped_res, capped_peak) = measure(|| {
+            CardIx::build_admitted(
+                &card,
+                &supers,
+                &[(0, 1)],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &nom,
+                64,
+                &mut |_| Ok(()),
+                &mut |bytes, grow| {
+                    if grow {
+                        let next = held.saturating_add(bytes);
+                        if next > cap {
+                            return Err(());
+                        }
+                        held = next;
+                        admit_add(bytes as isize);
+                    } else {
+                        held = held.saturating_sub(bytes);
+                        admit_add(-(bytes as isize));
+                    }
+                    Ok(())
+                },
+            )
+        });
+        let (_admitted, over) = admit_end();
+        assert!(
+            capped_res.is_err(),
+            "tight cap {cap} must refuse before 2 MiB quadratic role-pair growth"
+        );
+        assert!(
+            capped_peak.peak <= cap,
+            "measured peak {} exceeded cap {cap}",
+            capped_peak.peak
+        );
+        assert_eq!(
+            over, 0,
+            "{over} unadmitted live bytes during capped CardIx build"
+        );
+    }
+
+    #[test]
+    fn solve_ilp_u128_max_pair_peaks_stay_within_hook_cap() {
+        use crate::classify::numeric::tests::{admit_add, admit_begin, admit_end, measure};
+
+        struct CountingHooks {
+            cap: Option<usize>,
+            held: usize,
+            peak: usize,
+        }
+        impl SolveHooks for CountingHooks {
+            fn grow(&mut self, bytes: usize) -> bool {
+                let Some(next) = self.held.checked_add(bytes) else {
+                    return false;
+                };
+                if self.cap.is_some_and(|c| next > c) {
+                    return false;
+                }
+                self.held = next;
+                self.peak = self.peak.max(next);
+                admit_add(bytes as isize);
+                true
+            }
+            fn release(&mut self, bytes: usize) {
+                self.held = self.held.saturating_sub(bytes);
+                admit_add(-(bytes as isize));
+            }
+            fn poll_work(&mut self, _: usize) -> bool {
+                false
+            }
+        }
+
+        for delta in [0u128, 1u128] {
+            let constraints = [[0, 1], [1, 2], [0, 2]]
+                .map(|vars| LinConstraint::unit_sum(&vars, Sense::Eq, u128::MAX - delta));
+            let mut hooks = CountingHooks {
+                cap: None,
+                held: 0,
+                peak: 0,
+            };
+            admit_begin();
+            let (status, measured_peak) = measure(|| {
+                solve_ilp_with_hooks(3, &constraints, SolveBudget::default(), &mut hooks)
+            });
+            let (admitted, over) = admit_end();
+            assert_eq!(hooks.held, 0, "delta={delta}: remaining credit must be 0");
+            assert_eq!(
+                over, 0,
+                "delta={delta}: {over} live bytes exceeded {admitted} admitted during ILP"
+            );
+            assert!(
+                measured_peak.peak <= hooks.peak,
+                "delta={delta}: actual peak {} > admitted peak {}",
+                measured_peak.peak,
+                hooks.peak
+            );
+
+            // Re-run with hard cap equal to admitted peak: must match status and stay within cap.
+            let cap = hooks.peak;
+            let mut capped = CountingHooks {
+                cap: Some(cap),
+                held: 0,
+                peak: 0,
+            };
+            admit_begin();
+            let (capped_status, capped_peak) = measure(|| {
+                solve_ilp_with_hooks(3, &constraints, SolveBudget::default(), &mut capped)
+            });
+            let (_, capped_over) = admit_end();
+            assert_eq!(capped_status, status);
+            assert_eq!(capped.held, 0);
+            assert_eq!(capped_over, 0);
+            assert!(
+                capped_peak.peak <= cap,
+                "delta={delta}: capped allocator peak {} exceeded cap {cap}",
+                capped_peak.peak
+            );
+
+            // Drop any returned witness outside `measure` (already dropped inside above via drop).
+            drop(status);
+            drop(capped_status);
+        }
     }
 }
