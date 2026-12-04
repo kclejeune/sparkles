@@ -303,7 +303,7 @@ Tier 5, [ROADMAP](../ROADMAP.md)). SHACLC formatting, the other half of item 48,
   `matches!` on `Language`), the shapes editor does not lint, and `sparkles mcp` has a
   `format` tool but no `lint` tool. The linter is reached from MCP only indirectly:
   `explain_query` merges lint findings into its notes with `source: "lint"`
-  (`crates/sparkles-mcp/src/explain/mod.rs`).
+  (`crates/sparkles-assist/src/explain/mod.rs`).
 * **N-Triples, N-Quads and JSON-LD.** The term rules of §3.4 (`iri-space`, language
   tags, datatype lexical forms) apply to each term the line parser and the JSON-LD
   tree already produce. Rules about prefixes do not apply. JSON-LD adds two rules: a

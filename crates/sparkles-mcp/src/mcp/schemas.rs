@@ -776,7 +776,7 @@ pub fn tools(cfg: &McpConfig) -> Vec<ToolDef> {
                 .p("includeAlgebra", flag_def(false))
                 .p("profile", enm_def("estimate run", "estimate").desc("estimate plans without running; run runs the query read-only under timeoutSeconds and explains the executed plan"))
                 .bd("notes", false, "Add nodes, notes and asks (the explanation of C18 §6.6), and start each plan line with its node id")
-                .p("timeoutSeconds", num().gt(0).max(cfg.max_timeout_secs()).def(super::number(cfg.max_timeout.as_secs_f64().min(crate::explain::RUN_TIMEOUT_SECS as f64))).desc("The deadline of a run"))
+                .p("timeoutSeconds", num().gt(0).max(cfg.max_timeout_secs()).def(super::number(cfg.max_timeout.as_secs_f64().min(super::explain::RUN_TIMEOUT_SECS as f64))).desc("The deadline of a run"))
                 .bd("useServerModel", false, "Have the server's explain model rewrite asks and notes as prose. Needs the serverModels permission, and its tokens count against your budget. You can write the prose yourself from notes and asks instead.")
                 .with_at()),
             obj_req("dataset commit queryType estimatedRows plan warnings")

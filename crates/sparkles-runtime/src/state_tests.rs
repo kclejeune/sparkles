@@ -309,3 +309,52 @@ mod unit_tests {
         );
     }
 }
+
+#[test]
+fn app_state_builder_injects_mcp_hooks_per_instance() {
+    fn dummy_metrics(_: &AppState, out: &mut String) {
+        out.push_str("# injected\n");
+    }
+    fn dummy_delete(_: &AppState, _: &str, _: Option<uuid::Uuid>) {}
+
+    let dir = tempfile::tempdir().unwrap();
+    let hooks_a = McpHooks {
+        render_metrics: Some(dummy_metrics),
+        ..Default::default()
+    };
+    let hooks_b = McpHooks {
+        on_dataset_delete: Some(dummy_delete),
+        ..Default::default()
+    };
+
+    let injected =
+        AppStateBuilder::new(dir.path(), StoreOptions::default(), Duration::from_secs(30))
+            .with_mcp_hooks(hooks_a)
+            .with_mcp_hooks(hooks_b)
+            .build()
+            .unwrap();
+    let bare = AppStateBuilder::standalone(StoreOptions::default(), Duration::from_secs(30))
+        .build_standalone();
+
+    assert!(injected.mcp_hooks().render_metrics.is_some());
+    assert!(injected.mcp_hooks().on_dataset_delete.is_some());
+    assert!(bare.mcp_hooks().render_metrics.is_none());
+    assert!(bare.mcp_hooks().on_dataset_delete.is_none());
+
+    let mut rendered = String::new();
+    (injected.mcp_hooks().render_metrics.unwrap())(&injected, &mut rendered);
+    assert_eq!(rendered, "# injected\n");
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let (deferred, pending) = AppState::builder(
+        dir2.path(),
+        StoreOptions::default(),
+        Duration::from_secs(30),
+    )
+    .with_mcp_hooks(hooks_a)
+    .build_deferred()
+    .unwrap();
+    assert!(pending.is_empty());
+    assert!(deferred.mcp_hooks().render_metrics.is_some());
+    assert!(deferred.mcp_hooks().on_dataset_delete.is_none());
+}

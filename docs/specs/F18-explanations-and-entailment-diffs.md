@@ -378,7 +378,7 @@ visible facts alone (F17 §4.5).
 ### 7.2 `reviewedOnly`
 
 `reviewedOnly` on `POST /{ds}/ask` hides the dataset's `agentGraphs` from the question's
-principal (`hiding_graphs` in `crates/sparkles-mcp/src/ask/http.rs`). The inferred
+principal (`hiding_graphs` in `crates/sparkles-assist/src/ask/http.rs`). The inferred
 graph stays readable. When a materialization names agent graphs among its input graphs
 (C08 §11), triples derived from unreviewed agent facts are visible under `reviewedOnly`.
 With F18, `reviewedOnly` applies `"supported"` to the inferred graph for the agent
@@ -409,7 +409,7 @@ reported as satisfied, without the fact, only when the protection's `inferences`
 | `crates/sparkles-runtime/src/reasoning.rs`, `http.rs` | The routes of §2. |
 | `crates/sparkles-http/src/branches*`, preview code | The `entailments` member of merge and write previews. |
 | `crates/sparkles-mcp/src/mcp/tools.rs` | `explain_inference`, `entailment_diff`, the `why_empty` step. |
-| `crates/sparkles-mcp/src/ask/http.rs` | `reviewedOnly` over inferences. |
+| `crates/sparkles-assist/src/ask/http.rs` | `reviewedOnly` over inferences. |
 | `ui/src/routes/explore/+page.svelte`, `ui/src/routes/query/+page.svelte`, `ui/src/routes/datasets/[name]/…` | Badge, Why? and Why not panels, justifications, merge and review diffs. |
 
 ## 9. Phases
@@ -541,7 +541,7 @@ capabilities and remaining work are described by the spec status and Outcome.
   - Motik, Nenov, Piro and Horrocks, "Incremental Update of Datalog Materialisation: the Backward/Forward Algorithm" (AAAI 2015);
   - W3C OWL 2 Web Ontology Language Profiles (the OWL 2 RL/RDF rules), cited from working knowledge and not re-fetched;
   - Apache Jena's public documentation of derivation logging in its rule engines (`InfGraph.getDerivation`), cited from working knowledge; no Jena code was read for this spec;
-  - the Sparkles code (`crates/sparkles-reasoner/src/{engine.rs,incremental.rs,diagnostics.rs}`, `crates/sparkles-core/src/access/triples.rs`, `crates/sparkles-mcp/src/ask/http.rs`, `crates/sparkles-mcp/src/mcp/tools.rs`, `ui/src/routes/explore/+page.svelte`) and specs C08, C11, C12b, C15, C17, C18, F09, F13, F16 and F17.
+  - the Sparkles code (`crates/sparkles-reasoner/src/{engine.rs,incremental.rs,diagnostics.rs}`, `crates/sparkles-core/src/access/triples.rs`, `crates/sparkles-assist/src/ask/http.rs`, `crates/sparkles-mcp/src/mcp/tools.rs`, `ui/src/routes/explore/+page.svelte`) and specs C08, C11, C12b, C15, C17, C18, F09, F13, F16 and F17.
 - **Implementation:** not built. The spec plans no new runtime dependency.
 - **Rejected** (spec §12):
   - storing a derivation per inferred triple in the dataset;

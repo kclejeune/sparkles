@@ -158,12 +158,13 @@ let
     "sparkles"
   ];
 
-  # Layer 3 (server): the server runtime, HTTP router/handlers, MCP/ingest/GraphRAG/ask stack,
-  # and CLI binary crate.
+  # Layer 3 (server): the server runtime, HTTP router/handlers, MCP, assist
+  # (ingest/GraphRAG/ask/explain), and CLI binary crate.
   serverCrates = [
     "sparkles-runtime"
     "sparkles-http"
     "sparkles-mcp"
+    "sparkles-assist"
     "sparkles-server"
   ];
 

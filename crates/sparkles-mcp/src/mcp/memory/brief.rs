@@ -46,8 +46,6 @@ const LITERAL_CHARS: usize = 300;
 const MAX_CANDIDATES: usize = 5000;
 /// Import graphs of one project a brief reads at most.
 const MAX_GRAPHS: usize = 2000;
-/// Community reports a project brief shows at most (C22 §2.5).
-const MAX_REPORTS: usize = 5;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -479,7 +477,7 @@ impl Tools<'_> {
         } else {
             Vec::new()
         };
-        let mut community_lines = |list: &[crate::graphrag::read::ReportRef]| {
+        let mut community_lines = |list: &[crate::CommunityReportSummary]| {
             let mut out = String::new();
             let Some(first) = list.first() else {
                 return out;
@@ -492,7 +490,7 @@ impl Tools<'_> {
                     terms.iri(&c.iri),
                     terms.term(&lit(&c.title)),
                     c.member_count,
-                    c.status.as_str()
+                    c.status
                 ));
                 out.push_str(&format!("summary {}\n", terms.term(&lit(&c.summary))));
             }
@@ -632,7 +630,7 @@ impl Tools<'_> {
                 .map(|c| {
                     json!({
                         "iri": c.iri, "community": c.community, "title": c.title,
-                        "summary": c.summary, "status": c.status.as_str(),
+                        "summary": c.summary, "status": c.status,
                         "memberCount": c.member_count,
                     })
                 })
@@ -649,30 +647,11 @@ impl Tools<'_> {
         ds: &crate::state::Dataset,
         r: &Reader,
         reviewed_only: bool,
-    ) -> Result<Vec<crate::graphrag::read::ReportRef>, Error> {
-        use crate::graphrag::read;
-        let settings: crate::graphrag::settings::GraphragSettings =
-            crate::settings::effective(&self.server.state, ds, &crate::settings::GRAPHRAG);
-        if !settings.enabled {
-            return Ok(Vec::new());
-        }
-        let graph = settings.reports_graph;
-        let opts = r.timed()?;
-        if !read::readable(r.snap(), &opts, &graph) {
-            return Ok(Vec::new());
-        }
-        let filter = read::Filter {
-            reviewed_only,
-            ..Default::default()
-        };
-        let Some(level) = read::level_counts(r.snap(), &opts, &graph, filter)?
-            .keys()
-            .next()
-            .copied()
-        else {
+    ) -> Result<Vec<crate::CommunityReportSummary>, Error> {
+        let Some(hook) = crate::assist_hooks(&self.server.state).brief_reports else {
             return Ok(Vec::new());
         };
-        read::reports_at(r.snap(), &opts, &graph, Some(level), filter, MAX_REPORTS)
+        hook(self.server, ds, r, reviewed_only)
     }
 
     /// The entity of `--entity`: an IRI, or a label that `link_entities` links `exact`.

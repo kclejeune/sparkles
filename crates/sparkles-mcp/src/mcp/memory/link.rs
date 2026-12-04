@@ -586,8 +586,8 @@ impl Tools<'_> {
                 Some(c) => format!("{}\n{c}", m.text),
                 None => m.text.clone(),
             };
-            match crate::ask::profile::nested(
-                crate::ask::profile::Stage::LinkerVectorSearch,
+            match crate::mcp::profile::nested(
+                crate::mcp::profile::Stage::LinkerVectorSearch,
                 r.commit(),
                 1,
                 || self.vector_hits(r, pred, &input, &setup.graphs),

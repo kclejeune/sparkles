@@ -2491,7 +2491,7 @@ allowance before they are built, and a level's update text is charged from an up
 of its quads before the text is built.
 
 The router tests in
-`crates/sparkles-mcp/src/router_tests/auth/graphrag_evidence.rs` cover a run
+`crates/sparkles-assist/src/router_tests/auth/graphrag_evidence.rs` cover a run
 without a policy, the four admission refusals, the evidence graphs that the projection
 never reads, an ordinary graph that asserts a rejected proposition, a cited claim with its
 decision, `prov:used` for an uncited label claim, the footprint, a reader without the
@@ -2548,7 +2548,7 @@ reports whose activity used a dependent child report appear at `depth + 1`. Resp
 the existing `dependents` assessment array unchanged and add a sibling `reports` array of
 `{report, community, graph, on, dependence, depth}` entries sorted by depth and IRI. Unit
 tests in `crates/sparkles/tests/integration/evidence_dependents.rs` and router tests in
-`crates/sparkles-mcp/src/router_tests/auth/graphrag_evidence.rs` cover direct and
+`crates/sparkles-assist/src/router_tests/auth/graphrag_evidence.rs` cover direct and
 transitive claim, decision and source-revision lookups, `gr:editOf` chains, excluded
 unrelated and unguarded reports, C22 §6 footprint coverage, missing report graph grants,
 mismatched `?user` protection bindings, footprint removal, triple masks, branches,

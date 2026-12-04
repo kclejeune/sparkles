@@ -18,7 +18,7 @@ mod stdio_writer;
 #[cfg(unix)]
 mod unix_stdout;
 
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, feature = "failpoints", not(unix)))]
 pub use stdio_transport::serve;
 pub use stdio_transport::serve_stdio;
 #[cfg(test)]

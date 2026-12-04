@@ -62,7 +62,10 @@ pub(super) fn build_custom_auth(
     };
     let config = dir.path().join("auth.toml");
     std::fs::write(&config, config_text(&f)).unwrap();
-    let mut st = AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap();
+    let builder = crate::state::AppStateBuilder::new(dir.path(), opts, Duration::from_secs(30));
+    #[cfg(feature = "mcp")]
+    let builder = sparkles_assist::configure_builder(builder);
+    let mut st = builder.build().unwrap();
     st.auth = Some(Arc::new(Auth::open(&config, dir.path()).unwrap().0));
     let st = Arc::new(st);
     let ds = st.attach(ds_name, DbType::Mem, None).unwrap();

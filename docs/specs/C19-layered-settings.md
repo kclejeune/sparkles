@@ -1164,7 +1164,7 @@ patterns, is in
 * **What is missing.** The UI's ingestion controls do not do it.
   `ui/src/lib/components/IngestPanel.svelte`, the dataset page's "Ingest a document"
   section, is shown whenever the ingest routes answer, whether or not ingestion is on.
-  When it is off, `extract_pairs` in `crates/sparkles-mcp/src/ingest/pipeline.rs`
+  When it is off, `extract_pairs` in `crates/sparkles-assist/src/ingest/pipeline.rs`
   returns no provider and the pipeline sets `extract` to false, so the upload registers
   the document as a source and extracts no facts, and the panel does not say why.
   `IngestSettings.svelte` on the memory page edits `keepText` and the profiles and

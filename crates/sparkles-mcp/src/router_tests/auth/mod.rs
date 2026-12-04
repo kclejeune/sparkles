@@ -7,80 +7,8 @@ use axum::http::HeaderMap;
 use base64::Engine;
 use std::path::PathBuf;
 
-pub(crate) mod graphrag_evidence;
 pub(crate) mod graphs;
 pub(crate) mod triples;
-
-pub(crate) mod graphrag {
-    pub(crate) mod build_helpers {
-        use crate::models::mock::{self, Received};
-        use crate::models::{Models, ModelsConfig};
-        use serde_json::{Value, json};
-
-        pub const ORG: &str = "urn:g:org";
-
-        pub fn data(n: usize) -> String {
-            let mut t = format!("<{ORG}> {{\n");
-            for c in ["x", "y"] {
-                for i in 0..n {
-                    t.push_str(&format!(
-                        "<http://ex/{c}{i}> <http://www.w3.org/2000/01/rdf-schema#label> \"{c} person {i}\" .\n"
-                    ));
-                    for j in 0..n {
-                        if i < j {
-                            t.push_str(&format!(
-                                "<http://ex/{c}{i}> <http://ex/knows> <http://ex/{c}{j}> .\n"
-                            ));
-                        }
-                    }
-                }
-            }
-            t.push_str("<http://ex/x0> <http://ex/knows> <http://ex/y0> .\n}\n");
-            t
-        }
-
-        #[allow(dead_code)]
-        pub fn answer(r: &Received) -> String {
-            let prompt = mock::prompt_of(r);
-            let first = prompt
-                .lines()
-                .find_map(|l| l.strip_prefix("[1] "))
-                .unwrap_or("");
-            let subject = first.split(' ').next().unwrap_or("");
-            let entity = prompt
-                .lines()
-                .filter_map(|l| l.strip_prefix('E'))
-                .find_map(|l| {
-                    let (n, rest) = l.split_once(' ')?;
-                    (rest.split(' ').next() == Some(subject)).then(|| n.parse::<u64>().ok())?
-                })
-                .unwrap_or(1);
-            json!({
-                "title": "A community",
-                "summary": "People who know each other.",
-                "findings": [{ "text": "They know each other.", "entities": [entity], "cites": [1] }],
-                "rating": 5
-            })
-            .to_string()
-        }
-
-        pub fn models_for(url: &str, pair: &Value) -> Models {
-            let cfg = json!({
-                "providers": { "p": { "kind": "openai", "endpoint": url, "requestTimeoutSecs": 5,
-                                      "allowedModels": ["m"], "structuredOutput": "json-schema" } },
-                "roles": { "community": [pair] }
-            });
-            Models::new(
-                ModelsConfig::parse(&cfg.to_string()).unwrap(),
-                Default::default(),
-                sparkles::outbound::OutboundPolicy {
-                    allow_private: true,
-                    ..Default::default()
-                },
-            )
-        }
-    }
-}
 
 /// Fast argon2id hash for in-process test fixtures (avoids exposing weak-cost hashing
 /// from `sparkles-runtime` outside `#[cfg(test)]`).

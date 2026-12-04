@@ -3,29 +3,22 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Point {
+pub enum Point {
     Counted,
     Contended,
     PruneCandidates,
 }
 
-pub(crate) type Hook = dyn Fn(Point, &str) + Send + Sync;
+pub type Hook = dyn Fn(Point, &str) + Send + Sync;
 
-pub(crate) struct ScopedHook {
+pub struct ScopedHook {
     st: Arc<AppState>,
     previous: Option<Arc<Hook>>,
 }
 
 impl ScopedHook {
-    pub(crate) fn new(
-        st: &Arc<AppState>,
-        hook: impl Fn(Point, &str) + Send + Sync + 'static,
-    ) -> Self {
-        let previous = crate::ingest::runtime(st)
-            .review
-            .hook
-            .lock()
-            .replace(Arc::new(hook));
+    pub fn new(st: &Arc<AppState>, hook: impl Fn(Point, &str) + Send + Sync + 'static) -> Self {
+        let previous = registry(st).hook.lock().replace(Arc::new(hook));
         Self {
             st: st.clone(),
             previous,
@@ -35,18 +28,18 @@ impl ScopedHook {
 
 impl Drop for ScopedHook {
     fn drop(&mut self) {
-        *crate::ingest::runtime(&self.st).review.hook.lock() = self.previous.take();
+        *registry(&self.st).hook.lock() = self.previous.take();
     }
 }
 
-pub(crate) fn receive<T>(rx: &Receiver<T>) -> T {
+pub fn receive<T>(rx: &Receiver<T>) -> T {
     rx.recv_timeout(Duration::from_secs(10))
         .expect("ordering watchdog expired")
 }
 
-pub(crate) fn idle(st: &Arc<AppState>) {
+pub fn idle(st: &Arc<AppState>) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !crate::ingest::runtime(st).review.busy.lock().is_empty() {
+    while !registry(st).busy.lock().is_empty() {
         assert!(Instant::now() < deadline, "touch worker did not finish");
         std::thread::yield_now();
     }
@@ -55,15 +48,15 @@ pub(crate) fn idle(st: &Arc<AppState>) {
 /// The old refresh pauses before publishing. On the baseline a new caller finishes
 /// first; with per-name serialization it reports contention, allowing the old holder
 /// to finish before the new caller. Neither schedule depends on elapsed time.
-pub(crate) struct Paused {
-    pub(crate) _hook: ScopedHook,
+pub struct Paused {
+    pub _hook: ScopedHook,
     entered: Receiver<()>,
     release: Sender<()>,
     events: Receiver<()>,
 }
 
 impl Paused {
-    pub(crate) fn new(st: &Arc<AppState>, old_thread: &'static str) -> Self {
+    pub fn new(st: &Arc<AppState>, old_thread: &'static str) -> Self {
         let (entered_tx, entered) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         let release_rx = Mutex::new(release_rx);
@@ -93,15 +86,11 @@ impl Paused {
         }
     }
 
-    pub(crate) fn entered(&self) {
+    pub fn entered(&self) {
         receive(&self.entered);
     }
 
-    pub(crate) fn fresh(
-        &self,
-        st: &Arc<AppState>,
-        ds: &Arc<Dataset>,
-    ) -> JoinHandle<Option<Arc<Counts>>> {
+    pub fn fresh(&self, st: &Arc<AppState>, ds: &Arc<Dataset>) -> JoinHandle<Option<Arc<Counts>>> {
         let st = st.clone();
         let ds = ds.clone();
         // Completion and contention are equivalent scheduling events for releasing
@@ -130,15 +119,12 @@ impl Paused {
         thread
     }
 
-    pub(crate) fn release(&self) {
+    pub fn release(&self) {
         self.release.send(()).unwrap();
     }
 }
 
-pub(crate) fn old_refresh(
-    st: &Arc<AppState>,
-    ds: &Arc<Dataset>,
-) -> JoinHandle<Option<Arc<Counts>>> {
+pub fn old_refresh(st: &Arc<AppState>, ds: &Arc<Dataset>) -> JoinHandle<Option<Arc<Counts>>> {
     let st = st.clone();
     let ds = ds.clone();
     std::thread::Builder::new()
@@ -147,6 +133,7 @@ pub(crate) fn old_refresh(
         .unwrap()
 }
 
+#[cfg(test)]
 fn configured_dataset(st: &Arc<AppState>, name: &str) -> Arc<Dataset> {
     let ds = st.attach(name, crate::state::DbType::Mem, None).unwrap();
     crate::assist::write_file(
@@ -162,6 +149,7 @@ fn configured_dataset(st: &Arc<AppState>, name: &str) -> Arc<Dataset> {
     ds
 }
 
+#[cfg(test)]
 fn fixture() -> (Arc<AppState>, Arc<Dataset>) {
     let st = Arc::new(AppState::standalone(
         Default::default(),
@@ -221,7 +209,7 @@ fn disabled_settings_cannot_be_resurrected_by_old_count() {
     let fresh = paused.fresh(&st, &ds);
     old.join().unwrap();
     assert!(fresh.join().unwrap().is_none());
-    assert!(crate::ingest::runtime(&st).review.get("org").is_none());
+    assert!(registry(&st).get("org").is_none());
     assert!(series(&st).is_empty());
 }
 
@@ -236,7 +224,7 @@ fn replacement_touch_resolves_the_new_dataset() {
     touch(&st, "org"); // Coalesces while the old instance's worker is still busy.
     paused.release();
     idle(&st);
-    let cached = crate::ingest::runtime(&st).review.get("org").unwrap();
+    let cached = registry(&st).get("org").unwrap();
     assert_eq!(
         cached.fingerprint,
         fingerprint(&new, &crate::assist::memory_settings(&st, &new))
@@ -246,10 +234,7 @@ fn replacement_touch_resolves_the_new_dataset() {
         refresh(&st, &old, None).is_none(),
         "obsolete work was accepted"
     );
-    assert!(Arc::ptr_eq(
-        &crate::ingest::runtime(&st).review.get("org").unwrap(),
-        &cached
-    ));
+    assert!(Arc::ptr_eq(&registry(&st).get("org").unwrap(), &cached));
 }
 
 #[test]
@@ -275,8 +260,7 @@ fn pruning_rechecks_live_names_and_cache_hits_are_reused() {
     release_tx.send(()).unwrap();
     pruning.join().unwrap();
     assert!(Arc::ptr_eq(
-        &crate::ingest::runtime(&st)
-            .review
+        &registry(&st)
             .get("org")
             .expect("replacement cache was pruned"),
         &new
@@ -284,18 +268,14 @@ fn pruning_rechecks_live_names_and_cache_hits_are_reused() {
     drop(_hook);
     assert!(st.delete("org").unwrap());
     refresh_all(&st);
-    assert!(crate::ingest::runtime(&st).review.get("org").is_none());
+    assert!(registry(&st).get("org").is_none());
 }
 
 #[test]
 fn expired_gates_are_pruned_and_fallback_never_uses_an_old_instance() {
     let (st, ds) = fixture();
     let initial = refresh(&st, &ds, None).unwrap();
-    assert!(
-        crate::ingest::runtime(&st).review.gates.lock()["org"]
-            .upgrade()
-            .is_none()
-    );
+    assert!(registry(&st).gates.lock()["org"].upgrade().is_none());
     let branch = st.branch_dataset(&ds, "consolidation.test").unwrap();
     assert!(
         refresh(&st, &branch, None).is_some(),
@@ -310,8 +290,7 @@ fn expired_gates_are_pruned_and_fallback_never_uses_an_old_instance() {
             None,
         )])
         .unwrap();
-    crate::ingest::runtime(&st)
-        .review
+    registry(&st)
         .fail_count
         .store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(Arc::ptr_eq(
@@ -324,10 +303,7 @@ fn expired_gates_are_pruned_and_fallback_never_uses_an_old_instance() {
     );
     assert!(st.delete("org").unwrap());
     assert!(
-        Arc::ptr_eq(
-            &initial_main,
-            &crate::ingest::runtime(&st).review.get("org").unwrap()
-        ),
+        Arc::ptr_eq(&initial_main, &registry(&st).get("org").unwrap()),
         "the failed replacement must exercise an existing old-owner cache"
     );
     let new = configured_dataset(&st, "org");
@@ -336,7 +312,7 @@ fn expired_gates_are_pruned_and_fallback_never_uses_an_old_instance() {
         "replacement received old-instance fallback"
     );
     assert!(
-        crate::ingest::runtime(&st).review.get("org").is_none(),
+        registry(&st).get("org").is_none(),
         "failed replacement count retained the old owner's cache"
     );
     assert!(series(&st).iter().all(|(name, _, _, _)| name != "org"));
@@ -349,8 +325,7 @@ fn expired_gates_are_pruned_and_fallback_never_uses_an_old_instance() {
             .all(|row| row["dataset"] != "org"),
         "{metrics}"
     );
-    crate::ingest::runtime(&st)
-        .review
+    registry(&st)
         .fail_count
         .store(false, std::sync::atomic::Ordering::Relaxed);
     let recovered = refresh(&st, &new, None).unwrap();
@@ -375,26 +350,19 @@ fn expired_gates_are_pruned_and_fallback_never_uses_an_old_instance() {
         "stale caller must still be refused"
     );
     assert!(
-        Arc::ptr_eq(
-            &recovered,
-            &crate::ingest::runtime(&st).review.get("org").unwrap()
-        ),
+        Arc::ptr_eq(&recovered, &registry(&st).get("org").unwrap()),
         "stale caller purged replacement's successful cache"
     );
     assert!(st.delete("org").unwrap());
     refresh_all(&st);
-    assert!(crate::ingest::runtime(&st).review.get("org").is_none());
-    let held = crate::ingest::runtime(&st).review.gate("held");
-    let waiting = crate::ingest::runtime(&st).review.gate("held");
+    assert!(registry(&st).get("org").is_none());
+    let held = registry(&st).gate("held");
+    let waiting = registry(&st).gate("held");
     assert!(Arc::ptr_eq(&held, &waiting));
     refresh_all(&st);
-    assert!(
-        crate::ingest::runtime(&st).review.gates.lock()["held"]
-            .upgrade()
-            .is_some()
-    );
+    assert!(registry(&st).gates.lock()["held"].upgrade().is_some());
     drop(held);
     drop(waiting);
     refresh_all(&st);
-    assert!(crate::ingest::runtime(&st).review.gates.lock().is_empty());
+    assert!(registry(&st).gates.lock().is_empty());
 }

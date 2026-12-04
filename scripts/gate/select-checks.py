@@ -219,7 +219,7 @@ WORKFLOWS = [
     (".github/workflows/node-packages.yml", "node", [
         "crates/sparkles/**", "crates/sparkles-graph/**", "crates/sparkles-alloc/**", "crates/sparkles-budget/**",
         "crates/sparkles-backup/**", "crates/sparkles-client/**", "crates/sparkles-core/**",
-        "crates/sparkles-evidence/**", "crates/sparkles-fmt/**", "crates/sparkles-geometry/**", "crates/sparkles-graphql/**",
+        "crates/sparkles-assist/**", "crates/sparkles-evidence/**", "crates/sparkles-fmt/**", "crates/sparkles-geometry/**", "crates/sparkles-graphql/**",
         "crates/sparkles-http/**",
         "crates/sparkles-incremental/**", "crates/sparkles-io/**", "crates/sparkles-lsp/**", "crates/sparkles-mapping/**",
         "crates/sparkles-mcp/**", "crates/sparkles-memory-import/**",

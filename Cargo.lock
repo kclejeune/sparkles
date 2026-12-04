@@ -5665,6 +5665,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkles-assist"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "argon2",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "clap",
+ "form_urlencoded",
+ "futures-util",
+ "libc",
+ "oxilangtag",
+ "oxiri",
+ "oxrdf",
+ "oxrdfio",
+ "parking_lot",
+ "pdf-inspector",
+ "percent-encoding",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spargebra",
+ "sparkles",
+ "sparkles-fmt",
+ "sparkles-mcp",
+ "sparkles-memory-import",
+ "sparkles-office",
+ "sparkles-runtime",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "sparkles-backup"
 version = "0.1.0"
 dependencies = [
@@ -6070,7 +6113,6 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
- "arc-swap",
  "argon2",
  "axum",
  "base64 0.23.1",
@@ -6081,16 +6123,11 @@ dependencies = [
  "http-body",
  "http-body-util",
  "libc",
- "mime_guess",
  "oxilangtag",
- "oxiri",
  "oxrdf",
  "oxrdfio",
  "parking_lot",
- "pdf-inspector",
  "percent-encoding",
- "quick-xml 0.37.5",
- "rayon",
  "regex",
  "reqwest",
  "rmcp",
@@ -6098,7 +6135,6 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
- "sparesults",
  "spargebra",
  "sparkles",
  "sparkles-fmt",
@@ -6106,7 +6142,6 @@ dependencies = [
  "sparkles-http",
  "sparkles-lsp",
  "sparkles-memory-import",
- "sparkles-office",
  "sparkles-openapi",
  "sparkles-reasoner",
  "sparkles-runtime",
@@ -6118,8 +6153,6 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
- "tracing-subscriber",
- "url",
  "uuid",
 ]
 
@@ -6361,6 +6394,7 @@ dependencies = [
  "spargebra",
  "sparkles",
  "sparkles-alloc",
+ "sparkles-assist",
  "sparkles-backup",
  "sparkles-client",
  "sparkles-embed",

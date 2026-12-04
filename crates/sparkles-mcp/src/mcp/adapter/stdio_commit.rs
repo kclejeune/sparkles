@@ -253,10 +253,10 @@ pub(super) trait StdioWrite: AsyncWrite + Send + Unpin + 'static {
     }
 }
 
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, feature = "failpoints", not(unix)))]
 pub(super) struct GenericAsyncWrite<W>(pub(super) W);
 
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, feature = "failpoints", not(unix)))]
 impl<W: AsyncWrite + Unpin> AsyncWrite for GenericAsyncWrite<W> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
@@ -281,5 +281,5 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GenericAsyncWrite<W> {
     }
 }
 
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, feature = "failpoints", not(unix)))]
 impl<W: AsyncWrite + Send + Unpin + 'static> StdioWrite for GenericAsyncWrite<W> {}

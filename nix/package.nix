@@ -16,10 +16,10 @@
 #   2. `depsEngine` (`sparkles-deps-engine`): builds on `depsFoundation` and compiles
 #      `sparkles-core`, its satellites (`mapping`, `schema`, `incremental`, `reasoner`,
 #      `shacl`, `shex`, `graphql`, `backup`), and the `sparkles` facade, keeping
-#      `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`, and `sparkles-server`
+#      `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`, `sparkles-assist`, and `sparkles-server`
 #      stubbed. Editing the server crates hits Layers 0, 1, and 2 in the cache.
 #   3. `sparkles-cli` (`bin`): builds on `depsEngine`, compiling `sparkles-runtime`,
-#      `sparkles-http`, `sparkles-mcp`, and `sparkles-server`, and linking the final binary.
+#      `sparkles-http`, `sparkles-mcp`, `sparkles-assist`, and `sparkles-server`, and linking the final binary.
 #
 # The unit tests (`passthru.tests`, the flake's `sparkles-tests` check) use their own
 # `testsDeps` layer on top of `deps3p` and a scoped test fileset, so test/fixture edits

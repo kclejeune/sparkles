@@ -17,18 +17,17 @@ pub mod assert;
 pub use assert::{date_time, now_ms, principal_iri};
 mod brief;
 pub mod check;
-mod communities;
 mod diagnose;
 mod evidence_budget;
 pub mod inbox;
 pub mod ingest;
-mod link;
+pub mod link;
 #[cfg(test)]
 pub use link::evidence_probe;
 mod maintain;
 pub mod pending;
 pub mod policy;
-mod recall;
+pub mod recall;
 pub mod review;
 mod similar;
 pub mod text;
@@ -172,22 +171,9 @@ impl Reader {
         }
     }
 
-    /// Whether `graph` is readable under `opts` at this reader's state.
-    pub fn readable_graph(&self, opts: &QueryOptions, graph: &str) -> Result<bool, Error> {
-        match &self.source {
-            ReaderSource::Snapshot(snap) => Ok(crate::graphrag::read::readable(snap, opts, graph)),
-            ReaderSource::Evidence { view, .. } => match &opts.graphs {
-                None => Ok(true),
-                Some(access) => {
-                    let graph_only = Arc::new(sparkles::access::GraphAccess::graphs(
-                        access.read.clone(),
-                        sparkles::access::Graphs::none(),
-                    ));
-                    let prep = sparkles::access::Preparation::for_request(opts)?;
-                    Ok(view.prepare_view(graph_only, &prep)?.allows_read_iri(graph))
-                }
-            },
-        }
+    /// The physical backing of this reader (snapshot or bound evidence view).
+    pub fn source(&self) -> &ReaderSource {
+        &self.source
     }
 
     /// Read the SHACL constraints layer at this reader's snapshot or evidence view
@@ -204,125 +190,6 @@ impl Reader {
                 .dataset
                 .schema()
                 .constraints_for_evidence(ev, &shapes, view),
-        }
-    }
-
-    /// Read usable report counts per level at this reader's state.
-    pub fn level_counts(
-        &self,
-        opts: &QueryOptions,
-        graph: &str,
-        filter: crate::graphrag::read::Filter<'_>,
-    ) -> Result<BTreeMap<u32, u64>, Error> {
-        match &self.source {
-            ReaderSource::Snapshot(snap) => {
-                crate::graphrag::read::level_counts(snap, opts, graph, filter)
-            }
-            ReaderSource::Evidence { view, ds } => crate::graphrag::read::level_counts_source(
-                &view.read_source(),
-                ds.dataset.store(),
-                opts,
-                graph,
-                filter,
-            ),
-        }
-    }
-
-    /// Read usable reports at `level` (or every level when `None`) at this reader's state.
-    pub fn reports_at(
-        &self,
-        opts: &QueryOptions,
-        graph: &str,
-        level: Option<u32>,
-        filter: crate::graphrag::read::Filter<'_>,
-        limit: usize,
-    ) -> Result<Vec<crate::graphrag::read::ReportRef>, Error> {
-        match &self.source {
-            ReaderSource::Snapshot(snap) => {
-                crate::graphrag::read::reports_at(snap, opts, graph, level, filter, limit)
-            }
-            ReaderSource::Evidence { view, ds } => crate::graphrag::read::reports_at_source(
-                &view.read_source(),
-                ds.dataset.store(),
-                opts,
-                graph,
-                level,
-                filter,
-                limit,
-            ),
-        }
-    }
-
-    /// Read usable reports among `reports` at `level` at this reader's state.
-    pub fn reports_named_at(
-        &self,
-        opts: &QueryOptions,
-        graph: &str,
-        reports: &[String],
-        level: u32,
-        filter: crate::graphrag::read::Filter<'_>,
-    ) -> Result<Vec<crate::graphrag::read::ReportRef>, Error> {
-        match &self.source {
-            ReaderSource::Snapshot(snap) => {
-                crate::graphrag::read::reports_named_at(snap, opts, graph, reports, level, filter)
-            }
-            ReaderSource::Evidence { view, ds } => crate::graphrag::read::reports_named_at_source(
-                &view.read_source(),
-                ds.dataset.store(),
-                opts,
-                graph,
-                reports,
-                level,
-                filter,
-            ),
-        }
-    }
-
-    /// Fill in the findings of `reports` at this reader's state.
-    pub fn with_findings(
-        &self,
-        opts: &QueryOptions,
-        graph: &str,
-        reports: &mut [crate::graphrag::read::ReportRef],
-    ) -> Result<(), Error> {
-        match &self.source {
-            ReaderSource::Snapshot(snap) => {
-                crate::graphrag::read::with_findings(snap, opts, graph, reports)
-            }
-            ReaderSource::Evidence { view, ds } => crate::graphrag::read::with_findings_source(
-                &view.read_source(),
-                ds.dataset.store(),
-                opts,
-                graph,
-                reports,
-            ),
-        }
-    }
-
-    /// Read community reports for `members` at this reader's state.
-    pub fn reports_of_members(
-        &self,
-        opts: &QueryOptions,
-        graph: &str,
-        members: &[String],
-        level: Option<u32>,
-        filter: crate::graphrag::read::Filter<'_>,
-    ) -> Result<Vec<(String, crate::graphrag::read::ReportRef)>, Error> {
-        match &self.source {
-            ReaderSource::Snapshot(snap) => {
-                crate::graphrag::read::reports_of_members(snap, opts, graph, members, level, filter)
-            }
-            ReaderSource::Evidence { view, ds } => {
-                crate::graphrag::read::reports_of_members_source(
-                    &view.read_source(),
-                    ds.dataset.store(),
-                    opts,
-                    graph,
-                    members,
-                    level,
-                    filter,
-                )
-            }
         }
     }
 

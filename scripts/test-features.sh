@@ -69,7 +69,7 @@ build_selection() {
   done
 
   if [ "$has_mcp" -eq 1 ]; then
-    selected_pkgs+=(-p sparkles-mcp)
+    selected_pkgs+=(-p sparkles-mcp -p sparkles-assist)
   fi
 
   for f in "${raw_feats[@]}"; do
@@ -98,8 +98,12 @@ build_selection() {
     esac
     if [ "$has_mcp" -eq 1 ]; then
       case "$f" in
-        reasoning | ontology | shacl | shex | text | geo | otel | auth | backup | fmt | graphql | memory | pdf | pdf-ocr | office)
+        reasoning | ontology | shacl | shex | text | geo | otel | auth | backup | fmt | graphql | memory)
           add_unique qualified_features "sparkles-mcp/$f"
+          add_unique qualified_features "sparkles-assist/$f"
+          ;;
+        pdf | pdf-ocr | office)
+          add_unique qualified_features "sparkles-assist/$f"
           ;;
       esac
     fi

@@ -2,18 +2,18 @@
 
 #[cfg(feature = "pdf")]
 #[allow(dead_code)]
-#[path = "../../../sparkles-mcp/src/ingest/fixtures.rs"]
+#[path = "../../../sparkles-assist/src/ingest/fixtures.rs"]
 mod fixtures;
 
-use sparkles_mcp::ingest::PdfRuntime;
-use sparkles_mcp::ingest::convert::{Format, Options, Refusal};
-use sparkles_mcp::ingest::isolate::{
+use sparkles_assist::ingest::PdfRuntime;
+use sparkles_assist::ingest::convert::{Format, Options, Refusal};
+use sparkles_assist::ingest::isolate::{
     CHILD_ARG, CHILD_THREADS, EXIT_LIMITS, EXIT_PROTOCOL, Isolation, Job, MAGIC, PROTOCOL, Reply,
     child_env, decode, limit_args, probe, run,
 };
-use sparkles_mcp::ingest::office;
+use sparkles_assist::ingest::office;
 #[cfg(feature = "pdf")]
-use sparkles_mcp::ingest::pdf;
+use sparkles_assist::ingest::pdf;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};

@@ -177,8 +177,26 @@ impl Conn {
         dataset: String,
         opts: StoreOptions,
     ) -> Result<Conn, CmdError> {
+        Self::open_with_hooks(
+            common,
+            server,
+            dataset,
+            opts,
+            crate::hooks(),
+            crate::AssistHooks::default(),
+        )
+    }
+
+    pub fn open_with_hooks(
+        common: &Common,
+        server: Option<String>,
+        dataset: String,
+        opts: StoreOptions,
+        mcp_hooks: crate::state::McpHooks,
+        assist_hooks: crate::AssistHooks,
+    ) -> Result<Conn, CmdError> {
         if let Some(loc) = &common.loc {
-            return Conn::local(loc, dataset, opts);
+            return Conn::local(loc, dataset, opts, mcp_hooks, assist_hooks);
         }
         let r = crate::remote::Remote::open(server.as_deref(), common.insecure_http)
             .map_err(|e| CmdError::usage(format!("{e:#}")))?;
@@ -210,8 +228,17 @@ impl Conn {
         })
     }
 
-    fn local(loc: &std::path::Path, dataset: String, opts: StoreOptions) -> Result<Conn, CmdError> {
-        let st = crate::state::AppState::standalone(opts, Duration::from_secs(300));
+    fn local(
+        loc: &std::path::Path,
+        dataset: String,
+        opts: StoreOptions,
+        mcp_hooks: crate::state::McpHooks,
+        assist_hooks: crate::AssistHooks,
+    ) -> Result<Conn, CmdError> {
+        let st = crate::state::AppStateBuilder::standalone(opts, Duration::from_secs(300))
+            .with_mcp_hooks(mcp_hooks)
+            .with_extension(Arc::new(assist_hooks))
+            .build_standalone();
         Conn::local_state(loc, dataset, st)
     }
 

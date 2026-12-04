@@ -96,6 +96,8 @@ struct Env {
     opts: StoreOptions,
     /// one JSON object per line (`sync --watch --json`)
     lines: bool,
+    mcp_hooks: crate::state::McpHooks,
+    assist_hooks: crate::AssistHooks,
 }
 
 impl Env {
@@ -125,7 +127,14 @@ impl Env {
             .server
             .clone()
             .or_else(|| self.cfg.server.clone());
-        Conn::open(&self.common, server, ds, self.opts.clone())
+        Conn::open_with_hooks(
+            &self.common,
+            server,
+            ds,
+            self.opts.clone(),
+            self.mcp_hooks,
+            self.assist_hooks,
+        )
     }
 
     fn roots(&self) -> Roots {
@@ -153,12 +162,19 @@ impl Env {
     }
 }
 
-pub fn dispatch(args: MemoryArgs, opts: StoreOptions) -> Result<i32, CmdError> {
+pub fn dispatch(
+    args: MemoryArgs,
+    opts: StoreOptions,
+    mcp_hooks: crate::state::McpHooks,
+    assist_hooks: crate::AssistHooks,
+) -> Result<i32, CmdError> {
     let env = Env {
         common: args.common,
         cfg: load_config()?,
         opts,
         lines: false,
+        mcp_hooks,
+        assist_hooks,
     };
     match args.cmd {
         MemoryCmd::Init {

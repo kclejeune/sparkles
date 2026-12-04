@@ -41,6 +41,69 @@ use std::time::Instant;
 pub use crate::settings::INGEST_FILE;
 /// The largest text of one source, in bytes (§7.1).
 pub const MAX_TEXT_BYTES: usize = 2 << 20;
+
+/// The page number carried by a PDF page marker (`<!-- Page N -->`).
+pub fn marker_page(s: &str) -> Option<u32> {
+    let rest = s.strip_prefix("<!-- Page ")?;
+    let end = rest.find(" -->")?;
+    rest[..end].parse().ok()
+}
+
+/// Redaction policy for server-side ingestion: shared by `register_source` locator
+/// checks in `sparkles-mcp` and document text/title/locator redaction in `sparkles-assist`.
+pub struct LocatorRedaction {
+    mode: crate::assist::ServerIngestRedaction,
+    policy: sparkles_memory_import::redact::Policy,
+}
+
+impl LocatorRedaction {
+    pub fn for_dataset(
+        st: &crate::state::AppState,
+        ds: &crate::state::Dataset,
+        principal: &crate::auth::Principal,
+    ) -> Self {
+        let memory = crate::assist::memory_settings(st, ds);
+        let mode = memory.server_ingest_redaction();
+        let known = if mode != crate::assist::ServerIngestRedaction::Off
+            && memory.redaction_known_values()
+        {
+            crate::settings::secrets::known_values(st, principal)
+        } else {
+            Vec::new()
+        };
+        Self {
+            mode,
+            policy: memory.redaction_policy(known, "server-secret"),
+        }
+    }
+
+    pub fn mode(&self) -> crate::assist::ServerIngestRedaction {
+        self.mode
+    }
+
+    pub fn policy(&self) -> &sparkles_memory_import::redact::Policy {
+        &self.policy
+    }
+
+    pub fn matches_locator_checked<E>(
+        &self,
+        value: &str,
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.mode == crate::assist::ServerIngestRedaction::Off {
+            return Ok(false);
+        }
+        if self
+            .policy
+            .first_match_checked(value, &mut check)?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let decoded = percent_encoding::percent_decode_str(value).decode_utf8_lossy();
+        Ok(decoded != value && self.policy.first_match_checked(&decoded, check)?.is_some())
+    }
+}
 /// Chunks aim at about 1,000 tokens: at most this many code points.
 const CHUNK_MAX: usize = 4000;
 /// A heading starts a new chunk once the current one has this many code points.
@@ -312,7 +375,7 @@ impl RenditionExtras {
                     let at = *s as usize;
                     let page = rd
                         .text(at, (at + 24).min(rd.length))
-                        .and_then(|t| crate::ingest::convert::marker_page(&t))
+                        .and_then(|t| marker_page(&t))
                         .map_or(i as u64 + 1, u64::from);
                     json!({ "page": page, "start": s })
                 })
@@ -1130,8 +1193,7 @@ impl Tools<'_> {
         if converted.is_some() && (a.iri.is_some() || a.graph.is_some()) {
             // Conversion checked the request spelling. Check explicit locators again
             // once the writer has expanded them using its actual prefix map.
-            let redaction =
-                crate::ingest::pipeline::Redaction::for_dataset(&self.server.state, main_ds, p);
+            let redaction = LocatorRedaction::for_dataset(&self.server.state, main_ds, p);
             for (explicit, resolved) in [(a.iri.is_some(), &source), (a.graph.is_some(), &graph)] {
                 if explicit && redaction.matches_locator_checked(resolved.as_str(), check)? {
                     return Err(ToolError::new(

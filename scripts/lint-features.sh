@@ -79,6 +79,9 @@ run "sparkles-http [mcp]" -p sparkles-http --all-targets --features mcp
 run "sparkles-mcp [no features]" -p sparkles-mcp --all-targets
 run "sparkles-mcp [auth]" -p sparkles-mcp --all-targets --features auth
 run "sparkles-mcp [backup]" -p sparkles-mcp --all-targets --features backup
+run "sparkles-assist [no features]" -p sparkles-assist --all-targets
+run "sparkles-assist [auth]" -p sparkles-assist --all-targets --features auth
+run "sparkles-assist [backup]" -p sparkles-assist --all-targets --features backup
 # the Rust client without its blocking facade
 run "sparkles-client [no features]" -p sparkles-client --all-targets
 # the library without a repository backend (its tests need the `fs` one)
