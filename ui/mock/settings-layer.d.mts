@@ -3,7 +3,7 @@
 export type JsonObject = Record<string, unknown>;
 export type Pruned<T> = T extends readonly unknown[]
   ? T
-  : T extends Record<string, unknown>
+  : T extends object
     ? { [K in keyof T]?: Pruned<T[K]> }
     : T;
 
