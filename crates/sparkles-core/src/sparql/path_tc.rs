@@ -226,6 +226,73 @@ fn push_pair(emit: EmitTarget, s: u64, o: u64, out: &mut Table) {
     out.push_row(&row[..len]);
 }
 
+/// Total physical capacity in bytes across all columns of `out`.
+#[inline]
+pub(super) fn table_cap_bytes(out: &Table) -> u64 {
+    (out.cols
+        .iter()
+        .map(Vec::capacity)
+        .fold(0usize, usize::saturating_add) as u64)
+        .saturating_mul(std::mem::size_of::<Id>() as u64)
+}
+
+/// Like [`push_pair_admitted`], but maintains the output table's physical capacity in a
+/// live `out_charge` so concurrent allocations (such as subsequent [`StartNodes`] refills
+/// and BFS frontiers) account for the retained output columns without double-counting.
+#[inline]
+pub(super) fn push_pair_charged(
+    ctx: &Ctx,
+    emit: EmitTarget,
+    s: u64,
+    o: u64,
+    out: &mut Table,
+    out_charge: &Charge<'_>,
+) -> Result<()> {
+    if emit.sv.is_some() && emit.sv == emit.ov && s != o {
+        return Ok(());
+    }
+    let next_len = out.len().saturating_add(1);
+    let w = out.width();
+    let will_grow = out.cols.iter().any(|c| c.len() == c.capacity());
+    if will_grow {
+        ctx.check_output_rows(next_len)?;
+        let old_cap = out.cols.iter().map(Vec::capacity).max().unwrap_or(0);
+        let doubled = next_len.max(old_cap.saturating_mul(2)).max(64);
+        let peak_bytes = |cap: usize| {
+            (cap.saturating_mul(w).saturating_add(old_cap) as u64)
+                .saturating_mul(std::mem::size_of::<Id>() as u64)
+        };
+        let cur_charge = out_charge.bytes();
+        let doubled_bytes = peak_bytes(doubled);
+        let chosen_cap =
+            if doubled > next_len && doubled_bytes.saturating_sub(cur_charge) > ctx.memory_room() {
+                out_charge.resize(peak_bytes(next_len))?;
+                next_len
+            } else {
+                match out_charge.resize(doubled_bytes) {
+                    Ok(()) => doubled,
+                    Err(e) if doubled > next_len && is_memory_budget_error(&e) => {
+                        out_charge.resize(peak_bytes(next_len))?;
+                        next_len
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+        for col in &mut out.cols {
+            if col.capacity() < chosen_cap && col.try_reserve_exact(chosen_cap - col.len()).is_err()
+            {
+                let _ = out_charge.resize(table_cap_bytes(out));
+                return Err(Error::invalid("property path could not allocate output"));
+            }
+        }
+        out_charge.resize(table_cap_bytes(out))?;
+    } else if next_len.is_multiple_of(CHECK_STRIDE) {
+        ctx.check_output_rows(next_len)?;
+    }
+    push_pair(emit, s, o, out);
+    Ok(())
+}
+
 /// Admit output column growth (including per-column reallocation overlap `w * new_cap +
 /// old_cap`) and row limits before pushing a row into `out`, then reserve exact capacity
 /// on each column so `push_pair` never triggers an unpredicted reallocation.
@@ -970,6 +1037,9 @@ fn emit_isolated_zero_length(
 ) -> Result<()> {
     match bound_starts {
         None => {
+            // Keep the retained output table's physical capacity charged across chunks so
+            // subsequent `StartNodes` refills and merges account for already-emitted columns.
+            let out_charge = ctx.charge(table_cap_bytes(out))?;
             let sides_charge = ctx.charge(0)?;
             let mut starts = StartNodes::new(spec);
             while let Some((chunk, _chunk_charge)) =
@@ -980,10 +1050,10 @@ fn emit_isolated_zero_length(
                         ctx.check()?;
                     }
                     if p_nodes.binary_search(&x).is_err() {
-                        push_pair_admitted(ctx, emit, x, x, out)?;
+                        push_pair_charged(ctx, emit, x, x, out, &out_charge)?;
                     }
                 }
-                ctx.check_output(out.len(), out.width())?;
+                ctx.check_output_rows(out.len())?;
             }
         }
         Some((starts, _)) => {
@@ -2252,6 +2322,95 @@ mod tests {
             res.mem_peak_bytes <= 80_000,
             "expected mem_peak_bytes {} <= 80_000",
             res.mem_peak_bytes
+        );
+    }
+
+    #[test]
+    fn eager_start_refill_accounts_for_retained_output_columns() {
+        // Regression test for P2: subsequent `StartNodes` refills during eager BFS fallback
+        // and SCC isolated zero-length emission must account for the physical capacity of
+        // output columns retained from earlier chunks.
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        ttl.push_str("ex:a ex:p ex:b .\n");
+        for i in 0..300usize {
+            ttl.push_str(&format!("ex:iso{i} ex:q ex:o .\n"));
+        }
+        let store = load_trig(&ttl);
+        let snap = store.snapshot();
+        let p_id = snap.lookup_iri("http://ex.org/p").unwrap().0;
+        let spec = PathSpec {
+            subj: crate::sparql::plan::PathEnd::Var(0),
+            obj: crate::sparql::plan::PathEnd::Var(0),
+            min: 0,
+            max_one: false,
+            simple: Some((p_id, false)),
+            preds: None,
+            graph: GraphFilter::Default,
+            graph_var: None,
+            edge_vars: None,
+            count: None,
+            src: None,
+        };
+        let emit = EmitTarget {
+            sv: Some(0),
+            ov: Some(0),
+            gid: None,
+        };
+
+        // Case 1: `out` already holds 2,048 rows (16,384 B capacity) and `mem_limit` leaves
+        // only 8 B beyond the retained output column — not enough to admit even a 1-node
+        // side + 1-node merge chunk (16 B). `emit_isolated_zero_length` must refuse with
+        // `BudgetExceeded` instead of ignoring the retained output column.
+        let mut ctx_refuse = Ctx::new(snap.clone());
+        ctx_refuse.mem_limit = 16_392;
+        let mut out_full = Table::new(vec![0]);
+        out_full.cols[0].reserve_exact(2_048);
+        out_full.cols[0].resize(2_048, Id(1));
+        out_full.len = 2_048;
+        let err = emit_isolated_zero_length(
+            &ctx_refuse,
+            &spec,
+            &GraphFilter::Default,
+            None,
+            emit,
+            &[],
+            &mut out_full,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory
+            ),
+            "expected memory BudgetExceeded when retained output leaves no room for StartNodes, got {err:?}"
+        );
+
+        // Case 2: `out` holds 512 rows (4,096 B capacity) and `mem_limit = 20_000` B leaves
+        // room for multiple small `StartNodes` refills plus 303 appended isolated rows
+        // (total 815 rows <= 1,024 capacity -> moving peak 12,288 B + small chunk <= 20,000 B).
+        // Must complete all 303 nodes while keeping `mem_peak() <= 20_000`.
+        let mut ctx_fit = Ctx::new(snap);
+        ctx_fit.mem_limit = 20_000;
+        let mut out_fit = Table::new(vec![0]);
+        out_fit.cols[0].reserve_exact(512);
+        out_fit.cols[0].resize(512, Id(1));
+        out_fit.len = 512;
+        emit_isolated_zero_length(
+            &ctx_fit,
+            &spec,
+            &GraphFilter::Default,
+            None,
+            emit,
+            &[],
+            &mut out_fit,
+        )
+        .unwrap();
+        assert_eq!(out_fit.len(), 512 + 303);
+        assert!(
+            ctx_fit.mem_peak() <= ctx_fit.mem_limit,
+            "peak {} exceeded mem_limit {} across refills with retained output",
+            ctx_fit.mem_peak(),
+            ctx_fit.mem_limit
         );
     }
 }

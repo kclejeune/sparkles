@@ -1,6 +1,6 @@
 //! Physical operator execution (column-at-a-time, fully materialized results).
 
-use super::ctx::{Charge, Ctx};
+use super::ctx::{Charge, Ctx, OwnedCharge};
 use super::expr::{Expr, Row, Val, ebv, eval};
 use super::exprcache::Report as ExprReport;
 use super::join::hash::{
@@ -12106,11 +12106,12 @@ fn path_graph(
                 }
                 #[cfg(test)]
                 VAR_VAR_BFS_FALLBACKS.with(|n| n.set(n.get() + 1));
+                let out_charge = ctx.charge(super::path_tc::table_cap_bytes(out))?;
                 return g.each_start(&mut |x| {
                     for y in g.reach(x, true)? {
-                        push(x, y, out)?;
+                        super::path_tc::push_pair_charged(ctx, emit, x, y, out, &out_charge)?;
                     }
-                    ctx.check_output(out.len(), out.width())
+                    ctx.check_output_rows(out.len())
                 });
             };
             let (col, forward) = match (l.col_of(*a), l.col_of(*b)) {
@@ -12138,6 +12139,7 @@ fn path_graph(
             }
             #[cfg(test)]
             VAR_VAR_BFS_FALLBACKS.with(|n| n.set(n.get() + 1));
+            let out_charge = ctx.charge(super::path_tc::table_cap_bytes(out))?;
             for x in s {
                 // variable–variable paths range over graph nodes only: a zero-length
                 // match needs the start term to occur in the graph
@@ -12147,12 +12149,12 @@ fn path_graph(
                         continue;
                     }
                     if forward {
-                        push(x, y, out)?;
+                        super::path_tc::push_pair_charged(ctx, emit, x, y, out, &out_charge)?;
                     } else {
-                        push(y, x, out)?;
+                        super::path_tc::push_pair_charged(ctx, emit, y, x, out, &out_charge)?;
                     }
                 }
-                ctx.check_output(out.len(), out.width())?;
+                ctx.check_output_rows(out.len())?;
             }
         }
     }
@@ -12314,8 +12316,14 @@ impl PathWalk {
     }
 
     /// The solutions of the next start node with any, or None when every graph has
-    /// been walked. A constant end is walked in one step.
-    pub(super) fn next(&mut self, ctx: &Ctx) -> Result<Option<Table>> {
+    /// been walked. A constant end is walked in one step. Maintains `starts_charge` to
+    /// cover the live merged chunk plus any buffered [`StartNodes`] sides without
+    /// double-counting surviving sides across chunk refills.
+    pub(super) fn next(
+        &mut self,
+        ctx: &std::sync::Arc<Ctx>,
+        starts_charge: &mut Option<OwnedCharge>,
+    ) -> Result<Option<Table>> {
         let spec = &self.spec;
         let (sv, ov) = (
             match spec.subj {
@@ -12339,6 +12347,9 @@ impl PathWalk {
         loop {
             ctx.check()?;
             let Some((gf, gid)) = self.graphs.get(self.graph).cloned() else {
+                if let Some(charge) = starts_charge.as_mut() {
+                    charge.resize(0)?;
+                }
                 return Ok(None);
             };
             let (fwd, bwd) = match &self.edges {
@@ -12407,9 +12418,20 @@ impl PathWalk {
                         // As [`Graph::each_start`] finds them: the sources of the edge
                         // relation when the path has no zero-length match, otherwise
                         // the nodes of the next chunk.
+                        let charge = match starts_charge.as_mut() {
+                            Some(c) => c,
+                            None => starts_charge.insert(OwnedCharge::new(ctx, 0)?),
+                        };
                         let starts = match g.fwd {
                             Some(f) if spec.min > 0 => {
-                                let mut starts: Vec<u64> = f.keys().copied().collect();
+                                let count = f.len();
+                                charge.resize((count as u64).saturating_mul(8))?;
+                                let mut starts: Vec<u64> = Vec::new();
+                                starts.try_reserve_exact(count).map_err(|_| {
+                                    Error::invalid("property path could not allocate start nodes")
+                                })?;
+                                starts.extend(f.keys().copied());
+                                charge.resize((starts.capacity() as u64).saturating_mul(8))?;
                                 starts.sort_unstable();
                                 self.last_chunk = true;
                                 starts
@@ -12417,7 +12439,7 @@ impl PathWalk {
                             _ => {
                                 let cursor =
                                     self.cursor.get_or_insert_with(|| StartNodes::new(spec));
-                                match cursor.next(ctx, &g.graph)? {
+                                match cursor.next_admitted_owned(ctx, &g.graph, charge)? {
                                     Some(chunk) => chunk,
                                     None => {
                                         self.last_chunk = true;
@@ -12436,6 +12458,9 @@ impl PathWalk {
                             self.cursor = None;
                             self.last_chunk = false;
                             self.graph += 1;
+                        }
+                        if let Some(charge) = starts_charge.as_mut() {
+                            charge.resize((self.retained() as u64).saturating_mul(8))?;
                         }
                         continue;
                     };
@@ -12483,6 +12508,23 @@ struct StartSide {
     done: bool,
 }
 
+/// Either a scoped [`Charge`] (eager paths) or a persistent [`OwnedCharge`] (cursor
+/// walks) updated in place during [`StartNodes`] refills so surviving buffered sides are
+/// never charged twice.
+enum StartChargeMut<'a, 'ctx> {
+    Borrowed(&'a Charge<'ctx>),
+    Owned(&'a mut OwnedCharge),
+}
+
+impl StartChargeMut<'_, '_> {
+    fn resize(&mut self, bytes: u64) -> Result<()> {
+        match self {
+            Self::Borrowed(c) => c.resize(bytes),
+            Self::Owned(c) => c.resize(bytes),
+        }
+    }
+}
+
 impl StartSide {
     fn new(perm: Perm, prefix: Option<u64>) -> Self {
         Self {
@@ -12506,7 +12548,7 @@ impl StartSide {
         ctx: &Ctx,
         graph: &GraphFilter,
         max_chunk: usize,
-        charge: &Charge<'_>,
+        charge: &mut StartChargeMut<'_, '_>,
         other_bytes: u64,
     ) -> Result<()> {
         if self.at < self.held.len() || self.done {
@@ -12558,15 +12600,16 @@ impl StartNodes {
         self.sides.iter().map(|s| s.held.capacity()).sum()
     }
 
-    /// The next start nodes in order, or `None` after the last, dynamically bounding chunk
-    /// size to fit remaining memory room and holding live physical-capacity charges for
-    /// both the side buffers (`sides_charge`) and the returned merged chunk.
-    pub(super) fn next_admitted<'a>(
+    fn retained_bytes(&self) -> u64 {
+        (self.retained() as u64).saturating_mul(std::mem::size_of::<u64>() as u64)
+    }
+
+    fn refill_sides(
         &mut self,
-        ctx: &'a Ctx,
+        ctx: &Ctx,
         graph: &GraphFilter,
-        sides_charge: &Charge<'a>,
-    ) -> Result<Option<(Vec<u64>, Charge<'a>)>> {
+        charge: &mut StartChargeMut<'_, '_>,
+    ) -> Result<(u64, usize)> {
         let num_sides = self.sides.len().max(1);
         let room = ctx.memory_room();
         let bytes_per_slot = ((num_sides * 2 + 1) * std::mem::size_of::<u64>()) as u64;
@@ -12579,36 +12622,51 @@ impl StartNodes {
             // Release consumed storage before admitting and allocating the replacement chunk.
             self.sides[i].held = Vec::new();
             self.sides[i].at = 0;
-            let other_bytes: u64 = self
-                .sides
-                .iter()
-                .map(|s| (s.held.capacity() as u64).saturating_mul(8))
-                .fold(0u64, u64::saturating_add);
-            sides_charge.resize(other_bytes)?;
-            self.sides[i].fill(ctx, graph, max_chunk, sides_charge, other_bytes)?;
+            let other_bytes = self.retained_bytes();
+            charge.resize(other_bytes)?;
+            self.sides[i].fill(ctx, graph, max_chunk, charge, other_bytes)?;
         }
         // Up to the smallest last node of a side with more to read, every side holds
         // every node it has.
-        let bound = self
+        let mut bound = self
             .sides
             .iter()
             .filter(|s| !s.done)
             .filter_map(|s| s.pending().last().copied())
             .min()
             .unwrap_or(u64::MAX);
-        let total_take: usize = self
+        let mut total_take: usize = self
             .sides
             .iter()
             .map(|s| s.pending().partition_point(|&x| x <= bound))
             .sum();
-        if total_take == 0 {
-            return Ok(None);
+        // If remaining room shrank since a buffered side was filled, cap `bound` so the
+        // merged chunk stays within `max_chunk` without duplicating a large retained side.
+        if total_take > max_chunk {
+            let active_sides = self
+                .sides
+                .iter()
+                .filter(|s| !s.pending().is_empty())
+                .count();
+            if let Some(q) = max_chunk.checked_div(active_sides) {
+                let side_cap = q.max(1);
+                for side in &self.sides {
+                    let pending = side.pending();
+                    if pending.len() > side_cap {
+                        bound = bound.min(pending[side_cap - 1]);
+                    }
+                }
+                total_take = self
+                    .sides
+                    .iter()
+                    .map(|s| s.pending().partition_point(|&x| x <= bound))
+                    .sum();
+            }
         }
-        let chunk_charge = ctx.charge((total_take as u64).saturating_mul(8))?;
-        let mut out: Vec<u64> = Vec::new();
-        out.try_reserve_exact(total_take)
-            .map_err(|_| Error::invalid("property path could not allocate start chunk"))?;
-        chunk_charge.resize((out.capacity() as u64).saturating_mul(8))?;
+        Ok((bound, total_take))
+    }
+
+    fn drain_into_chunk(&mut self, bound: u64, out: &mut Vec<u64>) {
         for side in &mut self.sides {
             let take = side.pending().partition_point(|&x| x <= bound);
             out.extend_from_slice(&side.pending()[..take]);
@@ -12618,18 +12676,71 @@ impl StartNodes {
                 side.at = 0;
             }
         }
-        let retained_bytes: u64 = self
-            .sides
-            .iter()
-            .map(|s| (s.held.capacity() as u64).saturating_mul(8))
-            .fold(0u64, u64::saturating_add);
-        sides_charge.resize(retained_bytes)?;
         out.sort_unstable();
         out.dedup();
+    }
+
+    /// The next start nodes in order, or `None` after the last, dynamically bounding chunk
+    /// size to fit remaining memory room and holding live physical-capacity charges for
+    /// both the side buffers (`sides_charge`) and the returned merged chunk.
+    pub(super) fn next_admitted<'a>(
+        &mut self,
+        ctx: &'a Ctx,
+        graph: &GraphFilter,
+        sides_charge: &Charge<'a>,
+    ) -> Result<Option<(Vec<u64>, Charge<'a>)>> {
+        let mut charge = StartChargeMut::Borrowed(sides_charge);
+        let (bound, total_take) = self.refill_sides(ctx, graph, &mut charge)?;
+        if total_take == 0 {
+            return Ok(None);
+        }
+        let chunk_charge = ctx.charge((total_take as u64).saturating_mul(8))?;
+        let mut out: Vec<u64> = Vec::new();
+        out.try_reserve_exact(total_take)
+            .map_err(|_| Error::invalid("property path could not allocate start chunk"))?;
+        chunk_charge.resize((out.capacity() as u64).saturating_mul(8))?;
+        self.drain_into_chunk(bound, &mut out);
+        sides_charge.resize(self.retained_bytes())?;
         Ok(Some((out, chunk_charge)))
     }
 
+    /// Cursor variant of [`Self::next_admitted`] that updates the caller's persistent
+    /// `total_charge` in place (initially holding `self.retained_bytes()`), leaving it
+    /// equal to `self.retained_bytes() + chunk.capacity() * 8` on return without ever
+    /// charging a surviving buffered side twice.
+    fn next_admitted_owned(
+        &mut self,
+        ctx: &Ctx,
+        graph: &GraphFilter,
+        total_charge: &mut OwnedCharge,
+    ) -> Result<Option<Vec<u64>>> {
+        let (bound, total_take) = {
+            let mut charge = StartChargeMut::Owned(total_charge);
+            self.refill_sides(ctx, graph, &mut charge)?
+        };
+        if total_take == 0 {
+            total_charge.resize(self.retained_bytes())?;
+            return Ok(None);
+        }
+        let sides_bytes = self.retained_bytes();
+        total_charge.resize(sides_bytes.saturating_add((total_take as u64).saturating_mul(8)))?;
+        let mut out: Vec<u64> = Vec::new();
+        if out.try_reserve_exact(total_take).is_err() {
+            let _ = total_charge.resize(sides_bytes);
+            return Err(Error::invalid(
+                "property path could not allocate start chunk",
+            ));
+        }
+        self.drain_into_chunk(bound, &mut out);
+        let next_bytes = self
+            .retained_bytes()
+            .saturating_add((out.capacity() as u64).saturating_mul(8));
+        total_charge.resize(next_bytes)?;
+        Ok(Some(out))
+    }
+
     /// The next start nodes in order, or `None` after the last.
+    #[cfg(test)]
     pub(super) fn next(&mut self, ctx: &Ctx, graph: &GraphFilter) -> Result<Option<Vec<u64>>> {
         let sides_charge = ctx.charge(0)?;
         let res = self.next_admitted(ctx, graph, &sides_charge)?;
@@ -12643,7 +12754,7 @@ fn grow_u64_admitted(
     vec: &mut Vec<u64>,
     add: usize,
     max_cap: usize,
-    charge: &Charge<'_>,
+    charge: &mut StartChargeMut<'_, '_>,
     other_bytes: u64,
 ) -> Result<()> {
     let need = vec
@@ -12695,7 +12806,7 @@ fn distinct_from(
     mut from: u64,
     graph: &GraphFilter,
     max_chunk: usize,
-    charge: &Charge<'_>,
+    charge: &mut StartChargeMut<'_, '_>,
     other_bytes: u64,
 ) -> Result<(Vec<u64>, Option<u64>)> {
     /// Rows of a value already taken that are read before seeking past it.
@@ -14376,6 +14487,106 @@ mod path_lookup_tests {
         assert_eq!(nodes.len(), 20_001);
         // each of the 70,000 quads once in SPO and once in OSP, and a row per chunk
         assert!(read <= 2 * 70_000 + 64, "{read} rows read");
+    }
+
+    /// Cursor refills in `PathWalk` must release the consumed merged chunk immediately and
+    /// count a surviving buffered `StartNodes` side only once, so a refill still fits when
+    /// another operator holds query memory leaving less free room than the retained side.
+    #[test]
+    fn walk_cursor_skewed_refill_charges_retained_side_once() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut data = String::new();
+        for i in 0..1_000usize {
+            data.push_str(&format!("<urn:a_subj:{i:04}> <urn:q> <urn:m_common> .\n"));
+        }
+        for i in 0..600usize {
+            data.push_str(&format!("<urn:m_common> <urn:r> <urn:z_obj:{i:04}> .\n"));
+        }
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let mut raw_ctx = Ctx::new(store.snapshot());
+        raw_ctx.mem_limit = 163_840;
+        let sv = raw_ctx.var("s");
+        let ov = raw_ctx.var("o");
+        let p_id = raw_ctx
+            .intern_term(&oxrdf::Term::NamedNode(
+                oxrdf::NamedNode::new("urn:p").unwrap(),
+            ))
+            .0;
+        let ctx = raw_ctx.into_shared();
+        let spec = PathSpec {
+            subj: PathEnd::Var(sv),
+            obj: PathEnd::Var(ov),
+            min: 0,
+            max_one: false,
+            simple: Some((p_id, false)),
+            preds: None,
+            graph: GraphFilter::Default,
+            graph_var: None,
+            edge_vars: None,
+            count: None,
+            src: None,
+        };
+        let mut walk = PathWalk::new(&ctx, &spec, &[sv, ov]).unwrap();
+        let mut starts_charge: Option<OwnedCharge> = None;
+
+        // First pull loads chunk 1 (512 low-ID subjects from SPO) while retaining a full
+        // buffered OSP side (512 high-ID objects = 4,096 B) across the refill boundary.
+        let mut yielded = 0usize;
+        let first = walk.next(&ctx, &mut starts_charge).unwrap().unwrap();
+        yielded += first.len();
+        let side_retained = walk.cursor.as_ref().unwrap().retained_bytes();
+        assert!(
+            side_retained >= 3_500,
+            "expected skewed merge to retain >= 3,500 B on OSP side, got {side_retained}"
+        );
+
+        // Charge other query memory leaving only 1,500 B free while chunk 1 + retained
+        // side are live, then drain chunk 1 and trigger chunk 2 refill.
+        let mut other = OwnedCharge::new(&ctx, ctx.memory_room().saturating_sub(1_500)).unwrap();
+        let chunk1_len = walk.starts.as_ref().unwrap().len();
+        for _ in 1..chunk1_len {
+            let t = walk.next(&ctx, &mut starts_charge).unwrap().unwrap();
+            yielded += t.len();
+        }
+        // This pull drops chunk 1, releases chunk 1's charge, and refills chunk 2 with a
+        // small dynamic chunk while OSP's retained side is still buffered.
+        let t2 = walk.next(&ctx, &mut starts_charge).unwrap().unwrap();
+        yielded += t2.len();
+        let side_after_c2 = walk.cursor.as_ref().unwrap().retained_bytes();
+        let chunk2_bytes = (walk.starts.as_ref().unwrap().capacity() as u64) * 8;
+        assert!(
+            side_after_c2 >= 3_500 && chunk2_bytes < side_after_c2 / 2,
+            "expected retained OSP side ({side_after_c2} B) to exceed chunk 2 ({chunk2_bytes} B)"
+        );
+
+        // Tighten `other` again so that even AFTER chunk 2 drops, free room (< 2,000 B) is
+        // strictly less than `side_after_c2` (>= 4,096 B). Double-charging the surviving
+        // side would fail with BudgetExceeded; charging it once succeeds cleanly.
+        let new_other = other
+            .bytes()
+            .saturating_add(ctx.memory_room().saturating_sub(1_500));
+        other.resize(new_other).unwrap();
+        assert!(
+            ctx.memory_room().saturating_add(chunk2_bytes) < side_after_c2,
+            "test must leave less post-drop room than retained side to catch double-charging"
+        );
+
+        while let Some(t) = walk.next(&ctx, &mut starts_charge).unwrap() {
+            yielded += t.len();
+        }
+        assert_eq!(yielded, 1_601);
+        assert!(
+            ctx.mem_peak() <= ctx.mem_limit,
+            "cursor walk peak {} exceeded mem_limit {}",
+            ctx.mem_peak(),
+            ctx.mem_limit
+        );
     }
 
     /// A lookup that reads many index rows checks the deadline even when the active
