@@ -945,7 +945,7 @@ async fn renamed_channels_do_not_add_threads_without_bound() {
             "delivery": {"attempts": 1, "backoffSecs": 1, "maxBackoffSecs": 1, "timeoutSecs": 20},
         })
     };
-    let lanes = |st: &AppState| st.notifier.shared.inner.lock().lanes.len();
+    let lanes = |st: &AppState| st.notifier.test_lane_count();
     let mut previous: Option<&str> = None;
     for prefix in ["a", "b", "c"] {
         let mut body = set(prefix);
@@ -978,14 +978,14 @@ async fn a_removed_channel_gives_back_its_queue() {
     .await;
     raise(&f.st, event("backup.failed"), None, Utc::now());
     settled(&f.st, "hook", 1).await;
-    assert!(f.st.notifier.shared.inner.lock().lanes.contains_key("hook"));
+    assert!(f.st.notifier.test_has_lane("hook"));
     let (s, v) = f
         .patch(json!({"channels": {"hook": null}, "routes": {"*": null}}))
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let mut gone = false;
     for _ in 0..100 {
-        if !f.st.notifier.shared.inner.lock().lanes.contains_key("hook") {
+        if !f.st.notifier.test_has_lane("hook") {
             gone = true;
             break;
         }

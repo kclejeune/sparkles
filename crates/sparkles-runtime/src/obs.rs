@@ -2780,6 +2780,11 @@ fn render_algo_view_metrics(out: &mut String) {
         "counter",
         "Background view-only requests that joined a run already in progress.",
     );
+    emit(
+        "sparkles_algo_view_cache_refused_total",
+        "counter",
+        "View-only results not kept because they exceeded the cache or the memory pool had no room.",
+    );
 }
 
 /// What the read path asked of the kernel and decoded since the process started, as
@@ -3394,5 +3399,42 @@ mod tests {
         m.rename("a", "b");
         assert!(Arc::ptr_eq(&a, &m.series(Some("b")).1));
         assert!(!Arc::ptr_eq(&a, &m.series(Some("a")).1));
+    }
+
+    #[test]
+    fn algo_view_cache_metrics_fallback_emits_all_six_families() {
+        assert!(
+            ALGO_VIEW_METRICS.get().is_none(),
+            "sparkles-runtime unit test should run before sparkles-http registers its renderer"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let st = AppState::new(
+            dir.path(),
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let out = render_prometheus(&st);
+        for (name, kind) in [
+            ("sparkles_algo_view_cache_entries", "gauge"),
+            ("sparkles_algo_view_cache_bytes", "gauge"),
+            ("sparkles_algo_view_cache_hits_total", "counter"),
+            ("sparkles_algo_view_cache_misses_total", "counter"),
+            ("sparkles_algo_view_cache_joins_total", "counter"),
+            ("sparkles_algo_view_cache_refused_total", "counter"),
+        ] {
+            assert!(
+                out.contains(&format!("# HELP {name} ")),
+                "missing HELP for {name}"
+            );
+            assert!(
+                out.contains(&format!("# TYPE {name} {kind}\n")),
+                "missing TYPE for {name}"
+            );
+            assert!(
+                out.contains(&format!("{name} 0\n")),
+                "missing zero series for {name}"
+            );
+        }
     }
 }

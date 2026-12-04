@@ -117,20 +117,29 @@ pub enum Raised {
 /// The notifier's state (`AppState::notifier`).
 #[derive(Default)]
 pub struct Notifier {
+    shared: Arc<Shared>,
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+impl Notifier {
     #[doc(hidden)]
-    pub shared: Arc<Shared>,
+    pub fn test_lane_count(&self) -> usize {
+        self.shared.inner.lock().lanes.len()
+    }
+
+    #[doc(hidden)]
+    pub fn test_has_lane(&self, name: &str) -> bool {
+        self.shared.inner.lock().lanes.contains_key(name)
+    }
 }
 
 #[derive(Default)]
-#[doc(hidden)]
-pub struct Shared {
-    #[doc(hidden)]
-    pub inner: Mutex<Inner>,
+struct Shared {
+    inner: Mutex<Inner>,
 }
 
 /// The queue of one channel and the state of its worker thread.
-#[doc(hidden)]
-pub struct Lane {
+struct Lane {
     queue: Vec<Job>,
     /// the deliveries the queue holds, the one in flight included
     capacity: usize,
@@ -212,11 +221,9 @@ struct ChannelStatus {
 }
 
 #[derive(Default)]
-#[doc(hidden)]
-pub struct Inner {
+struct Inner {
     /// the channels' queues, by channel name
-    #[doc(hidden)]
-    pub lanes: BTreeMap<String, Lane>,
+    lanes: BTreeMap<String, Lane>,
     /// the keys of lasting conditions, read from the state file at the first use
     active: Option<BTreeMap<String, Active>>,
     channels: BTreeMap<String, ChannelStatus>,

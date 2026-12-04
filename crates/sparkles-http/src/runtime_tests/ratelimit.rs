@@ -495,7 +495,7 @@ async fn trusted_proxies_key_by_forwarded_client() {
     let r = s.call("GET", Q, "198.51.100.1", &via("203.0.113.10")).await;
     assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(s.rl.stats().untrusted_forwarded, 2);
-    assert!(s.rl.forwarded_warned.load(Ordering::Relaxed));
+    assert!(s.rl.test_forwarded_warned().load(Ordering::Relaxed));
 }
 
 #[tokio::test]
@@ -970,10 +970,10 @@ async fn reservations_are_refunded_unless_the_request_fails() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(hdr(&r, "ratelimit"), "\"preauth\";r=1;t=30");
     // concurrent checks cannot all start: a reservation holds the failure it may cost
-    let inner = rl.inner.load_full();
+    let inner = rl.test_inner().load_full();
     let admission = || {
         let client = ClientKey::ip("192.0.2.1".parse().unwrap());
-        Admission::new(inner.clone(), client, rl.clock.clone()).unwrap()
+        Admission::new(inner.clone(), client, rl.test_clock().clone()).unwrap()
     };
     let (a, b) = (admission(), admission());
     assert!(a.reserve());
@@ -1040,7 +1040,7 @@ async fn evicted_debts_are_remembered_and_evictions_counted() {
         StatusCode::TOO_MANY_REQUESTS
     );
     // churn the cache with clients seen more often until the first one is evicted
-    let inner = rl.inner.load_full();
+    let inner = rl.test_inner().load_full();
     let key = SlotKey {
         policy: inner.policies[0].id,
         client: ClientKey::ip("192.0.2.1".parse().unwrap()),

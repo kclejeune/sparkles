@@ -62,9 +62,7 @@ fn pipeline() -> &'static Pipeline {
         let providers = sdk::Providers::with(Some(tp), Some(meter.clone()));
         let subscriber = tracing_subscriber::registry().with(providers.layers());
         tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
-        QUERY_TEXT.store(true, Ordering::Relaxed);
-        PLAN_SPANS.store(true, Ordering::Relaxed);
-        ON.store(true, Ordering::Relaxed);
+        enable_for_tests(true, true);
         Pipeline {
             spans,
             metrics,

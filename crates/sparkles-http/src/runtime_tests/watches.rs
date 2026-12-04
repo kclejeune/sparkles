@@ -635,7 +635,7 @@ async fn matches_and_cursors_survive_a_restart() {
     assert_eq!(commits(&s.matched("bob", &id).await), vec![first]);
     // a new follower and a fresh read of the file, as after a restart
     s.f = Followers::default();
-    *s.st.watches.inner.lock() = Inner::default();
+    s.st.watches.test_reset_inner();
     s.update("alice", "main", &label("urn:a", "A2")).await;
     let second = s.head();
     assert_eq!(commits(&s.matched("bob", &id).await), vec![first, second]);
@@ -1275,7 +1275,7 @@ async fn an_unrecorded_revocation_outlasts_a_full_memory() {
         .await;
     {
         // owners whose words could not be recorded either fill the memory
-        let mut m = s.st.watches.vouched.lock();
+        let mut m = s.st.watches.test_vouched().lock();
         for i in m.len()..VOUCHED_MAX {
             let owner = Owner::named(Kind::Proxy, &format!("p{i}"));
             m.insert(
@@ -1362,7 +1362,7 @@ async fn a_retried_record_reaches_the_follower_once() {
     );
     // the word is forgotten, as a full memory forgets recorded words
     s.st.watches
-        .vouched
+        .test_vouched()
         .lock()
         .remove(&Owner::named(Kind::Proxy, "pam").key());
     s.update("alice", "main", &label("urn:a", "A2")).await;
@@ -1401,7 +1401,7 @@ async fn unrecorded_words_are_kept_only_for_owners_of_watches() {
         .await;
     mode(0o700);
     let pam = Owner::named(Kind::Proxy, "pam").key();
-    assert!(s.st.watches.vouched.lock()[&pam].pending);
+    assert!(s.st.watches.test_vouched().lock()[&pam].pending);
     // pam's last watch goes, and the memory fills
     s.st.watches.remove_where(&s.st, |x| x.id == w.id);
     let who = |n: usize| Identity {
@@ -1414,7 +1414,7 @@ async fn unrecorded_words_are_kept_only_for_owners_of_watches() {
         s.st.watches
             .vouched(&s.st, &who(n), true, &EmailClaim::Unknown, Utc::now());
     }
-    let m = s.st.watches.vouched.lock();
+    let m = s.st.watches.test_vouched().lock();
     assert!(
         !m.contains_key(&pam),
         "the word of an owner without watches was kept"
@@ -1429,7 +1429,7 @@ async fn unrecorded_words_are_kept_only_for_owners_of_watches() {
         r.st.watches
             .vouched(&r.st, &who(n), true, &EmailClaim::Unknown, Utc::now());
     }
-    let n = r.st.watches.vouched.lock().len();
+    let n = r.st.watches.test_vouched().lock().len();
     assert!(n <= VOUCHED_MAX, "{n}");
 }
 

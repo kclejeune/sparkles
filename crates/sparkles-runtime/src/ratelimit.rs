@@ -1217,17 +1217,32 @@ impl Inner {
 
 /// Rate and concurrency limits of a server; shared by every request.
 pub struct RateLimiter {
-    #[doc(hidden)]
-    pub inner: ArcSwap<Inner>,
+    inner: ArcSwap<Inner>,
     registry: Registry,
     evictions: Arc<AtomicU64>,
-    #[doc(hidden)]
-    pub clock: Clock,
+    clock: Clock,
     keyer: Arc<dyn ClientKeyer>,
     /// requests with a forwarding header from a peer that is not a trusted proxy
     untrusted_forwarded: AtomicU64,
+    forwarded_warned: AtomicBool,
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+impl RateLimiter {
     #[doc(hidden)]
-    pub forwarded_warned: AtomicBool,
+    pub fn test_inner(&self) -> &ArcSwap<Inner> {
+        &self.inner
+    }
+
+    #[doc(hidden)]
+    pub fn test_clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    #[doc(hidden)]
+    pub fn test_forwarded_warned(&self) -> &AtomicBool {
+        &self.forwarded_warned
+    }
 }
 
 /// The size of a limiter's client state (the `sparkles_rate_limit_*` metrics).
@@ -1794,8 +1809,7 @@ struct AdmissionState {
     inner: Arc<Inner>,
     /// the client's policy and key, then its /48's (IPv6 only)
     slots: Vec<(u32, ClientKey)>,
-    #[doc(hidden)]
-    pub clock: Clock,
+    clock: Clock,
     reserved: AtomicU32,
 }
 

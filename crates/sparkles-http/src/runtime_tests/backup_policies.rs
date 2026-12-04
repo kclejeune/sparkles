@@ -949,7 +949,7 @@ async fn one_catch_up_run_after_a_restart() {
     let again = Policies::load(&s.backup_dir(), &Registry::default()).unwrap();
     assert_eq!(again.runs("hourly", 10).len(), 2);
     assert_eq!(
-        again.inner.lock().state.policies["hourly"]
+        again.test_inner().lock().state.policies["hourly"]
             .last_scheduled_for
             .as_deref(),
         Some("2026-09-30T13:00:00.000Z")
@@ -1377,7 +1377,7 @@ fn the_run_history_is_a_ring() {
     let dir = tempfile::tempdir().unwrap();
     let p = Policies::load(dir.path(), &Registry::default()).unwrap();
     {
-        let mut inner = p.inner.lock();
+        let mut inner = p.test_inner().lock();
         let run = |i: usize| PolicyRun {
             id: i.to_string(),
             policy: "p".into(),
@@ -1692,7 +1692,7 @@ async fn a_weekday_policy_is_not_overdue_over_the_weekend() {
     // the last success was on Friday 2 October at 23:00
     s.b()
         .policies
-        .inner
+        .test_inner()
         .lock()
         .state
         .policies

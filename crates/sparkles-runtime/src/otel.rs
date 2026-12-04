@@ -32,12 +32,17 @@ use tracing::Span;
 #[doc(hidden)]
 pub mod sdk;
 
+static ON: AtomicBool = AtomicBool::new(false);
+static QUERY_TEXT: AtomicBool = AtomicBool::new(false);
+static PLAN_SPANS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(test, feature = "failpoints"))]
 #[doc(hidden)]
-pub static ON: AtomicBool = AtomicBool::new(false);
-#[doc(hidden)]
-pub static QUERY_TEXT: AtomicBool = AtomicBool::new(false);
-#[doc(hidden)]
-pub static PLAN_SPANS: AtomicBool = AtomicBool::new(false);
+pub fn enable_for_tests(query_text: bool, plan_spans: bool) {
+    QUERY_TEXT.store(query_text, Ordering::Relaxed);
+    PLAN_SPANS.store(plan_spans, Ordering::Relaxed);
+    ON.store(true, Ordering::Relaxed);
+}
 
 /// Whether OpenTelemetry is exporting.
 #[inline]

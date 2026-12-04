@@ -50,8 +50,15 @@ pub struct AutoCompact {
     pub io_bytes_per_sec: Option<u64>,
     /// automatic compactions running at once on the server
     pub max_running: usize,
+    states: Mutex<HashMap<String, DsState>>,
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+impl AutoCompact {
     #[doc(hidden)]
-    pub states: Mutex<HashMap<String, DsState>>,
+    pub fn test_states(&self) -> &Mutex<HashMap<String, DsState>> {
+        &self.states
+    }
 }
 
 impl Default for AutoCompact {

@@ -45,9 +45,12 @@ use uuid::Uuid;
 
 type St = State<Arc<AppState>>;
 
-/// The routes, merged into `sparkles_http::router` before its layers. `dump_fallback`
-/// handles `POST /$/backups/{ds}` when the request is not a JSON repository backup
-/// (Fuseki's alias for `POST /$/backup/{ds}`).
+/// The routes, merged into `sparkles_http::router` before its layers.
+///
+/// `dump_fallback` handles `POST /$/backups/{ds}` when the request is not a JSON repository
+/// backup (Fuseki's alias for `POST /$/backup/{ds}`). Accepting it as a callback keeps
+/// `sparkles-runtime` decoupled from `sparkles-http` instead of calling back into the
+/// downstream HTTP handler crate.
 pub fn routes<F, Fut>(dump_fallback: F) -> Router<Arc<AppState>>
 where
     F: Fn(St, Path<String>, Uri) -> Fut + Clone + Send + Sync + 'static,

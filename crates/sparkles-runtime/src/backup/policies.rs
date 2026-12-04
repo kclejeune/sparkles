@@ -284,12 +284,19 @@ pub struct Inner {
 /// (`BackupState::policies`).
 pub struct Policies {
     dir: PathBuf,
-    #[doc(hidden)]
-    pub inner: Mutex<Inner>,
+    inner: Mutex<Inner>,
     clock: RwLock<Arc<dyn Clock>>,
     engine: RwLock<Arc<dyn Engine>>,
     /// the scheduler said once that a read-only server runs no policies
     read_only_logged: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+impl Policies {
+    #[doc(hidden)]
+    pub fn test_inner(&self) -> &Mutex<Inner> {
+        &self.inner
+    }
 }
 
 /// Read a JSON file (the default when it does not exist). A file registered in

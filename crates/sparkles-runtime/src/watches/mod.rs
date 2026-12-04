@@ -309,13 +309,11 @@ pub struct Vouch {
 /// The watches of the server (`AppState::watches`).
 #[derive(Default)]
 pub struct Watches {
-    #[doc(hidden)]
-    pub inner: Mutex<Inner>,
+    inner: Mutex<Inner>,
     /// what providers and proxies last vouched for each OIDC or proxy identity, by
     /// owner key, and when it was last written to the owner's watches; the lock is
     /// taken before `inner`, never after
-    #[doc(hidden)]
-    pub vouched: Mutex<std::collections::HashMap<String, Vouch>>,
+    vouched: Mutex<std::collections::HashMap<String, Vouch>>,
     /// the matches that wait to be mailed to their owners
     pub batches: deliver::Batches,
     /// runs in `create` after the owner's vouched word is read (tests)
@@ -332,9 +330,21 @@ pub struct Watches {
     version: AtomicU64,
 }
 
+#[cfg(any(test, feature = "failpoints"))]
+impl Watches {
+    #[doc(hidden)]
+    pub fn test_reset_inner(&self) {
+        *self.inner.lock() = Inner::default();
+    }
+
+    #[doc(hidden)]
+    pub fn test_vouched(&self) -> &Mutex<std::collections::HashMap<String, Vouch>> {
+        &self.vouched
+    }
+}
+
 #[derive(Default)]
-#[doc(hidden)]
-pub struct Inner {
+struct Inner {
     /// `None` until first read; `Err` for a file that is refused
     body: Option<Result<Body, String>>,
     /// a cursor moved since the last save

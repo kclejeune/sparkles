@@ -1,6 +1,11 @@
 //! Shared HTTP request/response substrate used by `sparkles-runtime` domain routes and
-//! re-exported by `sparkles-http` (which owns the HTTP router, middleware, and protocol
-//! handlers).
+//! re-exported by `sparkles-http`.
+//!
+//! To keep the workspace crate graph strictly acyclic (`sparkles-runtime` -> `sparkles-http`
+//! -> `sparkles-mcp` / `sparkles-server`), the HTTP server router (`router`,
+//! `router_with_extra`, `ExtraRoutes`), SPARQL/GSP/Fuseki protocol handlers, query runner
+//! (`run_query`), and cache warming (`warm`) live in the downstream `sparkles_http` crate
+//! rather than being re-exported here.
 
 use crate::auth::{Level, Principal};
 use crate::obs::{CancelOnDrop, Outcome, RequestReport};
