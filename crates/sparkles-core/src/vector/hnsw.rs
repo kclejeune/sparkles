@@ -162,15 +162,26 @@ impl NodeMask {
         self.count
     }
 
-    /// Pick up to `max_seeds` evenly distributed accepted node IDs from the mask.
-    pub(crate) fn sample_seeds(&self, max_seeds: usize, out: &mut Vec<u32>) {
+    /// Pick up to `max_seeds` evenly distributed accepted node IDs from the mask, polling
+    /// `check` every 4,096 words scanned so sparse masks respect cancellation.
+    pub(crate) fn sample_seeds(
+        &self,
+        max_seeds: usize,
+        out: &mut Vec<u32>,
+        check: &dyn Fn() -> crate::error::Result<()>,
+    ) -> crate::error::Result<()> {
         if self.count == 0 || max_seeds == 0 || self.words.is_empty() {
-            return;
+            return Ok(());
         }
         let want = max_seeds.min(self.count);
         let wlen = self.words.len();
+        let mut examined = 0usize;
         if wlen <= want {
             for (wi, &word) in self.words.iter().enumerate() {
+                if examined & 4095 == 4095 {
+                    check()?;
+                }
+                examined += 1;
                 let mut w = word;
                 while w != 0 && out.len() < want {
                     let id = (wi << 6) + w.trailing_zeros() as usize;
@@ -183,12 +194,16 @@ impl NodeMask {
                     break;
                 }
             }
-            return;
+            return Ok(());
         }
         for b in 0..want {
             let lo = b * wlen / want;
             let hi = (b + 1) * wlen / want;
             for (wi, &word) in self.words[lo..hi].iter().enumerate() {
+                if examined & 4095 == 4095 {
+                    check()?;
+                }
+                examined += 1;
                 if word != 0 {
                     let id = ((lo + wi) << 6) + word.trailing_zeros() as usize;
                     if id < self.len {
@@ -200,6 +215,10 @@ impl NodeMask {
         }
         if out.len() < want {
             for (wi, &word) in self.words.iter().enumerate() {
+                if examined & 4095 == 4095 {
+                    check()?;
+                }
+                examined += 1;
                 let mut w = word;
                 while w != 0 && out.len() < want {
                     let id = ((wi << 6) + w.trailing_zeros() as usize) as u32;
@@ -213,6 +232,7 @@ impl NodeMask {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -282,6 +302,20 @@ impl VisitState<'_> {
     }
 }
 
+/// Grow the thread-local visited arena to at least `n` entries under the caller's active
+/// reallocation reservation before any later allocations drop the old-buffer charge.
+fn ensure_visited(n: usize) {
+    VISITED.with(|v| {
+        let mut v = v.borrow_mut();
+        let (marks, stamp) = &mut *v;
+        if marks.len() < n {
+            marks.clear();
+            marks.resize(n, 0);
+            *stamp = 0;
+        }
+    });
+}
+
 fn with_visit_state<R>(n: usize, f: impl FnOnce(&mut VisitState<'_>) -> R) -> R {
     VISITED.with(|v| {
         let mut v = v.borrow_mut();
@@ -322,13 +356,14 @@ pub(crate) fn search_layer(
     accept: &dyn Fn(u32) -> bool,
     visit: &mut dyn FnMut(u32) -> bool,
 ) -> Vec<Near> {
+    let accept_ok = |x: u32| Ok(accept(x));
     search_layer_admitted(
         eps,
         ef,
         dist,
         &|_| {},
         links,
-        accept,
+        &accept_ok,
         visit,
         64,
         &|| Ok(()),
@@ -344,7 +379,7 @@ fn search_layer_admitted(
     dist: &dyn Fn(u32) -> f32,
     prefetch: &dyn Fn(u32),
     links: &dyn Fn(u32, &mut Vec<u32>),
-    accept: &dyn Fn(u32) -> bool,
+    accept: &dyn Fn(u32) -> crate::error::Result<bool>,
     visit: &mut dyn FnMut(u32) -> bool,
     links_cap: usize,
     check: &dyn Fn() -> crate::error::Result<()>,
@@ -364,7 +399,7 @@ fn search_layer_admitted(
             continue;
         }
         cand.push(Reverse(e));
-        if accept(e.1) {
+        if accept(e.1)? {
             best.push(e);
             if best.len() > ef {
                 best.pop();
@@ -401,7 +436,7 @@ fn search_layer_admitted(
                     admit(fixed.saturating_add(candidate_bytes(old.saturating_add(new))))?;
                 }
                 cand.push(Reverse(Near(d, n)));
-                if accept(n) {
+                if accept(n)? {
                     best.push(Near(d, n));
                     if best.len() > ef {
                         best.pop();
@@ -690,7 +725,7 @@ pub(super) fn search_with_admit(
     dist: &dyn Fn(u32) -> f32,
     prefetch: &dyn Fn(u32),
     ef: usize,
-    accept: &dyn Fn(u32) -> bool,
+    accept: &dyn Fn(u32) -> crate::error::Result<bool>,
     mask: Option<&NodeMask>,
     m: usize,
     links_cap: usize,
@@ -727,8 +762,11 @@ pub(super) fn search_with_admit(
             .saturating_add(growth_bytes)
             .saturating_add(near_bytes(1)),
     )?;
+    // Perform any visited-arena growth immediately while `growth_bytes` is reserved, so
+    // layer-0-only graphs never drop the old-buffer charge before resizing.
+    ensure_visited(n);
     let mut eps = vec![Near(dist(ep), ep)];
-    let all = |_: u32| true;
+    let all = |_: u32| Ok(true);
     for l in (1..=top).rev() {
         check()?;
         let links = |x: u32, out: &mut Vec<u32>| g.links(l, x, out);
@@ -754,7 +792,7 @@ pub(super) fn search_with_admit(
         if mask.count().saturating_mul(2) >= n {
             // High selectivity (>= 50%): standard full-graph traversal with 1-cycle
             // bitmask checks keeps full HNSW connectivity without 2-hop overhead.
-            let mask_accept = |x: u32| mask.get(x);
+            let mask_accept = |x: u32| Ok(mask.get(x));
             let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
             with_visited(n, |visit| {
                 search_layer_admitted(
@@ -780,7 +818,7 @@ pub(super) fn search_with_admit(
                     ),
             )?;
             let mut seeds = Vec::with_capacity(FILTERED_SEEDS);
-            mask.sample_seeds(FILTERED_SEEDS, &mut seeds);
+            mask.sample_seeds(FILTERED_SEEDS, &mut seeds, check)?;
             for &s in &seeds {
                 prefetch(s);
             }
@@ -1422,7 +1460,7 @@ mod tests {
                     &|x| l2(q, &pts.0[x as usize]),
                     &|_| {},
                     64,
-                    &|x| mask.get(x),
+                    &|x| Ok(mask.get(x)),
                     Some(&mask),
                     g.m,
                     (2 * g.m).max(64),
@@ -1464,7 +1502,7 @@ mod tests {
                 &|x| l2(q, &pts.0[x as usize]),
                 &|_| {},
                 64,
-                &|x| corr.get(x),
+                &|x| Ok(corr.get(x)),
                 Some(&corr),
                 g.m,
                 (2 * g.m).max(64),
@@ -1488,7 +1526,7 @@ mod tests {
             &|x| l2(&queries[0], &pts.0[x as usize]),
             &|_| {},
             64,
-            &|x| empty_mask.get(x),
+            &|x| Ok(empty_mask.get(x)),
             Some(&empty_mask),
             g.m,
             (2 * g.m).max(64),
@@ -1522,7 +1560,7 @@ mod tests {
             &|x| l2(q, &pts.0[x as usize]),
             &|_| {},
             64,
-            &|x| mask.get(x),
+            &|x| Ok(mask.get(x)),
             Some(&mask),
             g.m,
             (2 * g.m).max(64),
@@ -1538,7 +1576,7 @@ mod tests {
             &|x| l2(q, &pts.0[x as usize]),
             &|_| {},
             64,
-            &|x| mask.get(x),
+            &|x| Ok(mask.get(x)),
             Some(&mask),
             g.m,
             (2 * g.m).max(64),
@@ -1556,7 +1594,7 @@ mod tests {
             &|x| l2(q, &pts.0[x as usize]),
             &|_| {},
             64,
-            &|x| mask.get(x),
+            &|x| Ok(mask.get(x)),
             Some(&mask),
             g.m,
             (2 * g.m).max(64),
@@ -1574,5 +1612,105 @@ mod tests {
             },
         );
         assert!(matches!(err, Err(crate::error::Error::BudgetExceeded(_))));
+    }
+
+    #[test]
+    fn layer0_only_seed_search_grows_visited_arena_under_initial_reservation() {
+        // Build both graphs on the parent thread so `Builder::insert_all` does not pre-grow
+        // the test thread's TLS `VISITED` arena before the search under test runs.
+        let p = Params {
+            m: 4,
+            ef_construction: 16,
+            seed: 1,
+            sequential: true,
+        };
+        let small_pts = Points(points(1024, 11));
+        let small = Graph::build(&small_pts, &p, &ctl()).unwrap();
+
+        let big_pts = Points(points(2048, 22));
+        let b = Builder::new(&big_pts, &p, vec![0u8; 2048]);
+        let order: Vec<u32> = (0..2048).collect();
+        assert!(b.insert_all(&order, &ctl()));
+        let big = b.freeze();
+        assert_eq!(big.top, 0);
+
+        // Run on a fresh thread so thread-local `VISITED` starts empty, warms to 1024 on
+        // `small`, and then must grow 1024 -> 2048 under the initial reservation on `big`.
+        std::thread::spawn(move || {
+            let q = [0.5f32; 4];
+            let _ = search_with_admit(
+                &small,
+                &|x| l2(&q, &small_pts.0[x as usize]),
+                &|_| {},
+                8,
+                &|_| Ok(true),
+                None,
+                small.m,
+                64,
+                &|| Ok(()),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+
+            let mut mask = NodeMask::new(2048);
+            for i in (0..2048).step_by(10) {
+                mask.set(i as u32);
+            }
+            let mut admissions = Vec::new();
+            let mut arena_caps = Vec::new();
+            let _ = search_with_admit(
+                &big,
+                &|x| l2(&q, &big_pts.0[x as usize]),
+                &|_| {},
+                8,
+                &|x| Ok(mask.get(x)),
+                Some(&mask),
+                big.m,
+                64,
+                &|| Ok(()),
+                &mut |bytes| {
+                    admissions.push(bytes);
+                    VISITED.with(|v| arena_caps.push(v.try_borrow().ok().map(|b| b.0.capacity())));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(admissions.len() >= 2);
+            // First admission covers both old (1024) and new (2048) visited buffers while
+            // the arena is still at its pre-growth capacity (1024).
+            assert_eq!(arena_caps[0], Some(1024));
+            assert!(
+                admissions[0] >= (1024 + 2048) * size_of::<u32>() as u64,
+                "initial admission {} too small",
+                admissions[0]
+            );
+            // By the second admission (seed allocation), the arena must ALREADY have grown
+            // to >= 2048 so the old 1024-entry buffer is no longer live.
+            assert!(
+                arena_caps[1].is_some_and(|c| c >= 2048),
+                "visited arena must grow before seed admission drops growth_bytes: caps={arena_caps:?}"
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn seed_sampling_polls_cancellation_inside_large_sparse_mask() {
+        let n = 1_000_000usize;
+        let mut mask = NodeMask::new(n);
+        mask.set((n - 1) as u32);
+        let mut out = Vec::new();
+        let polls = AtomicUsize::new(0);
+        // Succeed on first poll, cancel on second poll while scanning empty words.
+        let err = mask.sample_seeds(8, &mut out, &|| {
+            if polls.fetch_add(1, Mem::Relaxed) >= 1 {
+                Err(crate::error::Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(err, Err(crate::error::Error::Cancelled)));
+        assert!(polls.load(Mem::Relaxed) >= 2);
     }
 }

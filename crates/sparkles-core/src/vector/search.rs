@@ -107,18 +107,26 @@ impl BoundedTopK {
         (k as u64).checked_mul(size_of::<Hit>() as u64)
     }
 
-    fn with_capacity(metric: Metric, k: usize) -> Self {
+    fn new(metric: Metric, k: usize) -> Self {
         if metric.higher_is_better() {
             BoundedTopK::Higher {
                 k,
-                heap: BinaryHeap::with_capacity(k),
+                heap: BinaryHeap::new(),
             }
         } else {
             BoundedTopK::Lower {
                 k,
-                heap: BinaryHeap::with_capacity(k),
+                heap: BinaryHeap::new(),
             }
         }
+    }
+
+    fn bytes(&self) -> u64 {
+        let cap = match self {
+            BoundedTopK::Higher { heap, .. } => heap.capacity(),
+            BoundedTopK::Lower { heap, .. } => heap.capacity(),
+        };
+        (cap as u64).saturating_mul(size_of::<Hit>() as u64)
     }
 
     #[inline]
@@ -130,6 +138,11 @@ impl BoundedTopK {
                 }
                 let item = WorstHigher(hit);
                 if heap.len() < *k {
+                    if heap.len() == heap.capacity() {
+                        let next =
+                            vec_grown(heap.capacity(), heap.len(), 1, size_of::<Hit>()).min(*k);
+                        heap.reserve_exact(next - heap.len());
+                    }
                     heap.push(item);
                 } else if let Some(mut worst) = heap.peek_mut()
                     && item < *worst
@@ -143,6 +156,11 @@ impl BoundedTopK {
                 }
                 let item = WorstLower(hit);
                 if heap.len() < *k {
+                    if heap.len() == heap.capacity() {
+                        let next =
+                            vec_grown(heap.capacity(), heap.len(), 1, size_of::<Hit>()).min(*k);
+                        heap.reserve_exact(next - heap.len());
+                    }
                     heap.push(item);
                 } else if let Some(mut worst) = heap.peek_mut()
                     && item < *worst
@@ -151,6 +169,55 @@ impl BoundedTopK {
                 }
             }
         }
+    }
+
+    #[inline]
+    fn push_charged(&mut self, hit: Hit, admit: &mut dyn FnMut(u64) -> Result<()>) -> Result<()> {
+        match self {
+            BoundedTopK::Higher { k, heap } => {
+                if *k == 0 {
+                    return Ok(());
+                }
+                let item = WorstHigher(hit);
+                if heap.len() < *k {
+                    if heap.len() == heap.capacity() {
+                        let old = heap.capacity();
+                        let next = vec_grown(old, heap.len(), 1, size_of::<Hit>()).min(*k);
+                        let charge = (old.saturating_add(next) as u64)
+                            .saturating_mul(size_of::<Hit>() as u64);
+                        admit(charge)?;
+                        heap.reserve_exact(next - heap.len());
+                    }
+                    heap.push(item);
+                } else if let Some(mut worst) = heap.peek_mut()
+                    && item < *worst
+                {
+                    *worst = item;
+                }
+            }
+            BoundedTopK::Lower { k, heap } => {
+                if *k == 0 {
+                    return Ok(());
+                }
+                let item = WorstLower(hit);
+                if heap.len() < *k {
+                    if heap.len() == heap.capacity() {
+                        let old = heap.capacity();
+                        let next = vec_grown(old, heap.len(), 1, size_of::<Hit>()).min(*k);
+                        let charge = (old.saturating_add(next) as u64)
+                            .saturating_mul(size_of::<Hit>() as u64);
+                        admit(charge)?;
+                        heap.reserve_exact(next - heap.len());
+                    }
+                    heap.push(item);
+                } else if let Some(mut worst) = heap.peek_mut()
+                    && item < *worst
+                {
+                    *worst = item;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn into_hits(self) -> Vec<Hit> {
@@ -311,13 +378,16 @@ pub(crate) fn search_with_admit(
     let del_est_bytes = table_bytes(table_capacity(del_count), size_of::<[u64; 3]>()) as u64;
     admit(del_est_bytes)?;
     let mut deleted: FxHashSet<[u64; 3]> = FxHashSet::default();
+    let mut deleted_in_graph = 0u64;
     if del_count > 0 {
         deleted.reserve(del_count);
         for (i, k) in snap.delta.del[pi].range(lo..=hi).enumerate() {
             if i.is_multiple_of(4096) {
                 check()?;
             }
-            deleted.insert([k[1], k[2], k[3]]);
+            if deleted.insert([k[1], k[2], k[3]]) && (q.graph)(k[3]) {
+                deleted_in_graph += 1;
+            }
         }
     }
     let del_bytes = table_bytes(deleted.capacity(), size_of::<[u64; 3]>()) as u64;
@@ -339,7 +409,17 @@ pub(crate) fn search_with_admit(
             Err(reason) => plan = Some(Err(reason)),
             Ok(h) => {
                 let guard = b.live.read();
-                let planned = plan_ann(&ctx, b, seg, &guard, h, del_bytes, check, admit)?;
+                let planned = plan_ann(
+                    &ctx,
+                    b,
+                    seg,
+                    &guard,
+                    h,
+                    deleted_in_graph,
+                    del_bytes,
+                    check,
+                    admit,
+                )?;
                 if planned.is_ok() {
                     live_guard = Some(guard);
                 }
@@ -544,14 +624,7 @@ fn inserted_rows_charged(
     {
         return Ok((Vec::new(), ins_count as u64, 0));
     }
-    let heap_cap = q.k.min(ins_count);
-    let heap_bytes = BoundedTopK::bytes_for(heap_cap).unwrap_or(u64::MAX);
-    admit(
-        base_bytes
-            .saturating_add(dimension_bytes(ins_dims))
-            .saturating_add(heap_bytes),
-    )?;
-    let mut top = BoundedTopK::with_capacity(q.metric, heap_cap);
+    let mut top = BoundedTopK::new(q.metric, q.k.min(ins_count));
     let mut covered = 0u64;
     let mut pending = 0u64;
     let mut prev_so: Option<(u64, u64)> = None;
@@ -577,7 +650,7 @@ fn inserted_rows_charged(
             if next != ins_dims.capacity() {
                 admit(
                     base_bytes
-                        .saturating_add(heap_bytes)
+                        .saturating_add(top.bytes())
                         .saturating_add(dimension_bytes(ins_dims))
                         .saturating_add(table_bytes(next, size_of::<usize>()) as u64),
                 )?;
@@ -609,18 +682,36 @@ fn inserted_rows_charged(
                         }
                     }
                     Some(r) => {
-                        top.push(r);
+                        top.push_charged(r, &mut |b| {
+                            admit(
+                                base_bytes
+                                    .saturating_add(dimension_bytes(ins_dims))
+                                    .saturating_add(b),
+                            )
+                        })?;
                         run_best = Some(hit);
                     }
                     None => run_best = Some(hit),
                 }
             } else {
-                top.push(hit);
+                top.push_charged(hit, &mut |b| {
+                    admit(
+                        base_bytes
+                            .saturating_add(dimension_bytes(ins_dims))
+                            .saturating_add(b),
+                    )
+                })?;
             }
         }
     }
     if let Some(r) = run_best {
-        top.push(r);
+        top.push_charged(r, &mut |b| {
+            admit(
+                base_bytes
+                    .saturating_add(dimension_bytes(ins_dims))
+                    .saturating_add(b),
+            )
+        })?;
     }
     Ok((top.into_hits(), covered, pending))
 }
@@ -704,6 +795,9 @@ fn ann_eligible(
 /// Selectivity-aware HNSW planner: routes medium/high selectivity (`>= 1%` and above
 /// `exact_threshold`) through filtered HNSW with a compact `NodeMask`, and routes very
 /// low selectivity (`< 1%` or `<= exact_threshold`) to exact parallel candidate scan.
+///
+/// Subject-filtered queries (`candidates:join`) stay exact by default per F04 unless the
+/// caller explicitly opts into HNSW expansion via `mode.ef`.
 #[allow(clippy::too_many_arguments)]
 fn plan_ann(
     ctx: &Ctx<'_>,
@@ -711,6 +805,7 @@ fn plan_ann(
     seg: &Segment,
     live: &LiveState,
     h: super::config::HnswConfig,
+    deleted_in_graph: u64,
     base_bytes: u64,
     check: &(dyn Fn() -> Result<()> + Sync),
     admit: &mut dyn FnMut(u64) -> Result<()>,
@@ -722,6 +817,10 @@ fn plan_ann(
     let min_nodes = b.config.exact_threshold.max(q.k);
 
     if let Some(subjects) = q.subjects {
+        if q.mode.ef.is_none() {
+            // F04 contract: default `candidates:join` always ranks bound subjects exactly.
+            return Ok(Err(Some("candidates:join")));
+        }
         if subjects.is_empty() {
             return Ok(Err(Some("no candidate subjects")));
         }
@@ -732,16 +831,22 @@ fn plan_ann(
             let mut matched = 0usize;
             let mut xi = 0usize;
             let mut prev_s: Option<u64> = None;
-            for (si, &s) in subjects.iter().enumerate() {
-                if si & 4095 == 4095 {
+            let mut examined = 0usize;
+            for &s in subjects {
+                if examined & 4095 == 4095 {
                     check()?;
                 }
+                examined += 1;
                 if prev_s == Some(s) {
                     continue;
                 }
                 prev_s = Some(s);
                 xi = gallop_node_subject(seg, &b.node_rows, xi, s);
                 while xi < g.nodes && seg.ids[b.node_rows[xi] as usize][0] == s {
+                    if examined & 4095 == 4095 {
+                        check()?;
+                    }
+                    examined += 1;
                     matched += 1;
                     xi += 1;
                     if matched > precheck_limit {
@@ -755,9 +860,10 @@ fn plan_ann(
             if matched <= precheck_limit && live.nodes() > 0 {
                 let base_id = live.base();
                 for j in 0..live.nodes() {
-                    if j & 4095 == 4095 {
+                    if examined & 4095 == 4095 {
                         check()?;
                     }
+                    examined += 1;
                     let (s, _) = live.key(base_id + j as u32);
                     if subjects.binary_search(&s).is_ok() {
                         matched += 1;
@@ -785,10 +891,12 @@ fn plan_ann(
         let mut prev_s: Option<u64> = None;
         let mut accepted_rows = 0u64;
         let mut accepted_subjects = 0usize;
-        for (si, &s) in subjects.iter().enumerate() {
-            if si & 4095 == 4095 {
+        let mut examined = 0usize;
+        for &s in subjects {
+            if examined & 4095 == 4095 {
                 check()?;
             }
+            examined += 1;
             if prev_s == Some(s) {
                 continue;
             }
@@ -800,16 +908,7 @@ fn plan_ann(
                 if seg.ids[r][0] != s {
                     break;
                 }
-                let end = seg.run_end(r);
-                let mut rows_ok = 0u64;
-                for i in r..end {
-                    if ctx.accepted(seg, i) {
-                        rows_ok += 1;
-                        if q.dedup {
-                            break;
-                        }
-                    }
-                }
+                let rows_ok = ctx.count_run_accepted(seg, r, q.dedup, &mut examined, check)?;
                 if rows_ok > 0 {
                     mask.set(xi as u32);
                     accepted_rows += rows_ok;
@@ -824,21 +923,16 @@ fn plan_ann(
         let base_id = live.base();
         let mut live_subjects: FxHashSet<u64> = FxHashSet::default();
         for j in 0..live.nodes() {
-            if j & 4095 == 4095 {
+            if examined & 4095 == 4095 {
                 check()?;
             }
+            examined += 1;
             let x = base_id + j as u32;
             let (s, _) = live.key(x);
             if subjects.binary_search(&s).is_err() {
                 continue;
             }
-            let mut rows_ok = 0u64;
-            for _ in ctx.live_rows(live, x) {
-                rows_ok += 1;
-                if q.dedup {
-                    break;
-                }
-            }
+            let rows_ok = ctx.count_live_accepted(live, x, q.dedup, &mut examined, check)?;
             if rows_ok > 0 {
                 mask.set(x);
                 accepted_rows += rows_ok;
@@ -848,6 +942,10 @@ fn plan_ann(
                         let mut found = false;
                         let mut k = p;
                         while k < g.nodes && seg.ids[b.node_rows[k] as usize][0] == s {
+                            if examined & 4095 == 4095 {
+                                check()?;
+                            }
+                            examined += 1;
                             if mask.get(k as u32) {
                                 found = true;
                                 break;
@@ -894,81 +992,73 @@ fn plan_ann(
         }));
     }
 
-    // No subject filter: check graph/delete selectivity.
-    let accepted = b.rows_in(q.graph).saturating_sub(ctx.deleted.len() as u64);
+    // No subject filter: classify graph and deletion selectivity strictly in node units
+    // so multi-graph quad copies and deletions in excluded graphs cannot skew routing.
     let pi = Perm::Pso.index();
     let inserted = ctx.snap.delta.ins[pi]
         .count_between(&[q.pred, 0, 0, 0], &[q.pred, u64::MAX, u64::MAX, u64::MAX])
         as u64;
-    if (accepted + inserted) as usize <= min_nodes {
-        return Ok(Err(Some("few rows")));
-    }
-    // With ACORN 2-hop traversal, HNSW stays effective down to 1% graph-filter selectivity.
-    if accepted.saturating_mul(100) < g.nodes as u64 {
-        return Ok(Err(Some("the active graph holds few of the rows")));
-    }
-    // Build a NodeMask for selective graph/delete filters (< 50% selectivity) so layer 0
-    // uses ACORN 2-hop predicate expansion.
-    if accepted.saturating_mul(2) < g.nodes as u64 {
-        let mask_bytes = NodeMask::bytes_for(total_nodes).unwrap_or(u64::MAX);
-        admit(base_bytes.saturating_add(mask_bytes))?;
-        let mut mask = NodeMask::new(total_nodes);
-        let mut accepted_rows = 0u64;
-        for (xi, &r_u32) in b.node_rows.iter().enumerate() {
-            if xi & 4095 == 4095 {
-                check()?;
+    let all_graphs_accepted = b.graph_rows.iter().all(|(gid, _)| (q.graph)(*gid));
+    if all_graphs_accepted {
+        let min_surviving_nodes = (g.nodes as u64).saturating_sub(deleted_in_graph);
+        if min_surviving_nodes.saturating_mul(2) >= g.nodes as u64 {
+            let accepted_rows = b.rows_in(q.graph).saturating_sub(deleted_in_graph);
+            if accepted_rows.saturating_add(inserted) as usize <= min_nodes {
+                return Ok(Err(Some("few rows")));
             }
-            let r = r_u32 as usize;
-            let end = seg.run_end(r);
-            let mut rows_ok = 0u64;
-            for i in r..end {
-                if ctx.accepted(seg, i) {
-                    rows_ok += 1;
-                    if q.dedup {
-                        break;
-                    }
-                }
-            }
-            if rows_ok > 0 {
-                mask.set(xi as u32);
-                accepted_rows += rows_ok;
-            }
+            return Ok(Ok(AnnPlan {
+                ef,
+                mask: None,
+                mask_bytes: 0,
+                accepted_rows,
+                accepted_subjects: None,
+            }));
         }
-        let base_id = live.base();
-        for j in 0..live.nodes() {
-            if j & 4095 == 4095 {
-                check()?;
-            }
-            let x = base_id + j as u32;
-            let mut rows_ok = 0u64;
-            for _ in ctx.live_rows(live, x) {
-                rows_ok += 1;
-                if q.dedup {
-                    break;
-                }
-            }
-            if rows_ok > 0 {
-                mask.set(x);
-                accepted_rows += rows_ok;
-            }
-        }
-        if mask.count() == 0 || mask.count().saturating_mul(100) < total_nodes {
-            return Ok(Err(Some("the active graph holds few of the rows")));
-        }
-        return Ok(Ok(AnnPlan {
-            ef,
-            mask: Some(mask),
-            mask_bytes,
-            accepted_rows,
-            accepted_subjects: None,
-        }));
     }
 
+    // Some graph is excluded or deletions in accepted graphs may exceed 50% of nodes:
+    // confirm exact node-level selectivity with a NodeMask before choosing traversal.
+    let rows_in_scope = b.rows_in(q.graph).saturating_sub(deleted_in_graph);
+    if rows_in_scope == 0 && live.nodes() == 0 {
+        if inserted as usize <= min_nodes {
+            return Ok(Err(Some("few rows")));
+        }
+        return Ok(Err(Some("the active graph holds few of the rows")));
+    }
+
+    let mask_bytes = NodeMask::bytes_for(total_nodes).unwrap_or(u64::MAX);
+    admit(base_bytes.saturating_add(mask_bytes))?;
+    let mut mask = NodeMask::new(total_nodes);
+    let mut accepted_rows = 0u64;
+    let mut examined = 0usize;
+    for (xi, &r_u32) in b.node_rows.iter().enumerate() {
+        let rows_ok = ctx.count_run_accepted(seg, r_u32 as usize, q.dedup, &mut examined, check)?;
+        if rows_ok > 0 {
+            mask.set(xi as u32);
+            accepted_rows += rows_ok;
+        }
+    }
+    let base_id = live.base();
+    for j in 0..live.nodes() {
+        let x = base_id + j as u32;
+        let rows_ok = ctx.count_live_accepted(live, x, q.dedup, &mut examined, check)?;
+        if rows_ok > 0 {
+            mask.set(x);
+            accepted_rows += rows_ok;
+        }
+    }
+    let node_count = mask.count();
+    if accepted_rows.saturating_add(inserted) as usize <= min_nodes {
+        return Ok(Err(Some("few rows")));
+    }
+    if node_count == 0 || node_count.saturating_mul(100) < total_nodes {
+        return Ok(Err(Some("the active graph holds few of the rows")));
+    }
     Ok(Ok(AnnPlan {
         ef,
-        mask: None,
-        mask_bytes: 0,
-        accepted_rows: accepted,
+        mask: Some(mask),
+        mask_bytes,
+        accepted_rows,
         accepted_subjects: None,
     }))
 }
@@ -983,6 +1073,111 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     fn accepted(&self, seg: &Segment, i: usize) -> bool {
         (self.q.graph)(seg.ids[i][2]) && !self.deleted.contains(&seg.ids[i])
+    }
+
+    /// Count accepted rows in the `(s, o)` run starting at `start`, polling `check` by
+    /// rows examined (including rejected rows) so large rejected runs remain cancellable.
+    fn count_run_accepted(
+        &self,
+        seg: &Segment,
+        start: usize,
+        dedup: bool,
+        examined: &mut usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        let [s, o, _] = seg.ids[start];
+        let mut i = start;
+        let mut ok = 0u64;
+        while i < seg.rows() && seg.ids[i][0] == s && seg.ids[i][1] == o {
+            if *examined & 4095 == 4095 {
+                check()?;
+            }
+            *examined += 1;
+            if self.accepted(seg, i) {
+                ok += 1;
+                if dedup {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        Ok(ok)
+    }
+
+    /// Whether the `(s, o)` run starting at `start` holds at least one accepted row,
+    /// polling `check` every 4,096 rows examined.
+    fn has_run_accepted(
+        &self,
+        seg: &Segment,
+        start: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<bool> {
+        let mut examined = 0usize;
+        Ok(self.count_run_accepted(seg, start, true, &mut examined, check)? > 0)
+    }
+
+    /// Count accepted delta rows of live node `x`, polling `check` by delta rows examined
+    /// (including rows in excluded graphs).
+    fn count_live_accepted(
+        &self,
+        live: &LiveState,
+        x: u32,
+        dedup: bool,
+        examined: &mut usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        let (s, o) = live.key(x);
+        let p = self.q.pred;
+        let mut ok = 0u64;
+        for k in self.snap.delta.ins[Perm::Pso.index()].range([p, s, o, 0]..=[p, s, o, u64::MAX]) {
+            if *examined & 4095 == 4095 {
+                check()?;
+            }
+            *examined += 1;
+            if (self.q.graph)(k[3]) {
+                ok += 1;
+                if dedup {
+                    break;
+                }
+            }
+        }
+        Ok(ok)
+    }
+
+    /// Whether live node `x` holds at least one accepted delta row, polling `check` every
+    /// 4,096 delta rows examined.
+    fn has_live_accepted(
+        &self,
+        live: &LiveState,
+        x: u32,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<bool> {
+        let mut examined = 0usize;
+        Ok(self.count_live_accepted(live, x, true, &mut examined, check)? > 0)
+    }
+
+    /// Visit accepted graph IDs of live node `x`, polling `check` by delta rows examined.
+    /// Stops early if `f` returns `Ok(false)`.
+    fn for_each_live_accepted(
+        &self,
+        live: &LiveState,
+        x: u32,
+        examined: &mut usize,
+        check: &dyn Fn() -> Result<()>,
+        mut f: impl FnMut(u64) -> Result<bool>,
+    ) -> Result<()> {
+        let (s, o) = live.key(x);
+        let p = self.q.pred;
+        for k in self.snap.delta.ins[Perm::Pso.index()].range([p, s, o, 0]..=[p, s, o, u64::MAX]) {
+            if *examined & 4095 == 4095 {
+                check()?;
+            }
+            *examined += 1;
+            if (self.q.graph)(k[3]) && !f(k[3])? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn hit(&self, seg: &Segment, i: usize) -> Option<Hit> {
@@ -1095,7 +1290,8 @@ impl Ctx<'_> {
     }
 
     /// Exact top-k scan over sorted `subjects` using parallel galloping merge and a
-    /// bounded size-`k` heap per chunk (no unbounded `Vec<Hit>`).
+    /// bounded size-`k` heap per chunk (no unbounded `Vec<Hit>`). Sparse queries grow
+    /// their heap dynamically under `admit` instead of pre-reserving `k` slots up front.
     fn subjects(
         &self,
         seg: &Segment,
@@ -1118,118 +1314,225 @@ impl Ctx<'_> {
             subjects.len()
         };
         let count = subjects.len().div_ceil(chunk_size);
-        let heap_cap = q.k.min(seg.rows());
-        let per_part = (size_of::<Result<(Vec<Hit>, u64)>>() as u64)
-            .saturating_add(BoundedTopK::bytes_for(heap_cap).unwrap_or(u64::MAX));
-        let parts_bytes = (count as u64).saturating_mul(per_part);
-        admit(parts_bytes)?;
 
-        let scan_chunk = |c: usize| -> Result<(Vec<Hit>, u64)> {
-            check()?;
+        // Locate each chunk's segment row window before admitting any heap memory so
+        // empty/unmatched windows allocate and charge nothing.
+        struct ChunkWindow {
+            start: usize,
+            end: usize,
+            seg_lo: usize,
+            seg_hi: usize,
+            cap: usize,
+        }
+        let mut windows = Vec::with_capacity(count);
+        for c in 0..count {
             let start = c * chunk_size;
             let end = (start + chunk_size).min(subjects.len());
             let slice = &subjects[start..end];
-            let prev_boundary = (start > 0).then(|| subjects[start - 1]);
-
             let seg_lo = seg.ids.partition_point(|r| r[0] < slice[0]);
             if seg_lo >= seg.rows() {
-                return Ok((Vec::new(), 0));
+                continue;
             }
             let last_s = slice[slice.len() - 1];
             if seg.ids[seg_lo][0] > last_s {
-                return Ok((Vec::new(), 0));
+                continue;
             }
             let seg_hi = seg_lo + seg.ids[seg_lo..].partition_point(|r| r[0] <= last_s);
-            let window = &seg.ids[seg_lo..seg_hi];
+            if seg_lo == seg_hi {
+                continue;
+            }
+            let mut cap = q.k.min(seg_hi - seg_lo);
+            if q.distinct_subject {
+                cap = cap.min(end - start);
+            }
+            windows.push(ChunkWindow {
+                start,
+                end,
+                seg_lo,
+                seg_hi,
+                cap,
+            });
+        }
+        if windows.is_empty() {
+            check()?;
+            return Ok(Vec::new());
+        }
 
-            let mut top = BoundedTopK::with_capacity(q.metric, heap_cap);
-            let mut pos = 0usize;
-            let mut prev_s = prev_boundary;
+        // Helper for single-threaded charged dynamic growth (used for single-chunk queries
+        // and as a low-memory fallback when a tight budget rejects parallel pre-admission).
+        let run_serial_charged = |windows: &[ChunkWindow],
+                                  info: &mut SearchInfo,
+                                  admit: &mut dyn FnMut(u64) -> Result<()>|
+         -> Result<Vec<Hit>> {
+            check()?;
+            let mut top = BoundedTopK::new(q.metric, q.k.min(seg.rows()));
             let mut scored = 0u64;
-
-            for (steps, &s) in slice.iter().enumerate() {
-                if steps & 255 == 255 {
-                    check()?;
-                }
-                if prev_s == Some(s) {
-                    continue;
-                }
-                prev_s = Some(s);
-                pos = gallop_segment_subject(window, pos, s);
-                if pos >= window.len() {
-                    break;
-                }
-                if window[pos][0] != s {
-                    continue;
-                }
-                let mut prev_o: Option<u64> = None;
-                let mut best_subject: Option<Hit> = None;
-                while pos < window.len() && window[pos][0] == s {
-                    let row_idx = seg_lo + pos;
-                    pos += 1;
-                    if scored & 4095 == 4095 {
+            let mut examined = 0usize;
+            for w in windows {
+                let slice = &subjects[w.start..w.end];
+                let window = &seg.ids[w.seg_lo..w.seg_hi];
+                let mut pos = 0usize;
+                let mut prev_s = (w.start > 0).then(|| subjects[w.start - 1]);
+                for &s in slice {
+                    if examined & 4095 == 4095 {
                         check()?;
                     }
-                    if !self.accepted(seg, row_idx) {
+                    examined += 1;
+                    if prev_s == Some(s) {
                         continue;
                     }
-                    let o = seg.ids[row_idx][1];
-                    if q.dedup {
-                        if prev_o == Some(o) {
+                    prev_s = Some(s);
+                    pos = gallop_segment_subject(window, pos, s);
+                    if pos >= window.len() {
+                        break;
+                    }
+                    if window[pos][0] != s {
+                        continue;
+                    }
+                    let mut prev_o: Option<u64> = None;
+                    let mut best_subject: Option<Hit> = None;
+                    while pos < window.len() && window[pos][0] == s {
+                        if examined & 4095 == 4095 {
+                            check()?;
+                        }
+                        examined += 1;
+                        let row_idx = w.seg_lo + pos;
+                        pos += 1;
+                        if !self.accepted(seg, row_idx) {
                             continue;
                         }
-                        prev_o = Some(o);
-                    }
-                    scored += 1;
-                    let Some(hit) = self.hit(seg, row_idx) else {
-                        continue;
-                    };
-                    if q.distinct_subject {
-                        match best_subject {
-                            Some(r) if !better(q.metric, &hit, &r).is_lt() => {}
-                            _ => best_subject = Some(hit),
+                        let o = seg.ids[row_idx][1];
+                        if q.dedup {
+                            if prev_o == Some(o) {
+                                continue;
+                            }
+                            prev_o = Some(o);
                         }
-                    } else {
+                        scored += 1;
+                        let Some(hit) = self.hit(seg, row_idx) else {
+                            continue;
+                        };
+                        if q.distinct_subject {
+                            match best_subject {
+                                Some(r) if !better(q.metric, &hit, &r).is_lt() => {}
+                                _ => best_subject = Some(hit),
+                            }
+                        } else {
+                            top.push_charged(hit, admit)?;
+                        }
+                    }
+                    if let Some(hit) = best_subject {
+                        top.push_charged(hit, admit)?;
+                    }
+                }
+            }
+            info.scored += scored;
+            Ok(top.into_hits())
+        };
+
+        if windows.len() == 1 {
+            return run_serial_charged(&windows, info, admit);
+        }
+
+        let parts_bytes = windows.iter().fold(0u64, |acc, w| {
+            acc.saturating_add(size_of::<Result<(Vec<Hit>, u64)>>() as u64)
+                .saturating_add(BoundedTopK::bytes_for(w.cap).unwrap_or(u64::MAX))
+        });
+        match admit(parts_bytes) {
+            Ok(()) => {}
+            Err(Error::BudgetExceeded(_)) => {
+                // Tight budget between live hit capacity and worst-case parallel chunk
+                // reservations: fall back to serial dynamic growth charged per hit.
+                return run_serial_charged(&windows, info, admit);
+            }
+            Err(e) => return Err(e),
+        }
+
+        let parts: Vec<Result<(Vec<Hit>, u64)>> = windows
+            .par_iter()
+            .map(|w| {
+                check()?;
+                let slice = &subjects[w.start..w.end];
+                let window = &seg.ids[w.seg_lo..w.seg_hi];
+                let mut top = BoundedTopK::new(q.metric, w.cap);
+                let mut pos = 0usize;
+                let mut prev_s = (w.start > 0).then(|| subjects[w.start - 1]);
+                let mut scored = 0u64;
+                let mut examined = 0usize;
+
+                for &s in slice {
+                    if examined & 4095 == 4095 {
+                        check()?;
+                    }
+                    examined += 1;
+                    if prev_s == Some(s) {
+                        continue;
+                    }
+                    prev_s = Some(s);
+                    pos = gallop_segment_subject(window, pos, s);
+                    if pos >= window.len() {
+                        break;
+                    }
+                    if window[pos][0] != s {
+                        continue;
+                    }
+                    let mut prev_o: Option<u64> = None;
+                    let mut best_subject: Option<Hit> = None;
+                    while pos < window.len() && window[pos][0] == s {
+                        if examined & 4095 == 4095 {
+                            check()?;
+                        }
+                        examined += 1;
+                        let row_idx = w.seg_lo + pos;
+                        pos += 1;
+                        if !self.accepted(seg, row_idx) {
+                            continue;
+                        }
+                        let o = seg.ids[row_idx][1];
+                        if q.dedup {
+                            if prev_o == Some(o) {
+                                continue;
+                            }
+                            prev_o = Some(o);
+                        }
+                        scored += 1;
+                        let Some(hit) = self.hit(seg, row_idx) else {
+                            continue;
+                        };
+                        if q.distinct_subject {
+                            match best_subject {
+                                Some(r) if !better(q.metric, &hit, &r).is_lt() => {}
+                                _ => best_subject = Some(hit),
+                            }
+                        } else {
+                            top.push(hit);
+                        }
+                    }
+                    if let Some(hit) = best_subject {
                         top.push(hit);
                     }
                 }
-                if let Some(hit) = best_subject {
-                    top.push(hit);
-                }
-            }
-            Ok((top.into_hits(), scored))
-        };
+                Ok((top.into_hits(), scored))
+            })
+            .collect();
 
-        if count == 1 {
-            let (hits, scored) = scan_chunk(0)?;
-            info.scored += scored;
-            return Ok(hits);
-        }
-
-        let parts: Vec<Result<(Vec<Hit>, u64)>> =
-            (0..count).into_par_iter().map(scan_chunk).collect();
-        let merge_bytes = BoundedTopK::bytes_for(heap_cap).unwrap_or(u64::MAX);
-        admit(parts_bytes.saturating_add(merge_bytes))?;
-        let mut merged = BoundedTopK::with_capacity(q.metric, heap_cap);
+        let actual_parts_bytes: u64 = (parts.capacity() as u64)
+            .saturating_mul(size_of::<Result<(Vec<Hit>, u64)>>() as u64)
+            .saturating_add(
+                parts
+                    .iter()
+                    .map(|p| p.as_ref().map_or(0, |(h, _)| hit_bytes(h)))
+                    .sum::<u64>(),
+            );
+        let mut merged = BoundedTopK::new(q.metric, q.k.min(seg.rows()));
         for p in parts {
             let (hits, n) = p?;
             info.scored += n;
             for h in hits {
-                merged.push(h);
+                merged.push_charged(h, &mut |b| admit(actual_parts_bytes.saturating_add(b)))?;
             }
         }
         Ok(merged.into_hits())
-    }
-
-    /// The graphs of the snapshot's inserted rows of live node `x`'s pair that the
-    /// search accepts.
-    fn live_rows<'s>(&'s self, live: &LiveState, x: u32) -> impl Iterator<Item = u64> + 's {
-        let (s, o) = live.key(x);
-        let p = self.q.pred;
-        self.snap.delta.ins[Perm::Pso.index()]
-            .range([p, s, o, 0]..=[p, s, o, u64::MAX])
-            .map(|k| k[3])
-            .filter(|&g| (self.q.graph)(g))
     }
 
     /// The graph's candidates (`None`: too few, while more rows are accepted). `live` is
@@ -1253,11 +1556,15 @@ impl Ctx<'_> {
         let base = live.base();
         let nodes = &b.node_rows;
         let quant = g.quant.as_deref();
-        let quant_q_bytes = quant.map_or(0, |_| Sq8Table::query_bytes(seg.dim, q.metric));
+        let mut quant_q_bytes = quant.map_or(0, |_| Sq8Table::query_bytes(seg.dim, q.metric));
         if quant_q_bytes > 0 {
             admit(quant_q_bytes)?;
         }
-        let sq8_query = quant.map(|sq8| sq8.prepare_query(q.query, self.qnorm));
+        let sq8_query = quant.and_then(|sq8| sq8.prepare_query(q.query, self.qnorm));
+        let use_quant = sq8_query.is_some();
+        if !use_quant {
+            quant_q_bytes = 0;
+        }
         let dist = |x: u32| {
             if x < base {
                 if let (Some(sq8), Some(sq)) = (quant, sq8_query.as_ref()) {
@@ -1273,7 +1580,7 @@ impl Ctx<'_> {
         };
         let prefetch = |x: u32| {
             if x < base {
-                if let Some(sq8) = quant {
+                if use_quant && let Some(sq8) = quant {
                     sq8.prefetch(x);
                 } else {
                     #[cfg(target_arch = "x86_64")]
@@ -1296,14 +1603,14 @@ impl Ctx<'_> {
                 }
             }
         };
-        let accept = |x: u32| {
+        let accept = |x: u32| -> Result<bool> {
             if let Some(mask) = plan.mask.as_ref() {
-                mask.get(x)
+                Ok(mask.get(x))
             } else if x < base {
                 let r = nodes[x as usize] as usize;
-                (r..seg.run_end(r)).any(|i| self.accepted(seg, i))
+                self.has_run_accepted(seg, r, check)
             } else {
-                self.live_rows(live, x).next().is_some()
+                self.has_live_accepted(live, x, check)
             }
         };
         let accepted = if plan.mask.is_some() {
@@ -1315,7 +1622,7 @@ impl Ctx<'_> {
         let mut ef = plan.ef;
         loop {
             check()?;
-            let search_ef = if quant.is_some() {
+            let search_ef = if use_quant {
                 ef.saturating_add((ef / 4).min(16)).min(max_ef)
             } else {
                 ef
@@ -1338,16 +1645,21 @@ impl Ctx<'_> {
             let mut stage_admit = |bytes: u64| admit(found_bytes.saturating_add(bytes));
 
             let mut matched_rows = 0u64;
+            let mut examined = 0usize;
             let hits = if q.distinct_subject || q.dedup {
                 // Every row of one node shares (s, o) and score; taking the first accepted
                 // graph per node bounds `hits` to at most `found.len()`.
                 stage_admit((found.len() as u64).saturating_mul(size_of::<Hit>() as u64))?;
                 let mut hits = Vec::with_capacity(found.len());
                 for (_, x) in &found {
+                    if examined & 4095 == 4095 {
+                        check()?;
+                    }
+                    examined += 1;
                     if *x >= base {
                         let (s, o) = live.key(*x);
                         let (v, n) = live.vector(*x);
-                        if let Some(g_id) = self.live_rows(live, *x).next() {
+                        self.for_each_live_accepted(live, *x, &mut examined, check, |g_id| {
                             info.scored += 1;
                             if let Some(sc) = score(q.metric, q.query, self.qnorm, v, n) {
                                 matched_rows += 1;
@@ -1358,55 +1670,74 @@ impl Ctx<'_> {
                                     score: sc,
                                 });
                             }
-                        }
+                            Ok(false)
+                        })?;
                         continue;
                     }
                     let r = nodes[*x as usize] as usize;
-                    for i in r..seg.run_end(r) {
-                        if !self.accepted(seg, i) {
-                            continue;
+                    let [rs, ro, _] = seg.ids[r];
+                    let mut i = r;
+                    while i < seg.rows() && seg.ids[i][0] == rs && seg.ids[i][1] == ro {
+                        if examined & 4095 == 4095 {
+                            check()?;
                         }
-                        info.scored += 1;
-                        if let Some(hit) = self.hit(seg, i) {
-                            matched_rows += 1;
-                            hits.push(hit);
+                        examined += 1;
+                        if self.accepted(seg, i) {
+                            info.scored += 1;
+                            if let Some(hit) = self.hit(seg, i) {
+                                matched_rows += 1;
+                                hits.push(hit);
+                            }
+                            break;
                         }
-                        break;
+                        i += 1;
                     }
                 }
                 hits
             } else {
-                let heap_cap = q.k;
-                stage_admit(BoundedTopK::bytes_for(heap_cap).unwrap_or(u64::MAX))?;
-                let mut top = BoundedTopK::with_capacity(q.metric, heap_cap);
+                let mut top = BoundedTopK::new(q.metric, q.k);
                 for (_, x) in &found {
+                    if examined & 4095 == 4095 {
+                        check()?;
+                    }
+                    examined += 1;
                     if *x >= base {
                         let (s, o) = live.key(*x);
                         let (v, n) = live.vector(*x);
-                        for g_id in self.live_rows(live, *x) {
+                        self.for_each_live_accepted(live, *x, &mut examined, check, |g_id| {
                             info.scored += 1;
                             if let Some(sc) = score(q.metric, q.query, self.qnorm, v, n) {
                                 matched_rows += 1;
-                                top.push(Hit {
-                                    s,
-                                    o,
-                                    g: g_id,
-                                    score: sc,
-                                });
+                                top.push_charged(
+                                    Hit {
+                                        s,
+                                        o,
+                                        g: g_id,
+                                        score: sc,
+                                    },
+                                    &mut stage_admit,
+                                )?;
                             }
-                        }
+                            Ok(true)
+                        })?;
                         continue;
                     }
                     let r = nodes[*x as usize] as usize;
-                    for i in r..seg.run_end(r) {
-                        if !self.accepted(seg, i) {
-                            continue;
+                    let [rs, ro, _] = seg.ids[r];
+                    let mut i = r;
+                    while i < seg.rows() && seg.ids[i][0] == rs && seg.ids[i][1] == ro {
+                        if examined & 4095 == 4095 {
+                            check()?;
                         }
-                        info.scored += 1;
-                        if let Some(hit) = self.hit(seg, i) {
-                            matched_rows += 1;
-                            top.push(hit);
+                        examined += 1;
+                        if self.accepted(seg, i) {
+                            info.scored += 1;
+                            if let Some(hit) = self.hit(seg, i) {
+                                matched_rows += 1;
+                                top.push_charged(hit, &mut stage_admit)?;
+                            }
                         }
+                        i += 1;
                     }
                 }
                 top.into_hits()
@@ -1619,6 +1950,11 @@ mod tests {
         let snap = store.snapshot();
         let all_graphs = |_: u64| true;
 
+        let opt_in_hnsw = SearchMode {
+            exact: false,
+            ef: Some(96),
+        };
+
         // 0% selectivity: empty slice and non-existent subject IDs.
         let (hits, info) = search(
             &snap,
@@ -1631,7 +1967,7 @@ mod tests {
                 dedup: false,
                 distinct_subject: false,
                 subjects: Some(&[]),
-                mode: SearchMode::default(),
+                mode: opt_in_hnsw,
             },
             &|| Ok(()),
         )
@@ -1651,7 +1987,7 @@ mod tests {
                 dedup: false,
                 distinct_subject: false,
                 subjects: Some(&missing),
-                mode: SearchMode::default(),
+                mode: opt_in_hnsw,
             },
             &|| Ok(()),
         )
@@ -1660,7 +1996,8 @@ mod tests {
         assert_eq!((info.method, info.scored), ("candidates", 0));
 
         // Very low selectivity (0.5% = 25 subjects < 1%): routes to exact bounded-heap
-        // `candidates` scan with 1.0 exactness and identical tie-breaking/scores.
+        // `candidates` scan with 1.0 exactness and identical tie-breaking/scores even when
+        // filtered HNSW is opted in via `ef`.
         let mut low_subs: Vec<u64> = ids.iter().step_by(200).copied().collect();
         low_subs.sort_unstable();
         for (_, qv) in queries.iter().take(10) {
@@ -1675,7 +2012,7 @@ mod tests {
                     dedup: false,
                     distinct_subject: false,
                     subjects: Some(&low_subs),
-                    mode: SearchMode::default(),
+                    mode: opt_in_hnsw,
                 },
                 &|| Ok(()),
             )
@@ -1710,8 +2047,8 @@ mod tests {
         }
 
         // Low (2%), medium (10%, 25%), high (50%, 100%) selectivities: route to filtered
-        // HNSW (ACORN 2-hop + SQ8 + exact f32 rerank) with zero unauthorized subjects,
-        // bit-exact scores, and recall@10 >= 0.95.
+        // HNSW (ACORN 2-hop + SQ8 + exact f32 rerank) when opted in via `ef`, with zero
+        // unauthorized subjects, bit-exact scores, and recall@10 >= 0.95.
         for (label, step) in [
             ("2%", 50usize),
             ("10%", 10),
@@ -1734,7 +2071,7 @@ mod tests {
                         dedup: false,
                         distinct_subject: false,
                         subjects: Some(&subs),
-                        mode: SearchMode::default(),
+                        mode: opt_in_hnsw,
                     },
                     &|| Ok(()),
                 )
@@ -1798,7 +2135,7 @@ mod tests {
                     dedup: false,
                     distinct_subject: false,
                     subjects: Some(&corr_subs),
-                    mode: SearchMode::default(),
+                    mode: opt_in_hnsw,
                 },
                 &|| Ok(()),
             )
@@ -2061,7 +2398,10 @@ mod tests {
                 dedup: false,
                 distinct_subject: false,
                 subjects: Some(&filter),
-                mode: SearchMode::default(),
+                mode: SearchMode {
+                    exact: false,
+                    ef: Some(64),
+                },
             },
             &|| Ok(()),
         )
@@ -2084,7 +2424,10 @@ mod tests {
                 dedup: false,
                 distinct_subject: false,
                 subjects: Some(&filter),
-                mode: SearchMode::default(),
+                mode: SearchMode {
+                    exact: false,
+                    ef: Some(64),
+                },
             },
             &|| Ok(()),
         )
@@ -2158,7 +2501,10 @@ mod tests {
             dedup: false,
             distinct_subject: false,
             subjects: Some(&half_subs),
-            mode: SearchMode::default(),
+            mode: SearchMode {
+                exact: false,
+                ef: Some(64),
+            },
         };
         let mut peak_hnsw = 0u64;
         let (_, info) = search_with_admit(&snap, &q_hnsw, &|| Ok(()), &mut |b| {
@@ -2268,7 +2614,10 @@ mod tests {
                         dedup: false,
                         distinct_subject: false,
                         subjects: Some(&subs),
-                        mode: SearchMode::default(),
+                        mode: SearchMode {
+                            exact: false,
+                            ef: Some(96),
+                        },
                     },
                     &|| Ok(()),
                 )
@@ -2286,5 +2635,661 @@ mod tests {
             );
             assert!(recall >= 0.95, "selectivity {label}: recall@10={recall:.4}");
         }
+    }
+
+    #[test]
+    fn sparql_candidates_join_stays_exact_before_and_after_index_ready() {
+        let dim = 32;
+        let all = clustered_vecs(1_520, dim, 30, 4242);
+        let (data, queries) = all.split_at(1_500);
+        let store = Store::in_memory(StoreOptions::default());
+        store.sequential_vector_builds(true);
+        let mut nq = String::with_capacity(data.len() * dim * 10);
+        for (i, (_, v)) in data.iter().enumerate() {
+            nq.push_str(&format!(
+                "<urn:c:{i:05}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(v),
+            ));
+            if i % 3 == 0 {
+                nq.push_str(&format!(
+                    "<urn:c:{i:05}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Doc> .\n"
+                ));
+            }
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store.compact().unwrap();
+
+        let run_sparql = |qv: &[f32], extra_opt: &str| -> Vec<(String, String)> {
+            let q = format!(
+                "SELECT ?s ?score {{ ?s a <urn:Doc> . (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:emb> \"{}\"^^<urn:x-sparkles:vector> 10 \"candidates:join\" {extra_opt}) }} ORDER BY DESC(?score) ?s",
+                crate::vector::canonical(qv)
+            );
+            let res = crate::sparql::query(
+                store.snapshot(),
+                &q,
+                &crate::sparql::QueryOptions::default(),
+            )
+            .unwrap();
+            res.rows()
+                .unwrap()
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.values()[0].as_ref().unwrap().to_string(),
+                        r.values()[1].as_ref().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        };
+
+        let before: Vec<_> = queries.iter().map(|(_, qv)| run_sparql(qv, "")).collect();
+
+        // Build a deliberately tight-ef HNSW index (`exact_threshold: 0`, `m: 4`, `ef_search: 8`)
+        // so approximate traversal would diverge from exact top-k on at least some queries.
+        let cfg = crate::vector::VectorIndexConfig {
+            hnsw: Some(crate::vector::HnswConfig {
+                m: 4,
+                ef_construction: 16,
+                ef_search: 8,
+            }),
+            exact_threshold: 0,
+            metric: Metric::Cosine,
+            ..crate::vector::VectorIndexConfig::new("urn:emb", dim)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        let st = store.wait_vector_index("emb").unwrap();
+        assert_eq!(st.state, "ready", "{st:?}");
+
+        // Default `candidates:join` through SPARQL must remain 100% bit-identical after
+        // the HNSW index becomes ready.
+        for ((_, qv), expected) in queries.iter().zip(&before) {
+            let after = run_sparql(qv, "");
+            assert_eq!(
+                &after, expected,
+                "default SPARQL candidates:join must stay exact once HNSW index is ready"
+            );
+        }
+
+        // Direct vector::search confirms default SearchMode routes to `candidates` with
+        // reason `candidates:join`, while explicit `ef: Some(64)` opts into filtered `hnsw`.
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let mut doc_ids: Vec<u64> = (0..data.len())
+            .step_by(3)
+            .map(|i| snap.lookup_iri(&format!("urn:c:{i:05}")).unwrap().0)
+            .collect();
+        doc_ids.sort_unstable();
+        let all_graphs = |_: u64| true;
+
+        let (_, default_info) = search(
+            &snap,
+            &Search {
+                pred,
+                query: &queries[0].1,
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: Some(&doc_ids),
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(default_info.method, "candidates");
+        assert_eq!(default_info.reason, Some("candidates:join"));
+
+        let (opt_in_hits, opt_in_info) = search(
+            &snap,
+            &Search {
+                pred,
+                query: &queries[0].1,
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: Some(&doc_ids),
+                mode: SearchMode {
+                    exact: false,
+                    ef: Some(64),
+                },
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(opt_in_info.method, "hnsw");
+        assert!(
+            opt_in_hits
+                .iter()
+                .all(|h| doc_ids.binary_search(&h.s).is_ok())
+        );
+
+        // Explicit SPARQL `"ef:64"` option with `"candidates:join"` also executes cleanly.
+        let opt_in_sparql = run_sparql(&queries[0].1, "\"ef:64\"");
+        assert_eq!(opt_in_sparql.len(), 10);
+    }
+
+    #[test]
+    fn cancellation_polls_inside_large_rejected_runs_and_live_deltas() {
+        // Build a single (s, o) node whose segment run spans > 5,000 excluded graphs, plus
+        // enough other nodes so HNSW planning activates, and also a live node with > 5,000
+        // delta quads in excluded graphs.
+        let store = Store::in_memory(StoreOptions::default());
+        store.sequential_vector_builds(true);
+        let mut nq = String::new();
+        let v_heavy = "[1,0,0,0]";
+        // 5,000 excluded-graph copies of (<urn:heavy>, v_heavy) plus 1 accepted copy at the end.
+        for g in 0..5_000usize {
+            nq.push_str(&format!(
+                "<urn:heavy> <urn:emb> \"{v_heavy}\"^^<urn:x-sparkles:vector> <urn:g:drop:{g:05}> .\n"
+            ));
+        }
+        nq.push_str(&format!(
+            "<urn:heavy> <urn:emb> \"{v_heavy}\"^^<urn:x-sparkles:vector> <urn:g:keep> .\n"
+        ));
+        for i in 0..120usize {
+            let ang = (i as f32) * 0.05;
+            let lit = crate::vector::canonical(&[ang.cos(), ang.sin(), 0.1, 0.0]);
+            nq.push_str(&format!(
+                "<urn:n:{i:04}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> <urn:g:keep> .\n"
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store.compact().unwrap();
+        let cfg = crate::vector::VectorIndexConfig {
+            hnsw: Some(crate::vector::HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 32,
+            }),
+            exact_threshold: 0,
+            metric: Metric::Cosine,
+            ..crate::vector::VectorIndexConfig::new("urn:emb", 4)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let heavy_s = snap.lookup_iri("urn:heavy").unwrap().0;
+        let keep_g = snap.lookup_iri("urn:g:keep").unwrap().0;
+        let only_keep = |g: u64| g == keep_g;
+        let none_graph = |_: u64| false;
+
+        // 1) Ctx::subjects with 1 subject whose 5,001-row run is all rejected (0 scored)
+        // must poll cancellation mid-run instead of waiting for `scored == 4096`.
+        let polls = AtomicUsize::new(0);
+        let err = search(
+            &snap,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &none_graph,
+                dedup: false,
+                distinct_subject: false,
+                subjects: Some(&[heavy_s]),
+                mode: SearchMode {
+                    exact: true,
+                    ef: None,
+                },
+            },
+            &|| {
+                // Allow entry check (poll #1); cancel on the first mid-run poll (#2).
+                if polls.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(err, Err(Error::Cancelled)));
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+
+        // 2) plan_ann mask build over the 5,000-row excluded run polls cancellation mid-run.
+        let polls = AtomicUsize::new(0);
+        let err = search(
+            &snap,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &only_keep,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| {
+                if polls.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(err, Err(Error::Cancelled)));
+        assert!(polls.load(Ordering::Relaxed) >= 2);
+
+        // 3) Ctx::ann reranking polls cancellation mid-run while walking `<urn:heavy>`'s
+        // 5,000 excluded-graph rows. First count polls during a normal run, then cancel on
+        // the poll that occurs inside rerank (after plan_ann + hnsw::search_with_admit).
+        let base_polls = AtomicUsize::new(0);
+        let (ok_hits, ok_info) = search(
+            &snap,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &only_keep,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| {
+                base_polls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_info.method, "hnsw");
+        assert!(ok_hits.iter().any(|h| h.s == heavy_s));
+        let total_polls = base_polls.load(Ordering::Relaxed);
+        assert!(
+            total_polls >= 3,
+            "expected polls in plan_ann, hnsw traversal, and rerank; got {total_polls}"
+        );
+        let cancel_at = total_polls - 1;
+        let polls = AtomicUsize::new(0);
+        let err = search(
+            &snap,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &only_keep,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| {
+                if polls.fetch_add(1, Ordering::Relaxed) >= cancel_at {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(err, Err(Error::Cancelled)));
+
+        // 4) Live node with 5,000 excluded-graph delta quads polls cancellation inside
+        // `count_live_accepted` / `for_each_live_accepted`.
+        let mut live_nq = String::new();
+        for g in 0..5_000usize {
+            live_nq.push_str(&format!(
+                "<urn:live_heavy> <urn:emb> \"[0,1,0,0]\"^^<urn:x-sparkles:vector> <urn:g:ldrop:{g:05}> .\n"
+            ));
+        }
+        live_nq.push_str(
+            "<urn:live_heavy> <urn:emb> \"[0,1,0,0]\"^^<urn:x-sparkles:vector> <urn:g:keep> .\n",
+        );
+        store
+            .load(&[Source::from_bytes(
+                live_nq.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        assert!(store.wait_vector_catch_up(std::time::Duration::from_secs(30)));
+        let snap2 = store.snapshot();
+        let all_polls = AtomicUsize::new(0);
+        let (_, live_info) = search(
+            &snap2,
+            &Search {
+                pred,
+                query: &[0.0, 1.0, 0.0, 0.0],
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &only_keep,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| {
+                all_polls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(live_info.method, "hnsw");
+        assert!(
+            all_polls.load(Ordering::Relaxed) > total_polls,
+            "live delta run of 5,000 excluded rows must add mid-run cancellation polls"
+        );
+    }
+
+    #[test]
+    fn bounded_topk_sparse_and_empty_queries_respect_tight_budgets() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut nq = String::new();
+        for i in 0..5_000usize {
+            let lit = crate::vector::canonical(&[1.0, (i as f32) * 1e-4, 0.0, 0.0]);
+            nq.push_str(&format!(
+                "<urn:b:{i:05}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> <urn:g:keep> .\n"
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let s0 = snap.lookup_iri("urn:b:00000").unwrap().0;
+        let s_last = snap.lookup_iri("urn:b:04999").unwrap().0;
+        let all_graphs = |_: u64| true;
+
+        let budget_cap = |limit: u64| {
+            move |bytes: u64| {
+                if bytes > limit {
+                    Err(Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Memory,
+                        limit,
+                        requested: bytes,
+                    }))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+
+        // 1) Unmatched subject with huge k=10_000 charges 0 bytes and succeeds with limit=0.
+        let (hits, info) = search_with_admit(
+            &snap,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 10_000,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: Some(&[u64::MAX - 1]),
+                mode: SearchMode {
+                    exact: true,
+                    ef: None,
+                },
+            },
+            &|| Ok(()),
+            &mut budget_cap(0),
+        )
+        .unwrap();
+        assert!(hits.is_empty());
+        assert_eq!(info.method, "candidates");
+
+        // 2) Single matched subject with huge k=10_000 (which would naively pre-reserve
+        // 5,000 * 32 = 160 KB) succeeds under a tight 1 KB budget.
+        let (hits, _) = search_with_admit(
+            &snap,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 10_000,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: Some(&[s0]),
+                mode: SearchMode {
+                    exact: true,
+                    ef: None,
+                },
+            },
+            &|| Ok(()),
+            &mut budget_cap(1024),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].s, s0);
+
+        // 3) Large sparse subject list (> 2048 IDs, triggering multi-chunk parallel path)
+        // with only 2 actual segment matches and k=10_000 falls back to serial dynamic
+        // growth under a tight 1 KB budget instead of failing parallel pre-admission.
+        let mut sparse_subs = Vec::with_capacity(4_500);
+        sparse_subs.push(s0);
+        sparse_subs.push(s_last);
+        for i in 0..4_498u64 {
+            sparse_subs.push(u64::MAX - 10_000 + i);
+        }
+        sparse_subs.sort_unstable();
+        let (hits, info) = search_with_admit(
+            &snap,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 10_000,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: Some(&sparse_subs),
+                mode: SearchMode {
+                    exact: true,
+                    ef: None,
+                },
+            },
+            &|| Ok(()),
+            &mut budget_cap(1024),
+        )
+        .unwrap();
+        assert_eq!(info.method, "candidates");
+        assert_eq!(hits.len(), 2);
+
+        // 4) inserted_rows_charged with 500 excluded-graph delta rows + 2 accepted rows
+        // and k=10_000 succeeds under a tight 2 KB budget (far below 500 * 32 = 16 KB).
+        let mut delta_nq = String::new();
+        for i in 0..500usize {
+            delta_nq.push_str(&format!(
+                "<urn:d:{i:04}> <urn:emb> \"[0,1,0,0]\"^^<urn:x-sparkles:vector> <urn:g:drop> .\n"
+            ));
+        }
+        delta_nq.push_str(
+            "<urn:d:ok1> <urn:emb> \"[1,0,0,0]\"^^<urn:x-sparkles:vector> <urn:g:keep> .\n\
+             <urn:d:ok2> <urn:emb> \"[0.9,0.1,0,0]\"^^<urn:x-sparkles:vector> <urn:g:keep> .\n",
+        );
+        store
+            .load(&[Source::from_bytes(
+                delta_nq.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let snap2 = store.snapshot();
+        let keep_g = snap2.lookup_iri("urn:g:keep").unwrap().0;
+        let ok1 = snap2.lookup_iri("urn:d:ok1").unwrap().0;
+        let ok2 = snap2.lookup_iri("urn:d:ok2").unwrap().0;
+        let mut ok_subs = vec![ok1, ok2];
+        ok_subs.sort_unstable();
+        let only_keep = |g: u64| g == keep_g;
+        let (hits, _) = search_with_admit(
+            &snap2,
+            &Search {
+                pred,
+                query: &[1.0, 0.0, 0.0, 0.0],
+                k: 10_000,
+                metric: Metric::Cosine,
+                graph: &only_keep,
+                dedup: false,
+                distinct_subject: false,
+                subjects: Some(&ok_subs),
+                mode: SearchMode {
+                    exact: true,
+                    ef: None,
+                },
+            },
+            &|| Ok(()),
+            &mut budget_cap(2048),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn graph_filter_routing_uses_node_units_under_multigraph_and_excluded_deletes() {
+        // Case A: Multi-graph copies of a small accepted node set (5% of nodes, replicated
+        // across 12 accepted graphs -> quad count = 60% of g.nodes, but node selectivity is
+        // only 5%!). `plan_ann` must build a NodeMask and achieve high recall via ACORN 2-hop
+        // instead of misclassifying as >= 50% unmasked HNSW.
+        let dim = 32;
+        let all = clustered_vecs(2_020, dim, 20, 5150);
+        let (data, queries) = all.split_at(2_000);
+        let store = Store::in_memory(StoreOptions::default());
+        store.sequential_vector_builds(true);
+        let mut nq = String::new();
+        for (i, (_, v)) in data.iter().enumerate() {
+            let lit = crate::vector::canonical(v);
+            if i < 100 {
+                // 5% of nodes, each present in 12 accepted graphs (= 1,200 accepted quads).
+                for g in 0..12usize {
+                    nq.push_str(&format!(
+                        "<urn:mg:{i:05}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> <urn:g:acc:{g}> .\n"
+                    ));
+                }
+            } else {
+                // 95% of nodes in an excluded graph.
+                nq.push_str(&format!(
+                    "<urn:mg:{i:05}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> <urn:g:excl> .\n"
+                ));
+            }
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store.compact().unwrap();
+        let cfg = crate::vector::VectorIndexConfig {
+            hnsw: Some(crate::vector::HnswConfig {
+                m: 12,
+                ef_construction: 64,
+                ef_search: 64,
+            }),
+            exact_threshold: 0,
+            metric: Metric::Cosine,
+            ..crate::vector::VectorIndexConfig::new("urn:emb", dim)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let excl_g = snap.lookup_iri("urn:g:excl").unwrap().0;
+        let accept_mg = |g: u64| g != excl_g;
+        let mut peak_bytes = 0u64;
+        let mut recall_sum = 0.0;
+        for (_, qv) in queries {
+            let (got, info) = search_with_admit(
+                &snap,
+                &Search {
+                    pred,
+                    query: qv,
+                    k: 10,
+                    metric: Metric::Cosine,
+                    graph: &accept_mg,
+                    dedup: true,
+                    distinct_subject: false,
+                    subjects: None,
+                    mode: SearchMode::default(),
+                },
+                &|| Ok(()),
+                &mut |b| {
+                    peak_bytes = peak_bytes.max(b);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(info.method, "hnsw");
+            assert!(got.iter().all(|h| h.g != excl_g));
+            let (exact, _) = search(
+                &snap,
+                &Search {
+                    pred,
+                    query: qv,
+                    k: 10,
+                    metric: Metric::Cosine,
+                    graph: &accept_mg,
+                    dedup: true,
+                    distinct_subject: false,
+                    subjects: None,
+                    mode: SearchMode {
+                        exact: true,
+                        ef: None,
+                    },
+                },
+                &|| Ok(()),
+            )
+            .unwrap();
+            recall_sum += hit_recall(&got, &exact);
+        }
+        assert!(
+            peak_bytes >= NodeMask::bytes_for(2_000).unwrap(),
+            "multigraph 5%-node query must allocate NodeMask despite 60% quad ratio"
+        );
+        let mean_recall = recall_sum / queries.len() as f64;
+        assert!(
+            mean_recall >= 0.95,
+            "multigraph 5%-node filtered HNSW recall@10 = {mean_recall:.4}"
+        );
+
+        // Case B: Deletions confined to excluded graphs must not force an accepted-graph
+        // query off HNSW onto exact scan.
+        let mut del_triples = String::from("DELETE DATA { GRAPH <urn:g:excl> {\n");
+        for (i, (_, v)) in data.iter().enumerate().skip(100) {
+            let lit = crate::vector::canonical(v);
+            del_triples.push_str(&format!(
+                "<urn:mg:{i:05}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> .\n"
+            ));
+        }
+        del_triples.push_str("} }");
+        crate::sparql::update::update(
+            &store,
+            &del_triples,
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+
+        let snap2 = store.snapshot();
+        let (got, info) = search(
+            &snap2,
+            &Search {
+                pred,
+                query: &queries[0].1,
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &accept_mg,
+                dedup: true,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            info.method, "hnsw",
+            "deletions confined to excluded graph must not disable HNSW for accepted graphs"
+        );
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|h| h.g != excl_g));
     }
 }

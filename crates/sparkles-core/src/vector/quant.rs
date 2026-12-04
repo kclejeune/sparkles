@@ -1,9 +1,9 @@
 //! Per-vector 8-bit scalar quantization (SQ8) for fast SIMD HNSW traversal.
 //!
 //! Each graph node's vector is quantized into 1 byte per dimension (`u8`, 0..=255) plus
-//! `[min, scale]` (`[f32; 2]`), stored in node order for cache-friendly random graph hops
-//! without indirection through `node_rows`. For [`Metric::Cosine`], vectors are normalized
-//! to unit length before quantization.
+//! `[min, scale, sum]` (`[f64; 3]`), stored in node order for cache-friendly random graph
+//! hops without indirection through `node_rows`. For [`Metric::Cosine`], vectors are
+//! normalized to unit length before quantization.
 //!
 //! Traversal uses SQ8 distances only to choose HNSW candidates; every returned candidate
 //! is reranked with the exact `f32` [`super::score`] kernel, so final scores and ordering
@@ -17,28 +17,49 @@ use super::index::Segment;
 /// cache line in `f32`, where quantization overhead does not pay off.
 pub(crate) const MIN_DIM: usize = 16;
 
+/// Heap overhead of `Arc<Sq8Table>`: the two atomic refcounts plus the `Sq8Table` struct.
+const TABLE_OVERHEAD_BYTES: u64 = (2 * size_of::<usize>() + size_of::<Sq8Table>()) as u64;
+
+/// Outcome of building an [`Sq8Table`].
+pub(crate) enum Sq8Build {
+    Ready(Sq8Table),
+    /// The vectors are ineligible for SQ8 (short dimension, empty, or extreme numeric range).
+    Ineligible,
+    /// The build cancellation callback tripped before quantization finished.
+    Cancelled,
+}
+
 /// Resident SQ8 quantized copy of a graph's base nodes, indexed directly by node number.
 pub(crate) struct Sq8Table {
     dim: usize,
     metric: Metric,
     /// `nodes * dim` quantized codes in `[0, 255]`, packed in node order.
     codes: Vec<u8>,
-    /// `[min, scale, sum]` per node, where `x_hat[i] = min + scale * codes[i]` and
-    /// `sum = Σ x_i` (unit-normalized for [`Metric::Cosine`]).
-    params: Vec<[f32; 3]>,
+    /// `[min, scale, sum]` per node in `f64`, where `x_hat[i] = min + scale * codes[i]`
+    /// and `sum = Σ x_i` (unit-normalized for [`Metric::Cosine`]). Stored in `f64` so
+    /// extreme finite `f32` sums (e.g. `[1e38; 16]`) and subnormal spans never overflow
+    /// or underflow to zero.
+    params: Vec<[f64; 3]>,
+    /// Maximum `Σ |x_i|` across all rows in this table, used to detect queries whose
+    /// reconstructed `Dot` distance would overflow `f32`.
+    max_l1: f64,
+    /// Maximum `|x_i|` across all rows in this table, used to detect queries whose
+    /// `Euclidean` squared distance would overflow `f32`.
+    max_abs: f64,
 }
 
 /// Query prepared once per HNSW search against an [`Sq8Table`].
 pub(crate) enum Sq8Query<'a> {
-    /// Cosine or Dot: query is mean-centered (`y = y_mean + y'`), and `y'` is quantized to
-    /// signed `i16` in `[-levels, levels]` so `u8 * i16` accumulates in `i32` without
-    /// saturation or overflow up to `MAX_DIM`, while staying accurate on shifted vectors.
+    /// Cosine or Dot: query is mean-centered in `f64` (`y = y_mean + y'`), and `y'` is
+    /// quantized to signed `i16` in `[-levels, levels]` so `u8 * i16` accumulates in `i32`
+    /// without saturation or overflow up to `MAX_DIM`, while staying accurate on shifted
+    /// and extreme finite vectors.
     IntDot {
         q_i16: Vec<i16>,
-        y_mean: f32,
+        y_mean: f64,
         /// `q_scale * Σ q_i16[i]`, correcting any rounding residual of `Σ y'_i = 0`.
-        min_coeff: f32,
-        q_scale: f32,
+        min_coeff: f64,
+        q_scale: f64,
     },
     /// Euclidean: raw `f32` query compared directly against dequantized `f32` lanes to
     /// avoid catastrophic cancellation on vectors far from the origin.
@@ -46,12 +67,12 @@ pub(crate) enum Sq8Query<'a> {
 }
 
 impl Sq8Table {
-    /// Bytes an SQ8 table for `nodes` vectors of dimension `dim` occupies, or `None` on
-    /// overflow.
+    /// Resident heap bytes an `Arc<Sq8Table>` for `nodes` vectors of dimension `dim`
+    /// occupies, or `None` on overflow.
     pub(crate) fn estimated_bytes(nodes: usize, dim: usize) -> Option<u64> {
         let codes = (nodes as u64).checked_mul(dim as u64)?;
-        let params = (nodes as u64).checked_mul(size_of::<[f32; 3]>() as u64)?;
-        codes.checked_add(params)
+        let params = (nodes as u64).checked_mul(size_of::<[f64; 3]>() as u64)?;
+        codes.checked_add(params)?.checked_add(TABLE_OVERHEAD_BYTES)
     }
 
     /// Bytes required to hold a prepared [`Sq8Query`] for `dim` and `metric`.
@@ -62,58 +83,88 @@ impl Sq8Table {
         }
     }
 
-    /// Heap bytes held by this table.
+    /// Resident heap bytes held by an `Arc<Sq8Table>`, including buffer capacities and
+    /// `Arc` control-block overhead.
     pub(crate) fn bytes(&self) -> u64 {
-        (self.codes.len() as u64)
-            .saturating_add((self.params.len() as u64).saturating_mul(size_of::<[f32; 3]>() as u64))
+        (self.codes.capacity() as u64)
+            .saturating_add(
+                (self.params.capacity() as u64).saturating_mul(size_of::<[f64; 3]>() as u64),
+            )
+            .saturating_add(TABLE_OVERHEAD_BYTES)
     }
 
-    /// Quantize the base nodes `node_rows` of `seg` deterministically in parallel.
-    /// Returns `None` when `seg.dim < MIN_DIM`, `node_rows` is empty, or any vector has a
-    /// non-finite value span.
-    pub(crate) fn build(seg: &Segment, node_rows: &[u32], metric: Metric) -> Option<Sq8Table> {
+    /// Quantize the base nodes `node_rows` of `seg` deterministically in parallel,
+    /// polling `cancel` so superseded or dropped builds stop promptly.
+    pub(crate) fn build(
+        seg: &Segment,
+        node_rows: &[u32],
+        metric: Metric,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Sq8Build {
         use rayon::prelude::*;
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        if cancel() {
+            return Sq8Build::Cancelled;
+        }
         let dim = seg.dim;
         let n = node_rows.len();
         if dim < MIN_DIM || n == 0 {
-            return None;
+            return Sq8Build::Ineligible;
         }
-        let total = n.checked_mul(dim)?;
+        let Some(total) = n.checked_mul(dim) else {
+            return Sq8Build::Ineligible;
+        };
         let mut codes = vec![0u8; total];
-        let mut params = vec![[0f32; 3]; n];
-        let bad = AtomicBool::new(false);
+        let mut params = vec![[0f64; 3]; n];
+        let cancelled = AtomicBool::new(false);
+        let ineligible = AtomicBool::new(false);
 
-        codes
+        let (max_l1, max_abs) = codes
             .par_chunks_mut(dim)
             .zip(params.par_iter_mut())
             .zip(node_rows.par_iter())
-            .for_each(|((out_codes, out_param), &r)| {
-                if bad.load(Ordering::Relaxed) {
-                    return;
+            .enumerate()
+            .map(|(idx, ((out_codes, out_param), &r))| -> (f64, f64) {
+                if cancelled.load(Ordering::Relaxed) || ineligible.load(Ordering::Relaxed) {
+                    return (0.0, 0.0);
+                }
+                if idx & 63 == 0 && cancel() {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return (0.0, 0.0);
                 }
                 let row = seg.row(r as usize);
-                let inv_norm = if metric == Metric::Cosine {
-                    let norm = seg.norms[r as usize];
+                let norm_f64 = if metric == Metric::Cosine {
+                    let norm = seg.norms[r as usize] as f64;
                     if norm == 0.0 || !norm.is_finite() {
-                        bad.store(true, Ordering::Relaxed);
-                        return;
+                        ineligible.store(true, Ordering::Relaxed);
+                        return (0.0, 0.0);
                     }
-                    1.0 / norm
+                    norm
                 } else {
                     1.0
                 };
-                let mut min = f32::INFINITY;
-                let mut max = f32::NEG_INFINITY;
-                let mut sum = 0.0f32;
+                let mut min = f64::INFINITY;
+                let mut max = f64::NEG_INFINITY;
+                let mut sum = 0.0f64;
+                let mut l1 = 0.0f64;
+                let mut abs_max = 0.0f64;
                 for &x in row {
-                    let v = x * inv_norm;
+                    let v = if metric == Metric::Cosine {
+                        (x as f64) / norm_f64
+                    } else {
+                        x as f64
+                    };
                     if !v.is_finite() {
-                        bad.store(true, Ordering::Relaxed);
-                        return;
+                        ineligible.store(true, Ordering::Relaxed);
+                        return (0.0, 0.0);
                     }
                     sum += v;
+                    let av = v.abs();
+                    l1 += av;
+                    if av > abs_max {
+                        abs_max = av;
+                    }
                     if v < min {
                         min = v;
                     }
@@ -123,84 +174,159 @@ impl Sq8Table {
                 }
                 let span = max - min;
                 if !span.is_finite() || !sum.is_finite() {
-                    bad.store(true, Ordering::Relaxed);
-                    return;
+                    ineligible.store(true, Ordering::Relaxed);
+                    return (0.0, 0.0);
                 }
                 if span <= 0.0 {
                     *out_param = [min, 0.0, sum];
                     out_codes.fill(0);
-                    return;
+                    return (l1, abs_max);
                 }
                 let scale = span / 255.0;
-                let inv_span = 255.0 / span;
-                *out_param = [min, scale, sum];
-                for (c, &x) in out_codes.iter_mut().zip(row) {
-                    let v = x * inv_norm;
-                    *c = ((v - min) * inv_span).round().clamp(0.0, 255.0) as u8;
+                // For Euclidean, `l2sq_u8_f32` widens `min` and `scale` to `f32`; reject
+                // subnormal spans whose `scale` would underflow to `0.0f32`.
+                if metric == Metric::Euclidean
+                    && (!(min as f32).is_finite()
+                        || !(scale as f32).is_finite()
+                        || (scale as f32) == 0.0)
+                {
+                    ineligible.store(true, Ordering::Relaxed);
+                    return (0.0, 0.0);
                 }
-            });
+                *out_param = [min, scale, sum];
+                // Divide directly by `span` in `f64` instead of multiplying by a reciprocal
+                // so tiny/subnormal spans never overflow.
+                for (c, &x) in out_codes.iter_mut().zip(row) {
+                    let v = if metric == Metric::Cosine {
+                        (x as f64) / norm_f64
+                    } else {
+                        x as f64
+                    };
+                    *c = (((v - min) * 255.0) / span).round().clamp(0.0, 255.0) as u8;
+                }
+                (l1, abs_max)
+            })
+            .reduce(|| (0.0f64, 0.0f64), |a, b| (a.0.max(b.0), a.1.max(b.1)));
 
-        if bad.load(Ordering::Relaxed) {
-            return None;
+        if cancelled.load(Ordering::Relaxed) || cancel() {
+            return Sq8Build::Cancelled;
         }
-        Some(Sq8Table {
+        if ineligible.load(Ordering::Relaxed) {
+            return Sq8Build::Ineligible;
+        }
+        Sq8Build::Ready(Sq8Table {
             dim,
             metric,
             codes,
             params,
+            max_l1,
+            max_abs,
         })
     }
 
-    /// Prepare a query for fast SQ8 distance evaluation.
-    pub(crate) fn prepare_query<'a>(&self, query: &'a [f32], qnorm: f32) -> Sq8Query<'a> {
+    /// Prepare a query for fast SQ8 distance evaluation. Returns `None` when the query
+    /// cannot preserve finite rank-preserving SQ8 distances (triggering full-precision
+    /// `f32` traversal).
+    pub(crate) fn prepare_query<'a>(&self, query: &'a [f32], qnorm: f32) -> Option<Sq8Query<'a>> {
         debug_assert_eq!(query.len(), self.dim);
         match self.metric {
-            Metric::Euclidean => Sq8Query::Euclidean { raw: query },
+            Metric::Euclidean => {
+                let mut q_max_abs = 0.0f64;
+                for &x in query {
+                    if !x.is_finite() {
+                        return None;
+                    }
+                    q_max_abs = q_max_abs.max((x as f64).abs());
+                }
+                let max_diff = self.max_abs + q_max_abs;
+                let max_l2sq = (self.dim as f64) * max_diff * max_diff;
+                if !max_l2sq.is_finite() || max_l2sq > (f32::MAX as f64) * 0.5 {
+                    return None;
+                }
+                Some(Sq8Query::Euclidean { raw: query })
+            }
             Metric::Cosine | Metric::Dot => {
-                let inv_norm = if self.metric == Metric::Cosine && qnorm > 0.0 {
-                    1.0 / qnorm
+                let norm_f64 = if self.metric == Metric::Cosine {
+                    let n = qnorm as f64;
+                    if n == 0.0 || !n.is_finite() {
+                        return None;
+                    }
+                    n
                 } else {
                     1.0
                 };
-                let mut sum_y = 0.0f32;
+                let mut sum_y = 0.0f64;
+                let mut q_max_abs = 0.0f64;
                 for &x in query {
-                    sum_y += x * inv_norm;
-                }
-                let y_mean = sum_y / self.dim as f32;
-                let mut absmax = 0.0f32;
-                for &x in query {
-                    let a = (x * inv_norm - y_mean).abs();
-                    if a > absmax {
-                        absmax = a;
+                    let v = if self.metric == Metric::Cosine {
+                        (x as f64) / norm_f64
+                    } else {
+                        x as f64
+                    };
+                    if !v.is_finite() {
+                        return None;
                     }
+                    sum_y += v;
+                    q_max_abs = q_max_abs.max(v.abs());
+                }
+                if self.metric == Metric::Dot {
+                    // Reject Dot queries whose reconstructed dot product could overflow `f32`
+                    // and collapse distinct ranks onto `-inf`/`+inf`.
+                    let bound = self.max_l1 * q_max_abs;
+                    if !bound.is_finite() || bound > (f32::MAX as f64) * 0.5 {
+                        return None;
+                    }
+                }
+                let y_mean = sum_y / self.dim as f64;
+                let mut absmax = 0.0f64;
+                for &x in query {
+                    let v = if self.metric == Metric::Cosine {
+                        (x as f64) / norm_f64
+                    } else {
+                        x as f64
+                    };
+                    absmax = absmax.max((v - y_mean).abs());
+                }
+                if !y_mean.is_finite() || !absmax.is_finite() {
+                    return None;
                 }
                 // Guarantee `dim * 255 * levels < i32::MAX` for every valid dimension:
                 // - dim <= 4096: 4096 * 255 * 1023 = 1.068e9 < 2.147e9
                 // - dim <= 16384: 16384 * 255 * 255 = 1.065e9 < 2.147e9
                 let levels = if self.dim <= 4096 {
-                    1023.0f32
+                    1023.0f64
                 } else {
-                    255.0f32
+                    255.0f64
                 };
-                let (q_scale, q_inv) = if absmax > 0.0 && absmax.is_finite() {
-                    (absmax / levels, levels / absmax)
-                } else {
-                    (0.0, 0.0)
-                };
+                let q_scale = if absmax > 0.0 { absmax / levels } else { 0.0 };
                 let mut q_i16 = Vec::with_capacity(self.dim);
                 let mut sum_qi = 0i32;
                 for &x in query {
-                    let v = x * inv_norm - y_mean;
-                    let q = (v * q_inv).round().clamp(-levels, levels) as i16;
+                    let v = if self.metric == Metric::Cosine {
+                        (x as f64) / norm_f64
+                    } else {
+                        x as f64
+                    };
+                    let q = if absmax > 0.0 {
+                        (((v - y_mean) * levels) / absmax)
+                            .round()
+                            .clamp(-levels, levels) as i16
+                    } else {
+                        0
+                    };
                     sum_qi += q as i32;
                     q_i16.push(q);
                 }
-                Sq8Query::IntDot {
+                let min_coeff = q_scale * sum_qi as f64;
+                if !min_coeff.is_finite() {
+                    return None;
+                }
+                Some(Sq8Query::IntDot {
                     q_i16,
                     y_mean,
-                    min_coeff: q_scale * sum_qi as f32,
+                    min_coeff,
                     q_scale,
-                }
+                })
             }
         }
     }
@@ -227,9 +353,9 @@ impl Sq8Table {
                     q_scale,
                 },
             ) => {
-                let dot_i = dot_u8_i16(codes, q_i16) as f32;
+                let dot_i = dot_u8_i16(codes, q_i16) as f64;
                 let approx_dot = sum_x * *y_mean + min * *min_coeff + (scale * *q_scale) * dot_i;
-                1.0 - approx_dot
+                (1.0 - approx_dot) as f32
             }
             (
                 Metric::Dot,
@@ -240,11 +366,13 @@ impl Sq8Table {
                     q_scale,
                 },
             ) => {
-                let dot_i = dot_u8_i16(codes, q_i16) as f32;
+                let dot_i = dot_u8_i16(codes, q_i16) as f64;
                 let approx_dot = sum_x * *y_mean + min * *min_coeff + (scale * *q_scale) * dot_i;
-                -approx_dot
+                (-approx_dot) as f32
             }
-            (Metric::Euclidean, Sq8Query::Euclidean { raw }) => l2sq_u8_f32(codes, min, scale, raw),
+            (Metric::Euclidean, Sq8Query::Euclidean { raw }) => {
+                l2sq_u8_f32(codes, min as f32, scale as f32, raw)
+            }
             _ => unreachable!("Sq8Query metric must match Sq8Table metric"),
         };
         if d.is_nan() { f32::INFINITY } else { d }
@@ -466,6 +594,14 @@ mod tests {
         }
     }
 
+    fn build_ok(seg: &Segment, nodes: &[u32], metric: Metric) -> Sq8Table {
+        match Sq8Table::build(seg, nodes, metric, &|| false) {
+            Sq8Build::Ready(t) => t,
+            Sq8Build::Ineligible => panic!("expected Ready, got Ineligible"),
+            Sq8Build::Cancelled => panic!("expected Ready, got Cancelled"),
+        }
+    }
+
     #[test]
     fn simd_kernels_match_portable_across_lengths() {
         for n in [
@@ -508,8 +644,8 @@ mod tests {
         let qnorm = norm(&query);
 
         for metric in [Metric::Cosine, Metric::Dot, Metric::Euclidean] {
-            let table = Sq8Table::build(&seg, &nodes, metric).expect("build sq8");
-            let prepared = table.prepare_query(&query, qnorm);
+            let table = build_ok(&seg, &nodes, metric);
+            let prepared = table.prepare_query(&query, qnorm).expect("prepare");
             for (i, v) in vecs.iter().enumerate() {
                 let exact = graph_dist(metric, &query, qnorm, v, seg.norms[i]);
                 let approx = table.dist(i as u32, &prepared);
@@ -527,20 +663,93 @@ mod tests {
     }
 
     #[test]
-    fn sq8_handles_short_dim_constant_and_overflow_cleanly() {
+    fn sq8_preserves_rank_for_extreme_finite_and_subnormal_vectors() {
+        // Extreme finite Dot query whose naive f32 sum overflows: [1e38; 16] against
+        // [0.005; 16] (dot=8e36) and [0.01; 16] (dot=1.6e37).
+        let seg = make_segment(&[vec![0.005f32; 16], vec![0.01f32; 16]]);
+        let table = build_ok(&seg, &[0, 1], Metric::Dot);
+        let q_huge = vec![1e38f32; 16];
+        let pq = table
+            .prepare_query(&q_huge, norm(&q_huge))
+            .expect("finite Dot distances stay representable");
+        let d0 = table.dist(0, &pq);
+        let d1 = table.dist(1, &pq);
+        assert!(d0.is_finite() && d1.is_finite(), "d0={d0}, d1={d1}");
+        assert!(
+            d1 < d0,
+            "larger dot product must be strictly nearer: d1={d1} vs d0={d0}"
+        );
+
+        // When Dot reconstruction could overflow f32, prepare_query falls back to None.
+        let big_seg = make_segment(&[vec![10.0f32; 16], vec![20.0f32; 16]]);
+        let big_table = build_ok(&big_seg, &[0, 1], Metric::Dot);
+        assert!(big_table.prepare_query(&q_huge, norm(&q_huge)).is_none());
+
+        // Subnormal spans (~1.5e-41, where naive f32 `255.0 / span` overflows to +inf):
+        // f64 division preserves distinct codes and exact ordering against a normal query.
+        let mut sub_a = vec![1e-42f32; 16];
+        let mut sub_b = vec![1e-42f32; 16];
+        let mut q_ramp = vec![0.0f32; 16];
+        for i in 0..16 {
+            sub_a[i] = (i as f32 + 1.0) * 1e-42;
+            sub_b[i] = (16.0 - i as f32) * 1e-42;
+            q_ramp[i] = (i as f32 + 1.0) * 1e3;
+        }
+        let sub_seg = make_segment(&[sub_a.clone(), sub_b]);
+        let sub_table = build_ok(&sub_seg, &[0, 1], Metric::Dot);
+        // Verify non-saturated distinct quantization codes despite subnormal span.
+        assert!(sub_table.codes[..16].iter().any(|&c| c > 0 && c < 255));
+        let pq = sub_table
+            .prepare_query(&q_ramp, norm(&q_ramp))
+            .expect("normal query against subnormal Dot vectors");
+        let da = sub_table.dist(0, &pq);
+        let db = sub_table.dist(1, &pq);
+        assert!(
+            da.is_finite() && db.is_finite() && da < db,
+            "da={da}, db={db}"
+        );
+
+        // Ultra-tiny subnormal Euclidean span (~2e-44) whose `scale = span / 255.0`
+        // underflows `f32` to `0.0` falls back cleanly as Ineligible.
+        let tiny_euc: Vec<f32> = (1..=16u32).map(f32::from_bits).collect();
+        let tiny_seg = make_segment(&[tiny_euc]);
+        assert!(matches!(
+            Sq8Table::build(&tiny_seg, &[0], Metric::Euclidean, &|| false),
+            Sq8Build::Ineligible
+        ));
+    }
+
+    #[test]
+    fn sq8_accounting_cancellation_and_edge_cases() {
         let short = make_segment(&[vec![1.0, 2.0, 3.0]]);
-        assert!(Sq8Table::build(&short, &[0], Metric::Cosine).is_none());
+        assert!(matches!(
+            Sq8Table::build(&short, &[0], Metric::Cosine, &|| false),
+            Sq8Build::Ineligible
+        ));
 
         let constant = make_segment(&[vec![5.0; 32]]);
-        let table = Sq8Table::build(&constant, &[0], Metric::Euclidean).expect("constant");
+        let table = build_ok(&constant, &[0], Metric::Euclidean);
         let q = vec![5.0; 32];
-        let pq = table.prepare_query(&q, norm(&q));
+        let pq = table.prepare_query(&q, norm(&q)).expect("constant");
         assert!(table.dist(0, &pq).abs() < 1e-6);
 
-        let mut extreme = vec![0.0f32; 32];
-        extreme[0] = -f32::MAX;
-        extreme[1] = f32::MAX;
-        let seg = make_segment(&[extreme]);
-        assert!(Sq8Table::build(&seg, &[0], Metric::Euclidean).is_none());
+        // Resident accounting includes Arc header, struct size, and buffer capacities.
+        let est = Sq8Table::estimated_bytes(1, 32).unwrap();
+        assert_eq!(table.bytes(), est);
+        assert!(
+            table.bytes()
+                >= (32 + size_of::<[f64; 3]>() + size_of::<Sq8Table>() + 2 * size_of::<usize>())
+                    as u64
+        );
+
+        // Cancellation stops quantization and is distinguished from ineligibility.
+        let many: Vec<Vec<f32>> = (0..256).map(|i| vec![i as f32 + 1.0; 32]).collect();
+        let seg = make_segment(&many);
+        let nodes: Vec<u32> = (0..256).collect();
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled = Sq8Table::build(&seg, &nodes, Metric::Cosine, &|| {
+            polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2
+        });
+        assert!(matches!(cancelled, Sq8Build::Cancelled));
     }
 }

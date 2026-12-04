@@ -4,7 +4,7 @@
 use super::config::{VectorIndexConfig, VectorSkipped};
 use super::hnsw::{self, Graph};
 use super::persist::{self, Identity, Mapped, Out, Problem, Slice};
-use super::quant::Sq8Table;
+use super::quant::{Sq8Build, Sq8Table};
 use super::{Metric, from_key, graph_dist, norm};
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
@@ -909,12 +909,15 @@ pub(crate) fn build_index(
     let t0 = std::time::Instant::now();
     let pred = snap.lookup_iri(&cfg.predicate).map(|i| i.0);
     let gv = &snap.generation.vectors;
+    let cancelled = || (ctl.cancel)();
     if let (Some((dir, ident)), true) = (&ctl.files, ctl.load) {
         let path = persist::file_of(dir, name);
         match read_file(&path, ident, name, cfg, pred) {
             Ok(mut b) => {
                 let used = gv.used_bytes_without(name, pred);
-                attach_sq8(&mut b, used, ctl.budget);
+                if !attach_sq8(&mut b, used, ctl.budget, ctl.cancel) || cancelled() {
+                    return Ok(Outcome::Cancelled);
+                }
                 return Ok(Outcome::Ready(Arc::new(b)));
             }
             Err(Problem::Missing) => {}
@@ -930,7 +933,6 @@ pub(crate) fn build_index(
             }
         }
     }
-    let cancelled = || (ctl.cancel)();
     let hnsw_share = if cfg.hnsw.is_some() { 0.3 } else { 1.0 };
     // the previous generation's build, when its graph was built with these settings
     let carry = ctl.carry.as_ref().filter(|c| {
@@ -1107,13 +1109,23 @@ pub(crate) fn build_index(
                 .saturating_add(g.bytes())
                 .saturating_add((nodes.len() as u64).saturating_mul(4));
             if used.saturating_add(base_bytes).saturating_add(sq8_bytes) <= ctl.budget {
-                g.quant = Sq8Table::build(&segment, &nodes, cfg.metric).map(Arc::new);
+                match Sq8Table::build(&segment, &nodes, cfg.metric, ctl.cancel) {
+                    Sq8Build::Ready(table) => g.quant = Some(Arc::new(table)),
+                    Sq8Build::Ineligible => {}
+                    Sq8Build::Cancelled => return Ok(Outcome::Cancelled),
+                }
             }
+        }
+        if cancelled() {
+            return Ok(Outcome::Cancelled);
         }
         built.live = Arc::new(super::live::Live::new(g.nodes, segment.dim));
         built.graph = Some(Arc::new(g));
         built.node_rows = Arc::new(Slice::Owned(nodes));
         built.hnsw_pending = false;
+    }
+    if cancelled() {
+        return Ok(Outcome::Cancelled);
     }
     built.built_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if let (Some((dir, ident)), true) = (&ctl.files, ctl.write) {
@@ -1132,6 +1144,9 @@ pub(crate) fn build_index(
         });
         match written.flatten() {
             Some(Ok(mut b)) => {
+                if cancelled() {
+                    return Ok(Outcome::Cancelled);
+                }
                 if let (Some(src), Some(dst)) = (
                     built.graph.as_ref().and_then(|g| g.quant.clone()),
                     b.graph.as_mut().and_then(Arc::get_mut),
@@ -1151,24 +1166,42 @@ pub(crate) fn build_index(
             None => {}
         }
     }
+    if cancelled() {
+        return Ok(Outcome::Cancelled);
+    }
     Ok(Outcome::Ready(Arc::new(built)))
 }
 
 /// Attach an in-memory SQ8 table to `b`'s graph when it fits in `budget`.
-fn attach_sq8(b: &mut Built, used_without: u64, budget: u64) {
+/// Returns `false` if `cancel` tripped while building the table.
+fn attach_sq8(
+    b: &mut Built,
+    used_without: u64,
+    budget: u64,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> bool {
+    if cancel() {
+        return false;
+    }
     let Some(sq8_bytes) = Sq8Table::estimated_bytes(b.node_rows.len(), b.segment.dim) else {
-        return;
+        return true;
     };
     if used_without
         .saturating_add(b.bytes())
         .saturating_add(sq8_bytes)
         > budget
     {
-        return;
+        return true;
     }
-    let quant = Sq8Table::build(&b.segment, &b.node_rows, b.config.metric).map(Arc::new);
-    if let Some(g) = b.graph.as_mut().and_then(Arc::get_mut) {
-        g.quant = quant;
+    match Sq8Table::build(&b.segment, &b.node_rows, b.config.metric, cancel) {
+        Sq8Build::Ready(table) => {
+            if let Some(g) = b.graph.as_mut().and_then(Arc::get_mut) {
+                g.quant = Some(Arc::new(table));
+            }
+            true
+        }
+        Sq8Build::Ineligible => true,
+        Sq8Build::Cancelled => false,
     }
 }
 
@@ -1373,4 +1406,115 @@ pub fn check_files(gen_dir: &std::path::Path, full: bool) -> Vec<(String, String
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::Source;
+    use crate::store::{Store, StoreOptions};
+    use crate::vector::HnswConfig;
+    use oxrdfio::RdfFormat;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn sq8_build_cancellation_propagates_on_fresh_and_mapped_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let mut nt = String::new();
+        for i in 0..320usize {
+            let v: Vec<f32> = (0..16)
+                .map(|d| ((i * 13 + d * 7) as f32 * 0.1).sin() + 1.5)
+                .collect();
+            nt.push_str(&format!(
+                "<urn:c:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let cfg = VectorIndexConfig {
+            hnsw: Some(HnswConfig {
+                m: 6,
+                ef_construction: 24,
+                ef_search: 24,
+            }),
+            exact_threshold: 0,
+            ..VectorIndexConfig::new("urn:emb", 16)
+        };
+        let files_dir = persist::dir_of(dir.path());
+        let ident = Identity {
+            config_hash: cfg.build_hash(),
+            base_seq: 1,
+            quads: 320,
+            terms: 320,
+        };
+
+        // 1) Fresh build: allow packing and HNSW construction to finish (320 nodes < 4096
+        // progress interval, so HNSW checks cancel once at end of insert_all -> 4 polls
+        // total before SQ8), then trip cancel during SQ8 quantization.
+        let polls = AtomicUsize::new(0);
+        let cancel_on_sq8 = || polls.fetch_add(1, Ordering::Relaxed) >= 5;
+        let ctl = BuildCtl {
+            budget: crate::vector::budget(),
+            progress: &|_| {},
+            cancel: &cancel_on_sq8,
+            files: Some((files_dir.clone(), ident)),
+            load: false,
+            write: true,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        let outcome = build_index(&snap, "emb", &cfg, &ctl, &|_| {}).unwrap();
+        assert!(
+            matches!(outcome, Outcome::Cancelled),
+            "fresh build must return Cancelled when cancelled during SQ8 quantization"
+        );
+        assert!(polls.load(Ordering::Relaxed) > 5);
+
+        // 2) Build cleanly to write the `.spkv` file on disk.
+        let ctl_ok = BuildCtl {
+            budget: crate::vector::budget(),
+            progress: &|_| {},
+            cancel: &|| false,
+            files: Some((files_dir.clone(), ident)),
+            load: false,
+            write: true,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        let ready = build_index(&snap, "emb", &cfg, &ctl_ok, &|_| {}).unwrap();
+        assert!(matches!(ready, Outcome::Ready(_)));
+
+        // 3) Mapped build path: allow initial `attach_sq8` + `Sq8Table::build` entry
+        // checks to pass, then trip cancel mid-quantization inside Rayon workers.
+        let mapped_polls = AtomicUsize::new(0);
+        let cancel_mapped = || mapped_polls.fetch_add(1, Ordering::Relaxed) >= 3;
+        let ctl_mapped = BuildCtl {
+            budget: crate::vector::budget(),
+            progress: &|_| {},
+            cancel: &cancel_mapped,
+            files: Some((files_dir, ident)),
+            load: true,
+            write: false,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        let mapped_outcome = build_index(&snap, "emb", &cfg, &ctl_mapped, &|_| {}).unwrap();
+        assert!(
+            matches!(mapped_outcome, Outcome::Cancelled),
+            "mapped build must return Cancelled when cancelled during SQ8 quantization"
+        );
+        assert!(mapped_polls.load(Ordering::Relaxed) > 3);
+    }
 }
