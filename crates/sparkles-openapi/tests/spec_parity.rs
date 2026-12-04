@@ -1,0 +1,191 @@
+use http::Method;
+use serde_json::Value as J;
+use sparkles_openapi::{
+    DocumentInputs, NotifySpec, RouteNeed, build, evidence_schemas, openapi_path, to_json,
+};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+const SETTING_KINDS: &[&str] = &[
+    "assistant",
+    "memory",
+    "ingest",
+    "prefixes",
+    "graphrag",
+    "paths",
+    "forms",
+    "evidence",
+    "index",
+    "models",
+    "notifications",
+    "connections",
+];
+
+const NOTIFY_MEMBERS: &[&str] = &[
+    "enabled",
+    "server",
+    "baseUrl",
+    "repeatEvery",
+    "channels",
+    "routes",
+    "delivery",
+    "watches",
+];
+
+const WATCH_MEMBERS: &[&str] = &[
+    "maxAncestors",
+    "largeCommit",
+    "identityMaxAgeDays",
+    "batchSecs",
+];
+
+const PRINCIPAL_ID_PATTERN: &str = r"^(local|anonymous|(user|token|oidc|proxy):([^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]|[^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000][^\u0000-\u001f\u007f-\u009f]*[^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]))$";
+
+fn checked_in_text() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/openapi.json");
+        std::fs::read_to_string(path).expect("read docs/openapi.json")
+    })
+}
+
+fn checked_in_doc() -> &'static J {
+    static DOC: OnceLock<J> = OnceLock::new();
+    DOC.get_or_init(|| serde_json::from_str(checked_in_text()).expect("parse docs/openapi.json"))
+}
+
+fn perm_table() -> &'static BTreeMap<(String, String), Option<RouteNeed>> {
+    static TABLE: OnceLock<BTreeMap<(String, String), Option<RouteNeed>>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        for (path, item) in checked_in_doc()["paths"].as_object().unwrap() {
+            for (method, op) in item.as_object().unwrap() {
+                let perm = op["x-sparkles-permission"].as_str().unwrap();
+                let need = match perm {
+                    "public" => Some(RouteNeed::Public),
+                    "any caller" => Some(RouteNeed::Caller),
+                    "signed in" => Some(RouteNeed::Authed),
+                    "web session" => Some(RouteNeed::Interactive),
+                    "read" => Some(RouteNeed::Dataset("read")),
+                    "write" => Some(RouteNeed::Dataset("write")),
+                    "admin" => Some(RouteNeed::Dataset("admin")),
+                    "read and server-admin" => {
+                        Some(RouteNeed::DatasetAndServer("read", "server-admin"))
+                    }
+                    "write and server-admin" => {
+                        Some(RouteNeed::DatasetAndServer("write", "server-admin"))
+                    }
+                    "metrics" => Some(RouteNeed::Server("metrics")),
+                    "server-admin" => Some(RouteNeed::Server("server-admin")),
+                    "read or write, by operation" => {
+                        let allows_anon =
+                            op.get("security").and_then(J::as_array).is_some_and(|a| {
+                                a.first().is_some_and(|v| v == &serde_json::json!({}))
+                            });
+                        if allows_anon {
+                            Some(RouteNeed::Caller)
+                        } else if method == "get" || method == "head" {
+                            Some(RouteNeed::Dataset("read"))
+                        } else {
+                            Some(RouteNeed::Dataset("write"))
+                        }
+                    }
+                    other => panic!("unexpected permission {other:?} on {method} {path}"),
+                };
+                map.insert((path.clone(), method.clone()), need);
+            }
+        }
+        map
+    })
+}
+
+fn need_of(route: &str, method: &Method) -> Option<RouteNeed> {
+    let key = (openapi_path(route), method.as_str().to_ascii_lowercase());
+    perm_table().get(&key).copied().flatten()
+}
+
+fn first_diff(expected: &J, actual: &J, path: &str) -> Option<String> {
+    if expected == actual {
+        return None;
+    }
+    match (expected, actual) {
+        (J::Object(e), J::Object(a)) => {
+            for (k, ev) in e {
+                match a.get(k) {
+                    None => return Some(format!("{path}/{k}: missing in actual")),
+                    Some(av) => {
+                        if let Some(d) = first_diff(ev, av, &format!("{path}/{k}")) {
+                            return Some(d);
+                        }
+                    }
+                }
+            }
+            for k in a.keys() {
+                if !e.contains_key(k) {
+                    return Some(format!("{path}/{k}: extra in actual"));
+                }
+            }
+            None
+        }
+        (J::Array(e), J::Array(a)) => {
+            if e.len() != a.len() {
+                return Some(format!(
+                    "{path}: array length mismatch: expected {}, got {}\n  expected: {expected}\n  actual:   {actual}",
+                    e.len(),
+                    a.len()
+                ));
+            }
+            for (i, (ev, av)) in e.iter().zip(a.iter()).enumerate() {
+                if let Some(d) = first_diff(ev, av, &format!("{path}[{i}]")) {
+                    return Some(d);
+                }
+            }
+            None
+        }
+        _ => Some(format!(
+            "{path}:\n  expected: {expected}\n  actual:   {actual}"
+        )),
+    }
+}
+
+#[test]
+fn openapi_document_matches_checked_in_spec_byte_for_byte() {
+    let doc = build(&DocumentInputs {
+        version: "0.0.0",
+        setting_kinds: SETTING_KINDS,
+        notify: NotifySpec {
+            ntfy_sh: "https://ntfy.sh",
+            members: NOTIFY_MEMBERS,
+            watch_members: WATCH_MEMBERS,
+        },
+        max_handoff_recipients: 16,
+        principal_id_pattern: PRINCIPAL_ID_PATTERN,
+        default_server_admin: "server-admin",
+        need_of,
+    });
+    if let Some(diff) = first_diff(checked_in_doc(), &doc, "") {
+        panic!("OpenAPI JSON diverged from docs/openapi.json:\n{diff}");
+    }
+    assert_eq!(
+        to_json(&doc),
+        checked_in_text(),
+        "pretty-printed OpenAPI JSON bytes diverged from docs/openapi.json"
+    );
+}
+
+#[test]
+fn evidence_schemas_match_document() {
+    let ev = evidence_schemas();
+    assert_eq!(ev.len(), 24);
+    let doc_schemas = checked_in_doc()["components"]["schemas"]
+        .as_object()
+        .unwrap();
+    for (name, schema) in &ev {
+        let expected = doc_schemas
+            .get(name)
+            .unwrap_or_else(|| panic!("evidence schema {name} missing from docs/openapi.json"));
+        if let Some(diff) = first_diff(expected, schema, &format!("/evidence/{name}")) {
+            panic!("evidence schema diverged:\n{diff}");
+        }
+    }
+}
