@@ -1125,6 +1125,20 @@ fn prepared_plan_unicode_keywords_subquery_and_weak_dataset_release() {
         .unwrap();
     assert_eq!(sub.variables(), vec!["outer".to_owned()]);
 
+    // Parameters used only inside < and <= comparisons must not be swallowed as IRIs
+    for cmp in ["<", "<="] {
+        let q =
+            format!("SELECT ?s WHERE {{ ?s <http://ex.org/score> ?v FILTER(?v {cmp} ?ceiling) }}");
+        let plan = ds.prepare_plan(q, qopts()).unwrap();
+        assert_eq!(plan.kind(), FfiQueryKind::Select);
+        assert_eq!(plan.variables(), vec!["s".to_owned()]);
+        assert!(
+            plan.parameters().contains(&"ceiling".to_owned()),
+            "missing ?ceiling for operator {cmp}: {:?}",
+            plan.parameters()
+        );
+    }
+
     // Holding an unclosed FfiPlan must NOT pin the persistent store lock once FfiDataset drops
     drop(ds);
     assert_eq!(

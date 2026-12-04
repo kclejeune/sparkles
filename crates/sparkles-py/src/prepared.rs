@@ -72,14 +72,36 @@ fn tokenize_sse(sse: &str) -> Vec<SseTok> {
             '(' => out.push(SseTok::LParen),
             ')' => out.push(SseTok::RParen),
             '<' => {
-                let mut end = idx + ch.len_utf8();
-                for (j, c) in chars.by_ref() {
-                    end = j + c.len_utf8();
-                    if c == '>' {
-                        break;
+                let rest = &sse[idx..];
+                let op_len = if rest.starts_with("<=")
+                    && rest[2..].starts_with(|c: char| c.is_whitespace() || c == '(' || c == ')')
+                {
+                    Some(2)
+                } else if rest[1..].starts_with(|c: char| c.is_whitespace() || c == '(' || c == ')')
+                {
+                    Some(1)
+                } else {
+                    None
+                };
+                if let Some(len) = op_len {
+                    if len == 2 {
+                        chars.next();
                     }
+                    out.push(SseTok::Atom(sse[idx..idx + len].to_owned()));
+                } else {
+                    let mut end = idx + ch.len_utf8();
+                    while let Some(&(j, c)) = chars.peek() {
+                        if c.is_whitespace() {
+                            break;
+                        }
+                        chars.next();
+                        end = j + c.len_utf8();
+                        if c == '>' {
+                            break;
+                        }
+                    }
+                    out.push(SseTok::Atom(sse[idx..end].to_owned()));
                 }
-                out.push(SseTok::Atom(sse[idx..end].to_owned()));
             }
             '"' => {
                 let mut end = idx + ch.len_utf8();
@@ -324,8 +346,11 @@ fn promote_graph_bindings(opts: &mut QueryOptions) {
 
 /// A SPARQL query parsed and validated once for repeated parameterized execution.
 ///
-/// Eager executions reuse the parsed AST while planning per execution against the
-/// target snapshot; `base_iri` and `prefixes` are fixed when the query is prepared.
+/// Eager `SELECT`, `ASK`, and unbound `CONSTRUCT`/`DESCRIBE` executions without list
+/// bindings reuse the retained parsed AST (skipping re-parsing while planning per
+/// execution against the target snapshot). List bindings, scalar-bound `CONSTRUCT`/
+/// `DESCRIBE` queries, and streaming cursors re-parse from the prepared text with the
+/// fixed `base_iri` and `prefixes`.
 #[pyclass(frozen, module = "sparkles", name = "PreparedQuery")]
 pub struct PyPreparedQuery {
     owner: Py<PyDataset>,

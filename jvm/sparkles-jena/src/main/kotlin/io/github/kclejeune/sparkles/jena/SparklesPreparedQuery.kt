@@ -23,10 +23,13 @@ public enum class PreparedQueryKind {
 }
 
 /**
- * A SPARQL query parsed and validated once, retaining its parsed AST for repeated
- * parameterized execution without re-parsing on each call (spec X10 §7.3 / P04 item 32).
+ * A SPARQL query parsed and validated once for repeated parameterized execution (P04 item 32).
  *
- * Each execution plans against the calling thread's active transaction on the owning
+ * Eager `SELECT`, `ASK`, and unbound `CONSTRUCT`/`DESCRIBE` executions reuse the retained
+ * parsed AST (planning per execution against the target snapshot); scalar-bound `CONSTRUCT`
+ * and `DESCRIBE` executions re-parse from the prepared text.
+ *
+ * Each execution runs against the calling thread's active transaction on the owning
  * [DatasetGraphSparkles] (read, write, or pinned historical view), or against the
  * dataset's current head snapshot when outside a transaction.
  */
@@ -131,6 +134,18 @@ public class SparklesPreparedQuery internal constructor(
         return runSelect(names, values, timeoutMillis, maxRows)
     }
 
+    private inline fun <T> timedNative(block: () -> T): T {
+        val startedNs = System.nanoTime()
+        try {
+            return block()
+        } catch (t: Throwable) {
+            owner.handle.queryFailures.incrementAndGet()
+            throw t
+        } finally {
+            owner.handle.queryTimeNanos.addAndGet(System.nanoTime() - startedNs)
+        }
+    }
+
     private fun runSelect(
         names: List<String>,
         values: List<Node?>,
@@ -142,9 +157,8 @@ public class SparklesPreparedQuery internal constructor(
         }
         val query = bindNative(names, values, timeoutMillis, maxRows)
         owner.handle.preparedQueries.incrementAndGet()
-        val startedNs = System.nanoTime()
         try {
-            val exec = ffi { query.execute(FIRST_ROWS.toUInt()) }
+            val exec = timedNative { ffi { query.execute(FIRST_ROWS.toUInt()) } }
             val vars = exec.variables.map { Var.alloc(it) }.toTypedArray()
             val decoder = RowDecoder()
             val out = ArrayList<Binding>()
@@ -162,16 +176,12 @@ public class SparklesPreparedQuery internal constructor(
             append(exec.batch)
             var done = exec.done
             while (!done) {
-                val next = ffi { query.nextBatch(LATER_ROWS.toUInt()) }
+                val next = timedNative { ffi { query.nextBatch(LATER_ROWS.toUInt()) } }
                 append(next.batch)
                 done = next.done
             }
             return out
-        } catch (t: Throwable) {
-            owner.handle.queryFailures.incrementAndGet()
-            throw t
         } finally {
-            owner.handle.queryTimeNanos.addAndGet(System.nanoTime() - startedNs)
             query.release()
             query.close()
         }
@@ -207,14 +217,9 @@ public class SparklesPreparedQuery internal constructor(
         }
         val query = bindNative(names, values, timeoutMillis, null)
         owner.handle.preparedQueries.incrementAndGet()
-        val startedNs = System.nanoTime()
         try {
-            return ffi { query.execute(1u) }.boolean
-        } catch (t: Throwable) {
-            owner.handle.queryFailures.incrementAndGet()
-            throw t
+            return timedNative { ffi { query.execute(1u) } }.boolean
         } finally {
-            owner.handle.queryTimeNanos.addAndGet(System.nanoTime() - startedNs)
             query.release()
             query.close()
         }
@@ -253,9 +258,8 @@ public class SparklesPreparedQuery internal constructor(
         }
         val query = bindNative(names, values, timeoutMillis, maxRows)
         owner.handle.preparedQueries.incrementAndGet()
-        val startedNs = System.nanoTime()
         try {
-            val exec = ffi { query.execute(FIRST_ROWS.toUInt()) }
+            val exec = timedNative { ffi { query.execute(FIRST_ROWS.toUInt()) } }
             val decoder = RowDecoder()
             val out = ArrayList<Quad>()
             fun append(raw: ByteArray) {
@@ -272,16 +276,12 @@ public class SparklesPreparedQuery internal constructor(
             append(exec.batch)
             var done = exec.done
             while (!done) {
-                val next = ffi { query.nextBatch(LATER_ROWS.toUInt()) }
+                val next = timedNative { ffi { query.nextBatch(LATER_ROWS.toUInt()) } }
                 append(next.batch)
                 done = next.done
             }
             return out
-        } catch (t: Throwable) {
-            owner.handle.queryFailures.incrementAndGet()
-            throw t
         } finally {
-            owner.handle.queryTimeNanos.addAndGet(System.nanoTime() - startedNs)
             query.release()
             query.close()
         }

@@ -428,6 +428,31 @@ def test_prepared_query_unicode_keywords_subquery_and_base_prefix_consistency() 
     with con.graph_cursor({"s": ex("alice")}) as gcur:
         assert len(list(gcur)) == 1
 
+    # Variables appearing only in < and <= comparisons must be recognized and bindable
+    xsd_int = NamedNode("http://www.w3.org/2001/XMLSchema#integer")
+    ds.extend(
+        [
+            Quad(ex("n1"), ex("score"), Literal("10", datatype=xsd_int)),
+            Quad(ex("n2"), ex("score"), Literal("20", datatype=xsd_int)),
+        ]
+    )
+    lt_q = ds.prepare(
+        "SELECT ?s WHERE { ?s <http://ex.org/score> ?v FILTER(?v < ?ceiling) }"
+    )
+    assert Variable("ceiling") in lt_q.parameters
+    assert [
+        r["s"] for r in lt_q.select({"ceiling": Literal("15", datatype=xsd_int)})
+    ] == [ex("n1")]
+
+    le_q = ds.prepare(
+        "SELECT ?s WHERE { ?s <http://ex.org/score> ?v FILTER(?v <= ?ceiling) }"
+    )
+    assert Variable("ceiling") in le_q.parameters
+    assert sorted(
+        r["s"].value
+        for r in le_q.select({"ceiling": Literal("20", datatype=xsd_int)})
+    ) == ["http://ex.org/n1", "http://ex.org/n2"]
+
 
 def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
     import time
@@ -473,44 +498,113 @@ def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
                 await ds.load(SlowStream(), "ntriples", timeout=0.05)
             assert await ds.count() == 0
 
-            # 3. Post-dispatch cancel during aio.Dataset.load_files()
+            # 3. Deterministic post-dispatch cancel during load_files (progress runs before store write)
             files = []
-            for i in range(6):
+            for i in range(4):
                 p = tmp_path / f"chunk_{i}.nt"
                 p.write_text(
-                    "".join(
-                        f'<http://ex.org/s{i}_{j}> <http://ex.org/p> "{j}" .\n'
-                        for j in range(50)
-                    ),
+                    f'<http://ex.org/s{i}> <http://ex.org/p> "{i}" .\n',
                     encoding="utf-8",
                 )
                 files.append(p)
-            tok_files = CancelToken()
-
-            def cancel_on_progress(_f: float, _m: str) -> None:
-                tok_files.cancel()
-
-            with pytest.raises(sparkles.CancelledError):
-                await ds.load_files(
-                    files, cancel=tok_files, progress=cancel_on_progress
+            sync_ds = Dataset(tmp_path / "sync_cancel_db")
+            try:
+                tok_files = CancelToken()
+                sync_ds.load_files(
+                    files,
+                    cancel=tok_files,
+                    progress=lambda _f, _m: tok_files.cancel(),
                 )
-            assert await ds.count() == 0
+                pytest.fail("expected CancelledError from sync load_files")
+            except sparkles.CancelledError:
+                assert len(sync_ds) == 0
+            finally:
+                sync_ds.close()
 
-            # 4. Post-dispatch cancel during aio.Transaction.extend()
-            tok_tx = CancelToken()
+            # 4. CSV stream cancellation stops after the read that requests cancel,
+            #    and successful async CSV load delivers progress events.
+            class CancellingCsvStream:
+                def __init__(self, tok: CancelToken) -> None:
+                    self._tok = tok
+                    self.reads = 0
 
-            def cancelling_quads():
-                for i in range(200):
-                    if i == 10:
-                        tok_tx.cancel()
-                    yield Quad(ex(f"t{i}"), ex("p"), Literal(str(i)))
+                def read(self, _n: int = -1) -> bytes:
+                    self.reads += 1
+                    if self.reads == 1:
+                        self._tok.cancel()
+                        return b"id,name\n1,Alice\n"
+                    raise AssertionError("CSV stream must stop after cancellation")
 
+            tok_csv = CancelToken()
+            csv_stream = CancellingCsvStream(tok_csv)
             with pytest.raises(sparkles.CancelledError):
-                async with ds.transaction() as tx:
-                    await tx.extend(cancelling_quads(), cancel=tok_tx)
+                await ds.load(
+                    csv_stream,
+                    "csv",
+                    base_iri="http://ex.org/table/",
+                    cancel=tok_csv,
+                )
+            assert csv_stream.reads == 1
             assert await ds.count() == 0
 
-            # 5. Post-dispatch timeout during aio.Transaction.extend()
+            csv_progress: list[float] = []
+            csv_inserted = await ds.load(
+                "id,name\n1,Alice\n",
+                "csv",
+                base_iri="http://ex.org/table/",
+                progress=lambda f, _m: csv_progress.append(f),
+            )
+            await asyncio.sleep(0)
+            assert csv_inserted >= 1
+            assert csv_progress and csv_progress[-1] == 1.0
+            await ds.clear()
+            assert await ds.count() == 0
+
+            # 5. Failed aio.Transaction.extend after >64 items caught inside transaction
+            #    stages ZERO partial rows while retaining prior unrelated writes.
+            prior = Quad(ex("prior"), ex("p"), Literal("keep"))
+
+            def failing_after_70():
+                for i in range(70):
+                    yield Quad(ex(f"fail{i}"), ex("p"), Literal(str(i)))
+                raise RuntimeError("boom after 70")
+
+            async with ds.transaction() as tx:
+                await tx.add(prior)
+                with pytest.raises(RuntimeError, match="boom after 70"):
+                    await tx.extend(failing_after_70())
+            assert await ds.count() == 1
+            assert await ds.contains(prior) is True
+
+            # Same check for cancellation after >64 items caught inside transaction
+            tok_tx = CancelToken()
+            prior2 = Quad(ex("prior2"), ex("p"), Literal("keep2"))
+
+            def cancelling_after_70():
+                for i in range(200):
+                    if i == 70:
+                        tok_tx.cancel()
+                    yield Quad(ex(f"tc{i}"), ex("p"), Literal(str(i)))
+
+            async with ds.transaction() as tx:
+                await tx.add(prior2)
+                with pytest.raises(sparkles.CancelledError):
+                    await tx.extend(cancelling_after_70(), cancel=tok_tx)
+            assert await ds.count() == 2
+            assert await ds.contains(prior2) is True
+
+            # Same check for invalid item after >64 valid items caught inside transaction
+            bad_items: list[object] = [
+                Quad(ex(f"inv{i}"), ex("p"), Literal(str(i))) for i in range(70)
+            ]
+            bad_items.append("not-a-quad")
+            async with ds.transaction() as tx:
+                with pytest.raises(TypeError):
+                    await tx.extend(bad_items)
+            assert await ds.count() == 2
+            await ds.clear()
+
+            # 6. Post-dispatch timeout during aio.Transaction.extend()
             def slow_quads():
                 for i in range(200):
                     if i == 1:
@@ -522,7 +616,38 @@ def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
                     await tx.extend(slow_quads(), timeout=0.05)
             assert await ds.count() == 0
 
-            # 6. Post-dispatch cancel during aio.Dataset.extend()
+            # 7. Native Dataset.extend cancels while waiting on an active writer lock
+            lock_ds = Dataset()
+            try:
+                tok_wait = CancelToken()
+                entered = threading.Event()
+                errors: list[BaseException] = []
+
+                def run_blocked_extend() -> None:
+                    entered.set()
+                    try:
+                        lock_ds.extend(
+                            [Quad(ex("w0"), ex("p"), Literal("v"))],
+                            cancel=tok_wait,
+                        )
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                with lock_ds.transaction():
+                    worker = threading.Thread(target=run_blocked_extend)
+                    worker.start()
+                    entered.wait(timeout=2.0)
+                    time.sleep(0.05)
+                    tok_wait.cancel()
+                    worker.join(timeout=5.0)
+                    assert not worker.is_alive()
+                assert len(errors) == 1
+                assert isinstance(errors[0], sparkles.CancelledError)
+                assert len(lock_ds) == 0
+            finally:
+                lock_ds.close()
+
+            # 8. Post-dispatch cancel during aio.Dataset.extend()
             tok_ext = CancelToken()
 
             def cancelling_ds_quads():
@@ -535,7 +660,7 @@ def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
                 await ds.extend(cancelling_ds_quads(), cancel=tok_ext)
             assert await ds.count() == 0
 
-            # 7. clone_to accepts Iterable[str] graphs cleanly
+            # 9. clone_to accepts Iterable[str] graphs cleanly
             await ds.add(Quad(ex("g1s"), ex("p"), Literal("v"), ex("g1")))
             cloned = await ds.clone_to(
                 tmp_path / "clone_graph", graphs=["http://ex.org/g1"]

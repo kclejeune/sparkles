@@ -557,17 +557,8 @@ class Dataset:
         token = _token(cancel)
 
         def run() -> int:
-            items: list[Any] = []
-            for idx, quad in enumerate(quads):
-                if idx % 64 == 0:
-                    if token.cancelled:
-                        raise CancelledError("extend cancelled")
-                    _remaining(deadline)
-                items.append(quad)
-            if token.cancelled:
-                raise CancelledError("extend cancelled")
-            _remaining(deadline)
-            return native.extend(items)
+            rem = _remaining(deadline)
+            return native.extend(quads, cancel=token, timeout=rem)
 
         return await self._worker.call(run, token, write_completion=True)
 

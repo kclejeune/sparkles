@@ -513,23 +513,29 @@ impl PyDataset {
                 base: base_iri,
                 compression: codec_from_py(py, compression)?,
             };
-            let flag = interrupt::flag(cancel)?;
-            let extra = interrupt::additional(cancel)?;
-            let deadline = interrupt::parse_deadline(timeout)?;
+            let is_stream = match input.filter(|i| !i.is_none()) {
+                Some(i) if path.is_none() => crate::io::is_file_object(i)?,
+                _ => false,
+            };
             let ds = self.ds_for_write(py)?;
+            let _writing = is_stream.then(|| StreamWrite::begin(&ds));
             return crate::io::load_table(
                 py,
                 input,
                 path.as_deref(),
                 &args,
                 graph,
-                move |mut src| {
+                cancel,
+                progress,
+                timeout,
+                move |mut src, ctl, write_extra, hook| {
                     src.parse_mode = mode;
                     src.auto_buffer_bytes = auto_buffer_bytes;
                     let o = sparkles::guard::WriteOptions {
-                        cancel: Some(flag),
-                        cancellation: extra,
-                        deadline,
+                        cancel: Some(ctl.cancel.flag()),
+                        cancellation: write_extra,
+                        deadline: ctl.deadline,
+                        before_publish: hook,
                         ..Default::default()
                     };
                     o.check()?;
@@ -1099,20 +1105,75 @@ impl PyDataset {
 
     /// Add quads in one commit (triples go to the default graph); returns how many were
     /// new.
-    fn extend(&self, py: Python<'_>, quads: &Bound<'_, PyAny>) -> PyResult<u64> {
-        let quads = quads
-            .try_iter()?
-            .map(|q| quad_from_py(&q?))
-            .collect::<PyResult<Vec<Quad>>>()?;
+    #[pyo3(signature = (quads, *, cancel = None, timeout = None))]
+    fn extend(
+        &self,
+        py: Python<'_>,
+        quads: &Bound<'_, PyAny>,
+        cancel: Option<&Bound<'_, PyAny>>,
+        timeout: Option<f64>,
+    ) -> PyResult<u64> {
+        let flag = interrupt::flag(cancel)?;
+        let extra = interrupt::additional(cancel)?;
+        let deadline = interrupt::parse_deadline(timeout)?;
+        let check_controls = || -> PyResult<()> {
+            if flag.load(std::sync::atomic::Ordering::Relaxed)
+                || extra.as_ref().is_some_and(|e| e.check().is_err())
+            {
+                return Err(sparkles::Error::Cancelled).py(py);
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(sparkles::Error::Timeout).py(py);
+            }
+            Ok(())
+        };
+        let mut items = Vec::new();
+        for (idx, item) in quads.try_iter()?.enumerate() {
+            if idx % 64 == 0 {
+                check_controls()?;
+            }
+            items.push(quad_from_py(&item?)?);
+        }
+        check_controls()?;
         let ds = self.ds_for_write(py)?;
-        py.detach(|| {
-            ds.transaction(|tx| {
-                quads
-                    .iter()
-                    .try_fold(0, |n, q| Ok(n + tx.insert_linked(q.as_ref())? as u64))
-            })
+        if cancel.is_none() && timeout.is_none() {
+            return py
+                .detach(|| {
+                    ds.transaction(|tx| {
+                        items
+                            .iter()
+                            .try_fold(0, |n, q| Ok(n + tx.insert_linked(q.as_ref())? as u64))
+                    })
+                })
+                .py(py);
+        }
+        let write_extra = extra.clone();
+        interrupt::controlled_write(py, cancel, None, timeout, move |ctl| {
+            let opts = sparkles::guard::WriteOptions {
+                cancel: Some(ctl.cancel.flag()),
+                cancellation: write_extra.clone(),
+                deadline: ctl.deadline,
+                ..Default::default()
+            };
+            let (inserted, _) = ds.transaction_receipt_with(opts, |tx| {
+                let mut n = 0u64;
+                for (idx, q) in items.iter().enumerate() {
+                    if idx % 64 == 0 {
+                        ctl.check()?;
+                        if let Some(extra) = &write_extra {
+                            extra.check()?;
+                        }
+                    }
+                    n += tx.insert_linked(q.as_ref())? as u64;
+                }
+                ctl.check()?;
+                if let Some(extra) = &write_extra {
+                    extra.check()?;
+                }
+                Ok(n)
+            })?;
+            Ok(inserted)
         })
-        .py(py)
     }
 
     /// The quads matching a pattern; `None` matches anything, and `graph_name=None`

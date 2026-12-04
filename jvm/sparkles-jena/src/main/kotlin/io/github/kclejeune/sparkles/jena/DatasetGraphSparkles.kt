@@ -646,9 +646,11 @@ public class DatasetGraphSparkles internal constructor(
     )
 
     /**
-     * Parse and validate a SPARQL query once and retain the parsed AST for repeated
-     * parameterized execution without re-parsing on each call (spec X10 §7.3 / P04 item 32).
-     * Each execution plans against the target snapshot.
+     * Parse and validate a SPARQL query once for repeated parameterized execution (P04 item 32).
+     *
+     * Eager `SELECT`, `ASK`, and unbound `CONSTRUCT`/`DESCRIBE` executions reuse the retained
+     * parsed AST while planning against the target snapshot; scalar-bound `CONSTRUCT` and
+     * `DESCRIBE` executions re-parse from the prepared text.
      */
     @JvmOverloads
     public fun prepare(

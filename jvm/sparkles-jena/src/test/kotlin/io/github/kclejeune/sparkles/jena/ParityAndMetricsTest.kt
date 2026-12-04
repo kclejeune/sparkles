@@ -287,6 +287,33 @@ class ParityAndMetricsTest {
                 assertEquals(2, sub.executeSelect().size)
             }
 
+            // Parameters appearing only inside < and <= comparisons must be recognized and bindable
+            ds.load(
+                ByteArrayInputStream(
+                    """
+                    <http://ex.org/n1> <http://ex.org/score> "10"^^<http://www.w3.org/2001/XMLSchema#integer> .
+                    <http://ex.org/n2> <http://ex.org/score> "20"^^<http://www.w3.org/2001/XMLSchema#integer> .
+                    """.trimIndent().toByteArray(),
+                ),
+                Lang.NTRIPLES,
+            )
+            val int15 = NodeFactory.createLiteralDT("15", org.apache.jena.datatypes.xsd.XSDDatatype.XSDinteger)
+            val int20 = NodeFactory.createLiteralDT("20", org.apache.jena.datatypes.xsd.XSDDatatype.XSDinteger)
+            ds.prepare(
+                "SELECT ?s WHERE { ?s <http://ex.org/score> ?v FILTER(?v < ?ceiling) }",
+            ).use { lt ->
+                assertTrue(lt.parameters.contains("ceiling"))
+                val rows = lt.executeSelect(mapOf("ceiling" to int15))
+                assertEquals(listOf(iri("n1")), rows.map { it.get(Var.alloc("s")) })
+            }
+            ds.prepare(
+                "SELECT ?s WHERE { ?s <http://ex.org/score> ?v FILTER(?v <= ?ceiling) }",
+            ).use { le ->
+                assertTrue(le.parameters.contains("ceiling"))
+                val rows = le.executeSelect(mapOf("ceiling" to int20))
+                assertEquals(setOf(iri("n1"), iri("n2")), rows.map { it.get(Var.alloc("s")) }.toSet())
+            }
+
             // Intentionally leave a prepared query unclosed when ds closes
             leakedPrepared = ds.prepare("ASK { ?s <http://ex.org/name> ?o }")
         }
@@ -296,7 +323,7 @@ class ParityAndMetricsTest {
             leakedPrepared.executeAsk()
         }
         SparklesDatasets.open(dbDir).use { reopened ->
-            assertEquals(2L, reopened.metrics(false).quads)
+            assertEquals(4L, reopened.metrics(false).quads)
             assertEquals(0L, reopened.metrics(false).diskBytes)
             assertTrue(reopened.metrics(true).diskBytes > 0L)
         }
@@ -351,7 +378,7 @@ class ParityAndMetricsTest {
         val dbDir = tmp.resolve("streaming_metrics_db")
         SparklesDatasets.open(dbDir).use { ds ->
             val sb = StringBuilder()
-            for (i in 0 until 500) {
+            for (i in 0 until 6000) {
                 sb.append("<http://ex.org/s").append(i).append("> <http://ex.org/p> \"").append(i).append("\" .\n")
             }
             ds.load(ByteArrayInputStream(sb.toString().toByteArray()), Lang.NTRIPLES)
@@ -370,28 +397,81 @@ class ParityAndMetricsTest {
                         rs.next()
                         count++
                     }
-                    assertEquals(500, count)
+                    assertEquals(6000, count)
                 }
             val afterSuccess = ds.metrics(false)
             assertTrue(afterSuccess.totalQueryTimeNanos > beforeTime)
             assertEquals(0L, afterSuccess.queryFailures)
 
-            // Failing streaming query (exceeding MAX_ROWS) increments queryFailures
+            // 1. Explicit streaming failure AFTER a successful first batch (internal cursor batch is 4096; FIRST_ROWS=256)
+            var explicitRowsBeforeFail = 0
             assertThrows(RuntimeException::class.java) {
                 QueryExec.dataset(ds)
                     .query("SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }")
                     .set(Sparkles.STREAMING_EXECUTION, true)
-                    .set(Sparkles.MAX_ROWS, 5L)
+                    .set(Sparkles.MAX_ROWS, 5000L)
                     .build()
                     .use { qe ->
                         val rs = qe.select()
                         while (rs.hasNext()) {
                             rs.next()
+                            explicitRowsBeforeFail++
                         }
                     }
             }
-            val afterFail = ds.metrics(false)
-            assertTrue(afterFail.queryFailures >= 1L)
+            assertTrue(
+                explicitRowsBeforeFail >= 256,
+                "expected first batch (>=256 rows) to succeed before later-pull failure, got $explicitRowsBeforeFail",
+            )
+            val afterExplicitFail = ds.metrics(false)
+            assertEquals(1L, afterExplicitFail.queryFailures)
+
+            // 2. Auto streaming failure AFTER a successful first batch (native timeout during fetch())
+            var autoRowsBeforeFail = 0
+            assertThrows(org.apache.jena.query.QueryCancelledException::class.java) {
+                QueryExec.dataset(ds)
+                    .query("SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }")
+                    .set(org.apache.jena.query.ARQ.queryTimeout, "80")
+                    .build()
+                    .use { qe ->
+                        val rs = qe.select()
+                        while (rs.hasNext()) {
+                            rs.next()
+                            autoRowsBeforeFail++
+                            if (autoRowsBeforeFail == 256) {
+                                Thread.sleep(150)
+                            }
+                        }
+                    }
+            }
+            assertTrue(
+                autoRowsBeforeFail >= 256,
+                "expected Auto first batch (>=256 rows) to succeed before later-pull failure, got $autoRowsBeforeFail",
+            )
+            val afterAutoFail = ds.metrics(false)
+            assertEquals(2L, afterAutoFail.queryFailures)
+
+            // 3. Forbidden-fallback error counts in queryFailures
+            val customStage = org.apache.jena.sparql.util.Context()
+                .set(
+                    org.apache.jena.query.ARQ.stageGenerator,
+                    org.apache.jena.sparql.engine.main.StageGenerator { pattern, input, exec ->
+                        org.apache.jena.sparql.engine.main.StageBuilder.standardGenerator().execute(pattern, input, exec)
+                    },
+                )
+                .set(Sparkles.FALLBACK, SparklesFallback.NEVER)
+            assertThrows(org.apache.jena.query.QueryExecException::class.java) {
+                QueryExec.dataset(ds)
+                    .query("SELECT ?s WHERE { ?s <http://ex.org/p> ?o }")
+                    .context(customStage)
+                    .build()
+                    .use { qe ->
+                        val rs = qe.select()
+                        while (rs.hasNext()) rs.next()
+                    }
+            }
+            val afterFallbackFail = ds.metrics(false)
+            assertEquals(3L, afterFallbackFail.queryFailures)
 
             // JMX DiskBytes and refreshDiskBytes work on persistent store
             val objectName = SparklesJmx.register(ds, "streaming-test-${System.nanoTime()}")
@@ -401,7 +481,7 @@ class ParityAndMetricsTest {
                 assertTrue(disk > 0L)
                 val refreshed = mbs.invoke(objectName, "refreshDiskBytes", emptyArray(), emptyArray()) as Long
                 assertTrue(refreshed > 0L)
-                assertEquals(afterFail.queryFailures, mbs.getAttribute(objectName, "QueryFailures"))
+                assertEquals(afterFallbackFail.queryFailures, mbs.getAttribute(objectName, "QueryFailures"))
             } finally {
                 SparklesJmx.unregister(objectName)
             }

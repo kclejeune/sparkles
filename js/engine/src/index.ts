@@ -150,7 +150,7 @@ export interface DumpOptions extends OperationOptions {
 }
 import type { RdfInput } from './rdf.js';
 export type { RdfInput } from './rdf.js';
-function makeProgress(onProgress?: (event: ProgressEvent) => void | Promise<void>): {
+function makeProgress(onProgress?: (event: ProgressEvent) => void): {
   callback?: NativeProgressCallback;
   stop(): void;
 } {
@@ -164,10 +164,10 @@ function makeProgress(onProgress?: (event: ProgressEvent) => void | Promise<void
       const clamped = Math.max(last, Math.min(1, fraction));
       last = clamped;
       try {
-        const result = onProgress({ fraction: clamped, message });
+        const result: unknown = onProgress({ fraction: clamped, message });
         if (
           result !== null &&
-          typeof result === 'object' &&
+          (typeof result === 'object' || typeof result === 'function') &&
           typeof (result as PromiseLike<unknown>).then === 'function'
         ) {
           Promise.resolve(result).catch(() => {});
@@ -1476,12 +1476,17 @@ export interface PrepareOptions extends OperationOptions {
   prefixes?: Record<string, string>;
 }
 
+export type PreparedQueryOptions = Omit<QueryOptions, 'baseIri' | 'prefixes'>;
+
 /**
  * A SPARQL query parsed and validated once for repeated parameterized execution.
  *
- * Eager executions reuse the parsed AST (`timing.parseMs === 0`) while planning per
- * execution against the target snapshot; `baseIri` and `prefixes` are fixed at
- * `Dataset.prepare()` time so eager and streaming modes always evaluate the same query.
+ * Eager `SELECT`, `ASK`, and unbound `CONSTRUCT`/`DESCRIBE` executions (as well as
+ * bound `Auto` executions when materialization is allowed) reuse the retained parsed AST
+ * (`timing.parseMs === 0`) while planning per execution against the target snapshot.
+ * Scalar-bound `CONSTRUCT`/`DESCRIBE` executions, streaming cursors, and unbound or
+ * strict `Auto` executions re-parse from the prepared text with the `baseIri` and
+ * `prefixes` fixed at `Dataset.prepare()` time.
  */
 export class PreparedQuery {
   readonly kind: 'select' | 'ask' | 'construct' | 'describe';
@@ -1503,20 +1508,20 @@ export class PreparedQuery {
   }
   private merge(
     bindings?: Record<string, RDF.Term> | Bindings,
-    options: QueryOptions = {},
+    options: PreparedQueryOptions = {},
   ): QueryOptions {
     if (this.closed) throw new InvalidInputError('PreparedQuery is closed');
     return bindings !== undefined ? { ...options, bindings } : options;
   }
   async query(
     bindings?: Record<string, RDF.Term> | Bindings,
-    options: QueryOptions = {},
+    options: PreparedQueryOptions = {},
   ): Promise<QueryResult> {
     return this.ds.executePrepared(this.handle, this.merge(bindings, options));
   }
   async select(
     bindings?: Record<string, RDF.Term> | Bindings,
-    options: QueryOptions = {},
+    options: PreparedQueryOptions = {},
   ): Promise<BindingsResult> {
     const r = await this.query(bindings, options);
     if (r.type !== 'bindings') {
@@ -1527,7 +1532,7 @@ export class PreparedQuery {
   }
   async ask(
     bindings?: Record<string, RDF.Term> | Bindings,
-    options: QueryOptions = {},
+    options: PreparedQueryOptions = {},
   ): Promise<boolean> {
     const r = await this.query(bindings, options);
     if (r.type !== 'boolean') {
@@ -1538,7 +1543,7 @@ export class PreparedQuery {
   }
   async construct(
     bindings?: Record<string, RDF.Term> | Bindings,
-    options: QueryOptions = {},
+    options: PreparedQueryOptions = {},
   ): Promise<QuadsResult> {
     const r = await this.query(bindings, options);
     if (r.type !== 'quads') {
@@ -1549,7 +1554,7 @@ export class PreparedQuery {
   }
   async cursor(
     bindings?: Record<string, RDF.Term> | Bindings,
-    options: QueryOptions = {},
+    options: PreparedQueryOptions = {},
   ): Promise<BindingsResult | QuadsResult> {
     const r = await this.query(bindings, { ...options, execution: 'streaming' });
     if (r.type === 'boolean')

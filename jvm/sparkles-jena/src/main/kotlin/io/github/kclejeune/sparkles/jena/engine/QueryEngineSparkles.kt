@@ -115,10 +115,14 @@ public object QueryEngineSparkles {
         }
         if (reason != null) {
             if (mode == SparklesFallback.NEVER) {
+                dsg.handle.queryFailures.incrementAndGet()
                 throw QueryExecException("the query needs ARQ, and the fallback mode is NEVER: $reason")
             }
             if (mode == SparklesFallback.AUTO) {
-                arqCannotRead(query, dsg, context)?.let { throw QueryExecException("the query needs ARQ: $reason, but $it") }
+                arqCannotRead(query, dsg, context)?.let {
+                    dsg.handle.queryFailures.incrementAndGet()
+                    throw QueryExecException("the query needs ARQ: $reason, but $it")
+                }
             }
             log.debug("query runs in ARQ: {}", reason)
             dsg.handle.fallbackQueries.incrementAndGet()
@@ -244,7 +248,15 @@ internal class QueryIterSparkles(
     private val txn = dsg.txn()
     @Volatile private var cursor: FfiSelectCursor? = null
     private var started = false
-    private var done = false
+    @Volatile private var done = false
+    @Volatile private var closed = false
+    private val failureRecorded = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun recordFailure() {
+        if (failureRecorded.compareAndSet(false, true)) {
+            dsg.handle.queryFailures.incrementAndGet()
+        }
+    }
     /**
      * The prepared query holds no rows: its eager result reported `done`, which frees them
      * natively, or a cursor holds them. Its `release` is then skipped. A cursor's own
@@ -277,11 +289,11 @@ internal class QueryIterSparkles(
                 fallBack(e.detail)
                 return
             }
-            dsg.handle.queryFailures.incrementAndGet()
+            recordFailure()
             release()
             throw mapError(e)
         } catch (e: InternalException) {
-            dsg.handle.queryFailures.incrementAndGet()
+            recordFailure()
             release()
             throw SparklesInternalException("Internal", e.message ?: "a failure in the native library")
         } finally {
@@ -322,11 +334,11 @@ internal class QueryIterSparkles(
                 fallBack(e.detail)
                 return
             }
-            dsg.handle.queryFailures.incrementAndGet()
+            recordFailure()
             release()
             throw mapError(e)
         } catch (e: InternalException) {
-            dsg.handle.queryFailures.incrementAndGet()
+            recordFailure()
             release()
             throw SparklesInternalException("Internal", e.message ?: "a failure in the native library")
         } finally {
@@ -344,9 +356,13 @@ internal class QueryIterSparkles(
     private fun fallBack(why: String) {
         release()
         if (mode == SparklesFallback.NEVER) {
+            recordFailure()
             throw QueryExecException("Sparkles cannot run the query, and the fallback mode is NEVER: $why")
         }
-        arqCannotRead(query, dsg, context)?.let { throw QueryExecException("Sparkles cannot run the query: $why, and $it") }
+        arqCannotRead(query, dsg, context)?.let {
+            recordFailure()
+            throw QueryExecException("Sparkles cannot run the query: $why, and $it")
+        }
         LOG.debug("query runs in ARQ after Sparkles refused it: {}", why)
         dsg.handle.nativeQueries.decrementAndGet()
         dsg.handle.fallbackQueries.incrementAndGet()
@@ -363,11 +379,11 @@ internal class QueryIterSparkles(
         val b = try {
             cursor?.nextBatch(LATER_ROWS.toUInt()) ?: q.nextBatch(LATER_ROWS.toUInt())
         } catch (e: FfiException.Engine) {
-            dsg.handle.queryFailures.incrementAndGet()
+            recordFailure()
             release()
             throw mapError(e)
         } catch (e: InternalException) {
-            dsg.handle.queryFailures.incrementAndGet()
+            recordFailure()
             release()
             throw SparklesInternalException("Internal", e.message ?: "a failure in the native library")
         } finally {
@@ -421,6 +437,7 @@ internal class QueryIterSparkles(
     }
 
     override fun closeIterator() {
+        closed = true
         delegate?.close()
         release()
     }
@@ -432,6 +449,7 @@ internal class QueryIterSparkles(
      * left to cancel and the exception is not the caller's.
      */
     override fun requestCancel() {
+        if (!done && !closed) recordFailure()
         delegate?.cancel()
         cancelNative { cursor?.cancel() }
         cancelNative { ffiQuery?.cancel() }

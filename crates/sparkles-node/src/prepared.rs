@@ -71,14 +71,39 @@ fn tokenize_sse(sse: &str) -> Vec<SseTok> {
             '(' => out.push(SseTok::LParen),
             ')' => out.push(SseTok::RParen),
             '<' => {
-                let mut end = idx + ch.len_utf8();
-                for (j, c) in chars.by_ref() {
-                    end = j + c.len_utf8();
-                    if c == '>' {
-                        break;
+                // Distinguish SSE comparison operators `(< ...)` / `(<= ...)` from `<iri>`.
+                // Valid IRIs never contain whitespace, while comparison operators are always
+                // immediately followed by whitespace or a delimiter.
+                let rest = &sse[idx..];
+                let op_len = if rest.starts_with("<=")
+                    && rest[2..].starts_with(|c: char| c.is_whitespace() || c == '(' || c == ')')
+                {
+                    Some(2)
+                } else if rest[1..].starts_with(|c: char| c.is_whitespace() || c == '(' || c == ')')
+                {
+                    Some(1)
+                } else {
+                    None
+                };
+                if let Some(len) = op_len {
+                    if len == 2 {
+                        chars.next();
                     }
+                    out.push(SseTok::Atom(sse[idx..idx + len].to_owned()));
+                } else {
+                    let mut end = idx + ch.len_utf8();
+                    while let Some(&(j, c)) = chars.peek() {
+                        if c.is_whitespace() {
+                            break;
+                        }
+                        chars.next();
+                        end = j + c.len_utf8();
+                        if c == '>' {
+                            break;
+                        }
+                    }
+                    out.push(SseTok::Atom(sse[idx..end].to_owned()));
                 }
-                out.push(SseTok::Atom(sse[idx..end].to_owned()));
             }
             '"' => {
                 let mut end = idx + ch.len_utf8();
@@ -500,12 +525,19 @@ impl NativePreparedQuery {
 
         if use_policy_cursor {
             let permit = query_permit(&v, &flag).await?;
+            let first = first_batch_option(&v);
             let cancellation = flag.clone();
-            let cursor =
-                blocking(move || open_prepared_cursor(&shared.ds, &text, kind, &v, flag, mode))
-                    .await?;
+            let result = blocking(move || {
+                match open_prepared_cursor(&shared.ds, &text, kind, &v, flag, mode)? {
+                    sparkles::sparql::QueryExecution::Eager(result) => {
+                        NativeResult::query(result.into_result()).with_first(first)
+                    }
+                    cursor => NativeResult::streaming(cursor, cancellation),
+                }
+            })
+            .await?;
             drop(permit);
-            NativeResult::streaming(cursor, cancellation).map_err(err)
+            Ok(result)
         } else {
             let _permit = query_permit(&v, &flag).await?;
             let first = first_batch_option(&v);
@@ -638,5 +670,19 @@ mod tests {
         let meta_con = inspect_sse(&parsed_con.to_sse(), con);
         assert_eq!(meta_con.kind, "construct");
         assert!(meta_con.variables.is_empty());
+
+        // Less-than and less-than-or-equal comparison parameters must not be swallowed as IRIs
+        for cmp in ["<", "<="] {
+            let q = format!("SELECT ?s WHERE {{ ?s <urn:p> ?v FILTER(?v {cmp} ?ceiling) }}");
+            let parsed_cmp = sparkles::sparql::parse_query(&q, None, &[]).unwrap();
+            let meta_cmp = inspect_sse(&parsed_cmp.to_sse(), &q);
+            assert_eq!(meta_cmp.kind, "select");
+            assert_eq!(meta_cmp.variables, vec!["s"]);
+            assert!(
+                meta_cmp.parameters.contains(&"ceiling".to_string()),
+                "missing ?ceiling for operator {cmp}: {:?}",
+                meta_cmp.parameters
+            );
+        }
     }
 }

@@ -489,8 +489,10 @@ _QueryResult = Union[QuerySolutions, bool, QueryTriples]
 class PreparedQuery:
     """A SPARQL query parsed and validated once for repeated parameterized execution.
 
-    Eager executions reuse the parsed AST while planning per execution against the
-    target snapshot; `base_iri` and `prefixes` are fixed at `Dataset.prepare()` time.
+    Eager SELECT, ASK, and unbound CONSTRUCT/DESCRIBE executions without list bindings
+    reuse the retained parsed AST (planning per execution against the target snapshot).
+    List bindings, scalar-bound CONSTRUCT/DESCRIBE queries, and streaming cursors
+    re-parse from the prepared text with the fixed `base_iri` and `prefixes`.
     """
 
     @property
@@ -805,7 +807,13 @@ class Dataset:
     ) -> PatchStats: ...
     def add(self, quad: Quad | Triple) -> bool: ...
     def remove(self, quad: Quad | Triple) -> bool: ...
-    def extend(self, quads: Iterable[Quad | Triple]) -> int: ...
+    def extend(
+        self,
+        quads: Iterable[Quad | Triple],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> int: ...
     def quads_for_pattern(
         self,
         subject: _Subject | None = None,

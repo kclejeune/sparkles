@@ -128,6 +128,45 @@ test('prepared queries parse once, validate bindings, and execute across forms a
       ['x'],
     );
 
+    // Parameters used only inside < and <= comparisons must be recognized and bindable
+    await ds.load(
+      '<http://ex.org/n1> <http://ex.org/score> 10 .\n<http://ex.org/n2> <http://ex.org/score> 20 .\n',
+      { format: 'ttl' },
+    );
+    const ltPq = await ds.prepare(
+      'SELECT ?s WHERE { ?s <http://ex.org/score> ?v FILTER(?v < ?ceiling) }',
+    );
+    assert(ltPq.parameters.some((p) => p.value === 'ceiling'));
+    const ltRows = await (
+      await ltPq.select({
+        ceiling: factory.literal(
+          '15',
+          factory.namedNode('http://www.w3.org/2001/XMLSchema#integer'),
+        ),
+      })
+    ).toArray();
+    assert.deepEqual(
+      ltRows.map((r) => r.get('s').value),
+      ['http://ex.org/n1'],
+    );
+
+    const lePq = await ds.prepare(
+      'SELECT ?s WHERE { ?s <http://ex.org/score> ?v FILTER(?v <= ?ceiling) }',
+    );
+    assert(lePq.parameters.some((p) => p.value === 'ceiling'));
+    const leRows = await (
+      await lePq.select({
+        ceiling: factory.literal(
+          '20',
+          factory.namedNode('http://www.w3.org/2001/XMLSchema#integer'),
+        ),
+      })
+    ).toArray();
+    assert.deepEqual(leRows.map((r) => r.get('s').value).sort(), [
+      'http://ex.org/n1',
+      'http://ex.org/n2',
+    ]);
+
     await sel.close();
     await assert.rejects(() => sel.select({ person: ex('alice') }), InvalidInputError);
     await askPq.close();
@@ -136,6 +175,8 @@ test('prepared queries parse once, validate bindings, and execute across forms a
     await uniPq.close();
     await kwPq.close();
     await subPq.close();
+    await ltPq.close();
+    await lePq.close();
   } finally {
     await ds.close();
   }
@@ -167,13 +208,23 @@ test('prepared queries preserve Auto streaming and strict allowMaterialization p
     await eager.close();
     await scanPq.close();
 
-    // Auto + allowMaterialization: false routes even a small query through strict cursor admission
+    // Small Auto prepared SELECT preserves eager packaging (precomputed size & eager stats)
     const smallQuery = 'SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o } LIMIT 5';
     const smallPq = await ds.prepare(smallQuery);
+    const ordinarySmall = await ds.select(smallQuery);
     const autoDefault = await smallPq.select();
     assert.equal(autoDefault.size, 5);
+    assert.equal(autoDefault.size, ordinarySmall.size);
+    const ordinarySmallStats = await ordinarySmall.stats();
+    const autoSmallStats = await autoDefault.stats();
+    assert.deepEqual(Object.keys(autoSmallStats).sort(), Object.keys(ordinarySmallStats).sort());
+    assert.equal(autoSmallStats.rowsProduced, ordinarySmallStats.rowsProduced);
+    assert.notEqual(autoSmallStats.memoryPeakBytes, undefined);
+    assert.notEqual(autoSmallStats.rowsProduced, undefined);
+    await ordinarySmall.close();
     await autoDefault.close();
 
+    // Auto + allowMaterialization: false routes even a small query through strict cursor admission
     const ordinaryStrict = await ds.select(smallQuery, { allowMaterialization: false });
     const preparedStrict = await smallPq.select(undefined, { allowMaterialization: false });
     assert.equal(preparedStrict.size, ordinaryStrict.size);

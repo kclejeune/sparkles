@@ -202,22 +202,19 @@ class Transaction:
         token = _token(cancel)._with_cancel(self._lifetime)
 
         def run() -> int:
-            total = 0
-            chunk: list[Any] = []
-            for quad in quads:
-                if token.cancelled:
-                    raise CancelledError("transaction extend cancelled")
-                _remaining(deadline)
-                chunk.append(quad)
-                if len(chunk) >= 64:
-                    total += native.extend(chunk)
-                    chunk.clear()
-            if chunk:
-                if token.cancelled:
-                    raise CancelledError("transaction extend cancelled")
-                _remaining(deadline)
-                total += native.extend(chunk)
-            return total
+            items: list[Any] = []
+            for idx, quad in enumerate(quads):
+                if idx % 64 == 0:
+                    if token.cancelled:
+                        raise CancelledError("transaction extend cancelled")
+                    _remaining(deadline)
+                items.append(quad)
+            if token.cancelled:
+                raise CancelledError("transaction extend cancelled")
+            _remaining(deadline)
+            if not items:
+                return 0
+            return native.extend(items)
 
         try:
             return await self._worker.call(run, token)
