@@ -43,6 +43,7 @@ mod keyfilter;
 mod keyprobe;
 pub mod lateral;
 pub mod output;
+mod path_tc;
 pub mod pathsearch;
 pub mod patternplan;
 pub mod plan;

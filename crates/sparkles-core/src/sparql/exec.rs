@@ -11311,6 +11311,184 @@ impl Graph<'_> {
         Ok(out)
     }
 
+    /// Estimated degree of `x` in direction `forward`, used to pick the smaller side on
+    /// single-node frontiers during bidirectional reachability checks.
+    fn est_degree(&self, x: u64, forward: bool) -> u64 {
+        if let Some((p, rev)) = self.spec.simple {
+            let perm = if forward != rev { Perm::Pso } else { Perm::Pos };
+            return self.ctx.snap.estimate(perm, &[p, x]);
+        }
+        if let Some(preds) = &self.spec.preds {
+            return preds
+                .iter()
+                .map(|&(p, rev)| {
+                    let perm = if forward != rev { Perm::Pso } else { Perm::Pos };
+                    self.ctx.snap.estimate(perm, &[p, x])
+                })
+                .fold(0u64, u64::saturating_add);
+        }
+        let m = if forward { self.fwd } else { self.bwd };
+        m.and_then(|m| m.get(&x)).map_or(0, |v| v.len() as u64)
+    }
+
+    /// Check whether a single direct edge `s -> o` exists in the active graph.
+    fn has_direct_edge(&self, s: u64, o: u64) -> Result<bool> {
+        let check_pred = |p: u64, rev: bool| -> Result<bool> {
+            let (sub, obj) = if rev { (o, s) } else { (s, o) };
+            let gc = Perm::Pso.col_of(crate::index::G);
+            let mut hit = false;
+            self.ctx.snap.scan(Perm::Pso, &[p, sub, obj], |c| {
+                hit = match c {
+                    Chunk::Block(b, lo, hi) => (lo..hi).any(|i| self.graph.accepts(b.cols[gc][i])),
+                    Chunk::Row(k) => self.graph.accepts(k[gc]),
+                };
+                Ok(!hit)
+            })?;
+            Ok(hit)
+        };
+        if let Some((p, rev)) = self.spec.simple {
+            return check_pred(p, rev);
+        }
+        if let Some(preds) = &self.spec.preds {
+            for &(p, rev) in preds {
+                if check_pred(p, rev)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let fwd_len = self.fwd.and_then(|m| m.get(&s)).map_or(0, Vec::len);
+        let bwd_len = self.bwd.and_then(|m| m.get(&o)).map_or(0, Vec::len);
+        if fwd_len == 0 || bwd_len == 0 {
+            return Ok(false);
+        }
+        if fwd_len <= bwd_len {
+            Ok(self
+                .fwd
+                .and_then(|m| m.get(&s))
+                .is_some_and(|v| v.contains(&o)))
+        } else {
+            Ok(self
+                .bwd
+                .and_then(|m| m.get(&o))
+                .is_some_and(|v| v.contains(&s)))
+        }
+    }
+
+    /// Bidirectional frontier-balanced BFS with immediate early termination for
+    /// `(Const(s), Const(o))` non-counted property paths (`p+`, `p*`, `p?`).
+    fn reaches(&self, s: u64, o: u64) -> Result<bool> {
+        debug_assert!(self.spec.count.is_none());
+        if self.spec.min == 0 && s == o {
+            return Ok(true);
+        }
+        if self.spec.max_one {
+            return self.has_direct_edge(s, o);
+        }
+        let held = self.ctx.charge(64)?;
+        let mut pending = 0u64;
+        let mut fwd_seen = FxHashSet::default();
+        let mut bwd_seen = FxHashSet::default();
+        let mut fwd_frontier = Vec::new();
+        let mut bwd_frontier = Vec::new();
+        let mut next = Vec::new();
+        let mut found = Vec::new();
+        let mut found_charged = 0usize;
+        let mut fwd_whole = false;
+        let mut bwd_whole = false;
+
+        if s == o {
+            // `min == 1`: need a non-empty cycle of length >= 1 returning to `s`.
+            // Take one step from the lower-degree side first so `fwd_seen` and `bwd_seen`
+            // remain disjoint and any subsequent intersection guarantees length >= 2.
+            self.ctx.check()?;
+            let init_fwd = self.est_degree(s, true) <= self.est_degree(s, false);
+            self.expand(&[s], init_fwd, &mut found)?;
+            let grown = found.capacity().saturating_sub(found_charged);
+            found_charged = found_charged.max(found.capacity());
+            if init_fwd {
+                for &y in &found {
+                    if y == s {
+                        return Ok(true);
+                    }
+                    if fwd_seen.insert(y) {
+                        fwd_frontier.push(y);
+                    }
+                }
+                if fwd_frontier.is_empty() {
+                    return Ok(false);
+                }
+                bwd_seen.insert(s);
+                bwd_frontier.push(s);
+                pending = pending.saturating_add(fwd_frontier.len() as u64 * 48 + grown as u64 * 8);
+            } else {
+                for &y in &found {
+                    if y == s {
+                        return Ok(true);
+                    }
+                    if bwd_seen.insert(y) {
+                        bwd_frontier.push(y);
+                    }
+                }
+                if bwd_frontier.is_empty() {
+                    return Ok(false);
+                }
+                fwd_seen.insert(s);
+                fwd_frontier.push(s);
+                pending = pending.saturating_add(bwd_frontier.len() as u64 * 48 + grown as u64 * 8);
+            }
+            if pending >= WALK_CHARGE_BYTES {
+                held.add(std::mem::take(&mut pending))?;
+            }
+        } else {
+            fwd_seen.insert(s);
+            fwd_frontier.push(s);
+            bwd_seen.insert(o);
+            bwd_frontier.push(o);
+        }
+
+        while !fwd_frontier.is_empty() && !bwd_frontier.is_empty() {
+            self.ctx.check()?;
+            let go_forward = if fwd_frontier.len() != bwd_frontier.len() {
+                fwd_frontier.len() < bwd_frontier.len()
+            } else if fwd_frontier.len() == 1 {
+                self.est_degree(fwd_frontier[0], true) <= self.est_degree(bwd_frontier[0], false)
+            } else {
+                true
+            };
+            let (frontier, seen, other_seen, whole) = if go_forward {
+                (&mut fwd_frontier, &mut fwd_seen, &bwd_seen, &mut fwd_whole)
+            } else {
+                (&mut bwd_frontier, &mut bwd_seen, &fwd_seen, &mut bwd_whole)
+            };
+            if !*whole {
+                *whole = self.read_walk_whole(go_forward, seen.len());
+            }
+            if frontier.len() > 1 {
+                frontier.sort_unstable();
+            }
+            found.clear();
+            self.expand(frontier, go_forward, &mut found)?;
+            next.clear();
+            for &y in &found {
+                if other_seen.contains(&y) {
+                    return Ok(true);
+                }
+                if seen.insert(y) {
+                    next.push(y);
+                }
+            }
+            let grown = found.capacity().saturating_sub(found_charged);
+            found_charged = found_charged.max(found.capacity());
+            pending = pending.saturating_add(next.len() as u64 * 48 + grown as u64 * 8);
+            if pending >= WALK_CHARGE_BYTES {
+                held.add(std::mem::take(&mut pending))?;
+            }
+            std::mem::swap(frontier, &mut next);
+        }
+        Ok(false)
+    }
+
     /// The ends of an ARQ path range from `start`, once per way (see
     /// [`PathSpec::count`]): walks of `lo` to `hi` steps, or walks of `lo` steps each
     /// followed by every simple path from its end. From the object end (`!forward`) the
@@ -11454,21 +11632,7 @@ impl Graph<'_> {
 
     /// Does the term occur as subject or object in the active graph?
     fn is_node(&self, x: u64) -> Result<bool> {
-        for perm in [Perm::Spo, Perm::Osp] {
-            let gc = perm.col_of(crate::index::G);
-            let mut found = false;
-            self.ctx.snap.scan(perm, &[x], |c| {
-                found = match c {
-                    Chunk::Block(b, s, e) => (s..e).any(|i| self.graph.accepts(b.cols[gc][i])),
-                    Chunk::Row(k) => self.graph.accepts(k[gc]),
-                };
-                Ok(!found)
-            })?;
-            if found {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        is_node_in_graph(self.ctx, &self.graph, x)
     }
 
     /// Call `f` with every start node of a path with two unbound ends, in order: the
@@ -11497,6 +11661,25 @@ impl Graph<'_> {
         }
         Ok(())
     }
+}
+
+/// Does `x` occur as a subject or object in `graph`?
+pub(super) fn is_node_in_graph(ctx: &Ctx, graph: &GraphFilter, x: u64) -> Result<bool> {
+    for perm in [Perm::Spo, Perm::Osp] {
+        let gc = perm.col_of(crate::index::G);
+        let mut found = false;
+        ctx.snap.scan(perm, &[x], |c| {
+            found = match c {
+                Chunk::Block(b, s, e) => (s..e).any(|i| graph.accepts(b.cols[gc][i])),
+                Chunk::Row(k) => graph.accepts(k[gc]),
+            };
+            Ok(!found)
+        })?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The variables of a path's own solutions: its variable ends, then its graph
@@ -11622,9 +11805,15 @@ fn path_graph(
     };
     match (&spec.subj, &spec.obj) {
         (PathEnd::Const(s), PathEnd::Const(o)) => {
-            // once, or once per way for a range
-            for _ in g.reach(s.0, true)?.into_iter().filter(|y| *y == o.0) {
-                push(s.0, o.0, out);
+            if spec.count.is_none() {
+                if g.reaches(s.0, o.0)? {
+                    push(s.0, o.0, out);
+                }
+            } else {
+                // once per way for a range
+                for _ in g.reach(s.0, true)?.into_iter().filter(|y| *y == o.0) {
+                    push(s.0, o.0, out);
+                }
             }
         }
         (PathEnd::Const(s), PathEnd::Var(_)) if gid.is_none() => {
@@ -11651,6 +11840,10 @@ fn path_graph(
         }
         (PathEnd::Var(a), PathEnd::Var(b)) => {
             let Some(l) = left else {
+                if super::path_tc::try_eval_var_var(ctx, spec, &g.graph, gid, None, (sv, ov), out)?
+                {
+                    return Ok(());
+                }
                 return g.each_start(&mut |x| {
                     for y in g.reach(x, true)? {
                         push(x, y, out);
@@ -11670,6 +11863,17 @@ fn path_graph(
                 .collect();
             s.sort_unstable();
             s.dedup();
+            if super::path_tc::try_eval_var_var(
+                ctx,
+                spec,
+                &g.graph,
+                gid,
+                Some((&s, forward)),
+                (sv, ov),
+                out,
+            )? {
+                return Ok(());
+            }
             for x in s {
                 // variable–variable paths range over graph nodes only: a zero-length
                 // match needs the start term to occur in the graph
@@ -11911,8 +12115,14 @@ impl PathWalk {
             };
             match (&spec.subj, &spec.obj) {
                 (PathEnd::Const(s), PathEnd::Const(o)) => {
-                    for _ in g.reach(s.0, true)?.into_iter().filter(|y| *y == o.0) {
-                        push(s.0, o.0, &mut out);
+                    if spec.count.is_none() {
+                        if g.reaches(s.0, o.0)? {
+                            push(s.0, o.0, &mut out);
+                        }
+                    } else {
+                        for _ in g.reach(s.0, true)?.into_iter().filter(|y| *y == o.0) {
+                            push(s.0, o.0, &mut out);
+                        }
                     }
                     self.graph += 1;
                 }
