@@ -96,6 +96,7 @@ struct Lin {
     n: u128,
 }
 
+#[derive(Debug)]
 enum Run {
     Sat,
     Unsat,
@@ -191,6 +192,15 @@ impl<'a> MemScope<'a> {
         }
         self.held = self.held.saturating_add(bytes);
         true
+    }
+
+    pub(super) fn release(&mut self, bytes: usize) {
+        let drop_bytes = bytes.min(self.held);
+        if drop_bytes == 0 {
+            return;
+        }
+        self.held -= drop_bytes;
+        (self.mem)(-(drop_bytes as isize));
     }
 }
 
@@ -319,14 +329,18 @@ fn solve(
         return Run::Stopped;
     }
     // For large cardinality bounds (`ub > 64`), use the exact algebraic Simplex +
-    // Branch-and-Bound ILP solver so runtime is independent of the magnitude of `n` and `m`.
+    // Branch-and-Bound ILP solver upfront so runtime is independent of the magnitude of `n` and `m`
+    // and branch visits consume only the caller's `nodes` budget.
     let has_large_bound = vars.iter().any(|&v| ub[v] > 64);
     if nodes != 0 && has_large_bound {
         return solve_algebraic(&vars, &cons, &ub, nodes, stop, &mut scope);
     }
     let mut val = vec![0u128; nvars];
     let mut assigned = vec![false; nvars];
-    let mut budget = nodes;
+    // Share the caller's `nodes` budget between legacy backtracking and algebraic fallback
+    // so total visited search/branch nodes never exceed `nodes`.
+    let search_budget = if nodes >= 2 { nodes / 2 } else { nodes };
+    let mut budget = search_budget;
     let res = search(
         &vars,
         0,
@@ -338,14 +352,19 @@ fn solve(
         &mut budget,
         &mut Scan::new(stop, SEARCH_POLL),
     );
-    if matches!(res, Run::Bound) && nodes != 0 {
-        return solve_algebraic(&vars, &cons, &ub, nodes, stop, &mut scope);
+    if matches!(res, Run::Bound) {
+        let used = search_budget.saturating_sub(budget);
+        let remaining = nodes.saturating_sub(used);
+        if remaining > 0 {
+            return solve_algebraic(&vars, &cons, &ub, remaining, stop, &mut scope);
+        }
     }
     res
 }
 
 /// Solves the preprocessed data-cardinality integer linear system via exact two-phase
-/// rational Simplex + Branch-and-Bound, admitting an upper bound on tableau scratch first.
+/// rational Simplex + Branch-and-Bound, admitting remap, constraint buffers, branch stack,
+/// tableaus, and exact-integer limbs at their actual lifetimes through `scope`.
 fn solve_algebraic(
     vars: &[usize],
     cons: &[Lin],
@@ -354,7 +373,9 @@ fn solve_algebraic(
     stop: &dyn Fn() -> bool,
     scope: &mut MemScope<'_>,
 ) -> Run {
-    use super::super::dl_card::{IlpStatus, LinConstraint, Sense, SolveBudget, solve_ilp};
+    use super::super::dl_card::{
+        IlpStatus, LinConstraint, Sense, SolveBudget, SolveHooks, solve_ilp_with_hooks,
+    };
 
     if vars.is_empty() {
         return if cons.iter().any(|c| c.at_least && c.n > 0) {
@@ -365,25 +386,51 @@ fn solve_algebraic(
     }
     let nv = vars.len();
     let max_var = vars.iter().copied().max().unwrap_or(0);
-    // Estimate temporary memory for compact variable mapping, constraint list, and simplex tableau.
-    let nrows = cons.len().saturating_add(nv);
-    let ncols = nv.saturating_add(nrows.saturating_mul(2)).saturating_add(1);
-    let tableau_est = nrows
-        .saturating_mul(ncols)
-        .saturating_mul(std::mem::size_of::<super::super::dl_card::Rat>())
-        .saturating_mul(2)
-        .saturating_add(max_var.saturating_mul(std::mem::size_of::<usize>()))
-        .saturating_add(4096);
-    if !scope.take(tableau_est) {
+    let Some(remap_bytes) = max_var
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<usize>()))
+    else {
+        return Run::Stopped;
+    };
+    if !scope.take(remap_bytes) {
         return Run::Stopped;
     }
-
     let mut remap = vec![usize::MAX; max_var + 1];
     for (local, &orig) in vars.iter().enumerate() {
         remap[orig] = local;
     }
 
-    let mut lin_cons: Vec<LinConstraint> = Vec::with_capacity(cons.len() + nv);
+    // Pre-compute and admit exact `lin_cons` outer + inner term capacities before allocating.
+    let ub_count = vars.iter().filter(|&&orig| ub[orig] < u128::MAX).count();
+    let total_cons = cons.len().saturating_add(ub_count);
+    let mut term_bytes = ub_count.saturating_mul(std::mem::size_of::<(usize, i64)>());
+    for c in cons {
+        let active_terms = c
+            .vars
+            .iter()
+            .filter(|&&v| remap.get(v).copied().is_some_and(|lv| lv != usize::MAX))
+            .count();
+        // `unit_sum` allocates a temporary `local_vars` slice plus the `terms` Vec.
+        let need = active_terms
+            .saturating_mul(std::mem::size_of::<(usize, i64)>())
+            .saturating_add(active_terms.saturating_mul(std::mem::size_of::<usize>()));
+        term_bytes = term_bytes.saturating_add(need);
+    }
+    let Some(lin_bytes) = total_cons
+        .checked_mul(std::mem::size_of::<LinConstraint>())
+        .and_then(|b| b.checked_add(term_bytes))
+    else {
+        drop(remap);
+        scope.release(remap_bytes);
+        return Run::Stopped;
+    };
+    if !scope.take(lin_bytes) {
+        drop(remap);
+        scope.release(remap_bytes);
+        return Run::Stopped;
+    }
+
+    let mut lin_cons: Vec<LinConstraint> = Vec::with_capacity(total_cons);
     for c in cons {
         let local_vars: Vec<usize> = c
             .vars
@@ -398,18 +445,40 @@ fn solve_algebraic(
             lin_cons.push(LinConstraint::unit_sum(&[local], Sense::Le, ub[orig]));
         }
     }
+    drop(remap);
+    scope.release(remap_bytes);
+
+    struct DtHooks<'a, 'b> {
+        scope: &'a mut MemScope<'b>,
+        stop: &'a dyn Fn() -> bool,
+    }
+    impl SolveHooks for DtHooks<'_, '_> {
+        fn grow(&mut self, bytes: usize) -> bool {
+            self.scope.take(bytes)
+        }
+        fn release(&mut self, bytes: usize) {
+            self.scope.release(bytes);
+        }
+        fn poll_work(&mut self, _units: usize) -> bool {
+            (self.stop)()
+        }
+    }
 
     let budget = SolveBudget {
-        max_pivots: (nodes.min(16_384) as usize).max(1024),
-        max_bb_nodes: (nodes.min(4096) as usize).max(64),
+        max_pivots: (nodes.saturating_mul(64).min(16_384) as usize).max(64),
+        max_bb_nodes: nodes.min(4096) as usize,
         ..SolveBudget::default()
     };
-    match solve_ilp(nv, &lin_cons, budget, stop) {
+    let mut hooks = DtHooks { scope, stop };
+    let res = match solve_ilp_with_hooks(nv, &lin_cons, budget, &mut hooks) {
         IlpStatus::Sat(_) => Run::Sat,
         IlpStatus::Unsat => Run::Unsat,
         IlpStatus::Budget => Run::Bound,
         IlpStatus::Stopped => Run::Stopped,
-    }
+    };
+    drop(lin_cons);
+    scope.release(lin_bytes);
+    res
 }
 
 /// Whether a partial assignment can still satisfy every constraint, each alone and each
@@ -1146,5 +1215,111 @@ mod tests {
             );
             assert_eq!(held.get(), 0, "the reservations are released");
         }
+    }
+
+    /// P1 #10 & P2 #2 regression: the algebraic branch-and-bound path admits its peak
+    /// scratch (including branch stack and tableaus) before allocation, refuses cleanly
+    /// below peak, releases everything on return, and respects nonzero small node bounds.
+    #[test]
+    fn algebraic_branching_admits_peak_and_respects_small_node_bounds() {
+        use crate::classify::numeric::tests::{admit_add, admit_begin, admit_end, measure};
+        use std::cell::Cell;
+
+        // Odd-parity system over 3 variables with large bound 100_001: forces branching!
+        let branching_cons = vec![
+            Lin {
+                vars: vec![0, 1],
+                at_least: true,
+                n: 100_001,
+            },
+            Lin {
+                vars: vec![0, 1],
+                at_least: false,
+                n: 100_001,
+            },
+            Lin {
+                vars: vec![1, 2],
+                at_least: true,
+                n: 100_001,
+            },
+            Lin {
+                vars: vec![1, 2],
+                at_least: false,
+                n: 100_001,
+            },
+            Lin {
+                vars: vec![0, 2],
+                at_least: true,
+                n: 100_001,
+            },
+            Lin {
+                vars: vec![0, 2],
+                at_least: false,
+                n: 100_001,
+            },
+        ];
+
+        // 1. Nonzero small node bound `nodes = 1` must hit `Run::Bound` (not silently raise to 64).
+        let bounded_one = solve(3, branching_cons.clone(), 1, &|| false, &|_| true);
+        assert!(
+            matches!(bounded_one, Run::Bound),
+            "nodes=1 must respect the 1-node limit on odd parity branching, got {bounded_one:?}"
+        );
+
+        // 2. Under the counting allocator, full branching refutation admits its peak with zero overrun.
+        let peak = Cell::new(0usize);
+        let live = Cell::new(0usize);
+        let mem = |d: isize| {
+            admit_add(d);
+            if d >= 0 {
+                let next = live.get().saturating_add(d as usize);
+                live.set(next);
+                if next > peak.get() {
+                    peak.set(next);
+                }
+            } else {
+                live.set(live.get().saturating_sub(d.unsigned_abs()));
+            }
+            true
+        };
+        let cons_for_measure = branching_cons.clone();
+        admit_begin();
+        let (run, _) = measure(|| solve(3, cons_for_measure, 1_000, &|| false, &mem));
+        let (admitted, over) = admit_end();
+        assert!(matches!(run, Run::Unsat), "odd parity must refute: {run:?}");
+        assert!(admitted > 0);
+        assert_eq!(
+            live.get(),
+            0,
+            "all reservations released after branching solve"
+        );
+        assert_eq!(
+            over, 0,
+            "{over} live bytes past the {admitted} admitted during branching"
+        );
+
+        // 3. Tightening the cap below peak refuses cleanly with `Run::Stopped` and releases all bytes.
+        let cap = peak.get() / 2;
+        let held = Cell::new(0usize);
+        let tight = |d: isize| {
+            if d >= 0 {
+                let next = held.get().saturating_add(d as usize);
+                if next > cap {
+                    return false;
+                }
+                held.set(next);
+                true
+            } else {
+                held.set(held.get().saturating_sub(d.unsigned_abs()));
+                true
+            }
+        };
+        let refused = solve(3, branching_cons, 1_000, &|| false, &tight);
+        assert!(
+            matches!(refused, Run::Stopped),
+            "cap {cap} below peak {} must return Run::Stopped, got {refused:?}",
+            peak.get()
+        );
+        assert_eq!(held.get(), 0, "all reservations released on refusal");
     }
 }

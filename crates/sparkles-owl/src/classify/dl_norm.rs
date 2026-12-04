@@ -382,11 +382,15 @@ struct Out {
     functional: Vec<Role>,
     /// the disjoint pairs of checker properties of such a run (roadmap item 1388)
     dt_disjoint: Vec<(Role, Role)>,
-    /// Algebraic cardinality premises and negative targets recorded when algebraic mode is enabled.
+    /// Algebraic cardinality premises, targets, universals, ranges, and max-0 simple-role checks
+    /// recorded when algebraic mode is enabled.
     card_premises: Vec<CardPremise>,
     card_targets: Vec<CardTarget>,
+    card_universals: Vec<(Ex, Role, FillerExpr)>,
+    card_ranges: Vec<(Role, FillerExpr)>,
+    card_max0_roles: Vec<Role>,
     /// Incrementally maintained inner-buffer bytes matching [`Out::bytes_poll`] for
-    /// `disjoint`, `chains`, `clauses`, `ne`, `lazy`, `card_premises`, and `card_targets`.
+    /// `disjoint`, `chains`, `clauses`, `ne`, `lazy`, and algebraic card buffers.
     inner_bytes: usize,
 }
 
@@ -412,6 +416,9 @@ struct OutMark {
     dt_disjoint: usize,
     card_premises: usize,
     card_targets: usize,
+    card_universals: usize,
+    card_ranges: usize,
+    card_max0_roles: usize,
     inner_bytes: usize,
 }
 
@@ -470,6 +477,9 @@ impl Out {
             dt_disjoint: self.dt_disjoint.len(),
             card_premises: self.card_premises.len(),
             card_targets: self.card_targets.len(),
+            card_universals: self.card_universals.len(),
+            card_ranges: self.card_ranges.len(),
+            card_max0_roles: self.card_max0_roles.len(),
             inner_bytes: self.inner_bytes,
         }
     }
@@ -495,6 +505,9 @@ impl Out {
         self.dt_disjoint.truncate(m.dt_disjoint);
         self.card_premises.truncate(m.card_premises);
         self.card_targets.truncate(m.card_targets);
+        self.card_universals.truncate(m.card_universals);
+        self.card_ranges.truncate(m.card_ranges);
+        self.card_max0_roles.truncate(m.card_max0_roles);
         self.inner_bytes = m.inner_bytes;
     }
 
@@ -549,6 +562,16 @@ impl Out {
         self.card_targets.push(t);
     }
 
+    fn push_card_universal(&mut self, holder: Ex, role: Role, forbidden: FillerExpr) {
+        self.inner_bytes = self.inner_bytes.saturating_add(forbidden.bytes());
+        self.card_universals.push((holder, role, forbidden));
+    }
+
+    fn push_card_range(&mut self, role: Role, filler: FillerExpr) {
+        self.inner_bytes = self.inner_bytes.saturating_add(filler.bytes());
+        self.card_ranges.push((role, filler));
+    }
+
     fn flat_bytes(&self) -> usize {
         self.subs.capacity() * 8
             + self.disjoint.capacity() * 24
@@ -568,6 +591,9 @@ impl Out {
             + self.dt_disjoint.capacity() * 8
             + self.card_premises.capacity() * std::mem::size_of::<CardPremise>()
             + self.card_targets.capacity() * std::mem::size_of::<CardTarget>()
+            + self.card_universals.capacity() * std::mem::size_of::<(Ex, Role, FillerExpr)>()
+            + self.card_ranges.capacity() * std::mem::size_of::<(Role, FillerExpr)>()
+            + self.card_max0_roles.capacity() * std::mem::size_of::<Role>()
     }
 
     fn bytes_fast(&self) -> usize {
@@ -604,6 +630,9 @@ impl Out {
         }
         add(vec_grow_for(&self.card_premises, o.card_premises.len()))?;
         add(vec_grow_for(&self.card_targets, o.card_targets.len()))?;
+        add(vec_grow_for(&self.card_universals, o.card_universals.len()))?;
+        add(vec_grow_for(&self.card_ranges, o.card_ranges.len()))?;
+        add(vec_grow_for(&self.card_max0_roles, o.card_max0_roles.len()))?;
         Some(total)
     }
 
@@ -645,6 +674,14 @@ impl Out {
                 .saturating_add(t.query.filler().bytes())
                 .saturating_add(t.head.capacity() * 4);
         }
+        for (_, _, expr) in &self.card_universals {
+            tick(1)?;
+            total = total.saturating_add(expr.bytes());
+        }
+        for (_, expr) in &self.card_ranges {
+            tick(1)?;
+            total = total.saturating_add(expr.bytes());
+        }
         Ok(total)
     }
 
@@ -677,6 +714,9 @@ impl Out {
         }
         self.card_premises.extend(o.card_premises);
         self.card_targets.extend(o.card_targets);
+        self.card_universals.extend(o.card_universals);
+        self.card_ranges.extend(o.card_ranges);
+        self.card_max0_roles.extend(o.card_max0_roles);
         self.inner_bytes = self.inner_bytes.saturating_add(o.inner_bytes);
     }
 }
@@ -718,69 +758,184 @@ struct CardAtomInterner {
     ex_to_atom: FxHashMap<Ex, u32>,
     expr_to_atom: FxHashMap<ClassExpression, u32>,
     atom_to_ex: Vec<Option<Ex>>,
+    nominal_atoms: Vec<u32>,
+    opaque_bytes: usize,
 }
 
 impl CardAtomInterner {
-    fn intern_ex(&mut self, ex: Ex) -> u32 {
+    fn bytes(&self) -> usize {
+        super::dl_card::hash_table_bytes(self.ex_to_atom.capacity(), size_of::<(Ex, u32)>())
+            .saturating_add(super::dl_card::hash_table_bytes(
+                self.expr_to_atom.capacity(),
+                size_of::<(ClassExpression, u32)>(),
+            ))
+            .saturating_add(
+                self.atom_to_ex
+                    .capacity()
+                    .saturating_mul(size_of::<Option<Ex>>()),
+            )
+            .saturating_add(
+                self.nominal_atoms
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
+            .saturating_add(self.opaque_bytes)
+    }
+
+    fn intern_ex(
+        &mut self,
+        it: &Interner,
+        ex: Ex,
+        admit: &mut impl FnMut(&Interner, usize) -> Result<(), Why>,
+    ) -> Result<u32, Why> {
         if let Some(&id) = self.ex_to_atom.get(&ex) {
-            return id;
+            return Ok(id);
         }
+        let grow = vec_grow_for(&self.atom_to_ex, 1).unwrap_or(usize::MAX);
+        let map_extra = if self.ex_to_atom.len() == self.ex_to_atom.capacity() {
+            super::dl_card::hash_table_bytes(
+                self.ex_to_atom.capacity().saturating_mul(2).max(4),
+                size_of::<(Ex, u32)>(),
+            )
+        } else {
+            0
+        };
+        admit(it, grow.saturating_add(map_extra))?;
         let id = self.atom_to_ex.len() as u32;
         self.atom_to_ex.push(Some(ex));
         self.ex_to_atom.insert(ex, id);
-        id
+        Ok(id)
     }
 
-    fn intern_opaque(&mut self, expr: &ClassExpression) -> u32 {
-        if let Some(&id) = self.expr_to_atom.get(expr) {
-            return id;
+    fn intern_nominal(
+        &mut self,
+        it: &Interner,
+        ex: Ex,
+        admit: &mut impl FnMut(&Interner, usize) -> Result<(), Why>,
+    ) -> Result<u32, Why> {
+        let already = self.ex_to_atom.contains_key(&ex);
+        let id = self.intern_ex(it, ex, admit)?;
+        if !already || !self.nominal_atoms.contains(&id) {
+            let grow = vec_grow_for(&self.nominal_atoms, 1).unwrap_or(usize::MAX);
+            admit(it, grow)?;
+            self.nominal_atoms.push(id);
         }
+        Ok(id)
+    }
+
+    fn intern_opaque(
+        &mut self,
+        it: &Interner,
+        expr: &ClassExpression,
+        admit: &mut impl FnMut(&Interner, usize) -> Result<(), Why>,
+    ) -> Result<u32, Why> {
+        if let Some(&id) = self.expr_to_atom.get(expr) {
+            return Ok(id);
+        }
+        let ce_bytes = super::dl_reduce::ce_retained_bytes(expr);
+        let grow = vec_grow_for(&self.atom_to_ex, 1).unwrap_or(usize::MAX);
+        let map_extra = if self.expr_to_atom.len() == self.expr_to_atom.capacity() {
+            super::dl_card::hash_table_bytes(
+                self.expr_to_atom.capacity().saturating_mul(2).max(4),
+                size_of::<(ClassExpression, u32)>(),
+            )
+        } else {
+            0
+        };
+        admit(it, ce_bytes.saturating_add(grow).saturating_add(map_extra))?;
         let id = self.atom_to_ex.len() as u32;
         self.atom_to_ex.push(None);
         self.expr_to_atom.insert(expr.clone(), id);
-        id
+        self.opaque_bytes = self.opaque_bytes.saturating_add(ce_bytes);
+        Ok(id)
     }
 
-    fn lower_filler(&mut self, it: &mut Interner, c: Option<&ClassExpression>, depth: usize) -> FillerExpr {
+    fn lower_filler(
+        &mut self,
+        it: &mut Interner,
+        rooted: bool,
+        c: Option<&ClassExpression>,
+        depth: usize,
+        admit: &mut impl FnMut(&Interner, usize) -> Result<(), Why>,
+    ) -> Result<FillerExpr, Why> {
         let Some(c) = c else {
-            return FillerExpr::Top;
+            return Ok(FillerExpr::Top);
         };
-        self.lower_expr(it, c, depth)
+        self.lower_expr(it, rooted, c, depth, admit)
     }
 
-    fn lower_expr(&mut self, it: &mut Interner, c: &ClassExpression, depth: usize) -> FillerExpr {
+    fn lower_expr(
+        &mut self,
+        it: &mut Interner,
+        rooted: bool,
+        c: &ClassExpression,
+        depth: usize,
+        admit: &mut impl FnMut(&Interner, usize) -> Result<(), Why>,
+    ) -> Result<FillerExpr, Why> {
         if depth > 64 {
-            return FillerExpr::Atom(self.intern_opaque(c));
+            return Ok(FillerExpr::Atom(self.intern_opaque(it, c, admit)?));
         }
         use ClassExpression as C;
         match c {
             C::Class(cls) => match cls.as_str() {
-                vocab::OWL_THING => FillerExpr::Top,
-                vocab::OWL_NOTHING => FillerExpr::Bot,
+                vocab::OWL_THING => Ok(FillerExpr::Top),
+                vocab::OWL_NOTHING => Ok(FillerExpr::Bot),
                 _ => {
                     let ex = it.class(cls);
-                    FillerExpr::Atom(self.intern_ex(ex))
+                    Ok(FillerExpr::Atom(self.intern_ex(it, ex, admit)?))
                 }
             },
             C::ObjectComplementOf(inner) => {
-                FillerExpr::not(self.lower_expr(it, inner, depth + 1))
+                let sub = self.lower_expr(it, rooted, inner, depth + 1, admit)?;
+                admit(it, size_of::<FillerExpr>())?;
+                Ok(FillerExpr::not(sub))
             }
             C::ObjectIntersectionOf(cs) => {
-                let parts = cs
-                    .iter()
-                    .map(|x| self.lower_expr(it, x, depth + 1))
-                    .collect();
-                FillerExpr::and(parts)
+                admit(
+                    it,
+                    cs.len()
+                        .saturating_mul(size_of::<FillerExpr>())
+                        .saturating_mul(2),
+                )?;
+                let mut parts = Vec::with_capacity(cs.len());
+                for x in cs {
+                    parts.push(self.lower_expr(it, rooted, x, depth + 1, admit)?);
+                }
+                Ok(FillerExpr::and(parts))
             }
             C::ObjectUnionOf(cs) => {
-                let parts = cs
-                    .iter()
-                    .map(|x| self.lower_expr(it, x, depth + 1))
-                    .collect();
-                FillerExpr::or(parts)
+                admit(
+                    it,
+                    cs.len()
+                        .saturating_mul(size_of::<FillerExpr>())
+                        .saturating_mul(2),
+                )?;
+                let mut parts = Vec::with_capacity(cs.len());
+                for x in cs {
+                    parts.push(self.lower_expr(it, rooted, x, depth + 1, admit)?);
+                }
+                Ok(FillerExpr::or(parts))
             }
-            C::ObjectMinCardinality(0, ..) => FillerExpr::Top,
-            other => FillerExpr::Atom(self.intern_opaque(other)),
+            C::ObjectOneOf(is) if rooted => {
+                if is.is_empty() {
+                    return Ok(FillerExpr::Bot);
+                }
+                admit(
+                    it,
+                    is.len()
+                        .saturating_mul(size_of::<FillerExpr>())
+                        .saturating_mul(2),
+                )?;
+                let mut parts = Vec::with_capacity(is.len());
+                for ind in is {
+                    let ex = it.individual(ind);
+                    let aid = self.intern_nominal(it, ex, admit)?;
+                    parts.push(FillerExpr::Atom(aid));
+                }
+                Ok(FillerExpr::or(parts))
+            }
+            C::ObjectMinCardinality(0, ..) => Ok(FillerExpr::Top),
+            other => Ok(FillerExpr::Atom(self.intern_opaque(it, other, admit)?)),
         }
     }
 }
@@ -1150,9 +1305,14 @@ impl Norm<'_, '_> {
         if !budget.is_bounded() {
             return Ok(());
         }
+        let card_bytes = self
+            .card_atoms
+            .as_deref()
+            .map_or(0, CardAtomInterner::bytes);
         let Some(extra) = extra
             .and_then(|e| self.scratch_bytes.checked_add(e))
             .and_then(|e| self.out.bytes_fast().checked_add(e))
+            .and_then(|e| card_bytes.checked_add(e))
         else {
             self.halt = Some(Halt::Memory(usize::MAX));
             return Err("memory limit");
@@ -1383,13 +1543,18 @@ impl Norm<'_, '_> {
             }
             C::ObjectComplementOf(f) => self.not(f, d)?,
             C::ObjectSomeValuesFrom(p, f) => self.some(p, f, d)?,
-            C::ObjectAllValuesFrom(p, f) => {
+            C::ObjectAllValuesFrom(p, orig_f) => {
                 let r = self.role(p)?;
-                let f = self.pos(f, d)?;
+                let f = self.pos(orig_f, d)?;
                 if f == TOP {
                     TOP
                 } else {
-                    self.it.node(Node::Forall(r, f))
+                    let node = self.node_checked(Node::Forall(r, f), Some(0))?;
+                    if let Some(filler) = self.lower_card_filler(Some(orig_f))? {
+                        let forbidden = FillerExpr::not(filler);
+                        self.record_card_universal(node, r, forbidden)?;
+                    }
+                    node
                 }
             }
             C::ObjectMinCardinality(n, p, f) => self.pos_min_card_at(*n, p, f.as_deref(), d)?,
@@ -1468,6 +1633,13 @@ impl Norm<'_, '_> {
         if n == 0 {
             return Ok(TOP);
         }
+        // Compact minimum cardinalities (`n > MAX_MIN`) always require a simple role in OWL 2 DL,
+        // even when the ontology has no upper bounds and `self.counting` is false.
+        if n > MAX_MIN {
+            let r = self.role(p)?;
+            self.check_budget(vec_grow_for(&self.out.card_max0_roles, 1))?;
+            self.out.card_max0_roles.push(r);
+        }
         if self.counting && n >= 2 {
             return self.at_least(n, p, f, d);
         }
@@ -1510,16 +1682,24 @@ impl Norm<'_, '_> {
         d: usize,
     ) -> Result<Ex, Why> {
         if n == 0 {
-            // ≤0 r.F is ∀r.¬F
+            // ≤0 r.F is ∀r.¬F; also requires `r` to be simple in OWL 2 DL.
             let r = self.role(p)?;
             let nf = match f {
                 Some(f) => self.not(f, d)?,
                 None => BOTTOM,
             };
+            if self.card_atoms.is_some() {
+                self.check_budget(vec_grow_for(&self.out.card_max0_roles, 1))?;
+                self.out.card_max0_roles.push(r);
+            }
             return Ok(if nf == TOP {
                 TOP
             } else {
-                self.it.node(Node::Forall(r, nf))
+                let node = self.node_checked(Node::Forall(r, nf), Some(0))?;
+                if let Some(forbidden) = self.lower_card_filler(f)? {
+                    self.record_card_universal(node, r, forbidden)?;
+                }
+                node
             });
         }
         if self.counting {
@@ -1539,9 +1719,71 @@ impl Norm<'_, '_> {
         Err("a maximum cardinality above zero in a positive position")
     }
 
-    fn lower_card_filler(&mut self, f: Option<&ClassExpression>) -> Option<FillerExpr> {
-        let atoms = self.card_atoms.as_deref_mut()?;
-        Some(atoms.lower_filler(self.it, f, 0))
+    fn lower_card_filler(
+        &mut self,
+        f: Option<&ClassExpression>,
+    ) -> Result<Option<FillerExpr>, Why> {
+        let Some(atoms) = self.card_atoms.as_deref_mut() else {
+            return Ok(None);
+        };
+        let rooted = self.rooted;
+        let scratch = self.scratch_bytes;
+        let out_bytes = self.out.bytes_fast();
+        let base_card_bytes = atoms.bytes();
+        let it = &mut *self.it;
+        let mut budget = self.budget.as_deref_mut();
+        let halt = &mut self.halt;
+        let mut admit = |interner: &Interner, extra: usize| -> Result<(), Why> {
+            let Some(b) = budget.as_deref_mut() else {
+                return Ok(());
+            };
+            if !b.is_bounded() {
+                return Ok(());
+            }
+            let Some(total) = scratch
+                .checked_add(out_bytes)
+                .and_then(|s| s.checked_add(base_card_bytes))
+                .and_then(|s| s.checked_add(extra))
+            else {
+                *halt = Some(Halt::Memory(usize::MAX));
+                return Err("memory limit");
+            };
+            if let Err(h) = b.check(interner, total) {
+                *halt = Some(h);
+                return Err("memory limit");
+            }
+            Ok(())
+        };
+        let expr = atoms.lower_filler(it, rooted, f, 0, &mut admit)?;
+        Ok(Some(expr))
+    }
+
+    fn record_card_universal(
+        &mut self,
+        holder: Ex,
+        role: Role,
+        forbidden: FillerExpr,
+    ) -> Result<(), Why> {
+        if self.card_atoms.is_none() || forbidden == FillerExpr::Bot {
+            return Ok(());
+        }
+        let extra = sum_bytes(&[
+            vec_grow_for(&self.out.card_universals, 1),
+            Some(forbidden.bytes()),
+        ]);
+        self.check_budget(extra)?;
+        self.out.push_card_universal(holder, role, forbidden);
+        Ok(())
+    }
+
+    fn record_card_range(&mut self, role: Role, filler: FillerExpr) -> Result<(), Why> {
+        if self.card_atoms.is_none() || filler == FillerExpr::Top {
+            return Ok(());
+        }
+        let extra = sum_bytes(&[vec_grow_for(&self.out.card_ranges, 1), Some(filler.bytes())]);
+        self.check_budget(extra)?;
+        self.out.push_card_range(role, filler);
+        Ok(())
     }
 
     fn record_card_premise(
@@ -1552,7 +1794,7 @@ impl Norm<'_, '_> {
         kind: CardKind,
         n: u64,
     ) -> Result<(), Why> {
-        let Some(filler) = self.lower_card_filler(f) else {
+        let Some(filler) = self.lower_card_filler(f)? else {
             return Ok(());
         };
         let extra = sum_bytes(&[
@@ -1597,31 +1839,34 @@ impl Norm<'_, '_> {
         Ok(match item {
             SubRhs::Dual(C::ObjectMaxCardinality(n, p, f)) => {
                 let r = self.role(p)?;
-                self.lower_card_filler(f.as_deref()).map(|filler| CardQuery::AtMost {
-                    role: r,
-                    filler,
-                    n: u64::from(*n),
-                })
+                self.lower_card_filler(f.as_deref())?
+                    .map(|filler| CardQuery::AtMost {
+                        role: r,
+                        filler,
+                        n: u64::from(*n),
+                    })
             }
             SubRhs::Dual(C::ObjectMinCardinality(n, p, f)) if *n >= 2 => {
                 let r = self.role(p)?;
-                self.lower_card_filler(f.as_deref()).map(|filler| CardQuery::AtLeast {
-                    role: r,
-                    filler,
-                    n: u64::from(*n),
-                })
+                self.lower_card_filler(f.as_deref())?
+                    .map(|filler| CardQuery::AtLeast {
+                        role: r,
+                        filler,
+                        n: u64::from(*n),
+                    })
             }
             SubRhs::Dual(C::ObjectAllValuesFrom(p, f)) => {
                 let r = self.role(p)?;
-                self.lower_card_filler(Some(f)).map(|filler| CardQuery::AtMost {
-                    role: r,
-                    filler: FillerExpr::not(filler),
-                    n: 0,
-                })
+                self.lower_card_filler(Some(f))?
+                    .map(|filler| CardQuery::AtMost {
+                        role: r,
+                        filler: FillerExpr::not(filler),
+                        n: 0,
+                    })
             }
             SubRhs::MinCard(n1, p, f) if n1 >= 1 => {
                 let r = self.role(p)?;
-                self.lower_card_filler(f).map(|filler| CardQuery::AtMost {
+                self.lower_card_filler(f)?.map(|filler| CardQuery::AtMost {
                     role: r,
                     filler,
                     n: u64::from(n1 - 1),
@@ -2069,7 +2314,7 @@ impl Norm<'_, '_> {
                 let y = self.global_or(m)?;
                 if y != TOP
                     && y != BOTTOM
-                    && let Some(filler) = self.lower_card_filler(f.as_deref())
+                    && let Some(filler) = self.lower_card_filler(f.as_deref())?
                 {
                     self.record_card_target(
                         None,
@@ -2098,7 +2343,7 @@ impl Norm<'_, '_> {
                 ]);
                 self.check_budget(lazy_grow)?;
                 self.out.push_lazy((None, n - 1, r, b, vec![y]));
-                if let Some(filler) = self.lower_card_filler(f.as_deref()) {
+                if let Some(filler) = self.lower_card_filler(f.as_deref())? {
                     self.record_card_target(
                         None,
                         CardQuery::AtLeast {
@@ -2131,7 +2376,7 @@ impl Norm<'_, '_> {
                 self.check_budget(clause_grow)?;
                 self.out.push_clause(Vec::new(), vec![e, y]);
                 if self.counting
-                    && let Some(filler) = self.lower_card_filler(Some(f))
+                    && let Some(filler) = self.lower_card_filler(Some(f))?
                 {
                     self.record_card_target(
                         None,
@@ -2159,7 +2404,7 @@ impl Norm<'_, '_> {
                 if self.counting
                     && y != TOP
                     && y != BOTTOM
-                    && let Some(filler) = self.lower_card_filler(f.as_deref())
+                    && let Some(filler) = self.lower_card_filler(f.as_deref())?
                 {
                     self.record_card_target(
                         None,
@@ -2180,7 +2425,7 @@ impl Norm<'_, '_> {
                 if self.counting
                     && y != TOP
                     && y != BOTTOM
-                    && let Some(filler) = self.lower_card_filler(f.as_deref())
+                    && let Some(filler) = self.lower_card_filler(f.as_deref())?
                 {
                     self.record_card_target(
                         None,
@@ -2224,7 +2469,7 @@ impl Norm<'_, '_> {
                 ]);
                 self.check_budget(clause_grow)?;
                 self.out.push_clause(Vec::new(), head);
-                if let Some(filler) = self.lower_card_filler(f.as_deref()) {
+                if let Some(filler) = self.lower_card_filler(f.as_deref())? {
                     self.record_card_target(
                         None,
                         CardQuery::Exact {
@@ -2286,7 +2531,7 @@ impl Norm<'_, '_> {
                     self.check_budget(lazy_grow)?;
                     self.out.push_lazy((None, n - 1, r, b, head));
                 }
-                if let Some(filler) = self.lower_card_filler(f.as_deref()) {
+                if let Some(filler) = self.lower_card_filler(f.as_deref())? {
                     self.record_card_target(
                         None,
                         CardQuery::Exact {
@@ -2596,6 +2841,10 @@ impl Norm<'_, '_> {
                         let h = this.pos_rhs(item, 0)?;
                         head.push(h);
                         if let Some(q) = this.rhs_dual_query(item)? {
+                            this.check_budget(sum_bytes(&[
+                                vec_grow_for(&dual_targets, 1),
+                                Some(q.filler().bytes()),
+                            ]))?;
                             dual_targets.push((q, h));
                         }
                     }
@@ -2904,7 +3153,11 @@ impl Norm<'_, '_> {
                         let r = this.role(p)?;
                         let b = this.qualifier(f, cd)?;
                         norm_mins.push((n, r, b));
-                        if let Some(filler) = this.lower_card_filler(f) {
+                        if let Some(filler) = this.lower_card_filler(f)? {
+                            this.check_budget(sum_bytes(&[
+                                vec_grow_for(&min_queries, 1),
+                                Some(filler.bytes()),
+                            ]))?;
                             min_queries.push((
                                 (n, r, b),
                                 CardQuery::AtLeast {
@@ -2944,6 +3197,10 @@ impl Norm<'_, '_> {
                         let h = this.pos_rhs(item, cd)?;
                         head.push(h);
                         if let Some(q) = this.rhs_dual_query(item)? {
+                            this.check_budget(sum_bytes(&[
+                                vec_grow_for(&dual_targets, 1),
+                                Some(q.filler().bytes()),
+                            ]))?;
                             dual_targets.push((q, h));
                         }
                     }
@@ -2977,7 +3234,11 @@ impl Norm<'_, '_> {
                     body.push(this.node_checked(Node::Exist(r, b), Some(0))?);
                 } else {
                     norm_mins.push((n, r, b));
-                    if let Some(filler) = this.lower_card_filler(f) {
+                    if let Some(filler) = this.lower_card_filler(f)? {
+                        this.check_budget(sum_bytes(&[
+                            vec_grow_for(&min_queries, 1),
+                            Some(filler.bytes()),
+                        ]))?;
                         min_queries.push((
                             (n, r, b),
                             CardQuery::Exact {
@@ -3357,12 +3618,15 @@ impl Norm<'_, '_> {
                     this.sub(&[&dom], &[c])
                 })
             }
-            K::ObjectPropertyRange(p, c) => {
+            K::ObjectPropertyRange(p, orig_c) => {
                 let r = self.role(p)?;
-                let c = self.pos(c, 0)?;
+                let c = self.pos(orig_c, 0)?;
                 if c != TOP {
                     self.check_budget(vec_grow_for(&self.out.ranges, 1))?;
                     self.out.ranges.push((r, c));
+                    if let Some(filler) = self.lower_card_filler(Some(orig_c))? {
+                        self.record_card_range(r, filler)?;
+                    }
                 }
                 Ok(())
             }
@@ -3777,7 +4041,8 @@ fn normalize_within(
             if budget.is_bounded() {
                 budget.set_accum(
                     all.bytes_fast()
-                        .saturating_add(irreflexive.capacity().saturating_mul(size_of::<Role>())),
+                        .saturating_add(irreflexive.capacity().saturating_mul(size_of::<Role>()))
+                        .saturating_add(card_atoms.as_ref().map_or(0, CardAtomInterner::bytes)),
                 );
             }
             taken[i] = true;
@@ -3844,7 +4109,8 @@ fn normalize_within(
             if budget.is_bounded() {
                 budget.set_accum(
                     all.bytes_fast()
-                        .saturating_add(irreflexive.capacity().saturating_mul(size_of::<Role>())),
+                        .saturating_add(irreflexive.capacity().saturating_mul(size_of::<Role>()))
+                        .saturating_add(card_atoms.as_ref().map_or(0, CardAtomInterner::bytes)),
                 );
             }
             taken[i] = true;
@@ -3904,6 +4170,11 @@ fn normalize_within(
     // Number restrictions and role clashes require simple roles.
     let non_simple = all.atmost.iter().any(|&(_, _, r, _)| !rb.simple(r))
         || all.lazy.iter().any(|&(_, _, r, _, _)| !rb.simple(r))
+        || all
+            .card_premises
+            .iter()
+            .any(|p| p.kind == CardKind::Min && p.n > u64::from(MAX_MIN) && !rb.simple(p.role))
+        || all.card_max0_roles.iter().any(|&r| !rb.simple(r))
         || all
             .rdis
             .iter()
@@ -4006,6 +4277,211 @@ fn normalize_within(
             )?;
         }
     }
+    // Pre-intern filler-subset existentials (singletons, pairs, triples, and TBox conjunctions)
+    // for roles carrying compact minima, admitting all interner and list growth through `budget`.
+    let mut subset_exists: Vec<(Role, Vec<u32>, Ex)> = Vec::new();
+    let mut subset_inner_bytes = 0usize;
+    let mut subset_bytes = 0usize;
+    if let Some(atoms) = card_atoms.as_ref()
+        && !all.card_premises.is_empty()
+    {
+        let mut role_atoms: FxHashMap<Role, Vec<(u32, Ex)>> = FxHashMap::default();
+        let mut role_has_large_min: FxHashSet<Role> = FxHashSet::default();
+        for p in &all.card_premises {
+            if !rb.simple(p.role) {
+                continue;
+            }
+            if p.kind == CardKind::Min && p.n > u64::from(MAX_MIN) {
+                role_has_large_min.insert(p.role);
+            }
+            let mut ids = Vec::new();
+            p.filler.collect_atoms(&mut ids);
+            let entry = role_atoms.entry(p.role).or_default();
+            for aid in ids {
+                if let Some(Some(ex)) = atoms.atom_to_ex.get(aid as usize)
+                    && *ex != TOP
+                    && *ex != BOTTOM
+                    && !entry.iter().any(|&(a, _)| a == aid)
+                {
+                    entry.push((aid, *ex));
+                }
+            }
+        }
+        // Include superroles of roles with large minima so range/universal atoms propagate too.
+        let mut expanded = true;
+        while expanded {
+            expanded = false;
+            for &(sub_r, sup_r) in &role_subs {
+                if role_has_large_min.contains(&sub_r)
+                    && rb.simple(sup_r)
+                    && role_has_large_min.insert(sup_r)
+                {
+                    expanded = true;
+                }
+            }
+        }
+        for &(_, r, ref expr) in &all.card_universals {
+            if !role_has_large_min.contains(&r) {
+                continue;
+            }
+            let mut ids = Vec::new();
+            expr.collect_atoms(&mut ids);
+            let entry = role_atoms.entry(r).or_default();
+            for aid in ids {
+                if let Some(Some(ex)) = atoms.atom_to_ex.get(aid as usize)
+                    && *ex != TOP
+                    && *ex != BOTTOM
+                    && !entry.iter().any(|&(a, _)| a == aid)
+                {
+                    entry.push((aid, *ex));
+                }
+            }
+        }
+        for &(r, ref expr) in &all.card_ranges {
+            if !role_has_large_min.contains(&r) {
+                continue;
+            }
+            let mut ids = Vec::new();
+            expr.collect_atoms(&mut ids);
+            let entry = role_atoms.entry(r).or_default();
+            for aid in ids {
+                if let Some(Some(ex)) = atoms.atom_to_ex.get(aid as usize)
+                    && *ex != TOP
+                    && *ex != BOTTOM
+                    && !entry.iter().any(|&(a, _)| a == aid)
+                {
+                    entry.push((aid, *ex));
+                }
+            }
+        }
+        // Collect existing higher-arity conjunctions from `it.nodes` for TBox-mentioned overlaps.
+        let existing_conjs: Vec<Ex> = (0..it.nodes.len() as Ex)
+            .filter(|&e| matches!(it.nodes[e as usize], Node::Conj(..)))
+            .collect();
+
+        let mut push_subset =
+            |it: &mut Interner, r: Role, subset: Vec<u32>, exes: &[Ex]| -> Result<(), Halt> {
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+                // Admit interner node growth for each binary `conj` + final `Exist` + vector growth.
+                let mut acc = exes[0];
+                for &next_ex in &exes[1..] {
+                    if budget.is_bounded() {
+                        let g = it
+                            .node_growth_checked(&Node::Conj(acc.min(next_ex), acc.max(next_ex)))
+                            .unwrap_or(usize::MAX);
+                        budget.check(it, subset_bytes.saturating_add(g))?;
+                    }
+                    acc = it.conj(acc, next_ex);
+                }
+                if budget.is_bounded() {
+                    let node_g = it
+                        .node_growth_checked(&Node::Exist(r, acc))
+                        .unwrap_or(usize::MAX);
+                    let vec_g = vec_grow_for(&subset_exists, 1).unwrap_or(usize::MAX);
+                    let inner_g = subset.capacity().saturating_mul(size_of::<u32>());
+                    budget.check(
+                        it,
+                        subset_bytes
+                            .saturating_add(node_g)
+                            .saturating_add(vec_g)
+                            .saturating_add(inner_g),
+                    )?;
+                }
+                let exist = it.node(Node::Exist(r, acc));
+                let inner_g = subset.capacity().saturating_mul(size_of::<u32>());
+                subset_exists.push((r, subset, exist));
+                subset_inner_bytes = subset_inner_bytes.saturating_add(inner_g);
+                subset_bytes = subset_exists
+                    .capacity()
+                    .saturating_mul(size_of::<(Role, Vec<u32>, Ex)>())
+                    .saturating_add(subset_inner_bytes);
+                Ok(())
+            };
+
+        let mut sorted_roles: Vec<(Role, Vec<(u32, Ex)>)> = role_atoms.into_iter().collect();
+        sorted_roles.sort_unstable_by_key(|&(r, _)| r);
+        for (r, mut list) in sorted_roles {
+            if !role_has_large_min.contains(&r) || list.is_empty() {
+                continue;
+            }
+            list.sort_unstable_by_key(|&(aid, _)| aid);
+            let mut seen_subsets: FxHashSet<Vec<u32>> = FxHashSet::default();
+            // 1. Singletons (up to 16 atoms).
+            if list.len() <= 16 {
+                for &(a1, ex1) in &list {
+                    let sub = vec![a1];
+                    if seen_subsets.insert(sub.clone()) {
+                        push_subset(it, r, sub, &[ex1])?;
+                    }
+                }
+            }
+            // 2. Pairs (up to 12 atoms).
+            if list.len() >= 2 && list.len() <= 12 {
+                for i in 0..list.len() {
+                    for j in (i + 1)..list.len() {
+                        let (a1, ex1) = list[i];
+                        let (a2, ex2) = list[j];
+                        let sub = vec![a1, a2];
+                        if seen_subsets.insert(sub.clone()) {
+                            push_subset(it, r, sub, &[ex1, ex2])?;
+                        }
+                    }
+                }
+            }
+            // 3. Triples (up to 8 atoms).
+            if list.len() >= 3 && list.len() <= 8 {
+                for i in 0..list.len() {
+                    for j in (i + 1)..list.len() {
+                        for k in (j + 1)..list.len() {
+                            let (a1, ex1) = list[i];
+                            let (a2, ex2) = list[j];
+                            let (a3, ex3) = list[k];
+                            let sub = vec![a1, a2, a3];
+                            if seen_subsets.insert(sub.clone()) {
+                                push_subset(it, r, sub, &[ex1, ex2, ex3])?;
+                            }
+                        }
+                    }
+                }
+            }
+            // 4. Higher-arity conjunctions already present in the TBox over tracked atoms on `r`.
+            if list.len() >= 4 {
+                let ex_map: FxHashMap<Ex, u32> = list.iter().map(|&(a, e)| (e, a)).collect();
+                for &conj_ex in &existing_conjs {
+                    let mut leaves = Vec::new();
+                    let mut stack = vec![conj_ex];
+                    let mut all_tracked = true;
+                    while let Some(u) = stack.pop() {
+                        match it.nodes[u as usize] {
+                            Node::Conj(a, b) => {
+                                stack.push(a);
+                                stack.push(b);
+                            }
+                            _ => {
+                                if let Some(&aid) = ex_map.get(&u) {
+                                    leaves.push((aid, u));
+                                } else {
+                                    all_tracked = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if all_tracked && leaves.len() >= 4 {
+                        leaves.sort_unstable_by_key(|&(aid, _)| aid);
+                        leaves.dedup_by_key(|x| x.0);
+                        let sub: Vec<u32> = leaves.iter().map(|&(a, _)| a).collect();
+                        let exes: Vec<Ex> = leaves.iter().map(|&(_, e)| e).collect();
+                        if sub.len() >= 4 && seen_subsets.insert(sub.clone()) {
+                            push_subset(it, r, sub, &exes)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
     // the clauses read their atoms in place, so the axioms commit now
     ax.role_subs = role_subs;
     drop(std::mem::take(&mut all.role_subs));
@@ -4078,65 +4554,26 @@ fn normalize_within(
         Default::default()
     };
     let seen = unfold(it, ax, &all.clauses, &all.lazy, &mut rb, allowed.automata);
-    // Keep only algebraic cardinality premises/targets on simple roles and pre-intern
-    // pairwise filler overlap existentials (bounded per role) when large bounds are present.
+    // Keep only algebraic cardinality premises/targets on simple roles and package
+    // universal/range fillers, nominal capacities, and pre-interned overlap existentials.
     let card = if let Some(atoms) = card_atoms {
         let mut premises = std::mem::take(&mut all.card_premises);
         let mut targets = std::mem::take(&mut all.card_targets);
+        let universals = std::mem::take(&mut all.card_universals);
+        let ranges = std::mem::take(&mut all.card_ranges);
         premises.retain(|p| rb.simple(p.role));
         targets.retain(|t| rb.simple(t.query.role()));
-        let mut overlap_exists: Vec<(Role, u32, u32, Ex)> = Vec::new();
-        let mut single_exists: Vec<(Role, u32, Ex)> = Vec::new();
-        if !premises.is_empty() && limit.is_none() {
-            // Collect named-class filler atoms per role that has a large bound (> MAX_MIN),
-            // capped at 8 atoms per role.
-            let mut role_atoms: FxHashMap<Role, Vec<(u32, Ex)>> = FxHashMap::default();
-            let mut role_has_large_min: FxHashSet<Role> = FxHashSet::default();
-            for p in &premises {
-                if p.kind == CardKind::Min && p.n > u64::from(MAX_MIN) {
-                    role_has_large_min.insert(p.role);
-                }
-                let mut ids = Vec::new();
-                p.filler.collect_atoms(&mut ids);
-                let entry = role_atoms.entry(p.role).or_default();
-                for aid in ids {
-                    if let Some(Some(ex)) = atoms.atom_to_ex.get(aid as usize)
-                        && *ex != TOP
-                        && *ex != BOTTOM
-                        && !entry.iter().any(|&(a, _)| a == aid)
-                    {
-                        entry.push((aid, *ex));
-                    }
-                }
-            }
-            for (r, mut list) in role_atoms {
-                if !role_has_large_min.contains(&r) || list.is_empty() || list.len() > 8 {
-                    continue;
-                }
-                list.sort_unstable_by_key(|&(aid, _)| aid);
-                for &(a1, ex1) in &list {
-                    let exist = it.node(Node::Exist(r, ex1));
-                    single_exists.push((r, a1, exist));
-                }
-                if list.len() >= 2 {
-                    for i in 0..list.len() {
-                        for j in (i + 1)..list.len() {
-                            let (a1, ex1) = list[i];
-                            let (a2, ex2) = list[j];
-                            let conj = it.conj(ex1, ex2);
-                            let exist = it.node(Node::Exist(r, conj));
-                            overlap_exists.push((r, a1, a2, exist));
-                        }
-                    }
-                }
-            }
-        }
+        let mut nominal_atoms = atoms.nominal_atoms;
+        nominal_atoms.sort_unstable();
+        nominal_atoms.dedup();
         CardAx {
             premises,
             targets,
+            universals,
+            ranges,
             atom_to_ex: atoms.atom_to_ex,
-            overlap_exists,
-            single_exists,
+            nominal_atoms,
+            subset_exists,
         }
     } else {
         CardAx::default()

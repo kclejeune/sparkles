@@ -731,12 +731,12 @@ fn the_fixtures_with_minimums_keep_their_answers_with_the_order() {
     // The order kept two more cases within the bound until a context gave way to the
     // contexts it woke, which keeps the same two within it without the order. Products
     // that derive only their least unions (item 969) keep three more within it with the
-    // order and two more without it. `sriq-010` passes it in both since item 1555 gives
-    // the holders of its minimums their own witness terms beside its loop, and its run
-    // then classifies again with the witness classes.
+    // order and two more without it. Item 1555 gave the holders of `sriq-010`'s minimums
+    // their own witness terms beside its loop, and algebraic cardinality reasoning brings
+    // `sriq-010` and one additional unordered case back within the default bound.
     assert_eq!(
         (within_on, within_off),
-        (204, 203),
+        (205, 205),
         "the cases within the bound with the order and without it"
     );
 }

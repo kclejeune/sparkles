@@ -948,10 +948,10 @@ fn adding_and_removing_a_loop_beside_a_minimum_matches_a_fresh_run() {
 
 #[test]
 fn sriq_010_falls_back_to_the_witness_classes_past_the_bound() {
-    // With the witness terms of each holder, sriq-010 takes every axiom but needs more
-    // conclusions than the default bound. A run past it classifies again with the
-    // minimums' witness classes, which leave the self axiom out as before item 1555, and a
-    // run past that bound too classifies without counting.
+    // With algebraic cardinality reasoning, per-holder witness terms now solve sriq-010
+    // with zero exclusions within the default bound. A tighter bound below the per-holder
+    // work classifies again with the minimums' witness classes, which leave the self axiom
+    // out as before item 1555, and an even tighter bound classifies without counting.
     let (input, classes, want) = hermit_fixture("sriq-010");
     for threads in [1, 4, 8] {
         for expansion in [Expansion::Cautious, Expansion::Eager] {
@@ -970,19 +970,20 @@ fn sriq_010_falls_back_to_the_witness_classes_past_the_bound() {
                 (answered(&out, &classes), excluded, out)
             };
             let at = format!("{threads} threads, {expansion:?}");
-            let (got, excluded, out) = run(Some(1 << 23));
+            let (got, excluded, out) = run(None);
             assert_eq!(excluded, 0, "{at}");
             assert!(!out.stats.dl_over_budget, "{at}");
             assert_eq!(out.consistency, Consistency::Consistent, "{at}");
             assert_eq!(got, want, "{at}");
-            let (got, excluded, out) = run(None);
+            let tight = out.stats.dl_work.saturating_sub(1).max(1);
+            let (got, excluded, out) = run(Some(tight));
             assert_eq!(excluded, 1, "{at}");
             assert!(
                 out.stats.dl_over_budget && !out.stats.dl_counting_over,
                 "{at}"
             );
             assert_eq!(got, want, "{at}");
-            let (got, _, out) = run(Some(4096));
+            let (got, _, out) = run(Some(1));
             assert!(out.stats.dl_counting_over, "{at}");
             assert!(got.is_subset(&want), "{at}");
         }

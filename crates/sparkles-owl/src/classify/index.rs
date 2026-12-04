@@ -4214,7 +4214,9 @@ impl Index {
                 _ => Halt::Stopped,
             };
             let mut dl_committed = 0usize;
-            if dx.root.is_some() {
+            let needs_top = dx.root.is_some();
+            let needs_card = dx.counting && !d.card.is_empty();
+            if needs_top || needs_card {
                 if stop() {
                     return Err(Halt::Stopped);
                 }
@@ -4256,7 +4258,20 @@ impl Index {
                     }
                     Ok(())
                 };
-                let retained = dx.build_top_universals(&ix, &mut tick, &mut admit, &stop)?;
+                let mut retained = 0usize;
+                if needs_top {
+                    let top_bytes = dx.build_top_universals(&ix, &mut tick, &mut admit, &stop)?;
+                    retained = retained
+                        .checked_add(top_bytes)
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                }
+                if needs_card {
+                    let card_bytes =
+                        dx.build_card(d, &ix, &ax.disjoint, it.nodes.len(), &mut tick, &mut admit)?;
+                    retained = retained
+                        .checked_add(card_bytes)
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                }
                 if let Some(g) = charge {
                     g.commit_retained(retained).map_err(halt)?;
                     dl_committed = retained;

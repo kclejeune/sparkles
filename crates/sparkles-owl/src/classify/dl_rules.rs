@@ -814,34 +814,104 @@ impl DlIx {
         d.rdis.dedup();
         if d.counting {
             d.carry = d.carried(ix, &roles);
-            if !dl.card.is_empty() {
-                let mut told_subs = Vec::new();
-                let mut conj_operands = Vec::new();
-                for e in 0..nodes as Ex {
-                    let h = ix.head(e);
-                    if let Node::Conj(a, b) = h.node {
-                        conj_operands.push((e, a, b));
-                    }
-                    for &t in ix.told_of(h) {
-                        told_subs.push((e, t));
-                    }
-                }
-                let built = super::dl_card::CardIx::build(
-                    &dl.card,
-                    &ix.roles.sup,
-                    &d.rdis,
-                    &ix.roles.range,
-                    &told_subs,
-                    sets,
-                    &dl.clauses,
-                    &conj_operands,
-                );
-                if !built.is_empty() {
-                    d.card = Some(Box::new(built));
-                }
-            }
         }
         d
+    }
+
+    /// Populates `self.card` from normalized `dl.card` under cooperative stop polling (`tick`)
+    /// and scoped memory admission (`admit`). Returns the retained capacity bytes of `CardIx`.
+    pub(super) fn build_card(
+        &mut self,
+        dl: &super::dl_norm::DlAx,
+        ix: &Index,
+        sets: &[Vec<Ex>],
+        nodes: usize,
+        tick: &mut impl FnMut(usize) -> Result<(), super::index::Halt>,
+        admit: &mut impl FnMut(usize, bool) -> Result<(), super::index::Halt>,
+    ) -> Result<usize, super::index::Halt> {
+        if !self.counting || dl.card.is_empty() {
+            return Ok(0);
+        }
+        tick(1)?;
+        // First pass: count exact element totals so every temporary buffer is admitted
+        // before allocation.
+        let mut n_told = 0usize;
+        let mut n_conj = 0usize;
+        let mut n_exist = 0usize;
+        let mut n_nom = 0usize;
+        for e in 0..nodes as Ex {
+            tick(1)?;
+            let h = ix.head(e);
+            match h.node {
+                Node::Conj(..) => n_conj += 1,
+                Node::Exist(..) => n_exist += 1,
+                Node::Nominal(_) => n_nom += 1,
+                _ => {}
+            }
+            n_told += ix.told_of(h).len();
+        }
+        let scan_bytes = n_told
+            .saturating_mul(std::mem::size_of::<(Ex, Ex)>())
+            .saturating_add(n_conj.saturating_mul(std::mem::size_of::<(Ex, Ex, Ex)>()))
+            .saturating_add(n_exist.saturating_mul(std::mem::size_of::<(Role, Ex)>()))
+            .saturating_add(super::dl_card::hash_table_bytes(
+                n_nom,
+                std::mem::size_of::<Ex>(),
+            ));
+        if scan_bytes > 0 {
+            admit(scan_bytes, true)?;
+        }
+        let mut told_subs: Vec<(Ex, Ex)> = Vec::with_capacity(n_told);
+        let mut conj_operands: Vec<(Ex, Ex, Ex)> = Vec::with_capacity(n_conj);
+        let mut exist_nodes: Vec<(Role, Ex)> = Vec::with_capacity(n_exist);
+        let mut nominal_exes: FxHashSet<Ex> = FxHashSet::default();
+        if n_nom > 0 {
+            nominal_exes.reserve(n_nom);
+        }
+        for e in 0..nodes as Ex {
+            tick(1)?;
+            let h = ix.head(e);
+            match h.node {
+                Node::Conj(a, b) => conj_operands.push((e, a, b)),
+                Node::Exist(r, f) => exist_nodes.push((r, f)),
+                Node::Nominal(_) => {
+                    nominal_exes.insert(e);
+                }
+                _ => {}
+            }
+            for &t in ix.told_of(h) {
+                told_subs.push((e, t));
+            }
+        }
+        let built_res = super::dl_card::CardIx::build_admitted(
+            &dl.card,
+            &ix.roles.sup,
+            &self.rdis,
+            &ix.roles.range,
+            &told_subs,
+            sets,
+            &dl.clauses,
+            &conj_operands,
+            &exist_nodes,
+            &nominal_exes,
+            u64::from(super::dl_norm::MAX_MIN),
+            tick,
+            admit,
+        );
+        drop(told_subs);
+        drop(conj_operands);
+        drop(exist_nodes);
+        drop(nominal_exes);
+        if scan_bytes > 0 {
+            admit(scan_bytes, false)?;
+        }
+        let (built, retained) = built_res?;
+        if !built.is_empty() {
+            self.card = Some(Box::new(built));
+            Ok(retained)
+        } else {
+            Ok(0)
+        }
     }
 
     /// Populates `top_pure_univ`, `top_emit`, and `top_alls` for a rooted index under the
@@ -1260,8 +1330,13 @@ impl DlIx {
             (Some(a), Some(b)) => {
                 a.premises == b.premises
                     && a.targets == b.targets
-                    && a.overlap_exists == b.overlap_exists
-                    && a.single_exists == b.single_exists
+                    && a.universals == b.universals
+                    && a.subset_exists == b.subset_exists
+                    && a.exist_filler == b.exist_filler
+                    && a.disjoint_with_atom == b.disjoint_with_atom
+                    && a.bg.role_ranges == b.bg.role_ranges
+                    && a.bg.atom_caps == b.bg.atom_caps
+                    && a.bg.projection_incomplete == b.bg.projection_incomplete
             }
             _ => false,
         };
@@ -1449,8 +1524,10 @@ impl DlIx {
             + self.least.capacity()
             + self.top_pure_univ.capacity() * 4
             + self.top_emit.capacity() * 4
-            + self.top_alls.capacity() * 8
-            + self.card.as_deref().map_or(0, super::dl_card::CardIx::bytes);
+            + self.top_alls.capacity() * 8;
+        if let Some(card) = self.card.as_deref() {
+            total = total.saturating_add(card.bytes_poll(tick)?);
+        }
         for (_, _, _, h) in &self.lazy {
             tick(1)?;
             total += h.len() * 4;
@@ -8839,6 +8916,11 @@ pub(super) fn at_most<S: Sink>(
     }
 
     found.rule = if extra.is_empty() { "atmost" } else { "lazy" };
+    // A lazy clause `body -> extra ⊔ ⋁ (z_i ≈ z_j)` is already satisfied whenever any head
+    // atom in `extra` holds unconditionally in this context (e.g., proved algebraically).
+    if !extra.is_empty() && extra.iter().any(|&h| h == TOP || st.subs.contains(&h)) {
+        return true;
+    }
     let dx = dix(ix);
     let empty_side = unit();
 
@@ -10386,72 +10468,149 @@ enum AlgebraicOutcome {
     Stopped,
 }
 
-/// Evaluates the context's active unit cardinality constraints (`≥n R.C`, `≤m R.D`, `∀R.G`,
-/// `∃R.C`) using the exact Venn-region LP/ILP solver (`dl_card::solve_qcr`).
-///
-/// Detects unsatisfiable QCR combinations in polynomial time independent of the magnitude of
-/// `n` and `m`, and emits forced target subsumptions / overlap existentials.
-fn algebraic_card<S: Sink>(
+struct GuardHooks<'a, 'b, S: Sink> {
+    guard: &'a mut Guard<'b, S>,
+    meter: &'a Meter,
+}
+
+impl<S: Sink> super::dl_card::SolveHooks for GuardHooks<'_, '_, S> {
+    fn grow(&mut self, bytes: usize) -> bool {
+        self.guard.admit_add(bytes)
+    }
+    fn release(&mut self, bytes: usize) {
+        let want = self.guard.bytes().saturating_sub(bytes);
+        self.guard.release_to(want);
+    }
+    fn poll_work(&mut self, units: usize) -> bool {
+        !self.meter.read(units.max(1), &*self.guard)
+    }
+}
+
+struct ActiveCardState {
+    cons: Vec<super::dl_card::CardConstraint>,
+    roles: FxHashSet<Role>,
+    has_max: bool,
+    has_min: bool,
+    has_compact_min: bool,
+    forced_self: Option<super::dl_card::ForcedSelf>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn holder_constraints(
+    card: &super::dl_card::CardIx,
+    holder: Ex,
+    out: &mut Vec<super::dl_card::CardConstraint>,
+    roles: &mut FxHashSet<Role>,
+    has_max: &mut bool,
+    has_min: &mut bool,
+    has_compact_min: &mut bool,
+    guard: &mut Guard<'_, impl Sink>,
+) -> bool {
+    use super::dl_card::{CardConstraint, CardKind};
+    if let Some(ids) = card.by_holder.get(&holder) {
+        if card.compact_min_holders.contains(&holder) {
+            *has_compact_min = true;
+        }
+        for &id in ids {
+            let p = &card.premises[id as usize];
+            let need = std::mem::size_of::<CardConstraint>().saturating_add(p.filler.bytes());
+            if !guard.admit_add(need) {
+                return false;
+            }
+            if p.kind == CardKind::Max {
+                *has_max = true;
+            } else {
+                *has_min = true;
+            }
+            roles.insert(p.role);
+            out.push(CardConstraint {
+                role: p.role,
+                filler: p.filler.clone(),
+                kind: p.kind,
+                n: p.n,
+            });
+        }
+    }
+    if let Some((r, forbidden)) = card.universals.get(&holder) {
+        let need = std::mem::size_of::<CardConstraint>().saturating_add(forbidden.bytes());
+        if !guard.admit_add(need) {
+            return false;
+        }
+        *has_max = true;
+        roles.insert(*r);
+        out.push(CardConstraint {
+            role: *r,
+            filler: forbidden.clone(),
+            kind: CardKind::Max,
+            n: 0,
+        });
+    }
+    true
+}
+
+fn compute_reachable_roles(
+    card: &super::dl_card::CardIx,
+    active_roles: &FxHashSet<Role>,
+) -> FxHashSet<Role> {
+    let mut reachable: FxHashSet<Role> = active_roles.clone();
+    // Expand upward (superroles).
+    for &r in active_roles {
+        if let Some(sups) = card.bg.role_supers.get(&r) {
+            reachable.extend(sups.iter().copied());
+        }
+    }
+    // Expand downward (subroles) so subrole upper-bound targets (e.g. `s ⊑ r, ≤n r.⊤ ⊨ ≤n s.⊤`)
+    // and subrole conditional holders are always discovered.
+    for (&sub_r, sups) in &card.bg.role_supers {
+        if sups.iter().any(|s| active_roles.contains(s)) {
+            reachable.insert(sub_r);
+        }
+    }
+    reachable
+}
+
+/// Collects all active unit cardinality constraints, Boolean universals, ordinary/rooted
+/// existentials, and known self-neighbors from `st`, admitting transient buffers through `guard`.
+fn collect_active_card_state<S: Sink>(
     ix: &Index,
     card: &super::dl_card::CardIx,
     st: &State,
-    d: Ex,
-    found: &mut Found,
+    meter: &Meter,
     guard: &mut Guard<'_, S>,
-) -> AlgebraicOutcome {
-    use super::dl_card::{
-        CardConstraint, CardKind, CardQuery, FillerExpr, QcrOutcome, SolveBudget, solve_qcr,
-    };
+) -> Option<ActiveCardState> {
+    use super::dl_card::{CardConstraint, CardKind, FillerExpr, ForcedSelf};
 
-    let h = ix.head(d);
-    let triggers = card.by_holder.contains_key(&d)
-        || card.target_guards.contains(&d)
-        || matches!(
-            h.node,
-            Node::Forall(r, g)
-                if card.tracked_roles.contains(&r)
-                    && (g == BOTTOM || card.ex_to_atom.contains_key(&g))
-        )
-        || matches!(
-            h.node,
-            Node::Exist(r, f)
-                if card.tracked_roles.contains(&r)
-                    && (f == TOP || card.ex_to_atom.contains_key(&f))
-        );
-    if !triggers {
-        return AlgebraicOutcome::Continue;
-    }
-    if guard.stopped() {
-        return AlgebraicOutcome::Stopped;
-    }
-
-    // Collect all active unit cardinality constraints in this context.
     let mut active_cons: Vec<CardConstraint> = Vec::new();
     let mut active_roles: FxHashSet<Role> = FxHashSet::default();
     let mut has_max = false;
     let mut has_min = false;
+    let mut has_compact_min = false;
+    let mut self_roles: Vec<Role> = Vec::new();
 
-    for &e in &st.subs {
-        if let Some(ids) = card.by_holder.get(&e) {
-            for &id in ids {
-                let p = &card.premises[id as usize];
-                if p.kind == CardKind::Max {
-                    has_max = true;
-                } else {
-                    has_min = true;
-                }
-                active_roles.insert(p.role);
-                active_cons.push(CardConstraint {
-                    role: p.role,
-                    filler: p.filler.clone(),
-                    kind: p.kind,
-                    n: p.n,
-                });
-            }
+    for (idx, &e) in st.subs.iter().enumerate() {
+        if idx.is_multiple_of(64) && !meter.read(1, &*guard) {
+            return None;
+        }
+        if !holder_constraints(
+            card,
+            e,
+            &mut active_cons,
+            &mut active_roles,
+            &mut has_max,
+            &mut has_min,
+            &mut has_compact_min,
+            guard,
+        ) {
+            return None;
         }
         match ix.head(e).node {
-            Node::Forall(r, g) if card.tracked_roles.contains(&r) => {
+            Node::Forall(r, g)
+                if !card.universals.contains_key(&e) && card.tracked_roles.contains(&r) =>
+            {
                 if g == BOTTOM {
+                    if !guard.admit_add(std::mem::size_of::<CardConstraint>()) {
+                        return None;
+                    }
                     has_max = true;
                     active_roles.insert(r);
                     active_cons.push(CardConstraint {
@@ -10461,61 +10620,722 @@ fn algebraic_card<S: Sink>(
                         n: 0,
                     });
                 } else if let Some(&aid) = card.ex_to_atom.get(&g) {
+                    let filler = FillerExpr::not(FillerExpr::Atom(aid));
+                    if !guard.admit_add(
+                        std::mem::size_of::<CardConstraint>().saturating_add(filler.bytes()),
+                    ) {
+                        return None;
+                    }
                     has_max = true;
                     active_roles.insert(r);
                     active_cons.push(CardConstraint {
                         role: r,
-                        filler: FillerExpr::not(FillerExpr::Atom(aid)),
+                        filler,
                         kind: CardKind::Max,
                         n: 0,
                     });
                 }
             }
             Node::Exist(r, f) if card.tracked_roles.contains(&r) => {
-                if f == TOP {
-                    has_min = true;
-                    active_roles.insert(r);
-                    active_cons.push(CardConstraint {
-                        role: r,
-                        filler: FillerExpr::Top,
-                        kind: CardKind::Min,
-                        n: 1,
-                    });
+                let filler = if f == TOP {
+                    FillerExpr::Top
                 } else if let Some(&aid) = card.ex_to_atom.get(&f) {
-                    has_min = true;
-                    active_roles.insert(r);
-                    active_cons.push(CardConstraint {
-                        role: r,
-                        filler: FillerExpr::Atom(aid),
-                        kind: CardKind::Min,
-                        n: 1,
-                    });
+                    FillerExpr::Atom(aid)
+                } else if let Some(expr) = card.exist_filler.get(&f) {
+                    expr.clone()
+                } else {
+                    FillerExpr::Top
+                };
+                let dup = active_cons.iter().any(|c| {
+                    c.role == r && c.kind == CardKind::Min && c.n >= 1 && c.filler == filler
+                });
+                if dup {
+                    continue;
+                }
+                if !guard
+                    .admit_add(std::mem::size_of::<CardConstraint>().saturating_add(filler.bytes()))
+                {
+                    return None;
+                }
+                has_min = true;
+                active_roles.insert(r);
+                active_cons.push(CardConstraint {
+                    role: r,
+                    filler,
+                    kind: CardKind::Min,
+                    n: 1,
+                });
+            }
+            Node::SelfLoop(r) => {
+                if card.tracked_roles.contains(&r) {
+                    self_roles.push(r);
+                }
+                if let Some(inv_r) = ix.roles.inv(r)
+                    && card.tracked_roles.contains(&inv_r)
+                {
+                    self_roles.push(inv_r);
                 }
             }
             _ => {}
         }
     }
 
-    if active_cons.is_empty() {
+    // Collect rooted local role edges `r(x, c)` from the context's clause store (unit body-free
+    // ground neighbor assertions derived via inverses or equality in rooted runs).
+    let dx = dix(ix);
+    if dx.root.is_some()
+        && let Some(d) = dl(st)
+        && !d.store.by_xl.is_empty()
+        && let Some(ts) = d.store.terms.as_deref()
+        && let Some(x_clauses) = ts.any.get(&super::dl_clause::RTerm::X)
+    {
+        use super::dl_clause::{RTerm, XLit};
+        let inv = |s| dx.inv(ix, s);
+        let mut seen_edges: FxHashSet<(Role, u32)> = FxHashSet::default();
+        for &ci in x_clauses {
+            if !meter.read(1, &*guard) {
+                return None;
+            }
+            let s = &d.store.clauses[ci as usize];
+            if s.dead || !s.c.body().is_empty() || s.c.head().len() != 1 {
+                continue;
+            }
+            let lit = s.c.head()[0];
+            if lit.kind() != XL {
+                continue;
+            }
+            let view = guard.dl().lits.view(lit, inv);
+            let Some((role, RTerm::C(const_id))) = super::dl_root::count::local_edge(view, inv)
+            else {
+                continue;
+            };
+            if !card.tracked_roles.contains(&role) || !seen_edges.insert((role, const_id)) {
+                continue;
+            }
+            // Gather filler facts known about constant `const_id` from unit clauses in `st`
+            // and from the nominal's indexed `exist_filler` / `disjoint_with_atom`.
+            let mut parts: Vec<FillerExpr> = Vec::new();
+            if let Some(nom_ex) = dx
+                .consts
+                .iter()
+                .find_map(|&(ex, cid)| (cid == const_id).then_some(ex))
+            {
+                if let Some(&aid) = card.ex_to_atom.get(&nom_ex) {
+                    parts.push(FillerExpr::Atom(aid));
+                }
+                if let Some(expr) = card.exist_filler.get(&nom_ex) {
+                    parts.push(expr.clone());
+                }
+                if let Some(disjs) = card.disjoint_with_atom.get(&nom_ex) {
+                    for &aid in disjs {
+                        parts.push(FillerExpr::not(FillerExpr::Atom(aid)));
+                    }
+                }
+            }
+            if let Some(c_clauses) = ts.any.get(&RTerm::C(const_id)) {
+                for &cci in c_clauses {
+                    let cs = &d.store.clauses[cci as usize];
+                    if cs.dead || !cs.c.body().is_empty() || cs.c.head().len() != 1 {
+                        continue;
+                    }
+                    let cl = cs.c.head()[0];
+                    if cl.kind() == XL
+                        && let XLit::Atom(atom_ex, RTerm::C(cid2)) = guard.dl().lits.view(cl, inv)
+                        && cid2 == const_id
+                    {
+                        if let Some(&aid) = card.ex_to_atom.get(&atom_ex) {
+                            parts.push(FillerExpr::Atom(aid));
+                        }
+                        if let Some(disjs) = card.disjoint_with_atom.get(&atom_ex) {
+                            for &aid in disjs {
+                                parts.push(FillerExpr::not(FillerExpr::Atom(aid)));
+                            }
+                        }
+                    }
+                }
+            }
+            let filler = FillerExpr::and(parts);
+            if !guard
+                .admit_add(std::mem::size_of::<CardConstraint>().saturating_add(filler.bytes()))
+            {
+                return None;
+            }
+            has_min = true;
+            active_roles.insert(role);
+            active_cons.push(CardConstraint {
+                role,
+                filler,
+                kind: CardKind::Min,
+                n: 1,
+            });
+        }
+    }
+
+    // Build forced self-neighbor constraint if any tracked `Node::SelfLoop` holds at `x`.
+    let forced_self = if !self_roles.is_empty() {
+        self_roles.sort_unstable();
+        self_roles.dedup();
+        let mut parts: Vec<FillerExpr> = Vec::new();
+        for &e in &st.subs {
+            if let Some(&aid) = card.ex_to_atom.get(&e) {
+                parts.push(FillerExpr::Atom(aid));
+            }
+            if let Some(disjs) = card.disjoint_with_atom.get(&e) {
+                for &aid in disjs {
+                    parts.push(FillerExpr::not(FillerExpr::Atom(aid)));
+                }
+            }
+        }
+        // Also include body-free tracked-atom disjunctions holding at `x`.
+        if let Some(d) = dl(st) {
+            for s in &d.store.clauses {
+                if s.dead || !s.c.body().is_empty() || s.c.head().len() < 2 {
+                    continue;
+                }
+                let mut disj = Vec::with_capacity(s.c.head().len());
+                let mut all_tracked = true;
+                for &l in s.c.head() {
+                    if l.kind() == X
+                        && let Some(&aid) = card.ex_to_atom.get(&l.atom())
+                    {
+                        disj.push(FillerExpr::Atom(aid));
+                    } else {
+                        all_tracked = false;
+                        break;
+                    }
+                }
+                if all_tracked && !disj.is_empty() {
+                    parts.push(FillerExpr::or(disj));
+                }
+            }
+        }
+        let filler = FillerExpr::and(parts);
+        let need = self_roles
+            .len()
+            .saturating_mul(std::mem::size_of::<Role>())
+            .saturating_add(filler.bytes());
+        if !guard.admit_add(need) {
+            return None;
+        }
+        for &r in &self_roles {
+            active_roles.insert(r);
+        }
+        has_min = true;
+        Some(ForcedSelf {
+            roles: self_roles,
+            filler,
+        })
+    } else {
+        None
+    };
+
+    Some(ActiveCardState {
+        cons: active_cons,
+        roles: active_roles,
+        has_max,
+        has_min,
+        has_compact_min,
+        forced_self,
+    })
+}
+
+/// Emits a resolved clause `(body, head)` into `found`/`guard`, releasing scratch first.
+fn emit_resolved_clause<S: Sink>(
+    body: &[Lit],
+    head: &[Lit],
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> AlgebraicOutcome {
+    guard.release_to(found.held_bytes());
+    if body.is_empty() && head.is_empty() {
+        guard.me(Concl::Sub(BOTTOM));
+        return AlgebraicOutcome::Clash;
+    }
+    if body.is_empty() && head.len() == 1 && head[0].kind() == X {
+        let atom = head[0].atom();
+        guard.me(Concl::Sub(atom));
+        return if atom == BOTTOM {
+            AlgebraicOutcome::Clash
+        } else {
+            AlgebraicOutcome::Continue
+        };
+    }
+    let Some(bytes) = side_exact_bytes(body.len(), head.len()) else {
+        guard.speculative_overflow();
+        return AlgebraicOutcome::Stopped;
+    };
+    let ok = found.push_admitted(bytes, || (body.to_vec(), head.to_vec()), guard);
+    if ok {
+        AlgebraicOutcome::Continue
+    } else {
+        AlgebraicOutcome::Stopped
+    }
+}
+
+/// Derives incompatibilities against conditional cardinality holders (including compact minima
+/// under unresolved disjunctions) by testing unary and multi-clause refutations against the
+/// context's active unit constraints.
+fn resolve_conditional_holders<S: Sink>(
+    card: &super::dl_card::CardIx,
+    st: &State,
+    active: &ActiveCardState,
+    reachable_roles: &FxHashSet<Role>,
+    meter: &Meter,
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> AlgebraicOutcome {
+    use super::dl_card::{
+        CardKind, QcrExtra, QcrIncomplete, QcrOutcome, SolveBudget, solve_qcr_with_hooks,
+    };
+
+    let Some(d) = dl(st) else {
+        return AlgebraicOutcome::Continue;
+    };
+    let is_card_holder =
+        |h: Ex| card.by_holder.contains_key(&h) || card.universals.contains_key(&h);
+
+    // Collect live clauses that carry at least one conditional cardinality holder in their head.
+    let mut clause_holders: Vec<(usize, Vec<Ex>)> = Vec::new();
+    let mut unique_holders: Vec<Ex> = Vec::new();
+    let mut any_cond_compact_min = false;
+    let mut any_cond_max = false;
+
+    for (ci, s) in d.store.clauses.iter().enumerate() {
+        if ci.is_multiple_of(64) && !meter.read(1, &*guard) {
+            return AlgebraicOutcome::Stopped;
+        }
+        if s.dead || s.c.head().len() < 2 {
+            continue;
+        }
+        // Skip clauses already satisfied unconditionally in `st.subs`.
+        if s.c
+            .head()
+            .iter()
+            .any(|l| l.kind() == X && (l.atom() == TOP || st.subs.contains(&l.atom())))
+        {
+            continue;
+        }
+        let mut hs = Vec::new();
+        for &l in s.c.head() {
+            if l.kind() == X {
+                let h = l.atom();
+                if is_card_holder(h) && !st.subs.contains(&h) {
+                    hs.push(h);
+                    if !unique_holders.contains(&h) {
+                        unique_holders.push(h);
+                    }
+                    if card.compact_min_holders.contains(&h) {
+                        any_cond_compact_min = true;
+                    }
+                    if card.universals.contains_key(&h)
+                        || card.by_holder.get(&h).is_some_and(|ids| {
+                            ids.iter()
+                                .any(|&id| card.premises[id as usize].kind == CardKind::Max)
+                        })
+                    {
+                        any_cond_max = true;
+                    }
+                }
+            }
+        }
+        if !hs.is_empty() {
+            clause_holders.push((ci, hs));
+        }
+    }
+
+    if unique_holders.is_empty() {
         return AlgebraicOutcome::Continue;
     }
 
-    // Collect relevant queries: targets whose role interacts with active_roles and whose
-    // head is not yet satisfied, plus overlap/single existentials when an upper bound is active.
+    let extra = QcrExtra {
+        forced_self: active.forced_self.as_ref(),
+        covered_overlaps: None,
+        verify_overlaps: false,
+    };
+
+    // Step A: Unary conditional refutation against active unit constraints.
+    let mut refuted: FxHashSet<Ex> = FxHashSet::default();
+    if !active.cons.is_empty() || active.forced_self.is_some() {
+        for &h in &unique_holders {
+            // Only test holders whose role interacts with `reachable_roles` (or any compact min).
+            let h_interacts = card.compact_min_holders.contains(&h)
+                || card.by_holder.get(&h).is_some_and(|ids| {
+                    ids.iter()
+                        .any(|&id| reachable_roles.contains(&card.premises[id as usize].role))
+                })
+                || card
+                    .universals
+                    .get(&h)
+                    .is_some_and(|(r, _)| reachable_roles.contains(r));
+            if !h_interacts {
+                continue;
+            }
+            let test_mark = guard.bytes();
+            let mut test_cons = active.cons.clone();
+            let mut tmp_roles = active.roles.clone();
+            let mut tmp_max = active.has_max;
+            let mut tmp_min = active.has_min;
+            let mut tmp_compact = active.has_compact_min;
+            if !holder_constraints(
+                card,
+                h,
+                &mut test_cons,
+                &mut tmp_roles,
+                &mut tmp_max,
+                &mut tmp_min,
+                &mut tmp_compact,
+                guard,
+            ) {
+                guard.release_to(found.held_bytes());
+                return AlgebraicOutcome::Stopped;
+            }
+            if !tmp_max {
+                drop(test_cons);
+                drop(tmp_roles);
+                guard.release_to(test_mark);
+                continue;
+            }
+            let outcome = {
+                let mut hooks = GuardHooks { guard, meter };
+                solve_qcr_with_hooks(
+                    &test_cons,
+                    &[],
+                    &card.bg,
+                    SolveBudget::default(),
+                    extra,
+                    &mut hooks,
+                )
+            };
+            drop(test_cons);
+            drop(tmp_roles);
+            guard.release_to(test_mark);
+            match outcome {
+                QcrOutcome::Unsat => {
+                    refuted.insert(h);
+                }
+                QcrOutcome::Sat {
+                    incomplete: Some(QcrIncomplete::Stopped),
+                    ..
+                } => {
+                    guard.release_to(found.held_bytes());
+                    return AlgebraicOutcome::Stopped;
+                }
+                QcrOutcome::Sat {
+                    incomplete: Some(QcrIncomplete::Budget),
+                    ..
+                } => {
+                    if tmp_compact {
+                        found.over = true;
+                    }
+                }
+                QcrOutcome::Sat {
+                    incomplete: None, ..
+                } => {}
+            }
+        }
+    }
+
+    if !refuted.is_empty() {
+        // Resolve away every refuted holder from every live clause containing it.
+        let mut to_emit: Vec<(Vec<Lit>, Vec<Lit>)> = Vec::new();
+        for (ci, _) in &clause_holders {
+            let s = &d.store.clauses[*ci];
+            let has_refuted =
+                s.c.head()
+                    .iter()
+                    .any(|l| l.kind() == X && refuted.contains(&l.atom()));
+            if !has_refuted {
+                continue;
+            }
+            let body = s.c.body().to_vec();
+            let head: Vec<Lit> =
+                s.c.head()
+                    .iter()
+                    .copied()
+                    .filter(|l| !(l.kind() == X && refuted.contains(&l.atom())))
+                    .collect();
+            to_emit.push((body, head));
+        }
+        guard.release_to(found.held_bytes());
+        for (body, head) in to_emit {
+            match emit_resolved_clause(&body, &head, found, guard) {
+                AlgebraicOutcome::Continue => {}
+                other => return other,
+            }
+        }
+        return AlgebraicOutcome::Continue;
+    }
+
+    // Step B: Multi-clause (`k >= 2`) incompatibility check when compact minima appear
+    // under unresolved disjunctions alongside active or conditional upper bounds.
+    if (any_cond_compact_min || active.has_compact_min)
+        && (active.has_max || any_cond_max)
+        && clause_holders.len() >= 2
+    {
+        // Build combinations picking one conditional holder per distinct clause (bounded).
+        const MAX_COMBOS: usize = 16;
+        let mut combos: Vec<Vec<(usize, Ex)>> = vec![Vec::new()];
+        let mut combo_overflow = false;
+        for (ci, hs) in &clause_holders {
+            let mut next = Vec::new();
+            for prefix in &combos {
+                for &h in hs {
+                    let mut c = prefix.clone();
+                    c.push((*ci, h));
+                    next.push(c);
+                    if next.len() > MAX_COMBOS {
+                        combo_overflow = true;
+                        break;
+                    }
+                }
+                if combo_overflow {
+                    break;
+                }
+            }
+            if combo_overflow {
+                break;
+            }
+            combos = next;
+        }
+        if combo_overflow {
+            found.over = true;
+            return AlgebraicOutcome::Continue;
+        }
+
+        let mut to_emit: Vec<(Vec<Lit>, Vec<Lit>)> = Vec::new();
+        for combo in &combos {
+            let test_combo =
+                |subset: &[(usize, Ex)], guard: &mut Guard<'_, S>| -> Result<QcrOutcome, ()> {
+                    let mark = guard.bytes();
+                    let mut test_cons = active.cons.clone();
+                    let mut tmp_roles = active.roles.clone();
+                    let mut tmp_max = active.has_max;
+                    let mut tmp_min = active.has_min;
+                    let mut tmp_compact = active.has_compact_min;
+                    for &(_, h) in subset {
+                        if !holder_constraints(
+                            card,
+                            h,
+                            &mut test_cons,
+                            &mut tmp_roles,
+                            &mut tmp_max,
+                            &mut tmp_min,
+                            &mut tmp_compact,
+                            guard,
+                        ) {
+                            guard.release_to(mark);
+                            return Err(());
+                        }
+                    }
+                    if !tmp_max {
+                        drop(test_cons);
+                        drop(tmp_roles);
+                        guard.release_to(mark);
+                        return Ok(QcrOutcome::Sat {
+                            entailed: Vec::new(),
+                            incomplete: None,
+                        });
+                    }
+                    let out = {
+                        let mut hooks = GuardHooks { guard, meter };
+                        solve_qcr_with_hooks(
+                            &test_cons,
+                            &[],
+                            &card.bg,
+                            SolveBudget::default(),
+                            extra,
+                            &mut hooks,
+                        )
+                    };
+                    drop(test_cons);
+                    drop(tmp_roles);
+                    guard.release_to(mark);
+                    Ok(out)
+                };
+
+            match test_combo(combo, guard) {
+                Err(()) => {
+                    guard.release_to(found.held_bytes());
+                    return AlgebraicOutcome::Stopped;
+                }
+                Ok(QcrOutcome::Sat {
+                    incomplete: Some(QcrIncomplete::Stopped),
+                    ..
+                }) => {
+                    guard.release_to(found.held_bytes());
+                    return AlgebraicOutcome::Stopped;
+                }
+                Ok(QcrOutcome::Sat {
+                    incomplete: Some(QcrIncomplete::Budget),
+                    ..
+                }) => {
+                    found.over = true;
+                    continue;
+                }
+                Ok(QcrOutcome::Sat {
+                    incomplete: None, ..
+                }) => {
+                    // Full combination is satisfiable => no subset can clash.
+                    continue;
+                }
+                Ok(QcrOutcome::Unsat) => {
+                    // Shrink `combo` by greedy deletion to find a minimal unsatisfiable subset.
+                    let mut mus = combo.clone();
+                    let mut i = 0;
+                    while i < mus.len() && mus.len() > 2 {
+                        let mut trial = mus.clone();
+                        trial.remove(i);
+                        match test_combo(&trial, guard) {
+                            Err(()) => {
+                                guard.release_to(found.held_bytes());
+                                return AlgebraicOutcome::Stopped;
+                            }
+                            Ok(QcrOutcome::Unsat) => {
+                                mus = trial;
+                            }
+                            Ok(QcrOutcome::Sat {
+                                incomplete: Some(QcrIncomplete::Stopped),
+                                ..
+                            }) => {
+                                guard.release_to(found.held_bytes());
+                                return AlgebraicOutcome::Stopped;
+                            }
+                            Ok(QcrOutcome::Sat { .. }) => {
+                                i += 1;
+                            }
+                        }
+                    }
+                    // Hyper-resolve the clauses in `mus`: `(⋃ body_j) → ⋃ (head_j \ {h_j})`.
+                    let mut body: Vec<Lit> = Vec::new();
+                    let mut head: Vec<Lit> = Vec::new();
+                    for &(ci, h) in &mus {
+                        let s = &d.store.clauses[ci];
+                        body.extend_from_slice(s.c.body());
+                        let hlit = Lit::x(h);
+                        for &l in s.c.head() {
+                            if l != hlit {
+                                head.push(l);
+                            }
+                        }
+                    }
+                    body.sort_unstable();
+                    body.dedup();
+                    head.sort_unstable();
+                    head.dedup();
+                    if !body.iter().any(|b| head.binary_search(b).is_ok()) {
+                        to_emit.push((body, head));
+                    }
+                }
+            }
+        }
+        guard.release_to(found.held_bytes());
+        for (body, head) in to_emit {
+            match emit_resolved_clause(&body, &head, found, guard) {
+                AlgebraicOutcome::Continue => {}
+                other => return other,
+            }
+        }
+    }
+
+    AlgebraicOutcome::Continue
+}
+
+/// Evaluates the context's active unit cardinality constraints (`≥n R.C`, `≤m R.D`, `∀R.G`,
+/// `∃R.C`, `Self(R)`, and rooted local edges) using the exact Venn-region LP/ILP solver
+/// (`dl_card::solve_qcr_with_hooks`), and resolves incompatible conditional holders under
+/// unresolved disjunctions.
+fn algebraic_card<S: Sink>(
+    ix: &Index,
+    card: &super::dl_card::CardIx,
+    st: &State,
+    d: Ex,
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> AlgebraicOutcome {
+    let h = ix.head(d);
+    let triggers = card.by_holder.contains_key(&d)
+        || card.target_guards.contains(&d)
+        || card.universals.contains_key(&d)
+        || matches!(
+            h.node,
+            Node::Forall(r, g)
+                if card.tracked_roles.contains(&r)
+                    && (g == BOTTOM || card.ex_to_atom.contains_key(&g))
+        )
+        || matches!(h.node, Node::Exist(r, _) if card.tracked_roles.contains(&r))
+        || matches!(
+            h.node,
+            Node::SelfLoop(r)
+                if card.tracked_roles.contains(&r)
+                    || ix.roles.inv(r).is_some_and(|inv| card.tracked_roles.contains(&inv))
+        )
+        || ((card.ex_to_atom.contains_key(&d) || card.disjoint_with_atom.contains_key(&d))
+            && st
+                .subs
+                .iter()
+                .any(|&e| matches!(ix.head(e).node, Node::SelfLoop(_))));
+    if !triggers {
+        return AlgebraicOutcome::Continue;
+    }
+    if guard.stopped() {
+        return AlgebraicOutcome::Stopped;
+    }
+    algebraic_card_run(ix, card, st, found, guard)
+}
+
+/// Triggers conditional-holder resolution and rooted edge checking when a new disjunctive
+/// clause arrives in `clause()`.
+fn algebraic_card_on_clause<S: Sink>(
+    ix: &Index,
+    card: &super::dl_card::CardIx,
+    st: &State,
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> AlgebraicOutcome {
+    if guard.stopped() {
+        return AlgebraicOutcome::Stopped;
+    }
+    algebraic_card_run(ix, card, st, found, guard)
+}
+
+fn algebraic_card_run<S: Sink>(
+    ix: &Index,
+    card: &super::dl_card::CardIx,
+    st: &State,
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> AlgebraicOutcome {
+    use super::dl_card::{
+        CardQuery, FillerExpr, QcrExtra, QcrIncomplete, QcrOutcome, SolveBudget,
+        solve_qcr_with_hooks,
+    };
+
+    let meter = Meter::new(Bill::Work);
+    let Some(active) = collect_active_card_state(ix, card, st, &meter, guard) else {
+        guard.release_to(found.held_bytes());
+        return AlgebraicOutcome::Stopped;
+    };
+
+    let reachable_roles = compute_reachable_roles(card, &active.roles);
+
+    if active.cons.is_empty() && active.forced_self.is_none() {
+        // Still check multi-clause conditional incompatibilities (e.g. purely disjunctive
+        // compact minima + conditional maxima with no unit premises yet).
+        let out =
+            resolve_conditional_holders(card, st, &active, &reachable_roles, &meter, found, guard);
+        guard.release_to(found.held_bytes());
+        return out;
+    }
+
+    // Collect relevant queries: targets whose role interacts with `reachable_roles` and whose
+    // head is not yet satisfied, plus pre-interned subset existentials when an upper bound is active.
     enum Action {
         Target(usize),
         Exist(Ex),
     }
     let mut actions: Vec<Action> = Vec::new();
     let mut queries: Vec<CardQuery> = Vec::new();
-
-    // Expand active_roles to include their superroles for target lookup.
-    let mut reachable_roles: FxHashSet<Role> = active_roles.clone();
-    for &r in &active_roles {
-        if let Some(sups) = card.bg.role_supers.get(&r) {
-            reachable_roles.extend(sups.iter().copied());
-        }
-    }
+    let mut any_large_query = false;
 
     for &r in &reachable_roles {
         let Some(tids) = card.targets_by_role.get(&r) else {
@@ -10531,52 +11351,95 @@ fn algebraic_card<S: Sink>(
             if t.head.iter().any(|h| *h == TOP || st.subs.contains(h)) {
                 continue;
             }
+            let need = std::mem::size_of::<Action>()
+                .saturating_add(std::mem::size_of::<CardQuery>())
+                .saturating_add(t.query.filler().bytes());
+            if !guard.admit_add(need) {
+                guard.release_to(found.held_bytes());
+                return AlgebraicOutcome::Stopped;
+            }
+            let qn = match t.query {
+                CardQuery::AtLeast { n, .. }
+                | CardQuery::AtMost { n, .. }
+                | CardQuery::Exact { n, .. } => n,
+            };
+            if qn > AT_MOST_WIDEST as u64 {
+                any_large_query = true;
+            }
             actions.push(Action::Target(tid as usize));
             queries.push(t.query.clone());
         }
     }
 
-    if has_max && has_min {
-        for &(r, aid, ex) in &card.single_exists {
-            if active_roles.contains(&r) && !st.subs.contains(&ex) {
-                actions.push(Action::Exist(ex));
+    if active.has_max && active.has_min {
+        for (r, subset, ex) in &card.subset_exists {
+            if active.roles.contains(r) && !st.subs.contains(ex) {
+                let filler = if subset.len() == 1 {
+                    FillerExpr::Atom(subset[0])
+                } else {
+                    FillerExpr::and(subset.iter().map(|&a| FillerExpr::Atom(a)).collect())
+                };
+                let need = std::mem::size_of::<Action>()
+                    .saturating_add(std::mem::size_of::<CardQuery>())
+                    .saturating_add(filler.bytes());
+                if !guard.admit_add(need) {
+                    guard.release_to(found.held_bytes());
+                    return AlgebraicOutcome::Stopped;
+                }
+                actions.push(Action::Exist(*ex));
                 queries.push(CardQuery::AtLeast {
-                    role: r,
-                    filler: FillerExpr::Atom(aid),
-                    n: 1,
-                });
-            }
-        }
-        for &(r, a1, a2, ex) in &card.overlap_exists {
-            if active_roles.contains(&r) && !st.subs.contains(&ex) {
-                actions.push(Action::Exist(ex));
-                queries.push(CardQuery::AtLeast {
-                    role: r,
-                    filler: FillerExpr::and(vec![FillerExpr::Atom(a1), FillerExpr::Atom(a2)]),
+                    role: *r,
+                    filler,
                     n: 1,
                 });
             }
         }
     }
 
-    // Fast skip: if there is no upper bound (cannot clash) and no active target queries, nothing to solve.
-    if !has_max && queries.is_empty() {
-        return AlgebraicOutcome::Continue;
+    // Fast skip: if there is no upper bound (cannot clash) and no active queries,
+    // still check conditional holders (e.g. conditional max against unit compact min).
+    if !active.has_max && queries.is_empty() {
+        let out =
+            resolve_conditional_holders(card, st, &active, &reachable_roles, &meter, found, guard);
+        guard.release_to(found.held_bytes());
+        return out;
     }
 
-    let stop = || guard.stopped();
-    match solve_qcr(
-        &active_cons,
-        &queries,
-        &card.bg,
-        SolveBudget::default(),
-        &stop,
-    ) {
+    let extra = QcrExtra {
+        forced_self: active.forced_self.as_ref(),
+        covered_overlaps: Some(&card.covered_overlaps),
+        verify_overlaps: active.has_compact_min && active.has_max,
+    };
+
+    let outcome = {
+        let mut hooks = GuardHooks {
+            guard,
+            meter: &meter,
+        };
+        solve_qcr_with_hooks(
+            &active.cons,
+            &queries,
+            &card.bg,
+            SolveBudget::default(),
+            extra,
+            &mut hooks,
+        )
+    };
+
+    match outcome {
         QcrOutcome::Unsat => {
+            drop(queries);
+            drop(actions);
+            guard.release_to(found.held_bytes());
             guard.me(Concl::Sub(BOTTOM));
             AlgebraicOutcome::Clash
         }
-        QcrOutcome::Sat { entailed } => {
+        QcrOutcome::Sat {
+            entailed,
+            incomplete,
+        } => {
+            drop(queries);
+            guard.release_to(found.held_bytes());
             for qi in entailed {
                 match actions[qi] {
                     Action::Exist(ex) => {
@@ -10607,14 +11470,31 @@ fn algebraic_card<S: Sink>(
                     }
                 }
             }
-            AlgebraicOutcome::Continue
-        }
-        QcrOutcome::Unknown => {
-            if guard.stopped() {
-                AlgebraicOutcome::Stopped
-            } else {
-                AlgebraicOutcome::Continue
+            drop(actions);
+            match incomplete {
+                Some(QcrIncomplete::Stopped) => {
+                    guard.release_to(found.held_bytes());
+                    return AlgebraicOutcome::Stopped;
+                }
+                Some(QcrIncomplete::Budget) if active.has_compact_min || any_large_query => {
+                    found.over = true;
+                    guard.release_to(found.held_bytes());
+                    return AlgebraicOutcome::Continue;
+                }
+                Some(QcrIncomplete::Budget) | None => {}
             }
+            // Also check conditional cardinality holders under unresolved disjunctions.
+            let out = resolve_conditional_holders(
+                card,
+                st,
+                &active,
+                &reachable_roles,
+                &meter,
+                found,
+                guard,
+            );
+            guard.release_to(found.held_bytes());
+            out
         }
     }
 }
@@ -12177,6 +13057,29 @@ fn process<S: Sink>(
         (false, false)
     };
     let sel_x = sel && ready;
+    if dx.counting
+        && let Some(card) = dx.card.as_deref()
+    {
+        let card_clause_triggers = c.head().iter().any(|l| {
+            (l.kind() == X
+                && (card.by_holder.contains_key(&l.atom())
+                    || card.universals.contains_key(&l.atom())))
+                || (rooted && c.body().is_empty() && c.head().len() == 1 && l.kind() == XL)
+        });
+        if card_clause_triggers {
+            match algebraic_card_on_clause(ix, card, st, &mut found, &mut found_guard) {
+                AlgebraicOutcome::Continue => {}
+                AlgebraicOutcome::Clash => {
+                    found_guard.release_to(0);
+                    return;
+                }
+                AlgebraicOutcome::Stopped => {
+                    mark_interrupted(st);
+                    return;
+                }
+            }
+        }
+    }
     let meter = Meter::checks();
     let mut ps: Vec<(Role, Ex)> = Vec::new();
     for &l in max {
