@@ -53,10 +53,11 @@ const SNAP_LEAF_SIZE: usize = 32;
 const SNAP_PREFIX_PROBE: usize = 8;
 /// Minimum deduplicated input vertex count before considering `SnapRangeTree`.
 const SNAP_LINEAR_LIMIT: usize = 64;
-/// Coordinate magnitude ceiling below which 2D orientation products `(a - b) * (c - d)`
-/// cannot overflow `f64::MAX`. Above this ceiling `PointHitIndex` falls back to
-/// `GeometryCollection::intersects` verbatim.
+/// Coordinate magnitude bounds within which 2D orientation products `(a - b) * (c - d)`
+/// cannot overflow `f64::MAX` or underflow to zero. Outside this band (or on non-finite
+/// values) `PointHitIndex` falls back to `GeometryCollection::intersects` verbatim.
 const SAFE_PREDICATE_COORD_MAX: f64 = 1e150;
+const SAFE_PREDICATE_COORD_MIN: f64 = 1e-100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overlay {
@@ -418,11 +419,14 @@ fn merge_sorted_range_and_slice_into(
 ///
 /// Every node covers a contiguous `x`-order index slice `[start..end)` of `inputs`, so
 /// excluded columns can never contaminate later columns. Internal nodes store their
-/// sorted `y` coordinates in a single flat `ys` buffer. Queries decompose `[lo..hi)` into
-/// $O(\log N)$ canonical nodes in strictly increasing index order, pruning any subtree
-/// with no `y` in `[y_lo, y_hi]` in $O(\log N)$ binary search time, and descending a
-/// single root-to-leaf path on the first matching canonical node ($O(\log^2 N)$ worst-case
-/// per query, regardless of coordinate distribution or tolerance width).
+/// sorted `y` coordinates in a single flat `ys` buffer, trading $O(N \log N)$ `f64`
+/// storage across internal levels (allocated lazily only after linear scan work exceeds
+/// `inputs.len().max(256)` on wide `x`-windows) for guaranteed worst-case $O(\log^2 N)$
+/// snap queries regardless of coordinate distribution, alignment, or tolerance width.
+///
+/// Internal-node binary searches evaluate the exact leaf predicate `(v - cy).abs() <= t`
+/// directly on the sorted `y` slice (no multiplicative window padding), so there are zero
+/// false-positive descents on near-miss decoys.
 struct SnapRangeTree {
     nodes: Vec<SnapNode>,
     ys: Vec<f64>,
@@ -506,42 +510,52 @@ impl SnapRangeTree {
         id
     }
 
+    /// Exact existence test for `(v - cy).abs() <= t` over the sorted finite slice `node.ys`.
+    ///
+    /// Because `v < cy && (cy - v) > t` is monotonic on sorted finite `f64` values under
+    /// IEEE-754 round-to-nearest-even, the first element where that predicate is false either
+    /// satisfies `(v - cy).abs() <= t` or proves no element in `ys` satisfies it.
     #[inline]
-    fn node_has_y_in_window(&self, node: &SnapNode, y_lo: f64, y_hi: f64) -> bool {
+    fn node_has_y_match(&self, node: &SnapNode, cy: f64, t: f64) -> bool {
         #[cfg(test)]
         record_snap_visit();
         let ys = &self.ys[node.ys_start..node.ys_end];
-        if ys.is_empty() || ys[0] > y_hi || ys[ys.len() - 1] < y_lo {
+        if ys.is_empty() {
             return false;
         }
-        let pos = ys.partition_point(|&y| {
+        let first = ys[0];
+        if first >= cy && (first - cy) > t {
+            return false;
+        }
+        let last = ys[ys.len() - 1];
+        if last < cy && (cy - last) > t {
+            return false;
+        }
+        let pos = ys.partition_point(|&v| {
             #[cfg(test)]
             record_snap_visit();
-            y < y_lo
+            v < cy && (cy - v) > t
         });
-        pos < ys.len() && ys[pos] <= y_hi
+        pos < ys.len() && (ys[pos] - cy).abs() <= t
     }
 
     fn find_first(
         &self,
         inputs: &[Coord<f64>],
         x_range: std::ops::Range<usize>,
-        y_window: (f64, f64),
         cy: f64,
         t: f64,
     ) -> Option<Coord<f64>> {
-        self.find_in_range(self.root, inputs, x_range, y_window, cy, t)
+        self.find_in_range(self.root, inputs, x_range, cy, t)
     }
 
-    /// Descend a node completely contained in `[lo..hi)` where `node.ys` is already known
-    /// to contain at least one value in `[y_lo, y_hi]`. Checks `left` first; if `left`
-    /// contains no value in `[y_lo, y_hi]`, descends directly into `right` without
-    /// re-searching `right.ys`.
+    /// Descend a node completely contained in `[lo..hi)` where `node_has_y_match` is already
+    /// known to be `true`. Because `node_has_y_match` is exact, if `left` does not contain a
+    /// match then `right` is guaranteed to contain one without re-searching `right.ys`.
     fn descend_contained(
         &self,
         node_id: usize,
         inputs: &[Coord<f64>],
-        y_window: (f64, f64),
         cy: f64,
         t: f64,
     ) -> Option<Coord<f64>> {
@@ -565,31 +579,12 @@ impl SnapRangeTree {
                     return Some(p);
                 }
             }
-            // Fall back to right child (verify right's y window if internal in case of a
-            // 1-ULP widened-window false positive in `left`).
-            let right_node = &self.nodes[node.right];
-            if right_node.left == usize::MAX
-                || self.node_has_y_in_window(right_node, y_window.0, y_window.1)
-            {
-                return self.descend_contained(node.right, inputs, y_window, cy, t);
-            }
-            return None;
+            return self.descend_contained(node.right, inputs, cy, t);
         }
-        if self.node_has_y_in_window(left_node, y_window.0, y_window.1) {
-            if let Some(found) = self.descend_contained(node.left, inputs, y_window, cy, t) {
-                return Some(found);
-            }
-            // Rare 1-ULP widened-window false positive in left: check right safely.
-            let right_node = &self.nodes[node.right];
-            if right_node.left == usize::MAX
-                || self.node_has_y_in_window(right_node, y_window.0, y_window.1)
-            {
-                return self.descend_contained(node.right, inputs, y_window, cy, t);
-            }
-            return None;
+        if self.node_has_y_match(left_node, cy, t) {
+            return self.descend_contained(node.left, inputs, cy, t);
         }
-        // `node` had a y in window and `left` did not, so `right` must contain it.
-        self.descend_contained(node.right, inputs, y_window, cy, t)
+        self.descend_contained(node.right, inputs, cy, t)
     }
 
     fn find_in_range(
@@ -597,7 +592,6 @@ impl SnapRangeTree {
         node_id: usize,
         inputs: &[Coord<f64>],
         x_range: std::ops::Range<usize>,
-        y_window: (f64, f64),
         cy: f64,
         t: f64,
     ) -> Option<Coord<f64>> {
@@ -619,25 +613,24 @@ impl SnapRangeTree {
         }
         // Fully contained canonical node: check its sorted y slice once, then descend.
         if node.start >= x_range.start && node.end <= x_range.end {
-            if !self.node_has_y_in_window(node, y_window.0, y_window.1) {
+            if !self.node_has_y_match(node, cy, t) {
                 return None;
             }
-            return self.descend_contained(node_id, inputs, y_window, cy, t);
+            return self.descend_contained(node_id, inputs, cy, t);
         }
         // Partially overlapping ancestor: route directly to overlapping child(ren)
         // without binary-searching the larger ancestor `ys` slice.
         let mid = self.nodes[node.left].end;
         if x_range.end <= mid {
-            return self.find_in_range(node.left, inputs, x_range, y_window, cy, t);
+            return self.find_in_range(node.left, inputs, x_range, cy, t);
         }
         if x_range.start >= mid {
-            return self.find_in_range(node.right, inputs, x_range, y_window, cy, t);
+            return self.find_in_range(node.right, inputs, x_range, cy, t);
         }
-        if let Some(found) = self.find_in_range(node.left, inputs, x_range.clone(), y_window, cy, t)
-        {
+        if let Some(found) = self.find_in_range(node.left, inputs, x_range.clone(), cy, t) {
             return Some(found);
         }
-        self.find_in_range(node.right, inputs, x_range, y_window, cy, t)
+        self.find_in_range(node.right, inputs, x_range, cy, t)
     }
 }
 
@@ -708,16 +701,9 @@ fn snap_coord_indexed(
             tree.get_or_init(|| SnapRangeTree::build(inputs))
         }
     };
-    // Widen the y query slightly past rounding error of `c.y ± t` so no candidate
-    // satisfying `(p.y - c.y).abs() <= t` can be pruned; leaves check the exact test.
-    let pad = t * (1.0 + 1e-9);
-    let y_lo = (c.y - pad).next_down();
-    let y_hi = (c.y + pad).next_up();
     // Pass `lo..hi` rather than `probe_end..hi` so queries aligned on column boundaries stay
     // aligned with canonical tree nodes (nothing in `lo..probe_end` matched above).
-    range_tree
-        .find_first(inputs, lo..hi, (y_lo, y_hi), c.y, t)
-        .unwrap_or(c)
+    range_tree.find_first(inputs, lo..hi, c.y, t).unwrap_or(c)
 }
 
 /// Put output vertices that are input vertices up to rounding back on them exactly:
@@ -1088,28 +1074,33 @@ impl AreaIndex {
         }
         let pt = Point(p);
         if let Some(tree) = &self.tree
-            && p.x.is_finite()
-            && p.y.is_finite()
+            && coord_is_predicate_safe(p)
         {
             return rtree_any_hit(tree, p.x, p.y, p.x, p.y, stack, |k| {
-                areas.0[self.poly_indices[k]].intersects(&pt)
+                let poly = &areas.0[self.poly_indices[k]];
+                poly.bounding_rect().is_some_and(|r| r.intersects(&pt)) && poly.intersects(&pt)
             });
         }
-        areas.0.iter().any(|poly| poly.intersects(&pt))
+        // Unindexed (or extreme/subnormal query point): invoke `MultiPolygon::intersects`
+        // directly so its exact bounding-rect pre-check matches `GeometryCollection::intersects`.
+        areas.intersects(&pt)
     }
 }
 
 #[inline]
 fn coord_is_predicate_safe(c: Coord<f64>) -> bool {
-    c.x.is_finite()
-        && c.y.is_finite()
-        && c.x.abs() < SAFE_PREDICATE_COORD_MAX
-        && c.y.abs() < SAFE_PREDICATE_COORD_MAX
+    let ok = |v: f64| {
+        v.is_finite()
+            && v.abs() < SAFE_PREDICATE_COORD_MAX
+            && (v == 0.0 || v.abs() >= SAFE_PREDICATE_COORD_MIN)
+    };
+    ok(c.x) && ok(c.y)
 }
 
 /// Computes the collection bounding box if every coordinate across `areas`, `lines`, and
-/// `points` is finite and within `SAFE_PREDICATE_COORD_MAX`. Returns `Err(())` if any
-/// coordinate is non-finite or extreme enough to overflow `geo`'s orientation predicates.
+/// `points` is finite and within `[SAFE_PREDICATE_COORD_MIN, SAFE_PREDICATE_COORD_MAX)`
+/// (or zero). Returns `Err(())` if any coordinate is non-finite or extreme enough to
+/// overflow or underflow `geo`'s orientation predicates.
 fn parts_safe_bbox(
     areas: &MultiPolygon<f64>,
     lines: &[Line<f64>],
@@ -2690,16 +2681,7 @@ mod tests {
                 let t = snap_tol(c.x).max(snap_tol(c.y));
                 let lo = inputs.partition_point(|p| p.x < c.x - t);
                 let hi = lo + inputs[lo..].partition_point(|p| p.x <= c.x + t);
-                let pad = t * (1.0 + 1e-9);
-                let got_c = forced_tree
-                    .find_first(
-                        &inputs,
-                        lo..hi,
-                        ((c.y - pad).next_down(), (c.y + pad).next_up()),
-                        c.y,
-                        t,
-                    )
-                    .unwrap_or(c);
+                let got_c = forced_tree.find_first(&inputs, lo..hi, c.y, t).unwrap_or(c);
                 assert_coord_bits_eq(got_c, want_c, &format!("broad_tol_tree_{n}[{idx}]"));
             }
             let v_tree = take_snap_visits();
@@ -2921,6 +2903,92 @@ mod tests {
         assert!(
             tree_visits[2] < tree_visits[0] * 8,
             "mixed-column tree snap scaling looks quadratic: {tree_visits:?}"
+        );
+    }
+
+    #[test]
+    fn ext11_underflow_1e_200_point_collection_parity() {
+        // Round 3 P2 #1: Subtracting a collection with a `1e-200` polygon plus `Point(-1, 0)`
+        // from `Point(-1e-200, 0)` passes the collection bbox, but `MultiPolygon::intersects`
+        // rejects it via the `MultiPolygon` bbox before raw polygon winding can underflow.
+        let pt = geom_from(Geometry::Point(Point::new(-1e-200, 0.0)));
+        let thin_poly = Polygon::new(
+            LineString(vec![
+                Coord { x: 0.0, y: -1e-200 },
+                Coord { x: 1.0, y: -1e-200 },
+                Coord { x: 1.0, y: 1e-200 },
+                Coord { x: 0.0, y: 1e-200 },
+                Coord { x: 0.0, y: -1e-200 },
+            ]),
+            vec![],
+        );
+        let rhs = geom_from(Geometry::GeometryCollection(GeometryCollection(vec![
+            Geometry::Polygon(thin_poly.clone()),
+            Geometry::Point(Point::new(-1.0, 0.0)),
+        ])));
+        assert_overlay_parity(&pt, &rhs, "underflow_1e_200_single_poly");
+        let diff = overlay(&pt, &rhs, Difference).unwrap();
+        assert!(
+            !diff.empty,
+            "expected POINT(-1e-200 0) to survive Difference"
+        );
+        assert_geom_bits_eq(&diff.g, &pt.g, "underflow_1e_200_diff_exact");
+
+        // Also test >16 polygons (indexed AreaIndex) with an underflow-scale query point.
+        let mut polys: Vec<Polygon<f64>> = (0..24)
+            .map(|i| {
+                let x = f64::from(i) * 2.0 + 2.0;
+                rect_poly(x, -1.0, x + 1.0, 1.0)
+            })
+            .collect();
+        polys.push(thin_poly);
+        let rhs_large = geom_from(Geometry::GeometryCollection(GeometryCollection(vec![
+            Geometry::MultiPolygon(MultiPolygon(polys)),
+            Geometry::Point(Point::new(-1.0, 0.0)),
+        ])));
+        let pts_many = geom_from(Geometry::MultiPoint(MultiPoint(
+            (0..16)
+                .map(|i| Point::new(-1e-200 * f64::from(i + 1), 0.0))
+                .collect(),
+        )));
+        assert_overlay_parity(&pts_many, &rhs_large, "underflow_1e_200_many_polys");
+    }
+
+    #[test]
+    fn astra_p3_near_miss_decoys_exact_y_predicate() {
+        // Round 3 P2 #2: Near-miss decoys at `x = 1e9 - 0.5` with `y in [1 + 3e-10, 1 + 5e-10)`
+        // and crossing queries at `x = 1e9` with `y in [0, 1e-10)` (`tol = 1.0`). Because
+        // `SnapRangeTree::node_has_y_match` binary-searches using the exact leaf predicate
+        // without multiplicative padding, decoys are pruned at canonical nodes in O(log^2 N).
+        let empty = Geometry::GeometryCollection(GeometryCollection(vec![]));
+        let mut visits = Vec::new();
+        for &n in &[512usize, 1024, 2048] {
+            let mut input_pts = Vec::with_capacity(n);
+            let mut queries = Vec::with_capacity(n);
+            for i in 0..n {
+                let frac = (i as f64) / (n as f64);
+                input_pts.push(Point::new(1e9 - 0.5, 1.0 + 3e-10 + 2e-10 * frac));
+                queries.push(Point::new(1e9, 1e-10 * frac));
+            }
+            let ga = Geometry::MultiPoint(MultiPoint(input_pts));
+            let mut got = Geometry::MultiPoint(MultiPoint(queries.clone()));
+            let mut want = Geometry::MultiPoint(MultiPoint(queries));
+
+            let _ = take_snap_visits();
+            snap_to_inputs(&mut got, &ga, &empty);
+            let v = take_snap_visits();
+            oracle_snap_to_inputs(&mut want, &ga, &empty);
+            assert_geom_bits_eq(&got, &want, &format!("near_miss_decoys_{n}"));
+            // Without exact binary search, padded y-windows did 336k / 1.38M / 5.61M visits.
+            assert!(
+                v < (n as u64) * 128,
+                "near-miss decoy snap visits too high at N={n}: {v}"
+            );
+            visits.push(v);
+        }
+        assert!(
+            visits[2] < visits[0] * 8,
+            "near-miss decoy snap scaling looks quadratic: {visits:?}"
         );
     }
 
