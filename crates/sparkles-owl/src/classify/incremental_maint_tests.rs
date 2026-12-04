@@ -1573,3 +1573,83 @@ fn tracked_el_route_with_individual_and_excluded_axiom_patches_index() {
         );
     }
 }
+
+#[test]
+fn coverage_base_signature_trigger_edge_growth_matches_cold() {
+    // Exact reproducer from Sol Review r3 (`work-budget-r3.rs`):
+    // Nonempty base (`owl:Thing ⊑ ⊓(B0..B599)` + excluded `InverseObjectProperties`) where
+    // an edit replaces 2,000 independent declarations with 1,200 axioms that stay
+    // bottom-local for the base (`(A_i ⊓ B0..B599) ⊑ Z`) yet add 1,200 * 600 trigger edges
+    // to base entities checked by both Layer 2 and Layer 3 cold base passes.
+    use std::fmt::Write as _;
+
+    const WIDTH: usize = 600;
+    const COUNT: usize = 1_200;
+    let base_classes: String = (0..WIDTH).map(|i| format!(" :B{i}")).collect();
+    let base_doc = crate::ofn_read::parse(&format!(
+        "Prefix(:=<urn:r3:>) Ontology(InverseObjectProperties(:r :q) \
+         SubClassOf(owl:Thing ObjectIntersectionOf({base_classes})))"
+    ))
+    .unwrap();
+
+    let mut add_src = String::from("Prefix(:=<urn:r3:>) Ontology(");
+    for i in 0..COUNT {
+        write!(
+            add_src,
+            " SubClassOf(ObjectIntersectionOf(:A{i} {base_classes}) :Z)"
+        )
+        .unwrap();
+    }
+    add_src.push(')');
+    let added_doc = crate::ofn_read::parse(&add_src).unwrap();
+
+    let mut pad_src = String::from("Prefix(:=<urn:r3:>) Ontology(");
+    for i in 0..2_000 {
+        write!(pad_src, " Declaration(Class(:D{i}))").unwrap();
+    }
+    pad_src.push(')');
+    let padding_doc = crate::ofn_read::parse(&pad_src).unwrap();
+
+    let base: Vec<&AxiomKind> = base_doc.axioms.iter().map(|a| &a.kind).collect();
+    let added: Vec<&AxiomKind> = added_doc.axioms.iter().map(|a| &a.kind).collect();
+    let padding: Vec<&AxiomKind> = padding_doc.axioms.iter().map(|a| &a.kind).collect();
+    let initial: Vec<&AxiomKind> = base.iter().chain(&padding).copied().collect();
+    let final_input: Vec<&AxiomKind> = base.iter().chain(&added).copied().collect();
+
+    let limits = Limits {
+        el_only: true,
+        threads: 1,
+        ..Limits::default()
+    };
+
+    let mut warm = Saturation::new();
+    let before = warm.classify(&initial, None, &limits).unwrap();
+    assert_eq!(before.consistency, Consistency::Consistent);
+    assert!(!before.stats.coverage_over);
+    assert!(before.incomplete.is_empty());
+
+    let after = warm
+        .classify(
+            &final_input,
+            Some(Changes {
+                added: &added,
+                removed: &padding,
+            }),
+            &limits,
+        )
+        .unwrap();
+    let cold = Saturation::new()
+        .classify(&final_input, None, &limits)
+        .unwrap();
+
+    assert_eq!(cold.consistency, Consistency::Unknown);
+    assert!(cold.stats.coverage_over);
+    assert_eq!(after.stats.coverage_over, cold.stats.coverage_over);
+    assert_exact_classification(&after, &cold, "r3 base-signature trigger edge growth");
+
+    // Direct fresh classification through `Saturation` on `final_input` also matches cold.
+    let mut direct = Saturation::new();
+    let direct_out = direct.classify(&final_input, None, &limits).unwrap();
+    assert_eq!(direct_out.stats.coverage_over, cold.stats.coverage_over);
+    assert_exact_classification(&direct_out, &cold, "r3 direct build");
+}

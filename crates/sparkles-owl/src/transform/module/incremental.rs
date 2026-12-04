@@ -1070,6 +1070,18 @@ impl RetainedCoverage {
             (t, hit)
         } else {
             Self::drop_retained_vec(&mut self.layer2_sig, &mut self.bytes, meter);
+            if terminology {
+                // Cold `terminology_gate` still runs a separate Layer 3 bottom extraction
+                // even when `assertion_count == 0`, incurring the full initial scan and
+                // base-signature trigger-adjacency checks a second time.
+                cold_upper = cold_upper
+                    .saturating_add(self.indexed_count)
+                    .saturating_add(mult.saturating_mul(if bottom_hit {
+                        self.total_trigger_edges
+                    } else {
+                        bottom_edges
+                    }));
+            }
             (bottom, bottom_hit)
         };
         self.base_hit = base_hit;
@@ -1263,7 +1275,6 @@ impl RetainedCoverage {
         }
         let prev_terminology = self.terminology_mode;
         let prev_assertions = self.assertion_count;
-        let prev_indexed = self.indexed_count;
         let prev_dups = self.duplicate_count;
         let prev_trigger_edges = self.total_trigger_edges;
         let mut base_invalidated = !self.consistency_known || self.base_hit;
@@ -1365,7 +1376,12 @@ impl RetainedCoverage {
         // Resize per-entity / per-slot arrays to match any newly interned entities/slots
         self.resize_state(meter)?;
 
-        // Check whether any newly added slot invalidates base, Layer 2, or triggers
+        // Check whether any newly added slot invalidates base, Layer 2, or triggers, and count
+        // the exact trigger-adjacency edges added to the retained Layer 2 and Layer 3 base
+        // signatures (which a fresh cold pass pops and checks even when the new axiom stays
+        // bottom-local for the base).
+        let mut added_l2_trigger_edges = 0usize;
+        let mut added_l3_trigger_edges = 0usize;
         for (i, &slot_id) in newly_added_slots.iter().enumerate() {
             if polled(i, stop) {
                 meter.free(
@@ -1380,8 +1396,9 @@ impl RetainedCoverage {
                 continue;
             };
             let active_in_base = !prev_terminology || !slot.assertion_or_key;
+            let mut local_for_base = true;
             if active_in_base {
-                let local_for_base = {
+                local_for_base = {
                     let has = |iri: &str| {
                         self.id(iri).is_some_and(|e| {
                             self.base_sig.get(e as usize).copied().unwrap_or(false)
@@ -1391,28 +1408,41 @@ impl RetainedCoverage {
                 };
                 if !local_for_base {
                     base_invalidated = true;
-                } else {
-                    for &t in &slot.triggers {
-                        if polled(trigger_poll_steps, stop) {
-                            meter.free(
-                                touched_triggers
-                                    .capacity()
-                                    .saturating_add(newly_added_slots.capacity())
-                                    .saturating_mul(size_of::<u32>()),
-                            );
-                            return Err(Stopped::Caller);
-                        }
-                        trigger_poll_steps = trigger_poll_steps.saturating_add(1);
-                        if !meter.push(&mut touched_triggers, t) {
-                            meter.free(
-                                touched_triggers
-                                    .capacity()
-                                    .saturating_add(newly_added_slots.capacity())
-                                    .saturating_mul(size_of::<u32>()),
-                            );
-                            return Err(Stopped::Memory);
-                        }
-                    }
+                }
+            }
+            let l2_sig = if !self.layer2_sig.is_empty() {
+                &self.layer2_sig
+            } else {
+                &self.base_sig
+            };
+            for &t in &slot.triggers {
+                if polled(trigger_poll_steps, stop) {
+                    meter.free(
+                        touched_triggers
+                            .capacity()
+                            .saturating_add(newly_added_slots.capacity())
+                            .saturating_mul(size_of::<u32>()),
+                    );
+                    return Err(Stopped::Caller);
+                }
+                trigger_poll_steps = trigger_poll_steps.saturating_add(1);
+                if l2_sig.get(t as usize).copied().unwrap_or(false) {
+                    added_l2_trigger_edges = added_l2_trigger_edges.saturating_add(1);
+                }
+                if prev_terminology
+                    && !slot.assertion_or_key
+                    && self.base_sig.get(t as usize).copied().unwrap_or(false)
+                {
+                    added_l3_trigger_edges = added_l3_trigger_edges.saturating_add(1);
+                }
+                if active_in_base && local_for_base && !meter.push(&mut touched_triggers, t) {
+                    meter.free(
+                        touched_triggers
+                            .capacity()
+                            .saturating_add(newly_added_slots.capacity())
+                            .saturating_mul(size_of::<u32>()),
+                    );
+                    return Err(Stopped::Memory);
                 }
             }
             if prev_terminology
@@ -1420,11 +1450,6 @@ impl RetainedCoverage {
                 && (prev_assertions > 0 || slot.assertion_or_key)
             {
                 // Layer 2 checks bottom_mod(∅, O), which includes assertions.
-                let l2_sig = if !self.layer2_sig.is_empty() {
-                    &self.layer2_sig
-                } else {
-                    &self.base_sig
-                };
                 let local_for_l2 = {
                     let has = |iri: &str| {
                         self.id(iri)
@@ -1437,7 +1462,8 @@ impl RetainedCoverage {
                 }
             }
         }
-        let any_added = !newly_added_slots.is_empty();
+        let gross_added_indexed = newly_added_slots.len();
+        let any_added = gross_added_indexed > 0;
         meter.free(
             newly_added_slots
                 .capacity()
@@ -1528,13 +1554,17 @@ impl RetainedCoverage {
             return self.recompute_all(&classes, budget, stop, meter);
         }
 
-        // Preserve cold bounded results identically: account for any initial-scan growth from
-        // newly added indexed axioms, and if `budget` is below the conservative cold upper
-        // bound, fall back to a fresh deterministic cold pass.
-        let added_indexed = self.indexed_count.saturating_sub(prev_indexed);
-        let base_cold_used = self
-            .full_work_used
-            .saturating_add(added_indexed.saturating_mul(3));
+        // Preserve cold bounded results identically: account for both the initial-scan cost
+        // and the new base-signature trigger-adjacency checks added to the cold Layer 2 and
+        // Layer 3 bottom base passes by newly added axioms (even when they remain bottom-local
+        // for the base). Fall back to a fresh deterministic cold pass if the bound exceeds `budget`.
+        let mult = self.cold_mult();
+        let base_passes = if new_terminology { 2usize } else { 1usize };
+        let base_scan_delta = gross_added_indexed
+            .saturating_mul(base_passes)
+            .saturating_add(mult.saturating_mul(added_l2_trigger_edges))
+            .saturating_add(mult.saturating_mul(added_l3_trigger_edges));
+        let base_cold_used = self.full_work_used.saturating_add(base_scan_delta);
         if budget < base_cold_used {
             meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
             return Ok(None);
@@ -1581,7 +1611,6 @@ impl RetainedCoverage {
         drop(affected);
 
         // Re-extract ONLY classes whose status is 0 (affected or newly introduced).
-        let mult = self.cold_mult();
         let added_trigger_edges = self.total_trigger_edges.saturating_sub(prev_trigger_edges);
         let mut inc_cold_upper = 0usize;
         let mut incomplete: Vec<&'c Class> = Vec::new();
