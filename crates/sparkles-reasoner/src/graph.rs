@@ -83,6 +83,8 @@ pub(crate) struct Graph {
     relations: bool,
     /// whether a predicate can be hidden: `hidden` is set or `relations` holds
     hides: bool,
+    /// Union-Find equivalence classes for `owl:sameAs` canonical compression, when active
+    equiv: Option<crate::equiv::EquivTable>,
     /// the graph's heap, charged to the run's budget. Returned only after every owned
     /// graph payload above has been destroyed.
     held: Held,
@@ -99,6 +101,7 @@ impl Default for Graph {
             hidden: None,
             relations: false,
             hides: false,
+            equiv: None,
             base: None,
             tier: Tier::new(0),
             index: shards(),
@@ -117,6 +120,219 @@ impl Graph {
     pub fn set_hidden(&mut self, preds: Arc<FxHashSet<u64>>) {
         self.hidden = (!preds.is_empty()).then_some(preds);
         self.hides = self.relations || self.hidden.is_some();
+    }
+
+    /// Attach or detach the Union-Find `owl:sameAs` equivalence table.
+    pub(crate) fn set_equiv(&mut self, equiv: Option<crate::equiv::EquivTable>) {
+        self.equiv = equiv;
+    }
+
+    #[inline]
+    pub(crate) fn equiv(&self) -> Option<&crate::equiv::EquivTable> {
+        self.equiv.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn equiv_mut(&mut self) -> Option<&mut crate::equiv::EquivTable> {
+        self.equiv.as_mut()
+    }
+
+    pub(crate) fn take_equiv(&mut self) -> Option<crate::equiv::EquivTable> {
+        self.equiv.take()
+    }
+
+    #[inline]
+    pub(crate) fn has_equiv(&self) -> bool {
+        self.equiv.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn equiv_plural(&self, x: u64) -> bool {
+        self.equiv.as_ref().is_some_and(|e| e.is_plural(x))
+    }
+
+    #[inline]
+    pub(crate) fn equiv_rep(&self, x: u64) -> u64 {
+        self.equiv.as_ref().map_or(x, |e| e.rep(x))
+    }
+
+    #[inline]
+    pub(crate) fn equiv_canonical(&self, t: Triple) -> Triple {
+        self.equiv.as_ref().map_or(t, |e| e.canonical(t))
+    }
+
+    /// Whether a base-tier triple is visible to rule evaluation when `owl:sameAs`
+    /// canonical compression is active: `owl:sameAs` triples are owned by the Union-Find
+    /// table, and non-canonical base triples have their canonical image materialized in
+    /// the base or derived tier.
+    #[inline]
+    pub(crate) fn base_triple_visible(&self, t: &Triple) -> bool {
+        let Some(eq) = &self.equiv else {
+            return true;
+        };
+        if t[1] == eq.same_as_id() {
+            return false;
+        }
+        eq.is_empty() || (eq.is_rep(t[0]) && eq.is_rep(t[1]) && eq.is_rep(t[2]))
+    }
+
+    #[inline]
+    pub(crate) fn tier(&self) -> &Tier {
+        &self.tier
+    }
+
+    /// Live derived facts in id order (skipping dead rows).
+    pub(crate) fn live_facts(&self) -> impl Iterator<Item = Triple> + '_ {
+        let off = self.offset();
+        (0..self.tier.count()).filter_map(move |i| {
+            let id = off + i as u32;
+            self.tier.alive(id).then(|| self.tier.triple(id))
+        })
+    }
+
+    /// Re-canonicalize all base and live derived triples mentioning any term in `demoted`
+    /// (terms that just ceased to be canonical representatives in `self.equiv`). Non-canonical
+    /// derived rows are killed, and all canonicalized replacement triples are returned together
+    /// with their budget charge so the caller can merge them as new delta facts.
+    pub(crate) fn recanonicalize_demoted(
+        &mut self,
+        demoted: &[u64],
+        list_ids: Option<[u64; 3]>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> anyhow::Result<(Vec<Triple>, Held)> {
+        let budget = self.held.budget().clone();
+        let mut held = Held::new(&budget);
+        if demoted.is_empty() || self.equiv.is_none() {
+            return Ok((Vec::new(), held));
+        }
+        if self.live > 0 {
+            self.ensure_index(true, true)?;
+            self.ensure_index(false, true)?;
+        }
+        let same_as = self.equiv.as_ref().expect("checked").same_as_id();
+        let mut rewritten: Vec<Triple> = Vec::new();
+        let mut to_kill: Vec<Triple> = Vec::new();
+        let mut kill_held = Held::new(&budget);
+        let mut ticks = 0usize;
+
+        let push_triple =
+            |v: &mut Vec<Triple>, h: &mut Held, t: Triple| -> Result<(), BudgetFailure> {
+                if v.len() == v.capacity() {
+                    let old = v.capacity();
+                    let next = (old * 2).max(16);
+                    h.try_grow(next * size_of::<Triple>())?;
+                    v.reserve_exact(next - v.len());
+                    h.shrink(old * size_of::<Triple>());
+                }
+                v.push(t);
+                Ok(())
+            };
+
+        // Merging a list spine node (subject of rdf:first/rdf:rest, predicate itself, or
+        // object of rdf:rest) alters RDF list structure and requires fallback. Merging only
+        // the object of `rdf:first` (a list element such as an owl:AllDifferent or owl:oneOf
+        // member) preserves the base list spine; `listMember` canonicalizes elements on read.
+        let mutates_list_spine = |t: &Triple, d: u64| -> bool {
+            let Some([first, rest, _]) = list_ids else {
+                return false;
+            };
+            if t[1] == rest {
+                return true;
+            }
+            if t[1] == first {
+                return t[0] == d || t[1] == d;
+            }
+            false
+        };
+
+        for &d in demoted {
+            ticks += 1;
+            if ticks & 0x3FF == 0
+                && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                anyhow::bail!("reasoning cancelled");
+            }
+            // 1. Scan base tier for any triple mentioning `d` in s, p, or o.
+            if let Some(base) = self.base.clone() {
+                let eq = self.equiv.as_ref().expect("checked");
+                let mut err: Option<anyhow::Error> = None;
+                for pat in [
+                    (Some(d), None, None),
+                    (None, Some(d), None),
+                    (None, None, Some(d)),
+                ] {
+                    if err.is_some() {
+                        break;
+                    }
+                    base.for_each(pat.0, pat.1, pat.2, |t| {
+                        if t[1] == same_as {
+                            return true;
+                        }
+                        if mutates_list_spine(&t, d) {
+                            err = Some(
+                                crate::equiv::RestartSameAs::new(
+                                    "RDF list spine affected by owl:sameAs merge",
+                                )
+                                .into(),
+                            );
+                            return false;
+                        }
+                        let c = eq.canonical(t);
+                        if let Err(e) = push_triple(&mut rewritten, &mut held, c) {
+                            err = Some(e.into());
+                            return false;
+                        }
+                        true
+                    })?;
+                }
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            }
+            // 2. Scan live derived tier for any triple mentioning `d` in s, p, or o.
+            if self.live > 0 {
+                let end = self.len();
+                let eq = self.equiv.as_ref().expect("checked");
+                for pat in [
+                    (Some(d), None, None),
+                    (None, Some(d), None),
+                    (None, None, Some(d)),
+                ] {
+                    let cands = self.cands(pat.0, pat.1, pat.2, self.offset(), end);
+                    for r in cands.iter() {
+                        if !self.alive(r) {
+                            continue;
+                        }
+                        let t = self.triple(r);
+                        if pat.0.is_some_and(|x| x != t[0])
+                            || pat.1.is_some_and(|x| x != t[1])
+                            || pat.2.is_some_and(|x| x != t[2])
+                        {
+                            continue;
+                        }
+                        if mutates_list_spine(&t, d) {
+                            return Err(crate::equiv::RestartSameAs::new(
+                                "derived RDF list spine affected by owl:sameAs merge",
+                            )
+                            .into());
+                        }
+                        push_triple(&mut to_kill, &mut kill_held, t)?;
+                        if t[1] != same_as {
+                            let c = eq.canonical(t);
+                            push_triple(&mut rewritten, &mut held, c)?;
+                        }
+                    }
+                }
+            }
+        }
+        // Kill all non-canonical derived rows (duplicates in `to_kill` are harmless:
+        // `self.kill` returns `Ok(false)` for an already-killed triple).
+        for t in &to_kill {
+            self.kill(t)?;
+        }
+        drop(to_kill);
+        drop(kill_held);
+        Ok((rewritten, held))
     }
 
     /// Say that the graph may hold the facts of declared relations, which every atom and
@@ -184,6 +400,9 @@ impl Graph {
         let mut h = Held::new(budget);
         h.grow(self.heap_bytes())?;
         self.held = h;
+        if let Some(eq) = &mut self.equiv {
+            eq.charge_to(budget)?;
+        }
         Ok(())
     }
 
@@ -285,6 +504,7 @@ impl Graph {
             hidden: None,
             relations: false,
             hides: false,
+            equiv: None,
             held,
             #[cfg(test)]
             list_probe: ListProbe::default(),
@@ -1138,11 +1358,36 @@ impl Graph {
         o: Option<u64>,
         hi: u32,
     ) -> bool {
+        let (s, p, o) = if let Some(eq) = &self.equiv {
+            (
+                s.map(|x| eq.rep(x)),
+                p.map(|x| eq.rep(x)),
+                o.map(|x| eq.rep(x)),
+            )
+        } else {
+            (s, p, o)
+        };
         if let Some(b) = &self.base
             && self.reads_base(0, hi)
-            && b.any(memo, s, p, o).unwrap_or(false)
         {
-            return true;
+            if self.equiv.is_none() {
+                if b.any(memo, s, p, o).unwrap_or(false) {
+                    return true;
+                }
+            } else {
+                let mut found = false;
+                let _ = b.for_each_with(memo, s, p, o, |t| {
+                    if self.base_triple_visible(&t) {
+                        found = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if found {
+                    return true;
+                }
+            }
         }
         self.cands(s, p, o, 0, hi).iter().any(|r| {
             if !self.alive(r) {
@@ -1160,6 +1405,16 @@ impl Graph {
     /// incremental saturation) did not hold before `hi` even when the new snapshot's base
     /// tier already holds it.
     pub fn holds_before(&self, memo: &mut Memo, t: &Triple, hi: u32) -> bool {
+        let ct;
+        let t = if let Some(eq) = &self.equiv {
+            if t[1] == eq.same_as_id() {
+                return eq.same_as(t[0], t[2]) && (!eq.irreflexive() || t[0] != t[2]);
+            }
+            ct = eq.canonical(*t);
+            &ct
+        } else {
+            t
+        };
         match self.position(t) {
             Some(r) => r < hi,
             None => {
@@ -1269,15 +1524,20 @@ impl Graph {
             && self.reads_base(0, hi)
         {
             let mut stop: Option<anyhow::Result<()>> = None;
-            b.for_each_with_metered(memo, s, Some(p), o, meter, |t| match f(t[at]) {
-                Ok(true) => true,
-                Ok(false) => {
-                    stop = Some(Ok(()));
-                    false
+            b.for_each_with_metered(memo, s, Some(p), o, meter, |t| {
+                if !self.base_triple_visible(&t) {
+                    return true;
                 }
-                Err(e) => {
-                    stop = Some(Err(e));
-                    false
+                match f(t[at]) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        stop = Some(Ok(()));
+                        false
+                    }
+                    Err(e) => {
+                        stop = Some(Err(e));
+                        false
+                    }
                 }
             })?;
             if let Some(r) = stop {
@@ -1320,15 +1580,20 @@ impl Graph {
             && self.reads_base(0, hi)
         {
             let mut stop: Option<anyhow::Result<()>> = None;
-            b.for_each_with(memo, s, Some(p), o, |t| match f(t[at]) {
-                Ok(true) => true,
-                Ok(false) => {
-                    stop = Some(Ok(()));
-                    false
+            b.for_each_with(memo, s, Some(p), o, |t| {
+                if !self.base_triple_visible(&t) {
+                    return true;
                 }
-                Err(e) => {
-                    stop = Some(Err(e));
-                    false
+                match f(t[at]) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        stop = Some(Ok(()));
+                        false
+                    }
+                    Err(e) => {
+                        stop = Some(Err(e));
+                        false
+                    }
                 }
             })?;
             if let Some(r) = stop {

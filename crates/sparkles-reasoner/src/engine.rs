@@ -1573,6 +1573,11 @@ impl<'a> Eval<'a> {
         let [CHead::Triple(s, p, o)] = self.rule.head.as_slice() else {
             return None;
         };
+        if let Some(eq) = self.g.equiv()
+            && (*p == Slot::Const(eq.same_as_id()) || matches!(*p, Slot::Var(_)))
+        {
+            return None;
+        }
         let a = &self.rule.atoms[atom];
         let by_atom = |v: usize| [a.s, a.p, a.o].contains(&Slot::Var(v));
         let bound = |x: Slot| !matches!(x, Slot::Var(v) if b[v] == 0 && !by_atom(v));
@@ -1675,7 +1680,7 @@ impl<'a> Eval<'a> {
                 && unify(a.p, t[1], b, &mut newly, &mut n)
                 && unify(a.o, t[2], b, &mut newly, &mut n)
             {
-                heads[i] = [self.val(hs, b), self.val(hp, b), self.val(ho, b)];
+                heads[i] = g.equiv_canonical([self.val(hs, b), self.val(hp, b), self.val(ho, b)]);
                 matched |= 1 << i;
             }
             for &v in &newly[..n] {
@@ -1730,6 +1735,9 @@ impl<'a> Eval<'a> {
             // step
             let mut memo = std::mem::take(&mut self.bmemo);
             let res = base.for_each_with(&mut memo, s, p, o, |t| {
+                if !g.base_triple_visible(&t) {
+                    return true;
+                }
                 if self.aborted() {
                     return false;
                 }
@@ -1773,6 +1781,9 @@ impl<'a> Eval<'a> {
         // remembered)
         let mut many = r.is_some();
         let mut each = |t: Triple| {
+            if !g.base_triple_visible(&t) {
+                return true;
+            }
             if self.aborted() {
                 return false;
             }
@@ -1965,7 +1976,19 @@ impl<'a> Eval<'a> {
         for h in &rule.head {
             match h {
                 CHead::Triple(s, p, o) => {
-                    let t = [self.val(*s, b), self.val(*p, b), self.val(*o, b)];
+                    let mut t = [self.val(*s, b), self.val(*p, b), self.val(*o, b)];
+                    let mut is_same_as_edge = false;
+                    if !existing && let Some(eq) = self.g.equiv() {
+                        if t[1] == eq.same_as_id() {
+                            if eq.same_as(t[0], t[2]) {
+                                continue;
+                            }
+                            t = [eq.rep(t[0]), t[1], eq.rep(t[2])];
+                            is_same_as_edge = true;
+                        } else {
+                            t = eq.canonical(t);
+                        }
+                    }
                     // many instances can have one head, which goes out once
                     let emit = if existing {
                         self.g.contains(&t)
@@ -1973,6 +1996,15 @@ impl<'a> Eval<'a> {
                                 Some(new) => new,
                                 None => return,
                             }
+                    } else if is_same_as_edge {
+                        if to_sink {
+                            true
+                        } else {
+                            match self.see(t) {
+                                Some(new) => new,
+                                None => return,
+                            }
+                        }
                     } else if self.known_head(&t) {
                         false
                     } else if to_sink {
@@ -2084,6 +2116,27 @@ struct Item<'a> {
     k: usize,
     b: Vec<Vec<u64>>,
     first: Option<First<'a>>,
+}
+
+/// One parallel work unit of an iteration: either an ordinary `Eval` item or a slice of
+/// a columnar 2-atom sorted-run join ([`crate::tier::join::BinaryJoinSpec`]).
+enum WorkItem<'a> {
+    Eval(Item<'a>),
+    BinaryJoin {
+        ri: usize,
+        spec: Arc<crate::tier::join::BinaryJoinSpec>,
+        slice: crate::tier::join::JoinSlice,
+    },
+}
+
+impl WorkItem<'_> {
+    #[inline]
+    fn ri(&self) -> usize {
+        match self {
+            WorkItem::Eval(item) => item.ri,
+            WorkItem::BinaryJoin { ri, .. } => *ri,
+        }
+    }
 }
 
 /// The shares of the candidates of plan step `k` (an atom) with the bindings `b`: base
@@ -2618,6 +2671,7 @@ pub(crate) fn run_program(
                     base_len: Some(base_len),
                     iterations,
                     lists,
+                    same_as_compression: None,
                 };
                 iterations = run_from(g, rules, terms, limits, None, None, origin)?.iterations;
             }
@@ -2652,6 +2706,11 @@ pub(crate) struct Origin {
     pub base_len: Option<u32>,
     pub iterations: usize,
     pub lists: Option<(u64, u64)>,
+    /// Whether Union-Find `owl:sameAs` canonical compression is enabled.
+    /// `None` leaves it disabled for direct low-level `engine::run` callers that read
+    /// `Graph` without expanding `EquivTable` or catching `RestartSameAs`; high-level
+    /// entry points (`derive_here`) pass `Some(...)` explicitly.
+    pub same_as_compression: Option<bool>,
 }
 
 /// [`run_observed`] from `origin`.
@@ -2703,6 +2762,21 @@ pub(crate) fn run_from_with_dirty(
     } else {
         None
     };
+    let use_same_as = origin.same_as_compression.unwrap_or(false)
+        && limits.closures
+        && boundary.is_none()
+        && start.is_none();
+    let mut same_as_state = if use_same_as {
+        setup_same_as_compression(g, rules, terms, limits)?
+    } else {
+        None
+    };
+    if let Some((plan, _)) = &same_as_state {
+        if let Some(c) = closures.as_mut() {
+            c.disable_replaced(&plan.replaced);
+        }
+        de = g.len();
+    }
     if let Some((dirty, dirty_held)) = dirty_preds.take() {
         if let Some(c) = closures.as_mut()
             && !dirty.is_empty()
@@ -2754,8 +2828,8 @@ pub(crate) fn run_from_with_dirty(
                 .candidates(g, ds, &limits.budget)
                 .map_err(|e| memory(e, iteration))?
         };
-        let mut tasks = match &closures {
-            None if refresh.is_empty() => plan_iteration_with(
+        let mut tasks = match (&closures, &same_as_state) {
+            (None, None) if refresh.is_empty() => plan_iteration_with(
                 g,
                 rules,
                 naive,
@@ -2767,7 +2841,9 @@ pub(crate) fn run_from_with_dirty(
             ),
             _ => {
                 let keep = |ri: &usize| {
-                    !refresh.contains(ri) && !closures.as_ref().is_some_and(|c| c.replaces(*ri))
+                    !refresh.contains(ri)
+                        && !closures.as_ref().is_some_and(|c| c.replaces(*ri))
+                        && !same_as_state.as_ref().is_some_and(|(p, _)| p.replaces(*ri))
                 };
                 let list: Vec<usize> = match &candidates {
                     Some((c, _)) => c.iter().copied().filter(keep).collect(),
@@ -2830,12 +2906,29 @@ pub(crate) fn run_from_with_dirty(
         }
         // ---- split into parallel work items
         let gr: &Graph = g;
-        let mut work: Vec<Item<'_>> = Vec::new();
+        let mut work: Vec<WorkItem<'_>> = Vec::new();
         // the charge of the split bindings, for the iteration
         let mut split_held = Held::new(&limits.budget);
         let split_min = rayon::current_num_threads().max(1) * 4;
+        let columnar_joins = limits.closures && boundary.is_none();
+        let list_head_skip = Some([terms.rdf_first, terms.rdf_rest]);
         for (ri, p) in &tasks {
             let r = &rules[*ri];
+            if columnar_joins
+                && let Some(spec) =
+                    crate::tier::join::BinaryJoinSpec::detect(gr, r, p, list_head_skip)
+            {
+                let slices = spec.slices(gr);
+                if !slices.is_empty() {
+                    let spec = Arc::new(spec);
+                    work.extend(slices.into_iter().map(|slice| WorkItem::BinaryJoin {
+                        ri: *ri,
+                        spec: spec.clone(),
+                        slice,
+                    }));
+                }
+                continue;
+            }
             let first = shares(gr, r, p, 0, &vec![0; r.nvars])?;
             // a first step with few candidates followed by a large join runs on one
             // thread: then the bindings up to the next atom are worked out first, and the
@@ -2877,17 +2970,19 @@ pub(crate) fn run_from_with_dirty(
                     }
                 }
                 if let Some((items, held)) = best {
-                    work.extend(items);
+                    work.extend(items.into_iter().map(WorkItem::Eval));
                     split_held.absorb(held);
                     continue;
                 }
             }
-            work.extend(first.into_iter().map(|f| Item {
-                ri: *ri,
-                steps: p.as_slice(),
-                k: 0,
-                b: Vec::new(),
-                first: f,
+            work.extend(first.into_iter().map(|f| {
+                WorkItem::Eval(Item {
+                    ri: *ri,
+                    steps: p.as_slice(),
+                    k: 0,
+                    b: Vec::new(),
+                    first: f,
+                })
             }));
         }
         let produced = AtomicUsize::new(0);
@@ -2918,60 +3013,87 @@ pub(crate) fn run_from_with_dirty(
         let t_eval = std::time::Instant::now();
         let results: Vec<Done> = work
             .par_iter()
-            .map(|item| {
-                let ri = &item.ri;
+            .map(|work_item| {
+                let ri = work_item.ri();
                 // an item that starts after another failed or the run was cancelled
                 // does nothing
                 if abort.load(Ordering::Relaxed) || cancelled() {
-                    return (*ri, Vec::new(), Held::new(&limits.budget), None);
+                    return (ri, Vec::new(), Held::new(&limits.budget), None);
                 }
                 let t_item = timed.then(std::time::Instant::now);
-                let r = &rules[*ri];
-                let mut ev = Eval::new(
-                    gr,
-                    terms,
-                    r,
-                    item.steps,
-                    de,
-                    &abort,
-                    limits.cancel.as_deref(),
-                    max_out,
-                    Mode::New,
-                    &limits.budget,
-                );
-                ev.set_deadline(limits.deadline);
-                // Facts are immutable until the merge, so this is the same
-                // replay classification used for planning and work splitting.
-                // a replay for list cells fires every instance it finds, since a list
-                // cell it reads may be the instance's only new premise and the
-                // consumed-delta filter does not see list cells
-                if !first_naive(iteration)
-                    && implicit_fact_delta(gr, r, ds, de)
-                    && !list_delta(gr, r, ds, de, origin.lists)
-                {
-                    ev.delta_since = Some(ds);
-                }
-                if item.b.is_empty() {
-                    ev.run(item.k, &mut vec![0u64; r.nvars], item.first.clone());
-                }
-                for b in &item.b {
-                    if ev.err.is_some() || abort.load(Ordering::Relaxed) {
-                        break;
+                match work_item {
+                    WorkItem::BinaryJoin { spec, slice, .. } => {
+                        let (out, held, err) = spec.execute_slice(
+                            gr,
+                            terms,
+                            *slice,
+                            &abort,
+                            limits.cancel.as_deref(),
+                            limits.deadline,
+                            max_out,
+                            &limits.budget,
+                        );
+                        let total = produced.fetch_add(out.len(), Ordering::Relaxed) + out.len();
+                        if total > max_out || err.is_some() {
+                            abort.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(t) = t_item {
+                            item_time[ri]
+                                .fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
+                        }
+                        (ri, out, held, err)
                     }
-                    ev.run(item.k, &mut b.clone(), item.first.clone());
-                }
-                let total = produced.fetch_add(ev.out.len(), Ordering::Relaxed) + ev.out.len();
-                if total > max_out || ev.err.is_some() {
-                    abort.store(true, Ordering::Relaxed);
-                }
-                if let Some(t) = t_item {
-                    item_time[*ri].fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
-                    for (s, v) in item_stats[*ri].iter().zip(ev.stats) {
-                        s.fetch_add(v as usize, Ordering::Relaxed);
+                    WorkItem::Eval(item) => {
+                        let r = &rules[ri];
+                        let mut ev = Eval::new(
+                            gr,
+                            terms,
+                            r,
+                            item.steps,
+                            de,
+                            &abort,
+                            limits.cancel.as_deref(),
+                            max_out,
+                            Mode::New,
+                            &limits.budget,
+                        );
+                        ev.set_deadline(limits.deadline);
+                        // Facts are immutable until the merge, so this is the same
+                        // replay classification used for planning and work splitting.
+                        // a replay for list cells fires every instance it finds, since a list
+                        // cell it reads may be the instance's only new premise and the
+                        // consumed-delta filter does not see list cells
+                        if !first_naive(iteration)
+                            && implicit_fact_delta(gr, r, ds, de)
+                            && !list_delta(gr, r, ds, de, origin.lists)
+                        {
+                            ev.delta_since = Some(ds);
+                        }
+                        if item.b.is_empty() {
+                            ev.run(item.k, &mut vec![0u64; r.nvars], item.first.clone());
+                        }
+                        for b in &item.b {
+                            if ev.err.is_some() || abort.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            ev.run(item.k, &mut b.clone(), item.first.clone());
+                        }
+                        let total =
+                            produced.fetch_add(ev.out.len(), Ordering::Relaxed) + ev.out.len();
+                        if total > max_out || ev.err.is_some() {
+                            abort.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(t) = t_item {
+                            item_time[ri]
+                                .fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
+                            for (s, v) in item_stats[ri].iter().zip(ev.stats) {
+                                s.fetch_add(v as usize, Ordering::Relaxed);
+                            }
+                        }
+                        let (out, held) = ev.take_out();
+                        (ri, out, held, ev.err.take())
                     }
                 }
-                let (out, held) = ev.take_out();
-                (*ri, out, held, ev.err.take())
             })
             .collect();
         drop(split_held);
@@ -2995,7 +3117,7 @@ pub(crate) fn run_from_with_dirty(
                 .collect();
             by_rule.sort_unstable_by(|a, b| b.cmp(a));
             for (us, ri) in by_rule.into_iter().take(8) {
-                let items = work.iter().filter(|w| w.ri == ri).count();
+                let items = work.iter().filter(|w| w.ri() == ri).count();
                 let [rows, facts, known, delta] =
                     item_stats[ri].each_ref().map(|a| a.load(Ordering::Relaxed));
                 tracing::trace!(
@@ -3065,12 +3187,34 @@ pub(crate) fn run_from_with_dirty(
         let eval_ms = t_iter.elapsed().as_millis() as u64;
         let t_merge = std::time::Instant::now();
         let before = g.len();
-        let outs: Vec<Vec<Triple>> = results.drain(..).map(|(_, out)| out).collect();
+        let mut outs: Vec<Vec<Triple>> = results.drain(..).map(|(_, out)| out).collect();
+        let same_as_edges = if let Some((plan, guard)) = &same_as_state {
+            extract_same_as_edges(&mut outs, plan.same_as, guard)?
+        } else {
+            Vec::new()
+        };
         g.merge(outs, outs_held)
             .map_err(|e| match BudgetFailure::from_anyhow(&e) {
                 Some(m) => memory(m.with_context(overflow.clone()), iteration),
                 None => e,
             })?;
+        let mut same_as_refresh: Vec<usize> = Vec::new();
+        if let Some((plan, _)) = &mut same_as_state {
+            apply_same_as_edges(
+                g,
+                plan,
+                &same_as_edges,
+                terms,
+                limits,
+                iteration,
+                before,
+                &mut same_as_refresh,
+            )
+            .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+                Some(m) => memory(m.with_context(overflow.clone()), iteration),
+                None => e,
+            })?;
+        }
         if let Some(note) = boundary.as_mut() {
             note(g.len());
         }
@@ -3102,6 +3246,13 @@ pub(crate) fn run_from_with_dirty(
                 tier_bytes = g.heap_bytes(),
                 "closure operators"
             );
+        }
+        if !same_as_refresh.is_empty() {
+            for ri in same_as_refresh {
+                if !refresh.contains(&ri) {
+                    refresh.push(ri);
+                }
+            }
         }
         iteration += 1;
         let (index_cap, index_len, index_cap_max, index_cap_min) = g.index_shape();
@@ -3139,6 +3290,9 @@ pub(crate) fn run_from_with_dirty(
         de = g.len();
     }
     g.set_compaction_floor(u32::MAX);
+    if let Some(eq) = g.equiv_mut() {
+        eq.sort_all_classes();
+    }
     tracing::debug!(
         derived = g.len() - base_len,
         tier_bytes = g.heap_bytes(),
@@ -3150,6 +3304,219 @@ pub(crate) fn run_from_with_dirty(
         iterations: iteration,
         closure: closures.map(|c| c.stats()).unwrap_or_default(),
     })
+}
+
+/// Detect and initialize Union-Find `owl:sameAs` canonical compression for a full run.
+/// Returns `Ok(None)` if the rule set or initial data does not admit compression.
+fn setup_same_as_compression(
+    g: &mut Graph,
+    rules: &[CRule],
+    terms: &Terms,
+    limits: &Limits,
+) -> anyhow::Result<Option<(crate::equiv::SameAsPlan, crate::equiv::SameAsSchemaGuard)>> {
+    let Some(plan) = crate::equiv::SameAsPlan::detect(rules, terms, limits.magic.as_deref())?
+    else {
+        return Ok(None);
+    };
+    let guard = crate::equiv::SameAsSchemaGuard::new(plan.same_as, terms)?;
+    if let Some(base) = g.base()
+        && guard.base_has_custom(base)?
+    {
+        return Ok(None);
+    }
+    let mut equiv = crate::equiv::EquivTable::new(
+        plan.same_as,
+        plan.irreflexive,
+        plan.pinned.clone(),
+        &limits.budget,
+    )?;
+    // Absorb initial `owl:sameAs` edges from the base tier and any preloaded derived rows.
+    let mut abort_setup = false;
+    if let Some(base) = g.base_arc() {
+        let mut err: Option<anyhow::Error> = None;
+        base.for_each(None, Some(plan.same_as), None, |t| {
+            if t[0] == t[2] {
+                return true;
+            }
+            if crate::equiv::unsafe_merge_reason(t[0], t[2], plan.same_as, terms, plan.list_ids)
+                .is_some()
+            {
+                abort_setup = true;
+                return false;
+            }
+            match equiv.union(t[0], t[2]) {
+                Ok(crate::equiv::UnionOutcome::PinnedConflict) => {
+                    abort_setup = true;
+                    false
+                }
+                Ok(_) => true,
+                Err(e) => {
+                    err = Some(e.into());
+                    false
+                }
+            }
+        })?;
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+    if abort_setup {
+        return Ok(None);
+    }
+    if g.live() > 0 {
+        let initial_same: Vec<[u64; 2]> = g
+            .live_facts()
+            .filter(|t| t[1] == plan.same_as && t[0] != t[2])
+            .map(|t| [t[0], t[2]])
+            .collect();
+        for [x, y] in initial_same {
+            if crate::equiv::unsafe_merge_reason(x, y, plan.same_as, terms, plan.list_ids).is_some()
+            {
+                return Ok(None);
+            }
+            if matches!(
+                equiv.union(x, y)?,
+                crate::equiv::UnionOutcome::PinnedConflict
+            ) {
+                return Ok(None);
+            }
+        }
+    }
+    let demoted = equiv.non_rep_members();
+    g.set_equiv(Some(equiv));
+    if !demoted.is_empty() {
+        let (rewritten, held) =
+            g.recanonicalize_demoted(&demoted, plan.list_ids, limits.cancel.as_deref())?;
+        if !rewritten.is_empty() {
+            g.merge(vec![rewritten], held)?;
+        }
+    }
+    Ok(Some((plan, guard)))
+}
+
+/// Separate newly derived `owl:sameAs` merge edges from regular canonical triples in `outs`,
+/// and verify that no derived triple attaches a custom schema axiom to `owl:sameAs`.
+fn extract_same_as_edges(
+    outs: &mut [Vec<Triple>],
+    same_as: u64,
+    guard: &crate::equiv::SameAsSchemaGuard,
+) -> anyhow::Result<Vec<[u64; 2]>> {
+    let mut edges = Vec::new();
+    for out in outs {
+        let mut write = 0;
+        for read in 0..out.len() {
+            let t = out[read];
+            if t[1] == same_as {
+                if t[0] != t[2] {
+                    edges.push([t[0], t[2]]);
+                }
+                continue;
+            }
+            if (t[0] == same_as || t[2] == same_as) && guard.is_custom(&t) {
+                return Err(crate::equiv::RestartSameAs::new(
+                    "derived custom schema axiom on owl:sameAs",
+                )
+                .into());
+            }
+            out[write] = t;
+            write += 1;
+        }
+        out.truncate(write);
+    }
+    Ok(edges)
+}
+
+/// Absorb `same_as_edges` into `g`'s Union-Find table, re-canonicalize any newly demoted
+/// representatives, evaluate intercepted unary equivalence rules (`eq-class`/`eq-prop`),
+/// and queue `plural_sensitive` rules for refresh when new plural classes appear.
+#[allow(clippy::too_many_arguments)]
+fn apply_same_as_edges(
+    g: &mut Graph,
+    plan: &crate::equiv::SameAsPlan,
+    edges: &[[u64; 2]],
+    terms: &Terms,
+    limits: &Limits,
+    iteration: usize,
+    before: u32,
+    refresh: &mut Vec<usize>,
+) -> anyhow::Result<()> {
+    let mut newly_demoted: Vec<u64> = Vec::new();
+    let mut newly_plural: Vec<u64> = Vec::new();
+    if !edges.is_empty() {
+        let eq = g.equiv_mut().expect("same_as compression active");
+        for &[x, y] in edges {
+            if x == y {
+                continue;
+            }
+            if let Some(reason) =
+                crate::equiv::unsafe_merge_reason(x, y, plan.same_as, terms, plan.list_ids)
+            {
+                return Err(crate::equiv::RestartSameAs::new(reason).into());
+            }
+            match eq.union(x, y)? {
+                crate::equiv::UnionOutcome::Unchanged => {}
+                crate::equiv::UnionOutcome::PinnedConflict => {
+                    return Err(crate::equiv::RestartSameAs::new(
+                        "two distinct rule constants merged by owl:sameAs",
+                    )
+                    .into());
+                }
+                crate::equiv::UnionOutcome::Merged {
+                    demoted,
+                    kept,
+                    kept_was_singleton,
+                } => {
+                    newly_demoted.push(demoted);
+                    if kept_was_singleton {
+                        newly_plural.push(kept);
+                    }
+                }
+            }
+        }
+    }
+    if !newly_demoted.is_empty() {
+        let (rewritten, held) =
+            g.recanonicalize_demoted(&newly_demoted, plan.list_ids, limits.cancel.as_deref())?;
+        if !rewritten.is_empty() {
+            g.merge(vec![rewritten], held)?;
+        }
+    }
+    // Evaluate unary equivalence rules (eq-class, eq-prop) directly over plural class roots.
+    if !plan.unary_eq.is_empty() && g.equiv().is_some_and(|e| !e.is_empty()) {
+        let now = g.len();
+        let mut memo = Memo::default();
+        let mut derived: Vec<Triple> = Vec::new();
+        let mut derived_held = Held::new(&limits.budget);
+        let roots = g.equiv().expect("active").sorted_roots();
+        for u in &plan.unary_eq {
+            let need =
+                iteration == 0 || !newly_plural.is_empty() || g.count_p(u.guard_p, before, now) > 0;
+            if !need {
+                continue;
+            }
+            for &r in &roots {
+                if g.holds_before(&mut memo, &[r, u.guard_p, u.guard_o], now)
+                    && !g.holds_before(&mut memo, &[r, u.head_p, r], now)
+                {
+                    if derived.len() == derived.capacity() {
+                        let old = derived.capacity();
+                        let next = (old * 2).max(16);
+                        derived_held.try_grow(next * size_of::<Triple>())?;
+                        derived.reserve_exact(next - derived.len());
+                        derived_held.shrink(old * size_of::<Triple>());
+                    }
+                    derived.push([r, u.head_p, r]);
+                }
+            }
+        }
+        if !derived.is_empty() {
+            g.merge(vec![derived], derived_held)?;
+        }
+    }
+    if !newly_plural.is_empty() {
+        refresh.extend(plan.plural_sensitive.iter().copied());
+    }
+    Ok(())
 }
 // ============================================================== incremental ====
 

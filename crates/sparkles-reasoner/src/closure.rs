@@ -939,6 +939,16 @@ impl Closures {
         }
     }
 
+    /// Disable any closure operator whose rules are handled by `owl:sameAs` Union-Find
+    /// canonical compression.
+    pub(crate) fn disable_replaced(&mut self, replaced: &FxHashSet<usize>) {
+        for op in &mut self.ops {
+            if op.rules.iter().any(|r| replaced.contains(r)) {
+                op.off = true;
+            }
+        }
+    }
+
     /// What the operators did so far.
     pub(crate) fn stats(&self) -> Stats {
         self.stats
@@ -1200,17 +1210,37 @@ impl Closures {
     }
 
     /// [`Restart`] when the program reads lists and the run has derived list structure
-    /// (alive, non-explicit `rdf:first` or `rdf:rest` rows in the derived tier).
+    /// (alive, non-explicit `rdf:first` or `rdf:rest` rows in the derived tier whose
+    /// subject does not already have that predicate in the base tier, so `Graph::list`
+    /// could read the derived row and depend on derivation order).
     fn check_lists(&self, g: &Graph) -> anyhow::Result<()> {
         if let Some([first, rest]) = self.lists {
             let (lo, hi) = (g.offset(), g.len());
+            let base = g.base();
+            let mut memo = Memo::default();
             for p in [first, rest] {
-                if g.count_p(p, lo, hi) > 0
-                    && g.cands(None, Some(p), None, lo, hi)
-                        .iter()
-                        .any(|r| g.alive(r) && !g.flagged(r) && g.triple(r)[1] == p)
-                {
-                    return Err(Restart.into());
+                if g.count_p(p, lo, hi) > 0 {
+                    for r in g.cands(None, Some(p), None, lo, hi).iter() {
+                        if !g.alive(r) || g.flagged(r) {
+                            continue;
+                        }
+                        let t = g.triple(r);
+                        if t[1] != p {
+                            continue;
+                        }
+                        // If the base tier already holds `(t[0], p, _)` (for example an
+                        // `owl:sameAs` object replacement on an existing `owl:AllDifferent`
+                        // or `owl:oneOf` list cell), `Graph::first_object` always returns
+                        // the base triple regardless of derived order.
+                        if g.has_equiv()
+                            && p == first
+                            && let Some(b) = base
+                            && b.any(&mut memo, Some(t[0]), Some(p), None).unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        return Err(Restart.into());
+                    }
                 }
             }
         }
@@ -1317,6 +1347,9 @@ impl Op {
                 {
                     let mut err: Option<anyhow::Error> = None;
                     b.for_each(None, Some(gp), Some(go), |t| {
+                        if !g.base_triple_visible(&t) {
+                            return true;
+                        }
                         match push(&mut out, t[0], &mut held).and_then(|()| poll.tick(1)) {
                             Ok(()) => true,
                             Err(e) => {
@@ -1650,6 +1683,9 @@ impl Local {
         {
             let mut err: Option<anyhow::Error> = None;
             base.for_each(None, Some(q), None, |t| {
+                if !g.base_triple_visible(&t) {
+                    return true;
+                }
                 match b
                     .edge(t[0], t[2])
                     .map_err(anyhow::Error::from)
@@ -1976,7 +2012,7 @@ impl Local {
                 let have = self.out(x);
                 let mut h = 0;
                 for &z in &set {
-                    if irreflexive && z == x {
+                    if irreflexive && z == x && !sink.g.equiv_plural(self.ids[x as usize]) {
                         continue;
                     }
                     while h < have.len() && have[h] < z {

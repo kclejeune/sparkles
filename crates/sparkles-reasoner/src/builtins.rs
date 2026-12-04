@@ -385,7 +385,10 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
     let a = |i: usize| ev.val(bi.args[i], b);
     let pass = match bi.kind {
         Equal => same_value(t, a(0), a(1)),
-        NotEqual => !same_value(t, a(0), a(1)),
+        NotEqual => {
+            let (x, y) = (a(0), a(1));
+            !same_value(t, x, y) || (x == y && bi.args[0] != bi.args[1] && ev.g.equiv_plural(x))
+        }
         LessThan => compare(t, a(0), a(1)) == Some(Ordering::Less),
         GreaterThan => compare(t, a(0), a(1)) == Some(Ordering::Greater),
         Le => matches!(
@@ -611,6 +614,7 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
                 if ev.stopped() {
                     return;
                 }
+                let m = ev.g.equiv_rep(m);
                 if seen.insert(m) {
                     ev.bind_and_continue(bi.args[1], m, k, b);
                 }

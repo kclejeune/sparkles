@@ -27,6 +27,7 @@ pub mod contract;
 mod demand;
 pub mod diagnostics;
 mod engine;
+mod equiv;
 pub mod explain;
 pub mod extras;
 mod facts;
@@ -53,6 +54,7 @@ pub mod whynot;
 mod witness;
 
 pub use budget::MemoryExceeded as MemoryLimitExceeded;
+pub use equiv::{CompressedClosure, SameAsConflict};
 pub use extras::{Extras, UnknownVocabulary, Vocabulary};
 pub use inputs::{
     Fetched, GraphRef, Import, ImportMode, Inputs, LocationMapping, Resolved, fetch_imports,
@@ -247,6 +249,13 @@ pub struct ReasonOptions {
     /// ordinary rules, for differential tests and measurements.
     #[doc(hidden)]
     pub closure_operators: bool,
+    /// Compress `owl:sameAs` equivalence classes with Union-Find canonical rewriting
+    /// during semi-naive fixpoint evaluation, avoiding quadratic clique materialization
+    /// in the derived tier. `true` by default (active when [`closure_operators`](Self::closure_operators)
+    /// is also `true`). `false` evaluates `owl:sameAs` explicitly, for differential tests
+    /// and measurements.
+    #[doc(hidden)]
+    pub same_as_compression: bool,
     /// Order the bodies of rules with three or more atoms from sampled bindings where
     /// the sample makes an order at least twice as cheap as the greedy planner's
     /// (spec F23, roadmap item 939). `true` by default. `false` keeps the greedy
@@ -291,6 +300,7 @@ impl Default for ReasonOptions {
             threads: None,
             pool: None,
             closure_operators: true,
+            same_as_compression: true,
             sampled_planning: true,
             witnesses: None,
             inferred_change: false,
@@ -312,6 +322,7 @@ impl fmt::Debug for ReasonOptions {
             .field("threads", &self.threads)
             .field("pool", &self.pool.as_ref().map(|p| p.threads()))
             .field("closure_operators", &self.closure_operators)
+            .field("same_as_compression", &self.same_as_compression)
             .field("sampled_planning", &self.sampled_planning)
             .field("witnesses", &self.witnesses)
             .field("inspect", &self.inspect.as_ref().map(|_| "…"))
@@ -595,15 +606,30 @@ fn derive_here(
         magic: None,
         sampled_planning: opts.sampled_planning,
     };
+    let mut same_as_compression = opts.same_as_compression && limits.closures;
     progress(opts, 0.1, "reasoning");
     let out = loop {
-        match engine::run(&mut g, &compiled, &terms, &limits, None) {
+        let origin = engine::Origin {
+            same_as_compression: Some(same_as_compression),
+            ..engine::Origin::default()
+        };
+        match engine::run_from(&mut g, &compiled, &terms, &limits, None, None, origin) {
             Err(e) if limits.closures && e.is::<closure::Restart>() => {
                 // the run derived list structure that its rules read: it starts again
                 // with the rules evaluated as joins, so that their order of derivation
                 // decides what the list builtins see
                 tracing::debug!("{e}");
                 limits.closures = false;
+                same_as_compression = false;
+                drop(g);
+                g = graph::Graph::with_base_in(base.clone(), &budget)?;
+                if let Some(d) = &defaults {
+                    g.try_add_batch(d.0.iter().copied())?;
+                }
+            }
+            Err(e) if same_as_compression && e.is::<equiv::RestartSameAs>() => {
+                tracing::debug!("{e}");
+                same_as_compression = false;
                 drop(g);
                 g = graph::Graph::with_base_in(base.clone(), &budget)?;
                 if let Some(d) = &defaults {
@@ -945,9 +971,21 @@ fn default_geometry_changes(
 
 impl Derivation {
     /// The derived triples, without the facts of declared relations (item 839), which
-    /// are rows of the derived tier but no RDF.
+    /// are rows of the derived tier but no RDF. Note: when `owl:sameAs` compression is
+    /// active, use [`stream_derived`](Self::stream_derived) to iterate expanded triples.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn derived(&self) -> impl Iterator<Item = [u64; 3]> + '_ {
-        self.graph.facts().filter(|t| !ir::lower::is_key(t[1]))
+        self.graph.live_facts().filter(|t| !ir::lower::is_key(t[1]))
+    }
+
+    /// Stream every derived triple (expanding `owl:sameAs` equivalence classes on the fly
+    /// when Union-Find compression is active) with `O(1)` extra memory.
+    fn stream_derived(
+        &self,
+        cancel: Option<&AtomicBool>,
+        sink: impl FnMut([u64; 3]) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<u64> {
+        equiv::stream_derived_ids(&self.graph, cancel, sink)
     }
 
     /// Is this (possibly generalized) triple valid RDF?
@@ -955,24 +993,59 @@ impl Derivation {
         self.terms.valid(t)
     }
 
-    /// The derived facts.
+    /// Upper bound on the number of derived facts (expanded when compressed).
     fn closure_len(&self) -> usize {
-        self.graph.derived_len()
+        if self.graph.equiv().is_some_and(|e| !e.is_empty()) {
+            equiv::derived_count_upper_bound(&self.graph)
+        } else {
+            self.graph.derived_len()
+        }
     }
 
     /// The closure, for incremental runs: the derivation's graph as it is, the input
     /// graphs as its base tier and the derived facts in memory, with the default
-    /// geometries flagged explicit.
+    /// geometries flagged explicit. When `owl:sameAs` compression is active and non-empty,
+    /// the expanded derived facts are materialized into the explicit closure graph so
+    /// backward/forward incremental maintenance and witness tracking work unchanged.
     fn into_closure(self) -> anyhow::Result<incremental::Closure> {
         let Derivation {
-            graph,
+            mut graph,
             terms,
             budget,
             defaults,
             ..
         } = self;
-        if graph.base().is_none() {
+        let Some(base) = graph.base_arc() else {
             anyhow::bail!("a derivation without a base tier");
+        };
+        if graph.equiv().is_some_and(|e| !e.is_empty()) {
+            let mut expanded: Vec<[u64; 3]> = Vec::new();
+            let mut exp_held = Held::new(&budget);
+            equiv::stream_derived_ids(&graph, None, |t| {
+                if expanded.len() == expanded.capacity() {
+                    let old = expanded.capacity();
+                    let next = (old * 2).max(64);
+                    exp_held.try_grow(next * size_of::<[u64; 3]>())?;
+                    expanded.reserve_exact(next - expanded.len());
+                    exp_held.shrink(old * size_of::<[u64; 3]>());
+                }
+                expanded.push(t);
+                Ok(true)
+            })?;
+            let relations = graph.is_hidden(ir::lower::key(ir::RelId(0)));
+            drop(graph);
+            let mut explicit = graph::Graph::try_with_base_capacity(base, expanded.len(), &budget)?;
+            if relations {
+                explicit.set_relations();
+            }
+            if !expanded.is_empty() {
+                explicit.merge(vec![expanded], exp_held)?;
+            } else {
+                drop(exp_held);
+            }
+            graph = explicit;
+        } else {
+            graph.take_equiv();
         }
         let mut c = incremental::Closure::new(graph, terms)?;
         if let Some((d, _held)) = defaults {
@@ -1817,7 +1890,15 @@ fn materialize_admitted(
             w.generalized
         ))?;
     }
-    let generalized: FxHashSet<[u64; 3]> = d.derived().filter(|t| !d.valid(t)).collect();
+    let mut generalized: FxHashSet<[u64; 3]> = FxHashSet::default();
+    if w.generalized > 0 {
+        d.stream_derived(opts.cancel.as_deref(), |t| {
+            if !d.valid(&t) {
+                generalized.insert(t);
+            }
+            Ok(true)
+        })?;
+    }
     let (rules, iterations, budget) = (d.rules, d.iterations, d.budget.clone());
     let (mut base_scans, threads) = (d.base_scans, d.threads);
     let (closure, witnesses) = match wanted_witnesses(opts)? {
@@ -2588,7 +2669,12 @@ fn write_full(
 ) -> anyhow::Result<Written> {
     let mut w = Written::default();
     let fact = size_of::<[Id; 3]>();
-    let n = d.closure_len();
+    let compressed_non_empty = d.graph.equiv().is_some_and(|e| !e.is_empty());
+    let n = if compressed_non_empty {
+        0
+    } else {
+        d.closure_len()
+    };
     // the new graph's triples and their set
     let mut held = Held::try_new(
         &d.budget,
@@ -2619,12 +2705,37 @@ fn write_full(
 
     // map local ids to store ids and collect the new graph content
     let mut new_triples: Vec<[Id; 3]> = Vec::with_capacity(n);
-    for t in d.derived() {
+    let mut streamed = 0usize;
+    d.stream_derived(opts.cancel.as_deref(), |t| {
+        streamed += 1;
+        if streamed > opts.max_inferred {
+            return Err(InferredLimitExceeded {
+                limit: opts.max_inferred,
+                context: " (expanding owl:sameAs equivalence classes)".into(),
+            }
+            .into());
+        }
         if !d.valid(&t) {
             w.generalized += 1;
-            continue;
+            return Ok(true);
+        }
+        if compressed_non_empty && new_triples.len() == new_triples.capacity() {
+            let old_cap = new_triples.capacity();
+            let next = (old_cap * 2).max(64);
+            held.try_grow(next * fact)
+                .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+            new_triples.reserve_exact(next - new_triples.len());
+            held.shrink(old_cap * fact);
         }
         new_triples.push(store_ids(txn, &d.terms, &mut w.stored, &t)?);
+        Ok(true)
+    })?;
+    if compressed_non_empty {
+        held.try_grow(budget::table_bytes(
+            budget::table_capacity(new_triples.len()),
+            fact,
+        ))
+        .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
     }
 
     let new_set: FxHashSet<[Id; 3]> = new_triples.iter().copied().collect();
@@ -3440,23 +3551,32 @@ pub(crate) fn infer_with_exec(
     let d = derive(exec, snap, profile, extras, &ids, opts)?;
     let mut out = Vec::new();
     let mut out_held = Held::new(&d.budget);
-    for t in d.derived() {
+    let mut streamed = 0usize;
+    d.stream_derived(opts.cancel.as_deref(), |t| {
+        streamed += 1;
+        if streamed > opts.max_inferred {
+            return Err(InferredLimitExceeded {
+                limit: opts.max_inferred,
+                context: " (expanding owl:sameAs equivalence classes)".into(),
+            }
+            .into());
+        }
         if !d.valid(&t) {
-            continue;
+            return Ok(true);
         }
         let (Some(s), mut s_held) = d.terms.term_admitted(t[0], &d.budget)? else {
-            continue;
+            return Ok(true);
         };
         let (Some(Term::NamedNode(p)), mut p_held) = d.terms.term_admitted(t[1], &d.budget)? else {
-            continue;
+            return Ok(true);
         };
         let (Some(o), mut o_held) = d.terms.term_admitted(t[2], &d.budget)? else {
-            continue;
+            return Ok(true);
         };
         let s = match s {
             Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
             Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
-            Term::Literal(_) | Term::Triple(_) => continue,
+            Term::Literal(_) | Term::Triple(_) => return Ok(true),
         };
         let triple = Triple::new(s, p, o);
         if out.len() == out.capacity() {
@@ -3478,7 +3598,8 @@ pub(crate) fn infer_with_exec(
             out_held.shrink(merged - target);
         }
         out.push(triple);
-    }
+        Ok(true)
+    })?;
     d.budget.check_peak()?;
     let report = ReasonReport {
         profile: profile.name().to_string(),
@@ -3535,23 +3656,32 @@ pub(crate) fn infer_set_with_exec(
     let d = derive_with_budget(exec, snap, profile, extras, &ids, opts, budget.clone())?;
     let mut out = std::collections::HashSet::new();
     let mut set_held = Held::new(budget);
-    for t in d.derived() {
+    let mut streamed = 0usize;
+    d.stream_derived(opts.cancel.as_deref(), |t| {
+        streamed += 1;
+        if streamed > opts.max_inferred {
+            return Err(InferredLimitExceeded {
+                limit: opts.max_inferred,
+                context: " (expanding owl:sameAs equivalence classes)".into(),
+            }
+            .into());
+        }
         if !d.valid(&t) {
-            continue;
+            return Ok(true);
         }
         let (Some(s), mut s_held) = d.terms.term_admitted(t[0], budget)? else {
-            continue;
+            return Ok(true);
         };
         let (Some(Term::NamedNode(p)), mut p_held) = d.terms.term_admitted(t[1], budget)? else {
-            continue;
+            return Ok(true);
         };
         let (Some(o), mut o_held) = d.terms.term_admitted(t[2], budget)? else {
-            continue;
+            return Ok(true);
         };
         let s = match s {
             Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
             Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
-            Term::Literal(_) | Term::Triple(_) => continue,
+            Term::Literal(_) | Term::Triple(_) => return Ok(true),
         };
         let triple = Triple::new(s, p, o);
         if !out.contains(&triple) {
@@ -3574,7 +3704,8 @@ pub(crate) fn infer_set_with_exec(
             }
             out.insert(triple);
         }
-    }
+        Ok(true)
+    })?;
     budget.check_peak()?;
     let Derivation {
         rules,
@@ -3627,6 +3758,64 @@ pub fn bench_plan_probe(on: bool) {
     engine::planprobe::set(on);
 }
 
+/// Run the rules over a snapshot's input graphs with Union-Find `owl:sameAs` canonical
+/// equivalence compression and return a [`CompressedClosure`] without materializing
+/// quadratic `owl:sameAs` cliques into memory.
+pub fn infer_compressed(
+    snap: Arc<Snapshot>,
+    profile: &Profile,
+    opts: &ReasonOptions,
+) -> anyhow::Result<CompressedClosure> {
+    infer_compressed_with(snap, profile, &Extras::default(), opts)
+}
+
+/// [`infer_compressed`] with the vocabularies and switches of `extras`.
+pub fn infer_compressed_with(
+    snap: Arc<Snapshot>,
+    profile: &Profile,
+    extras: &Extras,
+    opts: &ReasonOptions,
+) -> anyhow::Result<CompressedClosure> {
+    admitted(opts, |exec| {
+        let t0 = Instant::now();
+        refuse_query_only(profile)?;
+        if let Profile::ShaclAf(_) = profile {
+            anyhow::bail!(
+                "the shacl-af profile runs only in a materialization, whose write transaction \
+                 holds the terms its rules compute"
+            );
+        }
+        opts.inputs.validate()?;
+        let resolved = inputs::resolve(&snap, &opts.inputs);
+        let ids = resolved.ids(&snap);
+        let d = derive(exec, snap, profile, extras, &ids, opts)?;
+        let same_as_id = d.terms.id_for(&Term::NamedNode(NamedNode::new_unchecked(
+            equiv::OWL_SAME_AS,
+        )))?;
+        let report = ReasonReport {
+            profile: profile.name().to_string(),
+            rules: d.rules,
+            iterations: d.iterations,
+            inferred: d.graph.live() as u64,
+            millis: t0.elapsed().as_millis() as u64,
+            warnings: d.warnings.into_legacy_report(),
+            receipt: None,
+            inputs: Some(resolved),
+            peak_bytes: d.budget.peak() as u64,
+            base_scans: d.base_scans,
+            threads: d.threads,
+            ..Default::default()
+        };
+        Ok(CompressedClosure {
+            graph: d.graph,
+            terms: d.terms,
+            report,
+            same_as_id,
+            _budget: d.budget,
+        })
+    })
+}
+
 /// Run the rules over a snapshot's input graphs and return the number of derived facts
 /// (generalized ones included), the iterations, a digest of the derived facts that does
 /// not depend on their order or ids, and one that depends on their order but not their
@@ -3646,8 +3835,9 @@ pub fn bench_derive(
         derive(exec, snap, profile, &Extras::default(), &ids, opts)
     })?;
     derived();
-    let (mut set, mut seq) = (0u64, maintain::FNV_START);
-    for t in d.derived() {
+    let (mut count, mut set, mut seq) = (0usize, 0u64, maintain::FNV_START);
+    d.stream_derived(opts.cancel.as_deref(), |t| {
+        count += 1;
         let mut h = maintain::FNV_START;
         for x in &t {
             let s = d.terms.term(*x).map_or(String::new(), |t| t.to_string());
@@ -3656,8 +3846,9 @@ pub fn bench_derive(
         }
         set = set.wrapping_add(h.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         seq = maintain::fnv(&h.to_le_bytes(), seq);
-    }
-    Ok((d.closure_len(), d.iterations, set, seq))
+        Ok(true)
+    })?;
+    Ok((count, d.iterations, set, seq))
 }
 
 #[cfg(test)]
