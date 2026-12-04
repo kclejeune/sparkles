@@ -2602,7 +2602,7 @@ fn abandoned_partial_init_recovers_on_retry_while_preserving_sentinels_and_live_
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            opts.share_mode(0);
+            opts.share_mode(0x4); // FILE_SHARE_DELETE
         }
         opts.open(live_locked.path().join(".entity.init.lock"))
             .unwrap()

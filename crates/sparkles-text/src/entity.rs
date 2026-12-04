@@ -1591,9 +1591,10 @@ mod index_impl {
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_SHARE_DELETE: u32 = 0x4;
             // Open with `FILE_SHARE_DELETE` only (no read/write sharing): any live creator
-            // (which holds `share_mode(0)`) or competing recoverer rejects this open with
-            // ERROR_SHARING_VIOLATION, while `remove_file(&lock_path)` below can mark this
-            // exact open file object delete-on-close BEFORE `lock_file` is dropped.
+            // or competing recoverer (both holding `FILE_SHARE_DELETE` without read/write
+            // sharing) rejects this open with ERROR_SHARING_VIOLATION, while
+            // `remove_file(&lock_path)` below can mark this exact open file object
+            // delete-on-close BEFORE `lock_file` is dropped.
             match OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1814,24 +1815,21 @@ mod index_impl {
             self.files.push(path);
         }
 
-        /// Disarms rollback after `entity.meta` has been published, then removes
-        /// `.entity.init.lock` and releases the init lock handle.
+        #[cfg(windows)]
+        fn init_lock_mut(&mut self) -> Option<&mut std::fs::File> {
+            self.init_lock_file.as_mut()
+        }
+
+        /// Disarms rollback after `entity.meta` has been published, then unlinks
+        /// `.entity.init.lock` BEFORE releasing the exclusive init lock handle.
         fn finish_and_remove_lock(mut self) {
             self.active = false;
             let lock_path = self.dir.join(INIT_LOCK_FILE_NAME);
-            #[cfg(windows)]
-            {
-                // On Windows the live creator opened `.entity.init.lock` with
-                // `share_mode(0)`; close our handle before unlinking it (at this point
-                // `entity.meta` is already published so recovery will never touch it).
-                drop(self.init_lock_file.take());
-                let _ = std::fs::remove_file(&lock_path);
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = std::fs::remove_file(&lock_path);
-                drop(self.init_lock_file.take());
-            }
+            // Unlink while our exclusive handle is still open (Unix unlink / Windows
+            // `FILE_SHARE_DELETE` delete-on-close) so deletion targets this exact file
+            // object and never races with a replacement creator.
+            let _ = std::fs::remove_file(&lock_path);
+            drop(self.init_lock_file.take());
         }
     }
 
@@ -1846,23 +1844,13 @@ mod index_impl {
                     let _ = std::fs::remove_file(path);
                 }
             }
-            let remove_lock = self.files.iter().any(|p| p == &lock_path);
-            #[cfg(windows)]
-            {
-                drop(self.init_lock_file.take());
-                if remove_lock {
-                    // Any replacement live creator opens its lock with `share_mode(0)`,
-                    // so `remove_file` here cannot mark a live replacement for deletion.
-                    let _ = std::fs::remove_file(&lock_path);
-                }
+            if self.files.iter().any(|p| p == &lock_path) {
+                // Always unlink BEFORE dropping `init_lock_file` (never close-then-delete)
+                // so on both Unix and Windows (`FILE_SHARE_DELETE`) deletion targets this
+                // exact open file object and cannot delete a replacement marker.
+                let _ = std::fs::remove_file(&lock_path);
             }
-            #[cfg(not(windows))]
-            {
-                if remove_lock {
-                    let _ = std::fs::remove_file(&lock_path);
-                }
-                drop(self.init_lock_file.take());
-            }
+            drop(self.init_lock_file.take());
             if self.remove_dir_on_rollback {
                 let _ = std::fs::remove_dir(&self.dir);
             }
@@ -2280,10 +2268,12 @@ mod index_impl {
         ///
         /// Stages the initial Tantivy metadata and `.entity.meta.staged` inside an isolated
         /// sibling directory, then moves them into `dir` (which must not exist or must be
-        /// empty): ordinary targets use an atomic directory rename, while a `dir` resolving
-        /// to the current working directory hard-links the staged files one by one so the
-        /// working directory inode is preserved. After opening the published index and
-        /// acquiring exclusive writer ownership, the final `entity.meta` rename makes the
+        /// empty): on Unix, ordinary targets use an atomic directory rename while a `dir`
+        /// resolving to the current working directory hard-links the staged files one by one
+        /// to preserve the working directory inode; on Windows, `.entity.init.lock` is
+        /// created directly in `dir` and the staged files are hard-linked into place without
+        /// renaming a directory containing an open handle. After opening the published index
+        /// and acquiring exclusive writer ownership, the final `entity.meta` rename makes the
         /// index visible to Sparkles readers. Never deletes unrelated entries inside `dir`.
         /// An abrupt exit between publication and that final `entity.meta` rename may leave
         /// init-owned files including `.entity.init.lock`, which a subsequent `create`
@@ -2317,41 +2307,34 @@ mod index_impl {
             // Build the initial Tantivy metadata, format-3 commit, and full synced
             // `.entity.meta.staged` payload inside an owned sibling staging directory.
             // Any I/O error (including EFBIG/ENOSPC writing `entity.meta`) fails here
-            // before touching `resolved_dir`. An OS-locked `.entity.init.lock` travels
-            // with the staged directory into `resolved_dir` so:
-            //   - a competing `open()` fails closed on missing `entity.meta` until we hold
-            //     the exclusive Tantivy writer lock and rename `.entity.meta.staged`,
-            //   - a competing `create()` sees the live lock and never interferes, and
-            //   - if a process crashes (SIGKILL) in the post-publish window, the OS releases
-            //     the lock so the next `create()` can safely recover and retry.
+            // before touching `resolved_dir`.
+            #[cfg_attr(windows, allow(unused_mut))]
             let mut stage = StageDirGuard::create_sibling(&resolved_dir)?;
-            #[cfg(windows)]
-            let mut init_lock_file = {
-                use std::os::windows::fs::OpenOptionsExt;
-                // Disallow read/write/delete sharing so no stale retry can open or mark
-                // a live creator's `.entity.init.lock` for deletion.
-                OpenOptions::new()
+
+            // On non-Windows platforms, create and OS-lock `.entity.init.lock` inside
+            // `stage` so it travels atomically with `rename(stage, resolved_dir)` (or via
+            // `hard_link` for `is_cwd`). On Windows, NTFS forbids renaming a directory
+            // that contains an open descendant handle, so `.entity.init.lock` is created
+            // directly in `resolved_dir` after staging completes below.
+            #[cfg(not(windows))]
+            let init_lock_file = {
+                let mut f = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create_new(true)
-                    .share_mode(0)
-                    .open(stage.path().join(INIT_LOCK_FILE_NAME))?
+                    .open(stage.path().join(INIT_LOCK_FILE_NAME))?;
+                f.try_lock().map_err(|e| {
+                    EntityError::Index(format!("failed to lock staging init file: {e}"))
+                })?;
+                let lock_nonce = format!(
+                    "{}:{}",
+                    std::process::id(),
+                    TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+                );
+                f.write_all(lock_nonce.as_bytes())?;
+                f
             };
-            #[cfg(not(windows))]
-            let mut init_lock_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(stage.path().join(INIT_LOCK_FILE_NAME))?;
-            init_lock_file.try_lock().map_err(|e| {
-                EntityError::Index(format!("failed to lock staging init file: {e}"))
-            })?;
-            let lock_nonce = format!(
-                "{}:{}",
-                std::process::id(),
-                TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
-            );
-            init_lock_file.write_all(lock_nonce.as_bytes())?;
+
             {
                 let (schema, _) = build_v3_schema(&config);
                 let stage_index =
@@ -2367,30 +2350,70 @@ mod index_impl {
                 write_staged_meta(stage.path(), ENTITY_FORMAT_VERSION, &config, &dictionaries)?;
             }
 
-            // Declared BEFORE `index`/`writer`/`reader` and owning `init_lock_file` so on
-            // any post-publish error the Tantivy handles drop first, rollback unlinks our
-            // init-owned files safely, and the OS lock releases cleanly.
-            let mut rollback = PublishedRollbackGuard::new(
-                resolved_dir.clone(),
-                !is_cwd && !target.existed_as_empty_dir,
-                init_lock_file,
-            );
+            // Publish staged files into `resolved_dir` and arm `rollback` (which owns
+            // `init_lock_file` and is declared BEFORE `index`/`writer`/`reader` so on any
+            // post-publish error the Tantivy handles drop first, rollback unlinks all
+            // init-owned files including `.entity.init.lock` BEFORE dropping the lock
+            // handle, and finally removes an empty newly-created target directory).
+            #[cfg(windows)]
+            let rollback = {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_SHARE_DELETE: u32 = 0x4;
 
-            if is_cwd {
-                // Replacing the current working directory via `rename` would unlink the
-                // cwd inode so subsequent relative `.` lookups fail. Preserve the cwd
-                // inode by atomically claiming `.entity.init.lock` and `meta.json` with
-                // `hard_link` (no-clobber) and linking the remaining staged metadata files.
-                let dst_lock = resolved_dir.join(INIT_LOCK_FILE_NAME);
-                std::fs::hard_link(stage.path().join(INIT_LOCK_FILE_NAME), &dst_lock).map_err(
-                    |e| {
+                if !target.existed_as_empty_dir {
+                    std::fs::create_dir(&resolved_dir).map_err(|e| {
                         EntityError::Index(format!(
-                            "failed to publish entity index at {} (concurrent creation or existing index): {e}",
+                            "failed to create target directory {} (concurrent creation or existing target): {e}",
                             resolved_dir.display()
                         ))
-                    },
-                )?;
-                rollback.track_file(dst_lock);
+                    })?;
+                }
+                let lock_path = resolved_dir.join(INIT_LOCK_FILE_NAME);
+                let init_lock_file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(FILE_SHARE_DELETE)
+                    .open(&lock_path)
+                    .map_err(|e| {
+                        if !target.existed_as_empty_dir {
+                            let _ = std::fs::remove_dir(&resolved_dir);
+                        }
+                        EntityError::Index(format!(
+                            "failed to claim entity index at {} (concurrent creation or existing lock): {e}",
+                            resolved_dir.display()
+                        ))
+                    })?;
+
+                let mut rb = PublishedRollbackGuard::new(
+                    resolved_dir.clone(),
+                    !is_cwd && !target.existed_as_empty_dir,
+                    init_lock_file,
+                );
+                rb.track_file(lock_path);
+                if let Some(lock_f) = rb.init_lock_mut() {
+                    lock_f.try_lock().map_err(|e| {
+                        EntityError::Index(format!("failed to lock destination init file: {e}"))
+                    })?;
+                    let lock_nonce = format!(
+                        "{}:{}",
+                        std::process::id(),
+                        TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+                    );
+                    lock_f.write_all(lock_nonce.as_bytes())?;
+                }
+
+                // Verify no unrelated files appeared in a pre-existing target directory
+                // before linking staged files into `resolved_dir`.
+                for entry in std::fs::read_dir(&resolved_dir)? {
+                    let entry = entry?;
+                    if entry.file_name().to_str() != Some(INIT_LOCK_FILE_NAME) {
+                        return Err(EntityError::Index(format!(
+                            "target directory {} is not empty",
+                            resolved_dir.display()
+                        )));
+                    }
+                }
 
                 let dst_meta = resolved_dir.join("meta.json");
                 std::fs::hard_link(stage.path().join("meta.json"), &dst_meta).map_err(|e| {
@@ -2399,16 +2422,13 @@ mod index_impl {
                         resolved_dir.display()
                     ))
                 })?;
-                rollback.track_file(dst_meta);
+                rb.track_file(dst_meta);
 
                 for entry in std::fs::read_dir(stage.path())? {
                     let entry = entry?;
                     let name = entry.file_name();
                     let name_str = name.to_string_lossy();
-                    if name_str == "meta.json"
-                        || name_str == INIT_LOCK_FILE_NAME
-                        || name_str.ends_with(".lock")
-                    {
+                    if name_str == "meta.json" || name_str.ends_with(".lock") {
                         continue;
                     }
                     if entry.file_type()?.is_file() {
@@ -2420,25 +2440,86 @@ mod index_impl {
                                 resolved_dir.display()
                             ))
                         })?;
-                        rollback.track_file(dst);
+                        rb.track_file(dst);
                     }
                 }
-                rollback.track_file(resolved_dir.join(".tantivy-meta.lock"));
-                rollback.track_file(resolved_dir.join(".tantivy-writer.lock"));
-            } else {
-                // Atomically publish `stage` into `resolved_dir`. On POSIX this fails with
-                // ENOTEMPTY / EEXIST if a concurrent creator or unrelated file populated
-                // `resolved_dir` in the meantime, leaving it untouched while `stage`
-                // cleans up only itself.
-                if let Err(e) = std::fs::rename(stage.path(), &resolved_dir) {
-                    return Err(EntityError::Index(format!(
-                        "failed to publish entity index at {} (concurrent creation or non-empty target): {e}",
-                        resolved_dir.display()
-                    )));
+                rb.track_file(resolved_dir.join(".tantivy-meta.lock"));
+                rb.track_file(resolved_dir.join(".tantivy-writer.lock"));
+                rb
+            };
+
+            #[cfg(not(windows))]
+            let rollback = {
+                let mut rb = PublishedRollbackGuard::new(
+                    resolved_dir.clone(),
+                    !is_cwd && !target.existed_as_empty_dir,
+                    init_lock_file,
+                );
+                if is_cwd {
+                    // Replacing the current working directory via `rename` would unlink the
+                    // cwd inode so subsequent relative `.` lookups fail. Preserve the cwd
+                    // inode by claiming `.entity.init.lock` and `meta.json` with no-clobber
+                    // `hard_link` and linking the remaining staged metadata files.
+                    let dst_lock = resolved_dir.join(INIT_LOCK_FILE_NAME);
+                    std::fs::hard_link(stage.path().join(INIT_LOCK_FILE_NAME), &dst_lock).map_err(
+                        |e| {
+                            EntityError::Index(format!(
+                                "failed to publish entity index at {} (concurrent creation or existing index): {e}",
+                                resolved_dir.display()
+                            ))
+                        },
+                    )?;
+                    rb.track_file(dst_lock);
+
+                    let dst_meta = resolved_dir.join("meta.json");
+                    std::fs::hard_link(stage.path().join("meta.json"), &dst_meta).map_err(|e| {
+                        EntityError::Index(format!(
+                            "failed to publish entity index at {} (concurrent creation or existing index): {e}",
+                            resolved_dir.display()
+                        ))
+                    })?;
+                    rb.track_file(dst_meta);
+
+                    for entry in std::fs::read_dir(stage.path())? {
+                        let entry = entry?;
+                        let name = entry.file_name();
+                        let name_str = name.to_string_lossy();
+                        if name_str == "meta.json"
+                            || name_str == INIT_LOCK_FILE_NAME
+                            || name_str.ends_with(".lock")
+                        {
+                            continue;
+                        }
+                        if entry.file_type()?.is_file() {
+                            let dst = resolved_dir.join(&name);
+                            std::fs::hard_link(entry.path(), &dst).map_err(|e| {
+                                EntityError::Index(format!(
+                                    "failed to publish {} into {}: {e}",
+                                    name_str,
+                                    resolved_dir.display()
+                                ))
+                            })?;
+                            rb.track_file(dst);
+                        }
+                    }
+                    rb.track_file(resolved_dir.join(".tantivy-meta.lock"));
+                    rb.track_file(resolved_dir.join(".tantivy-writer.lock"));
+                } else {
+                    // Atomically publish `stage` into `resolved_dir`. On POSIX this fails with
+                    // ENOTEMPTY / EEXIST if a concurrent creator or unrelated file populated
+                    // `resolved_dir` in the meantime, leaving it untouched while `stage`
+                    // cleans up only itself.
+                    if let Err(e) = std::fs::rename(stage.path(), &resolved_dir) {
+                        return Err(EntityError::Index(format!(
+                            "failed to publish entity index at {} (concurrent creation or non-empty target): {e}",
+                            resolved_dir.display()
+                        )));
+                    }
+                    stage.disarm();
+                    rb.arm_owned_files();
                 }
-                stage.disarm();
-                rollback.arm_owned_files();
-            }
+                rb
+            };
 
             // Open the published Tantivy index using the already-validated tokenizer
             // instances and acquire exclusive writer + reader ownership BEFORE publishing
@@ -4293,15 +4374,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// R7 P2/P3 (Windows): Verifies recovery of a nonempty abandoned `.entity.init.lock`,
-    /// exclusion against a live `share_mode(0)` creator lock, and protection of a live
-    /// `share_mode(0)` replacement marker against stale deletion attempts.
+    /// R8 P2/P3 (Windows): Verifies missing and existing empty destinations (including
+    /// post-publish rollback without close-then-delete), nonempty abandoned marker recovery,
+    /// live `FILE_SHARE_DELETE` lock exclusion, and recovery after a replacement creator
+    /// abandons its marker.
     #[cfg(all(feature = "text", windows))]
     #[test]
     fn windows_recovery_handles_nonempty_marker_live_lock_and_replacement() {
         use std::io::Write;
         use std::os::windows::fs::OpenOptionsExt;
 
+        const FILE_SHARE_DELETE: u32 = 0x4;
         let pid = std::process::id();
         let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
         let budget = EntityMemoryBudget {
@@ -4309,15 +4392,66 @@ mod tests {
             ..EntityMemoryBudget::default()
         };
 
-        // 1. Nonempty abandoned marker is cleanly recovered (unlinked before handle close)
-        let abandoned = std::env::temp_dir().join(format!("sparkles-text-win-abandoned-{pid}"));
-        let _ = std::fs::remove_dir_all(&abandoned);
-        std::fs::create_dir_all(&abandoned).unwrap();
+        // 1. Missing and existing empty destinations: post-publish rollback unlinks
+        //    `.entity.init.lock` before closing its handle and leaves target retryable,
+        //    and successful creation removes `.entity.init.lock`.
+        let base = std::env::temp_dir().join(format!("sparkles-text-win-create-{pid}"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let missing = base.join("missing");
+        index_impl::TEST_FAIL_AFTER_PUBLISH.with(|f| f.set(true));
+        assert!(EntityIndex::create_with_budget(&missing, cfg.clone(), budget).is_err());
+        assert!(!missing.exists());
+        {
+            let mut idx = EntityIndex::create_with_budget(&missing, cfg.clone(), budget).unwrap();
+            assert!(!missing.join(".entity.init.lock").exists());
+            idx.upsert_entity(
+                EntityDocument::new(EntityId::new("ex:win-missing")).with_field("title", "ok"),
+            )
+            .unwrap();
+            idx.commit().unwrap();
+        }
+        assert_eq!(
+            EntityIndex::open_read_only(&missing)
+                .unwrap()
+                .num_entities()
+                .unwrap(),
+            1
+        );
+
+        let existing = base.join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        index_impl::TEST_FAIL_AFTER_PUBLISH.with(|f| f.set(true));
+        assert!(EntityIndex::create_with_budget(&existing, cfg.clone(), budget).is_err());
+        assert!(existing.is_dir());
+        assert!(std::fs::read_dir(&existing).unwrap().next().is_none());
+        {
+            let mut idx = EntityIndex::create_with_budget(&existing, cfg.clone(), budget).unwrap();
+            assert!(!existing.join(".entity.init.lock").exists());
+            idx.upsert_entity(
+                EntityDocument::new(EntityId::new("ex:win-existing")).with_field("title", "ok"),
+            )
+            .unwrap();
+            idx.commit().unwrap();
+        }
+        assert_eq!(
+            EntityIndex::open_read_only(&existing)
+                .unwrap()
+                .num_entities()
+                .unwrap(),
+            1
+        );
+
+        // 2. Nonempty abandoned marker is cleanly recovered (unlinked before handle close)
+        let abandoned = base.join("abandoned");
+        std::fs::create_dir(&abandoned).unwrap();
         std::fs::write(abandoned.join("meta.json"), b"abandoned-meta").unwrap();
         std::fs::write(abandoned.join(".entity.meta.staged"), b"abandoned-staged").unwrap();
         std::fs::write(abandoned.join(".entity.init.lock"), b"abandoned-nonce-123").unwrap();
         {
             let mut idx = EntityIndex::create_with_budget(&abandoned, cfg.clone(), budget).unwrap();
+            assert!(!abandoned.join(".entity.init.lock").exists());
             idx.upsert_entity(
                 EntityDocument::new(EntityId::new("ex:win")).with_field("title", "recovered"),
             )
@@ -4331,19 +4465,18 @@ mod tests {
                 .unwrap(),
             1
         );
-        let _ = std::fs::remove_dir_all(&abandoned);
 
-        // 2. Live `share_mode(0)` creator marker blocks concurrent recovery AND cannot be
-        //    marked for deletion by a stale `remove_file` call.
-        let live = std::env::temp_dir().join(format!("sparkles-text-win-live-{pid}"));
-        let _ = std::fs::remove_dir_all(&live);
-        std::fs::create_dir_all(&live).unwrap();
+        // 3. Live creator holding `FILE_SHARE_DELETE` lock blocks concurrent recovery
+        //    without deleting its files; once it drops without publishing `entity.meta`
+        //    (simulated crash), the abandoned replacement marker remains recoverable.
+        let live = base.join("live");
+        std::fs::create_dir(&live).unwrap();
         let lock_path = live.join(".entity.init.lock");
         let mut live_lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .share_mode(0)
+            .share_mode(FILE_SHARE_DELETE)
             .open(&lock_path)
             .unwrap();
         live_lock.try_lock().unwrap();
@@ -4351,11 +4484,7 @@ mod tests {
         std::fs::write(live.join("meta.json"), b"live-b-meta").unwrap();
         std::fs::write(live.join(".entity.meta.staged"), b"live-b-staged").unwrap();
 
-        assert!(EntityIndex::create_with_budget(&live, cfg, budget).is_err());
-        assert!(
-            std::fs::remove_file(&lock_path).is_err(),
-            "stale remove_file must not mark a live share_mode(0) lock for deletion"
-        );
+        assert!(EntityIndex::create_with_budget(&live, cfg.clone(), budget).is_err());
         assert_eq!(
             std::fs::read(live.join("meta.json")).unwrap(),
             b"live-b-meta"
@@ -4364,8 +4493,28 @@ mod tests {
             std::fs::read(live.join(".entity.meta.staged")).unwrap(),
             b"live-b-staged"
         );
+        assert!(lock_path.exists());
+
+        // Simulate abrupt exit of replacement creator: lock closes while marker remains
+        // on disk, and a subsequent create recovers it cleanly.
         drop(live_lock);
         assert!(lock_path.exists());
-        let _ = std::fs::remove_dir_all(&live);
+        {
+            let mut idx = EntityIndex::create_with_budget(&live, cfg, budget).unwrap();
+            assert!(!lock_path.exists());
+            idx.upsert_entity(
+                EntityDocument::new(EntityId::new("ex:win-after-crash")).with_field("title", "ok"),
+            )
+            .unwrap();
+            idx.commit().unwrap();
+        }
+        assert_eq!(
+            EntityIndex::open_read_only(&live)
+                .unwrap()
+                .num_entities()
+                .unwrap(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
