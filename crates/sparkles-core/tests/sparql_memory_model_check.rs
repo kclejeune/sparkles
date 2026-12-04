@@ -16,15 +16,15 @@
 //!    -> `ReleaseSourceAfterSpill` -> `SpillReload` -> `FinishSpill` plus mid-write
 //!    `AbortSpillFault`), cancellation, panic/unwind, and explicit `Teardown`.
 //! 2. **Concrete Ledger, Pool & Spill Replay**: replays BFS-harvested witness traces
-//!    (including live cursor transition, pinned-then-idle prefetch reclaim, sibling-grant
-//!    pool-only refusal with local headroom, multi-step spill handoff with exact file
-//!    bytes and rounded server extents, cancellation, panic unwind, and teardown) directly
-//!    against real `Ctx`, `Charge`, `QueryPool`, `PoolGrant`, and `Spill` implementations.
+//!    against real `Ctx`, `Charge`, `QueryPool`, `PoolGrant` (with sibling grant), and
+//!    `Spill`, comparing exact modeled vs concrete `live_bytes`, `mem_peak`, `grant.used()`,
+//!    `grant.granted()`, `sibling.granted()`, `pool.granted()`, serialized spill file bytes,
+//!    and rounded server extents at every edge.
 //! 3. **Concrete `Store`/SPARQL Fault-Injection Suite**: exercises tight `mem_limit`
-//!    ceilings, `QueryPool` limits, `Spill` faults (`Reserve`, `Write`, `Read`) with
-//!    matched non-faulted controls, disk-budget exhaustion, cancellation, early drop,
-//!    and verified-payload panic unwinds across `ORDER BY`, `GROUP BY`, `DISTINCT`,
-//!    `JOIN`, and combined pipelines.
+//!    ceilings, `QueryPool` limits, `Spill` faults (`Reserve`, `Write`, `Read`) correlated
+//!    to distinct server vs query disk limits and CRC error details with matched non-faulted
+//!    controls, cancellation, early drop, and verified-payload panic unwinds across
+//!    `ORDER BY`, `GROUP BY`, `DISTINCT`, `JOIN`, and combined pipelines.
 
 use oxrdfio::RdfFormat;
 use rustc_hash::FxHashMap;
@@ -151,13 +151,7 @@ mod model {
         }
     }
 
-    /// Complete canonical state explored by the bounded BFS model checker, separating:
-    /// - per-query live charges (`live_bytes`),
-    /// - admitted high-water peak (`admitted_peak`) vs attempted-output peak (`attempted_peak`),
-    /// - per-account grant contribution (`account_eager`),
-    /// - `PoolGrant::used()` (`grant_used`) and physical `PoolGrant::granted()` (`grant_granted`),
-    /// - sibling grant physical reservation (`sibling_granted`) and `QueryPool::granted()` (`pool_granted`),
-    /// - exact disk file bytes (`disk_file_bytes`) and rounded server spill extents (`disk_reserved_extents`).
+    /// Complete canonical state explored by the bounded BFS model checker.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct LedgerState<const N: usize> {
         pub mode: LedgerMode,
@@ -234,7 +228,10 @@ mod model {
     pub enum RefusalKind {
         LocalMemory,
         ServerMemory,
-        SpillDisk,
+        /// Query-level exact disk byte limit exceeded (`QuerySpill::limit`).
+        SpillQueryLimit,
+        /// Server-level rounded extent disk limit exceeded (`Spill::max_bytes`).
+        SpillServerExtent,
         Cancelled,
         Closed,
     }
@@ -322,6 +319,21 @@ mod model {
         Teardown,
     }
 
+    impl Action {
+        pub const fn is_admission(self) -> bool {
+            matches!(
+                self,
+                Action::Reserve { .. }
+                    | Action::Grow { .. }
+                    | Action::CheckOutput { .. }
+                    | Action::AdmitPrefetch { .. }
+                    | Action::BeginSpillStage { .. }
+                    | Action::SpillWriteFrame { .. }
+                    | Action::SpillReload { .. }
+            )
+        }
+    }
+
     /// Deliberate bug injection used to validate that the BFS invariant checker
     /// detects real violations and reports shortest counterexample traces.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,6 +347,12 @@ mod model {
         PrematureSourceReleaseBeforeSpillReadable,
         /// `SpillWriteFrame` omits updating `disk_peak_bytes` / `disk_peak_extents`.
         DroppedDiskPeakUpdate,
+        /// `FinishSpillWriter` loses 1 byte transferring writer ownership into `SpillRun`.
+        SpillFinishLosesByte,
+        /// `Grow` forgets to check `next.cancelled`, admitting after cancellation.
+        GrowIgnoresCancelled,
+        /// `CheckOutput` forgets to update `attempted_peak` on a local memory refusal.
+        DroppedAttemptedPeakOnCheckOutput,
         /// `PanicUnwind` leaks one unit of RAM charge instead of releasing 100%.
         PanicUnwindLeak,
         /// Refused over-budget `Reserve`/`Grow` mutates `admitted_peak` above `mem_limit`.
@@ -353,7 +371,10 @@ mod model {
         pub granule: u64,
         pub initial_grant_floor: u64,
         pub shrink_slack: u64,
-        pub spill_limit_bytes: u64,
+        /// Query-level exact disk byte limit (`QuerySpill::limit`).
+        pub query_spill_limit_bytes: u64,
+        /// Server-level rounded extent disk limit (`Spill::max_bytes`).
+        pub server_spill_limit_extents: u64,
         pub spill_extent: u64,
         pub max_depth: usize,
         pub max_states: usize,
@@ -368,7 +389,8 @@ mod model {
         pub truncated: bool,
         pub local_refusals_verified: usize,
         pub server_pool_refusals_verified: usize,
-        pub spill_disk_refusals_verified: usize,
+        pub spill_query_limit_refusals_verified: usize,
+        pub spill_server_extent_refusals_verified: usize,
         pub cancelled_rejections_verified: usize,
         pub closed_rejections_verified: usize,
         pub check_output_refusals_verified: usize,
@@ -526,7 +548,6 @@ mod model {
                 return Err(RefusalKind::LocalMemory);
             }
 
-            // Local limit passed; now grow per-account grant contribution if `next_live > account_eager`.
             if next_live > state.account_eager {
                 let exact_delta = next_live - state.account_eager;
                 let step_target = match state.mode {
@@ -630,7 +651,7 @@ mod model {
             }
             Action::Grow { op, delta } => {
                 debug_assert_eq!(next.ops[op].status, OpStatus::Active);
-                if next.cancelled {
+                if next.cancelled && cfg.bug != InjectedBug::GrowIgnoresCancelled {
                     return (next, StepOutcome::Rejected(RefusalKind::Cancelled), false);
                 }
                 match try_admit_ram(&mut next, cfg, delta, true, &mut reclaimed) {
@@ -669,7 +690,9 @@ mod model {
                         need = next.live_bytes.saturating_add(bytes);
                     }
                     if need > cfg.mem_limit {
-                        next.attempted_peak = next.attempted_peak.max(need);
+                        if cfg.bug != InjectedBug::DroppedAttemptedPeakOnCheckOutput {
+                            next.attempted_peak = next.attempted_peak.max(need);
+                        }
                         return (
                             next,
                             StepOutcome::Rejected(RefusalKind::LocalMemory),
@@ -678,8 +701,6 @@ mod model {
                     }
                 }
                 let final_need = need;
-                // Under eager modes, `check_output` may grow `account_eager`; under cursor
-                // mode it only checks transient pool capacity (`cover_transient`).
                 match next.mode {
                     LedgerMode::FastEager => {
                         let cur_eager = next.account_eager;
@@ -791,8 +812,6 @@ mod model {
                     .live_bytes
                     .checked_sub(bytes)
                     .expect("prefetch covered by live_bytes");
-                // Mirrors `release_envelope_locked` (`query_memory.rs:1951-1954`):
-                // return excess eager backing above live so prefetch is not stranded behind `LIVE_SLACK`.
                 if next.mode == LedgerMode::Cursor && next.account_eager > next.live_bytes {
                     let excess = next.account_eager - next.live_bytes;
                     next.account_eager = next.live_bytes;
@@ -843,10 +862,23 @@ mod model {
                 if next.cancelled {
                     return (next, StepOutcome::Rejected(RefusalKind::Cancelled), false);
                 }
+                // Matches `QuerySpill::reserve` (`spill.rs:670-682`):
+                // check query exact-byte limit FIRST, then server rounded extent limit.
                 let next_file_bytes = next.disk_file_bytes.saturating_add(frame_bytes);
+                if next_file_bytes > cfg.query_spill_limit_bytes {
+                    return (
+                        next,
+                        StepOutcome::Rejected(RefusalKind::SpillQueryLimit),
+                        false,
+                    );
+                }
                 let next_extents = round_up_extent(next_file_bytes, cfg.spill_extent);
-                if next_file_bytes > cfg.spill_limit_bytes || next_extents > cfg.spill_limit_bytes {
-                    return (next, StepOutcome::Rejected(RefusalKind::SpillDisk), false);
+                if next_extents > cfg.server_spill_limit_extents {
+                    return (
+                        next,
+                        StepOutcome::Rejected(RefusalKind::SpillServerExtent),
+                        false,
+                    );
                 }
                 next.ops[op].status = OpStatus::SpillWriting;
                 next.ops[op].writer_file_bytes += frame_bytes;
@@ -857,7 +889,6 @@ mod model {
                     next.disk_peak_extents = next.disk_peak_extents.max(next_extents);
                 }
                 if cfg.bug == InjectedBug::PrematureSourceReleaseBeforeSpillReadable {
-                    // Bug: releases source RAM before `FinishSpillWriter` produces a readable run!
                     let premature = next.ops[op].ram_bytes;
                     next.ops[op].ram_bytes = 0;
                     release_ram(&mut next, cfg, premature);
@@ -881,7 +912,11 @@ mod model {
                 debug_assert_eq!(next.ops[op].status, OpStatus::SpillWriting);
                 let written = next.ops[op].writer_file_bytes;
                 next.ops[op].writer_file_bytes = 0;
-                next.ops[op].run_file_bytes = written;
+                next.ops[op].run_file_bytes = if cfg.bug == InjectedBug::SpillFinishLosesByte {
+                    written.saturating_sub(1)
+                } else {
+                    written
+                };
                 next.ops[op].status = OpStatus::SpillRunReady;
                 (next, StepOutcome::Admitted, false)
             }
@@ -893,11 +928,9 @@ mod model {
                 next.ops[op].status = OpStatus::Spilled;
                 match cfg.bug {
                     InjectedBug::SpillCommitDoubleCharge => {
-                        // Bug: releases staging RAM, forgets to release source payload RAM.
                         release_ram(&mut next, cfg, staging);
                     }
                     InjectedBug::SpillCommitUnderChargeDrift => {
-                        // Bug: drops source RAM from OpState without releasing live_bytes.
                         next.ops[op].ram_bytes = 0;
                         release_ram(&mut next, cfg, staging);
                     }
@@ -964,7 +997,6 @@ mod model {
                 } else {
                     release_ram(&mut next, cfg, ram);
                 }
-                // Unwinding drops any pinned `PrefetchScratch`, unpinning it.
                 next.prefetch_active = false;
                 (next, StepOutcome::Admitted, false)
             }
@@ -996,7 +1028,6 @@ mod model {
             }
             Action::Teardown => {
                 debug_assert!(next.all_ops_terminal() && !next.prefetch_active);
-                // Drop remaining idle prefetch, ledger (`account_eager`), and `PoolGrant` (`grant_granted`).
                 if next.prefetch_bytes > 0 {
                     let pf = next.prefetch_bytes;
                     next.prefetch_bytes = 0;
@@ -1033,6 +1064,26 @@ mod model {
         reclaimed: bool,
         cfg: &ModelConfig,
     ) -> Result<(), (&'static str, String)> {
+        // Reverse cancellation / closed implication: once cancelled or closed, NO admission
+        // action (`Reserve`, `Grow`, `CheckOutput`, `AdmitPrefetch`, spill stage/write/reload)
+        // may be admitted!
+        if prev.closed && outcome != StepOutcome::Rejected(RefusalKind::Closed) {
+            return Err((
+                "I5_CLOSED_NO_ADMIT",
+                format!("action {action:?} produced {outcome:?} after Teardown"),
+            ));
+        }
+        if prev.cancelled
+            && !prev.closed
+            && action.is_admission()
+            && outcome != StepOutcome::Rejected(RefusalKind::Cancelled)
+        {
+            return Err((
+                "I5_CANCELLED_NO_ADMIT",
+                format!("admission {action:?} produced {outcome:?} while cancelled"),
+            ));
+        }
+
         // I1: Live bytes exact conservation (never negative or drifting from active charges).
         let expected_live = next.sum_op_ram() + next.prefetch_bytes;
         if next.live_bytes != expected_live {
@@ -1059,6 +1110,19 @@ mod model {
                     expected_disk,
                     next.disk_reserved_extents,
                     expected_extents
+                ),
+            ));
+        }
+        if let Action::FinishSpillWriter { op } = action
+            && outcome == StepOutcome::Admitted
+            && (next.ops[op].run_file_bytes != prev.ops[op].writer_file_bytes
+                || next.disk_file_bytes != prev.disk_file_bytes)
+        {
+            return Err((
+                "I6_SPILL_FINISH_BYTE_CONSERVATION",
+                format!(
+                    "FinishSpillWriter(op={op}) lost bytes: writer={} -> run={}",
+                    prev.ops[op].writer_file_bytes, next.ops[op].run_file_bytes
                 ),
             ));
         }
@@ -1093,25 +1157,26 @@ mod model {
                 ),
             ));
         }
-        if next.disk_file_bytes > cfg.spill_limit_bytes
-            || next.disk_reserved_extents > cfg.spill_limit_bytes
-            || next.disk_peak_bytes > cfg.spill_limit_bytes
-            || next.disk_peak_extents > cfg.spill_limit_bytes
+        if next.disk_file_bytes > cfg.query_spill_limit_bytes
+            || next.disk_peak_bytes > cfg.query_spill_limit_bytes
+            || next.disk_reserved_extents > cfg.server_spill_limit_extents
+            || next.disk_peak_extents > cfg.server_spill_limit_extents
         {
             return Err((
                 "I3_DISK_CEILING",
                 format!(
-                    "disk bytes/extents/peak ({}/{}/{}/{}) exceeded spill_limit={} after {action:?}",
+                    "disk bytes/peak ({}/{}) > query_limit={} or extents/peak ({}/{}) > server_limit={} after {action:?}",
                     next.disk_file_bytes,
-                    next.disk_reserved_extents,
                     next.disk_peak_bytes,
+                    cfg.query_spill_limit_bytes,
+                    next.disk_reserved_extents,
                     next.disk_peak_extents,
-                    cfg.spill_limit_bytes
+                    cfg.server_spill_limit_extents
                 ),
             ));
         }
 
-        // I4: Peak monotonicity (both admitted RAM peak, attempted peak, and disk peaks).
+        // I4: Peak monotonicity + CheckOutput attempted-peak obligation.
         if next.admitted_peak < prev.admitted_peak || next.admitted_peak < next.live_bytes {
             return Err((
                 "I4_ADMITTED_PEAK_MONOTONIC",
@@ -1129,6 +1194,21 @@ mod model {
                     prev.attempted_peak, next.attempted_peak, next.admitted_peak
                 ),
             ));
+        }
+        if let Action::CheckOutput { bytes } = action
+            && !prev.cancelled
+            && !prev.closed
+        {
+            let expected_attempt = next.live_bytes.saturating_add(bytes);
+            if next.attempted_peak < expected_attempt {
+                return Err((
+                    "I4_CHECK_OUTPUT_ATTEMPTED_PEAK",
+                    format!(
+                        "CheckOutput({bytes}) left attempted_peak={} < post-reclaim attempt={expected_attempt}",
+                        next.attempted_peak
+                    ),
+                ));
+            }
         }
         if next.disk_peak_bytes < prev.disk_peak_bytes
             || next.disk_peak_bytes < next.disk_file_bytes
@@ -1218,7 +1298,6 @@ mod model {
                     format!("rejected {action:?} ({kind:?}) mutated operator or disk state"),
                 ));
             }
-            // Verify refusal classification matches local vs pool vs cancelled vs closed.
             match kind {
                 RefusalKind::Closed => {
                     if !prev.closed {
@@ -1248,7 +1327,31 @@ mod model {
                         ));
                     }
                 }
-                RefusalKind::LocalMemory | RefusalKind::SpillDisk => {}
+                RefusalKind::SpillQueryLimit => {
+                    if let Action::SpillWriteFrame { frame_bytes, .. } = action
+                        && next.disk_file_bytes + frame_bytes <= cfg.query_spill_limit_bytes
+                    {
+                        return Err((
+                            "I5_TYPED_REFUSAL",
+                            "SpillQueryLimit refusal while under query disk limit".into(),
+                        ));
+                    }
+                }
+                RefusalKind::SpillServerExtent => {
+                    if let Action::SpillWriteFrame { frame_bytes, .. } = action {
+                        let next_bytes = next.disk_file_bytes + frame_bytes;
+                        let next_ext = round_up_extent(next_bytes, cfg.spill_extent);
+                        if next_bytes > cfg.query_spill_limit_bytes
+                            || next_ext <= cfg.server_spill_limit_extents
+                        {
+                            return Err((
+                                "I5_TYPED_REFUSAL",
+                                "SpillServerExtent refusal did not match extent boundary".into(),
+                            ));
+                        }
+                    }
+                }
+                RefusalKind::LocalMemory => {}
             }
         }
 
@@ -1394,7 +1497,6 @@ mod model {
     fn enabled_actions<const N: usize>(state: &LedgerState<N>, cfg: &ModelConfig) -> Vec<Action> {
         let mut out = Vec::new();
         if state.closed {
-            // Probe that post-teardown work is rejected cleanly.
             out.push(Action::Reserve { op: 0, bytes: 1 });
             return out;
         }
@@ -1426,7 +1528,6 @@ mod model {
             }
         }
 
-        // Attempted output check (probes attempted_peak > mem_limit refusal path).
         if state.live_bytes > 0 && state.attempted_peak <= cfg.mem_limit {
             out.push(Action::CheckOutput {
                 bytes: cfg.mem_limit + 1,
@@ -1459,16 +1560,22 @@ mod model {
                 }
                 OpStatus::SpillStaging => {
                     out.push(Action::SpillWriteFrame { op, frame_bytes: 2 });
+                    // Probes server extent refusal when server_extents < query_limit, or query refusal otherwise.
                     out.push(Action::SpillWriteFrame {
                         op,
-                        frame_bytes: cfg.spill_limit_bytes + 1,
+                        frame_bytes: cfg.query_spill_limit_bytes + 1,
                     });
+                    if cfg.server_spill_limit_extents < cfg.query_spill_limit_bytes {
+                        out.push(Action::SpillWriteFrame {
+                            op,
+                            frame_bytes: cfg.server_spill_limit_extents + 1,
+                        });
+                    }
                     out.push(Action::AbortSpillFault { op });
                     out.push(Action::CancelOp { op });
                     out.push(Action::PanicUnwind { op });
                 }
                 OpStatus::SpillWriting => {
-                    // Incremental second frame write, mid-write fault, or commit to readable run.
                     if s.writer_file_bytes < 4 {
                         out.push(Action::SpillWriteFrame { op, frame_bytes: 2 });
                     }
@@ -1621,8 +1728,11 @@ mod model {
                             );
                         }
                     }
-                    StepOutcome::Rejected(RefusalKind::SpillDisk) => {
-                        report.spill_disk_refusals_verified += 1;
+                    StepOutcome::Rejected(RefusalKind::SpillQueryLimit) => {
+                        report.spill_query_limit_refusals_verified += 1;
+                    }
+                    StepOutcome::Rejected(RefusalKind::SpillServerExtent) => {
+                        report.spill_server_extent_refusals_verified += 1;
                     }
                     StepOutcome::Rejected(RefusalKind::Cancelled) => {
                         report.cancelled_rejections_verified += 1;
@@ -1759,9 +1869,9 @@ mod model {
 
 #[test]
 fn bfs_model_check_full_lifecycle_exhaustive_to_depth() {
-    // Single-operator full lifecycle explores the entire multi-step spill, cursor-transition,
-    // prefetch-reclaim, cancellation, panic-unwind, check-output, and teardown state space
-    // exhaustively to depth 7 without truncating the frontier.
+    // Distinct query exact-byte limit (10) vs server rounded extent limit (8, extent=4)
+    // exercises BOTH `SpillQueryLimit` and `SpillServerExtent` refusals alongside the full
+    // lifecycle exhaustively to depth 7 without truncating the frontier.
     let cfg = model::ModelConfig {
         mem_limit: 8,
         pool_capacity: 8,
@@ -1773,7 +1883,8 @@ fn bfs_model_check_full_lifecycle_exhaustive_to_depth() {
         granule: 4,
         initial_grant_floor: 4,
         shrink_slack: 4,
-        spill_limit_bytes: 8,
+        query_spill_limit_bytes: 10,
+        server_spill_limit_extents: 8,
         spill_extent: 4,
         max_depth: 7,
         max_states: 60_000,
@@ -1794,7 +1905,11 @@ fn bfs_model_check_full_lifecycle_exhaustive_to_depth() {
         "exhaustive-to-depth BFS must not truncate: {report:?}"
     );
     assert!(report.local_refusals_verified > 0, "{report:?}");
-    assert!(report.spill_disk_refusals_verified > 0, "{report:?}");
+    assert!(report.spill_query_limit_refusals_verified > 0, "{report:?}");
+    assert!(
+        report.spill_server_extent_refusals_verified > 0,
+        "{report:?}"
+    );
     assert!(report.cancelled_rejections_verified > 0, "{report:?}");
     assert!(report.closed_rejections_verified > 0, "{report:?}");
     assert!(report.check_output_refusals_verified > 0, "{report:?}");
@@ -1812,9 +1927,6 @@ fn bfs_model_check_full_lifecycle_exhaustive_to_depth() {
 
 #[test]
 fn bfs_model_check_sibling_grant_pool_pressure_exhaustive_to_depth() {
-    // 2 operators sharing mem_limit=8 while a sibling grant holds 4 of 8 pool units:
-    // exercises pool-only refusals with local headroom (`live + need <= 8` yet pool has only 4 free),
-    // exact fallback when step-ahead exceeds pool, and dynamic sibling churn.
     let cfg = model::ModelConfig {
         mem_limit: 8,
         pool_capacity: 8,
@@ -1826,7 +1938,8 @@ fn bfs_model_check_sibling_grant_pool_pressure_exhaustive_to_depth() {
         granule: 4,
         initial_grant_floor: 4,
         shrink_slack: 4,
-        spill_limit_bytes: 8,
+        query_spill_limit_bytes: 8,
+        server_spill_limit_extents: 8,
         spill_extent: 4,
         max_depth: 5,
         max_states: 80_000,
@@ -1876,7 +1989,8 @@ fn bfs_model_check_three_operator_contention_exhaustive_to_depth() {
         granule: 4,
         initial_grant_floor: 4,
         shrink_slack: 4,
-        spill_limit_bytes: 8,
+        query_spill_limit_bytes: 8,
+        server_spill_limit_extents: 8,
         spill_extent: 4,
         max_depth: 4,
         max_states: 80_000,
@@ -1912,7 +2026,8 @@ fn bfs_model_check_reports_truncation_when_state_cap_hit() {
         granule: 4,
         initial_grant_floor: 4,
         shrink_slack: 4,
-        spill_limit_bytes: 8,
+        query_spill_limit_bytes: 8,
+        server_spill_limit_extents: 8,
         spill_extent: 4,
         max_depth: 6,
         max_states: 25,
@@ -1928,7 +2043,8 @@ fn bfs_model_check_reports_truncation_when_state_cap_hit() {
 
 #[test]
 fn bfs_model_check_negative_mutation_detects_all_bug_classes() {
-    let cases = [
+    // 1-op mutations (spill, check_output, panic, peak).
+    let single_op_cases = [
         (
             model::InjectedBug::SpillCommitDoubleCharge,
             "I6_SPILLED_RAM_DOUBLE_CHARGE",
@@ -1945,13 +2061,21 @@ fn bfs_model_check_negative_mutation_detects_all_bug_classes() {
             model::InjectedBug::DroppedDiskPeakUpdate,
             "I4_DISK_PEAK_GE_USED",
         ),
+        (
+            model::InjectedBug::SpillFinishLosesByte,
+            "I2_DISK_CONSERVATION",
+        ),
+        (
+            model::InjectedBug::DroppedAttemptedPeakOnCheckOutput,
+            "I4_CHECK_OUTPUT_ATTEMPTED_PEAK",
+        ),
         (model::InjectedBug::PanicUnwindLeak, "I1_LIVE_CONSERVATION"),
         (
             model::InjectedBug::RefusedChargeOverBudgetPeak,
             "I3_PEAK_CEILING",
         ),
     ];
-    for (bug, expected_invariant) in cases {
+    for (bug, expected_invariant) in single_op_cases {
         let cfg = model::ModelConfig {
             mem_limit: 6,
             pool_capacity: 8,
@@ -1963,7 +2087,8 @@ fn bfs_model_check_negative_mutation_detects_all_bug_classes() {
             granule: 4,
             initial_grant_floor: 4,
             shrink_slack: 4,
-            spill_limit_bytes: 8,
+            query_spill_limit_bytes: 8,
+            server_spill_limit_extents: 8,
             spill_extent: 4,
             max_depth: 6,
             max_states: 30_000,
@@ -1978,17 +2103,45 @@ fn bfs_model_check_negative_mutation_detects_all_bug_classes() {
         );
         assert!(!err.trace.is_empty());
     }
+
+    // 2-op mutation: op0 cancels while op1 is Active, then op1 attempts `Grow` ->
+    // `GrowIgnoresCancelled` MUST be caught by `I5_CANCELLED_NO_ADMIT`!
+    let cancel_cfg = model::ModelConfig {
+        mem_limit: 8,
+        pool_capacity: 8,
+        initial_sibling_granted: 0,
+        allow_sibling_churn: false,
+        eager_step: 2,
+        live_step: 2,
+        live_slack: 2,
+        granule: 4,
+        initial_grant_floor: 4,
+        shrink_slack: 4,
+        query_spill_limit_bytes: 8,
+        server_spill_limit_extents: 8,
+        spill_extent: 4,
+        max_depth: 5,
+        max_states: 30_000,
+        bug: model::InjectedBug::GrowIgnoresCancelled,
+    };
+    let err = model::explore_bfs::<2>(&cancel_cfg)
+        .expect_err("expected counterexample for GrowIgnoresCancelled");
+    assert_eq!(
+        err.invariant, "I5_CANCELLED_NO_ADMIT",
+        "trace={:?} detail={}",
+        err.trace, err.detail
+    );
 }
 
 // ============================================================================
 // Section 2: Concrete Ledger, Pool & Spill Replay against Real Ctx/Pool/Spill
 // ============================================================================
 
-fn open_spill(dir: &Path, max_bytes: u64, encrypted: bool) -> Arc<Spill> {
+fn open_spill(dir: &Path, max_bytes: u64, query_bytes: u64, encrypted: bool) -> Arc<Spill> {
     Spill::open(&SpillOptions {
         dir: dir.to_path_buf(),
         max_bytes,
-        query_bytes: max_bytes,
+        query_bytes,
         min_free_bytes: 0,
         encrypted,
     })
@@ -2020,168 +2173,243 @@ fn expected_spill_extents(file_bytes: u64) -> u64 {
 }
 
 /// Replay a live fast-to-promoted-to-cursor transition, pinned-vs-idle prefetch reclaim,
-/// attempted-output vs admitted-charge peak semantics, AND sibling-grant pool-only refusal
-/// with local headroom directly against real `Ctx`, `Charge`, `QueryPool`, and `PoolGrant`.
+/// attempted-output vs admitted-charge peak semantics, sibling-grant pool-only refusal with
+/// local headroom, AND rounded-request-fails-with-exact-fallback in BOTH `FastEager` and
+/// `Cursor` modes — asserting EXACT `grant.used()`, `grant.granted()`, `sibling.granted()`,
+/// and `pool.granted()` at every single step.
 #[test]
 fn concrete_cursor_transition_prefetch_reclaim_and_sibling_grant_replay() {
     const MIB: u64 = 1 << 20;
     const KIB: u64 = 1 << 10;
+    const STEP: u64 = 64 * KIB; // production EAGER_STEP == LIVE_STEP == 64 KiB
 
     let store = Store::in_memory(StoreOptions::default());
-    // Pool holds exactly 2 granules (8 MiB). A sibling grant takes 1 granule (4 MiB),
-    // leaving 1 granule (4 MiB) for the test query whose local `mem_limit` is 6 MiB.
-    let pool = QueryPool::new(2 * GRANULE);
-    let sibling = Arc::new(pool.empty_grant());
-    sibling.charge(GRANULE).unwrap();
-    assert_eq!(sibling.used(), GRANULE);
-    assert_eq!(sibling.granted(), GRANULE);
-    assert_eq!(pool.granted(), GRANULE);
 
-    let grant = Arc::new(pool.empty_grant());
-    let mut ctx = Ctx::new(store.snapshot());
-    ctx.set_grant(Some(grant.clone()));
-    ctx.mem_limit = 6 * MIB;
+    // Part A: Sibling grant holds 1 granule (4 MiB) of an 8 MiB pool, leaving 4 MiB for
+    // the query whose local `mem_limit` is 6 MiB.
+    {
+        let pool = QueryPool::new(2 * GRANULE);
+        let sibling = Arc::new(pool.empty_grant());
+        sibling.charge(GRANULE).unwrap();
+        assert_eq!(sibling.used(), GRANULE);
+        assert_eq!(sibling.granted(), GRANULE);
+        assert_eq!(pool.granted(), GRANULE);
 
-    // 1. FastEager charge of 100 KiB: FastMemory steps `eager` ahead by EAGER_STEP (64 KiB)
-    //    to 128 KiB, while `PoolGrant` rounds physical reservation up to 1 GRANULE (4 MiB).
-    let c1 = ctx.charge(100 * KIB).unwrap();
-    assert_eq!(ctx.live_bytes_direct(), 100 * KIB);
-    assert_eq!(ctx.mem_peak(), 100 * KIB);
-    assert_eq!(grant.used(), 128 * KIB);
-    assert_eq!(grant.granted(), GRANULE);
-    assert_eq!(pool.granted(), 2 * GRANULE);
+        let grant = Arc::new(pool.empty_grant());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.set_grant(Some(grant.clone()));
+        ctx.mem_limit = 6 * MIB;
 
-    // 2. Refused `charge` (over local mem_limit) leaves both live_bytes and mem_peak unchanged.
-    let err = ctx
-        .charge(6 * MIB)
-        .err()
-        .expect("expected local memory refusal");
-    assert!(
-        matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory && b.limit == 6 * MIB && b.requested > b.limit),
-        "{err:?}"
-    );
-    assert_eq!(ctx.live_bytes_direct(), 100 * KIB);
-    assert_eq!(ctx.mem_peak(), 100 * KIB);
+        // 1. FastEager charge of 100 KiB: steps `eager` ahead to 128 KiB (2 * STEP),
+        //    grant reserves 1 GRANULE (4 MiB), pool holds 2 granules (8 MiB).
+        let c1 = ctx.charge(100 * KIB).unwrap();
+        assert_eq!(ctx.live_bytes_direct(), 100 * KIB);
+        assert_eq!(ctx.mem_peak(), 100 * KIB);
+        assert_eq!(grant.used(), 128 * KIB);
+        assert_eq!(grant.granted(), GRANULE);
+        assert_eq!(sibling.granted(), GRANULE);
+        assert_eq!(pool.granted(), 2 * GRANULE);
 
-    // 3. Refused `check_output` (attempted-output contract) records attempted peak > mem_limit
-    //    while admitting 0 live bytes and leaving `grant.used()` unchanged.
-    let out_rows = (7 * MIB / 8) as usize;
-    let out_err = ctx.check_output(out_rows, 1).unwrap_err();
-    assert!(
-        matches!(out_err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory && b.limit == 6 * MIB),
-        "{out_err:?}"
-    );
-    assert_eq!(ctx.live_bytes_direct(), 100 * KIB);
-    assert_eq!(ctx.mem_peak(), 100 * KIB + 7 * MIB);
-    assert_eq!(grant.used(), 128 * KIB);
+        // 2. Refused `charge` (over local mem_limit) mutates nothing.
+        let err = ctx
+            .charge(6 * MIB)
+            .err()
+            .expect("expected local memory refusal");
+        assert!(
+            matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory && b.limit == 6 * MIB && b.requested == 6 * MIB + 100 * KIB),
+            "{err:?}"
+        );
+        assert_eq!(ctx.live_bytes_direct(), 100 * KIB);
+        assert_eq!(ctx.mem_peak(), 100 * KIB);
+        assert_eq!(grant.used(), 128 * KIB);
 
-    // 4. Promote FastEager -> PromotedEager via `memory_parent()`; PromotedEager grows
-    //    `grant.used()` EXACTLY (`own_live - account.eager`), without EAGER_STEP step-ahead.
-    let parent = ctx.memory_parent().unwrap();
-    let c2 = ctx.charge(40 * KIB).unwrap(); // live = 140 KiB > eager 128 KiB -> exact +12 KiB!
-    assert_eq!(ctx.live_bytes_direct(), 140 * KIB);
-    assert_eq!(grant.used(), 140 * KIB);
-    assert_eq!(grant.granted(), GRANULE);
+        // 3. Refused `check_output` records attempted peak without admitting live bytes.
+        let out_rows = (7 * MIB / 8) as usize;
+        let out_err = ctx.check_output(out_rows, 1).unwrap_err();
+        assert!(
+            matches!(out_err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory && b.limit == 6 * MIB),
+            "{out_err:?}"
+        );
+        assert_eq!(ctx.live_bytes_direct(), 100 * KIB);
+        assert_eq!(ctx.mem_peak(), 100 * KIB + 7 * MIB);
+        assert_eq!(grant.used(), 128 * KIB);
 
-    // Release c2 while still PromotedEager: eager retains 140 KiB > live 100 KiB.
-    drop(c2);
-    assert_eq!(ctx.live_bytes_direct(), 100 * KIB);
-    assert_eq!(grant.used(), 140 * KIB);
+        // 4. Promote FastEager -> PromotedEager: grows `grant.used()` EXACTLY (+12 KiB).
+        let parent = ctx.memory_parent().unwrap();
+        let c2 = ctx.charge(40 * KIB).unwrap();
+        assert_eq!(ctx.live_bytes_direct(), 140 * KIB);
+        assert_eq!(grant.used(), 140 * KIB);
+        assert_eq!(grant.granted(), GRANULE);
 
-    // 5. Live cursor transition (`cursor_mode`): returns exact `eager - live` (40 KiB)
-    //    from `grant.used()` down to `100 KiB` while `c1` stays live!
-    ctx.enter_cursor_mode_for_test().unwrap();
-    assert_eq!(ctx.live_bytes_direct(), 100 * KIB);
-    assert_eq!(grant.used(), 100 * KIB);
-    assert_eq!(grant.granted(), GRANULE);
-    assert_eq!(pool.granted(), 2 * GRANULE);
+        // Drop c2 while PromotedEager: eager holds 140 KiB > live 100 KiB.
+        drop(c2);
+        assert_eq!(ctx.live_bytes_direct(), 100 * KIB);
+        assert_eq!(grant.used(), 140 * KIB);
 
-    // 6. Pinned-then-idle optional prefetch reclaim under cursor mode:
-    //    Admit 2 MiB of optional prefetch (pinned), then attempt a required charge that
-    //    needs room inside the 4 MiB pool granule (so `live + 2.5 MiB` fits mem_limit=6 MiB,
-    //    but `2 MiB prefetch + 100 KiB + 2.5 MiB > 4 MiB` available pool!).
-    //    While pinned, reclaim MUST NOT steal prefetch -> ServerMemory refusal!
-    let pin = ctx.admit_prefetch_for_test(2 * MIB).unwrap();
-    assert_eq!(ctx.prefetch_envelope_bytes_for_test(), 2 * MIB);
-    assert_eq!(ctx.live_bytes_direct(), 100 * KIB + 2 * MIB);
-    assert!(grant.used() >= ctx.live_bytes_direct());
+        // 5. Live cursor transition returns exact `eager - live` (40 KiB) from `grant.used()`.
+        ctx.enter_cursor_mode_for_test().unwrap();
+        assert_eq!(ctx.live_bytes_direct(), 100 * KIB);
+        assert_eq!(grant.used(), 100 * KIB);
+        assert_eq!(grant.granted(), GRANULE);
+        assert_eq!(pool.granted(), 2 * GRANULE);
 
-    let pinned_refusal = ctx
-        .charge(2 * MIB + 512 * KIB)
-        .err()
-        .expect("expected refusal while prefetch pinned");
-    assert!(
-        matches!(pinned_refusal, Error::BudgetExceeded(b) if b.kind == BudgetKind::ServerMemory && b.limit == 2 * GRANULE),
-        "expected ServerMemory refusal while prefetch is pinned, got {pinned_refusal:?}"
-    );
-    assert_eq!(ctx.prefetch_envelope_bytes_for_test(), 2 * MIB);
-    assert_eq!(ctx.live_bytes_direct(), 100 * KIB + 2 * MIB);
+        // 6. Pinned-then-idle optional prefetch reclaim with exact `grant.used()` assertions:
+        //    live = 100 KiB -> admit 2 MiB prefetch -> live = 2 MiB + 100 KiB;
+        //    cursor `reserve_live` rounds up to next 64 KiB step = 2 MiB + 128 KiB!
+        let pin = ctx.admit_prefetch_for_test(2 * MIB).unwrap();
+        let expected_pinned_live = 2 * MIB + 100 * KIB;
+        let expected_pinned_used = expected_pinned_live.next_multiple_of(STEP);
+        assert_eq!(ctx.prefetch_envelope_bytes_for_test(), 2 * MIB);
+        assert_eq!(ctx.live_bytes_direct(), expected_pinned_live);
+        assert_eq!(grant.used(), expected_pinned_used);
+        assert_eq!(grant.granted(), GRANULE);
+        assert_eq!(pool.granted(), 2 * GRANULE);
 
-    // Unpin prefetch (now idle): the EXACT SAME required charge reclaims the idle 2 MiB
-    // prefetch envelope and succeeds within the 4 MiB pool granule!
-    drop(pin);
-    let c3 = ctx.charge(2 * MIB + 512 * KIB).unwrap();
-    assert_eq!(ctx.prefetch_envelope_bytes_for_test(), 0);
-    assert_eq!(ctx.live_bytes_direct(), 100 * KIB + 2 * MIB + 512 * KIB);
-    assert!(grant.used() >= ctx.live_bytes_direct() && grant.used() <= GRANULE);
-    assert_eq!(grant.granted(), GRANULE);
-    assert_eq!(pool.granted(), 2 * GRANULE);
+        // While pinned, +2.5 MiB fits mem_limit (4.6 MiB <= 6 MiB) but exceeds the single
+        // free pool granule (4 MiB) -> ServerMemory refusal; exact balances unchanged!
+        let pinned_refusal = ctx
+            .charge(2 * MIB + 512 * KIB)
+            .err()
+            .expect("expected ServerMemory refusal while prefetch pinned");
+        assert!(
+            matches!(pinned_refusal, Error::BudgetExceeded(b) if b.kind == BudgetKind::ServerMemory && b.limit == 2 * GRANULE),
+            "{pinned_refusal:?}"
+        );
+        assert_eq!(ctx.prefetch_envelope_bytes_for_test(), 2 * MIB);
+        assert_eq!(ctx.live_bytes_direct(), expected_pinned_live);
+        assert_eq!(grant.used(), expected_pinned_used);
+        assert_eq!(grant.granted(), GRANULE);
+        assert_eq!(pool.granted(), 2 * GRANULE);
 
-    // 7. Pool-only refusal with local headroom: live is ~2.6 MiB < mem_limit=6 MiB, so
-    //    +2 MiB fits local mem_limit (~4.6 MiB <= 6 MiB), yet sibling still holds the other
-    //    4 MiB granule -> must fail with `BudgetKind::ServerMemory` and mutate nothing!
-    let live_before = ctx.live_bytes_direct();
-    let used_before = grant.used();
-    let pool_err = ctx
-        .charge(2 * MIB)
-        .err()
-        .expect("expected ServerMemory refusal");
-    assert!(
-        matches!(pool_err, Error::BudgetExceeded(b) if b.kind == BudgetKind::ServerMemory && b.limit == 2 * GRANULE),
-        "expected pool-only ServerMemory refusal with local headroom, got {pool_err:?}"
-    );
-    assert_eq!(ctx.live_bytes_direct(), live_before);
-    assert_eq!(grant.used(), used_before);
-    assert_eq!(grant.granted(), GRANULE);
-    assert_eq!(pool.granted(), 2 * GRANULE);
+        // Unpin prefetch (now idle): the EXACT SAME +2.5 MiB charge reclaims the 2 MiB idle
+        // prefetch (dropping `used` to 100 KiB) and then admits +2.5 MiB (rounded to next 64 KiB
+        // step = 2 MiB + 640 KiB)!
+        drop(pin);
+        let c3 = ctx.charge(2 * MIB + 512 * KIB).unwrap();
+        let expected_after_reclaim_live = 100 * KIB + 2 * MIB + 512 * KIB;
+        let expected_after_reclaim_used = expected_after_reclaim_live.next_multiple_of(STEP);
+        assert_eq!(ctx.prefetch_envelope_bytes_for_test(), 0);
+        assert_eq!(ctx.live_bytes_direct(), expected_after_reclaim_live);
+        assert_eq!(grant.used(), expected_after_reclaim_used);
+        assert_eq!(grant.granted(), GRANULE);
+        assert_eq!(pool.granted(), 2 * GRANULE);
 
-    // 8. Sibling releases its granule and drops: now the same +2 MiB charge succeeds and
-    //    physically expands `grant.granted()` to 2 granules (`8 MiB`)!
-    sibling.release(GRANULE);
-    drop(sibling);
-    assert_eq!(pool.granted(), GRANULE);
-    let c4 = ctx.charge(2 * MIB).unwrap();
-    assert_eq!(ctx.live_bytes_direct(), live_before + 2 * MIB);
-    assert_eq!(grant.granted(), 2 * GRANULE);
-    assert_eq!(pool.granted(), 2 * GRANULE);
+        // 7. Pool-only refusal with local headroom: live = 2.6 MiB < mem_limit = 6 MiB, so
+        //    +2 MiB fits local mem_limit (4.6 MiB <= 6 MiB), yet sibling holds the other granule.
+        let pool_err = ctx
+            .charge(2 * MIB)
+            .err()
+            .expect("expected pool-only ServerMemory refusal");
+        assert!(
+            matches!(pool_err, Error::BudgetExceeded(b) if b.kind == BudgetKind::ServerMemory && b.limit == 2 * GRANULE),
+            "{pool_err:?}"
+        );
+        assert_eq!(ctx.live_bytes_direct(), expected_after_reclaim_live);
+        assert_eq!(grant.used(), expected_after_reclaim_used);
+        assert_eq!(grant.granted(), GRANULE);
+        assert_eq!(pool.granted(), 2 * GRANULE);
 
-    // 9. Clean teardown returns 100% of live bytes, grant usage, and pool grants.
-    drop(c4);
-    drop(c3);
-    drop(c1);
-    drop(parent);
-    ctx.release_cursor_work_for_test();
-    assert_eq!(ctx.live_bytes_direct(), 0);
-    drop(ctx);
-    assert_eq!(grant.used(), 0);
-    drop(grant);
-    assert_eq!(pool.granted(), 0);
+        // 8. Sibling releases its granule: now +2 MiB succeeds and expands `grant.granted()` to 2 GRANULE!
+        sibling.release(GRANULE);
+        drop(sibling);
+        assert_eq!(pool.granted(), GRANULE);
+        let c4 = ctx.charge(2 * MIB).unwrap();
+        let expected_final_live = expected_after_reclaim_live + 2 * MIB;
+        let expected_final_used = expected_final_live.next_multiple_of(STEP);
+        assert_eq!(ctx.live_bytes_direct(), expected_final_live);
+        assert_eq!(grant.used(), expected_final_used);
+        assert_eq!(grant.granted(), 2 * GRANULE);
+        assert_eq!(pool.granted(), 2 * GRANULE);
+
+        // 9. Clean teardown.
+        drop(c4);
+        drop(c3);
+        drop(c1);
+        drop(parent);
+        ctx.release_cursor_work_for_test();
+        assert_eq!(ctx.live_bytes_direct(), 0);
+        drop(ctx);
+        assert_eq!(grant.used(), 0);
+        drop(grant);
+        assert_eq!(pool.granted(), 0);
+    }
+
+    // Part B: Non-granule backing pool limit (`GRANULE + 32 KiB`) where rounded `EAGER_STEP` /
+    // `LIVE_STEP` (64 KiB) exceeds the backing ceiling while exact credit (`GRANULE + 20 KiB`)
+    // succeeds via exact fallback in BOTH `FastEager` (`ctx.rs:1853-1858`) and `Cursor`
+    // (`query_memory.rs:106-114`) modes!
+    {
+        let backing_cap = GRANULE + 32 * KIB;
+        let pool = QueryPool::new(backing_cap);
+
+        // B1. FastEager rounded-fails -> exact-fallback succeeds.
+        let grant = Arc::new(pool.empty_grant());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.set_grant(Some(grant.clone()));
+        ctx.mem_limit = 2 * GRANULE; // generous local headroom
+
+        let c_base = ctx.charge(GRANULE).unwrap();
+        assert_eq!(ctx.live_bytes_direct(), GRANULE);
+        assert_eq!(grant.used(), GRANULE);
+        assert_eq!(grant.granted(), GRANULE);
+
+        // +20 KiB -> need = GRANULE + 20 KiB <= backing_cap, while rounded ahead = GRANULE + 64 KiB > backing_cap!
+        let c_exact = ctx.charge(20 * KIB).unwrap();
+        assert_eq!(ctx.live_bytes_direct(), GRANULE + 20 * KIB);
+        assert_eq!(grant.used(), GRANULE + 20 * KIB); // exact fallback, NOT GRANULE + 64 KiB!
+        assert_eq!(grant.granted(), backing_cap);
+        assert_eq!(pool.granted(), backing_cap);
+
+        // B2. Cursor `Account::reserve_live` rounded-fails -> exact-fallback succeeds.
+        drop(c_exact);
+        ctx.enter_cursor_mode_for_test().unwrap();
+        assert_eq!(ctx.live_bytes_direct(), GRANULE);
+        assert_eq!(grant.used(), GRANULE);
+
+        let c_cursor_exact = ctx.charge(24 * KIB).unwrap();
+        assert_eq!(ctx.live_bytes_direct(), GRANULE + 24 * KIB);
+        assert_eq!(grant.used(), GRANULE + 24 * KIB); // exact fallback in cursor mode too!
+        assert_eq!(grant.granted(), backing_cap);
+        assert_eq!(pool.granted(), backing_cap);
+
+        // Exceeding backing_cap even on exact credit (+12 KiB -> GRANULE + 36 KiB > GRANULE + 32 KiB)
+        // must fail cleanly with ServerMemory while local headroom remains!
+        let over_err = ctx
+            .charge(12 * KIB)
+            .err()
+            .expect("expected ServerMemory refusal past backing_cap");
+        assert!(
+            matches!(over_err, Error::BudgetExceeded(b) if b.kind == BudgetKind::ServerMemory && b.limit == backing_cap),
+            "{over_err:?}"
+        );
+        assert_eq!(ctx.live_bytes_direct(), GRANULE + 24 * KIB);
+        assert_eq!(grant.used(), GRANULE + 24 * KIB);
+
+        drop(c_cursor_exact);
+        drop(c_base);
+        drop(ctx);
+        assert_eq!(grant.used(), 0);
+        drop(grant);
+        assert_eq!(pool.granted(), 0);
+    }
 }
 
-/// Replay multi-step spill staging, incremental frame writes, exact file bytes vs rounded
-/// server extent accounting, fault abort after partial reservation, readable-run handoff,
-/// source RAM release after readable run, nested child accounting, and verified panic unwind.
+/// Replay multi-step spill staging, incremental frame writes, exact serialized file length
+/// and rounded server extents, fault abort after partial write, readable-run verification
+/// while source charge is still held, source release, reload, nested child accounting, and
+/// dedicated-payload panic unwind.
 #[test]
 fn concrete_ledger_trace_replay_promotion_spill_and_panic_unwind() {
     const UNIT: u64 = 4096;
-    const MEM_LIMIT: u64 = 8 * UNIT; // 32 KiB
+    const MEM_LIMIT: u64 = 8 * UNIT;
     const POOL_CAP: u64 = 4 * GRANULE;
+    const HEADER_BYTES: u64 = 32;
 
     let store = Store::in_memory(StoreOptions::default());
     let pool = QueryPool::new(POOL_CAP);
     let grant = Arc::new(pool.empty_grant());
     let tmp = tempfile::tempdir().unwrap();
-    let spill = open_spill(tmp.path(), 4 * EXTENT, false);
+    let spill = open_spill(tmp.path(), 4 * EXTENT, 2 * EXTENT, false);
 
     let mut ctx = Ctx::new(store.snapshot());
     ctx.set_grant(Some(grant.clone()));
@@ -2226,43 +2454,45 @@ fn concrete_ledger_trace_replay_promotion_spill_and_panic_unwind() {
     assert_eq!(ctx.live_bytes_direct(), 7 * UNIT);
     assert_eq!(ctx.mem_peak(), 7 * UNIT);
 
-    // Drop child charge: child's own live drops to 0, while eager child retains its
-    // admitted high-water mark on parent until `child` drops (X14 stage 4).
     drop(child_charge);
     assert_eq!(child.live_bytes_direct(), 0);
     assert_eq!(ctx.live_bytes_direct(), 7 * UNIT);
     drop(child);
     assert_eq!(ctx.live_bytes_direct(), 5 * UNIT);
 
-    // 3. Multi-step concrete spill handoff with exact file bytes + rounded server extents.
+    // 3. Multi-step concrete spill handoff with independent expected serialized byte length
+    //    and rounded server extents.
     let qspill = Arc::new(spill.query(None));
     let frame1: Vec<Id> = (0..64).map(|i| Id::from_i64(i).unwrap()).collect();
-    let frame2: Vec<Id> = (64..128).map(|i| Id::from_i64(i).unwrap()).collect();
+    let frame2: Vec<Id> = (0..64).map(|i| Id::from_i64(i).unwrap()).collect();
 
     // 3a. Fault abort AFTER partial reservation (1st frame succeeds, 2nd frame faults):
-    //     both writer bytes and rounded server extents must drop back to 0 while c1 stays intact.
     spill.inject_fault(Fault::Write, 2);
+    let one_frame_delta: u64;
     {
         let _staging = ctx.charge(UNIT).unwrap();
         assert_eq!(ctx.live_bytes_direct(), 6 * UNIT);
         let mut writer = qspill.create(SpillKind::SortRun, 1).unwrap();
+        assert_eq!(writer.bytes(), HEADER_BYTES);
+        assert_eq!(spill.reserved_bytes(), EXTENT);
         writer.set_frame_rows(64);
         writer.write(&[frame1.as_slice()], frame1.len()).unwrap();
         let partial_bytes = writer.bytes();
-        assert!(partial_bytes > 0);
+        one_frame_delta = partial_bytes - HEADER_BYTES;
+        assert!(one_frame_delta > 16); // at least FRAME_HEADER_BYTES + payload
         assert_eq!(qspill.written_bytes(), partial_bytes);
         assert_eq!(
             spill.reserved_bytes(),
             expected_spill_extents(partial_bytes)
         );
-        // Source c1 MUST still be live during partial write.
         assert_eq!(ctx.live_bytes_direct(), 6 * UNIT);
 
         let write_err = writer
             .write(&[frame2.as_slice()], frame2.len())
             .unwrap_err();
+        let expected_fault_bytes = HEADER_BYTES + 2 * one_frame_delta;
         assert!(
-            matches!(write_err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill),
+            matches!(write_err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == qspill.limit() && b.requested == expected_fault_bytes),
             "{write_err:?}"
         );
     }
@@ -2270,35 +2500,45 @@ fn concrete_ledger_trace_replay_promotion_spill_and_panic_unwind() {
     assert_eq!(spill.reserved_bytes(), 0);
     assert!(spill_leftovers(tmp.path()).is_empty());
 
-    // 3b. Full multi-step spill handoff: stage -> incremental writes -> finish (readable run
-    //     while source RAM c1 is STILL held!) -> release source + staging -> reload & verify.
+    // 3b. Full multi-step spill handoff: stage -> incremental writes -> finish -> verify
+    //     first read WHILE source RAM c1 is STILL charged -> release source + staging -> full reload.
     let staging = ctx.charge(UNIT).unwrap();
     assert_eq!(ctx.live_bytes_direct(), 6 * UNIT);
     let mut writer = qspill.create(SpillKind::SortRun, 1).unwrap();
+    assert_eq!(writer.bytes(), HEADER_BYTES);
     writer.set_frame_rows(64);
     writer.write(&[frame1.as_slice()], frame1.len()).unwrap();
     let after_f1 = writer.bytes();
-    assert!(after_f1 > 0);
+    assert_eq!(after_f1, HEADER_BYTES + one_frame_delta);
     assert_eq!(spill.reserved_bytes(), expected_spill_extents(after_f1));
 
     writer.write(&[frame2.as_slice()], frame2.len()).unwrap();
     let after_f2 = writer.bytes();
-    assert!(after_f2 > after_f1);
+    assert_eq!(after_f2, HEADER_BYTES + 2 * one_frame_delta);
     assert_eq!(spill.reserved_bytes(), expected_spill_extents(after_f2));
 
     // Commit writer -> readable SpillRun BEFORE dropping source charge c1!
     let run = Arc::new(writer.finish().unwrap());
     let run_bytes = run.bytes();
     assert_eq!(run_bytes, after_f2);
+    assert_eq!(run_bytes - after_f2, 0);
     assert_eq!(run.rows(), (frame1.len() + frame2.len()) as u64);
     assert_eq!(spill.reserved_bytes(), expected_spill_extents(run_bytes));
-    // Source c1 and staging are STILL charged until explicitly released after commit.
     assert_eq!(ctx.live_bytes_direct(), 6 * UNIT);
+
+    // Verify first read succeeds WHILE source RAM c1 is STILL held!
+    {
+        let mut pre_release_reader = run.reader().unwrap();
+        let (cols, len) = pre_release_reader.next_frame().unwrap().unwrap();
+        assert_eq!(len, frame1.len());
+        assert_eq!(cols[0], frame1);
+        assert_eq!(ctx.live_bytes_direct(), 6 * UNIT);
+    }
 
     // Now atomically trade source RAM + staging RAM for the committed readable run.
     drop(staging);
     drop(c1);
-    assert_eq!(ctx.live_bytes_direct(), 2 * UNIT); // only c2 remains
+    assert_eq!(ctx.live_bytes_direct(), 2 * UNIT);
     assert_eq!(spill.reserved_bytes(), expected_spill_extents(run_bytes));
 
     // Reload BOTH frames from disk and verify exact data parity, then drop run.
@@ -2347,32 +2587,40 @@ fn concrete_ledger_trace_replay_promotion_spill_and_panic_unwind() {
     assert_eq!(pool.granted(), 0);
 }
 
-/// Harvest witness traces directly from the bounded BFS model checker (covering promotion,
-/// cursor transition, prefetch reclaim, pool-only refusal with local headroom, multi-step
-/// spill handoff, partial-write fault abort, spill finish after reload, cancel, panic unwind,
-/// check-output refusal, and teardown) and replay EVERY step against real `Ctx`, `Charge`,
-/// `QueryPool`, `PoolGrant` (with sibling grant), and `Spill`.
+/// Harvest witness traces directly from a real-aligned BFS configuration (1 model unit = 1 MiB,
+/// matching production `LIVE_SLACK = 1 MiB`, `GRANULE = 4 MiB`, `INITIAL_GRANT = 16 MiB`,
+/// `SHRINK_SLACK = 16 MiB`, and exact integer-MiB steps) and replay EVERY step in lockstep
+/// against real `Ctx`, `Charge`, `QueryPool`, `PoolGrant` (with sibling grant), and `Spill`.
+///
+/// Checks exact equality of `live_bytes`, `mem_peak`, `grant.used()`, `grant.granted()`,
+/// `sibling.granted()`, `pool.granted()`, serialized spill file bytes, and rounded server
+/// extents at **every single edge**, including:
+/// - injecting a real `Fault::Write` on `AbortSpillFault` after partial write,
+/// - verifying the first frame is readable while source RAM is still held at `FinishSpillWriter`,
+/// - dropping the query `Ctx` and `PoolGrant` immediately on `Teardown` while leaving sibling alive.
 #[test]
 fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
     use model::{Action, InjectedBug, LedgerState, ModelConfig, RefusalKind, StepOutcome};
     use sparkles_core::sparql::ctx::{Charge, PrefetchPinForTest};
     use sparkles_core::spill::{SpillRun, SpillWriter};
 
-    // Scale 1 model unit = 1 MiB so model `granule = 4` matches real `pool::GRANULE = 4 MiB`!
+    // Scale 1 model unit = 1 MiB so model parameters match real production constants identically!
     const UNIT: u64 = 1 << 20;
+    const HEADER_BYTES: u64 = 32;
 
     let cfg_main = ModelConfig {
         mem_limit: 8,
         pool_capacity: 8,
         initial_sibling_granted: 0,
         allow_sibling_churn: false,
-        eager_step: 4,
-        live_step: 2,
-        live_slack: 2,
+        eager_step: 1,
+        live_step: 1,
+        live_slack: 1,
         granule: 4,
-        initial_grant_floor: 4,
-        shrink_slack: 4,
-        spill_limit_bytes: 8,
+        initial_grant_floor: 16,
+        shrink_slack: 16,
+        query_spill_limit_bytes: 10,
+        server_spill_limit_extents: 8,
         spill_extent: 4,
         max_depth: 7,
         max_states: 60_000,
@@ -2386,15 +2634,16 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
         pool_capacity: 8,
         initial_sibling_granted: 4,
         allow_sibling_churn: true,
-        eager_step: 4,
-        live_step: 2,
-        live_slack: 2,
+        eager_step: 1,
+        live_step: 1,
+        live_slack: 1,
         granule: 4,
-        initial_grant_floor: 4,
-        shrink_slack: 4,
-        spill_limit_bytes: 8,
+        initial_grant_floor: 16,
+        shrink_slack: 16,
+        query_spill_limit_bytes: 8,
+        server_spill_limit_extents: 8,
         spill_extent: 4,
-        max_depth: 4,
+        max_depth: 5,
         max_states: 80_000,
         bug: InjectedBug::None,
     };
@@ -2438,6 +2687,20 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
     let store = Store::in_memory(StoreOptions::default());
     let sample_ids: Vec<Id> = (0..64).map(|i| Id::from_i64(i).unwrap()).collect();
 
+    // Measure one standalone frame's serialized byte delta independently.
+    let expected_frame_delta: u64 = {
+        let tmp_m = tempfile::tempdir().unwrap();
+        let sp_m = open_spill(tmp_m.path(), 2 * EXTENT, EXTENT, false);
+        let qs_m = Arc::new(sp_m.query(None));
+        let mut w_m = qs_m.create(SpillKind::SortRun, 1).unwrap();
+        assert_eq!(w_m.bytes(), HEADER_BYTES);
+        w_m.set_frame_rows(sample_ids.len());
+        w_m.write(&[sample_ids.as_slice()], sample_ids.len())
+            .unwrap();
+        w_m.bytes() - HEADER_BYTES
+    };
+    assert!(expected_frame_delta > 16);
+
     for (tag, trace, cfg) in to_replay {
         let pool = QueryPool::new(cfg.pool_capacity * UNIT);
         let sibling = Arc::new(pool.empty_grant());
@@ -2446,207 +2709,282 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
         }
         let grant = Arc::new(pool.empty_grant());
         let tmp = tempfile::tempdir().unwrap();
-        let spill = open_spill(tmp.path(), 4 * EXTENT, false);
+        let spill = open_spill(tmp.path(), 4 * EXTENT, 2 * EXTENT, false);
         let qspill = Arc::new(spill.query(None));
 
-        let mut ctx = Ctx::new(store.snapshot());
-        ctx.set_grant(Some(grant.clone()));
-        ctx.mem_limit = cfg.mem_limit * UNIT;
-
-        struct ConcreteOp<'a> {
-            ram: Option<Charge<'a>>,
-            staging: Option<Charge<'a>>,
-            writer: Option<SpillWriter>,
-            run: Option<Arc<SpillRun>>,
-            written_frames: usize,
-        }
-
-        let mut ops: [ConcreteOp<'_>; 2] = [
-            ConcreteOp {
-                ram: None,
-                staging: None,
-                writer: None,
-                run: None,
-                written_frames: 0,
-            },
-            ConcreteOp {
-                ram: None,
-                staging: None,
-                writer: None,
-                run: None,
-                written_frames: 0,
-            },
-        ];
-        let mut prefetch_pin: Option<PrefetchPinForTest<'_>> = None;
-        let mut parent_handles = Vec::new();
         let mut model_state = LedgerState::<2>::initial(&cfg);
+        let mut grant_slot = Some(grant);
+        let teardown_edge: Option<(usize, LedgerState<2>)> = {
+            let mut ctx = Ctx::new(store.snapshot());
+            ctx.set_grant(grant_slot.clone());
+            ctx.mem_limit = cfg.mem_limit * UNIT;
 
-        for &action in &trace {
-            let (next_model, expected_outcome, _) = model::step(&model_state, action, &cfg);
-            match action {
-                Action::Reserve { op, bytes } => {
-                    let res = ctx.charge(bytes * UNIT);
-                    match expected_outcome {
-                        StepOutcome::Admitted => ops[op].ram = Some(res.unwrap()),
-                        StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
-                            matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-                            "{tag}: expected Memory refusal on Reserve"
-                        ),
-                        StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
-                            matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
-                            "{tag}: expected ServerMemory refusal on Reserve, got {:?}",
-                            res.err()
-                        ),
-                        StepOutcome::Rejected(other) => {
-                            panic!("{tag}: unexpected Reserve refusal {other:?}")
-                        }
-                    }
-                }
-                Action::Grow { op, delta } => {
-                    let res = ops[op].ram.as_ref().unwrap().add(delta * UNIT);
-                    match expected_outcome {
-                        StepOutcome::Admitted => res.unwrap(),
-                        StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
-                            matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-                            "{tag}: expected Memory refusal on Grow"
-                        ),
-                        StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
-                            matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
-                            "{tag}: expected ServerMemory refusal on Grow, got {:?}",
-                            res.err()
-                        ),
-                        StepOutcome::Rejected(other) => {
-                            panic!("{tag}: unexpected Grow refusal {other:?}")
-                        }
-                    }
-                }
-                Action::Shrink { op, delta } => {
-                    let new_units = model_state.ops[op].ram_bytes - delta;
-                    ops[op]
-                        .ram
-                        .as_ref()
-                        .unwrap()
-                        .resize_for_test(new_units * UNIT)
-                        .unwrap();
-                }
-                Action::Release { op } => {
-                    ops[op].ram = None;
-                }
-                Action::CheckOutput { bytes } => {
-                    let rows = ((bytes * UNIT) / 8) as usize;
-                    let res = ctx.check_output(rows, 1);
-                    match expected_outcome {
-                        StepOutcome::Admitted => res.unwrap(),
-                        StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
-                            matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-                            "{tag}: expected Memory refusal on CheckOutput"
-                        ),
-                        StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
-                            matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
-                            "{tag}: expected ServerMemory refusal on CheckOutput"
-                        ),
-                        StepOutcome::Rejected(other) => {
-                            panic!("{tag}: unexpected CheckOutput refusal {other:?}")
-                        }
-                    }
-                }
-                Action::PromoteToLedger => {
-                    parent_handles.push(ctx.memory_parent().unwrap());
-                }
-                Action::EnterCursorMode => {
-                    ctx.enter_cursor_mode_for_test().unwrap();
-                }
-                Action::AdmitPrefetch { bytes } => {
-                    let res = ctx.admit_prefetch_for_test(bytes * UNIT);
-                    match expected_outcome {
-                        StepOutcome::Admitted => prefetch_pin = Some(res.unwrap()),
-                        StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
-                            matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-                            "{tag}: expected Memory refusal on AdmitPrefetch"
-                        ),
-                        StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
-                            matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
-                            "{tag}: expected ServerMemory refusal on AdmitPrefetch"
-                        ),
-                        StepOutcome::Rejected(other) => {
-                            panic!("{tag}: unexpected AdmitPrefetch refusal {other:?}")
-                        }
-                    }
-                }
-                Action::EndPrefetch => {
+            struct ConcreteOp<'a> {
+                ram: Option<Charge<'a>>,
+                staging: Option<Charge<'a>>,
+                writer: Option<SpillWriter>,
+                run: Option<Arc<SpillRun>>,
+                written_frames: usize,
+            }
+
+            let mut ops: [ConcreteOp<'_>; 2] = [
+                ConcreteOp {
+                    ram: None,
+                    staging: None,
+                    writer: None,
+                    run: None,
+                    written_frames: 0,
+                },
+                ConcreteOp {
+                    ram: None,
+                    staging: None,
+                    writer: None,
+                    run: None,
+                    written_frames: 0,
+                },
+            ];
+            let mut prefetch_pin: Option<PrefetchPinForTest<'_>> = None;
+            let mut parent_handles = Vec::new();
+            let mut hit_teardown = None;
+
+            for (step_idx, &action) in trace.iter().enumerate() {
+                let (next_model, expected_outcome, _) = model::step(&model_state, action, &cfg);
+
+                if matches!(action, Action::Teardown) {
+                    // Release operator/envelope state and break out of this scope so `ops`,
+                    // `parent_handles`, and `ctx` drop immediately on the `Teardown` edge!
                     prefetch_pin = None;
-                }
-                Action::ReleaseDecodeEnvelope => {
                     ctx.release_cursor_work_for_test();
+                    for slot in &mut ops {
+                        slot.ram = None;
+                        slot.staging = None;
+                        slot.writer = None;
+                        slot.run = None;
+                        slot.written_frames = 0;
+                    }
+                    parent_handles.clear();
+                    assert_eq!(ctx.live_bytes_direct(), 0, "{tag}: live leak at Teardown");
+                    hit_teardown = Some((step_idx, next_model));
+                    break;
                 }
-                Action::SiblingAcquire => {
-                    sibling.charge(cfg.granule * UNIT).unwrap();
-                }
-                Action::SiblingRelease => {
-                    sibling.release(cfg.granule * UNIT);
-                }
-                Action::BeginSpillStage { op, staging_ram } => {
-                    let res = ctx.charge(staging_ram * UNIT);
-                    match expected_outcome {
-                        StepOutcome::Admitted => ops[op].staging = Some(res.unwrap()),
-                        StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
-                            matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-                            "{tag}: expected Memory refusal on BeginSpillStage"
-                        ),
-                        StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
-                            matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
-                            "{tag}: expected ServerMemory refusal on BeginSpillStage"
-                        ),
-                        StepOutcome::Rejected(other) => {
-                            panic!("{tag}: unexpected BeginSpillStage refusal {other:?}")
+
+                match action {
+                    Action::Reserve { op, bytes } => {
+                        let res = ctx.charge(bytes * UNIT);
+                        match expected_outcome {
+                            StepOutcome::Admitted => ops[op].ram = Some(res.unwrap()),
+                            StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
+                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                                "{tag}: expected Memory refusal on Reserve"
+                            ),
+                            StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
+                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                                "{tag}: expected ServerMemory refusal on Reserve, got {:?}",
+                                res.err()
+                            ),
+                            StepOutcome::Rejected(other) => {
+                                panic!("{tag}: unexpected Reserve refusal {other:?}")
+                            }
                         }
                     }
-                }
-                Action::SpillWriteFrame { op, frame_bytes } => {
-                    if frame_bytes > cfg.spill_limit_bytes {
-                        assert_eq!(
-                            expected_outcome,
-                            StepOutcome::Rejected(RefusalKind::SpillDisk)
-                        );
-                    } else {
-                        if ops[op].writer.is_none() {
-                            let mut w = qspill.create(SpillKind::SortRun, 1).unwrap();
-                            w.set_frame_rows(sample_ids.len());
-                            ops[op].writer = Some(w);
+                    Action::Grow { op, delta } => {
+                        let res = ops[op].ram.as_ref().unwrap().add(delta * UNIT);
+                        match expected_outcome {
+                            StepOutcome::Admitted => res.unwrap(),
+                            StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
+                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                                "{tag}: expected Memory refusal on Grow"
+                            ),
+                            StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
+                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                                "{tag}: expected ServerMemory refusal on Grow, got {:?}",
+                                res.err()
+                            ),
+                            StepOutcome::Rejected(other) => {
+                                panic!("{tag}: unexpected Grow refusal {other:?}")
+                            }
                         }
-                        let w = ops[op].writer.as_mut().unwrap();
-                        w.write(&[sample_ids.as_slice()], sample_ids.len()).unwrap();
-                        ops[op].written_frames += 1;
                     }
-                }
-                Action::AbortSpillFault { op } => {
-                    ops[op].writer = None;
-                    ops[op].written_frames = 0;
-                    ops[op].staging = None;
-                }
-                Action::FinishSpillWriter { op } => {
-                    // Commit writer to readable run while keeping source RAM charged!
-                    let run = Arc::new(ops[op].writer.take().unwrap().finish().unwrap());
-                    assert_eq!(
-                        run.rows(),
-                        (ops[op].written_frames * sample_ids.len()) as u64
-                    );
-                    ops[op].run = Some(run);
-                    assert!(
-                        ops[op].ram.is_some(),
-                        "{tag}: source RAM must remain held until ReleaseSourceAfterSpill"
-                    );
-                }
-                Action::ReleaseSourceAfterSpill { op } => {
-                    ops[op].staging = None;
-                    ops[op].ram = None;
-                }
-                Action::SpillReload { op, frame_ram } => {
-                    let res = ctx.charge(frame_ram * UNIT);
-                    match expected_outcome {
+                    Action::Shrink { op, delta } => {
+                        let new_units = model_state.ops[op].ram_bytes - delta;
+                        ops[op]
+                            .ram
+                            .as_ref()
+                            .unwrap()
+                            .resize_for_test(new_units * UNIT)
+                            .unwrap();
+                    }
+                    Action::Release { op } => {
+                        ops[op].ram = None;
+                    }
+                    Action::CheckOutput { bytes } => {
+                        let rows = ((bytes * UNIT) / 8) as usize;
+                        let res = ctx.check_output(rows, 1);
+                        match expected_outcome {
+                            StepOutcome::Admitted => res.unwrap(),
+                            StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
+                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                                "{tag}: expected Memory refusal on CheckOutput"
+                            ),
+                            StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
+                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                                "{tag}: expected ServerMemory refusal on CheckOutput"
+                            ),
+                            StepOutcome::Rejected(other) => {
+                                panic!("{tag}: unexpected CheckOutput refusal {other:?}")
+                            }
+                        }
+                    }
+                    Action::PromoteToLedger => {
+                        parent_handles.push(ctx.memory_parent().unwrap());
+                    }
+                    Action::EnterCursorMode => {
+                        ctx.enter_cursor_mode_for_test().unwrap();
+                    }
+                    Action::AdmitPrefetch { bytes } => {
+                        let res = ctx.admit_prefetch_for_test(bytes * UNIT);
+                        match expected_outcome {
+                            StepOutcome::Admitted => prefetch_pin = Some(res.unwrap()),
+                            StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
+                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                                "{tag}: expected Memory refusal on AdmitPrefetch"
+                            ),
+                            StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
+                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                                "{tag}: expected ServerMemory refusal on AdmitPrefetch"
+                            ),
+                            StepOutcome::Rejected(other) => {
+                                panic!("{tag}: unexpected AdmitPrefetch refusal {other:?}")
+                            }
+                        }
+                    }
+                    Action::EndPrefetch => {
+                        prefetch_pin = None;
+                    }
+                    Action::ReleaseDecodeEnvelope => {
+                        ctx.release_cursor_work_for_test();
+                    }
+                    Action::SiblingAcquire => {
+                        sibling.charge(cfg.granule * UNIT).unwrap();
+                    }
+                    Action::SiblingRelease => {
+                        sibling.release(cfg.granule * UNIT);
+                    }
+                    Action::BeginSpillStage { op, staging_ram } => {
+                        let res = ctx.charge(staging_ram * UNIT);
+                        match expected_outcome {
+                            StepOutcome::Admitted => ops[op].staging = Some(res.unwrap()),
+                            StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
+                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                                "{tag}: expected Memory refusal on BeginSpillStage"
+                            ),
+                            StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
+                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                                "{tag}: expected ServerMemory refusal on BeginSpillStage"
+                            ),
+                            StepOutcome::Rejected(other) => {
+                                panic!("{tag}: unexpected BeginSpillStage refusal {other:?}")
+                            }
+                        }
+                    }
+                    Action::SpillWriteFrame { op, .. } => match expected_outcome {
+                        StepOutcome::Rejected(
+                            RefusalKind::SpillQueryLimit | RefusalKind::SpillServerExtent,
+                        ) => {}
                         StepOutcome::Admitted => {
-                            ops[op].ram = Some(res.unwrap());
-                            let mut reader = ops[op].run.as_ref().unwrap().reader().unwrap();
+                            if ops[op].writer.is_none() {
+                                let mut w = qspill.create(SpillKind::SortRun, 1).unwrap();
+                                assert_eq!(w.bytes(), HEADER_BYTES);
+                                w.set_frame_rows(sample_ids.len());
+                                ops[op].writer = Some(w);
+                            }
+                            let w = ops[op].writer.as_mut().unwrap();
+                            let before = w.bytes();
+                            w.write(&[sample_ids.as_slice()], sample_ids.len()).unwrap();
+                            ops[op].written_frames += 1;
+                            assert_eq!(
+                                w.bytes() - before,
+                                expected_frame_delta,
+                                "{tag}: frame write byte delta mismatch"
+                            );
+                            assert_eq!(
+                                w.bytes(),
+                                HEADER_BYTES + ops[op].written_frames as u64 * expected_frame_delta,
+                                "{tag}: serialized writer file length mismatch"
+                            );
+                        }
+                        StepOutcome::Rejected(other) => {
+                            panic!("{tag}: unexpected SpillWriteFrame refusal {other:?}")
+                        }
+                    },
+                    Action::AbortSpillFault { op } => {
+                        // Actually inject a real `Fault::Write` on the open writer and verify
+                        // the fault error payload before aborting the writer & staging RAM!
+                        if let Some(w) = ops[op].writer.as_mut() {
+                            let expected_fault_bytes = w.bytes() + expected_frame_delta;
+                            spill.inject_fault(Fault::Write, 1);
+                            let err = w
+                                .write(&[sample_ids.as_slice()], sample_ids.len())
+                                .unwrap_err();
+                            assert!(
+                                matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == qspill.limit() && b.requested == expected_fault_bytes),
+                                "{tag}: expected real Fault::Write payload (limit={}, requested={expected_fault_bytes}), got {err:?}",
+                                qspill.limit()
+                            );
+                        }
+                        ops[op].writer = None;
+                        ops[op].written_frames = 0;
+                        ops[op].staging = None;
+                    }
+                    Action::FinishSpillWriter { op } => {
+                        let writer = ops[op].writer.take().unwrap();
+                        let writer_bytes = writer.bytes();
+                        let expected_total =
+                            HEADER_BYTES + ops[op].written_frames as u64 * expected_frame_delta;
+                        assert_eq!(writer_bytes, expected_total);
+
+                        let run = Arc::new(writer.finish().unwrap());
+                        // Exact writer-to-run byte conservation (0 byte delta).
+                        assert_eq!(run.bytes(), writer_bytes, "{tag}: writer->run byte drift");
+                        assert_eq!(
+                            run.rows(),
+                            (ops[op].written_frames * sample_ids.len()) as u64
+                        );
+                        // Source RAM MUST still be held AND the finished run MUST already be readable!
+                        assert!(
+                            ops[op].ram.is_some(),
+                            "{tag}: source RAM must remain held until ReleaseSourceAfterSpill"
+                        );
+                        let mut first_reader = run.reader().unwrap();
+                        let (cols, len) = first_reader.next_frame().unwrap().unwrap();
+                        assert_eq!(len, sample_ids.len());
+                        assert_eq!(cols[0], sample_ids);
+                        drop(first_reader);
+                        ops[op].run = Some(run);
+                    }
+                    Action::ReleaseSourceAfterSpill { op } => {
+                        ops[op].staging = None;
+                        ops[op].ram = None;
+                    }
+                    Action::SpillReload { op, frame_ram } => {
+                        let res = ctx.charge(frame_ram * UNIT);
+                        match expected_outcome {
+                            StepOutcome::Admitted => {
+                                ops[op].ram = Some(res.unwrap());
+                                let mut reader = ops[op].run.as_ref().unwrap().reader().unwrap();
+                                let mut total_rows = 0usize;
+                                while let Some((cols, len)) = reader.next_frame().unwrap() {
+                                    assert_eq!(cols[0], sample_ids);
+                                    total_rows += len;
+                                }
+                                assert_eq!(total_rows, ops[op].written_frames * sample_ids.len());
+                            }
+                            StepOutcome::Rejected(_) => assert!(res.is_err()),
+                        }
+                    }
+                    Action::FinishSpill { op } => {
+                        if let Some(run) = ops[op].run.as_ref() {
+                            let mut reader = run.reader().unwrap();
                             let mut total_rows = 0usize;
                             while let Some((cols, len)) = reader.next_frame().unwrap() {
                                 assert_eq!(cols[0], sample_ids);
@@ -2654,128 +2992,159 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                             }
                             assert_eq!(total_rows, ops[op].written_frames * sample_ids.len());
                         }
-                        StepOutcome::Rejected(_) => assert!(res.is_err()),
+                        ops[op].ram = None;
+                        ops[op].run = None;
+                        ops[op].written_frames = 0;
                     }
-                }
-                Action::FinishSpill { op } => {
-                    // Always verify the committed run is readable before releasing it.
-                    if let Some(run) = ops[op].run.as_ref() {
-                        let mut reader = run.reader().unwrap();
-                        let mut total_rows = 0usize;
-                        while let Some((cols, len)) = reader.next_frame().unwrap() {
-                            assert_eq!(cols[0], sample_ids);
-                            total_rows += len;
+                    Action::CancelOp { op } => {
+                        ops[op].ram = None;
+                        ops[op].staging = None;
+                        ops[op].writer = None;
+                        ops[op].run = None;
+                        ops[op].written_frames = 0;
+                    }
+                    Action::PanicUnwind { op } => {
+                        let slot = &mut ops[op];
+                        let ram = slot.ram.take();
+                        let staging = slot.staging.take();
+                        let writer = slot.writer.take();
+                        let run = slot.run.take();
+                        slot.written_frames = 0;
+                        let pin = prefetch_pin.take();
+                        let unwound = catch_unwind(AssertUnwindSafe(move || {
+                            let _guards = (ram, staging, writer, run, pin);
+                            panic_any(InjectedUnwind(tag));
+                        }));
+                        assert_injected_unwind(unwound, tag, "BFS witness replay");
+                    }
+                    Action::CancelQuery => {
+                        prefetch_pin = None;
+                        ctx.release_cursor_work_for_test();
+                        for slot in &mut ops {
+                            slot.ram = None;
+                            slot.staging = None;
+                            slot.writer = None;
+                            slot.run = None;
+                            slot.written_frames = 0;
                         }
-                        assert_eq!(total_rows, ops[op].written_frames * sample_ids.len());
                     }
-                    ops[op].ram = None;
-                    ops[op].run = None;
-                    ops[op].written_frames = 0;
+                    Action::Teardown => unreachable!("handled above"),
                 }
-                Action::CancelOp { op } => {
-                    ops[op].ram = None;
-                    ops[op].staging = None;
-                    ops[op].writer = None;
-                    ops[op].run = None;
-                    ops[op].written_frames = 0;
-                }
-                Action::PanicUnwind { op } => {
-                    let slot = &mut ops[op];
-                    let ram = slot.ram.take();
-                    let staging = slot.staging.take();
-                    let writer = slot.writer.take();
-                    let run = slot.run.take();
-                    slot.written_frames = 0;
-                    let pin = prefetch_pin.take();
-                    let unwound = catch_unwind(AssertUnwindSafe(move || {
-                        let _guards = (ram, staging, writer, run, pin);
-                        panic_any(InjectedUnwind(tag));
-                    }));
-                    assert_injected_unwind(unwound, tag, "BFS witness replay");
-                }
-                Action::CancelQuery => {
-                    prefetch_pin = None;
-                    ctx.release_cursor_work_for_test();
-                    for slot in &mut ops {
-                        slot.ram = None;
-                        slot.staging = None;
-                        slot.writer = None;
-                        slot.run = None;
-                        slot.written_frames = 0;
-                    }
-                }
-                Action::Teardown => {
-                    prefetch_pin = None;
-                    ctx.release_cursor_work_for_test();
-                    for slot in &mut ops {
-                        slot.ram = None;
-                        slot.staging = None;
-                        slot.writer = None;
-                        slot.run = None;
-                        slot.written_frames = 0;
-                    }
-                }
+
+                // EXACT lockstep comparison of EVERY modeled vs concrete balance at EVERY edge!
+                let g = grant_slot.as_ref().unwrap();
+                assert_eq!(
+                    ctx.live_bytes_direct(),
+                    next_model.live_bytes * UNIT,
+                    "{tag}: live_bytes mismatch after {action:?}"
+                );
+                assert_eq!(
+                    ctx.mem_peak(),
+                    next_model.attempted_peak * UNIT,
+                    "{tag}: peak_bytes mismatch after {action:?}"
+                );
+                assert_eq!(
+                    ctx.prefetch_envelope_bytes_for_test(),
+                    next_model.prefetch_bytes * UNIT,
+                    "{tag}: prefetch envelope mismatch after {action:?}"
+                );
+                assert_eq!(
+                    g.used(),
+                    next_model.grant_used * UNIT,
+                    "{tag}: grant.used() mismatch after {action:?}"
+                );
+                assert_eq!(
+                    g.granted(),
+                    next_model.grant_granted * UNIT,
+                    "{tag}: grant.granted() mismatch after {action:?}"
+                );
+                assert_eq!(
+                    sibling.granted(),
+                    next_model.sibling_granted * UNIT,
+                    "{tag}: sibling.granted() mismatch after {action:?}"
+                );
+                assert_eq!(
+                    pool.granted(),
+                    next_model.pool_granted * UNIT,
+                    "{tag}: pool.granted() mismatch after {action:?}"
+                );
+
+                // Exact serialized file bytes and independently rounded server spill extents.
+                let actual_file_bytes: u64 = ops
+                    .iter()
+                    .map(|o| {
+                        o.writer.as_ref().map_or(0, |w| w.bytes())
+                            + o.run.as_ref().map_or(0, |r| r.bytes())
+                    })
+                    .sum();
+                let expected_serialized: u64 = ops
+                    .iter()
+                    .map(|o| {
+                        if o.writer.is_some() || o.run.is_some() {
+                            HEADER_BYTES + o.written_frames as u64 * expected_frame_delta
+                        } else {
+                            0
+                        }
+                    })
+                    .sum();
+                assert_eq!(
+                    actual_file_bytes, expected_serialized,
+                    "{tag}: serialized spill bytes mismatch after {action:?}"
+                );
+                assert_eq!(
+                    spill.reserved_bytes(),
+                    expected_spill_extents(actual_file_bytes),
+                    "{tag}: spill.reserved_bytes() != rounded extents of {actual_file_bytes} after {action:?}"
+                );
+                assert_eq!(
+                    actual_file_bytes > 0,
+                    next_model.disk_file_bytes > 0,
+                    "{tag}: disk presence mismatch after {action:?}"
+                );
+
+                model_state = next_model;
             }
 
-            // Lockstep verification of live_bytes, attempted peak, physical pool reservation,
-            // and exact disk file bytes vs rounded server extents after EVERY step!
+            if hit_teardown.is_none() {
+                drop(prefetch_pin);
+                drop(ops);
+                drop(parent_handles);
+                ctx.release_cursor_work_for_test();
+                assert_eq!(ctx.live_bytes_direct(), 0, "{tag}: live leak at teardown");
+                drop(ctx);
+            }
+            hit_teardown
+        };
+
+        if let Some((step_idx, next_model)) = teardown_edge {
+            // `ctx` just dropped at the end of the scope above; drop `grant` RIGHT NOW on the
+            // `Teardown` edge while `sibling` remains alive, and verify exact balances!
+            let g = grant_slot.take().unwrap();
+            assert_eq!(g.used(), 0, "{tag}: grant.used() leak at Teardown");
+            drop(g);
             assert_eq!(
-                ctx.live_bytes_direct(),
-                next_model.live_bytes * UNIT,
-                "{tag}: live_bytes mismatch after {action:?}"
-            );
-            assert_eq!(
-                ctx.mem_peak(),
-                next_model.attempted_peak * UNIT,
-                "{tag}: peak_bytes mismatch after {action:?}"
-            );
-            assert_eq!(
-                ctx.prefetch_envelope_bytes_for_test(),
-                next_model.prefetch_bytes * UNIT,
-                "{tag}: prefetch envelope mismatch after {action:?}"
+                pool.granted(),
+                next_model.pool_granted * UNIT,
+                "{tag}: pool.granted() mismatch immediately at Teardown"
             );
             assert_eq!(
                 pool.granted(),
-                grant.granted() + sibling.granted(),
-                "{tag}: pool.granted() != grant + sibling after {action:?}"
+                sibling.granted(),
+                "{tag}: query grant did not return to 0 at Teardown"
             );
-            assert!(
-                pool.granted() <= pool.capacity(),
-                "{tag}: pool.granted() exceeded capacity after {action:?}"
-            );
-
-            // Exact file bytes and rounded server extents check.
-            let actual_file_bytes: u64 = ops
-                .iter()
-                .map(|o| {
-                    o.writer.as_ref().map_or(0, |w| w.bytes())
-                        + o.run.as_ref().map_or(0, |r| r.bytes())
-                })
-                .sum();
-            assert_eq!(
-                spill.reserved_bytes(),
-                expected_spill_extents(actual_file_bytes),
-                "{tag}: spill.reserved_bytes() != rounded extents of {actual_file_bytes} after {action:?}"
-            );
-            assert_eq!(
-                actual_file_bytes > 0,
-                next_model.disk_file_bytes > 0,
-                "{tag}: disk presence mismatch after {action:?}"
-            );
-
+            assert_eq!(spill.reserved_bytes(), 0, "{tag}: spill leak at Teardown");
             model_state = next_model;
+            for &post_action in &trace[step_idx + 1..] {
+                let (_, post_outcome, _) = model::step(&model_state, post_action, &cfg);
+                assert_eq!(post_outcome, StepOutcome::Rejected(RefusalKind::Closed));
+            }
         }
 
-        // Complete teardown: release query, sibling, and spill; assert 100% return to 0.
-        drop(prefetch_pin);
-        drop(ops);
-        drop(parent_handles);
-        ctx.release_cursor_work_for_test();
-        assert_eq!(ctx.live_bytes_direct(), 0, "{tag}: live leak at teardown");
-        drop(ctx);
+        if let Some(g) = grant_slot.take() {
+            assert_eq!(g.used(), 0, "{tag}: grant leak at teardown");
+            drop(g);
+        }
         drop(qspill);
-        assert_eq!(grant.used(), 0, "{tag}: grant leak at teardown");
-        drop(grant);
         let sib_used = sibling.used();
         if sib_used > 0 {
             sibling.release(sib_used);
@@ -2787,19 +3156,20 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
     }
 }
 
-/// Deterministic two-phase concurrent test that guarantees:
-/// - Phase 1 (barrier-synchronized, 100% deterministic even under `taskset -c 0`):
-///   4 threads fill `MEM_LIMIT` on the fast path, hold all 4 fast-path charges alive
-///   across `FastMemory` -> `QueryMemoryLedger` promotion, then each thread attempts a
-///   grow that deterministically fails with `BudgetKind::Memory` (`limit == MEM_LIMIT`).
-/// - Phase 2: high-contention concurrent reserve/grow/resize/drop loop asserting every
-///   refusal on both `charge` and `add` is strictly `BudgetKind::Memory` and `live_bytes <= MEM_LIMIT`.
+/// Panic-safe, barrier-synchronized two-phase concurrent test that guarantees:
+/// - Phase 1 (100% deterministic even under `taskset -c 0`): 4 threads fill `MEM_LIMIT` on
+///   the fast path, hold all 4 charges across `FastMemory -> QueryMemoryLedger` promotion,
+///   and each deterministically observes `BudgetKind::Memory` (`limit == MEM_LIMIT`).
+/// - All assertions run ONLY AFTER all barriers have been released so a failure can never
+///   hang peer threads on a barrier.
+/// - Phase 2: high-contention concurrent reserve/grow/resize/drop stress loop asserting every
+///   refusal on both `charge` and `add` is strictly `BudgetKind::Memory`.
 #[test]
 fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
     const UNIT: u64 = 1024;
     const WORKERS: usize = 4;
     const MEM_LIMIT: u64 = 64 * UNIT;
-    const PER_WORKER: u64 = MEM_LIMIT / WORKERS as u64; // 16 * UNIT each -> exact ceiling
+    const PER_WORKER: u64 = MEM_LIMIT / WORKERS as u64;
 
     let store = Store::in_memory(StoreOptions::default());
     let pool = QueryPool::new(4 * GRANULE);
@@ -2815,7 +3185,14 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
     let barrier_refused = Arc::new(std::sync::Barrier::new(WORKERS + 1));
     let admitted_count = Arc::new(AtomicU64::new(0));
     let refused_count = Arc::new(AtomicU64::new(0));
-    let deterministic_refusals = Arc::new(AtomicU64::new(0));
+
+    struct WorkerOutcome {
+        tid: u64,
+        phase1_error: Option<String>,
+        phase1_refused_memory: bool,
+        phase1_live_during_refusal: u64,
+        phase2_error: Option<String>,
+    }
 
     let threads: Vec<_> = (0..WORKERS as u64)
         .map(|tid| {
@@ -2825,36 +3202,59 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
             let barrier_refused = barrier_refused.clone();
             let admitted = admitted_count.clone();
             let refused = refused_count.clone();
-            let det_refused = deterministic_refusals.clone();
-            std::thread::spawn(move || {
-                // Phase 1: fill MEM_LIMIT on fast path and hold across promotion.
-                let held = ctx.charge(PER_WORKER).unwrap();
-                admitted.fetch_add(1, Ordering::Relaxed);
+            std::thread::spawn(move || -> WorkerOutcome {
+                let mut phase1_error = None;
+                let mut phase1_refused_memory = false;
+                let mut phase1_live_during_refusal = 0;
+
+                // Phase 1: NEVER panic before passing all 3 barriers!
+                let held = match ctx.charge(PER_WORKER) {
+                    Ok(c) => {
+                        admitted.fetch_add(1, Ordering::Relaxed);
+                        Some(c)
+                    }
+                    Err(e) => {
+                        phase1_error = Some(format!("initial fast-path charge failed: {e:?}"));
+                        None
+                    }
+                };
                 barrier_full.wait();
                 barrier_promoted.wait();
 
-                // All 4 charges (total == MEM_LIMIT) are live on the promoted ledger:
-                // every worker's grow MUST fail with BudgetKind::Memory even on 1 CPU.
-                let grow_err = held.add(UNIT).unwrap_err();
-                assert!(
-                    matches!(grow_err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory && b.limit == MEM_LIMIT && b.requested > MEM_LIMIT),
-                    "worker {tid}: expected deterministic Memory refusal, got {grow_err:?}"
-                );
-                det_refused.fetch_add(1, Ordering::Relaxed);
-                refused.fetch_add(1, Ordering::Relaxed);
-                assert_eq!(ctx.live_bytes_direct(), MEM_LIMIT);
+                if let Some(c) = &held {
+                    match c.add(UNIT) {
+                        Err(Error::BudgetExceeded(b))
+                            if b.kind == BudgetKind::Memory
+                                && b.limit == MEM_LIMIT
+                                && b.requested > MEM_LIMIT =>
+                        {
+                            phase1_refused_memory = true;
+                            refused.fetch_add(1, Ordering::Relaxed);
+                        }
+                        other => {
+                            phase1_error = Some(format!(
+                                "expected deterministic Memory refusal (limit={MEM_LIMIT}), got {other:?}"
+                            ));
+                        }
+                    }
+                    phase1_live_during_refusal = ctx.live_bytes_direct();
+                }
 
                 barrier_refused.wait();
                 drop(held);
 
-                // Phase 2: concurrent contention stress loop.
+                // Phase 2: concurrent stress loop (collect any violation without panicking early).
+                let mut phase2_error = None;
                 for step in 0..300u64 {
                     let req = (1 + ((step + tid * 7) % 24)) * UNIT;
                     match ctx.charge(req) {
                         Ok(c) => {
                             admitted.fetch_add(1, Ordering::Relaxed);
                             let live = ctx.live_bytes_direct();
-                            assert!(live <= MEM_LIMIT, "live={live} > limit={MEM_LIMIT}");
+                            if live > MEM_LIMIT {
+                                phase2_error = Some(format!("live={live} > limit={MEM_LIMIT}"));
+                                break;
+                            }
                             let grow = (1 + ((step * 3 + tid) % 16)) * UNIT;
                             match c.add(grow) {
                                 Ok(()) => {}
@@ -2863,16 +3263,23 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
                                 {
                                     refused.fetch_add(1, Ordering::Relaxed);
                                 }
-                                Err(other) => panic!("worker {tid}: unexpected add error {other:?}"),
+                                Err(other) => {
+                                    phase2_error = Some(format!("unexpected add error: {other:?}"));
+                                    break;
+                                }
                             }
-                            if step.is_multiple_of(5) {
-                                c.resize_for_test(UNIT).unwrap();
+                            if step.is_multiple_of(5)
+                                && let Err(e) = c.resize_for_test(UNIT)
+                            {
+                                phase2_error = Some(format!("shrink resize failed: {e:?}"));
+                                break;
                             }
                             let live_after = ctx.live_bytes_direct();
-                            assert!(
-                                live_after <= MEM_LIMIT,
-                                "live_after={live_after} > limit={MEM_LIMIT}"
-                            );
+                            if live_after > MEM_LIMIT {
+                                phase2_error =
+                                    Some(format!("live_after={live_after} > limit={MEM_LIMIT}"));
+                                break;
+                            }
                             drop(c);
                         }
                         Err(Error::BudgetExceeded(b))
@@ -2880,33 +3287,66 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
                         {
                             refused.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(other) => panic!("worker {tid}: unexpected charge error {other:?}"),
+                        Err(other) => {
+                            phase2_error = Some(format!("unexpected charge error: {other:?}"));
+                            break;
+                        }
                     }
+                }
+
+                WorkerOutcome {
+                    tid,
+                    phase1_error,
+                    phase1_refused_memory,
+                    phase1_live_during_refusal,
+                    phase2_error,
                 }
             })
         })
         .collect();
 
-    // Wait until all 4 workers hold fast-path charges filling MEM_LIMIT.
+    // Main thread NEVER panics before releasing all 3 barriers!
     barrier_full.wait();
-    assert_eq!(ctx.live_bytes_direct(), MEM_LIMIT);
-    assert_eq!(ctx.mem_peak(), MEM_LIMIT);
-
-    // Promote FastMemory -> QueryMemoryLedger while all 4 fast-path charges are live.
-    let parent = ctx.memory_parent().unwrap();
-    assert_eq!(ctx.live_bytes_direct(), MEM_LIMIT);
-    assert_eq!(ctx.mem_peak(), MEM_LIMIT);
+    let live_before_promote = ctx.live_bytes_direct();
+    let peak_before_promote = ctx.mem_peak();
+    let parent_res = ctx.memory_parent();
+    let live_after_promote = ctx.live_bytes_direct();
+    let peak_after_promote = ctx.mem_peak();
     barrier_promoted.wait();
-
-    // Wait for all 4 deterministic post-promotion refusals before letting workers drop.
     barrier_refused.wait();
-    assert_eq!(
-        deterministic_refusals.load(Ordering::Acquire),
-        WORKERS as u64
-    );
 
-    for handle in threads {
-        handle.join().unwrap();
+    // Now all barriers are released; join all threads and assert every collected invariant.
+    let outcomes: Vec<WorkerOutcome> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+
+    assert_eq!(live_before_promote, MEM_LIMIT);
+    assert_eq!(peak_before_promote, MEM_LIMIT);
+    let parent = parent_res.unwrap();
+    assert_eq!(live_after_promote, MEM_LIMIT);
+    assert_eq!(peak_after_promote, MEM_LIMIT);
+
+    for o in outcomes {
+        assert!(
+            o.phase1_error.is_none(),
+            "worker {} phase 1 error: {:?}",
+            o.tid,
+            o.phase1_error
+        );
+        assert!(
+            o.phase1_refused_memory,
+            "worker {} did not observe deterministic Memory refusal",
+            o.tid
+        );
+        assert_eq!(
+            o.phase1_live_during_refusal, MEM_LIMIT,
+            "worker {} live during refusal mismatch",
+            o.tid
+        );
+        assert!(
+            o.phase2_error.is_none(),
+            "worker {} phase 2 error: {:?}",
+            o.tid,
+            o.phase2_error
+        );
     }
 
     assert!(admitted_count.load(Ordering::Relaxed) >= WORKERS as u64);
@@ -2969,8 +3409,6 @@ const Q_HASH_JOIN: &str = "SELECT ?a ?v ?b ?w ?k { ?a <urn:v> ?v . ?a <urn:k> ?k
 
 const Q_COMBINED: &str = "SELECT ?k (COUNT(*) AS ?c) (SUM(?w) AS ?sw) { ?a <urn:v> ?v . ?a <urn:k> ?k . ?b <urn:bk> ?k . ?b <urn:w> ?w . ?b <urn:x1> ?x1 } GROUP BY ?k ORDER BY DESC(?sw) ?k";
 
-/// Walk the typed `CursorPlan` tree and return counter `counter_name` from the intended
-/// operator node (matching `operator_name`), rather than scanning plan JSON text.
 fn node_counter(plan: &CursorPlan, operator_name: &str, counter_name: &str) -> Option<u64> {
     if plan.operator.operator == operator_name
         && let Some(val) = plan
@@ -3018,13 +3456,16 @@ fn eager_rows(store: &Store, q: &str, keep_order: bool) -> Vec<String> {
 struct CursorRun {
     rows: Vec<String>,
     plan: CursorPlan,
+    /// Independent admitted high-water mark observed via `MemoryMeter::live_bytes()`.
+    admitted_high_water: u64,
+    /// Historical `CursorStats::mem_peak_bytes` (attempted-output contract).
     peak: u64,
 }
 
-/// Run a strict cursor query, monitoring `meter.live_bytes()` and monotonic `mem_peak_bytes`
-/// on every batch pull, and asserting zero leaked charges, `grant.used() == 0`,
-/// `pool.granted() == 0`, and `spill.reserved_bytes() == 0` on EVERY exit path (including
-/// preparation refusal inside `select_cursor`, mid-stream refusal, and normal completion).
+/// Run a strict cursor query, tracking `admitted_high_water` (via `MemoryMeter::live_bytes()`)
+/// separately from historical attempted-output `stats.mem_peak_bytes`, and asserting zero
+/// leaked charges, `grant.used() == 0`, `pool.granted() == 0`, and `spill.reserved_bytes() == 0`
+/// on EVERY exit path.
 #[allow(clippy::too_many_arguments)]
 fn run_checked_cursor(
     store: &Store,
@@ -3057,8 +3498,6 @@ fn run_checked_cursor(
     let mut cursor = match select_res {
         Ok(cursor) => cursor,
         Err(err) => {
-            // Even on early refusal in `select_cursor`, verify 0 grant/pool/spill leaks
-            // BEFORE dropping `PoolGrant`!
             assert_eq!(
                 grant.used(),
                 0,
@@ -3083,25 +3522,34 @@ fn run_checked_cursor(
 
     let meter = cursor.memory_meter();
     let mut rows = Vec::new();
-    let mut prev_peak = 0u64;
+    let mut admitted_high_water = meter.live_bytes();
+    let mut prev_peak = cursor.stats().mem_peak_bytes;
 
     let pull_res: Result<(), Error> = (|| {
         while let Some(batch) = cursor.next_batch()? {
             let live = meter.live_bytes();
+            admitted_high_water = admitted_high_water.max(live);
             let stats = cursor.stats();
+            // Admitted live high-water MUST NEVER exceed `mem_limit`.
             assert!(
-                live <= mem_limit,
-                "live_bytes={live} exceeded mem_limit={mem_limit} mid-stream for {q}"
+                admitted_high_water <= mem_limit,
+                "admitted_high_water={admitted_high_water} exceeded mem_limit={mem_limit} for {q}"
             );
+            // Attempted-output `stats.mem_peak_bytes` MUST be monotonic and cover admitted high-water.
             assert!(
-                stats.mem_peak_bytes <= mem_limit,
-                "mem_peak_bytes={} exceeded mem_limit={mem_limit} while streaming for {q}",
+                stats.mem_peak_bytes >= admitted_high_water,
+                "mem_peak_bytes={} < admitted_high_water={admitted_high_water} for {q}",
                 stats.mem_peak_bytes
             );
             assert!(
                 stats.mem_peak_bytes >= prev_peak,
                 "mem_peak_bytes regressed {} -> {} for {q}",
                 prev_peak,
+                stats.mem_peak_bytes
+            );
+            assert!(
+                stats.mem_peak_bytes <= mem_limit,
+                "admitted streaming mem_peak_bytes={} exceeded mem_limit={mem_limit} for {q}",
                 stats.mem_peak_bytes
             );
             prev_peak = stats.mem_peak_bytes;
@@ -3117,14 +3565,14 @@ fn run_checked_cursor(
 
     let stats = cursor.stats();
     assert!(
-        stats.mem_peak_bytes >= prev_peak,
-        "final mem_peak_bytes regressed {} -> {} for {q}",
-        prev_peak,
+        admitted_high_water <= mem_limit,
+        "admitted_high_water={admitted_high_water} exceeded mem_limit={mem_limit} for {q}"
+    );
+    assert!(
+        stats.mem_peak_bytes >= prev_peak && stats.mem_peak_bytes >= admitted_high_water,
+        "final mem_peak_bytes={} regressed below prev_peak={prev_peak}/admitted={admitted_high_water} for {q}",
         stats.mem_peak_bytes
     );
-    // On successful completion (or non-output-check refusal), admitted peak is bounded by
-    // `mem_limit`. On `BudgetExceeded(Memory)` from an attempted-output check, `stats.mem_peak_bytes`
-    // may reflect the attempted output estimate (`>= mem_limit`), never admitting live bytes.
     if pull_res.is_ok() {
         assert!(
             stats.mem_peak_bytes <= mem_limit,
@@ -3177,17 +3625,11 @@ fn run_checked_cursor(
     Ok(CursorRun {
         rows,
         plan,
+        admitted_high_water,
         peak: stats.mem_peak_bytes,
     })
 }
 
-/// Shared assertion helper for one spill-capable operator under a tight `mem_limit`:
-/// 1. Unlimited run (with matched batch size) peaks above `tight_limit`.
-/// 2. Without spill, `tight_limit` fails with structured `BudgetKind::Memory` (`limit == tight_limit`)
-///    and leaks 0 bytes.
-/// 3. With spill (plain & encrypted), `tight_limit` succeeds, stays `<= tight_limit`,
-///    reports `spilledBytes > 0` on the intended plan node (`plan_op`), matches eager output,
-///    and leaks 0 RAM/disk/pool.
 #[allow(clippy::too_many_arguments)]
 fn verify_operator_tight_budget_and_spill(
     store: &Store,
@@ -3203,7 +3645,6 @@ fn verify_operator_tight_budget_and_spill(
     let expected = eager_rows(store, q, keep_order);
     assert!(!expected.is_empty(), "{label}: empty expected rows");
 
-    // 1. Matched non-spilling unlimited control run must peak above `tight_limit`.
     let unlimited = run_checked_cursor(
         store,
         q,
@@ -3227,7 +3668,6 @@ fn verify_operator_tight_budget_and_spill(
     };
     assert_eq!(unlimited_cmp, expected, "{label}: unlimited mismatch");
 
-    // 2. Tight ceiling without spill fails with structured Memory budget error and 0 leak.
     let refused = run_checked_cursor(
         store,
         q,
@@ -3245,11 +3685,9 @@ fn verify_operator_tight_budget_and_spill(
     );
     assert_eq!(pool.granted(), 0, "{label}: pool leaked after refusal");
 
-    // 3. Tight ceiling with spill (plain & encrypted) succeeds within ceiling and reports
-    //    `spilledBytes > 0` on the intended operator node in `CursorPlan`.
     for encrypted in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
-        let spill = open_spill(tmp.path(), 1 << 30, encrypted);
+        let spill = open_spill(tmp.path(), 1 << 30, 512 << 20, encrypted);
         let spilled = run_checked_cursor(
             store,
             q,
@@ -3263,8 +3701,9 @@ fn verify_operator_tight_budget_and_spill(
         .unwrap_or_else(|e| panic!("{label} (encrypted={encrypted}) failed: {e:?}"));
 
         assert!(
-            spilled.peak <= tight_limit,
-            "{label}: peak={} > tight_limit={tight_limit}",
+            spilled.admitted_high_water <= tight_limit && spilled.peak <= tight_limit,
+            "{label}: admitted={}, peak={} > tight_limit={tight_limit}",
+            spilled.admitted_high_water,
             spilled.peak
         );
         assert!(
@@ -3357,7 +3796,7 @@ fn concrete_combined_pipeline_under_tight_shared_budget() {
     let store = build_test_store(20_000);
     let pool = QueryPool::new(128 << 20);
     let tmp = tempfile::tempdir().unwrap();
-    let spill = open_spill(tmp.path(), 1 << 30, false);
+    let spill = open_spill(tmp.path(), 1 << 30, 512 << 20, false);
     let expected = eager_rows(&store, Q_COMBINED, true);
     assert!(!expected.is_empty());
 
@@ -3374,7 +3813,7 @@ fn concrete_combined_pipeline_under_tight_shared_budget() {
     )
     .unwrap();
     assert_eq!(res.rows, expected);
-    assert!(res.peak <= tight_limit, "peak={}", res.peak);
+    assert!(res.admitted_high_water <= tight_limit && res.peak <= tight_limit);
     let join_spilled = node_counter(&res.plan, "HashJoin", "spilledBytes").unwrap_or(0);
     let group_spilled = node_counter(&res.plan, "GroupBy", "spilledBytes").unwrap_or(0);
     let order_spilled = node_counter(&res.plan, "OrderBy", "spilledBytes").unwrap_or(0);
@@ -3389,14 +3828,20 @@ fn concrete_combined_pipeline_under_tight_shared_budget() {
 }
 
 /// Inject `Fault::Reserve`, `Fault::Write`, `Fault::Read`, and tight `max_spill_bytes`
-/// across all spill-capable operators with matched non-faulted controls before and after
-/// each fault (proving the exact injected fault fired and was consumed), checking structured
-/// budget limits, `live_bytes == 0`, `grant.used() == 0`, `pool.granted() == 0`, and zero
-/// leftover spill files.
+/// using DISTINCT server (`1 GiB`) vs query (`512 MiB`) spill limits so each fault correlates
+/// uniquely to its exact error path:
+/// - `Fault::Reserve` -> `BudgetKind::Spill`, `limit == SERVER_SPILL_MAX`, `requested == EXTENT` (extent multiple).
+/// - `Fault::Write` -> `BudgetKind::Spill`, `limit == QUERY_SPILL_LIMIT`, `0 < requested < QUERY_SPILL_LIMIT`.
+/// - `Fault::Read` -> `Error::Corrupt` containing `"CRC mismatch"`.
+/// - `max_spill_bytes = Some(4 KiB)` -> `BudgetKind::Spill`, `limit == 4 KiB`, `requested > 4 KiB`.
+///
+/// Each fault is bracketed by matched non-faulted controls proving the fault fired and was consumed.
 #[test]
 fn concrete_spill_fault_injection_across_all_operators() {
     const BATCH_ROWS: usize = 1024;
     const TIGHT_LIMIT: u64 = 1 << 20;
+    const SERVER_SPILL_MAX: u64 = 1 << 30; // 1 GiB (server extent limit)
+    const QUERY_SPILL_LIMIT: u64 = 512 << 20; // 512 MiB (distinct query byte limit)
     const TINY_DISK_LIMIT: u64 = 4 << 10;
 
     let store = build_test_store(25_000);
@@ -3412,9 +3857,9 @@ fn concrete_spill_fault_injection_across_all_operators() {
 
     for (label, plan_op, q, allows_cache) in operators {
         let tmp = tempfile::tempdir().unwrap();
-        let spill = open_spill(tmp.path(), 1 << 30, false);
+        let spill = open_spill(tmp.path(), SERVER_SPILL_MAX, QUERY_SPILL_LIMIT, false);
 
-        // Matched non-faulted control: proves this exact config succeeds and spills on `plan_op`.
+        // Matched non-faulted control proves this exact config succeeds and spills on `plan_op`.
         let control = run_checked_cursor(
             &store,
             q,
@@ -3431,7 +3876,7 @@ fn concrete_spill_fault_injection_across_all_operators() {
             "{label} control must spill on {plan_op}"
         );
 
-        // 1. Tight query disk spill ceiling -> structured BudgetExceeded(Spill) with limit == TINY_DISK_LIMIT.
+        // 1. Tight per-query disk ceiling -> BudgetKind::Spill with limit == TINY_DISK_LIMIT.
         let disk_err = run_checked_cursor(
             &store,
             q,
@@ -3445,71 +3890,123 @@ fn concrete_spill_fault_injection_across_all_operators() {
         .unwrap_err();
         assert!(
             matches!(&disk_err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == TINY_DISK_LIMIT && b.requested > TINY_DISK_LIMIT),
-            "{label} max_spill_bytes: expected structured Spill refusal (limit={TINY_DISK_LIMIT}), got {disk_err:?}"
+            "{label} max_spill_bytes: expected Spill(limit={TINY_DISK_LIMIT}), got {disk_err:?}"
         );
         assert!(spill_leftovers(tmp.path()).is_empty(), "{label} leftovers");
 
-        // 2-4. One-shot faults: after each faulted run fails with the expected error, a
-        //      matched non-faulted control on the SAME `Spill` must succeed, proving the
-        //      one-shot fault actually fired and was consumed (not masked by another error).
-        for (fault, expect_corrupt) in [
-            (Fault::Reserve, false),
-            (Fault::Write, false),
-            (Fault::Read, true),
-        ] {
-            spill.inject_fault(fault, 1);
-            let err = run_checked_cursor(
-                &store,
-                q,
-                TIGHT_LIMIT,
-                &pool,
-                Some(spill.clone()),
-                None,
-                BATCH_ROWS,
-                allows_cache,
-            )
-            .unwrap_err();
-            if expect_corrupt {
-                assert!(
-                    matches!(&err, Error::Corrupt(_)),
-                    "{label} {fault:?}: expected Corrupt, got {err:?}"
-                );
-            } else {
-                assert!(
-                    matches!(&err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill),
-                    "{label} {fault:?}: expected Spill refusal, got {err:?}"
-                );
-            }
-            assert_eq!(spill.reserved_bytes(), 0, "{label} {fault:?}");
-            assert!(spill_leftovers(tmp.path()).is_empty(), "{label} {fault:?}");
-            assert_eq!(pool.granted(), 0, "{label} {fault:?}");
+        // 2. Fault::Reserve -> server-level extent refusal (limit == SERVER_SPILL_MAX, requested % EXTENT == 0).
+        spill.inject_fault(Fault::Reserve, 1);
+        let reserve_err = run_checked_cursor(
+            &store,
+            q,
+            TIGHT_LIMIT,
+            &pool,
+            Some(spill.clone()),
+            None,
+            BATCH_ROWS,
+            allows_cache,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &reserve_err,
+                Error::BudgetExceeded(b)
+                    if b.kind == BudgetKind::Spill
+                        && b.limit == SERVER_SPILL_MAX
+                        && b.requested >= EXTENT
+                        && b.requested.is_multiple_of(EXTENT)
+            ),
+            "{label} Fault::Reserve: expected server-extent Spill(limit={SERVER_SPILL_MAX}, requested=k*EXTENT), got {reserve_err:?}"
+        );
+        assert_eq!(spill.reserved_bytes(), 0, "{label} Fault::Reserve");
+        assert!(spill_leftovers(tmp.path()).is_empty(), "{label}");
+        let post_reserve = run_checked_cursor(
+            &store,
+            q,
+            TIGHT_LIMIT,
+            &pool,
+            Some(spill.clone()),
+            None,
+            BATCH_ROWS,
+            allows_cache,
+        )
+        .unwrap();
+        assert_eq!(post_reserve.rows.len(), control.rows.len());
 
-            // Post-fault control proves the one-shot fault was consumed by the faulted run.
-            let post = run_checked_cursor(
-                &store,
-                q,
-                TIGHT_LIMIT,
-                &pool,
-                Some(spill.clone()),
-                None,
-                BATCH_ROWS,
-                allows_cache,
-            )
-            .unwrap_or_else(|e| {
-                panic!("{label} post-{fault:?} control failed (fault did not fire?): {e:?}")
-            });
-            assert_eq!(
-                post.rows.len(),
-                control.rows.len(),
-                "{label} post-{fault:?}"
-            );
-        }
+        // 3. Fault::Write -> query-level write refusal (limit == QUERY_SPILL_LIMIT, 0 < requested < QUERY_SPILL_LIMIT).
+        spill.inject_fault(Fault::Write, 1);
+        let write_err = run_checked_cursor(
+            &store,
+            q,
+            TIGHT_LIMIT,
+            &pool,
+            Some(spill.clone()),
+            None,
+            BATCH_ROWS,
+            allows_cache,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &write_err,
+                Error::BudgetExceeded(b)
+                    if b.kind == BudgetKind::Spill
+                        && b.limit == QUERY_SPILL_LIMIT
+                        && b.requested > 0
+                        && b.requested < QUERY_SPILL_LIMIT
+            ),
+            "{label} Fault::Write: expected query-write Spill(limit={QUERY_SPILL_LIMIT}, 0<requested<limit), got {write_err:?}"
+        );
+        assert_eq!(spill.reserved_bytes(), 0, "{label} Fault::Write");
+        assert!(spill_leftovers(tmp.path()).is_empty(), "{label}");
+        let post_write = run_checked_cursor(
+            &store,
+            q,
+            TIGHT_LIMIT,
+            &pool,
+            Some(spill.clone()),
+            None,
+            BATCH_ROWS,
+            allows_cache,
+        )
+        .unwrap();
+        assert_eq!(post_write.rows.len(), control.rows.len());
+
+        // 4. Fault::Read -> Error::Corrupt with explicit frame CRC mismatch detail.
+        spill.inject_fault(Fault::Read, 1);
+        let read_err = run_checked_cursor(
+            &store,
+            q,
+            TIGHT_LIMIT,
+            &pool,
+            Some(spill.clone()),
+            None,
+            BATCH_ROWS,
+            allows_cache,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&read_err, Error::Corrupt(msg) if msg.contains("CRC mismatch")),
+            "{label} Fault::Read: expected Corrupt(\"spill frame: CRC mismatch\"), got {read_err:?}"
+        );
+        assert_eq!(spill.reserved_bytes(), 0, "{label} Fault::Read");
+        assert!(spill_leftovers(tmp.path()).is_empty(), "{label}");
+        let post_read = run_checked_cursor(
+            &store,
+            q,
+            TIGHT_LIMIT,
+            &pool,
+            Some(spill.clone()),
+            None,
+            BATCH_ROWS,
+            allows_cache,
+        )
+        .unwrap();
+        assert_eq!(post_read.rows.len(), control.rows.len());
+        assert_eq!(pool.granted(), 0, "{label}");
     }
 }
 
-/// Exercise cancellation (pre-pull and mid-stream), early cursor drop, and tight
-/// `QueryPool` exhaustion (`ServerMemory`) across all four spill-capable operators,
-/// asserting 100% release of `live_bytes`, `grant.used()`, `pool.granted()`, and spill files.
 #[test]
 fn concrete_cancellation_early_drop_and_server_pool_unwind() {
     const TIGHT_LIMIT: u64 = 1 << 20;
@@ -3532,7 +4029,7 @@ fn concrete_cancellation_early_drop_and_server_pool_unwind() {
     for (label, q) in operators {
         let pool = QueryPool::new(128 << 20);
         let tmp = tempfile::tempdir().unwrap();
-        let spill = open_spill(tmp.path(), 1 << 30, false);
+        let spill = open_spill(tmp.path(), 1 << 30, 512 << 20, false);
 
         // A. Pre-pull cancellation.
         {
@@ -3636,8 +4133,7 @@ fn concrete_cancellation_early_drop_and_server_pool_unwind() {
             assert!(spill_leftovers(tmp.path()).is_empty(), "{label}");
         }
 
-        // D. Tight server `QueryPool` ceiling below `max_memory_bytes` (no spill):
-        //    must fail with structured `ServerMemory` (`limit == TINY_POOL_CAP`) and zero leaks.
+        // D. Tight server `QueryPool` ceiling below `max_memory_bytes` (no spill).
         {
             let tiny_pool = QueryPool::new(TINY_POOL_CAP);
             let err = run_checked_cursor(&store, q, 64 << 20, &tiny_pool, None, None, 1024, false)
@@ -3651,10 +4147,6 @@ fn concrete_cancellation_early_drop_and_server_pool_unwind() {
     }
 }
 
-/// Panic while consuming a spilling cursor across all four operators, verifying the
-/// preconditions (nonempty held `QueryBatch`, positive `meter.live_bytes()`, AND positive
-/// active `spill.reserved_bytes()`) right before injecting a dedicated `InjectedUnwind`
-/// payload, and verifying 100% release of RAM, grant, pool, and spill files after unwind.
 #[test]
 fn concrete_panic_unwind_during_cursor_consumption_releases_all_charges() {
     let store = build_test_store(25_000);
@@ -3674,7 +4166,7 @@ fn concrete_panic_unwind_during_cursor_consumption_releases_all_charges() {
         let pool = QueryPool::new(128 << 20);
         let grant = Arc::new(pool.empty_grant());
         let tmp = tempfile::tempdir().unwrap();
-        let spill = open_spill(tmp.path(), 1 << 30, false);
+        let spill = open_spill(tmp.path(), 1 << 30, 512 << 20, false);
         let opts = QueryOptions {
             max_memory_bytes: Some(tight_limit),
             grant: Some(grant.clone()),
@@ -3690,7 +4182,6 @@ fn concrete_panic_unwind_during_cursor_consumption_releases_all_charges() {
         let spill_check = spill.clone();
 
         let unwound = catch_unwind(AssertUnwindSafe(move || {
-            // Pull until spill is actively open on disk while holding a nonempty batch.
             let mut active_batch = None;
             while let Some(batch) = cursor.next_batch().unwrap() {
                 assert!(!batch.is_empty(), "{label}: empty batch");
@@ -3715,8 +4206,6 @@ fn concrete_panic_unwind_during_cursor_consumption_releases_all_charges() {
                 "{label}: spill.reserved_bytes() must be positive right before panic unwind"
             );
             assert!(cursor.stats().mem_peak_bytes <= tight_limit);
-            // Panic with dedicated marker while `held_batch` and `cursor` (with open spill
-            // files) are live on the unwinding stack.
             let _keep_alive = (&held_batch, &cursor);
             panic_any(InjectedUnwind(label));
         }));
