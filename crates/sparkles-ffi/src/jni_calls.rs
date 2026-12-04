@@ -28,9 +28,9 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 use uniffi::{Handle, HandleAlloc, Lift, Lower};
 
-/// Changes when an entry point's signature changes; the Kotlin side checks it before it
-/// turns these calls on.
-const ABI_VERSION: jint = 4;
+/// Changes when an entry point's signature or serialized wire layout changes; the Kotlin side
+/// checks it before turning these calls on.
+const ABI_VERSION: jint = 5;
 
 type Env = *mut JNIEnv;
 

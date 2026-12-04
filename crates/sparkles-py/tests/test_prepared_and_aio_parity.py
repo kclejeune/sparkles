@@ -639,21 +639,33 @@ def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
             class DelayedCsvStream:
                 def __init__(self) -> None:
                     self._sent = False
+                    self.eof_at: float | None = None
 
                 def read(self, _n: int = -1) -> bytes:
                     if self._sent:
+                        if self.eof_at is None:
+                            self.eof_at = time.monotonic()
                         return b""
-                    time.sleep(0.03)
+                    time.sleep(0.20)
                     self._sent = True
                     return slow_csv_bytes
 
+            stream = DelayedCsvStream()
+            started = time.monotonic()
             with pytest.raises(sparkles.QueryTimeoutError):
                 await ds.load(
-                    DelayedCsvStream(),
+                    stream,
                     "csv",
                     template=slow_tmpl_path,
-                    timeout=0.06,
+                    timeout=0.30,
                 )
+            finished = time.monotonic()
+            # Input reached EOF (and pre-batch ran) well before the 0.30s deadline, and
+            # template evaluation timed out near the original 0.30s absolute deadline
+            # rather than getting a fresh 0.30s relative timeout after the 0.20s read.
+            assert stream.eof_at is not None
+            assert (stream.eof_at - started) < 0.28
+            assert (finished - started) < 0.45
             assert await ds.count() == 0
 
             # 5. Failed aio.Transaction.extend after >64 items caught inside transaction

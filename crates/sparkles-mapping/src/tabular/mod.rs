@@ -2658,8 +2658,8 @@ mod post_eof_control_tests {
 
     #[test]
     fn post_eof_template_query_honours_absolute_deadline() {
-        // Two-statement template with an expensive cross-join over VALUES so evaluation
-        // crosses the original absolute deadline even after reading finishes before it.
+        // Expensive VALUES cross-join template so evaluation crosses the original
+        // absolute deadline even after reading finishes and the pre-batch check passes.
         let mut csv = String::from("id,name\n");
         for i in 0..400 {
             csv.push_str(&format!("{i},row{i}\n"));
@@ -2684,22 +2684,41 @@ mod post_eof_control_tests {
             },
             "slow.csv",
         );
-        // Set an absolute deadline 15ms from now (NOT a per-query relative timeout) so
-        // reading succeeds, pre-batch passes, and the template query itself times out.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(15);
+
+        let eof_seen = Arc::new(AtomicBool::new(false));
+        let reader = CancelAtEofReader {
+            data: std::io::Cursor::new(csv.into_bytes()),
+            cancel: eof_seen.clone(),
+        };
+
+        // Give reading + pre-batch check ample headroom (80ms) while keeping opts.check
+        // infallible so the ONLY source of Error::Timeout is opts.query.deadline inside
+        // template query evaluation itself.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+        let pre_batch_before_deadline = Arc::new(AtomicBool::new(false));
+        let pre_batch_flag = pre_batch_before_deadline.clone();
+        let eof_for_check = eof_seen.clone();
+        opts.query.timeout = None;
         opts.query.deadline = Some(deadline);
         opts.check = Some(Arc::new(move || {
-            if std::time::Instant::now() >= deadline {
-                Err(Error::Timeout)
-            } else {
-                Ok(())
+            if eof_for_check.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                pre_batch_flag.store(true, Ordering::SeqCst);
             }
+            Ok(())
         }));
-        let err =
-            to_ntriples_file(std::io::Cursor::new(csv.into_bytes()), &opts, None).unwrap_err();
+
+        let err = to_ntriples_file(reader, &opts, None).unwrap_err();
         assert!(
             matches!(err, Error::Timeout),
             "expected Timeout from absolute deadline during template evaluation, got {err:?}"
+        );
+        assert!(
+            eof_seen.load(Ordering::SeqCst),
+            "expected CSV input to be fully read before template evaluation"
+        );
+        assert!(
+            pre_batch_before_deadline.load(Ordering::SeqCst),
+            "expected pre-batch check to pass after EOF and before the deadline expired"
         );
     }
 
