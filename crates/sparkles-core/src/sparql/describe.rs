@@ -697,6 +697,15 @@ impl<'a> IntoIterator for Quads<'a> {
     }
 }
 
+/// Temporary per-subject index of RDF 1.1 reification statements
+/// (`?r rdf:subject s ; rdf:predicate ?p ; rdf:object ?o`) scoped to one `Dir::Out`
+/// expansion of `s`. Retains every valid `(p, o)` pairing within the same graph for
+/// multi-valued statements and releases its query-memory credit on drop.
+struct SubjectReifiers<'a> {
+    by_po: FxHashMap<(Id, Id), Vec<(Id, u64)>>,
+    _charge: DescriptionCharge<'a>,
+}
+
 impl<'a> Describer<'a> {
     fn reserve(&mut self, bytes: u64) -> Result<()> {
         self.bytes = self.bytes.saturating_add(bytes);
@@ -789,7 +798,12 @@ impl<'a> Describer<'a> {
                 Dir::Out => Perm::Spo,
                 Dir::In => Perm::Osp,
             };
-            for [s, p, o, g] in self.quads(perm, &[it.node.0])? {
+            let quads = self.quads(perm, &[it.node.0])?;
+            let hoist_rdf11 = it.dir == Dir::Out
+                && self.statement.is_some()
+                && self.has_multiple_uncached_triples(&quads, it.src);
+            let mut hoisted_rdf11: Option<SubjectReifiers<'a>> = None;
+            for &[s, p, o, g] in quads.iter() {
                 let srcs: Vec<Source> = match it.src {
                     Some(src) => self.accepts(src, g.0).then_some(src).into_iter().collect(),
                     None => self.sources(g.0).collect(),
@@ -812,7 +826,14 @@ impl<'a> Describer<'a> {
                         _ => {}
                     }
                     if self.reifies.is_some() || self.statement.is_some() {
-                        for r in self.reifiers_of(s, p, o, src)? {
+                        if hoist_rdf11
+                            && hoisted_rdf11.is_none()
+                            && !self.reifiers.contains_key(&(s, p, o))
+                            && !self.at_triple_limit()
+                        {
+                            hoisted_rdf11 = Some(self.index_subject_statements(s, &quads)?);
+                        }
+                        for r in self.reifiers_of(s, p, o, src, hoisted_rdf11.as_ref())? {
                             self.push(r, Some(src), Dir::Out, next)?;
                             if self.opts.mode == DescribeMode::Scbd {
                                 self.push(r, Some(src), Dir::In, next)?;
@@ -895,9 +916,139 @@ impl<'a> Describer<'a> {
         Ok(())
     }
 
+    fn has_multiple_uncached_triples(&self, quads: &[[Id; 4]], item_src: Option<Source>) -> bool {
+        let mut first_po: Option<(Id, Id)> = None;
+        for &[s, p, o, g] in quads {
+            let visible = match item_src {
+                Some(src) => self.accepts(src, g.0),
+                None => self.sources(g.0).next().is_some(),
+            };
+            if !visible || self.reifiers.contains_key(&(s, p, o)) {
+                continue;
+            }
+            match first_po {
+                None => first_po = Some((p, o)),
+                Some(prev) if prev != (p, o) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn at_triple_limit(&self) -> bool {
+        self.opts
+            .max_triples
+            .is_some_and(|m| self.emitted.saturating_add(self.out.len() as u64) >= m)
+    }
+
+    /// Index RDF 1.1 candidate statements whose `rdf:subject` is `s` once for a
+    /// high-degree subject's `Dir::Out` expansion. `quads` is sorted in `SPO` order
+    /// (`[s, p, o, g]`). Every graph visible to any source of this query is indexed so
+    /// cached entries remain complete across sources, and caller visibility
+    /// (`self.accepts(src, g)`) is verified after lookup.
+    fn index_subject_statements(&self, s: Id, quads: &[[Id; 4]]) -> Result<SubjectReifiers<'a>> {
+        let mut map_bytes = 256u64;
+        let mut map_charge = DescriptionCharge::new(self.ctx, map_bytes)?;
+        let mut by_po: FxHashMap<(Id, Id), Vec<(Id, u64)>> = FxHashMap::default();
+        let Some([rs, rp, ro]) = self.statement else {
+            return Ok(SubjectReifiers {
+                by_po,
+                _charge: map_charge,
+            });
+        };
+        let stmt_quads = self.quads(Perm::Pos, &[rs.0, s.0])?;
+        if stmt_quads.is_empty() {
+            return Ok(SubjectReifiers {
+                by_po,
+                _charge: map_charge,
+            });
+        }
+        let mut idx = 0usize;
+        let mut steps = 0usize;
+        while idx < stmt_quads.len() {
+            self.ctx.check()?;
+            let r = stmt_quads[idx][0];
+            // `Perm::Pos` returns rows in `(r, g)` order, so all graphs for `r` are contiguous.
+            let mut r_bytes = 256u64;
+            let mut r_charge = DescriptionCharge::new(self.ctx, r_bytes)?;
+            let mut graphs: Vec<u64> = Vec::new();
+            while idx < stmt_quads.len() && stmt_quads[idx][0] == r {
+                let g = stmt_quads[idx][3].0;
+                idx += 1;
+                if self.sources(g).next().is_some() {
+                    r_bytes = r_bytes.saturating_add(16);
+                    r_charge.resize(r_bytes)?;
+                    graphs.push(g);
+                }
+            }
+            if graphs.is_empty() {
+                continue;
+            }
+            let pred_quads = self.quads(Perm::Spo, &[r.0, rp.0])?;
+            r_bytes = r_bytes.saturating_add((graphs.len() as u64).saturating_mul(64));
+            r_charge.resize(r_bytes)?;
+            let mut preds_by_g: Vec<Vec<Id>> = vec![Vec::new(); graphs.len()];
+            let mut any_pred = false;
+            for &[_, _, p, g] in pred_quads.iter() {
+                steps = steps.wrapping_add(1);
+                if steps.is_multiple_of(4096) {
+                    self.ctx.check()?;
+                }
+                if let Ok(gi) = graphs.binary_search(&g.0)
+                    && quads.binary_search_by_key(&p.0, |q| q[1].0).is_ok()
+                {
+                    r_bytes = r_bytes.saturating_add(16);
+                    r_charge.resize(r_bytes)?;
+                    preds_by_g[gi].push(p);
+                    any_pred = true;
+                }
+            }
+            drop(pred_quads);
+            if !any_pred {
+                continue;
+            }
+            let obj_quads = self.quads(Perm::Spo, &[r.0, ro.0])?;
+            for &[_, _, o, g] in obj_quads.iter() {
+                steps = steps.wrapping_add(1);
+                if steps.is_multiple_of(4096) {
+                    self.ctx.check()?;
+                }
+                let Ok(gi) = graphs.binary_search(&g.0) else {
+                    continue;
+                };
+                for &p in &preds_by_g[gi] {
+                    steps = steps.wrapping_add(1);
+                    if steps.is_multiple_of(4096) {
+                        self.ctx.check()?;
+                    }
+                    if quads
+                        .binary_search_by_key(&(p.0, o.0), |q| (q[1].0, q[2].0))
+                        .is_ok()
+                    {
+                        let add = if by_po.contains_key(&(p, o)) { 32 } else { 256 };
+                        map_bytes = map_bytes.saturating_add(add);
+                        map_charge.resize(map_bytes)?;
+                        by_po.entry((p, o)).or_default().push((r, g.0));
+                    }
+                }
+            }
+        }
+        Ok(SubjectReifiers {
+            by_po,
+            _charge: map_charge,
+        })
+    }
+
     /// The reifiers of the triple `s p o` in `src`: RDF 1.2's `?r rdf:reifies <<( s p o )>>`
     /// and RDF 1.1's `?r rdf:subject s ; rdf:predicate p ; rdf:object o`.
-    fn reifiers_of(&mut self, s: Id, p: Id, o: Id, src: Source) -> Result<Vec<Id>> {
+    fn reifiers_of(
+        &mut self,
+        s: Id,
+        p: Id,
+        o: Id,
+        src: Source,
+        hoisted_rdf11: Option<&SubjectReifiers<'a>>,
+    ) -> Result<Vec<Id>> {
         if !self.reifiers.contains_key(&(s, p, o)) {
             let mut found: Vec<(Id, u64)> = Vec::new();
             if let Some(reifies) = self.reifies {
@@ -917,16 +1068,25 @@ impl<'a> Describer<'a> {
                 }
             }
             if let Some([rs, rp, ro]) = self.statement {
-                for [r, _, _, g] in self.quads(Perm::Pos, &[rs.0, s.0])? {
-                    let has = |pred: Id, obj: Id| -> Result<bool> {
-                        Ok(self
-                            .quads(Perm::Spo, &[r.0, pred.0, obj.0])?
-                            .iter()
-                            .any(|q| q[3] == g))
-                    };
-                    if has(rp, p)? && has(ro, o)? {
-                        self.reserve(128)?;
-                        found.push((r, g.0));
+                if let Some(subj_idx) = hoisted_rdf11 {
+                    if let Some(matches) = subj_idx.by_po.get(&(p, o)) {
+                        for &(r, g) in matches {
+                            self.reserve(128)?;
+                            found.push((r, g));
+                        }
+                    }
+                } else {
+                    for [r, _, _, g] in self.quads(Perm::Pos, &[rs.0, s.0])? {
+                        let has = |pred: Id, obj: Id| -> Result<bool> {
+                            Ok(self
+                                .quads(Perm::Spo, &[r.0, pred.0, obj.0])?
+                                .iter()
+                                .any(|q| q[3] == g))
+                        };
+                        if has(rp, p)? && has(ro, o)? {
+                            self.reserve(128)?;
+                            found.push((r, g.0));
+                        }
                     }
                 }
             }
@@ -1028,5 +1188,512 @@ mod retained_output_tests {
         ));
         assert_eq!(ctx.live_bytes(), baseline);
         assert_eq!(foreign.live_bytes(), other);
+    }
+}
+
+#[cfg(test)]
+mod reification_hoisting_tests {
+    use super::*;
+    use crate::access::{GraphAccess, GraphRule, Graphs};
+    use crate::io::Source as LoadSource;
+    use crate::sparql::{CursorOptions, QueryExecution, QueryOptions, query, query_cursor};
+    use crate::store::{Store, StoreOptions};
+    use oxrdfio::RdfFormat;
+    use std::collections::BTreeSet;
+
+    const EX: &str = "http://example.org/";
+
+    fn load_trig(trig: &str) -> Store {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[LoadSource::from_bytes(
+                trig.as_bytes().to_vec(),
+                RdfFormat::TriG,
+                None,
+            )])
+            .unwrap();
+        store
+    }
+
+    fn eager_describe(store: &Store, q: &str, opts: &QueryOptions) -> BTreeSet<String> {
+        let res = query(store.snapshot(), q, opts).unwrap();
+        res.triples().iter().map(ToString::to_string).collect()
+    }
+
+    fn streamed_describe(store: &Store, q: &str, opts: &QueryOptions) -> BTreeSet<String> {
+        let copts = CursorOptions {
+            batch_rows: 1,
+            ..Default::default()
+        };
+        let QueryExecution::Graph(mut cur) =
+            query_cursor(store.snapshot(), q, opts, &copts).unwrap()
+        else {
+            panic!("expected Graph cursor");
+        };
+        let mut out = BTreeSet::new();
+        while let Some(batch) = cur.next_batch().unwrap() {
+            for quad in batch.quads() {
+                out.insert(
+                    Triple::new(
+                        quad.subject.clone(),
+                        quad.predicate.clone(),
+                        quad.object.clone(),
+                    )
+                    .to_string(),
+                );
+            }
+        }
+        out
+    }
+
+    /// Directly compares `reifiers_of` with hoisted `SubjectReifiers` against the unhoisted
+    /// per-triple lookup across every outgoing triple of `subject_iri` and every visible source.
+    fn assert_hoisted_matches_direct_oracle(
+        store: &Store,
+        subject_iri: &str,
+        opts: &QueryOptions,
+        explicit: bool,
+    ) {
+        let snap = store.snapshot();
+        let mut ctx = Ctx::new(snap.clone());
+        ctx.graphs = opts.graphs.clone();
+        if !opts.default_graph_uris.is_empty() {
+            ctx.dataset.default = Some(
+                opts.default_graph_uris
+                    .iter()
+                    .filter_map(|u| snap.lookup_iri(u))
+                    .collect(),
+            );
+        }
+        if !opts.named_graph_uris.is_empty() {
+            ctx.dataset.named = Some(
+                opts.named_graph_uris
+                    .iter()
+                    .filter_map(|u| snap.lookup_iri(u))
+                    .collect(),
+            );
+        }
+        if let Some(access) = &opts.graphs {
+            crate::sparql::restrict_ctx(&mut ctx, Some(access)).unwrap();
+        }
+        let setup = setup(&ctx, &opts.describe, explicit).unwrap();
+        let make_describer = || Describer {
+            ctx: &ctx,
+            opts: &opts.describe,
+            default: setup.default.clone(),
+            named: setup.named.clone(),
+            inferred: setup.inferred,
+            reifies: setup.reifies,
+            statement: setup.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+        };
+        let s_id = snap.lookup_iri(subject_iri).expect("subject present");
+        let mut d_hoisted = make_describer();
+        let mut d_direct = make_describer();
+        let quads = d_hoisted.quads(Perm::Spo, &[s_id.0]).unwrap();
+        let subj_idx = d_hoisted.index_subject_statements(s_id, &quads).unwrap();
+        for &[s, p, o, g] in quads.iter() {
+            let srcs: Vec<Source> = d_hoisted.sources(g.0).collect();
+            for src in srcs {
+                let got = d_hoisted
+                    .reifiers_of(s, p, o, src, Some(&subj_idx))
+                    .unwrap();
+                let want = d_direct.reifiers_of(s, p, o, src, None).unwrap();
+                assert_eq!(
+                    got, want,
+                    "hoisted reifiers mismatch for ({s:?}, {p:?}, {o:?}) in {src:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_valued_rdf11_statements_and_graph_isolation() {
+        let trig = format!(
+            "@prefix ex: <{EX}> .
+             @prefix rdf: <{RDF}> .
+             ex:hub ex:p1 ex:o1, ex:o2, ex:o3 ;
+                    ex:p2 ex:o1, ex:o2 .
+             # Multi-valued statement covering all 4 pairings of (p1, p2) x (o1, o2).
+             ex:mv rdf:subject ex:hub ;
+                   rdf:predicate ex:p1, ex:p2 ;
+                   rdf:object ex:o1, ex:o2 ;
+                   ex:note \"mv-default\" .
+             # Partial multi-valued statement: only (p1, o3) exists on ex:hub.
+             ex:partial rdf:subject ex:hub ;
+                        rdf:predicate ex:p1, ex:p_missing ;
+                        rdf:object ex:o3, ex:o_missing ;
+                        ex:note \"partial-default\" .
+             # Statement with matching subject and predicate but no matching object.
+             ex:nomatch rdf:subject ex:hub ;
+                        rdf:predicate ex:p1 ;
+                        rdf:object ex:o_missing ;
+                        ex:note \"should-not-appear\" .
+             GRAPH ex:g1 {{
+                 ex:hub ex:p1 ex:o1, ex:o2 .
+                 ex:sameId rdf:subject ex:hub ;
+                           rdf:predicate ex:p1 ;
+                           rdf:object ex:o1 ;
+                           ex:note \"same-in-g1\" .
+                 ex:split rdf:subject ex:hub ;
+                          rdf:object ex:o1 ;
+                          ex:note \"split-g1\" .
+             }}
+             GRAPH ex:g2 {{
+                 ex:hub ex:p2 ex:o2 ;
+                        ex:p1 ex:o2 .
+                 ex:sameId rdf:subject ex:hub ;
+                           rdf:predicate ex:p2 ;
+                           rdf:object ex:o2 ;
+                           ex:note \"same-in-g2\" .
+                 ex:split rdf:predicate ex:p1 ;
+                          ex:note \"split-g2\" .
+             }}"
+        );
+        let store = load_trig(&trig);
+        let q = format!("PREFIX ex: <{EX}> DESCRIBE ex:hub");
+        let opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &opts, false);
+        let eager = eager_describe(&store, &q, &opts);
+        let streamed = streamed_describe(&store, &q, &opts);
+        assert_eq!(eager, streamed);
+
+        // Both multi-valued statements appear; non-matching and split-graph statements do not.
+        assert!(eager.iter().any(|t| t.contains("mv-default")));
+        assert!(eager.iter().any(|t| t.contains("partial-default")));
+        assert!(!eager.iter().any(|t| t.contains("should-not-appear")));
+        assert!(!eager.iter().any(|t| t.contains("split-g1")));
+        assert!(!eager.iter().any(|t| t.contains("split-g2")));
+
+        // Per-graph isolation for ex:sameId: FROM g1 gets only g1's annotation, FROM g2 gets only g2's.
+        let opts_g1 = QueryOptions {
+            no_cache: true,
+            default_graph_uris: vec![format!("{EX}g1")],
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &opts_g1, true);
+        let g1_eager = eager_describe(&store, &q, &opts_g1);
+        let g1_streamed = streamed_describe(&store, &q, &opts_g1);
+        assert_eq!(g1_eager, g1_streamed);
+        assert!(g1_eager.iter().any(|t| t.contains("same-in-g1")));
+        assert!(!g1_eager.iter().any(|t| t.contains("same-in-g2")));
+
+        // Even in g1+g2 union default, ex:sameId must NOT cross-pair (p1 from g1, o2 from g2)
+        // when querying a graph containing only (hub, p1, o2).
+        let trig_cross = format!(
+            "@prefix ex: <{EX}> .
+             @prefix rdf: <{RDF}> .
+             GRAPH ex:g1 {{
+                 ex:hub ex:p1 ex:o2 ; ex:p9 ex:o9 .
+                 ex:sameId rdf:subject ex:hub ; rdf:predicate ex:p1 ; rdf:object ex:o1 ;
+                           ex:note \"cross-must-not-match\" .
+             }}
+             GRAPH ex:g2 {{
+                 ex:sameId rdf:subject ex:hub ; rdf:predicate ex:p2 ; rdf:object ex:o2 ;
+                           ex:note \"cross-must-not-match\" .
+             }}"
+        );
+        let store_cross = load_trig(&trig_cross);
+        let opts_union = QueryOptions {
+            no_cache: true,
+            default_graph_uris: vec![format!("{EX}g1"), format!("{EX}g2")],
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store_cross, &format!("{EX}hub"), &opts_union, true);
+        let cross = eager_describe(&store_cross, &q, &opts_union);
+        assert!(!cross.iter().any(|t| t.contains("cross-must-not-match")));
+    }
+
+    #[test]
+    fn high_degree_subject_mixed_rdf11_and_rdf12_parity() {
+        let mut trig = format!("@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n");
+        for i in 0..100 {
+            trig.push_str(&format!("ex:hub ex:p{i} ex:o{i} .\n"));
+            if i % 10 == 0 {
+                trig.push_str(&format!(
+                    "ex:st11_{i} a rdf:Statement ; rdf:subject ex:hub ; rdf:predicate ex:p{i} ; rdf:object ex:o{i} ; ex:tag \"v11-{i}\" .\n"
+                ));
+            }
+            if i % 7 == 0 {
+                trig.push_str(&format!(
+                    "ex:st12_{i} rdf:reifies <<( ex:hub ex:p{i} ex:o{i} )>> ; ex:tag \"v12-{i}\" .\n"
+                ));
+            }
+        }
+        // Multi-valued RDF 1.1 statement spanning several triples on the high-degree hub.
+        trig.push_str(
+            "ex:mvHub rdf:subject ex:hub ; rdf:predicate ex:p3, ex:p4 ; rdf:object ex:o3, ex:o4 ; ex:tag \"mv-hub\" .\n",
+        );
+        // Nested RDF 1.2 reifier of a reifier's triple.
+        trig.push_str(
+            "ex:st12_nested rdf:reifies <<( ex:st12_0 ex:tag \"v12-0\" )>> ; ex:nested \"yes\" .\n",
+        );
+        // High-degree subject with zero rdf:subject statements (empty fast exit).
+        for i in 0..80 {
+            trig.push_str(&format!("ex:hubEmpty ex:p{i} ex:e{i} .\n"));
+        }
+        let store = load_trig(&trig);
+
+        let modes = [
+            DescribeOptions::default(),
+            DescribeOptions {
+                mode: DescribeMode::Scbd,
+                ..Default::default()
+            },
+            DescribeOptions {
+                mode: DescribeMode::Outgoing,
+                ..Default::default()
+            },
+            DescribeOptions {
+                reifiers: false,
+                ..Default::default()
+            },
+            DescribeOptions {
+                max_triples: Some(25),
+                ..Default::default()
+            },
+            DescribeOptions {
+                max_depth: Some(2),
+                ..Default::default()
+            },
+        ];
+
+        for desc_opts in &modes {
+            let opts = QueryOptions {
+                no_cache: true,
+                describe: desc_opts.clone(),
+                ..Default::default()
+            };
+            assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &opts, false);
+            assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hubEmpty"), &opts, false);
+
+            for subj in ["ex:hub", "ex:hubEmpty"] {
+                let q = format!("PREFIX ex: <{EX}> DESCRIBE {subj}");
+                let eager = eager_describe(&store, &q, &opts);
+                let streamed = streamed_describe(&store, &q, &opts);
+                assert_eq!(
+                    eager, streamed,
+                    "eager vs streamed mismatch for {subj} {desc_opts:?}"
+                );
+            }
+        }
+
+        // Verify both RDF 1.1 and RDF 1.2 (including nested and dual-reified triple 0) are present.
+        let cbd_opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        let cbd = eager_describe(
+            &store,
+            &format!("PREFIX ex: <{EX}> DESCRIBE ex:hub"),
+            &cbd_opts,
+        );
+        assert!(cbd.iter().any(|t| t.contains("v11-0")));
+        assert!(cbd.iter().any(|t| t.contains("v12-0")));
+        assert!(cbd.iter().any(|t| t.contains("v11-70")));
+        assert!(cbd.iter().any(|t| t.contains("v12-70")));
+        assert!(cbd.iter().any(|t| t.contains("mv-hub")));
+        assert!(cbd.iter().any(|t| t.contains("yes")));
+    }
+
+    #[test]
+    fn visibility_masks_and_dataset_scoping_do_not_leak_hidden_reifiers() {
+        let trig = format!(
+            "@prefix ex: <{EX}> .
+             @prefix rdf: <{RDF}> .
+             ex:hub ex:p1 ex:o1 ; ex:p2 ex:o2 .
+             ex:stDef rdf:subject ex:hub ; rdf:predicate ex:p1 ; rdf:object ex:o1 ; ex:note \"def-reif\" .
+             GRAPH ex:g1 {{
+                 ex:hub ex:p1 ex:o1 ; ex:p2 ex:o2 .
+                 ex:stG1 rdf:subject ex:hub ; rdf:predicate ex:p1 ; rdf:object ex:o1 ; ex:note \"g1-reif\" .
+             }}
+             GRAPH ex:g2 {{
+                 ex:stG2 rdf:subject ex:hub ; rdf:predicate ex:p2 ; rdf:object ex:o2 ; ex:note \"g2-reif\" .
+             }}
+             GRAPH ex:secret {{
+                 ex:stSecret rdf:subject ex:hub ; rdf:predicate ex:p1, ex:p2 ; rdf:object ex:o1, ex:o2 ; ex:note \"secret-reif\" .
+                 ex:stSecret12 rdf:reifies <<( ex:hub ex:p1 ex:o1 )>> ; ex:note \"secret-12\" .
+             }}"
+        );
+        let store = load_trig(&trig);
+        let q = format!("PREFIX ex: <{EX}> DESCRIBE ex:hub");
+
+        // 1. GraphAccess ACL hiding ex:secret and ex:g2: only default and ex:g1 are visible.
+        let visible_graphs = Graphs::Only(GraphRule::new(["default", &format!("{EX}g1")], &[]));
+        let acl_opts = QueryOptions {
+            no_cache: true,
+            graphs: Some(Arc::new(GraphAccess {
+                read: visible_graphs.clone(),
+                write: visible_graphs,
+                triples: None,
+                views: Default::default(),
+            })),
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &acl_opts, false);
+        let acl_eager = eager_describe(&store, &q, &acl_opts);
+        let acl_streamed = streamed_describe(&store, &q, &acl_opts);
+        assert_eq!(acl_eager, acl_streamed);
+        assert!(acl_eager.iter().any(|t| t.contains("def-reif")));
+        assert!(acl_eager.iter().any(|t| t.contains("g1-reif")));
+        assert!(!acl_eager.iter().any(|t| t.contains("g2-reif")));
+        assert!(!acl_eager.iter().any(|t| t.contains("secret-reif")));
+        assert!(!acl_eager.iter().any(|t| t.contains("secret-12")));
+
+        // 2. Union default graph FROM <ex:g1> FROM <ex:g2>: triple in g1 + RDF 1.1 reifier in g2
+        // share Source::Default, while ex:secret stays hidden.
+        let union_opts = QueryOptions {
+            no_cache: true,
+            default_graph_uris: vec![format!("{EX}g1"), format!("{EX}g2")],
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &union_opts, true);
+        let union_eager = eager_describe(&store, &q, &union_opts);
+        let union_streamed = streamed_describe(&store, &q, &union_opts);
+        assert_eq!(union_eager, union_streamed);
+        assert!(union_eager.iter().any(|t| t.contains("g1-reif")));
+        assert!(union_eager.iter().any(|t| t.contains("g2-reif")));
+        assert!(!union_eager.iter().any(|t| t.contains("def-reif")));
+        assert!(!union_eager.iter().any(|t| t.contains("secret-reif")));
+
+        // 3. FROM NAMED <ex:g1> only: neither default, g2, nor secret leaks.
+        let named_opts = QueryOptions {
+            no_cache: true,
+            named_graph_uris: vec![format!("{EX}g1")],
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &named_opts, true);
+        let named_eager = eager_describe(&store, &q, &named_opts);
+        let named_streamed = streamed_describe(&store, &q, &named_opts);
+        assert_eq!(named_eager, named_streamed);
+        assert!(named_eager.iter().any(|t| t.contains("g1-reif")));
+        assert!(!named_eager.iter().any(|t| t.contains("def-reif")));
+        assert!(!named_eager.iter().any(|t| t.contains("g2-reif")));
+        assert!(!named_eager.iter().any(|t| t.contains("secret-reif")));
+    }
+
+    #[test]
+    fn temporary_candidate_statement_map_charges_query_memory() {
+        let mut trig = format!("@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n");
+        for i in 0..64 {
+            trig.push_str(&format!("ex:hub ex:p{i} ex:o{i} .\n"));
+            trig.push_str(&format!(
+                "ex:st{i} rdf:subject ex:hub ; rdf:predicate ex:p{i} ; rdf:object ex:o{i} .\n"
+            ));
+        }
+        let store = load_trig(&trig);
+        let snap = store.snapshot();
+        let s_id = snap.lookup_iri(&format!("{EX}hub")).unwrap();
+        let desc_opts = DescribeOptions::default();
+
+        // 1. Live bytes rise while SubjectReifiers is held and return to baseline on drop.
+        let ctx = Ctx::new(snap.clone());
+        let st = setup(&ctx, &desc_opts, false).unwrap();
+        let d = Describer {
+            ctx: &ctx,
+            opts: &desc_opts,
+            default: st.default.clone(),
+            named: st.named.clone(),
+            inferred: st.inferred,
+            reifies: st.reifies,
+            statement: st.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+        };
+        let quads = d.quads(Perm::Spo, &[s_id.0]).unwrap();
+        let baseline = ctx.live_bytes();
+        let indexed = d.index_subject_statements(s_id, &quads).unwrap();
+        assert_eq!(indexed.by_po.len(), 64);
+        assert!(
+            ctx.live_bytes() > baseline + 8 * 1024,
+            "temporary candidate map must charge query memory (baseline={baseline}, live={})",
+            ctx.live_bytes()
+        );
+        drop(indexed);
+        assert_eq!(ctx.live_bytes(), baseline);
+
+        // 2. Tight memory cap refuses oversized temporary candidate map cleanly.
+        let mut tight = Ctx::new(snap.clone());
+        let st2 = setup(&tight, &desc_opts, false).unwrap();
+        let d_probe = Describer {
+            ctx: &tight,
+            opts: &desc_opts,
+            default: st2.default.clone(),
+            named: st2.named.clone(),
+            inferred: st2.inferred,
+            reifies: st2.reifies,
+            statement: st2.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&tight, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+        };
+        let quads2 = d_probe.quads(Perm::Spo, &[s_id.0]).unwrap();
+        let quads_vec: Vec<[Id; 4]> = quads2.to_vec();
+        drop(quads2);
+        drop(d_probe);
+        tight.mem_limit = tight.live_bytes() + 12 * 1024;
+        let d_tight = Describer {
+            ctx: &tight,
+            opts: &desc_opts,
+            default: st2.default,
+            named: st2.named,
+            inferred: st2.inferred,
+            reifies: st2.reifies,
+            statement: st2.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&tight, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+        };
+        assert!(matches!(
+            d_tight.index_subject_statements(s_id, &quads_vec),
+            Err(Error::BudgetExceeded { .. })
+        ));
     }
 }

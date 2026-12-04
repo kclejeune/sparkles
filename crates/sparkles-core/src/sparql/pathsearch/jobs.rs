@@ -5,9 +5,9 @@ use super::test_hooks;
 use super::{
     Algorithm, BoundedTreeOutcome, ChargedTree, Cost, Edge, Found, HbMap, HbSet, Parent,
     PathSearchSpec, PrefixCost, ReverseAlternatives, ReverseAncestry, ReverseHopTree,
-    SearchContext, Step, TreePathIter, VIRT, insert_hb_map, insert_hb_set, map_bytes, push_heap,
-    push_vec, reconstruct_bounded, set_bytes, sort_checked_by_key, sort_dedup_u64_checked,
-    vec_bytes,
+    SearchContext, Step, TreePathIter, VIRT, insert_hb_map, insert_hb_set, map_bytes,
+    push_hb_map_vec, push_heap, push_vec, reconstruct_bounded, set_bytes, sort_checked_by_key,
+    sort_dedup_u64_checked, vec_bytes,
 };
 use crate::error::Result;
 use crate::sparql::ctx::Ctx;
@@ -673,6 +673,7 @@ pub(super) enum YenMode {
     },
 }
 
+#[cfg(test)]
 pub(super) fn ban_yen_prefix_edges(
     ctx: &Ctx,
     paths: &[(Vec<Edge>, Cost)],
@@ -724,6 +725,97 @@ pub(super) fn ban_yen_prefix_edges(
     Ok(loop_base)
 }
 
+/// Charged prefix trie over accepted Yen paths for `O(branch_degree)` banned-edge lookup.
+#[derive(Default)]
+struct YenPrefixTrie {
+    /// Node 0 is the empty prefix `[]`. `first_edge[u]` holds the first accepted outgoing
+    /// edge from prefix node `u`, avoiding per-node heap allocations on non-branching tails.
+    first_edge: Vec<Option<Edge>>,
+    /// Additional outgoing accepted edges when prefix node `u` has degree >= 2.
+    extra_edges: HbMap<usize, Vec<Edge>>,
+    /// Total heap capacity bytes across all `Vec<Edge>` values in `extra_edges`.
+    extra_edge_bytes: u64,
+    /// Transition map `(parent_node, edge) -> child_node`.
+    children: HbMap<(usize, Edge), usize>,
+}
+
+impl YenPrefixTrie {
+    fn retained_bytes(&self) -> u64 {
+        vec_bytes::<Option<Edge>>(self.first_edge.capacity())
+            .saturating_add(map_bytes(&self.extra_edges))
+            .saturating_add(self.extra_edge_bytes)
+            .saturating_add(map_bytes(&self.children))
+    }
+
+    fn insert_from(
+        &mut self,
+        ctx: &Ctx,
+        start_node: usize,
+        edges: &[Edge],
+        charge: &mut super::super::ctx::OwnedCharge,
+        mut base: u64,
+    ) -> Result<u64> {
+        if self.first_edge.is_empty() {
+            base = push_vec(&mut self.first_edge, None, charge, base)?;
+        }
+        let mut u = start_node;
+        for (idx, &edge) in edges.iter().enumerate() {
+            if idx.is_multiple_of(4096) {
+                ctx.check()?;
+            }
+            if let Some(&next) = self.children.get(&(u, edge)) {
+                u = next;
+                continue;
+            }
+            let next = self.first_edge.len();
+            base = push_vec(&mut self.first_edge, None, charge, base)?;
+            (_, base) = insert_hb_map(&mut self.children, (u, edge), next, charge, base)?;
+            if self.first_edge[u].is_none() {
+                self.first_edge[u] = Some(edge);
+            } else {
+                base = push_hb_map_vec(
+                    &mut self.extra_edges,
+                    &mut self.extra_edge_bytes,
+                    u,
+                    edge,
+                    charge,
+                    base,
+                )?;
+            }
+            u = next;
+        }
+        Ok(base)
+    }
+
+    #[inline]
+    fn child(&self, node: usize, edge: Edge) -> Option<usize> {
+        self.children.get(&(node, edge)).copied()
+    }
+
+    fn fill_banned_edges(
+        &self,
+        ctx: &Ctx,
+        node: usize,
+        banned_edges: &mut HbSet<Edge>,
+        charge: &mut super::super::ctx::OwnedCharge,
+        mut base: u64,
+    ) -> Result<u64> {
+        banned_edges.clear();
+        if let Some(edge) = self.first_edge.get(node).copied().flatten() {
+            (_, base) = insert_hb_set(banned_edges, edge, charge, base)?;
+        }
+        if let Some(extra) = self.extra_edges.get(&node) {
+            for (idx, &edge) in extra.iter().enumerate() {
+                if idx.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                (_, base) = insert_hb_set(banned_edges, edge, charge, base)?;
+            }
+        }
+        Ok(base)
+    }
+}
+
 pub(super) struct YenJob {
     s: u64,
     t: u64,
@@ -735,12 +827,14 @@ pub(super) struct YenJob {
     done: bool,
     initialized: bool,
     need_expand: bool,
-    a: Vec<(Vec<Edge>, Cost)>,
-    a_edge_bytes: u64,
+    /// Current accepted path `(edges, cost, dev_idx, dev_trie_node)`.
+    cur: Option<(Vec<Edge>, Cost, usize, usize)>,
+    cur_edge_bytes: u64,
+    prefix: YenPrefixTrie,
     seen: HbSet<Vec<Edge>>,
     seen_edge_bytes: u64,
     heap: BinaryHeap<Reverse<(Cost, usize, u64)>>,
-    cands: HbMap<u64, (Vec<Edge>, Cost)>,
+    cands: HbMap<u64, (Vec<Edge>, Cost, usize, usize)>,
     cands_edge_bytes: u64,
     seq: u64,
 }
@@ -774,8 +868,9 @@ impl YenJob {
             done: false,
             initialized: false,
             need_expand: false,
-            a: Vec::new(),
-            a_edge_bytes: 0,
+            cur: None,
+            cur_edge_bytes: 0,
+            prefix: YenPrefixTrie::default(),
             seen: HbSet::default(),
             seen_edge_bytes: 0,
             heap: BinaryHeap::new(),
@@ -786,8 +881,8 @@ impl YenJob {
     }
 
     pub(super) fn retained_bytes(&self) -> u64 {
-        vec_bytes::<(Vec<Edge>, Cost)>(self.a.capacity())
-            .saturating_add(self.a_edge_bytes)
+        self.cur_edge_bytes
+            .saturating_add(self.prefix.retained_bytes())
             .saturating_add(set_bytes(&self.seen))
             .saturating_add(self.seen_edge_bytes)
             .saturating_add(vec_bytes::<Reverse<(Cost, usize, u64)>>(
@@ -879,56 +974,60 @@ impl YenJob {
             base = base.saturating_add(clone_cap);
             self.seen_edge_bytes = self.seen_edge_bytes.saturating_add(clone_cap);
             (_, base) = insert_hb_set(&mut self.seen, first_clone, charge, base)?;
-            self.a_edge_bytes = self.a_edge_bytes.saturating_add(first_bytes);
-            let _ = push_vec(&mut self.a, (first, first_cost), charge, base)?;
+            base = self.prefix.insert_from(ctx, 0, &first, charge, base)?;
+            self.cur_edge_bytes = first_bytes;
+            self.cur = Some((first, first_cost, 0, 0));
+            charge.resize(base)?;
             self.need_expand = false;
         }
         loop {
             ctx.check()?;
             if self.need_expand {
                 self.need_expand = false;
-                let cur_len = self.a.last().unwrap().0.len();
-                let nodes_bytes = vec_bytes::<u64>(cur_len.saturating_add(1));
-                let base_before = search
-                    .retained_bytes()
-                    .saturating_add(outer_bytes)
-                    .saturating_add(self.retained_bytes());
-                charge.resize(base_before.saturating_add(nodes_bytes))?;
-                let mut nodes: Vec<u64> = Vec::with_capacity(cur_len.saturating_add(1));
-                nodes.push(s);
-                for (idx, e) in self.a.last().unwrap().0.iter().enumerate() {
-                    if idx.is_multiple_of(4096) {
-                        ctx.check()?;
-                    }
-                    nodes.push(e.to);
-                }
-                let nodes_cap_bytes = vec_bytes::<u64>(nodes.capacity());
-                let track_prefix = spec.weighted() && budget.is_some();
-                let mut prefix_cost = Cost::ZERO;
-                let (mut prefix_wmin, mut prefix_wmax) = (f64::INFINITY, 0.0f64);
-                for i in 0..cur_len {
-                    ctx.check()?;
-                    let step_budget = match budget {
-                        Some(m) if m <= i as u32 => break,
-                        Some(m) => Some(m - i as u32),
-                        None => None,
-                    };
-                    if i > 0 && track_prefix {
-                        let edge = self.a.last().unwrap().0[i - 1].map(real);
-                        let w = search.weight(
-                            ctx,
-                            spec,
-                            &edge,
-                            charge,
-                            outer_bytes
-                                .saturating_add(self.retained_bytes())
-                                .saturating_add(nodes_cap_bytes),
-                        )?;
-                        if w > 0.0 {
-                            prefix_wmin = prefix_wmin.min(w);
-                            prefix_wmax = prefix_wmax.max(w);
+                let (cur_len, dev_idx, mut trie_node) = {
+                    let (ref edges, _, d_idx, d_node) = *self.cur.as_ref().unwrap();
+                    (edges.len(), d_idx, d_node)
+                };
+                if budget.is_none_or(|m| (dev_idx as u32) < m) && dev_idx < cur_len {
+                    let nodes_bytes = vec_bytes::<u64>(cur_len.saturating_add(1));
+                    let base_before = search
+                        .retained_bytes()
+                        .saturating_add(outer_bytes)
+                        .saturating_add(self.retained_bytes());
+                    charge.resize(base_before.saturating_add(nodes_bytes))?;
+                    let mut nodes: Vec<u64> = Vec::with_capacity(cur_len.saturating_add(1));
+                    nodes.push(s);
+                    for (idx, e) in self.cur.as_ref().unwrap().0.iter().enumerate() {
+                        if idx.is_multiple_of(4096) {
+                            ctx.check()?;
                         }
-                        prefix_cost = prefix_cost.add(Cost::of(w));
+                        nodes.push(e.to);
+                    }
+                    let nodes_cap_bytes = vec_bytes::<u64>(nodes.capacity());
+                    let track_prefix = spec.weighted() && budget.is_some();
+                    let mut prefix_cost = Cost::ZERO;
+                    let (mut prefix_wmin, mut prefix_wmax) = (f64::INFINITY, 0.0f64);
+                    if track_prefix {
+                        for idx in 0..dev_idx {
+                            if idx.is_multiple_of(4096) {
+                                ctx.check()?;
+                            }
+                            let edge = self.cur.as_ref().unwrap().0[idx].map(real);
+                            let w = search.weight(
+                                ctx,
+                                spec,
+                                &edge,
+                                charge,
+                                outer_bytes
+                                    .saturating_add(self.retained_bytes())
+                                    .saturating_add(nodes_cap_bytes),
+                            )?;
+                            if w > 0.0 {
+                                prefix_wmin = prefix_wmin.min(w);
+                                prefix_wmax = prefix_wmax.max(w);
+                            }
+                            prefix_cost = prefix_cost.add(Cost::of(w));
+                        }
                     }
                     let mut banned_edges: HbSet<Edge> = HbSet::default();
                     let mut banned_nodes: HbSet<u64> = HbSet::default();
@@ -937,123 +1036,182 @@ impl YenJob {
                         .saturating_add(outer_bytes)
                         .saturating_add(self.retained_bytes())
                         .saturating_add(nodes_cap_bytes);
-                    loop_base = ban_yen_prefix_edges(
-                        ctx,
-                        &self.a,
-                        i,
-                        &mut banned_edges,
-                        charge,
-                        loop_base,
-                    )?;
-                    for (nd_idx, &nd) in nodes[..i].iter().enumerate() {
+                    for (nd_idx, &nd) in nodes[..dev_idx].iter().enumerate() {
                         if nd_idx.is_multiple_of(4096) {
                             ctx.check()?;
                         }
                         (_, loop_base) = insert_hb_set(&mut banned_nodes, nd, charge, loop_base)?;
                     }
-                    let spur_outer = outer_bytes
-                        .saturating_add(self.retained_bytes())
-                        .saturating_add(nodes_cap_bytes)
-                        .saturating_add(set_bytes(&banned_edges))
-                        .saturating_add(set_bytes(&banned_nodes));
-                    let prefix = PrefixCost {
-                        cost: prefix_cost,
-                        wmin: prefix_wmin,
-                        wmax: prefix_wmax,
-                        total_max_len: budget.unwrap_or(0),
-                    };
-                    let sp = search.run_spur(
-                        ctx,
-                        spec,
-                        nodes[i],
-                        tt,
-                        s,
-                        &banned_nodes,
-                        &banned_edges,
-                        step_budget,
-                        prefix,
-                        charge,
-                        spur_outer,
-                    )?;
-                    drop(banned_edges);
-                    drop(banned_nodes);
-                    let Some((sp, _)) = sp else {
+                    for (i, &spur_node) in nodes.iter().enumerate().take(cur_len).skip(dev_idx) {
+                        ctx.check()?;
+                        let step_budget = match budget {
+                            Some(m) if m <= i as u32 => break,
+                            Some(m) => Some(m - i as u32),
+                            None => None,
+                        };
+                        if i > dev_idx && track_prefix {
+                            let edge = self.cur.as_ref().unwrap().0[i - 1].map(real);
+                            let temp_bytes = nodes_cap_bytes
+                                .saturating_add(set_bytes(&banned_edges))
+                                .saturating_add(set_bytes(&banned_nodes));
+                            let w = search.weight(
+                                ctx,
+                                spec,
+                                &edge,
+                                charge,
+                                outer_bytes
+                                    .saturating_add(self.retained_bytes())
+                                    .saturating_add(temp_bytes),
+                            )?;
+                            if w > 0.0 {
+                                prefix_wmin = prefix_wmin.min(w);
+                                prefix_wmax = prefix_wmax.max(w);
+                            }
+                            prefix_cost = prefix_cost.add(Cost::of(w));
+                        }
+                        let loop_base = search
+                            .retained_bytes()
+                            .saturating_add(outer_bytes)
+                            .saturating_add(self.retained_bytes())
+                            .saturating_add(nodes_cap_bytes)
+                            .saturating_add(set_bytes(&banned_edges))
+                            .saturating_add(set_bytes(&banned_nodes));
+                        let _ = self.prefix.fill_banned_edges(
+                            ctx,
+                            trie_node,
+                            &mut banned_edges,
+                            charge,
+                            loop_base,
+                        )?;
+                        let temp_bytes = nodes_cap_bytes
+                            .saturating_add(set_bytes(&banned_edges))
+                            .saturating_add(set_bytes(&banned_nodes));
+                        let spur_outer = outer_bytes
+                            .saturating_add(self.retained_bytes())
+                            .saturating_add(temp_bytes);
+                        let prefix = PrefixCost {
+                            cost: prefix_cost,
+                            wmin: prefix_wmin,
+                            wmax: prefix_wmax,
+                            total_max_len: budget.unwrap_or(0),
+                        };
+                        let sp = search.run_spur(
+                            ctx,
+                            spec,
+                            spur_node,
+                            tt,
+                            s,
+                            &banned_nodes,
+                            &banned_edges,
+                            step_budget,
+                            prefix,
+                            charge,
+                            spur_outer,
+                        )?;
+                        if let Some((sp, _)) = sp {
+                            let total_len = i.saturating_add(sp.len());
+                            let sp_bytes = vec_bytes::<Edge>(sp.capacity());
+                            let path_base = search
+                                .retained_bytes()
+                                .saturating_add(outer_bytes)
+                                .saturating_add(self.retained_bytes())
+                                .saturating_add(temp_bytes)
+                                .saturating_add(sp_bytes);
+                            charge
+                                .resize(path_base.saturating_add(vec_bytes::<Edge>(total_len)))?;
+                            let mut path = Vec::with_capacity(total_len);
+                            for (idx, edge) in self.cur.as_ref().unwrap().0[..i]
+                                .iter()
+                                .copied()
+                                .chain(sp)
+                                .enumerate()
+                            {
+                                if idx.is_multiple_of(4096) {
+                                    ctx.check()?;
+                                }
+                                path.push(edge);
+                            }
+                            let path_bytes = vec_bytes::<Edge>(path.capacity());
+                            if !self.seen.contains(&path) {
+                                let c = search.exact_cost(
+                                    ctx,
+                                    spec,
+                                    &path,
+                                    real,
+                                    charge,
+                                    outer_bytes
+                                        .saturating_add(self.retained_bytes())
+                                        .saturating_add(temp_bytes)
+                                        .saturating_add(path_bytes),
+                                )?;
+                                let len = path.len();
+                                let clone_bytes = vec_bytes::<Edge>(len);
+                                let mut cbase = search
+                                    .retained_bytes()
+                                    .saturating_add(outer_bytes)
+                                    .saturating_add(self.retained_bytes())
+                                    .saturating_add(temp_bytes)
+                                    .saturating_add(path_bytes);
+                                charge.resize(cbase.saturating_add(clone_bytes))?;
+                                let seen_copy = path.clone();
+                                let seen_cap = vec_bytes::<Edge>(seen_copy.capacity());
+                                cbase = cbase.saturating_add(seen_cap);
+                                self.seen_edge_bytes =
+                                    self.seen_edge_bytes.saturating_add(seen_cap);
+                                (_, cbase) =
+                                    insert_hb_set(&mut self.seen, seen_copy, charge, cbase)?;
+                                self.cands_edge_bytes =
+                                    self.cands_edge_bytes.saturating_add(path_bytes);
+                                (_, cbase) = insert_hb_map(
+                                    &mut self.cands,
+                                    self.seq,
+                                    (path, c, i, trie_node),
+                                    charge,
+                                    cbase,
+                                )?;
+                                let _ = push_heap(
+                                    &mut self.heap,
+                                    Reverse((c, len, self.seq)),
+                                    charge,
+                                    cbase,
+                                )?;
+                                self.seq += 1;
+                            } else {
+                                drop(path);
+                            }
+                        }
+                        if i + 1 < cur_len {
+                            let step_base = search
+                                .retained_bytes()
+                                .saturating_add(outer_bytes)
+                                .saturating_add(self.retained_bytes())
+                                .saturating_add(nodes_cap_bytes)
+                                .saturating_add(set_bytes(&banned_edges))
+                                .saturating_add(set_bytes(&banned_nodes));
+                            let _ = insert_hb_set(&mut banned_nodes, spur_node, charge, step_base)?;
+                            let edge = self.cur.as_ref().unwrap().0[i];
+                            trie_node = self
+                                .prefix
+                                .child(trie_node, edge)
+                                .expect("accepted path edge in prefix trie");
+                        }
                         charge.resize(
                             search
                                 .retained_bytes()
                                 .saturating_add(outer_bytes)
                                 .saturating_add(self.retained_bytes())
-                                .saturating_add(nodes_cap_bytes),
-                        )?;
-                        continue;
-                    };
-                    let total_len = i.saturating_add(sp.len());
-                    let sp_bytes = vec_bytes::<Edge>(sp.capacity());
-                    let path_base = search
-                        .retained_bytes()
-                        .saturating_add(outer_bytes)
-                        .saturating_add(self.retained_bytes())
-                        .saturating_add(nodes_cap_bytes)
-                        .saturating_add(sp_bytes);
-                    charge.resize(path_base.saturating_add(vec_bytes::<Edge>(total_len)))?;
-                    let mut path = Vec::with_capacity(total_len);
-                    for (idx, edge) in self.a.last().unwrap().0[..i]
-                        .iter()
-                        .copied()
-                        .chain(sp)
-                        .enumerate()
-                    {
-                        if idx.is_multiple_of(4096) {
-                            ctx.check()?;
-                        }
-                        path.push(edge);
-                    }
-                    let path_bytes = vec_bytes::<Edge>(path.capacity());
-                    if !self.seen.contains(&path) {
-                        let c = search.exact_cost(
-                            ctx,
-                            spec,
-                            &path,
-                            real,
-                            charge,
-                            outer_bytes
-                                .saturating_add(self.retained_bytes())
                                 .saturating_add(nodes_cap_bytes)
-                                .saturating_add(path_bytes),
+                                .saturating_add(set_bytes(&banned_edges))
+                                .saturating_add(set_bytes(&banned_nodes)),
                         )?;
-                        let len = path.len();
-                        let clone_bytes = vec_bytes::<Edge>(len);
-                        let mut cbase = search
-                            .retained_bytes()
-                            .saturating_add(outer_bytes)
-                            .saturating_add(self.retained_bytes())
-                            .saturating_add(nodes_cap_bytes)
-                            .saturating_add(path_bytes);
-                        charge.resize(cbase.saturating_add(clone_bytes))?;
-                        let seen_copy = path.clone();
-                        let seen_cap = vec_bytes::<Edge>(seen_copy.capacity());
-                        cbase = cbase.saturating_add(seen_cap);
-                        self.seen_edge_bytes = self.seen_edge_bytes.saturating_add(seen_cap);
-                        (_, cbase) = insert_hb_set(&mut self.seen, seen_copy, charge, cbase)?;
-                        self.cands_edge_bytes = self.cands_edge_bytes.saturating_add(path_bytes);
-                        (_, cbase) =
-                            insert_hb_map(&mut self.cands, self.seq, (path, c), charge, cbase)?;
-                        let _ =
-                            push_heap(&mut self.heap, Reverse((c, len, self.seq)), charge, cbase)?;
-                        self.seq += 1;
-                    } else {
-                        drop(path);
                     }
-                    charge.resize(
-                        search
-                            .retained_bytes()
-                            .saturating_add(outer_bytes)
-                            .saturating_add(self.retained_bytes())
-                            .saturating_add(nodes_cap_bytes),
-                    )?;
+                    drop(banned_edges);
+                    drop(banned_nodes);
+                    drop(nodes);
                 }
-                drop(nodes);
                 let Some(Reverse((_, _, id))) = self.heap.pop() else {
+                    self.cur = None;
+                    self.cur_edge_bytes = 0;
                     self.done = true;
                     charge.resize(
                         search
@@ -1063,19 +1221,30 @@ impl YenJob {
                     )?;
                     return Ok(None);
                 };
-                let (next_edges, next_cost) = self.cands.remove(&id).unwrap();
+                let (next_edges, next_cost, next_dev_idx, next_dev_node) =
+                    self.cands.remove(&id).unwrap();
                 let moved = vec_bytes::<Edge>(next_edges.capacity());
                 self.cands_edge_bytes = self.cands_edge_bytes.saturating_sub(moved);
-                self.a_edge_bytes = self.a_edge_bytes.saturating_add(moved);
-                let cur_base = search
+                self.cur = None;
+                self.cur_edge_bytes = 0;
+                let base_with_next = search
                     .retained_bytes()
                     .saturating_add(outer_bytes)
-                    .saturating_add(self.retained_bytes());
-                let settled = push_vec(&mut self.a, (next_edges, next_cost), charge, cur_base)?;
+                    .saturating_add(self.retained_bytes())
+                    .saturating_add(moved);
+                let settled = self.prefix.insert_from(
+                    ctx,
+                    next_dev_node,
+                    &next_edges[next_dev_idx..],
+                    charge,
+                    base_with_next,
+                )?;
+                self.cur_edge_bytes = moved;
+                self.cur = Some((next_edges, next_cost, next_dev_idx, next_dev_node));
                 charge.resize(settled)?;
             }
             let (cur_len, cur_cost) = {
-                let (ref e, c) = *self.a.last().unwrap();
+                let (ref e, c, _, _) = *self.cur.as_ref().unwrap();
                 (e.len(), c)
             };
             self.need_expand = true;
@@ -1116,7 +1285,7 @@ impl YenJob {
                     .saturating_add(self.retained_bytes());
                 charge.resize(base_e.saturating_add(vec_bytes::<Edge>(cur_len)))?;
                 let mut out = Vec::with_capacity(cur_len);
-                for (idx, edge) in self.a.last().unwrap().0.iter().enumerate() {
+                for (idx, edge) in self.cur.as_ref().unwrap().0.iter().enumerate() {
                     if idx.is_multiple_of(4096) {
                         ctx.check()?;
                     }
