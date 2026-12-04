@@ -4609,14 +4609,18 @@ mod tests {
             1
         );
 
-        // 4. Pause rollback right BEFORE `remove_file(.entity.init.lock)` while the live
-        //    handle is still open: a competing creator cannot claim the destination while
-        //    paused, and after `remove_file` + handle close the replacement succeeds cleanly.
+        // 4. Pause rollback right BEFORE `remove_file(.entity.init.lock)` (live lock
+        //    exclusion) AND right AFTER `remove_file` / BEFORE `drop(init_lock_file)`
+        //    (post-unlink / pre-close window): a competing replacement created during
+        //    POSIX-delete name reuse survives old handle close, and under classic
+        //    delete-pending semantics creation succeeds cleanly once the handle closes.
         let timeout = std::time::Duration::from_secs(5);
         let interleave = base.join("interleave");
         std::fs::create_dir(&interleave).unwrap();
         let (paused_tx, paused_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (rb_post_tx, rb_post_rx) = std::sync::mpsc::channel();
+        let (rb_post_resume_tx, rb_post_resume_rx) = std::sync::mpsc::channel();
         let dir_a = interleave.clone();
         let cfg_a = cfg.clone();
         let handle_a = std::thread::spawn(move || {
@@ -4626,6 +4630,14 @@ mod tests {
                     let _ = paused_tx.send(());
                     resume_rx
                         .recv_timeout(timeout)
+                        .expect("timed out waiting to resume rollback unlink");
+                }));
+            });
+            index_impl::TEST_ON_ROLLBACK_LOCK_POST_UNLINK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let _ = rb_post_tx.send(());
+                    rb_post_resume_rx
+                        .recv_timeout(timeout)
                         .expect("timed out waiting to resume rollback close");
                 }));
             });
@@ -4634,12 +4646,19 @@ mod tests {
 
         paused_rx
             .recv_timeout(timeout)
-            .expect("rollback pause hook did not fire");
+            .expect("rollback pre-unlink pause hook did not fire");
         assert!(
             EntityIndex::create_with_budget(&interleave, cfg.clone(), budget).is_err(),
             "competing creator must not claim destination while rollback holds live lock"
         );
         resume_tx.send(()).unwrap();
+
+        rb_post_rx
+            .recv_timeout(timeout)
+            .expect("rollback post-unlink pause hook did not fire");
+        let early_rb_repl = EntityIndex::create_with_budget(&interleave, cfg.clone(), budget);
+        rb_post_resume_tx.send(()).unwrap();
+
         let err_a = match handle_a.join().unwrap() {
             Err(e) => e,
             Ok(_) => panic!("expected injected post-publish error"),
@@ -4650,8 +4669,12 @@ mod tests {
         );
 
         {
-            let mut idx =
-                EntityIndex::create_with_budget(&interleave, cfg.clone(), budget).unwrap();
+            let mut idx = match early_rb_repl {
+                Ok(idx) => idx,
+                Err(_) => {
+                    EntityIndex::create_with_budget(&interleave, cfg.clone(), budget).unwrap()
+                }
+            };
             assert!(!interleave.join(".entity.init.lock").exists());
             idx.upsert_entity(
                 EntityDocument::new(EntityId::new("ex:win-interleave")).with_field("title", "ok"),
@@ -4668,9 +4691,9 @@ mod tests {
         );
 
         // 5. Pause `recover_abandoned_init` right BEFORE `remove_file(.entity.init.lock)`
-        //    while the live recovery handle is open: a competing creator cannot claim the
-        //    destination while paused, and after recovery finishes a replacement creator's
-        //    abandoned marker stays intact and recoverable.
+        //    while the live recovery handle is open, AND right AFTER `remove_file` /
+        //    BEFORE `drop(lock_file)` to verify both Windows POSIX-delete replacement
+        //    survival and classic delete-pending abandoned-marker recovery.
         let rec_interleave = base.join("rec-interleave");
         std::fs::create_dir(&rec_interleave).unwrap();
         std::fs::write(rec_interleave.join("meta.json"), b"old-abandoned-meta").unwrap();
@@ -4704,8 +4727,7 @@ mod tests {
                         .expect("timed out waiting to resume recovery close");
                 }));
             });
-            // Stop after recovery during staging so we can test a replacement creator's
-            // survival across handle close and abandoned marker recovery.
+            // Stop after recovery during staging if no early replacement claimed the dir.
             index_impl::TEST_FAIL_STAGE_META.with(|f| f.set(true));
             EntityIndex::create_with_budget(&dir_rec, cfg_rec, budget)
         });
@@ -4730,16 +4752,18 @@ mod tests {
 
         let err_rec = match handle_rec.join().unwrap() {
             Err(e) => e,
-            Ok(_) => panic!("expected injected pre-publish metadata error"),
+            Ok(_) => panic!("expected old recovery worker to fail"),
         };
-        assert!(
-            matches!(err_rec, EntityError::Io(ref e) if e.to_string().contains("injected pre-publish metadata write failure")),
-            "expected injected pre-publish metadata error, got {err_rec:?}"
-        );
 
         match early_repl {
             Ok(mut idx) => {
-                // Replacement created during post-unlink window must survive old handle close
+                // Early replacement claimed `rec_interleave` before `handle_rec` re-checked
+                // emptiness, so `handle_rec` legitimately returns a non-empty target error
+                // before reaching `TEST_FAIL_STAGE_META`, and `idx` survives handle close.
+                assert!(
+                    matches!(err_rec, EntityError::Index(ref msg) if msg.contains("is not empty")),
+                    "expected non-empty target error after early replacement, got {err_rec:?}"
+                );
                 assert!(!rec_interleave.join(".entity.init.lock").exists());
                 idx.upsert_entity(
                     EntityDocument::new(EntityId::new("ex:win-rec-posix"))
@@ -4756,6 +4780,12 @@ mod tests {
                 );
             }
             Err(_) => {
+                // Classic delete-pending blocked early replacement until `drop(lock_file)`,
+                // so `handle_rec` proceeded to staging and hit the injected metadata error.
+                assert!(
+                    matches!(err_rec, EntityError::Io(ref e) if e.to_string().contains("injected pre-publish metadata write failure")),
+                    "expected injected pre-publish metadata error, got {err_rec:?}"
+                );
                 assert!(std::fs::read_dir(&rec_interleave).unwrap().next().is_none());
                 // Replacement creator abandons a fresh nonempty marker; subsequent create recovers it
                 let repl_lock_path = rec_interleave.join(".entity.init.lock");
