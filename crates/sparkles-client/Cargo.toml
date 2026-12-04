@@ -11,8 +11,8 @@ repository.workspace = true
 # reqwest's own blocking client, which the CLI enables
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "multipart"] }
 tokio = { version = "1", features = ["rt", "time", "macros", "fs"] }
-tokio-util = { version = "0.7", default-features = false, features = ["io"] }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio-util = { workspace = true, features = ["io"] }
+futures-util = { workspace = true, features = ["std"] }
 bytes.workspace = true
 oxrdf.workspace = true
 oxrdfio = { workspace = true, features = ["async-tokio"] }
