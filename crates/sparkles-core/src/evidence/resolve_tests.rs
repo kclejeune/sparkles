@@ -3356,7 +3356,13 @@ fn pending_passages_pre_admit_index_growth_and_refuse_under_tight_budget() {
     );
     // Drain all entries and confirm reservations return to baseline.
     while let Some(front) = pq.peek_front() {
-        let _ = pq.take_slot((front.view_key, front.view_index), front.slot);
+        let _ = pq
+            .take_slot(
+                (front.view_key, front.view_index),
+                front.slot,
+                &Control::none(),
+            )
+            .unwrap();
     }
     pq.assert_invariants();
     assert_eq!(prep.inner_used(), base);
@@ -3491,16 +3497,27 @@ fn pending_passages_scale_10k_linear_no_quadratic_blowup() {
         }
         // Mark outcomes per rendition via the per-rendition index.
         for rend in &rends {
-            pq.set_rendition_outcomes((vk, 0), rend.as_str(), PendingOutcome::Valid);
+            pq.set_rendition_outcomes(
+                (vk, 0),
+                rend.as_str(),
+                PendingOutcome::Valid,
+                &Control::none(),
+            )
+            .unwrap();
         }
         let mut drained = 0usize;
         while let Some(req_idx) = pq.next_req_idx() {
             assert_eq!(req_idx, drained);
             let front = pq.peek_front().unwrap();
             let entry = pq
-                .take_slot((front.view_key, front.view_index), front.slot)
+                .take_slot(
+                    (front.view_key, front.view_index),
+                    front.slot,
+                    &Control::none(),
+                )
+                .unwrap()
                 .unwrap();
-            assert_eq!(entry.req_idx, drained);
+            assert_eq!(entry.passage.req_idx, drained);
             drained += 1;
         }
         let elapsed = started.elapsed();
@@ -3562,5 +3579,601 @@ fn pending_passages_scale_10k_linear_no_quadratic_blowup() {
     assert!(
         elapsed < std::time::Duration::from_secs(10),
         "5k end-to-end deferred passages took {elapsed:?}, expected linear time"
+    );
+}
+
+/// Regression test for tombstone-aware hashbrown resize admission: after deleting an entry
+/// from a full 32-bucket table (`len = cap = 27`), `try_reserve(1)` doubles to 64 buckets
+/// (`full_capacity + 1 = 29`), not 32 buckets (`capacity() + 1 = 28`). Both `by_passage`
+/// (`HashTable`) and `by_rendition` (`HashMap`) must pre-admit the real 64-bucket overlap.
+#[test]
+fn pending_passages_tombstone_resize_admits_real_bucket_overlap_for_both_tables() {
+    let digest = Sha256Digest::of_bytes(b"span", &Control::none()).unwrap();
+    let vk = ViewKey {
+        dataset: Uuid::nil(),
+        branch: Uuid::nil(),
+        commit: 1,
+    };
+    let make_pending = |i: usize, rend_idx: usize| PendingPassage {
+        key: format!("urn:pass:tomb:{i:04}"),
+        req_idx: i,
+        passage: iri(&format!("urn:pass:tomb:{i:04}")),
+        graph: iri("urn:ev:sources"),
+        rendition_graph: iri("urn:ev:sources"),
+        span: VerifiedSpan {
+            rendition: iri(&format!("urn:rend:tomb:{rend_idx:04}")),
+            start: 0,
+            end: 4,
+            text_digest: digest,
+        },
+        passage_lineage: true,
+        outcome: None,
+    };
+
+    // 1. Passage `HashTable<usize>`: reach a 32-bucket table with a tombstone where
+    //    `len == capacity == 27` (`growth_left == 0`), so the next enqueue doubles
+    //    `by_passage` to 64 buckets (592 B) instead of staying at 32 buckets (304 B).
+    let stale_passage_est = hashbrown_layout_bytes::<usize>(32).unwrap();
+    let real_passage_alloc = hashbrown_layout_bytes::<usize>(64).unwrap();
+    assert!(real_passage_alloc > stale_passage_est);
+
+    let prep = Preparation::new(Control::none(), MEMORY_BYTES).unwrap();
+    let mut pq = PendingPassages::new(&prep).unwrap();
+    let mut next_id = 0usize;
+    for _ in 0..28 {
+        pq.enqueue(&prep, (vk, 0), make_pending(next_id, 0))
+            .unwrap();
+        next_id += 1;
+    }
+    let mut victim = 0usize;
+    loop {
+        pq.remove_slot_drop((vk, 0), victim, &Control::none())
+            .unwrap();
+        victim += 1;
+        let view = pq.view(&(vk, 0)).unwrap();
+        assert_eq!(view.by_passage.num_buckets(), 32);
+        if view.by_passage.len() == view.by_passage.capacity() {
+            assert_eq!(view.by_passage.len(), 27);
+            assert_eq!(view.by_passage.allocation_size() as u64, stale_passage_est);
+            break;
+        }
+        // That slot cleared to EMPTY instead of DELETED; refill to 28 and try the next slot.
+        pq.enqueue(&prep, (vk, 0), make_pending(next_id, 0))
+            .unwrap();
+        next_id += 1;
+        assert!(
+            victim < 64,
+            "failed to produce a tombstone in 32-bucket table"
+        );
+    }
+    let trigger = make_pending(next_id, 0);
+    let view = pq.view(&(vk, 0)).unwrap();
+    let slots_delta = if view.slots.len() == view.slots.capacity() {
+        (next_vec_cap(view.slots.capacity(), 4, view.slots.len() + 1).unwrap() as u64)
+            * (std::mem::size_of::<Option<PendingPassage>>() as u64)
+    } else {
+        0
+    };
+    let rs = view.rendition_slots("urn:rend:tomb:0000").unwrap();
+    let rend_slots_delta = if rs.slots.len() == rs.slots.capacity() {
+        (next_vec_cap(rs.slots.capacity(), 1, rs.slots.len() + 1).unwrap() as u64)
+            * (std::mem::size_of::<usize>() as u64)
+    } else {
+        0
+    };
+    let other_deltas = pending_payload_bytes(&trigger) + slots_delta + rend_slots_delta;
+
+    // Cap remaining headroom to 1 byte below the real 64-bucket overlap (strictly above
+    // the stale 32-bucket estimate): must refuse and leave the table intact at 32 buckets.
+    let need_real = other_deltas + real_passage_alloc;
+    assert!(need_real - 1 > other_deltas + stale_passage_est);
+    let mut filler = prep
+        .reserve(prep.available_bytes() - (need_real - 1))
+        .unwrap();
+    let used_before_refusal = prep.inner_used();
+    let err = pq
+        .enqueue(&prep, (vk, 0), make_pending(next_id, 0))
+        .unwrap_err();
+    assert!(matches!(err, Error::BudgetExceeded(_)), "got {err:?}");
+    assert_eq!(prep.inner_used(), used_before_refusal);
+    assert_eq!(pq.view(&(vk, 0)).unwrap().by_passage.num_buckets(), 32);
+    pq.assert_invariants();
+
+    // Release 1 byte so the exact 64-bucket overlap fits: succeeds and doubles to 64 buckets.
+    filler.release_to(filler.bytes() - 1);
+    pq.enqueue(&prep, (vk, 0), trigger).unwrap();
+    drop(filler);
+    let view = pq.view(&(vk, 0)).unwrap();
+    assert_eq!(view.by_passage.num_buckets(), 64);
+    assert_eq!(view.by_passage.allocation_size() as u64, real_passage_alloc);
+    pq.assert_invariants();
+
+    // 2. Rendition `HashMap<String, RenditionSlots, RandomState>`: reach a 32-bucket map
+    //    with a tombstone where `len == capacity == 27`, then enqueue a 29th distinct
+    //    rendition which doubles `by_rendition` to 64 buckets.
+    let stale_rend_est = hashbrown_layout_bytes::<(String, RenditionSlots)>(32).unwrap();
+    let real_rend_alloc = hashbrown_layout_bytes::<(String, RenditionSlots)>(64).unwrap();
+    assert!(real_rend_alloc > stale_rend_est);
+
+    let prep_r = Preparation::new(Control::none(), MEMORY_BYTES).unwrap();
+    let mut pq_r = PendingPassages::new(&prep_r).unwrap();
+    let mut next_r = 0usize;
+    for _ in 0..28 {
+        pq_r.enqueue(&prep_r, (vk, 0), make_pending(next_r, next_r))
+            .unwrap();
+        next_r += 1;
+    }
+    let mut victim_r = 0usize;
+    loop {
+        pq_r.remove_slot_drop((vk, 0), victim_r, &Control::none())
+            .unwrap();
+        victim_r += 1;
+        let view = pq_r.view(&(vk, 0)).unwrap();
+        assert_eq!(view.by_rendition.allocation_size() as u64, stale_rend_est);
+        if view.by_rendition.len() == view.by_rendition.capacity() {
+            assert_eq!(view.by_rendition.len(), 27);
+            break;
+        }
+        pq_r.enqueue(&prep_r, (vk, 0), make_pending(next_r, next_r))
+            .unwrap();
+        next_r += 1;
+        assert!(
+            victim_r < 64,
+            "failed to produce a tombstone in 32-bucket rendition map"
+        );
+    }
+    let trigger_r = make_pending(next_r, next_r);
+    let view_r = pq_r.view(&(vk, 0)).unwrap();
+    let slots_delta_r = if view_r.slots.len() == view_r.slots.capacity() {
+        (next_vec_cap(view_r.slots.capacity(), 4, view_r.slots.len() + 1).unwrap() as u64)
+            * (std::mem::size_of::<Option<PendingPassage>>() as u64)
+    } else {
+        0
+    };
+    let passage_delta_r = if view_r.by_passage.len() == view_r.by_passage.capacity() {
+        hashbrown_table_growth_buckets::<usize>(
+            view_r.by_passage.len(),
+            view_r.by_passage.num_buckets(),
+            1,
+        )
+        .unwrap()
+    } else {
+        0
+    };
+    let other_deltas_r = pending_payload_bytes(&trigger_r)
+        + slots_delta_r
+        + passage_delta_r
+        + (trigger_r.span.rendition.as_str().len() as u64)
+        + (std::mem::size_of::<usize>() as u64);
+
+    let need_real_r = other_deltas_r + real_rend_alloc;
+    assert!(need_real_r - 1 > other_deltas_r + stale_rend_est);
+    let mut filler_r = prep_r
+        .reserve(prep_r.available_bytes() - (need_real_r - 1))
+        .unwrap();
+    let used_before_r_refusal = prep_r.inner_used();
+    let err = pq_r
+        .enqueue(&prep_r, (vk, 0), make_pending(next_r, next_r))
+        .unwrap_err();
+    assert!(matches!(err, Error::BudgetExceeded(_)), "got {err:?}");
+    assert_eq!(prep_r.inner_used(), used_before_r_refusal);
+    assert_eq!(
+        pq_r.view(&(vk, 0)).unwrap().by_rendition.allocation_size() as u64,
+        stale_rend_est
+    );
+    pq_r.assert_invariants();
+
+    filler_r.release_to(filler_r.bytes() - 1);
+    pq_r.enqueue(&prep_r, (vk, 0), trigger_r).unwrap();
+    drop(filler_r);
+    assert_eq!(
+        pq_r.view(&(vk, 0)).unwrap().by_rendition.allocation_size() as u64,
+        real_rend_alloc
+    );
+    pq_r.assert_invariants();
+}
+
+/// Regression test for live reservation continuity across `take_slot` payloads and
+/// Phase 2 `PendingOutcomes` vectors during digest computation and promotion.
+#[test]
+fn pending_passages_keep_outcome_vectors_and_taken_payloads_charged_until_dropped() {
+    let digest = Sha256Digest::of_bytes(b"span", &Control::none()).unwrap();
+    let vk = ViewKey {
+        dataset: Uuid::nil(),
+        branch: Uuid::nil(),
+        commit: 1,
+    };
+
+    // 1. `take_slot` transfers the removed passage's payload charge into `TakenPendingPassage`
+    //    so it stays charged until dropped.
+    let prep = Preparation::new(Control::none(), MEMORY_BYTES).unwrap();
+    let base = prep.inner_used();
+    let mut pq = PendingPassages::new(&prep).unwrap();
+    let big_key = format!("urn:pass:big:{}", "x".repeat(4096));
+    let pending = PendingPassage {
+        key: big_key.clone(),
+        req_idx: 0,
+        passage: iri(&big_key),
+        graph: iri("urn:ev:sources"),
+        rendition_graph: iri("urn:ev:sources"),
+        span: VerifiedSpan {
+            rendition: iri("urn:rend:big"),
+            start: 0,
+            end: 4,
+            text_digest: digest,
+        },
+        passage_lineage: true,
+        outcome: None,
+    };
+    let expected_payload = pending_payload_bytes(&pending);
+    pq.enqueue(&prep, (vk, 0), pending).unwrap();
+    let taken = pq
+        .take_slot((vk, 0), 0, &Control::none())
+        .unwrap()
+        .expect("slot 0 taken");
+    // Even after the view emptied and was removed, `taken._held` still charges the payload.
+    assert_eq!(prep.inner_used(), base + expected_payload);
+    drop(taken);
+    assert_eq!(prep.inner_used(), base);
+
+    // 2. Tight Phase 2 cap covering a large `PendingOutcomes` vector + digest/cache admission:
+    //    hold a filler reservation right after Phase 1 probing so Phase 2 headroom is bounded
+    //    precisely without starving Phase 1; verify that `PendingOutcomes` stays charged while
+    //    promoting cached passages, refuses with `incomplete-evidence` when headroom cannot
+    //    cover both simultaneously, and succeeds once headroom covers both.
+    const COUNT: usize = 400;
+    let text = "phase2-outcome-budget-payload-text";
+    let d_span = Sha256Digest::of_bytes(b"phase2", &Control::none()).unwrap();
+    let specs_owned: Vec<(String, usize, u64, u64)> = (0..COUNT)
+        .map(|i| (format!("urn:pass:p2bud:{i:04}"), 0, 0, 6))
+        .collect();
+    let specs: Vec<(&str, usize, u64, u64, Option<Sha256Digest>)> = specs_owned
+        .iter()
+        .map(|(p, r, st, en)| (p.as_str(), *r, *st, *en, Some(d_span)))
+        .collect();
+    let (s, rev, rends, passages) = build_deferred_passage_fixture(&[text], &specs);
+
+    let proposed_digest = Sha256Digest::of_bytes(b"outcome", &Control::none()).unwrap();
+    let prop_slice = [ProposedPassage {
+        key: "prop-budget",
+        revision: &rev,
+        start: 7,
+        end: 14,
+        text_digest: proposed_digest,
+        quote: Some("outcome"),
+    }];
+
+    // Directly verify `verify_pending_spans_in_text` keeps `PendingOutcomes` charged after return.
+    {
+        let mut scan_r = resolver();
+        for (req_idx, p) in passages.iter().enumerate() {
+            scan_r
+                .probe_record_with_selection_at(
+                    p.as_str(),
+                    &s,
+                    &s,
+                    Some(&all()),
+                    p,
+                    &[RecordKind::Passage],
+                    SelectionRequirements::default(),
+                    req_idx,
+                )
+                .unwrap();
+        }
+        let prep_ref = scan_r.preparation().clone();
+        let before_scan = prep_ref.inner_used();
+        let rg = scan_r.record_graphs.as_ref().unwrap();
+        let (&vk_idx, view) = rg.pending_passages.views.iter().next().unwrap();
+        let _ = vk_idx;
+        let rs = view.rendition_slots(rends[0].as_str()).unwrap();
+        let outcomes = verify_pending_spans_in_text(text, view, rs, &prep_ref).unwrap();
+        let expected_outcomes_bytes =
+            (COUNT as u64) * (std::mem::size_of::<(usize, PendingOutcome)>() as u64);
+        assert_eq!(outcomes.outcomes.len(), COUNT);
+        assert_eq!(prep_ref.inner_used(), before_scan + expected_outcomes_bytes);
+        drop(outcomes);
+        assert_eq!(prep_ref.inner_used(), before_scan);
+    }
+
+    // Tight Phase 2 headroom via filler reservation after Phase 1 probing:
+    // headroom fits text scan + offsets/positions + PendingOutcomes, but cannot hold
+    // PendingOutcomes + all 400 CachedPassage promotions simultaneously -> incomplete-evidence.
+    let outcomes_vec_bytes =
+        (COUNT as u64) * (std::mem::size_of::<(usize, PendingOutcome)>() as u64);
+    let mut tight_r = resolver();
+    for (req_idx, p) in passages.iter().enumerate() {
+        tight_r
+            .probe_record_with_selection_at(
+                p.as_str(),
+                &s,
+                &s,
+                Some(&all()),
+                p,
+                &[RecordKind::Passage],
+                SelectionRequirements::default(),
+                req_idx,
+            )
+            .unwrap();
+    }
+    let tight_phase2_headroom = outcomes_vec_bytes + 48 * 1024;
+    let filler = tight_r
+        .preparation()
+        .reserve(tight_r.preparation().available_bytes() - tight_phase2_headroom)
+        .unwrap();
+    let tight_out = tight_r.verify_proposed_passages_checked(
+        &s,
+        &s,
+        Some(&all()),
+        &rends[0],
+        &prop_slice,
+        COUNT,
+    );
+    drop(filler);
+    assert_eq!(tight_out.result.unwrap_err().code(), "incomplete-evidence");
+
+    // Giving enough Phase 2 headroom for PendingOutcomes + all 400 cached passages succeeds.
+    let mut ok_r = resolver();
+    for (req_idx, p) in passages.iter().enumerate() {
+        ok_r.probe_record_with_selection_at(
+            p.as_str(),
+            &s,
+            &s,
+            Some(&all()),
+            p,
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            req_idx,
+        )
+        .unwrap();
+    }
+    let generous_phase2_headroom = outcomes_vec_bytes + 512 * 1024;
+    let ok_filler = ok_r
+        .preparation()
+        .reserve(ok_r.preparation().available_bytes() - generous_phase2_headroom)
+        .unwrap();
+    ok_r.verify_proposed_passages_checked(&s, &s, Some(&all()), &rends[0], &prop_slice, COUNT)
+        .result
+        .unwrap();
+    drop(ok_filler);
+}
+
+/// Regression test for bounded cancellation polling inside bulk queue walks and immediate
+/// stop during `promote_pending`, preserving full index and front coherence on interruption.
+#[test]
+fn pending_passages_poll_cancellation_in_bulk_walks_and_stop_promotion_immediately() {
+    let digest = Sha256Digest::of_bytes(b"span", &Control::none()).unwrap();
+    let vk = ViewKey {
+        dataset: Uuid::nil(),
+        branch: Uuid::nil(),
+        commit: 1,
+    };
+    let make_pending = |i: usize, req_idx: usize| PendingPassage {
+        key: format!("urn:pass:cancel:{i:05}"),
+        req_idx,
+        passage: iri(&format!("urn:pass:cancel:{i:05}")),
+        graph: iri("urn:ev:sources"),
+        rendition_graph: iri("urn:ev:sources"),
+        span: VerifiedSpan {
+            rendition: iri("urn:rend:cancel"),
+            start: 0,
+            end: 4,
+            text_digest: digest,
+        },
+        passage_lineage: true,
+        outcome: None,
+    };
+
+    // 1. Sparse vacant-slot cursor skipping polls cancellation and leaves the front coherent.
+    let prep = Preparation::new(Control::none(), MEMORY_BYTES).unwrap();
+    let mut pq = PendingPassages::new(&prep).unwrap();
+    for i in 0..4_096usize {
+        pq.enqueue(&prep, (vk, 0), make_pending(i, i)).unwrap();
+    }
+    for i in 1..4_095usize {
+        pq.remove_slot_drop((vk, 0), i, &Control::none()).unwrap();
+    }
+    let cancel_flag = Arc::new(AtomicBool::new(true));
+    let cancel_ctl = Control::with_cancel(cancel_flag.clone());
+    let err = pq
+        .take_slot((vk, 0), 0, &cancel_ctl)
+        .err()
+        .expect("cancelled");
+    assert!(matches!(err, Error::Cancelled), "got {err:?}");
+    assert_eq!(pq.next_req_idx(), Some(0));
+    pq.assert_invariants();
+
+    // Clearing cancellation lets the sparse drain complete cleanly to slot 4095.
+    cancel_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    let taken0 = pq
+        .take_slot((vk, 0), 0, &cancel_ctl)
+        .unwrap()
+        .expect("slot 0 taken");
+    assert_eq!(taken0.passage.req_idx, 0);
+    assert_eq!(pq.next_req_idx(), Some(4_095));
+    pq.assert_invariants();
+
+    // 2. Out-of-order heap construction polls cancellation and leaves the view unchanged.
+    let cancel_flag2 = Arc::new(AtomicBool::new(false));
+    let prep2 = Preparation::new(Control::with_cancel(cancel_flag2.clone()), MEMORY_BYTES).unwrap();
+    let mut pq2 = PendingPassages::new(&prep2).unwrap();
+    for i in 1..=2_048usize {
+        pq2.enqueue(&prep2, (vk, 0), make_pending(i, i)).unwrap();
+    }
+    cancel_flag2.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Out-of-order req_idx = 0 triggers heap construction over 2,048 live slots;
+    // `Preparation::reserve` or the heap loop must abort with Cancelled without mutating.
+    let err2 = pq2
+        .enqueue(&prep2, (vk, 0), make_pending(99_999, 0))
+        .unwrap_err();
+    assert!(matches!(err2, Error::Cancelled), "got {err2:?}");
+    assert_eq!(pq2.next_req_idx(), Some(1));
+    assert!(pq2.view(&(vk, 0)).unwrap().out_of_order.is_none());
+    pq2.assert_invariants();
+
+    // 3. Promotion loop stops immediately on cancellation instead of processing remaining slots.
+    const PROMOTE_N: usize = 64;
+    let text = "cancel-promote-immediately-payload";
+    let d_span = Sha256Digest::of_bytes(b"cancel", &Control::none()).unwrap();
+    let specs_owned: Vec<(String, usize, u64, u64)> = (0..PROMOTE_N)
+        .map(|i| (format!("urn:pass:promcancel:{i:03}"), 0, 0, 6))
+        .collect();
+    let specs: Vec<(&str, usize, u64, u64, Option<Sha256Digest>)> = specs_owned
+        .iter()
+        .map(|(p, r, st, en)| (p.as_str(), *r, *st, *en, Some(d_span)))
+        .collect();
+    let (s, rev, rends, passages) = build_deferred_passage_fixture(&[text], &specs);
+
+    let mut r = resolver();
+    for (req_idx, p) in passages.iter().enumerate() {
+        r.probe_record_with_selection_at(
+            p.as_str(),
+            &s,
+            &s,
+            Some(&all()),
+            p,
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            req_idx,
+        )
+        .unwrap();
+    }
+    CANCEL_PROMOTE_AT_STEP.with(|c| c.set(Some(5)));
+    let prop_digest = Sha256Digest::of_bytes(b"promote", &Control::none()).unwrap();
+    let outcome = r.verify_proposed_passages_checked(
+        &s,
+        &s,
+        Some(&all()),
+        &rends[0],
+        &[ProposedPassage {
+            key: "prop-cancel",
+            revision: &rev,
+            start: 7,
+            end: 14,
+            text_digest: prop_digest,
+            quote: Some("promote"),
+        }],
+        PROMOTE_N,
+    );
+    CANCEL_PROMOTE_AT_STEP.with(|c| c.set(None));
+    assert!(
+        matches!(outcome.result, Err(Error::Cancelled)),
+        "expected Error::Cancelled, got {:?}",
+        outcome.result
+    );
+    let rg = r.record_graphs.as_ref().unwrap();
+    let cached_count = rg
+        .verified_passages
+        .values()
+        .map(BTreeMap::len)
+        .sum::<usize>();
+    assert_eq!(
+        cached_count, 5,
+        "promotion must stop immediately on cancellation after 5 slots"
+    );
+    assert_eq!(r.next_pending_passage_req_idx(), Some(5));
+    rg.pending_passages.assert_invariants();
+}
+
+/// Regression test for O(1) `GraphAccess` indexing inside `Resolver::view` across many
+/// distinct access policies at one commit, avoiding O(V^2) linear access scans while
+/// preserving value-equality reuse and access/snapshot revalidation.
+#[test]
+fn resolver_view_lookup_scales_linearly_across_many_access_policies_at_one_commit() {
+    const ACCESS_COUNT: usize = 128;
+    let text = "many-access-views-same-commit";
+    let d_span = Sha256Digest::of_bytes(b"many", &Control::none()).unwrap();
+    let specs_owned: Vec<(String, usize, u64, u64)> = (0..ACCESS_COUNT)
+        .map(|i| (format!("urn:pass:multiaccess:{i:03}"), 0, 0, 4))
+        .collect();
+    let specs: Vec<(&str, usize, u64, u64, Option<Sha256Digest>)> = specs_owned
+        .iter()
+        .map(|(p, r, st, en)| (p.as_str(), *r, *st, *en, Some(d_span)))
+        .collect();
+    let (s, _rev, _rends, passages) = build_deferred_passage_fixture(&[text], &specs);
+
+    let accesses: Vec<Arc<GraphAccess>> = (0..ACCESS_COUNT)
+        .map(|i| {
+            let extra = format!("urn:extra:policy:{i:03}");
+            Arc::new(GraphAccess::graphs(
+                Graphs::Only(GraphRule::new(["urn:ev:sources", extra.as_str()], &[])),
+                Graphs::none(),
+            ))
+        })
+        .collect();
+
+    let mut r = resolver();
+    VIEW_ACCESS_COMPARISONS.with(|c| c.set(0));
+    // Phase 1: probe 1 deferred passage per distinct access policy at the same commit.
+    for (i, (pass, access)) in passages.iter().zip(&accesses).enumerate() {
+        let probe = r
+            .probe_record_with_selection_at(
+                pass.as_str(),
+                &s,
+                &s,
+                Some(access),
+                pass,
+                &[RecordKind::Passage],
+                SelectionRequirements::default(),
+                i,
+            )
+            .unwrap();
+        assert_eq!(probe, SelectionProbe::DeferredLiteralShape);
+    }
+    let probe_comparisons = VIEW_ACCESS_COMPARISONS.with(std::cell::Cell::get);
+    assert!(
+        probe_comparisons <= ACCESS_COUNT * 4,
+        "expected O(V) comparisons while building {ACCESS_COUNT} views, got {probe_comparisons}"
+    );
+    assert_eq!(r.views.len(), 1);
+    let bucket_len = r.views.values().next().unwrap().entries.len();
+    assert_eq!(bucket_len, ACCESS_COUNT);
+
+    // Phase 2: drain all 128 deferred passages across all 128 distinct access policies.
+    VIEW_ACCESS_COMPARISONS.with(|c| c.set(0));
+    for (i, access) in accesses.iter().enumerate() {
+        assert_eq!(r.next_pending_passage_req_idx(), Some(i));
+        r.verify_next_pending_passage(&s, &s, Some(access))
+            .result
+            .unwrap();
+    }
+    assert_eq!(r.next_pending_passage_req_idx(), None);
+    let drain_comparisons = VIEW_ACCESS_COMPARISONS.with(std::cell::Cell::get);
+    assert!(
+        drain_comparisons <= ACCESS_COUNT * 4,
+        "expected O(V) comparisons while draining {ACCESS_COUNT} distinct-access views, got {drain_comparisons}"
+    );
+
+    // Value-equal fresh Arc<GraphAccess> instances reuse existing view indices in O(1)
+    // without allocating duplicate cached views.
+    VIEW_ACCESS_COMPARISONS.with(|c| c.set(0));
+    for (i, pass) in passages.iter().enumerate() {
+        let extra = format!("urn:extra:policy:{i:03}");
+        let fresh_equal_access = Arc::new(GraphAccess::graphs(
+            Graphs::Only(GraphRule::new(["urn:ev:sources", extra.as_str()], &[])),
+            Graphs::none(),
+        ));
+        let probe = r
+            .probe_record_with_selection_at(
+                pass.as_str(),
+                &s,
+                &s,
+                Some(&fresh_equal_access),
+                pass,
+                &[RecordKind::Passage],
+                SelectionRequirements::default(),
+                i,
+            )
+            .unwrap();
+        assert_eq!(probe, SelectionProbe::Complete);
+    }
+    let reuse_comparisons = VIEW_ACCESS_COMPARISONS.with(std::cell::Cell::get);
+    assert!(
+        reuse_comparisons <= ACCESS_COUNT * 4,
+        "expected O(V) comparisons for value-equal access reuse, got {reuse_comparisons}"
+    );
+    assert_eq!(
+        r.views.values().next().unwrap().entries.len(),
+        ACCESS_COUNT,
+        "value-equal accesses must reuse existing cached views"
     );
 }
