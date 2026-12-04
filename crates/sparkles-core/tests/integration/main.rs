@@ -71,6 +71,8 @@ mod keyed_optional;
 mod log_targets;
 mod memory_admission;
 mod merge_pair_extensions;
+mod model_check_branch_retirement;
+mod model_check_replication;
 mod outbound;
 mod parser_dependency;
 mod patch;

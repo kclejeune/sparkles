@@ -1,0 +1,1963 @@
+//! Bounded state-space model checks and exhaustive real-store verification for
+//! replication recovery across mixed settings/data batches, lineage/promotion,
+//! crash-restart points, and follower pause/resume/reseed/divergence lifecycles.
+
+use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
+use sparkles_core::commit::CommitKind;
+use sparkles_core::error::Error;
+use sparkles_core::guard::WriteOptions;
+use sparkles_core::history::At;
+use sparkles_core::replication::{
+    LineageEntry, PrimaryRef, ReplicatedCommit, ReplicationEnvelope, Role, hex_encode,
+    read_replication_file, write_replication_file,
+};
+use sparkles_core::store::{DiffOptions, Store, StoreOptions};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+
+// ============================================================================
+// Part 1: Deterministic BFS Model — Mixed Settings/Data Batch Crash Recovery
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum StreamItemKind {
+    Settings,
+    Data,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CanonicalItem {
+    stream_pos: u8,
+    kind: StreamItemKind,
+    /// Commit sequence for `Data` items (`0` for `Settings`).
+    seq: u8,
+    /// Deterministic hash token modeling SHA-256 `recordHash`.
+    hash: u16,
+    parent_hash: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ModelPendingData {
+    seq: u8,
+    stream_pos: u8,
+    hash: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ModelPendingSettings {
+    stream_pos: u8,
+    hash: u16,
+    required_seq: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ModelPendingBatch {
+    data: Vec<ModelPendingData>,
+    settings: Vec<ModelPendingSettings>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DiskReplication {
+    applied_stream_pos: u8,
+    last_hash: Option<u16>,
+    record_hashes: Vec<(u8, u16)>,
+    pending_batch: Option<ModelPendingBatch>,
+}
+
+impl DiskReplication {
+    fn empty() -> Self {
+        Self {
+            applied_stream_pos: 0,
+            last_hash: None,
+            record_hashes: Vec::new(),
+            pending_batch: None,
+        }
+    }
+
+    fn note(&mut self, pos: u8, hash: u16) {
+        if pos >= self.applied_stream_pos {
+            self.applied_stream_pos = pos;
+            self.last_hash = Some(hash);
+        }
+        if let Some(slot) = self.record_hashes.iter_mut().find(|(p, _)| *p == pos) {
+            slot.1 = hash;
+        } else {
+            self.record_hashes.push((pos, hash));
+            self.record_hashes.sort_unstable_by_key(|(p, _)| *p);
+        }
+    }
+
+    fn lookup(&self, pos: u8) -> Option<u16> {
+        if let Some((_, h)) = self.record_hashes.iter().find(|(p, _)| *p == pos) {
+            return Some(*h);
+        }
+        if pos == self.applied_stream_pos {
+            return self.last_hash;
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum InFlight {
+    Idle,
+    /// Settings-only batch staged before rename (or after rename before dir sync).
+    SettingsPreRename {
+        updates: Vec<(u8, u16)>,
+        batch_end_idx: u8,
+    },
+    SettingsPostRenamePreSync {
+        updates: Vec<(u8, u16)>,
+        disk_before: DiskReplication,
+        batch_end_idx: u8,
+    },
+    /// Mixed/data batch with `pending_batch` durable on disk, before WAL sync.
+    DataAfterPendingBatch {
+        data: Vec<ModelPendingData>,
+        settings: Vec<ModelPendingSettings>,
+        batch_end_idx: u8,
+    },
+    /// Mixed/data batch after WAL sync (full data durable), before clearing `pending_batch`.
+    DataAfterWalSync {
+        data: Vec<ModelPendingData>,
+        settings: Vec<ModelPendingSettings>,
+        batch_end_idx: u8,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RecoveryModelState {
+    wal_head: u8,
+    mem_head: u8,
+    mem_rep: DiskReplication,
+    disk_rep: DiskReplication,
+    poisoned: bool,
+    ack_head: u8,
+    ack_stream_pos: u8,
+    /// Next stream index the upstream sender will deliver (may rewind on retry).
+    delivered_until: u8,
+    in_flight: InFlight,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RecoveryModelConfig {
+    /// Whether `PendingBatch` includes `settings_entries` (true = fixed, false = A6a bug).
+    persist_settings_in_pending_batch: bool,
+    /// Whether settings-only batches stage a candidate clone before rename (true = fixed,
+    /// false = Additional Finding #2 bug).
+    stage_settings_before_rename: bool,
+}
+
+fn build_canonical_stream(pattern: &[StreamItemKind]) -> Vec<CanonicalItem> {
+    let mut items = Vec::with_capacity(pattern.len());
+    let mut seq = 0u8;
+    let mut parent = 0u16;
+    for (idx, &kind) in pattern.iter().enumerate() {
+        let pos = (idx + 1) as u8;
+        if kind == StreamItemKind::Data {
+            seq += 1;
+        }
+        // Deterministic distinct hash token chained to parent.
+        let hash = ((parent.wrapping_mul(31))
+            .wrapping_add(u16::from(pos) * 7)
+            .wrapping_add(if kind == StreamItemKind::Data {
+                101
+            } else {
+                211
+            }))
+            | 1;
+        items.push(CanonicalItem {
+            stream_pos: pos,
+            kind,
+            seq: if kind == StreamItemKind::Data { seq } else { 0 },
+            hash,
+            parent_hash: parent,
+        });
+        parent = hash;
+    }
+    items
+}
+
+#[derive(Debug)]
+enum ModelApplyOutcome {
+    AlreadyCoveredNoop,
+    SettingsOnly(Vec<(u8, u16)>),
+    DataBatch(Vec<ModelPendingData>, Vec<ModelPendingSettings>),
+    Conflict(String),
+    Diverged(String),
+}
+
+/// Pure model of `Store::apply_replicated_envelopes` validation and staging phase.
+fn model_prepare_batch(state: &RecoveryModelState, batch: &[CanonicalItem]) -> ModelApplyOutcome {
+    let mut working_head = state.mem_head;
+    let mut working_pos = state.mem_rep.applied_stream_pos;
+    let mut working_last = state.mem_rep.last_hash;
+    let mut working_rep = state.mem_rep.clone();
+
+    let mut data = Vec::new();
+    let mut settings_all = Vec::new();
+    let mut unattached = Vec::new();
+    let mut pending_settings = Vec::new();
+
+    for item in batch {
+        match item.kind {
+            StreamItemKind::Settings => {
+                if item.stream_pos <= working_pos && working_pos > 0 {
+                    match working_rep.lookup(item.stream_pos) {
+                        Some(h) if h == item.hash => continue,
+                        Some(h) => {
+                            return ModelApplyOutcome::Diverged(format!(
+                                "dup settings {} mismatch: {h} vs {}",
+                                item.stream_pos, item.hash
+                            ));
+                        }
+                        None => {
+                            return ModelApplyOutcome::Conflict(format!(
+                                "dup settings {} lacks retained recordHash evidence",
+                                item.stream_pos
+                            ));
+                        }
+                    }
+                }
+                if item.stream_pos != working_pos + 1 {
+                    return ModelApplyOutcome::Conflict(format!(
+                        "settings gap: expected {}, got {}",
+                        working_pos + 1,
+                        item.stream_pos
+                    ));
+                }
+                let expected_parent = match working_last {
+                    Some(h) => h,
+                    None if working_head == 0 && working_pos == 0 => 0,
+                    None => {
+                        return ModelApplyOutcome::Conflict("missing settings anchor".into());
+                    }
+                };
+                if item.parent_hash != expected_parent {
+                    return ModelApplyOutcome::Diverged(format!(
+                        "settings parent break at {}",
+                        item.stream_pos
+                    ));
+                }
+                working_pos = item.stream_pos;
+                working_last = Some(item.hash);
+                working_rep.note(item.stream_pos, item.hash);
+                settings_all.push((item.stream_pos, item.hash));
+                unattached.push((item.stream_pos, item.hash));
+            }
+            StreamItemKind::Data => {
+                if item.seq <= working_head {
+                    match working_rep.lookup(item.stream_pos) {
+                        Some(h) if h == item.hash => continue,
+                        Some(_) => {
+                            return ModelApplyOutcome::Diverged(format!(
+                                "dup data {} hash mismatch",
+                                item.seq
+                            ));
+                        }
+                        None => {
+                            return ModelApplyOutcome::Conflict(format!(
+                                "dup data {} (pos {}) lacks retained recordHash evidence",
+                                item.seq, item.stream_pos
+                            ));
+                        }
+                    }
+                }
+                if item.seq != working_head + 1 {
+                    return ModelApplyOutcome::Conflict(format!(
+                        "data seq gap: expected {}, got {}",
+                        working_head + 1,
+                        item.seq
+                    ));
+                }
+                if item.stream_pos <= working_pos {
+                    return ModelApplyOutcome::Conflict(format!(
+                        "streamPos regression at seq {}",
+                        item.seq
+                    ));
+                }
+                let expected_parent = match working_last {
+                    Some(h) => h,
+                    None if working_head == 0 => 0,
+                    None => return ModelApplyOutcome::Conflict("missing data anchor".into()),
+                };
+                if item.parent_hash != expected_parent {
+                    return ModelApplyOutcome::Diverged(format!(
+                        "data parent break at seq {}",
+                        item.seq
+                    ));
+                }
+                working_head = item.seq;
+                working_pos = item.stream_pos;
+                working_last = Some(item.hash);
+                working_rep.note(item.stream_pos, item.hash);
+                for (s_pos, s_hash) in unattached.drain(..) {
+                    pending_settings.push(ModelPendingSettings {
+                        stream_pos: s_pos,
+                        hash: s_hash,
+                        required_seq: Some(item.seq),
+                    });
+                }
+                data.push(ModelPendingData {
+                    seq: item.seq,
+                    stream_pos: item.stream_pos,
+                    hash: item.hash,
+                });
+            }
+        }
+    }
+
+    if data.is_empty() {
+        if settings_all.is_empty() {
+            ModelApplyOutcome::AlreadyCoveredNoop
+        } else {
+            ModelApplyOutcome::SettingsOnly(settings_all)
+        }
+    } else {
+        for (s_pos, s_hash) in unattached.drain(..) {
+            pending_settings.push(ModelPendingSettings {
+                stream_pos: s_pos,
+                hash: s_hash,
+                required_seq: None,
+            });
+        }
+        ModelApplyOutcome::DataBatch(data, pending_settings)
+    }
+}
+
+/// Pure model of `reconcile_open_replication` on crash/reopen with durable `wal_head`.
+fn model_reopen(
+    wal_head: u8,
+    mut disk_rep: DiskReplication,
+    ack_head: u8,
+    ack_stream_pos: u8,
+    cfg: RecoveryModelConfig,
+) -> RecoveryModelState {
+    if let Some(pb) = disk_rep.pending_batch.take() {
+        let mut recovered: Vec<(u8, u16)> = Vec::new();
+        for d in pb.data {
+            if d.seq <= wal_head {
+                recovered.push((d.stream_pos, d.hash));
+            }
+        }
+        if cfg.persist_settings_in_pending_batch {
+            for s in pb.settings {
+                if s.required_seq.is_some_and(|req| req <= wal_head) {
+                    recovered.push((s.stream_pos, s.hash));
+                }
+            }
+        }
+        recovered.sort_unstable_by_key(|(pos, _)| *pos);
+        for (pos, hash) in recovered {
+            disk_rep.note(pos, hash);
+        }
+    }
+    let delivered_until = disk_rep.applied_stream_pos;
+    RecoveryModelState {
+        wal_head,
+        mem_head: wal_head,
+        mem_rep: disk_rep.clone(),
+        disk_rep,
+        poisoned: false,
+        ack_head,
+        ack_stream_pos,
+        delivered_until,
+        in_flight: InFlight::Idle,
+    }
+}
+
+/// Verify all safety invariants on a settled (reopened or idle) state and check that
+/// redelivering the entire canonical stream from `0..len` succeeds cleanly.
+fn check_recovery_invariants(
+    state: &RecoveryModelState,
+    stream: &[CanonicalItem],
+    context: &str,
+) -> Result<(), String> {
+    // 1. Every acknowledged prefix must survive in durable/recovered state once idle.
+    if state.in_flight == InFlight::Idle && !state.poisoned {
+        if state.wal_head < state.ack_head {
+            return Err(format!(
+                "{context}: acknowledged data head {} lost (wal_head={})",
+                state.ack_head, state.wal_head
+            ));
+        }
+        if state.disk_rep.applied_stream_pos < state.ack_stream_pos {
+            return Err(format!(
+                "{context}: acknowledged stream_pos {} lost on disk (disk_pos={})",
+                state.ack_stream_pos, state.disk_rep.applied_stream_pos
+            ));
+        }
+    }
+
+    // 2. Every retained recordHash matches the canonical upstream stream.
+    for &(pos, hash) in &state.mem_rep.record_hashes {
+        let Some(canon) = stream.get(usize::from(pos.saturating_sub(1))) else {
+            return Err(format!("{context}: out-of-range stream_pos {pos}"));
+        };
+        if canon.hash != hash {
+            return Err(format!(
+                "{context}: hash mismatch at pos {pos}: stored {hash} != canonical {}",
+                canon.hash
+            ));
+        }
+    }
+
+    // 3. No gaps in retained settings/data evidence up to applied_stream_pos.
+    if state.in_flight == InFlight::Idle && !state.poisoned {
+        for pos in 1..=state.mem_rep.applied_stream_pos {
+            let expected = stream[usize::from(pos - 1)].hash;
+            match state.mem_rep.lookup(pos) {
+                Some(h) if h == expected => {}
+                other => {
+                    return Err(format!(
+                        "{context}: missing or wrong recordHash at covered pos {pos} \
+                         (applied_stream_pos={}, got {other:?}, expected {expected})",
+                        state.mem_rep.applied_stream_pos
+                    ));
+                }
+            }
+        }
+        // 4. Never advance stream_pos past a DataCommit whose seq is not durable in WAL.
+        for item in stream {
+            if item.kind == StreamItemKind::Data
+                && item.stream_pos <= state.mem_rep.applied_stream_pos
+                && item.seq > state.wal_head
+            {
+                return Err(format!(
+                    "{context}: stream_pos {} advanced past unrecovered data commit seq {} (wal_head={})",
+                    state.mem_rep.applied_stream_pos, item.seq, state.wal_head
+                ));
+            }
+        }
+        // 5. Full idempotent redelivery of the entire stream `0..len` must never Conflict/Diverge.
+        match model_prepare_batch(state, stream) {
+            ModelApplyOutcome::Conflict(msg) | ModelApplyOutcome::Diverged(msg) => {
+                return Err(format!(
+                    "{context}: full-stream redelivery failed after recovery: {msg}"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct BfsStats {
+    states: usize,
+    transitions: usize,
+}
+
+fn explore_recovery_stream(
+    pattern: &[StreamItemKind],
+    cfg: RecoveryModelConfig,
+) -> Result<BfsStats, String> {
+    let stream = build_canonical_stream(pattern);
+    let len = stream.len() as u8;
+    let init = RecoveryModelState {
+        wal_head: 0,
+        mem_head: 0,
+        mem_rep: DiskReplication::empty(),
+        disk_rep: DiskReplication::empty(),
+        poisoned: false,
+        ack_head: 0,
+        ack_stream_pos: 0,
+        delivered_until: 0,
+        in_flight: InFlight::Idle,
+    };
+
+    let mut visited: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut queue: VecDeque<(RecoveryModelState, Vec<String>)> = VecDeque::new();
+    let encode = |s: &RecoveryModelState| format!("{s:?}").into_bytes();
+
+    visited.insert(encode(&init));
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+
+    while let Some((st, trace)) = queue.pop_front() {
+        check_recovery_invariants(&st, &stream, &trace.join(" -> "))?;
+
+        let mut push = |next: RecoveryModelState, label: String| {
+            transitions += 1;
+            let key = encode(&next);
+            if visited.insert(key) {
+                let mut next_trace = trace.clone();
+                next_trace.push(label);
+                queue.push_back((next, next_trace));
+            }
+        };
+
+        // Crash & reopen is always possible from any state; when SettingsPostRenamePreSync
+        // is active, the filesystem may have persisted either pre-rename or post-rename!
+        match &st.in_flight {
+            InFlight::Idle => {
+                if st.poisoned {
+                    // Poisoned store must be reopened to recover.
+                    let reopened = model_reopen(
+                        st.wal_head,
+                        st.disk_rep.clone(),
+                        st.ack_head,
+                        st.ack_stream_pos,
+                        cfg,
+                    );
+                    push(reopened, "reopen(poisoned)".into());
+                    continue;
+                }
+                // Reopen from clean idle state (verifies durability of acknowledged prefix).
+                if st.ack_stream_pos > 0 {
+                    let reopened = model_reopen(
+                        st.wal_head,
+                        st.disk_rep.clone(),
+                        st.ack_head,
+                        st.ack_stream_pos,
+                        cfg,
+                    );
+                    push(reopened, "reopen(idle)".into());
+                }
+                // Deliver any contiguous batch starting at `0` (full retry) or `delivered_until`
+                // (incremental advance) ending at any `end` in `start+1..=len`.
+                let starts: Vec<u8> = if st.delivered_until > 0 && st.delivered_until < len {
+                    vec![0, st.delivered_until]
+                } else if st.delivered_until == len {
+                    // Allow full redelivery at the end to verify idempotent duplicate check.
+                    vec![0]
+                } else {
+                    vec![0]
+                };
+                for start in starts {
+                    for end in (start + 1)..=len {
+                        let batch = &stream[usize::from(start)..usize::from(end)];
+                        match model_prepare_batch(&st, batch) {
+                            ModelApplyOutcome::AlreadyCoveredNoop => {
+                                // Acknowledged no-op retry (e.g. duplicate settings batch).
+                                let mut next = st.clone();
+                                let batch_last_pos = batch.last().unwrap().stream_pos;
+                                let batch_last_seq = batch
+                                    .iter()
+                                    .filter(|i| i.kind == StreamItemKind::Data)
+                                    .map(|i| i.seq)
+                                    .max()
+                                    .unwrap_or(0);
+                                next.ack_stream_pos = next.ack_stream_pos.max(batch_last_pos);
+                                next.ack_head = next.ack_head.max(batch_last_seq);
+                                next.delivered_until = next.delivered_until.max(end);
+                                push(next, format!("ack_dup({start}..{end})"));
+                            }
+                            ModelApplyOutcome::SettingsOnly(updates) => {
+                                let mut next = st.clone();
+                                if !cfg.stage_settings_before_rename {
+                                    // Buggy pre-fix behavior: mutates mem_rep before disk write!
+                                    for &(pos, hash) in &updates {
+                                        next.mem_rep.note(pos, hash);
+                                    }
+                                }
+                                next.in_flight = InFlight::SettingsPreRename {
+                                    updates,
+                                    batch_end_idx: end,
+                                };
+                                push(next, format!("begin_settings({start}..{end})"));
+                            }
+                            ModelApplyOutcome::DataBatch(data, settings) => {
+                                let mut next = st.clone();
+                                let pb = ModelPendingBatch {
+                                    data: data.clone(),
+                                    settings: if cfg.persist_settings_in_pending_batch {
+                                        settings.clone()
+                                    } else {
+                                        Vec::new()
+                                    },
+                                };
+                                next.disk_rep.pending_batch = Some(pb.clone());
+                                next.mem_rep.pending_batch = Some(pb);
+                                next.in_flight = InFlight::DataAfterPendingBatch {
+                                    data,
+                                    settings,
+                                    batch_end_idx: end,
+                                };
+                                push(next, format!("pending_batch({start}..{end})"));
+                            }
+                            ModelApplyOutcome::Conflict(msg) => {
+                                return Err(format!(
+                                    "{} -> deliver({start}..{end}): unexpected Conflict: {msg}",
+                                    trace.join(" -> ")
+                                ));
+                            }
+                            ModelApplyOutcome::Diverged(msg) => {
+                                return Err(format!(
+                                    "{} -> deliver({start}..{end}): unexpected Diverged: {msg}",
+                                    trace.join(" -> ")
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            InFlight::SettingsPreRename {
+                updates,
+                batch_end_idx,
+            } => {
+                // Outcome A: Fail before atomic rename (writer stays usable).
+                let mut failed = st.clone();
+                failed.in_flight = InFlight::Idle;
+                push(failed, "settings_fail_before_rename".into());
+
+                // Outcome B: Atomic rename succeeds (now pre-dir-sync).
+                let mut renamed = st.clone();
+                let disk_before = st.disk_rep.clone();
+                for &(pos, hash) in updates {
+                    renamed.disk_rep.note(pos, hash);
+                }
+                renamed.in_flight = InFlight::SettingsPostRenamePreSync {
+                    updates: updates.clone(),
+                    disk_before,
+                    batch_end_idx: *batch_end_idx,
+                };
+                push(renamed, "settings_renamed".into());
+            }
+            InFlight::SettingsPostRenamePreSync {
+                updates,
+                disk_before,
+                batch_end_idx,
+            } => {
+                // Outcome A: sync_dir fails -> writer poisoned; on reopen disk may have
+                // pre-rename or post-rename file.
+                let mut sync_err_new = st.clone();
+                sync_err_new.poisoned = true;
+                sync_err_new.in_flight = InFlight::Idle;
+                push(sync_err_new, "settings_sync_dir_fail(post_rename)".into());
+
+                let mut sync_err_old = st.clone();
+                sync_err_old.disk_rep = disk_before.clone();
+                sync_err_old.poisoned = true;
+                sync_err_old.in_flight = InFlight::Idle;
+                push(sync_err_old, "settings_sync_dir_fail(pre_rename)".into());
+
+                // Outcome B: sync_dir succeeds -> commit in-memory and acknowledge!
+                let mut ok = st.clone();
+                for &(pos, hash) in updates {
+                    ok.mem_rep.note(pos, hash);
+                }
+                ok.ack_stream_pos = ok.ack_stream_pos.max(ok.mem_rep.applied_stream_pos);
+                ok.delivered_until = ok.delivered_until.max(*batch_end_idx);
+                ok.in_flight = InFlight::Idle;
+                push(ok, "settings_ack".into());
+            }
+            InFlight::DataAfterPendingBatch {
+                data,
+                settings,
+                batch_end_idx,
+            } => {
+                // Crash at EVERY partial WAL prefix `0..=data.len()`.
+                for durable_count in 0..=data.len() {
+                    let recovered_head = if durable_count == 0 {
+                        st.wal_head
+                    } else {
+                        data[durable_count - 1].seq
+                    };
+                    let reopened = model_reopen(
+                        recovered_head,
+                        st.disk_rep.clone(),
+                        st.ack_head,
+                        st.ack_stream_pos,
+                        cfg,
+                    );
+                    push(
+                        reopened,
+                        format!("crash_wal_prefix({durable_count}/{})", data.len()),
+                    );
+                }
+                // Normal progress: full WAL fsync succeeds.
+                let mut synced = st.clone();
+                synced.wal_head = data.last().unwrap().seq;
+                synced.in_flight = InFlight::DataAfterWalSync {
+                    data: data.clone(),
+                    settings: settings.clone(),
+                    batch_end_idx: *batch_end_idx,
+                };
+                push(synced, "wal_synced".into());
+            }
+            InFlight::DataAfterWalSync {
+                data,
+                settings,
+                batch_end_idx,
+            } => {
+                // Crash right after WAL sync, before Step 6 clears pending_batch.
+                let reopened = model_reopen(
+                    st.wal_head,
+                    st.disk_rep.clone(),
+                    st.ack_head,
+                    st.ack_stream_pos,
+                    cfg,
+                );
+                push(reopened, "crash_after_wal_before_clear".into());
+
+                // Normal progress: Step 5 & Step 6 persist all hashes, clear pending_batch, ack.
+                let mut done = st.clone();
+                let mut ordered: Vec<(u8, u16)> = Vec::new();
+                for d in data {
+                    ordered.push((d.stream_pos, d.hash));
+                }
+                for s in settings {
+                    ordered.push((s.stream_pos, s.hash));
+                }
+                ordered.sort_unstable_by_key(|(pos, _)| *pos);
+                for (pos, hash) in ordered {
+                    done.mem_rep.note(pos, hash);
+                    done.disk_rep.note(pos, hash);
+                }
+                done.mem_rep.pending_batch = None;
+                done.disk_rep.pending_batch = None;
+                done.mem_head = done.wal_head;
+                done.ack_head = done.ack_head.max(done.wal_head);
+                done.ack_stream_pos = done.ack_stream_pos.max(done.disk_rep.applied_stream_pos);
+                done.delivered_until = done.delivered_until.max(*batch_end_idx);
+                done.in_flight = InFlight::Idle;
+                push(done, "batch_ack".into());
+            }
+        }
+    }
+
+    Ok(BfsStats {
+        states: visited.len(),
+        transitions,
+    })
+}
+
+#[test]
+fn model_check_replication_mixed_settings_data_recovery_exhaustive_bfs() {
+    let fixed_cfg = RecoveryModelConfig {
+        persist_settings_in_pending_batch: true,
+        stage_settings_before_rename: true,
+    };
+
+    let mut total_states = 0usize;
+    let mut total_transitions = 0usize;
+    let mut patterns_checked = 0usize;
+
+    // Enumerate EVERY Settings/Data stream pattern of lengths 1..=4 (2 + 4 + 8 + 16 = 30 streams).
+    for len in 1..=4usize {
+        for mask in 0..(1usize << len) {
+            let pattern: Vec<StreamItemKind> = (0..len)
+                .map(|bit| {
+                    if (mask >> bit) & 1 == 0 {
+                        StreamItemKind::Settings
+                    } else {
+                        StreamItemKind::Data
+                    }
+                })
+                .collect();
+            let stats = explore_recovery_stream(&pattern, fixed_cfg)
+                .unwrap_or_else(|e| panic!("invariant failed on pattern {pattern:?}: {e}"));
+            total_states += stats.states;
+            total_transitions += stats.transitions;
+            patterns_checked += 1;
+        }
+    }
+
+    assert_eq!(patterns_checked, 30);
+    assert!(
+        total_states > 1_000,
+        "expected substantial reachable state space, explored {total_states}"
+    );
+    eprintln!(
+        "[model_check_replication] mixed settings/data BFS: {patterns_checked} stream patterns, \
+         {total_states} unique states, {total_transitions} transitions verified"
+    );
+
+    // Negative control 1 (A6a): omitting settings from pending_batch MUST fail on [Settings, Data].
+    let buggy_a6a = RecoveryModelConfig {
+        persist_settings_in_pending_batch: false,
+        stage_settings_before_rename: true,
+    };
+    let err_a6a =
+        explore_recovery_stream(&[StreamItemKind::Settings, StreamItemKind::Data], buggy_a6a)
+            .expect_err("buggy A6a model must discover counterexample on [Settings, Data]");
+    assert!(
+        err_a6a.contains("missing or wrong recordHash")
+            || err_a6a.contains("lacks retained recordHash evidence"),
+        "unexpected A6a counterexample: {err_a6a}"
+    );
+
+    // Negative control 2 (Additional Finding #2): mutating mem_rep before settings rename MUST
+    // fail on [Settings] when fail-before-rename is followed by retry + reopen.
+    let buggy_settings_persist = RecoveryModelConfig {
+        persist_settings_in_pending_batch: true,
+        stage_settings_before_rename: false,
+    };
+    let err_persist = explore_recovery_stream(&[StreamItemKind::Settings], buggy_settings_persist)
+        .expect_err("buggy settings-persist model must discover durability loss counterexample");
+    assert!(
+        err_persist.contains("acknowledged stream_pos") && err_persist.contains("lost"),
+        "unexpected settings-persist counterexample: {err_persist}"
+    );
+}
+
+// ============================================================================
+// Part 2: Deterministic BFS Model — Lineage, Multi-Hop Promotion & F06 Digests
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ModelLineageEntry {
+    id: u8,
+    end: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct LineageNode {
+    dataset_id: u8,
+    lineage: Vec<ModelLineageEntry>,
+    head: u8,
+    /// Snapshot's embedded dataset_id (models `Snapshot.dataset_id` for `holds_state`).
+    snapshot_dataset_id: u8,
+    /// Quota registry's active store UUID.
+    quota_registered_id: u8,
+    /// Per-commit `(origin_id, f06_digest)` stored in annotations.
+    digests: Vec<(u8, u32)>,
+}
+
+fn model_origin(dataset_id: u8, lineage: &[ModelLineageEntry], seq: u8) -> u8 {
+    lineage
+        .iter()
+        .find(|e| seq <= e.end)
+        .map_or(dataset_id, |e| e.id)
+}
+
+fn model_f06_digest(origin_id: u8, seq: u8, parent_digest: u32) -> u32 {
+    parent_digest
+        .wrapping_mul(16_777_619)
+        .wrapping_add(u32::from(origin_id) * 65_537)
+        .wrapping_add(u32::from(seq) * 257)
+        ^ 0x5A5A_1234
+}
+
+fn model_validate_lineage_adoption(
+    new_id: u8,
+    new_lineage: &[ModelLineageEntry],
+    old_id: u8,
+    old_lineage: &[ModelLineageEntry],
+    head: u8,
+) -> Result<(), &'static str> {
+    let mut seen = BTreeSet::new();
+    let mut prev_end: Option<u8> = None;
+    for e in new_lineage {
+        if e.id == new_id {
+            return Err("new_id-in-lineage");
+        }
+        if !seen.insert(e.id) {
+            return Err("duplicate-id");
+        }
+        if let Some(prev) = prev_end
+            && e.end < prev
+        {
+            return Err("decreasing-end");
+        }
+        prev_end = Some(e.end);
+    }
+    if new_id == old_id {
+        if new_lineage != old_lineage {
+            return Err("same-id-lineage-mismatch");
+        }
+        return Ok(());
+    }
+    let Some(pos) = new_lineage.iter().position(|e| e.id == old_id) else {
+        return Err("missing-old-id");
+    };
+    if head > new_lineage[pos].end {
+        return Err("ancestor-lost");
+    }
+    if pos != old_lineage.len() || &new_lineage[..old_lineage.len()] != old_lineage {
+        return Err("prefix-not-preserved");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct LineageWorldState {
+    primary: LineageNode,
+    follower: LineageNode,
+    next_id: u8,
+    promotions: u8,
+}
+
+#[test]
+fn model_check_lineage_promotion_same_head_and_f06_digests_bfs() {
+    let init_node = LineageNode {
+        dataset_id: 1,
+        lineage: Vec::new(),
+        head: 0,
+        snapshot_dataset_id: 1,
+        quota_registered_id: 1,
+        digests: Vec::new(),
+    };
+    let init = LineageWorldState {
+        primary: init_node.clone(),
+        follower: init_node,
+        next_id: 2,
+        promotions: 0,
+    };
+
+    let mut visited: BTreeSet<LineageWorldState> = BTreeSet::new();
+    let mut queue: VecDeque<LineageWorldState> = VecDeque::new();
+    visited.insert(init.clone());
+    queue.push_back(init);
+
+    let mut transitions = 0usize;
+    let mut same_head_double_promotions = 0usize;
+    let mut pre_fork_digest_verifications = 0usize;
+    let mut rejected_malformed_adoptions = 0usize;
+
+    while let Some(st) = queue.pop_front() {
+        // Invariant 1: Snapshot & quota identity coherence (`holds_state` + quota key).
+        assert_eq!(st.primary.snapshot_dataset_id, st.primary.dataset_id);
+        assert_eq!(st.primary.quota_registered_id, st.primary.dataset_id);
+        assert_eq!(st.follower.snapshot_dataset_id, st.follower.dataset_id);
+        assert_eq!(st.follower.quota_registered_id, st.follower.dataset_id);
+
+        // Invariant 2: Every committed seq on follower agrees with primary on origin & F06 digest.
+        assert!(st.follower.head <= st.primary.head);
+        for seq in 1..=st.follower.head {
+            let idx = usize::from(seq - 1);
+            assert_eq!(
+                st.follower.digests[idx], st.primary.digests[idx],
+                "digest/origin mismatch at seq {seq}"
+            );
+            assert_eq!(
+                model_origin(st.follower.dataset_id, &st.follower.lineage, seq),
+                st.primary.digests[idx].0,
+                "follower origin lookup diverged at seq {seq}"
+            );
+        }
+
+        // Invariant 3: Adversarial malformed lineage proposals are ALWAYS rejected.
+        if !st.follower.lineage.is_empty() {
+            // Drop first ancestor while covering current id (A6c counterexample).
+            let truncated = vec![ModelLineageEntry {
+                id: st.follower.dataset_id,
+                end: st.follower.head + 1,
+            }];
+            assert!(
+                model_validate_lineage_adoption(
+                    99,
+                    &truncated,
+                    st.follower.dataset_id,
+                    &st.follower.lineage,
+                    st.follower.head,
+                )
+                .is_err()
+            );
+            rejected_malformed_adoptions += 1;
+        }
+        // Duplicate ID proposal.
+        let dup = vec![
+            ModelLineageEntry {
+                id: st.follower.dataset_id,
+                end: st.follower.head,
+            },
+            ModelLineageEntry {
+                id: st.follower.dataset_id,
+                end: st.follower.head + 1,
+            },
+        ];
+        assert!(
+            model_validate_lineage_adoption(
+                98,
+                &dup,
+                st.follower.dataset_id,
+                &st.follower.lineage,
+                st.follower.head,
+            )
+            .is_err()
+        );
+        // Decreasing end sequence proposal.
+        if st.follower.head >= 1 {
+            let dec = vec![
+                ModelLineageEntry {
+                    id: st.follower.dataset_id,
+                    end: st.follower.head + 1,
+                },
+                ModelLineageEntry {
+                    id: 97,
+                    end: st.follower.head,
+                },
+            ];
+            assert!(
+                model_validate_lineage_adoption(
+                    96,
+                    &dec,
+                    st.follower.dataset_id,
+                    &st.follower.lineage,
+                    st.follower.head,
+                )
+                .is_err()
+            );
+        }
+
+        let mut push = |next: LineageWorldState| {
+            transitions += 1;
+            if visited.insert(next.clone()) {
+                queue.push_back(next);
+            }
+        };
+
+        // Transition 1: Primary commits a new quad (up to head 4).
+        if st.primary.head < 4 {
+            let mut next = st.clone();
+            let new_seq = next.primary.head + 1;
+            let parent = next.primary.digests.last().map_or(0, |&(_, d)| d);
+            let digest = model_f06_digest(next.primary.dataset_id, new_seq, parent);
+            next.primary.head = new_seq;
+            next.primary.digests.push((next.primary.dataset_id, digest));
+            // Successor snapshot preserves dataset_id from current snapshot.
+            let _ = next.primary.snapshot_dataset_id;
+            push(next);
+        }
+
+        // Transition 2: Primary promotes (up to 3 promotions, including consecutive at same head!).
+        if st.promotions < 3 {
+            let mut next = st.clone();
+            let old_id = next.primary.dataset_id;
+            let new_id = next.next_id;
+            if next
+                .primary
+                .lineage
+                .last()
+                .is_some_and(|last| last.end == next.primary.head)
+            {
+                same_head_double_promotions += 1;
+            }
+            next.primary.lineage.push(ModelLineageEntry {
+                id: old_id,
+                end: next.primary.head,
+            });
+            next.primary.dataset_id = new_id;
+            next.primary.snapshot_dataset_id = new_id;
+            next.primary.quota_registered_id = new_id;
+            next.next_id += 1;
+            next.promotions += 1;
+            push(next);
+        }
+
+        // Transition 3: Follower adopts primary's lineage if behind or at fork.
+        if st.follower.dataset_id != st.primary.dataset_id {
+            model_validate_lineage_adoption(
+                st.primary.dataset_id,
+                &st.primary.lineage,
+                st.follower.dataset_id,
+                &st.follower.lineage,
+                st.follower.head,
+            )
+            .expect("valid lineage chain must always be accepted");
+            let mut next = st.clone();
+            next.follower.dataset_id = st.primary.dataset_id;
+            next.follower.lineage = st.primary.lineage.clone();
+            next.follower.snapshot_dataset_id = st.primary.dataset_id;
+            next.follower.quota_registered_id = st.primary.dataset_id;
+            push(next);
+        }
+
+        // Transition 4: Follower catches up one commit once on matching dataset_id.
+        if st.follower.dataset_id == st.primary.dataset_id && st.follower.head < st.primary.head {
+            let next_seq = st.follower.head + 1;
+            let expected_origin =
+                model_origin(st.follower.dataset_id, &st.follower.lineage, next_seq);
+            let (primary_origin, primary_digest) = st.primary.digests[usize::from(next_seq - 1)];
+            assert_eq!(
+                expected_origin, primary_origin,
+                "origin lookup mismatch during catch-up at seq {next_seq}"
+            );
+            let parent = st.follower.digests.last().map_or(0, |&(_, d)| d);
+            let computed = model_f06_digest(expected_origin, next_seq, parent);
+            assert_eq!(
+                computed, primary_digest,
+                "F06 digest mismatch at seq {next_seq} (A1 regression)"
+            );
+            if expected_origin != st.follower.dataset_id {
+                pre_fork_digest_verifications += 1;
+            }
+            let mut next = st.clone();
+            next.follower.head = next_seq;
+            next.follower.digests.push((expected_origin, computed));
+            push(next);
+        }
+    }
+
+    assert!(same_head_double_promotions > 0);
+    assert!(pre_fork_digest_verifications > 0);
+    assert!(rejected_malformed_adoptions > 0);
+    eprintln!(
+        "[model_check_replication] lineage/promotion BFS: {} states, {} transitions, \
+         {} same-head double promotions, {} pre-fork F06 checks",
+        visited.len(),
+        transitions,
+        same_head_double_promotions,
+        pre_fork_digest_verifications
+    );
+}
+
+// ============================================================================
+// Part 3: Deterministic BFS Model — Follower Pause / Resume / Reseed / Divergence
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ModelFollowerState {
+    CatchingUp,
+    Following,
+    Paused,
+    Diverged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ReseedPhase {
+    None,
+    /// Downloading capture while old handle is still registered and active.
+    Downloading,
+    /// Drained old handle under `stopped = true`, sampled `(was_paused, prev_state, prev_diverged)`.
+    Swapping {
+        was_paused: bool,
+        prev_state: ModelFollowerState,
+        prev_diverged: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct AdminLifecycleState {
+    registered: bool,
+    stopped: bool,
+    state: ModelFollowerState,
+    paused: bool,
+    /// Sticky divergence latch independent of `paused`.
+    diverged: bool,
+    reseed: ReseedPhase,
+    /// Tracks whether the last acknowledged pause/resume was `Some(true)` (paused) or
+    /// `Some(false)` (resumed), cleared only when another admin op acknowledges.
+    last_ack_pause: Option<bool>,
+    /// True once divergence occurred and no successful reseed has cleared it yet.
+    must_stay_diverged: bool,
+}
+
+fn explore_admin_lifecycle(sticky_divergence: bool) -> Result<BfsStats, String> {
+    let init = AdminLifecycleState {
+        registered: true,
+        stopped: false,
+        state: ModelFollowerState::Following,
+        paused: false,
+        diverged: false,
+        reseed: ReseedPhase::None,
+        last_ack_pause: None,
+        must_stay_diverged: false,
+    };
+
+    let mut visited: BTreeSet<AdminLifecycleState> = BTreeSet::new();
+    let mut queue: VecDeque<(AdminLifecycleState, Vec<&'static str>)> = VecDeque::new();
+    visited.insert(init.clone());
+    queue.push_back((init, Vec::new()));
+
+    let mut transitions = 0usize;
+
+    while let Some((st, trace)) = queue.pop_front() {
+        // Invariant 1: Sticky divergence can NEVER be cleared without a successful reseed.
+        if st.must_stay_diverged && st.registered {
+            let effectively_diverged = st.diverged || st.state == ModelFollowerState::Diverged;
+            if !effectively_diverged {
+                return Err(format!(
+                    "{}: divergence latch was lost without successful reseed (state={:?}, paused={})",
+                    trace.join(" -> "),
+                    st.state,
+                    st.paused
+                ));
+            }
+            if matches!(
+                st.state,
+                ModelFollowerState::CatchingUp | ModelFollowerState::Following
+            ) {
+                return Err(format!(
+                    "{}: diverged follower entered active state {:?} without reseed",
+                    trace.join(" -> "),
+                    st.state
+                ));
+            }
+        }
+
+        // Invariant 2: When reseed is idle, a follower is always registered and reflects the
+        // last acknowledged pause/resume intent.
+        if st.reseed == ReseedPhase::None {
+            if !st.registered {
+                return Err(format!(
+                    "{}: follower unregistered after reseed settled",
+                    trace.join(" -> ")
+                ));
+            }
+            if let Some(want_paused) = st.last_ack_pause {
+                if st.paused != want_paused {
+                    return Err(format!(
+                        "{}: acknowledged pause={want_paused} lost (paused={}, state={:?})",
+                        trace.join(" -> "),
+                        st.paused,
+                        st.state
+                    ));
+                }
+                if !want_paused && st.state == ModelFollowerState::Paused {
+                    return Err(format!(
+                        "{}: resumed follower left in stale Paused state",
+                        trace.join(" -> ")
+                    ));
+                }
+            }
+        }
+
+        let mut push = |next: AdminLifecycleState, step: &'static str| {
+            transitions += 1;
+            if visited.insert(next.clone()) {
+                let mut next_trace = trace.clone();
+                next_trace.push(step);
+                queue.push_back((next, next_trace));
+            }
+        };
+
+        // Action 1: Background follower detects divergence while active (not stopped/paused).
+        if st.registered && !st.stopped && !st.paused && !st.diverged {
+            let mut next = st.clone();
+            next.state = ModelFollowerState::Diverged;
+            next.diverged = sticky_divergence;
+            next.must_stay_diverged = true;
+            push(next, "detect_divergence");
+        }
+
+        // Action 2: Background follower loop tick while running (not stopped).
+        if st.registered && !st.stopped {
+            let mut next = st.clone();
+            if next.diverged || next.state == ModelFollowerState::Diverged {
+                // Stays diverged.
+                next.state = ModelFollowerState::Diverged;
+            } else if next.paused {
+                next.state = ModelFollowerState::Paused;
+            } else if next.state == ModelFollowerState::CatchingUp {
+                next.state = ModelFollowerState::Following;
+            }
+            push(next, "follower_tick");
+        }
+
+        // Action 3: Operator calls `POST /pause` (linearizes under `fh.stopped`).
+        if st.registered && !st.stopped {
+            let mut next = st.clone();
+            next.paused = true;
+            if sticky_divergence && (next.diverged || next.state == ModelFollowerState::Diverged) {
+                next.state = ModelFollowerState::Diverged;
+            } else {
+                next.state = ModelFollowerState::Paused;
+            }
+            next.last_ack_pause = Some(true);
+            push(next, "admin_pause");
+        }
+
+        // Action 4: Operator calls `POST /resume` (linearizes under `fh.stopped`).
+        if st.registered && !st.stopped {
+            let is_div =
+                (sticky_divergence && st.diverged) || st.state == ModelFollowerState::Diverged;
+            if !is_div {
+                let mut next = st.clone();
+                next.paused = false;
+                next.state = ModelFollowerState::CatchingUp;
+                next.last_ack_pause = Some(false);
+                push(next, "admin_resume");
+            }
+        }
+
+        // Action 5: Reseed state machine.
+        match st.reseed {
+            ReseedPhase::None if st.registered => {
+                // Start download while old follower stays live (pause/resume may race here!).
+                let mut next = st.clone();
+                next.reseed = ReseedPhase::Downloading;
+                push(next, "reseed_start_download");
+            }
+            ReseedPhase::Downloading => {
+                // Stop & drain old handle, sampling `(was_paused, prev_state, prev_diverged)`
+                // atomically under `stopped = true`.
+                let mut next = st.clone();
+                next.registered = false;
+                next.stopped = true;
+                next.reseed = ReseedPhase::Swapping {
+                    was_paused: st.paused,
+                    prev_state: st.state,
+                    prev_diverged: st.diverged || st.state == ModelFollowerState::Diverged,
+                };
+                push(next, "reseed_stop_and_sample");
+            }
+            ReseedPhase::Swapping {
+                was_paused,
+                prev_state,
+                prev_diverged,
+            } => {
+                // Outcome A: Swap SUCCEEDS -> clears divergence, preserves `was_paused`.
+                let mut ok = st.clone();
+                ok.registered = true;
+                ok.stopped = false;
+                ok.paused = was_paused;
+                ok.diverged = false;
+                ok.must_stay_diverged = false;
+                ok.state = if was_paused {
+                    ModelFollowerState::Paused
+                } else {
+                    ModelFollowerState::Following
+                };
+                ok.reseed = ReseedPhase::None;
+                push(ok, "reseed_swap_ok");
+
+                // Outcome B: Swap FAILS -> preserves sticky divergence AND `was_paused`,
+                // normalizing stale `Paused` state when `!was_paused`.
+                let mut fail = st.clone();
+                fail.registered = true;
+                fail.stopped = false;
+                fail.paused = was_paused;
+                fail.diverged = sticky_divergence && prev_diverged;
+                fail.state = if sticky_divergence && prev_diverged {
+                    ModelFollowerState::Diverged
+                } else if was_paused {
+                    ModelFollowerState::Paused
+                } else if prev_state == ModelFollowerState::Paused {
+                    ModelFollowerState::CatchingUp
+                } else {
+                    prev_state
+                };
+                fail.reseed = ReseedPhase::None;
+                push(fail, "reseed_swap_fail");
+            }
+            ReseedPhase::None => {}
+        }
+    }
+
+    Ok(BfsStats {
+        states: visited.len(),
+        transitions,
+    })
+}
+
+#[test]
+fn model_check_follower_pause_resume_reseed_and_sticky_divergence_bfs() {
+    let stats = explore_admin_lifecycle(true)
+        .expect("fixed sticky-divergence admin model must satisfy all invariants");
+    assert!(stats.states > 20);
+    eprintln!(
+        "[model_check_replication] admin pause/resume/reseed/divergence BFS: \
+         {} states, {} transitions verified",
+        stats.states, stats.transitions
+    );
+
+    // Negative control (Additional Finding #1): without sticky divergence, `detect_divergence ->
+    // admin_pause -> admin_resume` erases divergence and enters CatchingUp!
+    let err = explore_admin_lifecycle(false)
+        .expect_err("non-sticky divergence model must catch pause+resume divergence erasure");
+    assert!(
+        err.contains("divergence latch was lost") || err.contains("entered active state"),
+        "unexpected non-sticky counterexample: {err}"
+    );
+}
+
+// ============================================================================
+// Part 4: Exhaustive Real-Store Execution (Mixed Batches, Crashes, Lineage)
+// ============================================================================
+
+fn ex(local: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("http://example.org/{local}"))
+}
+
+fn quad(s: &str, p: &str, o: &str) -> Quad {
+    Quad::new(
+        NamedOrBlankNode::NamedNode(ex(s)),
+        ex(p),
+        Term::Literal(Literal::new_simple_literal(o)),
+        GraphName::DefaultGraph,
+    )
+}
+
+fn insert_quad(store: &Store, q: &Quad, message: Option<&str>) {
+    let opts = WriteOptions {
+        message: message.map(Arc::from),
+        ..WriteOptions::default()
+    };
+    let mut w = store.try_write_with(CommitKind::Update, opts).unwrap();
+    let ids = [
+        w.intern(&q.subject.clone().into()).unwrap(),
+        w.intern(&q.predicate.clone().into()).unwrap(),
+        w.intern(&q.object).unwrap(),
+        sparkles_core::id::Id::DEFAULT_GRAPH,
+    ];
+    w.insert(ids).unwrap();
+    w.commit().unwrap();
+}
+
+fn dump_quads(store: &Store) -> BTreeSet<String> {
+    let mut buf = Vec::new();
+    store.dump_nquads(&mut buf).unwrap();
+    String::from_utf8(buf)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn materialize_capture(src: &Store, dst: &Path) {
+    let cap = src.replication_capture("mc-seed").unwrap();
+    std::fs::create_dir_all(dst).unwrap();
+    for f in &cap.files {
+        let out_path = dst.join(&f.path);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut buf = vec![0u8; f.len as usize];
+        let mut off = 0u64;
+        while off < f.len {
+            let n = f.read_at(off, &mut buf[off as usize..]).unwrap();
+            if n == 0 {
+                break;
+            }
+            off += n as u64;
+        }
+        std::fs::write(&out_path, &buf[..off as usize]).unwrap();
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn test_primary_ref() -> PrimaryRef {
+    PrimaryRef {
+        url: "http://127.0.0.1:3030".into(),
+        dataset: "ds".into(),
+    }
+}
+
+fn build_mixed_envelopes(
+    primary: &Store,
+    pattern: &[StreamItemKind],
+) -> (Vec<ReplicationEnvelope>, u64) {
+    let mut envs = Vec::with_capacity(pattern.len());
+    let mut parent_hash = [0u8; 32];
+    let mut data_seq = 0u64;
+    let mut stream_pos = 0u64;
+    for (idx, &kind) in pattern.iter().enumerate() {
+        stream_pos += 1;
+        let env = match kind {
+            StreamItemKind::Settings => ReplicationEnvelope::settings_update(
+                primary.dataset_id(),
+                stream_pos,
+                parent_hash,
+                format!("tag-{idx}"),
+                vec![format!("settings-{idx}.json")],
+            ),
+            StreamItemKind::Data => {
+                data_seq += 1;
+                let info = primary.commit(data_seq).expect("primary commit exists");
+                let ann = primary.annotation(data_seq);
+                let diff = primary
+                    .diff(
+                        &At::Commit(data_seq - 1),
+                        &At::Commit(data_seq),
+                        &DiffOptions::default(),
+                    )
+                    .expect("diff exists");
+                let rc = ReplicatedCommit {
+                    commit: info,
+                    next_bnode: primary.commit_next_bnode(data_seq).unwrap(),
+                    message: ann.as_ref().and_then(|a| a.message.clone()),
+                    digest: ann.as_ref().and_then(|a| a.digest),
+                    changes: diff.iter().collect(),
+                };
+                ReplicationEnvelope::data_commit(
+                    primary.origin_dataset_id(data_seq),
+                    stream_pos,
+                    parent_hash,
+                    rc,
+                )
+            }
+        };
+        parent_hash = env.record_hash;
+        envs.push(env);
+    }
+    (envs, data_seq)
+}
+
+#[test]
+fn real_store_exhaustive_mixed_settings_data_crash_recovery() {
+    let dir = TempDir::new().unwrap();
+    let p_dir = dir.path().join("primary");
+    let primary = Store::open(
+        &p_dir,
+        StoreOptions {
+            commit_digests: true,
+            ..StoreOptions::default()
+        },
+    )
+    .unwrap();
+    let seed_dir = dir.path().join("seed-base");
+    materialize_capture(&primary, &seed_dir);
+
+    // Prepare 3 data commits on primary (enough for all length 1..=3 patterns + [S, D, S, D]).
+    for i in 1..=3u64 {
+        insert_quad(
+            &primary,
+            &quad(&format!("s{i}"), "p", &format!("v{i}")),
+            Some(&format!("m{i}")),
+        );
+    }
+
+    // All 14 non-empty patterns of length 1..=3 plus the alternating length-4 pattern.
+    let mut patterns: Vec<Vec<StreamItemKind>> = Vec::new();
+    for len in 1..=3usize {
+        for mask in 0..(1usize << len) {
+            patterns.push(
+                (0..len)
+                    .map(|b| {
+                        if (mask >> b) & 1 == 0 {
+                            StreamItemKind::Settings
+                        } else {
+                            StreamItemKind::Data
+                        }
+                    })
+                    .collect(),
+            );
+        }
+    }
+    patterns.push(vec![
+        StreamItemKind::Settings,
+        StreamItemKind::Data,
+        StreamItemKind::Settings,
+        StreamItemKind::Data,
+    ]);
+
+    let mut crash_scenarios_verified = 0usize;
+
+    for (case_idx, pattern) in patterns.iter().enumerate() {
+        let (envelopes, expected_data_seq) = build_mixed_envelopes(&primary, pattern);
+        let expected_stream_pos = envelopes.len() as u64;
+        let expected_hashes: BTreeMap<u64, String> = envelopes
+            .iter()
+            .map(|e| (e.stream_pos, hex_encode(&e.record_hash)))
+            .collect();
+
+        if expected_data_seq == 0 {
+            // Settings-only pattern: test fail-before-rename (retry + reopen) AND
+            // fail-after-rename (poisoned writer + reopen).
+            let r_dir = dir.path().join(format!("case-{case_idx}-settings"));
+            copy_dir_recursive(&seed_dir, &r_dir);
+            let replica = Store::open(
+                &r_dir,
+                StoreOptions {
+                    commit_digests: true,
+                    ..StoreOptions::default()
+                },
+            )
+            .unwrap();
+            replica
+                .set_role(Role::Replica {
+                    primary: test_primary_ref(),
+                })
+                .unwrap();
+
+            // 1. Fail BEFORE rename: in-memory cursor must NOT advance; retry must persist.
+            sparkles_core::store::set_adopt_crash_point(Some("settings-before-rename"));
+            let err = replica
+                .apply_replicated_envelopes(&envelopes)
+                .expect_err("settings-before-rename must fail");
+            assert!(matches!(err, Error::Io(_)), "unexpected err: {err:?}");
+            assert_eq!(
+                replica.replication_file().applied_stream_pos,
+                0,
+                "failed settings persist must not advance in-memory cursor"
+            );
+            // Retry succeeds and persists durably across reopen!
+            assert_eq!(replica.apply_replicated_envelopes(&envelopes).unwrap(), 0);
+            drop(replica);
+            let reopened = Store::open(
+                &r_dir,
+                StoreOptions {
+                    commit_digests: true,
+                    ..StoreOptions::default()
+                },
+            )
+            .unwrap();
+            let rep = reopened.replication_file();
+            assert_eq!(rep.applied_stream_pos, expected_stream_pos);
+            assert_eq!(rep.record_hashes, expected_hashes);
+            // Idempotent redelivery after reopen succeeds.
+            assert_eq!(reopened.apply_replicated_envelopes(&envelopes).unwrap(), 0);
+            drop(reopened);
+
+            // 2. Fail AFTER rename: writer must be poisoned so no un-synced write is acked.
+            let r_dir2 = dir.path().join(format!("case-{case_idx}-settings-after"));
+            copy_dir_recursive(&seed_dir, &r_dir2);
+            let replica2 = Store::open(&r_dir2, StoreOptions::default()).unwrap();
+            replica2
+                .set_role(Role::Replica {
+                    primary: test_primary_ref(),
+                })
+                .unwrap();
+            sparkles_core::store::set_adopt_crash_point(Some("settings-after-rename"));
+            let err2 = replica2
+                .apply_replicated_envelopes(&envelopes)
+                .expect_err("settings-after-rename must fail");
+            assert!(matches!(err2, Error::Io(_)));
+            let retry_err = replica2
+                .apply_replicated_envelopes(&envelopes)
+                .expect_err("ambiguous post-rename failure must poison writer");
+            assert!(matches!(retry_err, Error::Poisoned));
+            drop(replica2);
+            // Reopen reconciles cleanly and idempotent redelivery succeeds.
+            let reopened2 = Store::open(&r_dir2, StoreOptions::default()).unwrap();
+            assert_eq!(reopened2.apply_replicated_envelopes(&envelopes).unwrap(), 0);
+            assert_eq!(
+                reopened2.replication_file().applied_stream_pos,
+                expected_stream_pos
+            );
+            crash_scenarios_verified += 2;
+            continue;
+        }
+
+        // Mixed or data-only pattern: capture real disk images at BOTH `after-pending-batch`
+        // and `after-wal-sync`, reopen each crashed image, and verify idempotent full redelivery!
+        let r_live = dir.path().join(format!("case-{case_idx}-live"));
+        let snap_after_pending = dir.path().join(format!("case-{case_idx}-crash-pending"));
+        let snap_after_wal = dir.path().join(format!("case-{case_idx}-crash-wal"));
+        copy_dir_recursive(&seed_dir, &r_live);
+
+        let replica = Store::open(
+            &r_live,
+            StoreOptions {
+                commit_digests: true,
+                ..StoreOptions::default()
+            },
+        )
+        .unwrap();
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_c = Arc::clone(&captured);
+        let live_c = r_live.clone();
+        let pend_c = snap_after_pending.clone();
+        let wal_c = snap_after_wal.clone();
+        let owner_thread = std::thread::current().id();
+        struct HookReset;
+        impl Drop for HookReset {
+            fn drop(&mut self) {
+                sparkles_core::store::set_replication_apply_hook(None);
+            }
+        }
+        sparkles_core::store::set_replication_apply_hook(Some(Arc::new(move |stage, _, _| {
+            if std::thread::current().id() != owner_thread {
+                return;
+            }
+            captured_c.lock().unwrap().push(stage.to_string());
+            if stage == "after-pending-batch" {
+                copy_dir_recursive(&live_c, &pend_c);
+            } else if stage == "after-wal-sync" {
+                copy_dir_recursive(&live_c, &wal_c);
+            }
+        })));
+        let _hook_reset = HookReset;
+        let applied_seq = replica.apply_replicated_envelopes(&envelopes).unwrap();
+        drop(_hook_reset);
+        assert_eq!(applied_seq, expected_data_seq);
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![
+                "after-pending-batch".to_string(),
+                "after-wal-sync".to_string()
+            ]
+        );
+        let live_quads = dump_quads(&replica);
+        drop(replica);
+
+        // Verify crash recovery on BOTH captured crash images.
+        for (stage_name, crash_dir, expect_wal_head) in [
+            ("after-pending-batch", &snap_after_pending, 0u64),
+            ("after-wal-sync", &snap_after_wal, expected_data_seq),
+        ] {
+            let recovered = Store::open(
+                crash_dir,
+                StoreOptions {
+                    commit_digests: true,
+                    ..StoreOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                recovered.head_commit().seq,
+                expect_wal_head,
+                "pattern {pattern:?} stage {stage_name}: unexpected recovered head"
+            );
+            // Redeliver the exact same mixed batch after reopen: must NEVER fail!
+            let seq_after_retry = recovered
+                .apply_replicated_envelopes(&envelopes)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "pattern {pattern:?} stage {stage_name}: redelivery failed after reopen: {e}"
+                    )
+                });
+            assert_eq!(seq_after_retry, expected_data_seq);
+            assert_eq!(dump_quads(&recovered), live_quads);
+            let rep = recovered.replication_file();
+            assert_eq!(rep.applied_stream_pos, expected_stream_pos);
+            assert_eq!(rep.record_hashes, expected_hashes);
+            assert!(rep.pending_batch.is_none());
+            crash_scenarios_verified += 1;
+        }
+    }
+
+    assert!(crash_scenarios_verified >= 28);
+    eprintln!(
+        "[model_check_replication] real-Store exhaustive mixed recovery: {} patterns, \
+         {} crash-restart scenarios verified",
+        patterns.len(),
+        crash_scenarios_verified
+    );
+}
+
+#[test]
+fn real_store_multihop_same_head_promotion_digests_holds_state_and_lineage_validation() {
+    let dir = TempDir::new().unwrap();
+    let p_dir = dir.path().join("primary");
+    let r1_dir = dir.path().join("replica1");
+    let r2_dir = dir.path().join("replica2");
+
+    let opts = StoreOptions {
+        commit_digests: true,
+        ..StoreOptions::default()
+    };
+    let primary = Store::open(&p_dir, opts.clone()).unwrap();
+    insert_quad(&primary, &quad("s1", "p", "v1"), Some("c1"));
+    materialize_capture(&primary, &r1_dir);
+    materialize_capture(&primary, &r2_dir);
+
+    let r1 = Store::open(&r1_dir, opts.clone()).unwrap();
+    r1.set_role(Role::Replica {
+        primary: test_primary_ref(),
+    })
+    .unwrap();
+    let r2 = Store::open(&r2_dir, opts.clone()).unwrap();
+    r2.set_role(Role::Replica {
+        primary: test_primary_ref(),
+    })
+    .unwrap();
+
+    // Primary commits 2 and 3; R1 catches up to 3, R2 lags at 1.
+    insert_quad(&primary, &quad("s2", "p", "v2"), Some("c2"));
+    insert_quad(&primary, &quad("s3", "p", "v3"), Some("c3"));
+    let u1 = primary.dataset_id();
+
+    // Establish anchor at seq 1 via capture cut, then apply commits 2..=3.
+    let e1 = {
+        let info = primary.commit(1).unwrap();
+        let ann = primary.annotation(1);
+        let diff = primary
+            .diff(&At::Commit(0), &At::Commit(1), &DiffOptions::default())
+            .unwrap();
+        ReplicationEnvelope::data_commit(
+            u1,
+            1,
+            [0u8; 32],
+            ReplicatedCommit {
+                commit: info,
+                next_bnode: primary.commit_next_bnode(1).unwrap(),
+                message: ann.as_ref().and_then(|a| a.message.clone()),
+                digest: ann.as_ref().and_then(|a| a.digest),
+                changes: diff.iter().collect(),
+            },
+        )
+    };
+    // Seed anchor for seq 1 on both replicas (as capture cut does).
+    for r_path in [&r1_dir, &r2_dir] {
+        let mut rf = read_replication_file(r_path).unwrap().unwrap();
+        rf.note_record_hash(1, e1.record_hash);
+        write_replication_file(r_path, &rf).unwrap();
+    }
+    drop(r1);
+    drop(r2);
+    let r1 = Store::open(&r1_dir, opts.clone()).unwrap();
+    let r2 = Store::open(&r2_dir, opts.clone()).unwrap();
+
+    let mut prev_hash = e1.record_hash;
+    let mut pre_fork_envs = Vec::new();
+    for seq in 2..=3u64 {
+        let info = primary.commit(seq).unwrap();
+        let ann = primary.annotation(seq);
+        let diff = primary
+            .diff(
+                &At::Commit(seq - 1),
+                &At::Commit(seq),
+                &DiffOptions::default(),
+            )
+            .unwrap();
+        let env = ReplicationEnvelope::data_commit(
+            u1,
+            seq,
+            prev_hash,
+            ReplicatedCommit {
+                commit: info,
+                next_bnode: primary.commit_next_bnode(seq).unwrap(),
+                message: ann.as_ref().and_then(|a| a.message.clone()),
+                digest: ann.as_ref().and_then(|a| a.digest),
+                changes: diff.iter().collect(),
+            },
+        );
+        prev_hash = env.record_hash;
+        pre_fork_envs.push(env);
+    }
+    r1.apply_replicated_envelopes(&pre_fork_envs).unwrap();
+    assert_eq!(r1.head_commit().seq, 3);
+
+    // Promote R1 (U1 -> U2 at seq 3), check holds_state immediately AND after a successor commit
+    // is NOT even needed yet: do a SECOND consecutive promotion at the SAME head (seq 3: U2 -> U3)!
+    let (u2, _) = r1.promote().unwrap();
+    assert!(
+        r1.holds_state(&r1.snapshot()),
+        "holds_state must remain true immediately after promote (A6b)"
+    );
+    // Demote back to replica and promote again at the exact same head (seq 3) to create
+    // consecutive equal-end lineage entries `[U1@3, U2@3]`.
+    r1.set_role(Role::Replica {
+        primary: test_primary_ref(),
+    })
+    .unwrap();
+    let (u3, _) = r1.promote().unwrap();
+    assert!(
+        r1.holds_state(&r1.snapshot()),
+        "holds_state must remain true after second promotion"
+    );
+    let lineage_u3 = r1.lineage();
+    assert_eq!(lineage_u3.len(), 2);
+    assert_eq!((lineage_u3[0].id, lineage_u3[0].end), (u1, 3));
+    assert_eq!((lineage_u3[1].id, lineage_u3[1].end), (u2, 3));
+
+    // Commit seq 4 on promoted primary U3; verify holds_state stays true after successor commit!
+    insert_quad(&r1, &quad("s4", "p", "v4"), Some("c4-u3"));
+    assert!(
+        r1.holds_state(&r1.snapshot()),
+        "holds_state must remain true after post-promotion successor commit"
+    );
+    let e4 = {
+        let info = r1.commit(4).unwrap();
+        let ann = r1.annotation(4);
+        let diff = r1
+            .diff(&At::Commit(3), &At::Commit(4), &DiffOptions::default())
+            .unwrap();
+        ReplicationEnvelope::data_commit(
+            r1.origin_dataset_id(4),
+            4,
+            prev_hash,
+            ReplicatedCommit {
+                commit: info,
+                next_bnode: r1.commit_next_bnode(4).unwrap(),
+                message: ann.as_ref().and_then(|a| a.message.clone()),
+                digest: ann.as_ref().and_then(|a| a.digest),
+                changes: diff.iter().collect(),
+            },
+        )
+    };
+
+    // Negative lineage validation checks on lagging replica R2 (still at U1, head=1):
+    // 1. Duplicate ID in lineage -> rejected.
+    let bad_dup = vec![
+        LineageEntry {
+            id: u1,
+            end: 3,
+            promoted_ms: 1,
+        },
+        LineageEntry {
+            id: u1,
+            end: 4,
+            promoted_ms: 2,
+        },
+    ];
+    assert!(matches!(
+        r2.adopt_lineage(u3, &bad_dup),
+        Err(Error::Diverged(_))
+    ));
+    // 2. new_id inside lineage -> rejected.
+    let bad_self = vec![
+        LineageEntry {
+            id: u1,
+            end: 3,
+            promoted_ms: 1,
+        },
+        LineageEntry {
+            id: u3,
+            end: 4,
+            promoted_ms: 2,
+        },
+    ];
+    assert!(matches!(
+        r2.adopt_lineage(u3, &bad_self),
+        Err(Error::Diverged(_))
+    ));
+    // 3. Decreasing end sequence -> rejected.
+    let bad_dec = vec![
+        LineageEntry {
+            id: u1,
+            end: 4,
+            promoted_ms: 1,
+        },
+        LineageEntry {
+            id: u2,
+            end: 2,
+            promoted_ms: 2,
+        },
+    ];
+    assert!(matches!(
+        r2.adopt_lineage(u3, &bad_dec),
+        Err(Error::Diverged(_))
+    ));
+
+    // Valid adoption on lagging replica R2: U1 -> U3 with `[U1@3, U2@3]`.
+    r2.adopt_lineage(u3, &lineage_u3).unwrap();
+    assert!(
+        r2.holds_state(&r2.snapshot()),
+        "holds_state must remain true immediately after adopt_lineage (A6b)"
+    );
+
+    // Now test truncated-prefix rejection (A6c): R2 now carries `[U1@3, U2@3]` under `u3`.
+    // Offering a bogus lineage `[u3@5]` that drops `U1@3, U2@3` must be rejected!
+    let u4 = uuid::Uuid::new_v4();
+    let truncated_lineage = vec![LineageEntry {
+        id: u3,
+        end: 5,
+        promoted_ms: 3,
+    }];
+    assert!(
+        matches!(
+            r2.adopt_lineage(u4, &truncated_lineage),
+            Err(Error::Diverged(_))
+        ),
+        "adopt_lineage must reject lineage that drops existing ancestor prefix (A6c)"
+    );
+
+    // R2 catches up across pre-fork commits 2, 3 (origin U1) and post-fork commit 4 (origin U3)
+    // with F06 commit_digests = true!
+    let mut catchup = pre_fork_envs;
+    catchup.push(e4);
+    assert_eq!(r2.apply_replicated_envelopes(&catchup).unwrap(), 4);
+    assert!(
+        r2.holds_state(&r2.snapshot()),
+        "holds_state must remain true after replicated successor commits"
+    );
+    assert_eq!(dump_quads(&r2), dump_quads(&r1));
+}
