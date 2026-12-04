@@ -3511,7 +3511,9 @@ enum State {
     /// Worst-case optimal Leapfrog Triejoin over sorted permutation tries, streaming
     /// batches directly with zero intermediate tuple materialization.
     MultiwayJoin {
-        reader: Box<super::join::leapfrog::LeapfrogJoin>,
+        /// `Option` so finished or early-released operators drop all cursor storage
+        /// BEFORE returning `charge` to the memory pool.
+        reader: Option<Box<super::join::leapfrog::LeapfrogJoin>>,
         charge: OwnedCharge,
     },
     Values {
@@ -4717,9 +4719,13 @@ impl Operator {
                     charge: OwnedCharge::new(ctx, 0)?,
                 },
                 Kind::MultiwayJoin(spec) => {
-                    let reader =
-                        Box::new(super::join::leapfrog::LeapfrogJoin::new(&ctx.snap, spec));
-                    let charge = OwnedCharge::new(ctx, reader.state_bytes())?;
+                    let base_bytes = super::join::leapfrog::LeapfrogJoin::estimated_state_bytes(
+                        &ctx.snap, spec, true,
+                    );
+                    let charge = OwnedCharge::new(ctx, base_bytes)?;
+                    let reader = Some(Box::new(super::join::leapfrog::LeapfrogJoin::new(
+                        &ctx.snap, spec, base_bytes,
+                    )));
                     State::MultiwayJoin { reader, charge }
                 }
                 Kind::Values(_) => {
@@ -4873,7 +4879,7 @@ impl Operator {
         match &mut self.state {
             State::Scan(scan) => scan.base = None,
             State::MultiwayJoin { reader, charge } => {
-                reader.release();
+                *reader = None;
                 let _ = charge.resize(0);
             }
             State::GraphBranches(branches) => {
@@ -5601,9 +5607,14 @@ impl Operator {
                 }
                 State::MultiwayJoin { reader, charge } => {
                     let mut b = Buffer::new(ctx, &self.vars, cap)?;
-                    self.done = reader.fill_batch(ctx, &mut b.table, cap)?;
+                    self.done = match reader.as_mut() {
+                        Some(r) => {
+                            r.fill_batch(ctx, &mut b.table, cap, &mut |bytes| charge.resize(bytes))?
+                        }
+                        None => true,
+                    };
                     if self.done {
-                        reader.release();
+                        *reader = None;
                         charge.resize(0)?;
                     }
                     b.reconcile()?;

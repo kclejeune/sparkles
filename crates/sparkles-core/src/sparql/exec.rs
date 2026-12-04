@@ -3277,24 +3277,32 @@ pub(super) fn multiway_join_limited<'ctx>(
     limit: Option<usize>,
 ) -> Result<(Materialized<'ctx>, bool)> {
     let mut t = Materialized::empty_fast(ctx, vars, sorted)?;
-    let mut reader = super::join::leapfrog::LeapfrogJoin::new(&ctx.snap, spec);
-    let _state_charge = ctx.charge(reader.state_bytes())?;
+    let base_bytes =
+        super::join::leapfrog::LeapfrogJoin::estimated_state_bytes(&ctx.snap, spec, false);
+    let state_charge = ctx.charge(base_bytes)?;
+    let mut reader = super::join::leapfrog::LeapfrogJoin::new(&ctx.snap, spec, base_bytes);
     let max_rows = limit.unwrap_or(usize::MAX);
-    let done = reader.run_into(ctx, max_rows, |bindings| {
-        let rows = t
-            .table
-            .len
-            .checked_add(1)
-            .ok_or_else(|| Error::invalid("multiway join output rows overflow"))?;
-        ctx.check_output_rows(rows)?;
-        t.reserve_rows(ctx, rows)?;
-        for (c, &v) in bindings.iter().enumerate() {
-            t.table.cols[c].push(Id(v));
-        }
-        t.table.len = rows;
-        Ok(())
-    })?;
-    reader.release();
+    let done = reader.run_into(
+        ctx,
+        max_rows,
+        &mut |bytes| state_charge.resize(bytes),
+        |bindings| {
+            let rows = t
+                .table
+                .len
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("multiway join output rows overflow"))?;
+            ctx.check_output_rows(rows)?;
+            t.reserve_rows(ctx, rows)?;
+            for (c, &v) in bindings.iter().enumerate() {
+                t.table.cols[c].push(Id(v));
+            }
+            t.table.len = rows;
+            Ok(())
+        },
+    )?;
+    drop(reader);
+    drop(state_charge);
     Ok((t, !done))
 }
 
