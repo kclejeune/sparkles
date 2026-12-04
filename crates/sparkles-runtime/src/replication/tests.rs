@@ -9842,24 +9842,34 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
         _ => panic!("expected open primary dataset"),
     };
 
-    // Transparent proxy that injects one 410 Gone on `/commits`, parks one `/settings` GET
-    // until released so `POST /pause` can drain and acknowledge before the GET completes,
-    // and signals once the follower issues its next paused status probe (`GET /$/replication/ds`)
-    // — which can only occur AFTER the 410 catch-up continuation finishes processing the response.
-    let inject_410 = Arc::new(AtomicBool::new(false));
+    // Transparent proxy that:
+    // 1. Parks the first post-bootstrap `/commits?after=1...` request (proving bootstrap and its
+    //    own settings GET have already finished), waits for the test to stage commit 2 + prefix
+    //    `after410`, arms `park_settings`, and returns `410 Gone`.
+    // 2. Parks the 410 catch-up's `/settings` GET so the single `POST /pause` can drain and
+    //    acknowledge before the GET completes.
+    // 3. Signals once the follower issues its first paused status probe (`GET /$/replication/ds`),
+    //    which can only occur AFTER the 410 catch-up continuation finishes processing the response.
+    let park_first_commits = Arc::new(AtomicBool::new(true));
     let park_settings = Arc::new(AtomicBool::new(false));
     let arm_paused_probe = Arc::new(AtomicBool::new(false));
+    let (commits_arrived_tx, commits_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let commits_arrived_tx = Arc::new(parking_lot::Mutex::new(Some(commits_arrived_tx)));
+    let commits_release = Arc::new(tokio::sync::Notify::new());
+    let _release_commits_on_drop = NotifyOnDrop(Arc::clone(&commits_release));
     let (settings_arrived_tx, settings_arrived_rx) = tokio::sync::oneshot::channel::<()>();
     let settings_arrived_tx = Arc::new(parking_lot::Mutex::new(Some(settings_arrived_tx)));
     let (paused_probe_tx, paused_probe_rx) = tokio::sync::oneshot::channel::<()>();
     let paused_probe_tx = Arc::new(parking_lot::Mutex::new(Some(paused_probe_tx)));
     let settings_release = Arc::new(tokio::sync::Notify::new());
-    let _release_on_drop = NotifyOnDrop(Arc::clone(&settings_release));
+    let _release_settings_on_drop = NotifyOnDrop(Arc::clone(&settings_release));
 
     let upstream_url = primary.url.clone();
-    let inject_410_c = Arc::clone(&inject_410);
+    let park_commits_c = Arc::clone(&park_first_commits);
     let park_settings_c = Arc::clone(&park_settings);
     let arm_probe_c = Arc::clone(&arm_paused_probe);
+    let commits_arrived_c = Arc::clone(&commits_arrived_tx);
+    let commits_release_c = Arc::clone(&commits_release);
     let arrived_c = Arc::clone(&settings_arrived_tx);
     let probe_tx_c = Arc::clone(&paused_probe_tx);
     let release_c = Arc::clone(&settings_release);
@@ -9867,9 +9877,11 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
     let proxy_app = axum::Router::new().fallback(move |req: Request<Body>| {
         let upstream = upstream_url.clone();
         let fwd = fwd_client.clone();
-        let inject = Arc::clone(&inject_410_c);
+        let park_commits = Arc::clone(&park_commits_c);
         let park = Arc::clone(&park_settings_c);
         let arm_probe = Arc::clone(&arm_probe_c);
+        let commits_arrived = Arc::clone(&commits_arrived_c);
+        let commits_release = Arc::clone(&commits_release_c);
         let arrived = Arc::clone(&arrived_c);
         let probe_tx = Arc::clone(&probe_tx_c);
         let release = Arc::clone(&release_c);
@@ -9894,9 +9906,18 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
             }
 
             if method == Method::GET
-                && path_and_query.starts_with("/$/replication/ds/commits")
-                && inject.swap(false, Ordering::SeqCst)
+                && path_and_query.starts_with("/$/replication/ds/commits?")
+                && path_and_query.contains("after=1")
+                && park_commits.swap(false, Ordering::SeqCst)
             {
+                if let Some(tx) = commits_arrived.lock().take() {
+                    let _ = tx.send(());
+                }
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(10), commits_release.notified()).await;
+                // Arm `park_settings` only when injecting the 410 so the bootstrap settings GET
+                // can never consume it.
+                park.store(true, Ordering::SeqCst);
                 return Response::builder()
                     .status(StatusCode::GONE)
                     .header("content-type", "application/json")
@@ -9954,26 +9975,26 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
     )
     .await;
     replica.st.replication.start_background(replica.st.clone());
-    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // Wait for the first post-bootstrap `/commits?after=1` request to park at the proxy:
+    // bootstrap and its initial settings GET have both completed before this poll fires.
+    tokio::time::timeout(Duration::from_secs(10), commits_arrived_rx)
+        .await
+        .expect("follower did not reach first post-bootstrap /commits?after=1 poll")
+        .unwrap();
 
     let replica_ds = match replica.st.lookup("ds") {
         crate::state::Lookup::Open(d) => d,
         _ => panic!("expected open replica dataset"),
     };
+    assert_eq!(replica_ds.store.head_commit().seq, 1);
     assert!(
         !replica_ds.store.prefixes().contains_key("after410"),
         "prefix after410 must not exist initially"
     );
 
-    // Pause cleanly at seq 1 so we can stage commit 2 + a new followed prefix on the primary
-    // and arm the 410 + parked settings GET before resuming.
-    let p0 = client
-        .post(format!("{}/$/replication/ds/pause", replica.url))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(p0.status(), 200);
-
+    // Stage commit 2 + a new followed prefix on the primary while `/commits?after=1` is parked,
+    // then release it so the proxy arms `park_settings` and injects `410 Gone`.
     sparql_update(
         &client,
         &primary.url,
@@ -9985,19 +10006,10 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
         .store
         .set_prefix("after410", "http://example.org/after410/")
         .unwrap();
+    commits_release.notify_waiters();
 
-    inject_410.store(true, Ordering::SeqCst);
-    park_settings.store(true, Ordering::SeqCst);
-
-    // Resume: follower hits 410 Gone, completes `catch_up_via_capture` (seq 2, dropping its
-    // `work_lock` permit), then parks inside `fetch_and_apply_settings`'s GET `/settings`.
-    let r0 = client
-        .post(format!("{}/$/replication/ds/resume", replica.url))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r0.status(), 200);
-
+    // Follower hits 410 Gone, completes `catch_up_via_capture` (seq 2, dropping its `work_lock`
+    // permit), and parks inside the 410 catch-up's GET `/settings`.
     tokio::time::timeout(Duration::from_secs(10), settings_arrived_rx)
         .await
         .expect("410 catch-up did not reach GET /settings")
