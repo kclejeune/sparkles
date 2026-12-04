@@ -510,7 +510,7 @@ pub fn configure_complete(
 ) -> ApiResult<SettingsStatus> {
     let main = main_of(ds);
     let ds = main.as_deref().unwrap_or(ds);
-    let canonical = settings.canonical(control).map_err(sparkles::Error::from)?;
+    let canonical = settings.canonical(control)?;
     let declared = st.settings.declared();
     check_put_locks(&declared, &ds.name, canonical.value())?;
     let layer = if has_declared(&declared, &ds.name) {

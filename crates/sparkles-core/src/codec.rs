@@ -138,7 +138,7 @@ impl Codec {
     /// reading past `limit` decompressed bytes fails with
     /// [`crate::BudgetKind::DecompressedBytes`].
     pub fn reader<'a>(self, r: impl Read + 'a, limit: Option<u64>) -> Result<Box<dyn Read + 'a>> {
-        Ok(self.to_io().reader(r, limit)?)
+        Ok(self.to_io().reader_with_err::<Error>(r, limit)?)
     }
 
     /// [`reader`](Self::reader) for a reader that may move between threads, such as
@@ -148,7 +148,7 @@ impl Codec {
         r: impl Read + Send + 'a,
         limit: Option<u64>,
     ) -> Result<Box<dyn Read + Send + 'a>> {
-        Ok(self.to_io().reader_send(r, limit)?)
+        Ok(self.to_io().reader_send_with_err::<Error>(r, limit)?)
     }
 
     /// A compressing writer. `level` is clamped to the codec's range (`None`: the
@@ -206,5 +206,42 @@ pub fn io_error(e: io::Error) -> Error {
         }
     } else {
         Error::Io(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{Budget, BudgetKind};
+
+    #[test]
+    fn limited_readers_wrap_core_budget_error() {
+        let mut reader = Codec::None.reader(b"ab".as_slice(), Some(1)).unwrap();
+        let mut out = Vec::new();
+        let err = reader.read_to_end(&mut out).unwrap_err();
+        assert_eq!(out, b"a");
+        assert!(matches!(
+            err.get_ref()
+                .and_then(|inner| inner.downcast_ref::<Error>()),
+            Some(Error::BudgetExceeded(Budget {
+                kind: BudgetKind::DecompressedBytes,
+                limit: 1,
+                requested: 2,
+            }))
+        ));
+
+        let mut reader_send = Codec::None.reader_send(b"ab".as_slice(), Some(1)).unwrap();
+        out.clear();
+        let err = reader_send.read_to_end(&mut out).unwrap_err();
+        assert_eq!(out, b"a");
+        assert!(matches!(
+            err.get_ref()
+                .and_then(|inner| inner.downcast_ref::<Error>()),
+            Some(Error::BudgetExceeded(Budget {
+                kind: BudgetKind::DecompressedBytes,
+                limit: 1,
+                requested: 2,
+            }))
+        ));
     }
 }

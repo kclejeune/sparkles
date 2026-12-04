@@ -10,7 +10,6 @@ sparkles-ontology.workspace = true
 oxiri.workspace = true
 oxrdf.workspace = true
 oxrdfio.workspace = true
-oxttl.workspace = true
 spargebra.workspace = true
 memchr.workspace = true
 memmap2.workspace = true

@@ -18,8 +18,7 @@ use super::write::{
     record_digest, string,
 };
 use super::{ConflictMode, IdentityNamespace, RecordKey, RecordKind, Sha256Digest};
-use crate::ControlCheck;
-use crate::{Error, Result};
+use crate::{ControlCheck, DefaultPrimitives, Error, Primitives, Result};
 use oxrdf::{NamedNode, Quad, Term, Triple};
 use uuid::Uuid;
 
@@ -86,13 +85,13 @@ impl Disposition {
 
 /// One decision of a review request.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecisionInput {
+pub struct DecisionInput<P: Primitives = DefaultPrimitives> {
     /// The request's alias for the decision.
     pub key: String,
     /// The reviewed claim or assessment.
     pub target: NamedNode,
     /// The target's `ev:recordDigest` as the reviewer saw it.
-    pub target_digest: Sha256Digest,
+    pub target_digest: P::Digest,
     pub disposition: Disposition,
     /// The current decision of the target under the policy, which this one supersedes.
     /// `None` when the target has no decision under the policy.
@@ -101,12 +100,12 @@ pub struct DecisionInput {
 
 /// One withdrawal of a withdrawal request.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WithdrawalInput {
+pub struct WithdrawalInput<P: Primitives = DefaultPrimitives> {
     pub key: String,
     /// The withdrawn claim occurrence.
     pub target: NamedNode,
     /// The claim's `ev:recordDigest` as the caller saw it.
-    pub target_digest: Sha256Digest,
+    pub target_digest: P::Digest,
 }
 
 /// The IRI of the review policy `name`.
@@ -121,6 +120,16 @@ pub fn review_payload_digest(
     decisions: &[DecisionInput],
     control: &dyn ControlCheck,
 ) -> Result<Sha256Digest> {
+    review_payload_digest_with(policy, version, decisions, control)
+}
+
+#[doc(hidden)]
+pub fn review_payload_digest_with<P: Primitives>(
+    policy: &str,
+    version: u32,
+    decisions: &[DecisionInput<P>],
+    control: &dyn ControlCheck,
+) -> Result<P::Digest> {
     let mut frame = FrameHash::new(b"sparkles-evidence-review-v1", control)?;
     frame.field(1, policy.as_bytes())?;
     frame.field(2, &version.to_be_bytes())?;
@@ -128,14 +137,14 @@ pub fn review_payload_digest(
         control.check()?;
         frame.field(3, d.key.as_bytes())?;
         frame.field(4, d.target.as_str().as_bytes())?;
-        frame.field(5, d.target_digest.as_bytes())?;
+        frame.field(5, d.target_digest.as_ref())?;
         frame.field(6, d.disposition.name().as_bytes())?;
         frame.field(
             7,
             d.supersedes.as_ref().map_or("", |s| s.as_str()).as_bytes(),
         )?;
     }
-    frame.finish()
+    Ok(P::Digest::from(*frame.finish()?.as_bytes()))
 }
 
 /// The payload digest of a withdrawal request.
@@ -143,14 +152,22 @@ pub fn withdrawal_payload_digest(
     withdrawals: &[WithdrawalInput],
     control: &dyn ControlCheck,
 ) -> Result<Sha256Digest> {
+    withdrawal_payload_digest_with(withdrawals, control)
+}
+
+#[doc(hidden)]
+pub fn withdrawal_payload_digest_with<P: Primitives>(
+    withdrawals: &[WithdrawalInput<P>],
+    control: &dyn ControlCheck,
+) -> Result<P::Digest> {
     let mut frame = FrameHash::new(b"sparkles-evidence-withdrawal-v1", control)?;
     for w in withdrawals {
         control.check()?;
         frame.field(3, w.key.as_bytes())?;
         frame.field(4, w.target.as_str().as_bytes())?;
-        frame.field(5, w.target_digest.as_bytes())?;
+        frame.field(5, w.target_digest.as_ref())?;
     }
-    frame.finish()
+    Ok(P::Digest::from(*frame.finish()?.as_bytes()))
 }
 
 /// The payload digest of a resolution-map rebuild request, compared when its
@@ -182,14 +199,14 @@ pub fn reconcile_payload_digest(
     frame.finish()
 }
 
-fn planned(
+fn planned<P: Primitives>(
     key: &str,
     kind: RecordKind,
     r: Record,
     graph: &NamedNode,
     control: &dyn ControlCheck,
-) -> Result<PlannedRecord> {
-    let digest = record_digest(kind, &r.triples, control)?;
+) -> Result<PlannedRecord<P>> {
+    let digest = P::Digest::from(*record_digest(kind, &r.triples, control)?.as_bytes());
     Ok(PlannedRecord {
         key: key.to_string(),
         kind,
@@ -232,6 +249,32 @@ pub fn decision_record(
     graph: &NamedNode,
     control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
+    decision_record_with(
+        dataset,
+        principal,
+        operation,
+        policy,
+        version,
+        d,
+        projection_note,
+        graph,
+        control,
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn decision_record_with<P: Primitives>(
+    dataset: Uuid,
+    principal: &NamedNode,
+    operation: Uuid,
+    policy: &str,
+    version: u32,
+    d: &DecisionInput<P>,
+    projection_note: Option<&str>,
+    graph: &NamedNode,
+    control: &dyn ControlCheck,
+) -> Result<PlannedRecord<P>> {
     let iri = mint(
         dataset,
         principal,
@@ -273,6 +316,26 @@ pub fn support_record(
     graph: &NamedNode,
     control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
+    support_record_with(
+        dataset, principal, key, decision, claim, policy, output, triple, conflicts, graph, control,
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn support_record_with<P: Primitives>(
+    dataset: Uuid,
+    principal: &NamedNode,
+    key: &str,
+    decision: &NamedNode,
+    claim: &NamedNode,
+    policy: &str,
+    output: &NamedNode,
+    triple: &Triple,
+    conflicts: &[NamedNode],
+    graph: &NamedNode,
+    control: &dyn ControlCheck,
+) -> Result<PlannedRecord<P>> {
     no_blank("supportedTriple", &Term::Triple(Box::new(triple.clone())))?;
     let iri = mint(
         dataset,
@@ -324,6 +387,18 @@ pub fn withdrawal_record(
     graph: &NamedNode,
     control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
+    withdrawal_record_with(dataset, principal, operation, w, graph, control)
+}
+
+#[doc(hidden)]
+pub fn withdrawal_record_with<P: Primitives>(
+    dataset: Uuid,
+    principal: &NamedNode,
+    operation: Uuid,
+    w: &WithdrawalInput<P>,
+    graph: &NamedNode,
+    control: &dyn ControlCheck,
+) -> Result<PlannedRecord<P>> {
     let iri = mint(
         dataset,
         principal,
@@ -474,7 +549,7 @@ pub fn projection_index_quads(
     out
 }
 
-fn projection_index_quads_for_record(r: &PlannedRecord) -> Vec<Quad> {
+fn projection_index_quads_for_record<P: Primitives>(r: &PlannedRecord<P>) -> Vec<Quad> {
     if r.kind != RecordKind::Projection {
         return Vec::new();
     }
@@ -542,6 +617,23 @@ pub fn projection_record(
     graph: &NamedNode,
     control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
+    projection_record_with(
+        dataset, policy, version, output, mode, nonces, graph, control,
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn projection_record_with<P: Primitives>(
+    dataset: Uuid,
+    policy: &str,
+    version: u32,
+    output: &NamedNode,
+    mode: ConflictMode,
+    nonces: ProjectionNonces,
+    graph: &NamedNode,
+    control: &dyn ControlCheck,
+) -> Result<PlannedRecord<P>> {
     let iri = projection_iri(dataset, policy, version, control)?;
     let mut r = Record::new(&iri, RecordKind::Projection);
     r.add(ev("reviewPolicy"), policy_iri(policy));
@@ -621,6 +713,25 @@ pub fn reconciled_projection_record(
     graph: &NamedNode,
     control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
+    reconciled_projection_record_with(
+        dataset, policy, version, output, mode, nonces, operation, supersedes, graph, control,
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn reconciled_projection_record_with<P: Primitives>(
+    dataset: Uuid,
+    policy: &str,
+    version: u32,
+    output: &NamedNode,
+    mode: ConflictMode,
+    nonces: ProjectionNonces,
+    operation: Uuid,
+    supersedes: &[NamedNode],
+    graph: &NamedNode,
+    control: &dyn ControlCheck,
+) -> Result<PlannedRecord<P>> {
     let iri = reconciled_projection_iri(dataset, policy, version, nonces, operation, control)?;
     let mut r = Record::new(&iri, RecordKind::Projection);
     r.add(ev("reviewPolicy"), policy_iri(policy));
@@ -713,6 +824,16 @@ pub fn map_record(
     graph: &NamedNode,
     control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
+    map_record_with(dataset, m, graph, control)
+}
+
+#[doc(hidden)]
+pub fn map_record_with<P: Primitives>(
+    dataset: Uuid,
+    m: &MapRevision<'_>,
+    graph: &NamedNode,
+    control: &dyn ControlCheck,
+) -> Result<PlannedRecord<P>> {
     let iri = map_iri(dataset, m.policy, m.number, control)?;
     let mut r = Record::new(&iri, RecordKind::ResolutionMap);
     r.add(ev("reviewPolicy"), policy_iri(m.policy));
@@ -746,10 +867,10 @@ pub fn map_record(
 
 /// The records of one review or withdrawal operation.
 #[derive(Clone, Debug)]
-pub struct Batch {
+pub struct Batch<P: Primitives = DefaultPrimitives> {
     pub operation: Uuid,
     pub operation_iri: NamedNode,
-    pub payload_digest: Sha256Digest,
+    pub payload_digest: P::Digest,
     pub principal: NamedNode,
     pub idempotency_key: Option<String>,
     /// An existing record this operation reused, written as `prov:used` on the
@@ -758,10 +879,10 @@ pub struct Batch {
     /// The record graphs that describe the operation, sorted. A projection graph is
     /// never among them.
     pub graphs: Vec<NamedNode>,
-    pub records: Vec<PlannedRecord>,
+    pub records: Vec<PlannedRecord<P>>,
 }
 
-impl Batch {
+impl<P: Primitives> Batch<P> {
     /// The operation's description in each of its graphs and every record not left
     /// out by `skip`, with the server-owned fields, given the commit's `stamp`.
     pub fn quads(
@@ -769,7 +890,7 @@ impl Batch {
         stamp: &Stamp,
         protection: impl Fn(&NamedNode) -> Option<Uuid>,
         skip: &[bool],
-    ) -> Result<Vec<Quad>> {
+    ) -> std::result::Result<Vec<Quad>, P::Error> {
         if let Some(r) = self
             .records
             .iter()
@@ -778,13 +899,14 @@ impl Batch {
             return Err(Error::invalid(format!(
                 "record {} is in a graph the operation does not describe",
                 r.key
-            )));
+            ))
+            .into());
         }
         let mut out = publish_quads(
             &Operation {
                 iri: &self.operation_iri,
                 principal: &self.principal,
-                payload_digest: self.payload_digest,
+                payload_digest: Sha256Digest(*self.payload_digest.as_ref()),
                 idempotency_key: self.idempotency_key.as_deref(),
                 hold: None,
                 used: self.used.as_ref(),

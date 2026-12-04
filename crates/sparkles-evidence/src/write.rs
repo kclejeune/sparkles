@@ -44,13 +44,14 @@
 
 use super::canonical::FrameHash;
 use super::prepare::PreparedInput;
+use super::settings::SettingsRef;
 use super::{
     BlankAnchor, ClaimKind, Confidence, EvidenceRefTarget, EvidenceRelation, GraphIdentity,
     IdentityNamespace, MethodRef, Polarity, RecordKey, RecordKind, RecordRef, RenditionContent,
     Settings, Sha256Digest, SourceContent,
     model::{BoundaryInput, ValidityInput},
 };
-use crate::{ControlCheck, Error, Result};
+use crate::{ControlCheck, DefaultPrimitives, Error, Primitives, Result};
 use base64::Engine as _;
 use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
 use sha1::{Digest as _, Sha1};
@@ -113,7 +114,8 @@ pub fn integer(value: u64) -> Term {
     .into()
 }
 
-fn rfc3339_ms(ms: i64) -> String {
+#[doc(hidden)]
+pub fn rfc3339_ms(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let milli = ms.rem_euclid(1000);
     // civil-from-days (Howard Hinnant)
@@ -184,28 +186,33 @@ pub struct ProposalOptions<'a> {
 
 /// One record of a plan.
 #[derive(Clone, Debug)]
-pub struct PlannedRecord {
+pub struct PlannedRecord<P: Primitives = DefaultPrimitives> {
     /// The batch alias of the record.
     pub key: String,
     pub kind: RecordKind,
     pub iri: NamedNode,
     pub graph: NamedNode,
     /// The digest of the record's immutable content.
-    pub digest: Sha256Digest,
+    pub digest: P::Digest,
     /// The immutable content.
-    #[doc(hidden)]
-    pub triples: Vec<Triple>,
+    pub(crate) triples: Vec<Triple>,
 }
 
-impl PlannedRecord {
+impl<P: Primitives> PlannedRecord<P> {
+    /// Read-only view of the record's immutable triples.
+    #[doc(hidden)]
+    pub fn triples(&self) -> &[Triple] {
+        &self.triples
+    }
+
     /// Whether `recorded` matches this record's digest, including the pre-canonicalization
     /// legacy digest for stored-fact `EvidenceRef` records whose `ev:expectedTriple`
     /// carries caller-supplied blank-node labels.
     pub fn matches_recorded_digest(
         &self,
-        recorded: Sha256Digest,
-        control: &dyn ControlCheck,
-    ) -> Result<bool> {
+        recorded: P::Digest,
+        control: &P::Control,
+    ) -> std::result::Result<bool, P::Error> {
         if recorded == self.digest {
             return Ok(true);
         }
@@ -220,7 +227,8 @@ impl PlannedRecord {
         if !has_blank_expected {
             return Ok(false);
         }
-        Ok(legacy_record_digest(self.kind, &self.triples, control)? == recorded)
+        let legacy = legacy_record_digest(self.kind, &self.triples, &control)?;
+        Ok(legacy.as_bytes() == recorded.as_ref())
     }
 }
 
@@ -240,13 +248,13 @@ pub struct DatasetHeldCommit {
 
 /// A proposal's records with their identities and immutable content.
 #[derive(Clone, Debug)]
-pub struct Plan {
+pub struct Plan<P: Primitives = DefaultPrimitives> {
     pub operation: Uuid,
     pub operation_iri: NamedNode,
     /// The digest that identifies the request's payload for idempotency: the prepared
     /// input's body digest and the chosen graphs.
-    pub payload_digest: Sha256Digest,
-    pub records: Vec<PlannedRecord>,
+    pub payload_digest: P::Digest,
+    pub records: Vec<PlannedRecord<P>>,
     /// The distinct graphs the operation writes, sorted.
     pub graphs: Vec<NamedNode>,
     /// The local stored facts the operation holds, sorted by branch and commit.
@@ -319,19 +327,19 @@ struct Builder<'i, 'c> {
 }
 
 impl Builder<'_, '_> {
-    fn mint(&self, kind: RecordKind, scope: &str, occurrence: &RecordKey) -> Result<NamedNode> {
+    fn mint(&self, kind: RecordKind, scope: &str, occurrence: &str) -> Result<NamedNode> {
         self.ns
-            .record_id(kind, &key(scope)?, occurrence, self.control)
+            .record_id(kind, &key(scope)?, &key(occurrence)?, self.control)
     }
 
-    fn resolve(&self, reference: &RecordRef) -> Result<NamedNode> {
+    fn resolve<P: Primitives>(&self, reference: &RecordRef<P>) -> Result<NamedNode> {
         match reference {
             RecordRef::Existing(iri) => Ok(iri.clone()),
             RecordRef::Local(k) => self
                 .local
-                .get(k.as_str())
+                .get(k.as_ref())
                 .cloned()
-                .ok_or_else(|| Error::invalid(format!("unknown batch record {}", k.as_str()))),
+                .ok_or_else(|| Error::invalid(format!("unknown batch record {}", k.as_ref()))),
         }
     }
 }
@@ -439,9 +447,9 @@ impl Record {
         Ok(())
     }
 
-    fn method(&mut self, method: &MethodRef) {
+    fn method<P: Primitives>(&mut self, method: &MethodRef<P>) {
         self.add(ev("method"), method.method.clone());
-        self.add(ev("methodVersion"), string(method.version.as_str()));
+        self.add(ev("methodVersion"), string(method.version.as_ref()));
     }
 
     fn scope(&mut self, field: &str, scope: &super::Scope) -> Result<()> {
@@ -456,7 +464,7 @@ impl Record {
         Ok(())
     }
 
-    fn confidence(&mut self, local: &str, value: Option<&Confidence>) {
+    fn confidence<P: Primitives>(&mut self, local: &str, value: Option<&Confidence<P>>) {
         let Some(value) = value else {
             return;
         };
@@ -468,7 +476,7 @@ impl Record {
         self.on(&node, prov("wasAttributedTo"), value.evaluator.clone());
         if let Some(method) = &value.method {
             self.on(&node, ev("method"), method.method.clone());
-            self.on(&node, ev("methodVersion"), string(method.version.as_str()));
+            self.on(&node, ev("methodVersion"), string(method.version.as_ref()));
         }
     }
 }
@@ -610,6 +618,17 @@ pub fn plan<'i>(
     options: &ProposalOptions<'_>,
     control: &dyn ControlCheck,
 ) -> Result<Plan> {
+    plan_with(prepared, dataset, settings.as_ref(), options, control)
+}
+
+#[doc(hidden)]
+pub fn plan_with<'i, P: Primitives>(
+    prepared: &PreparedInput<'i, P>,
+    dataset: Uuid,
+    settings: SettingsRef<'_>,
+    options: &ProposalOptions<'_>,
+    control: &dyn ControlCheck,
+) -> Result<Plan<P>> {
     control.check()?;
     let input = prepared.input();
     if !settings.enabled {
@@ -643,13 +662,13 @@ pub fn plan<'i>(
         ));
     }
     let source_graph = sources_used
-        .then(|| choose("source", &settings.source_records, options.source_graph))
+        .then(|| choose("source", settings.source_records, options.source_graph))
         .transpose()?;
     let proposal_graph = proposals_used
-        .then(|| choose("proposal", &settings.proposals, options.proposal_graph))
+        .then(|| choose("proposal", settings.proposals, options.proposal_graph))
         .transpose()?;
     let identity_graph = identities_used
-        .then(|| choose("identity", &settings.identity, options.identity_graph))
+        .then(|| choose("identity", settings.identity, options.identity_graph))
         .transpose()?;
     if let Some(k) = options.idempotency_key
         && (k.is_empty() || k.len() > 256)
@@ -661,7 +680,7 @@ pub fn plan<'i>(
         None => Uuid::new_v4(),
     };
     let mut payload = FrameHash::new(b"sparkles-evidence-proposal-v1", control)?;
-    payload.field(12, prepared.body_digest().as_bytes())?;
+    payload.field(12, prepared.body_digest().as_ref())?;
     for g in [&source_graph, &proposal_graph] {
         payload.field(13, g.as_ref().map_or("", |g| g.as_str()).as_bytes())?;
     }
@@ -670,22 +689,22 @@ pub fn plan<'i>(
     if let Some(g) = &identity_graph {
         payload.field(14, g.as_str().as_bytes())?;
     }
-    let payload_digest = payload.finish()?;
+    let payload_digest = P::Digest::from(*payload.finish()?.as_bytes());
 
     let mut b = Builder {
         ns: IdentityNamespace::new(dataset, options.principal.clone())?,
         control,
         local: BTreeMap::new(),
     };
-    let mut records: Vec<PlannedRecord> = Vec::new();
+    let mut records: Vec<PlannedRecord<P>> = Vec::new();
     let mut sources: Vec<NamedNode> = Vec::new();
-    let push = |records: &mut Vec<PlannedRecord>,
+    let push = |records: &mut Vec<PlannedRecord<P>>,
                 key: &str,
                 kind: RecordKind,
                 r: Record,
                 graph: &NamedNode|
      -> Result<()> {
-        let digest = record_digest(kind, &r.triples, control)?;
+        let digest = P::Digest::from(*record_digest(kind, &r.triples, control)?.as_bytes());
         records.push(PlannedRecord {
             key: key.to_string(),
             kind,
@@ -699,18 +718,18 @@ pub fn plan<'i>(
     // Source revisions are identified by their own content, so every revision IRI is
     // known before a lineage reference to another revision of the batch is encoded.
     for source in &input.revisions {
-        let content = &prepared.content()[source.key.as_str()];
+        let content = &prepared.content()[source.key.as_ref()];
         let mut occurrence = content.digest.to_string();
         if let Some(v) = &source.upstream_version {
             occurrence.push(' ');
-            occurrence.push_str(v.as_str());
+            occurrence.push_str(v.as_ref());
         }
         let iri = b.mint(
             RecordKind::SourceRevision,
-            source.source_key.as_str(),
-            &key(occurrence)?,
+            source.source_key.as_ref(),
+            &occurrence,
         )?;
-        b.local.insert(source.key.as_str(), iri);
+        b.local.insert(source.key.as_ref(), iri);
     }
     let sg = source_graph.as_ref();
     let pg = proposal_graph.as_ref();
@@ -722,7 +741,7 @@ pub fn plan<'i>(
             let Some(predecessor) = &source.was_revision_of else {
                 continue;
             };
-            let iri = &b.local[source.key.as_str()];
+            let iri = &b.local[source.key.as_ref()];
             let pred = b.resolve(predecessor)?;
             if pred == *iri {
                 return Err(Error::invalid(
@@ -769,17 +788,17 @@ pub fn plan<'i>(
     }
     for source in &input.revisions {
         control.check()?;
-        let iri = b.local[source.key.as_str()].clone();
-        let content = &prepared.content()[source.key.as_str()];
+        let iri = b.local[source.key.as_ref()].clone();
+        let content = &prepared.content()[source.key.as_ref()];
         let mut r = Record::new(&iri, RecordKind::SourceRevision);
         r.add(prov("specializationOf"), source.source.clone());
         if !sources.contains(&source.source) {
             sources.push(source.source.clone());
         }
         r.add(ev("contentDigest"), string(&content.digest.to_string()));
-        r.add(ev("sourceKey"), string(source.source_key.as_str()));
+        r.add(ev("sourceKey"), string(source.source_key.as_ref()));
         if let Some(v) = &source.upstream_version {
-            r.add(ev("upstreamVersion"), string(v.as_str()));
+            r.add(ev("upstreamVersion"), string(v.as_ref()));
         }
         if let Some(predecessor) = &source.was_revision_of {
             r.add(prov("wasRevisionOf"), b.resolve(predecessor)?);
@@ -808,7 +827,7 @@ pub fn plan<'i>(
         }
         push(
             &mut records,
-            source.key.as_str(),
+            source.key.as_ref(),
             RecordKind::SourceRevision,
             r,
             sg.expect("source graph"),
@@ -820,9 +839,9 @@ pub fn plan<'i>(
         let iri = b.mint(
             RecordKind::Rendition,
             revision.as_str(),
-            &rendition.occurrence_key,
+            rendition.occurrence_key.as_ref(),
         )?;
-        let content = &prepared.content()[rendition.key.as_str()];
+        let content = &prepared.content()[rendition.key.as_ref()];
         let mut r = Record::new(&iri, RecordKind::Rendition);
         r.add(prov("wasDerivedFrom"), revision);
         r.method(&rendition.conversion);
@@ -838,10 +857,10 @@ pub fn plan<'i>(
             }
             RenditionContent::MetadataOnly(_) => {}
         }
-        b.local.insert(rendition.key.as_str(), iri);
+        b.local.insert(rendition.key.as_ref(), iri);
         push(
             &mut records,
-            rendition.key.as_str(),
+            rendition.key.as_ref(),
             RecordKind::Rendition,
             r,
             sg.expect("source graph"),
@@ -854,7 +873,7 @@ pub fn plan<'i>(
         let iri = b.mint(
             RecordKind::Passage,
             rendition.as_str(),
-            &passage.occurrence_key,
+            passage.occurrence_key.as_ref(),
         )?;
         let mut r = Record::new(&iri, RecordKind::Passage);
         r.add(oa("hasSource"), rendition);
@@ -868,10 +887,10 @@ pub fn plan<'i>(
         if let Some(q) = &passage.quote {
             r.add(oa("exact"), string(q));
         }
-        b.local.insert(passage.key.as_str(), iri);
+        b.local.insert(passage.key.as_ref(), iri);
         push(
             &mut records,
-            passage.key.as_str(),
+            passage.key.as_ref(),
             RecordKind::Passage,
             r,
             sg.expect("source graph"),
@@ -951,20 +970,24 @@ pub fn plan<'i>(
                         (ev("jsonPointer"), string(pointer)),
                         (ev("valueDigest"), string(&value_digest.to_string())),
                         (ev("method"), method.method.clone().into()),
-                        (ev("methodVersion"), string(method.version.as_str())),
+                        (ev("methodVersion"), string(method.version.as_ref())),
                     ],
                 )
             }
         };
-        let iri = b.mint(RecordKind::EvidenceRef, &scope, &reference.occurrence_key)?;
+        let iri = b.mint(
+            RecordKind::EvidenceRef,
+            &scope,
+            reference.occurrence_key.as_ref(),
+        )?;
         let mut r = Record::new(&iri, RecordKind::EvidenceRef);
         for (p, o) in r_fields.drain(..) {
             r.add(p, o);
         }
-        b.local.insert(reference.key.as_str(), iri);
+        b.local.insert(reference.key.as_ref(), iri);
         push(
             &mut records,
-            reference.key.as_str(),
+            reference.key.as_ref(),
             RecordKind::EvidenceRef,
             r,
             pg.expect("proposal graph"),
@@ -977,7 +1000,11 @@ pub fn plan<'i>(
             "claims.proposition",
             &Term::Triple(Box::new(claim.proposition.clone())),
         )?;
-        let iri = b.mint(RecordKind::Claim, revision.as_str(), &claim.occurrence_key)?;
+        let iri = b.mint(
+            RecordKind::Claim,
+            revision.as_str(),
+            claim.occurrence_key.as_ref(),
+        )?;
         let mut r = Record::new(&iri, RecordKind::Claim);
         r.add(
             NamedNode::new_unchecked(RDF_REIFIES),
@@ -1009,10 +1036,10 @@ pub fn plan<'i>(
         if let Some(validity) = &claim.validity {
             r.validity(validity)?;
         }
-        b.local.insert(claim.key.as_str(), iri);
+        b.local.insert(claim.key.as_ref(), iri);
         push(
             &mut records,
-            claim.key.as_str(),
+            claim.key.as_ref(),
             RecordKind::Claim,
             r,
             pg.expect("proposal graph"),
@@ -1032,7 +1059,7 @@ pub fn plan<'i>(
             let iri = b.mint(
                 RecordKind::IdentityProposal,
                 &scope,
-                &identity.occurrence_key,
+                identity.occurrence_key.as_ref(),
             )?;
             let mut r = Record::new(&iri, RecordKind::IdentityProposal);
             for e in entities {
@@ -1046,10 +1073,10 @@ pub fn plan<'i>(
             if let Some(method) = &identity.method {
                 r.method(method);
             }
-            b.local.insert(identity.key.as_str(), iri);
+            b.local.insert(identity.key.as_ref(), iri);
             push(
                 &mut records,
-                identity.key.as_str(),
+                identity.key.as_ref(),
                 RecordKind::IdentityProposal,
                 r,
                 ig,
@@ -1058,7 +1085,7 @@ pub fn plan<'i>(
     }
     // An assessment's identity is scoped by its target, which may be another
     // assessment of the batch, so they are minted once their targets are known.
-    let mut pending: Vec<&super::AssessmentInput> = input.assessments.iter().collect();
+    let mut pending: Vec<&super::AssessmentInput<P>> = input.assessments.iter().collect();
     while !pending.is_empty() {
         control.check()?;
         let before = pending.len();
@@ -1081,7 +1108,7 @@ pub fn plan<'i>(
             let iri = b.mint(
                 RecordKind::Assessment,
                 target.as_str(),
-                &assessment.occurrence_key,
+                assessment.occurrence_key.as_ref(),
             )?;
             let mut r = Record::new(&iri, RecordKind::Assessment);
             r.add(ev("target"), target);
@@ -1101,10 +1128,10 @@ pub fn plan<'i>(
             for input in inputs {
                 r.add(prov("used"), input);
             }
-            b.local.insert(assessment.key.as_str(), iri);
+            b.local.insert(assessment.key.as_ref(), iri);
             push(
                 &mut records,
-                assessment.key.as_str(),
+                assessment.key.as_ref(),
                 RecordKind::Assessment,
                 r,
                 pg.expect("proposal graph"),
@@ -1123,7 +1150,7 @@ pub fn plan<'i>(
         let iri = b.mint(
             RecordKind::EvidenceLink,
             target.as_str(),
-            &link.occurrence_key,
+            link.occurrence_key.as_ref(),
         )?;
         let mut r = Record::new(&iri, RecordKind::EvidenceLink);
         r.add(ev("target"), target);
@@ -1137,10 +1164,10 @@ pub fn plan<'i>(
             }),
         );
         r.add(prov("wasAttributedTo"), link.attributed_author.clone());
-        b.local.insert(link.key.as_str(), iri);
+        b.local.insert(link.key.as_ref(), iri);
         push(
             &mut records,
-            link.key.as_str(),
+            link.key.as_ref(),
             RecordKind::EvidenceLink,
             r,
             pg.expect("proposal graph"),
@@ -1211,7 +1238,7 @@ pub fn hold_set_digest(dataset: Uuid, commits: impl IntoIterator<Item = HeldComm
     Sha256Digest(hash.finalize().into()).to_string()
 }
 
-impl Plan {
+impl<P: Primitives> Plan<P> {
     /// Every held commit, sorted by dataset, branch and commit.
     pub fn held_in(&self) -> &[DatasetHeldCommit] {
         &self.held_in
@@ -1229,12 +1256,12 @@ impl Plan {
         protection: impl Fn(&NamedNode) -> Option<Uuid>,
         hold: Option<Uuid>,
         skip: &[bool],
-    ) -> Result<Vec<Quad>> {
+    ) -> std::result::Result<Vec<Quad>, P::Error> {
         let mut out = publish_quads(
             &Operation {
                 iri: &self.operation_iri,
                 principal: &self.principal,
-                payload_digest: self.payload_digest,
+                payload_digest: Sha256Digest(*self.payload_digest.as_ref()),
                 idempotency_key: self.idempotency_key.as_deref(),
                 hold,
                 used: None,
@@ -1293,10 +1320,10 @@ pub struct Operation<'a> {
 /// `ev:firstAvailableAt` and a withdrawal's `prov:invalidatedAtTime` are the commit's
 /// time. Every record graph must be among `graphs`.
 #[doc(hidden)]
-pub fn publish_quads(
+pub fn publish_quads<P: Primitives>(
     op: &Operation<'_>,
     graphs: &[NamedNode],
-    records: &[PlannedRecord],
+    records: &[PlannedRecord<P>],
     stamp: &Stamp,
     protection: &dyn Fn(&NamedNode) -> Option<Uuid>,
     skip: &[bool],
@@ -1406,11 +1433,11 @@ pub type ProtectedGraph = (NamedNode, Option<Uuid>);
 
 /// An operation found in a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordedOperation {
+pub struct RecordedOperation<P: Primitives = DefaultPrimitives> {
     /// Whether every graph that describes the operation carries that graph's current
     /// protection nonce.
     pub authenticated: bool,
-    pub payload_digest: Option<Sha256Digest>,
+    pub payload_digest: Option<P::Digest>,
     pub branch: Option<Uuid>,
     pub commit: Option<u64>,
     /// When the operation published, as recorded.
@@ -1418,20 +1445,20 @@ pub struct RecordedOperation {
 }
 
 /// A recorded operation and the hold ID reported in its original receipt.
-pub struct RecordedOperationDetails {
-    pub operation: RecordedOperation,
+pub struct RecordedOperationDetails<P: Primitives = DefaultPrimitives> {
+    pub operation: RecordedOperation<P>,
     pub source_hold: Option<Uuid>,
 }
 
 /// A record identity found in a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExistingRecord {
+pub enum ExistingRecord<P: Primitives = DefaultPrimitives> {
     Absent,
     /// The identity has content in `graph`, and nowhere else among the graphs looked at.
     Present {
         graph: NamedNode,
         /// Its `ev:recordDigest`, when it has exactly one.
-        digest: Option<Sha256Digest>,
+        digest: Option<P::Digest>,
         /// Whether its receipt carries the graph's current protection nonce.
         authenticated: bool,
     },

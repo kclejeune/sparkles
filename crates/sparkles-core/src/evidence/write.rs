@@ -6,11 +6,17 @@
 //! perform snapshot lookups under the store's preparation budget.
 
 pub use sparkles_evidence::write::{
-    DatasetHeldCommit, ExistingRecord, HeldCommit, Plan, PlannedRecord, ProposalOptions,
-    ProtectedGraph, RecordedOperation, RecordedOperationDetails, Stamp, date_time,
+    DatasetHeldCommit, HeldCommit, ProposalOptions, ProtectedGraph, Stamp, date_time,
     json_escaped_ntriples_triple_bytes, ntriples_triple_bytes, operation_hold_predicates,
     operation_id, operation_iri, term_bytes, triple_bytes,
 };
+
+pub type PlannedRecord = sparkles_evidence::write::PlannedRecord<super::CorePrimitives>;
+pub type Plan = sparkles_evidence::write::Plan<super::CorePrimitives>;
+pub type RecordedOperation = sparkles_evidence::write::RecordedOperation<super::CorePrimitives>;
+pub type RecordedOperationDetails =
+    sparkles_evidence::write::RecordedOperationDetails<super::CorePrimitives>;
+pub type ExistingRecord = sparkles_evidence::write::ExistingRecord<super::CorePrimitives>;
 
 #[cfg(test)]
 use super::{ClaimKind, Polarity, RecordKey, RecordRef, SourceContent};
@@ -44,9 +50,9 @@ pub fn record_digest(
     triples: &[Triple],
     control: &Control,
 ) -> Result<Sha256Digest> {
-    Ok(sparkles_evidence::write::record_digest(
-        kind, triples, control,
-    )?)
+    Ok(Sha256Digest::from_evidence(
+        sparkles_evidence::write::record_digest(kind, triples, control)?,
+    ))
 }
 
 /// The v1 content digest before stored-fact blank-node canonicalization, kept for
@@ -56,9 +62,9 @@ pub fn legacy_record_digest(
     triples: &[Triple],
     control: &Control,
 ) -> Result<Sha256Digest> {
-    Ok(sparkles_evidence::write::legacy_record_digest(
-        kind, triples, control,
-    )?)
+    Ok(Sha256Digest::from_evidence(
+        sparkles_evidence::write::legacy_record_digest(kind, triples, control)?,
+    ))
 }
 
 /// Turn a prepared proposal into deterministic records and their immutable content.
@@ -69,8 +75,12 @@ pub fn plan<'i>(
     options: &ProposalOptions<'_>,
     control: &Control,
 ) -> Result<Plan> {
-    Ok(sparkles_evidence::write::plan(
-        prepared, dataset, settings, options, control,
+    Ok(sparkles_evidence::write::plan_with(
+        prepared,
+        dataset,
+        settings.as_evidence_ref(),
+        options,
+        control,
     )?)
 }
 

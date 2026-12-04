@@ -137,6 +137,42 @@ impl<T: ControlCheck + ?Sized> ControlCheck for &T {
     }
 }
 
+/// Primitive types and error/control bindings for evidence data models.
+///
+/// Standalone callers use [`DefaultPrimitives`]; embedding crates such as
+/// `sparkles-core` supply their own newtypes, error type, and control type so every
+/// public struct, enum, and method exposes the host crate's concrete types without
+/// copying input payloads.
+#[doc(hidden)]
+pub trait Primitives:
+    Clone + Copy + std::fmt::Debug + Default + PartialEq + Eq + std::hash::Hash + Sized
+{
+    type Error: From<Error>;
+    type Control: ControlCheck + ?Sized;
+    type Version: Copy + Eq + std::fmt::Debug + Into<u32>;
+    type Digest: Copy
+        + Eq
+        + std::hash::Hash
+        + std::fmt::Debug
+        + std::fmt::Display
+        + AsRef<[u8; 32]>
+        + From<[u8; 32]>;
+    type Key: Clone + Eq + std::hash::Hash + std::fmt::Debug + AsRef<str>;
+}
+
+/// Default [`Primitives`] using this crate's own primitive, error, and control types.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DefaultPrimitives;
+
+impl Primitives for DefaultPrimitives {
+    type Error = Error;
+    type Control = dyn ControlCheck;
+    type Version = RecordVersion;
+    type Digest = Sha256Digest;
+    type Key = RecordKey;
+}
+
 #[cfg(test)]
 pub(crate) mod test_control {
     use crate::{ControlCheck, Error, Result};

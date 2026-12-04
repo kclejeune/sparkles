@@ -5943,7 +5943,6 @@ dependencies = [
  "oxiri",
  "oxrdf",
  "oxrdfio",
- "oxttl",
  "parking_lot",
  "proptest",
  "quick-xml 0.37.5",

@@ -6,7 +6,7 @@ use super::{
     model::{BoundaryInput, NormalizationInput, NormalizationStatus, ValidityInput},
     primitives::validate_iri,
 };
-use crate::{ControlCheck, Error, Result};
+use crate::{ControlCheck, DefaultPrimitives, Error, Primitives, Result};
 use oxrdf::{Literal, NamedOrBlankNode, Term, Triple, vocab::xsd};
 use oxsdatatypes::{DateTime, TimezoneOffset};
 use std::collections::BTreeMap;
@@ -57,8 +57,8 @@ pub enum ResolutionRequirement {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedContent {
-    pub digest: Sha256Digest,
+pub struct PreparedContent<P: Primitives = DefaultPrimitives> {
+    pub digest: P::Digest,
     pub retained: bool,
 }
 
@@ -76,23 +76,23 @@ pub struct NormalizedSourceTimes {
 
 /// Borrowed input cannot be changed while this preparation result is retained.
 /// Its requirements are unverified data. No receipt, owner or caller authority exists here.
-pub struct PreparedInput<'a> {
-    input: &'a EvidenceInput,
-    body_digest: Sha256Digest,
-    content: BTreeMap<String, PreparedContent>,
+pub struct PreparedInput<'a, P: Primitives = DefaultPrimitives> {
+    input: &'a EvidenceInput<P>,
+    body_digest: P::Digest,
+    content: BTreeMap<String, PreparedContent<P>>,
     times: BTreeMap<String, NormalizedSourceTimes>,
     requirements: Vec<ResolutionRequirement>,
     assessment_times: BTreeMap<String, NormalizedSourceTime>,
 }
 
-impl<'a> PreparedInput<'a> {
-    pub fn input(&self) -> &'a EvidenceInput {
+impl<'a, P: Primitives> PreparedInput<'a, P> {
+    pub fn input(&self) -> &'a EvidenceInput<P> {
         self.input
     }
-    pub fn body_digest(&self) -> Sha256Digest {
+    pub fn body_digest(&self) -> P::Digest {
         self.body_digest
     }
-    pub fn content(&self) -> &BTreeMap<String, PreparedContent> {
+    pub fn content(&self) -> &BTreeMap<String, PreparedContent<P>> {
         &self.content
     }
     pub fn normalized_times(&self) -> &BTreeMap<String, NormalizedSourceTimes> {
@@ -112,6 +112,14 @@ pub fn prepare_input<'a>(
     input: &'a EvidenceInput,
     control: &dyn ControlCheck,
 ) -> Result<PreparedInput<'a>> {
+    prepare_input_with(input, control)
+}
+
+#[doc(hidden)]
+pub fn prepare_input_with<'a, P: Primitives>(
+    input: &'a EvidenceInput<P>,
+    control: &dyn ControlCheck,
+) -> Result<PreparedInput<'a, P>> {
     control.check()?;
     if input.claims.len() > MAX_CLAIMS || input.links.len() > MAX_LINKS {
         return Err(Error::invalid(
@@ -130,9 +138,9 @@ pub fn prepare_input<'a>(
             for (index, record) in ($records).iter().enumerate() {
                 control.check()?;
                 // Meter every canonical header before allocating its lookup entry.
-                frame.charge_content(record.key.as_str().len().saturating_add(19))?;
+                frame.charge_content(record.key.as_ref().len().saturating_add(19))?;
                 if aliases
-                    .insert(record.key.as_str(), LocalRecord { kind: $kind, index })
+                    .insert(record.key.as_ref(), LocalRecord { kind: $kind, index })
                     .is_some()
                 {
                     return Err(Error::invalid("batch record aliases must be unique"));
@@ -157,17 +165,17 @@ pub fn prepare_input<'a>(
     let mut content = BTreeMap::new();
     let mut times = BTreeMap::new();
     for source in &input.revisions {
-        preparation.start(RecordKind::SourceRevision, source.key.as_str())?;
+        preparation.start(RecordKind::SourceRevision, source.key.as_ref())?;
         preparation.node(&source.source)?;
-        preparation.text(source.source_key.as_str())?;
-        preparation.optional_text(source.upstream_version.as_ref().map(|v| v.as_str()))?;
+        preparation.text(source.source_key.as_ref())?;
+        preparation.optional_text(source.upstream_version.as_ref().map(AsRef::as_ref))?;
         let (digest, retained) = match &source.content {
             SourceContent::Retained {
                 bytes,
                 expected_digest,
             } => {
                 preparation.frame.charge_content(bytes.len())?;
-                let actual = Sha256Digest::of_bytes(bytes, control)?;
+                let actual = P::Digest::from(*Sha256Digest::of_bytes(bytes, control)?.as_bytes());
                 expected_digest_matches(*expected_digest, actual)?;
                 preparation.number(1)?;
                 preparation.optional_digest(*expected_digest)?;
@@ -180,7 +188,7 @@ pub fn prepare_input<'a>(
         };
         preparation.digest(digest)?;
         content.insert(
-            source.key.as_str().to_owned(),
+            source.key.as_ref().to_owned(),
             PreparedContent { digest, retained },
         );
         preparation.number(source.metadata.locators.len() as u64)?;
@@ -195,7 +203,7 @@ pub fn prepare_input<'a>(
             published_at: preparation.source_time(&source.times.published_at)?,
             reported_available_at: preparation.source_time(&source.times.reported_available_at)?,
         };
-        times.insert(source.key.as_str().to_owned(), normalized);
+        times.insert(source.key.as_ref().to_owned(), normalized);
         preparation.number(source.lineage.upstream_revisions.len() as u64)?;
         for upstream in &source.lineage.upstream_revisions {
             preparation.reference(upstream, &[RecordKind::SourceRevision])?;
@@ -228,7 +236,7 @@ pub fn prepare_input<'a>(
                 let Some(RecordRef::Local(key)) = &input.revisions[cur].was_revision_of else {
                     break;
                 };
-                let next = preparation.local_index(key);
+                let next = preparation.local_index(key.as_ref());
                 if next == cur {
                     return Err(Error::invalid(
                         "revisions.wasRevisionOf: a source revision cannot revise itself",
@@ -250,9 +258,9 @@ pub fn prepare_input<'a>(
         }
     }
     for rendition in &input.renditions {
-        preparation.start(RecordKind::Rendition, rendition.key.as_str())?;
+        preparation.start(RecordKind::Rendition, rendition.key.as_ref())?;
         preparation.reference(&rendition.revision, &[RecordKind::SourceRevision])?;
-        preparation.text(rendition.occurrence_key.as_str())?;
+        preparation.text(rendition.occurrence_key.as_ref())?;
         preparation.method(&rendition.conversion)?;
         if rendition.media_type.is_empty() {
             return Err(Error::invalid("rendition media type is required"));
@@ -262,11 +270,19 @@ pub fn prepare_input<'a>(
         let (digest, retained, kind) = match &rendition.content {
             RenditionContent::NormalizedText(text) => {
                 preparation.frame.charge_content(text.len())?;
-                (Sha256Digest::of_bytes(text.as_bytes(), control)?, true, 1)
+                (
+                    P::Digest::from(*Sha256Digest::of_bytes(text.as_bytes(), control)?.as_bytes()),
+                    true,
+                    1,
+                )
             }
             RenditionContent::RetainedBytes(bytes) => {
                 preparation.frame.charge_content(bytes.len())?;
-                (Sha256Digest::of_bytes(bytes, control)?, true, 2)
+                (
+                    P::Digest::from(*Sha256Digest::of_bytes(bytes, control)?.as_bytes()),
+                    true,
+                    2,
+                )
             }
             RenditionContent::MetadataOnly(digest) => (*digest, false, 0),
         };
@@ -275,16 +291,16 @@ pub fn prepare_input<'a>(
         preparation.digest(digest)?;
         preparation.optional_digest(rendition.expected_digest)?;
         content.insert(
-            rendition.key.as_str().to_owned(),
+            rendition.key.as_ref().to_owned(),
             PreparedContent { digest, retained },
         );
     }
     let mut passage_groups: BTreeMap<usize, PassageGroup> = BTreeMap::new();
     for (passage_index, passage) in input.passages.iter().enumerate() {
-        preparation.start(RecordKind::Passage, passage.key.as_str())?;
+        preparation.start(RecordKind::Passage, passage.key.as_ref())?;
         preparation.reference(&passage.revision, &[RecordKind::SourceRevision])?;
         preparation.reference(&passage.rendition, &[RecordKind::Rendition])?;
-        preparation.text(passage.occurrence_key.as_str())?;
+        preparation.text(passage.occurrence_key.as_ref())?;
         if passage.start >= passage.end {
             return Err(Error::invalid("span-mismatch: passage must be nonempty"));
         }
@@ -293,13 +309,13 @@ pub fn prepare_input<'a>(
         preparation.digest(passage.text_digest)?;
         preparation.optional_text(passage.quote.as_deref())?;
         if let RecordRef::Local(key) = &passage.rendition {
-            let rendition_index = preparation.local_index(key);
+            let rendition_index = preparation.local_index(key.as_ref());
             let rendition = &input.renditions[rendition_index];
             if rendition.revision != passage.revision {
                 preparation
                     .requirements
                     .push(ResolutionRequirement::PassageIdentity {
-                        passage_key: passage.key.as_str().into(),
+                        passage_key: passage.key.as_ref().into(),
                     });
             }
             match &rendition.content {
@@ -311,27 +327,27 @@ pub fn prepare_input<'a>(
                 _ => preparation
                     .requirements
                     .push(ResolutionRequirement::RetainedPassage {
-                        passage_key: passage.key.as_str().into(),
+                        passage_key: passage.key.as_ref().into(),
                     }),
             }
         } else {
             preparation
                 .requirements
                 .push(ResolutionRequirement::PassageIdentity {
-                    passage_key: passage.key.as_str().into(),
+                    passage_key: passage.key.as_ref().into(),
                 });
             preparation
                 .requirements
                 .push(ResolutionRequirement::RetainedPassage {
-                    passage_key: passage.key.as_str().into(),
+                    passage_key: passage.key.as_ref().into(),
                 });
         }
     }
     verify_local_passages(input, passage_groups, control)?;
     let mut structured_groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (reference_index, reference) in input.references.iter().enumerate() {
-        preparation.start(RecordKind::EvidenceRef, reference.key.as_str())?;
-        preparation.text(reference.occurrence_key.as_str())?;
+        preparation.start(RecordKind::EvidenceRef, reference.key.as_ref())?;
+        preparation.text(reference.occurrence_key.as_ref())?;
         match &reference.target {
             EvidenceRefTarget::StoredFact(fact) => {
                 preparation.number(1)?;
@@ -365,7 +381,7 @@ pub fn prepare_input<'a>(
                 preparation
                     .requirements
                     .push(ResolutionRequirement::StoredFact {
-                        reference_key: reference.key.as_str().into(),
+                        reference_key: reference.key.as_ref().into(),
                     });
             }
             EvidenceRefTarget::Passage {
@@ -378,18 +394,18 @@ pub fn prepare_input<'a>(
                 preparation.reference(rendition, &[RecordKind::Rendition])?;
                 preparation.reference(passage, &[RecordKind::Passage])?;
                 if let RecordRef::Local(key) = passage {
-                    let selected = &input.passages[preparation.local_index(key)];
+                    let selected = &input.passages[preparation.local_index(key.as_ref())];
                     if &selected.revision != revision || &selected.rendition != rendition {
                         preparation.requirements.push(
                             ResolutionRequirement::PassageReferenceIdentity {
-                                reference_key: reference.key.as_str().into(),
+                                reference_key: reference.key.as_ref().into(),
                             },
                         );
                     }
                 } else {
                     preparation.requirements.push(
                         ResolutionRequirement::PassageReferenceIdentity {
-                            reference_key: reference.key.as_str().into(),
+                            reference_key: reference.key.as_ref().into(),
                         },
                     );
                 }
@@ -407,14 +423,14 @@ pub fn prepare_input<'a>(
                 preparation.method(method)?;
                 preparation.digest(*value_digest)?;
                 let verified = if method.method.as_str() == super::JSON_LEXICAL_UTF8_V1
-                    && method.version.as_str() == super::JSON_LEXICAL_UTF8_VERSION
+                    && method.version.as_ref() == super::JSON_LEXICAL_UTF8_VERSION
                     && let RecordRef::Local(key) = revision
                     && matches!(
-                        &input.revisions[preparation.local_index(key)].content,
+                        &input.revisions[preparation.local_index(key.as_ref())].content,
                         SourceContent::Retained { .. }
                     ) {
                     structured_groups
-                        .entry(preparation.local_index(key))
+                        .entry(preparation.local_index(key.as_ref()))
                         .or_default()
                         .push(reference_index);
                     true
@@ -425,7 +441,7 @@ pub fn prepare_input<'a>(
                     preparation
                         .requirements
                         .push(ResolutionRequirement::StructuredValue {
-                            reference_key: reference.key.as_str().into(),
+                            reference_key: reference.key.as_ref().into(),
                         });
                 }
             }
@@ -436,8 +452,8 @@ pub fn prepare_input<'a>(
         preparation.claim(claim)?;
     }
     for link in &input.links {
-        preparation.start(RecordKind::EvidenceLink, link.key.as_str())?;
-        preparation.text(link.occurrence_key.as_str())?;
+        preparation.start(RecordKind::EvidenceLink, link.key.as_ref())?;
+        preparation.text(link.occurrence_key.as_ref())?;
         preparation.reference(
             &link.target,
             &[
@@ -458,7 +474,7 @@ pub fn prepare_input<'a>(
     for assessment in &input.assessments {
         preparation.assessment(assessment)?;
         assessment_times.insert(
-            assessment.key.as_str().to_owned(),
+            assessment.key.as_ref().to_owned(),
             normalize_time(&assessment.evaluated_at)?,
         );
     }
@@ -467,7 +483,7 @@ pub fn prepare_input<'a>(
     }
     Ok(PreparedInput {
         input,
-        body_digest: preparation.frame.finish()?,
+        body_digest: P::Digest::from(*preparation.frame.finish()?.as_bytes()),
         content,
         times,
         requirements: preparation.requirements,
@@ -494,8 +510,8 @@ impl Preparation<'_> {
     fn number(&mut self, value: u64) -> Result<()> {
         self.frame.field(11, &value.to_be_bytes())
     }
-    fn digest(&mut self, value: Sha256Digest) -> Result<()> {
-        self.frame.field(12, value.as_bytes())
+    fn digest<D: AsRef<[u8; 32]>>(&mut self, value: D) -> Result<()> {
+        self.frame.field(12, value.as_ref())
     }
     fn node(&mut self, value: &oxrdf::NamedNode) -> Result<()> {
         validate_iri(value)?;
@@ -508,7 +524,7 @@ impl Preparation<'_> {
         }
         Ok(())
     }
-    fn optional_digest(&mut self, value: Option<Sha256Digest>) -> Result<()> {
+    fn optional_digest<D: AsRef<[u8; 32]>>(&mut self, value: Option<D>) -> Result<()> {
         self.number(u64::from(value.is_some()))?;
         if let Some(value) = value {
             self.digest(value)?;
@@ -531,27 +547,31 @@ impl Preparation<'_> {
         }
     }
 
-    fn method(&mut self, method: &MethodRef) -> Result<()> {
+    fn method<P: Primitives>(&mut self, method: &MethodRef<P>) -> Result<()> {
         self.node(&method.method)?;
-        self.text(method.version.as_str())
+        self.text(method.version.as_ref())
     }
     fn triple(&mut self, triple: &Triple) -> Result<()> {
         self.frame.triple(triple)
     }
 
-    fn local_index(&self, key: &super::RecordKey) -> usize {
+    fn local_index(&self, key: &str) -> usize {
         self.aliases
-            .get(key.as_str())
+            .get(key)
             .expect("validated local reference")
             .index
     }
 
-    fn reference(&mut self, reference: &RecordRef, allowed: &[RecordKind]) -> Result<()> {
+    fn reference<P: Primitives>(
+        &mut self,
+        reference: &RecordRef<P>,
+        allowed: &[RecordKind],
+    ) -> Result<()> {
         match reference {
             RecordRef::Local(key) => {
                 let record = self
                     .aliases
-                    .get(key.as_str())
+                    .get(key.as_ref())
                     .ok_or_else(|| Error::invalid("unknown batch-local record alias"))?;
                 if !allowed.contains(&record.kind) {
                     return Err(Error::invalid(
@@ -559,7 +579,7 @@ impl Preparation<'_> {
                     ));
                 }
                 self.number(0)?;
-                self.text(key.as_str())
+                self.text(key.as_ref())
             }
             RecordRef::Existing(node) => {
                 self.requirements
@@ -600,11 +620,15 @@ impl Preparation<'_> {
         Ok(())
     }
 
-    fn confidence(&mut self, value: Option<&Confidence>, extraction: bool) -> Result<()> {
+    fn confidence<P: Primitives>(
+        &mut self,
+        value: Option<&Confidence<P>>,
+        extraction: bool,
+    ) -> Result<()> {
         self.number(u64::from(value.is_some()))?;
         if let Some(value) = value {
             self.frame.check_literal_capacity(&value.value)?;
-            value.validate(extraction)?;
+            value.validate_inner(extraction)?;
             self.node(&value.scale)?;
             self.frame.literal(&value.value)?;
             self.node(&value.evaluator)?;
@@ -616,15 +640,15 @@ impl Preparation<'_> {
         Ok(())
     }
 
-    fn facets(&mut self, facets: &ConfidenceFacets) -> Result<()> {
+    fn facets<P: Primitives>(&mut self, facets: &ConfidenceFacets<P>) -> Result<()> {
         self.confidence(facets.source.as_ref(), false)?;
         self.confidence(facets.extraction.as_ref(), true)?;
         self.confidence(facets.analyst.as_ref(), false)
     }
 
-    fn claim(&mut self, claim: &ClaimInput) -> Result<()> {
-        self.start(RecordKind::Claim, claim.key.as_str())?;
-        self.text(claim.occurrence_key.as_str())?;
+    fn claim<P: Primitives>(&mut self, claim: &ClaimInput<P>) -> Result<()> {
+        self.start(RecordKind::Claim, claim.key.as_ref())?;
+        self.text(claim.occurrence_key.as_ref())?;
         self.reference(&claim.revision, &[RecordKind::SourceRevision])?;
         self.triple(&claim.proposition)?;
         self.text(match claim.kind {
@@ -744,7 +768,7 @@ impl Preparation<'_> {
         Ok(())
     }
 
-    fn identity(&mut self, identity: &IdentityInput) -> Result<()> {
+    fn identity<P: Primitives>(&mut self, identity: &IdentityInput<P>) -> Result<()> {
         let n = identity.entities.len();
         if !(MIN_IDENTITY_ENTITIES..=MAX_IDENTITY_ENTITIES).contains(&n) {
             return Err(Error::invalid(format!(
@@ -770,8 +794,8 @@ impl Preparation<'_> {
             }
             _ => {}
         }
-        self.start(RecordKind::IdentityProposal, identity.key.as_str())?;
-        self.text(identity.occurrence_key.as_str())?;
+        self.start(RecordKind::IdentityProposal, identity.key.as_ref())?;
+        self.text(identity.occurrence_key.as_ref())?;
         // the entities are a set, so their order is not part of the payload
         self.number(n as u64)?;
         for e in &seen {
@@ -790,9 +814,9 @@ impl Preparation<'_> {
         Ok(())
     }
 
-    fn assessment(&mut self, assessment: &AssessmentInput) -> Result<()> {
-        self.start(RecordKind::Assessment, assessment.key.as_str())?;
-        self.text(assessment.occurrence_key.as_str())?;
+    fn assessment<P: Primitives>(&mut self, assessment: &AssessmentInput<P>) -> Result<()> {
+        self.start(RecordKind::Assessment, assessment.key.as_ref())?;
+        self.text(assessment.occurrence_key.as_ref())?;
         self.reference(
             &assessment.target,
             &[
@@ -832,7 +856,7 @@ impl Preparation<'_> {
     }
 }
 
-fn expected_digest_matches(expected: Option<Sha256Digest>, actual: Sha256Digest) -> Result<()> {
+fn expected_digest_matches<D: PartialEq>(expected: Option<D>, actual: D) -> Result<()> {
     if expected.is_some_and(|expected| expected != actual) {
         return Err(Error::invalid(
             "contentDigest does not match the retained bytes",
@@ -903,8 +927,8 @@ std::thread_local! {
     pub(super) static PASSAGE_CHARACTER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn verify_local_structured(
-    input: &EvidenceInput,
+fn verify_local_structured<P: Primitives>(
+    input: &EvidenceInput<P>,
     groups: BTreeMap<usize, Vec<usize>>,
     control: &dyn ControlCheck,
 ) -> Result<()> {
@@ -934,7 +958,7 @@ fn verify_local_structured(
             else {
                 unreachable!("only structured references are grouped");
             };
-            if selected.digest != *value_digest {
+            if selected.digest.as_bytes() != value_digest.as_ref() {
                 return Err(Error::invalid(
                     "span-mismatch: JSON selected-value digest differs",
                 ));
@@ -950,8 +974,8 @@ struct PassageGroup {
     offsets: Vec<u64>,
 }
 
-fn verify_local_passages(
-    input: &EvidenceInput,
+fn verify_local_passages<P: Primitives>(
+    input: &EvidenceInput<P>,
     groups: BTreeMap<usize, PassageGroup>,
     control: &dyn ControlCheck,
 ) -> Result<()> {
@@ -986,7 +1010,7 @@ fn verify_local_passages(
                 .quote
                 .as_deref()
                 .is_some_and(|quote| quote != selected)
-                || digest != passage.text_digest
+                || digest.as_bytes() != passage.text_digest.as_ref()
             {
                 return Err(Error::invalid(
                     "span-mismatch: quote or text digest does not match",

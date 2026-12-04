@@ -56,6 +56,20 @@ impl Sha256Digest {
     }
 }
 
+impl AsRef<[u8; 32]> for Sha256Digest {
+    #[inline]
+    fn as_ref(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for Sha256Digest {
+    #[inline]
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
 impl FromStr for Sha256Digest {
     type Err = Error;
     fn from_str(value: &str) -> Result<Self> {
@@ -156,6 +170,13 @@ impl TryFrom<String> for RecordKey {
 impl From<RecordKey> for String {
     fn from(value: RecordKey) -> Self {
         value.0
+    }
+}
+
+impl AsRef<str> for RecordKey {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 
@@ -282,22 +303,22 @@ pub enum GraphIdentity {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MethodRef {
+pub struct MethodRef<P: crate::Primitives = crate::DefaultPrimitives> {
     pub method: NamedNode,
-    pub version: RecordKey,
+    pub version: P::Key,
 }
 
 /// Qualified source/evaluation data, not an authenticated creation principal.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Confidence {
+pub struct Confidence<P: crate::Primitives = crate::DefaultPrimitives> {
     pub scale: NamedNode,
     pub value: Literal,
     pub evaluator: NamedNode,
-    pub method: Option<MethodRef>,
+    pub method: Option<MethodRef<P>>,
 }
 
-impl Confidence {
-    pub fn validate(&self, extraction: bool) -> Result<()> {
+impl<P: crate::Primitives> Confidence<P> {
+    pub(crate) fn validate_inner(&self, extraction: bool) -> Result<()> {
         validate_iri(&self.scale)?;
         validate_iri(&self.evaluator)?;
         if let Some(method) = &self.method {
@@ -314,6 +335,10 @@ impl Confidence {
             ));
         }
         Ok(())
+    }
+
+    pub fn validate(&self, extraction: bool) -> std::result::Result<(), P::Error> {
+        self.validate_inner(extraction).map_err(P::Error::from)
     }
 }
 
@@ -417,7 +442,7 @@ mod tests {
         ))
         .unwrap();
         for case in cases {
-            let confidence = Confidence {
+            let confidence: Confidence = Confidence {
                 scale: NamedNode::new_unchecked("urn:x-sparkles:evidence:ZeroToOne"),
                 value: Literal::new_typed_literal(
                     case["lexical"].as_str().unwrap(),
@@ -436,7 +461,7 @@ mod tests {
                 "{case}"
             );
         }
-        let other = Confidence {
+        let other: Confidence = Confidence {
             scale: NamedNode::new_unchecked("urn:ordinal"),
             value: Literal::new_simple_literal("high"),
             evaluator: NamedNode::new_unchecked("urn:evaluator"),

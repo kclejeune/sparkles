@@ -2748,7 +2748,7 @@ impl Resolver {
             Ok(d) => d,
             Err(e) => {
                 return Phase2Outcome {
-                    result: Err(e.into()),
+                    result: Err(e),
                     shape_confirmed: true,
                     failed_req_idx: None,
                 };
@@ -3489,11 +3489,9 @@ fn record_graphs(
     )?;
     let settings = match super::Settings::from_slice(bytes, preparation.control()) {
         Ok(settings) => settings,
-        Err(e) => match Error::from(e) {
-            e @ (Error::Cancelled | Error::Timeout) => return Err(e),
-            // Settings this build cannot read authenticate no record.
-            _ => return Ok((Vec::new(), protections, held)),
-        },
+        Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
+        // Settings this build cannot read authenticate no record.
+        Err(_) => return Ok((Vec::new(), protections, held)),
     };
     if !settings.enabled {
         return Ok((Vec::new(), protections, held));

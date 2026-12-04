@@ -37,6 +37,7 @@ mod diff_groups;
 mod dry_run;
 mod eager_memory_retry;
 mod embeddings;
+mod evidence_api;
 mod evidence_delta_charge;
 mod exists_auto;
 mod exists_service;

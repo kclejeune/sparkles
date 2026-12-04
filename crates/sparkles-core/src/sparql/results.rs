@@ -77,15 +77,7 @@ impl SolutionsFormat {
 /// result formats, and N3, which no writer writes, are not among them. JSON-LD's media
 /// type keeps its profile.
 pub fn rdf_format_from_name(s: &str) -> Option<RdfFormat> {
-    let base = s.split(';').next()?.trim().to_ascii_lowercase();
-    match base.as_str() {
-        "application/ld+json" => return crate::io::format_for_media_type(s),
-        "application/json" | "application/xml" | "text/xml" => return None,
-        _ => {}
-    }
-    crate::syntaxes::by_name(&base)
-        .or_else(|| crate::syntaxes::by_media_type(&base))
-        .filter(|f| *f != RdfFormat::N3)
+    sparkles_io::io::rdf_format_from_name(s)
 }
 
 pub fn rdf_media_type(f: RdfFormat) -> &'static str {

@@ -344,14 +344,13 @@ pub(crate) fn recorded_controlled(
     let (retained_bound, transient_peak) = settings_decode_bounds(bytes.len());
     let peak = retained_bound.saturating_add(transient_peak);
     let mut held = preparation.reserve(peak)?;
-    let settings =
-        Settings::from_slice(bytes, preparation.control()).map_err(|e| match Error::from(e) {
-            e @ (Error::Cancelled | Error::Timeout | Error::BudgetExceeded(_)) => e,
-            other => unavailable(format!(
-                "{} cannot be read by this build: {other}",
-                OwnerKind::Evidence.settings_file()
-            )),
-        })?;
+    let settings = Settings::from_slice(bytes, preparation.control()).map_err(|e| match e {
+        Error::Cancelled | Error::Timeout | Error::BudgetExceeded(_) => e,
+        other => unavailable(format!(
+            "{} cannot be read by this build: {other}",
+            OwnerKind::Evidence.settings_file()
+        )),
+    })?;
     let retained = settings_retained_bytes(&settings);
     if retained > held.bytes() {
         held.grow_to(retained)?;
@@ -401,7 +400,7 @@ fn status_from(
 /// Decode complete evidence settings from JSON. A `format` or `profile` this build
 /// does not support refuses as `unsupported-profile` before the rest is interpreted.
 pub fn parse_settings(bytes: &[u8], control: &Control) -> Result<Settings> {
-    Settings::from_slice(bytes, control).map_err(|e| unsupported_profile(e.into()))
+    Settings::from_slice(bytes, control).map_err(unsupported_profile)
 }
 
 fn unsupported_profile(e: Error) -> Error {
@@ -475,9 +474,7 @@ fn configure_recorded(
     control: &Control,
 ) -> Result<SettingsStatus> {
     let store = dataset.store();
-    let canonical = settings
-        .canonical(control)
-        .map_err(|e| unsupported_profile(e.into()))?;
+    let canonical = settings.canonical(control).map_err(unsupported_profile)?;
     // A registry whose settings file does not match, as after a crash between the
     // settings file and `managed.json`, is checked against what `managed.json`
     // records and repaired by this configuration.

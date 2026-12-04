@@ -260,6 +260,20 @@ impl Codec {
     /// [`Error::DecompressedBytesExceeded`].
     /// xz also limits decoder working memory to [`XZ_MEMORY_LIMIT`](Self::XZ_MEMORY_LIMIT).
     pub fn reader<'a>(self, r: impl Read + 'a, limit: Option<u64>) -> Result<Box<dyn Read + 'a>> {
+        self.reader_with_err::<Error>(r, limit)
+    }
+
+    /// Like [`reader`](Self::reader), wrapping over-limit errors as `E` inside the
+    /// returned `io::Error`.
+    #[doc(hidden)]
+    pub fn reader_with_err<'a, E>(
+        self,
+        r: impl Read + 'a,
+        limit: Option<u64>,
+    ) -> Result<Box<dyn Read + 'a>>
+    where
+        E: From<Error> + std::error::Error + Send + Sync + 'static,
+    {
         let r: Box<dyn Read + 'a> = match self {
             Codec::None => Box::new(r),
             Codec::Gzip => Box::new(flate2::read::MultiGzDecoder::new(io::BufReader::new(r))),
@@ -276,10 +290,11 @@ impl Codec {
             c => return Err(c.unsupported()),
         };
         Ok(match limit {
-            Some(limit) => Box::new(LimitedRead {
+            Some(limit) => Box::new(LimitedRead::<_, E> {
                 inner: r,
                 read: 0,
                 limit,
+                _err: std::marker::PhantomData,
             }),
             None => r,
         })
@@ -292,6 +307,20 @@ impl Codec {
         r: impl Read + Send + 'a,
         limit: Option<u64>,
     ) -> Result<Box<dyn Read + Send + 'a>> {
+        self.reader_send_with_err::<Error>(r, limit)
+    }
+
+    /// Like [`reader_send`](Self::reader_send), wrapping over-limit errors as `E`
+    /// inside the returned `io::Error`.
+    #[doc(hidden)]
+    pub fn reader_send_with_err<'a, E>(
+        self,
+        r: impl Read + Send + 'a,
+        limit: Option<u64>,
+    ) -> Result<Box<dyn Read + Send + 'a>>
+    where
+        E: From<Error> + std::error::Error + Send + Sync + 'static,
+    {
         let r: Box<dyn Read + Send + 'a> = match self {
             Codec::None => Box::new(r),
             Codec::Gzip => Box::new(flate2::read::MultiGzDecoder::new(io::BufReader::new(r))),
@@ -308,10 +337,11 @@ impl Codec {
             c => return Err(c.unsupported()),
         };
         Ok(match limit {
-            Some(limit) => Box::new(LimitedRead {
+            Some(limit) => Box::new(LimitedRead::<_, E> {
                 inner: r,
                 read: 0,
                 limit,
+                _err: std::marker::PhantomData,
             }),
             None => r,
         })
@@ -467,13 +497,17 @@ impl<R: io::BufRead> Read for Lz4Frames<R> {
 }
 
 /// Fails once more than `limit` bytes were read.
-struct LimitedRead<R> {
+struct LimitedRead<R, E = Error> {
     inner: R,
     read: u64,
     limit: u64,
+    _err: std::marker::PhantomData<fn() -> E>,
 }
 
-impl<R: Read> Read for LimitedRead<R> {
+impl<R: Read, E> Read for LimitedRead<R, E>
+where
+    E: From<Error> + std::error::Error + Send + Sync + 'static,
+{
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -490,10 +524,12 @@ impl<R: Read> Read for LimitedRead<R> {
                 return Ok(n);
             }
         }
-        Err(io::Error::other(Error::DecompressedBytesExceeded {
-            limit: self.limit,
-            requested: self.read,
-        }))
+        Err(io::Error::other(E::from(
+            Error::DecompressedBytesExceeded {
+                limit: self.limit,
+                requested: self.read,
+            },
+        )))
     }
 }
 

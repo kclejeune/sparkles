@@ -85,7 +85,7 @@ struct ReaderState {
     head: Vec<u8>,
     /// `None` once the parser has taken the stream
     reader: Option<Box<dyn Read + Send>>,
-    /// `reader` and `head` hold the decompressed stream (see [`ReaderSource::decode`])
+    /// `reader` and `head` hold the decompressed stream (see [`ReaderSource::decode_with_check`])
     decoded: bool,
     /// the write controls that every read of the raw stream checks once it is decoded
     controls: Controls,
@@ -286,7 +286,8 @@ fn ofn_extension(name: &str) -> bool {
         .is_some_and(|(_, e)| OFN_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-fn rdf_format_from_name(s: &str) -> Option<RdfFormat> {
+#[doc(hidden)]
+pub fn rdf_format_from_name(s: &str) -> Option<RdfFormat> {
     let base = s.split(';').next()?.trim().to_ascii_lowercase();
     match base.as_str() {
         "application/ld+json" => return format_for_media_type(s),

@@ -274,7 +274,7 @@ pub fn payload_digest(
             }
         }
     }
-    Ok(frame.finish()?)
+    Ok(Sha256Digest::from_evidence(frame.finish()?))
 }
 
 /// Discover every subject typed with a profile [`RecordKind`] in `graph`, sorted, up to
@@ -2068,7 +2068,7 @@ fn verify_passage_content(
         [Term::Literal(l)] if l.datatype().as_str() == XSD_STRING => {
             let actual =
                 Sha256Digest::of_bytes(l.value().as_bytes(), reads.preparation().control())
-                    .map_err(|e| classify(label, e.into()))?;
+                    .map_err(|e| classify(label, e))?;
             if actual != text_digest {
                 return Err(managed(
                     ManagedErrorKind::SpanMismatch,
@@ -2412,7 +2412,7 @@ fn verify_structured_reference(
                     ));
                 }
             };
-            if Sha256Digest::of_bytes(&decoded, control).map_err(|e| classify(label, e.into()))?
+            if Sha256Digest::of_bytes(&decoded, control).map_err(|e| classify(label, e))?
                 != rev_digest
             {
                 return Err(managed(

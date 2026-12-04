@@ -69,10 +69,7 @@ pub use claims::{propose_ingested, record_json};
 /// The response body: the canonical settings, their digest, the registry revision and
 /// the role graphs that are protected or detached.
 fn body(status: SettingsStatus) -> ApiResult<Json<J>> {
-    let settings = status
-        .settings
-        .canonical(&Control::none())
-        .map_err(sparkles::Error::from)?;
+    let settings = status.settings.canonical(&Control::none())?;
     Ok(Json(json!({
         "settings": settings.value(),
         "digest": status.digest,
