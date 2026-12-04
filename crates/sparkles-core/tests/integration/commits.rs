@@ -587,6 +587,7 @@ fn a_last_commit_whose_new_terms_were_lost_is_a_torn_tail() {
     std::fs::write(&wal_path, &wal_full).unwrap();
     std::fs::write(&vocab, &vocab_full).unwrap();
     truncate(&wal_path, wal_one);
+    rewind_catalog(&root, 1);
     {
         let s = Store::open(&root, StoreOptions::default()).unwrap();
         assert_eq!(s.head_commit().seq, 1);

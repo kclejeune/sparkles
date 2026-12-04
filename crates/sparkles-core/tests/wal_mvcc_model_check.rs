@@ -121,8 +121,10 @@ mod wal_bfs {
         ZeroUnfencedInGroup,
         /// Bug: catalog reconciliation drops a middle commit record instead of maintaining `0..=head`.
         DropMiddleCatalogRecord,
-        /// Bug: recovery ignores `commits.bin` durability evidence on a damaged final WAL commit.
+        /// Bug: recovery ignores `commits.bin` durability evidence when WAL stops short of published commits.
         IgnoreCatalogOnTailDamage,
+        /// Bug: second boot drops a middle recovered annotation digest instead of preserving the map.
+        DropMiddleAnnotationOnRestart,
     }
 
     /// Bounded abstract state of Sparkles's multi-file WAL storage engine.
@@ -135,10 +137,10 @@ mod wal_bfs {
         pub vocab_staged: u8,
         pub vocab_disk: u8,
         pub vocab_durable: u8,
-        /// `annotations.bin` watermarks (with chained F06 digests): staged, disk, durable.
-        pub ann_staged: u8,
-        pub ann_disk: u8,
-        pub ann_durable: u8,
+        /// `annotations.bin` actual sequence-to-F06-digest maps: staged, disk, durable.
+        pub ann_staged: BTreeMap<u8, u64>,
+        pub ann_disk: BTreeMap<u8, u64>,
+        pub ann_durable: BTreeMap<u8, u64>,
         /// Trailing torn/incomplete annotation record past `ann_disk`.
         pub ann_torn_tail: bool,
         /// Explicit sequence list stored in `commits.bin` (starts `[0]`; lags behind `ack_seq`
@@ -236,7 +238,7 @@ mod wal_bfs {
         Ok {
             head: u8,
             recovered_frames: Vec<WalFrame>,
-            digests: Vec<u64>,
+            recovered_digests: BTreeMap<u8, u64>,
             reconciled_catalog: Vec<u8>,
             truncated_wal: bool,
         },
@@ -326,22 +328,13 @@ mod wal_bfs {
             CrashCut::KeepDirtyOnDisk | CrashCut::WalAheadOfAnnotations => s.vocab_disk,
         };
 
-        let ann_count = match cut {
-            CrashCut::DropAllUnsynced | CrashCut::WalAheadOfAnnotations => s.ann_durable,
+        let ann_digests = match cut {
+            CrashCut::DropAllUnsynced | CrashCut::WalAheadOfAnnotations => s.ann_durable.clone(),
             CrashCut::KeepDirtyOnDisk
             | CrashCut::WalAheadOfVocab
-            | CrashCut::AnnotationsAheadOfWal => s.ann_disk,
+            | CrashCut::AnnotationsAheadOfWal => s.ann_disk.clone(),
         };
-
-        let mut ann_seqs = BTreeSet::new();
-        let mut ann_digests = BTreeMap::new();
-        let mut prev = 0u64;
-        for seq in 1..=ann_count {
-            let d = model_f06_digest(seq, prev, canonical_payload(seq));
-            ann_seqs.insert(seq);
-            ann_digests.insert(seq, d);
-            prev = d;
-        }
+        let ann_seqs: BTreeSet<u8> = ann_digests.keys().copied().collect();
 
         DiskImage {
             header,
@@ -355,24 +348,24 @@ mod wal_bfs {
 
     /// Exact model of `Store::open` recovery:
     /// `committed_version_of` -> `replay_wal` -> `wal_torn_from` ->
-    /// `catalog_published_beyond_wal` -> `Catalog::open` -> `Annotations::open`.
+    /// `catalog_published_beyond_wal` -> `Catalog::open_with_existing` -> `Annotations::open`.
     pub fn recover(img: &DiskImage, bug: WalBugInjection) -> RecoveryOutcome {
         // 1. Header check (`committed_version_of` / `version_at_start`).
         match img.header {
             HeaderState::Missing | HeaderState::PartialBytes => {
                 let tail_damaged = img.header != HeaderState::Missing;
                 if bug != WalBugInjection::IgnoreCatalogOnTailDamage
-                    && tail_damaged
-                    && img.catalog_seqs.contains(&1)
+                    && img.catalog_seqs.iter().any(|&seq| seq > 0)
                 {
                     return RecoveryOutcome::Corrupt(
-                        "WAL header torn, but commits.bin already published commit 1".into(),
+                        "WAL header missing or torn, but commits.bin already published commits"
+                            .into(),
                     );
                 }
                 return RecoveryOutcome::Ok {
                     head: 0,
                     recovered_frames: Vec::new(),
-                    digests: Vec::new(),
+                    recovered_digests: BTreeMap::new(),
                     reconciled_catalog: vec![0],
                     truncated_wal: tail_damaged,
                 };
@@ -384,16 +377,16 @@ mod wal_bfs {
                     );
                 }
                 if bug != WalBugInjection::IgnoreCatalogOnTailDamage
-                    && img.catalog_seqs.contains(&1)
+                    && img.catalog_seqs.iter().any(|&seq| seq > 0)
                 {
                     return RecoveryOutcome::Corrupt(
-                        "WAL header all-zero, but commits.bin already published commit 1".into(),
+                        "WAL header all-zero, but commits.bin already published commits".into(),
                     );
                 }
                 return RecoveryOutcome::Ok {
                     head: 0,
                     recovered_frames: Vec::new(),
-                    digests: Vec::new(),
+                    recovered_digests: BTreeMap::new(),
                     reconciled_catalog: vec![0],
                     truncated_wal: true,
                 };
@@ -486,18 +479,17 @@ mod wal_bfs {
             truncated_wal = true;
         }
 
-        // 3. P1 durable catalog check BEFORE writable WAL tail truncation (`store.rs:3934`).
+        // 3. P1 durable catalog check BEFORE any WAL truncation or catalog reconciliation (`store.rs:3934`),
+        // unconditionally covering tail damage, clean commit-boundary truncation, and missing WAL!
         if bug != WalBugInjection::IgnoreCatalogOnTailDamage
-            && truncated_wal
-            && img.catalog_seqs.contains(&(head + 1))
+            && let Some(&pub_seq) = img.catalog_seqs.iter().find(|&&seq| seq > head)
         {
             return RecoveryOutcome::Corrupt(format!(
-                "WAL stopped at commit {head} with tail damage, but commits.bin already published commit {}",
-                head + 1
+                "WAL stopped at commit {head}, but commits.bin already published commit {pub_seq}"
             ));
         }
 
-        // 4. `Catalog::open`: reconcile explicit `catalog_seqs` against `0..=head`.
+        // 4. `Catalog::open_with_existing`: reconcile explicit `catalog_seqs` against `0..=head`.
         let mut reconciled_catalog: Vec<u8> = img
             .catalog_seqs
             .iter()
@@ -517,18 +509,19 @@ mod wal_bfs {
             reconciled_catalog.remove(1);
         }
 
-        // 5. `Annotations::open`: decode records `<= head` and truncate trailing/torn records.
-        let mut digests = Vec::with_capacity(head as usize);
-        for seq in 1..=head {
-            if let Some(&d) = img.ann_digests.get(&seq) {
-                digests.push(d);
-            }
-        }
+        // 5. `Annotations::open`: decode records `<= head` and truncate trailing/torn records,
+        // preserving the actual sequence-to-digest mapping rather than regenerating digests.
+        let recovered_digests: BTreeMap<u8, u64> = img
+            .ann_digests
+            .iter()
+            .filter(|&(&seq, _)| seq <= head)
+            .map(|(&seq, &d)| (seq, d))
+            .collect();
 
         RecoveryOutcome::Ok {
             head,
             recovered_frames,
-            digests,
+            recovered_digests,
             reconciled_catalog,
             truncated_wal,
         }
@@ -565,7 +558,7 @@ mod wal_bfs {
                 RecoveryOutcome::Ok {
                     head,
                     recovered_frames,
-                    digests,
+                    recovered_digests,
                     reconciled_catalog,
                     ..
                 } => {
@@ -602,10 +595,14 @@ mod wal_bfs {
                     }
 
                     // I3 & I4 (Monotonic sequence + intact F06 digest chain across recovery).
-                    let expected_digests = canonical_digest_chain(head);
-                    if digests != expected_digests {
+                    let expected_digests: BTreeMap<u8, u64> = canonical_digest_chain(head)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, d)| ((i + 1) as u8, d))
+                        .collect();
+                    if recovered_digests != expected_digests {
                         return Err(format!(
-                            "F06 DIGEST CHAIN VIOLATION on {cut:?}: recovered digests {digests:?} != expected {expected_digests:?} (head={head})"
+                            "F06 DIGEST CHAIN VIOLATION on {cut:?}: recovered digests {recovered_digests:?} != expected {expected_digests:?} (head={head})"
                         ));
                     }
 
@@ -661,9 +658,9 @@ mod wal_bfs {
             vocab_staged: 0,
             vocab_disk: 0,
             vocab_durable: 0,
-            ann_staged: 0,
-            ann_disk: 0,
-            ann_durable: 0,
+            ann_staged: BTreeMap::new(),
+            ann_disk: BTreeMap::new(),
+            ann_durable: BTreeMap::new(),
             ann_torn_tail: false,
             catalog_seqs: vec![0],
             ack_seq: 0,
@@ -722,6 +719,8 @@ mod wal_bfs {
                     if unacked_count == 0 {
                         let mut n = s.clone();
                         let seq = n.next_seq;
+                        let parent_digest = n.ann_staged.get(&(seq - 1)).copied().unwrap_or(0);
+                        let digest = model_f06_digest(seq, parent_digest, canonical_payload(seq));
                         n.frames.push(WalFrame {
                             seq,
                             unfenced: 0,
@@ -732,12 +731,14 @@ mod wal_bfs {
                             durable: false,
                         });
                         n.vocab_staged = seq;
-                        n.ann_staged = seq;
+                        n.ann_staged.insert(seq, digest);
                         n.next_seq += 1;
                         next_actions.push((WalAction::StageCommit { grouped: false }, n));
                     } else {
                         let mut n = s.clone();
                         let seq = n.next_seq;
+                        let parent_digest = n.ann_staged.get(&(seq - 1)).copied().unwrap_or(0);
+                        let digest = model_f06_digest(seq, parent_digest, canonical_payload(seq));
                         let unfenced = if bug == WalBugInjection::ZeroUnfencedInGroup {
                             0
                         } else {
@@ -753,7 +754,7 @@ mod wal_bfs {
                             durable: false,
                         });
                         n.vocab_staged = seq;
-                        n.ann_staged = seq;
+                        n.ann_staged.insert(seq, digest);
                         n.next_seq += 1;
                         next_actions.push((WalAction::StageCommit { grouped: true }, n));
                     }
@@ -767,14 +768,18 @@ mod wal_bfs {
                 }
 
                 // 4. Flush `annotations.bin` independently (or leave a torn tail record).
-                if s.ann_disk < s.ann_staged {
+                if let Some((&next_ann_seq, &next_ann_digest)) = s
+                    .ann_staged
+                    .iter()
+                    .find(|(seq, _)| !s.ann_disk.contains_key(seq))
+                {
                     if !s.ann_torn_tail {
                         let mut n = s.clone();
                         n.ann_torn_tail = true;
                         next_actions.push((WalAction::WriteAnnotationTornTail, n));
                     }
                     let mut n = s.clone();
-                    n.ann_disk += 1;
+                    n.ann_disk.insert(next_ann_seq, next_ann_digest);
                     n.ann_torn_tail = false;
                     next_actions.push((WalAction::FlushAnnotation, n));
                 }
@@ -815,7 +820,7 @@ mod wal_bfs {
                         f.durable = true;
                     }
                     n.vocab_durable = n.vocab_staged;
-                    n.ann_durable = n.ann_staged;
+                    n.ann_durable = n.ann_staged.clone();
                     n.ack_seq = n.next_seq - 1;
                     next_actions.push((WalAction::SyncFence, n));
                 } else if bug == WalBugInjection::AckBeforeSync && unacked_count > 0 {
@@ -849,19 +854,21 @@ mod wal_bfs {
                     if let RecoveryOutcome::Ok {
                         head,
                         recovered_frames,
+                        mut recovered_digests,
                         reconciled_catalog,
                         ..
                     } = recover(&img, bug)
                     {
+                        if bug == WalBugInjection::DropMiddleAnnotationOnRestart
+                            && recovered_digests.len() >= 3
+                        {
+                            // Drop strictly-middle annotation `seq = 2` while keeping both
+                            // seq 1 and the head seq intact (watermark-only tracking misses this).
+                            recovered_digests.remove(&2);
+                        }
                         let vocab_rec = recovered_frames
                             .iter()
                             .map(|f| f.needs_vocab)
-                            .max()
-                            .unwrap_or(0);
-                        let ann_rec = recovered_frames
-                            .iter()
-                            .filter(|f| f.annotated)
-                            .map(|f| f.seq)
                             .max()
                             .unwrap_or(0);
                         let n = WalModelState {
@@ -871,9 +878,9 @@ mod wal_bfs {
                             vocab_staged: vocab_rec,
                             vocab_disk: vocab_rec,
                             vocab_durable: vocab_rec,
-                            ann_staged: ann_rec,
-                            ann_disk: ann_rec,
-                            ann_durable: ann_rec,
+                            ann_staged: recovered_digests.clone(),
+                            ann_disk: recovered_digests.clone(),
+                            ann_durable: recovered_digests,
                             ann_torn_tail: false,
                             catalog_seqs: reconciled_catalog,
                             ack_seq: head,
@@ -1138,6 +1145,20 @@ fn bfs_wal_model_checker_catches_injected_protocol_bugs() {
     assert!(
         err5.contains("SILENT TRUNCATION"),
         "unexpected violation: {err5}"
+    );
+
+    // Bug 6: Dropping a middle recovered annotation digest during the restart transition
+    // (while keeping both seq 1 and head seq intact) MUST violate F06 DIGEST CHAIN VIOLATION.
+    let ce6 = wal_bfs::run_bfs(
+        3,
+        2,
+        wal_bfs::WalBugInjection::DropMiddleAnnotationOnRestart,
+    )
+    .expect_err("model checker must catch DropMiddleAnnotationOnRestart");
+    assert!(
+        ce6.violation.contains("F06 DIGEST CHAIN VIOLATION"),
+        "unexpected violation: {}",
+        ce6.violation
     );
 }
 
@@ -2417,6 +2438,65 @@ fn concrete_wal_crc_mismatch_and_durable_corruption_refusal() {
             std::fs::read(&scratch_wal).unwrap(),
             damaged,
             "refused open must not truncate wal.log"
+        );
+        assert_eq!(
+            std::fs::read(scratch.path().join("commits.bin")).unwrap(),
+            catalog_at_c3,
+            "refused open must not modify commits.bin"
+        );
+    }
+
+    // Case 0b (P1 Regression — Clean commit-boundary truncation): `commits.bin` ALREADY contains
+    // durable commit 3, and `wal.log` is cleanly truncated right after commit 2's closing marker
+    // (`wal_repair` is `None`!) -> MUST refuse with Error::Corrupt WITHOUT modifying files!
+    {
+        let scratch = TempDir::new().unwrap();
+        copy_dir_recursive(base_dir.path(), scratch.path());
+        std::fs::write(scratch.path().join("commits.bin"), &catalog_at_c3).unwrap();
+        let clean_cut_end = commits[1].1 + WAL_REC;
+        let clean_cut_wal = full_wal[..clean_cut_end].to_vec();
+        let scratch_wal = current_gen_dir(scratch.path()).join("wal.log");
+        std::fs::write(&scratch_wal, &clean_cut_wal).unwrap();
+
+        let err = Store::open(scratch.path(), store_opts(false, true))
+            .err()
+            .expect("clean WAL boundary truncation behind published commits.bin must be refused");
+        assert!(
+            matches!(err, Error::Corrupt(_)),
+            "expected Error::Corrupt, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&scratch_wal).unwrap(),
+            clean_cut_wal,
+            "refused open must not modify wal.log"
+        );
+        assert_eq!(
+            std::fs::read(scratch.path().join("commits.bin")).unwrap(),
+            catalog_at_c3,
+            "refused open must not modify commits.bin"
+        );
+    }
+
+    // Case 0c (P1 Regression — Missing WAL): `commits.bin` ALREADY contains durable commit 3,
+    // and `wal.log` is missing altogether -> MUST refuse with Error::Corrupt WITHOUT creating
+    // `wal.log` or modifying `commits.bin`!
+    {
+        let scratch = TempDir::new().unwrap();
+        copy_dir_recursive(base_dir.path(), scratch.path());
+        std::fs::write(scratch.path().join("commits.bin"), &catalog_at_c3).unwrap();
+        let scratch_wal = current_gen_dir(scratch.path()).join("wal.log");
+        std::fs::remove_file(&scratch_wal).unwrap();
+
+        let err = Store::open(scratch.path(), store_opts(false, true))
+            .err()
+            .expect("missing WAL behind published commits.bin must be refused");
+        assert!(
+            matches!(err, Error::Corrupt(_)),
+            "expected Error::Corrupt, got {err:?}"
+        );
+        assert!(
+            !scratch_wal.exists(),
+            "refused open must not create wal.log"
         );
         assert_eq!(
             std::fs::read(scratch.path().join("commits.bin")).unwrap(),

@@ -1878,14 +1878,28 @@ impl Catalog {
     /// appended; if the file cannot supply history up to `base`, a new one starts at
     /// `base` (the old file is kept aside). A recognized primary header with a future
     /// version (`> 1`) is refused with [`Error::Unsupported`] before reconciliation.
+    #[cfg(test)]
     pub fn open(
         path: &Path,
         dataset_id: uuid::Uuid,
         base: CommitInfo,
         replayed: &[CommitInfo],
     ) -> Result<Catalog> {
-        let head = replayed.last().map_or(base.seq, |c| c.seq);
         let existing = read_catalog(path)?;
+        Self::open_with_existing(path, dataset_id, base, replayed, existing)
+    }
+
+    /// Reconcile `commits.bin` reusing an already-validated `read_catalog(path)` result
+    /// so callers that inspect catalog durability evidence before WAL repair avoid a
+    /// duplicate full catalog scan on healthy opens.
+    pub(crate) fn open_with_existing(
+        path: &Path,
+        dataset_id: uuid::Uuid,
+        base: CommitInfo,
+        replayed: &[CommitInfo],
+        existing: Option<(uuid::Uuid, Vec<CommitInfo>)>,
+    ) -> Result<Catalog> {
+        let head = replayed.last().map_or(base.seq, |c| c.seq);
         let (mut first, mut records) = match existing {
             Some((id, _)) if id != dataset_id => {
                 return Err(Error::Corrupt(format!(
