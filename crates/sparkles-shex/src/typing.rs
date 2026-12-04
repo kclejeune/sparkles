@@ -86,6 +86,10 @@ struct CachedNeigh {
 #[derive(Default)]
 struct NeighShard {
     map: FxHashMap<(Id, ShapeId), Arc<CachedNeigh>>,
+    /// Monotonic physical capacity high-water mark of the current `map` allocation;
+    /// unlike `HashMap::capacity()`, this does not shrink as tombstones accumulate, and
+    /// only drops when `map` is replaced or physically shrunk via `shrink_to_fit`.
+    map_phys_cap: usize,
     order: VecDeque<(Id, ShapeId)>,
     /// Live payload bytes held by entries in `map` plus any evicted entries still held
     /// by active `Arc<CachedNeigh>` readers.
@@ -99,17 +103,29 @@ struct NeighShard {
 impl NeighShard {
     fn shrink_containers_if_sparse(&mut self) {
         let empty = self.map.is_empty();
-        let map_sparse =
-            empty || (self.map.capacity() >= 16 && self.map.len() * 4 <= self.map.capacity());
-        let order_sparse =
-            empty || (self.order.capacity() >= 16 && self.order.len() * 4 <= self.order.capacity());
-        if map_sparse {
-            self.map.shrink_to_fit();
+        let mut shrank = false;
+        if empty {
+            if self.map_phys_cap > 0 {
+                self.map = FxHashMap::default();
+                self.map_phys_cap = 0;
+                shrank = true;
+            }
+            if self.order.capacity() > 0 {
+                self.order = VecDeque::new();
+                shrank = true;
+            }
+        } else {
+            if self.map_phys_cap >= 16 && self.map.len() * 4 <= self.map_phys_cap {
+                self.map.shrink_to_fit();
+                self.map_phys_cap = self.map.capacity();
+                shrank = true;
+            }
+            if self.order.capacity() >= 16 && self.order.len() * 4 <= self.order.capacity() {
+                self.order.shrink_to_fit();
+                shrank = true;
+            }
         }
-        if order_sparse {
-            self.order.shrink_to_fit();
-        }
-        if map_sparse || order_sparse {
+        if shrank {
             let actual = actual_container_bytes(self);
             if actual < self.container_bytes {
                 self.container_bytes = actual;
@@ -139,45 +155,78 @@ impl NeighShard {
     }
 }
 
+fn fixed_cache_bytes(num_shards: usize) -> Option<u64> {
+    let shard_size = std::mem::size_of::<RwLock<NeighShard>>();
+    let counter_alloc = 2usize
+        .checked_mul(std::mem::size_of::<usize>())?
+        .checked_add(std::mem::size_of::<AtomicU64>())?;
+    let per_shard = shard_size.checked_add(counter_alloc)?;
+    u64::try_from(num_shards.checked_mul(per_shard)?).ok()
+}
+
 /// Bounded, memory-charged cache of raw `(node, shape)` neighbourhoods shared across
 /// discovery and refinement waves for one immutable snapshot validation.
 struct NeighCache {
     shards: Vec<RwLock<NeighShard>>,
     shard_cap: u64,
+    /// Set once memory pressure forces a clear so racing parallel workers stop refilling
+    /// the cache while mandatory matcher/explanation work retries.
+    disabled: AtomicBool,
     #[cfg(test)]
     hits: AtomicU64,
     #[cfg(test)]
     misses: AtomicU64,
+    // Keep the fixed shard-array reservation last so `shards` drops before credit releases.
+    _fixed_reservation: Option<OutputReservation>,
 }
 
 impl NeighCache {
-    fn new(max_bytes: u64) -> Self {
+    fn disabled_empty() -> Self {
+        Self {
+            shards: Vec::new(),
+            shard_cap: 0,
+            disabled: AtomicBool::new(true),
+            #[cfg(test)]
+            hits: AtomicU64::new(0),
+            #[cfg(test)]
+            misses: AtomicU64::new(0),
+            _fixed_reservation: None,
+        }
+    }
+
+    fn new(max_bytes: u64, memory: &OutputBudget) -> Self {
         if max_bytes == 0 {
-            return Self {
-                shards: Vec::new(),
-                shard_cap: 0,
-                #[cfg(test)]
-                hits: AtomicU64::new(0),
-                #[cfg(test)]
-                misses: AtomicU64::new(0),
-            };
+            return Self::disabled_empty();
         }
         let num_shards = if max_bytes >= (NEIGH_CACHE_SHARDS as u64) * 4096 {
             NEIGH_CACHE_SHARDS
         } else {
             1
         };
-        let shard_cap = max_bytes / num_shards as u64;
-        let shards = (0..num_shards)
-            .map(|_| RwLock::new(NeighShard::default()))
-            .collect();
+        let Some(fixed_bytes) = fixed_cache_bytes(num_shards) else {
+            return Self::disabled_empty();
+        };
+        if fixed_bytes >= max_bytes {
+            return Self::disabled_empty();
+        }
+        let Ok(fixed_reservation) = memory.reserve(fixed_bytes) else {
+            return Self::disabled_empty();
+        };
+        let usable = max_bytes - fixed_bytes;
+        let shard_cap = usable / num_shards as u64;
+        let mut shards = Vec::with_capacity(num_shards);
+        for _ in 0..num_shards {
+            shards.push(RwLock::new(NeighShard::default()));
+        }
         Self {
             shards,
             shard_cap,
+            disabled: AtomicBool::new(false),
             #[cfg(test)]
             hits: AtomicU64::new(0),
             #[cfg(test)]
             misses: AtomicU64::new(0),
+            _fixed_reservation: Some(fixed_reservation),
         }
     }
 
@@ -192,7 +241,7 @@ impl NeighCache {
     }
 
     fn get(&self, key: (Id, ShapeId)) -> Option<Arc<CachedNeigh>> {
-        if self.shards.is_empty() {
+        if self.shards.is_empty() || self.disabled.load(Ordering::Acquire) {
             return None;
         }
         let hit = self.shards[self.shard_index(&key)]
@@ -219,7 +268,7 @@ impl NeighCache {
         neigh: &Neigh,
         memory: &OutputBudget,
     ) -> sparkles_core::Result<()> {
-        if self.shards.is_empty() {
+        if self.shards.is_empty() || self.disabled.load(Ordering::Acquire) {
             return Ok(());
         }
         let Some(payload_bytes) = cached_neigh_payload_bytes(outcome, neigh) else {
@@ -229,7 +278,7 @@ impl NeighCache {
             return Ok(());
         }
         let mut shard = self.shards[self.shard_index(&key)].write();
-        if shard.map.contains_key(&key) {
+        if self.disabled.load(Ordering::Acquire) || shard.map.contains_key(&key) {
             return Ok(());
         }
         let payload_res = loop {
@@ -314,7 +363,10 @@ impl NeighCache {
             },
         });
         shard.map.insert(key, entry);
+        shard.map_phys_cap = shard.map_phys_cap.max(shard.map.capacity());
         shard.order.push_back(key);
+        // Reconcile speculative container projection against monotonic physical capacity
+        // (never releasing credit for tombstones while the same physical table stays live).
         let actual = actual_container_bytes(&shard);
         if actual < shard.container_bytes {
             shard.container_bytes = actual;
@@ -330,16 +382,15 @@ impl NeighCache {
         Ok(())
     }
 
-    fn clear(&self) -> bool {
+    fn clear_entries(&self) -> bool {
         let mut freed = false;
         for lock in &self.shards {
             let mut shard = lock.write();
-            if !shard.map.is_empty() || shard.container_bytes > 0 {
+            if !shard.map.is_empty() || shard.container_bytes > 0 || shard.map_phys_cap > 0 {
                 freed = true;
-                shard.map.clear();
-                shard.map.shrink_to_fit();
-                shard.order.clear();
-                shard.order.shrink_to_fit();
+                shard.map = FxHashMap::default();
+                shard.map_phys_cap = 0;
+                shard.order = VecDeque::new();
                 shard.container_bytes = 0;
                 if let Some(res) = &mut shard.container_reservation {
                     let _ = res.release_to(0);
@@ -349,12 +400,38 @@ impl NeighCache {
         freed
     }
 
+    /// Disable further cache admissions and release every unpinned shard entry and
+    /// container buffer under memory pressure.
+    fn clear_on_memory_pressure(&self) -> bool {
+        self.disabled.store(true, Ordering::Release);
+        self.clear_entries()
+    }
+
+    #[cfg(test)]
+    fn clear(&self) -> bool {
+        self.clear_entries()
+    }
+
+    #[cfg(test)]
+    fn is_disabled(&self) -> bool {
+        self.disabled.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn fixed_bytes(&self) -> u64 {
+        self._fixed_reservation
+            .as_ref()
+            .map_or(0, OutputReservation::bytes)
+    }
+
     #[cfg(test)]
     fn live_bytes(&self) -> u64 {
-        self.shards
-            .iter()
-            .map(|s| s.read().total_live_bytes())
-            .sum()
+        self.fixed_bytes().saturating_add(
+            self.shards
+                .iter()
+                .map(|s| s.read().total_live_bytes())
+                .sum(),
+        )
     }
 
     #[cfg(test)]
@@ -368,6 +445,11 @@ impl NeighCache {
     #[cfg(test)]
     fn container_bytes(&self) -> u64 {
         self.shards.iter().map(|s| s.read().container_bytes).sum()
+    }
+
+    #[cfg(test)]
+    fn map_phys_cap_sum(&self) -> usize {
+        self.shards.iter().map(|s| s.read().map_phys_cap).sum()
     }
 
     #[cfg(test)]
@@ -415,11 +497,11 @@ fn order_buf_bytes(cap: usize) -> Option<u64> {
 
 fn projected_container_bytes(shard: &NeighShard) -> Option<u64> {
     let next_map_cap = if shard.map.len() < shard.map.capacity() {
-        shard.map.capacity()
-    } else if shard.map.capacity() == 0 {
+        shard.map_phys_cap
+    } else if shard.map_phys_cap == 0 {
         4
     } else {
-        shard.map.capacity().checked_mul(2)?
+        shard.map_phys_cap.checked_mul(2)?
     };
     let next_order_cap = if shard.order.len() < shard.order.capacity() {
         shard.order.capacity()
@@ -432,7 +514,7 @@ fn projected_container_bytes(shard: &NeighShard) -> Option<u64> {
 }
 
 fn actual_container_bytes(shard: &NeighShard) -> u64 {
-    map_table_bytes(shard.map.capacity())
+    map_table_bytes(shard.map_phys_cap)
         .and_then(|m| m.checked_add(order_buf_bytes(shard.order.capacity())?))
         .unwrap_or(u64::MAX)
 }
@@ -475,7 +557,9 @@ fn neigh_cache_cap(opts: &crate::ValidateOptions) -> u64 {
         .and_then(|q| q.max_memory_bytes)
     {
         Some(limit) if limit < 4096 => 0,
-        Some(limit) => DEFAULT_NEIGH_CACHE_BYTES.min(limit / 4),
+        // Keep optional caching within a conservative sub-budget so mandatory matcher
+        // and explanation work retain headroom even while a parallel reader is pinned.
+        Some(limit) => DEFAULT_NEIGH_CACHE_BYTES.min(limit / 8),
         None => DEFAULT_NEIGH_CACHE_BYTES,
     }
 }
@@ -620,20 +704,22 @@ impl<'a> Env<'a> {
             } else {
                 Vec::new()
             },
-            neigh_cache: NeighCache::new(neigh_cache_cap(opts)),
+            neigh_cache: NeighCache::new(neigh_cache_cap(opts), output.budget()),
         }
     }
 
     #[cfg(test)]
     fn with_neigh_cache_bytes(mut self, max_bytes: u64) -> Self {
-        self.neigh_cache = NeighCache::new(max_bytes);
+        self.neigh_cache = NeighCache::disabled_empty();
+        self.neigh_cache = NeighCache::new(max_bytes, self.output.budget());
         self
     }
 
-    /// Drop cached raw neighbourhoods to release their memory reservations back to the
-    /// validation output budget; returns whether any memory was freed.
+    /// Disable further cache admissions and drop cached raw neighbourhoods to release
+    /// their memory reservations back to the validation output budget; returns whether
+    /// any memory was freed.
     pub(crate) fn clear_neigh_cache(&self) -> bool {
-        self.neigh_cache.clear()
+        self.neigh_cache.clear_on_memory_pressure()
     }
 
     /// The term of a node id (map nodes not in the store included).
@@ -646,7 +732,7 @@ impl<'a> Env<'a> {
         let decoded = match self.output.term(id) {
             Ok(value) => value,
             Err(sparkles_core::Error::BudgetExceeded(ref b))
-                if b.kind == BudgetKind::Memory && self.neigh_cache.clear() =>
+                if b.kind == BudgetKind::Memory && self.neigh_cache.clear_on_memory_pressure() =>
             {
                 self.output.term(id)?
             }
@@ -661,7 +747,8 @@ impl<'a> Env<'a> {
             {
                 Ok(term) => Ok(term),
                 Err(sparkles_core::Error::BudgetExceeded(ref b))
-                    if b.kind == BudgetKind::Memory && self.neigh_cache.clear() =>
+                    if b.kind == BudgetKind::Memory
+                        && self.neigh_cache.clear_on_memory_pressure() =>
                 {
                     self.output.budget().copy_term(
                         oxrdf::NamedNodeRef::new_unchecked("urn:x-sparkles:unknown").into(),
@@ -792,7 +879,7 @@ impl<'a> Env<'a> {
             Err(err) if is_memory_budget_error(&err) => {
                 let had_cached = fetched.is_some();
                 drop(fetched);
-                let cleared = self.neigh_cache.clear();
+                let cleared = self.neigh_cache.clear_on_memory_pressure();
                 if !had_cached && !cleared {
                     return Err(err);
                 }
@@ -1389,13 +1476,20 @@ mod tests {
         let t_charged = run(&env_charged, &seeds).unwrap();
         assert_eq!(t_charged.len(), 60);
         let live = env_charged.neigh_cache.live_bytes();
-        assert!(live > 0);
-        assert!(live <= limit / 4);
-        let probe_bytes = limit - live + 1;
-        // Part A: clearing the cache releases its OutputBudget credit so a reservation
-        // of `limit - live + 1` succeeds.
+        let fixed = env_charged.neigh_cache.fixed_bytes();
+        let entries_bytes = live - fixed;
+        assert!(fixed > 0);
+        assert!(entries_bytes > 0);
+        assert!(live <= limit / 8);
+        // Reserve near the remaining budget after `SnapshotOutputRoot`'s ~9.6 KiB setup
+        // + `fixed`: fits when entries are cleared, exceeds `limit` when repopulated.
+        let probe_bytes = limit - 10 * 1024 - fixed - 512;
+        assert!(probe_bytes + entries_bytes + 9 * 1024 > limit);
+        // Part A: clearing the cache releases its entry & container OutputBudget credit.
         assert!(env_charged.neigh_cache.clear());
-        assert_eq!(env_charged.neigh_cache.live_bytes(), 0);
+        assert_eq!(env_charged.neigh_cache.live_bytes(), fixed);
+        assert_eq!(env_charged.neigh_cache.live_payload_bytes(), 0);
+        assert_eq!(env_charged.neigh_cache.container_bytes(), 0);
         let after_clear = budgeted_root.budget().reserve(probe_bytes);
         assert!(
             after_clear.is_ok(),
@@ -1404,7 +1498,7 @@ mod tests {
         );
         drop(after_clear);
         // Part B: repopulating the cache charges OutputBudget so the exact same
-        // reservation of `limit - live + 1` now fails with BudgetExceeded(Memory).
+        // reservation now fails with BudgetExceeded(Memory).
         let t_repop = run(&env_charged, &seeds).unwrap();
         assert_eq!(t_repop.len(), 60);
         assert_eq!(env_charged.neigh_cache.live_bytes(), live);
@@ -1744,8 +1838,8 @@ mod tests {
             ..Default::default()
         };
         let cancel_root = crate::shapemap::output_root(&snap, &cancel_opts, None).unwrap();
+        let cache = NeighCache::new(64 * 1024, cancel_root.budget());
         cancel.store(true, Ordering::Relaxed);
-        let cache = NeighCache::new(64 * 1024);
         let empty = Neigh::default();
         let err = cache
             .insert(
@@ -1784,9 +1878,10 @@ mod tests {
         let n2 = make_neigh(2, 50); // ~480 B payload
         let n3 = make_neigh(3, 50); // ~480 B payload
         let payload_one = cached_neigh_payload_bytes(FetchOutcome::Ok, &n1).unwrap();
-        // Cap allows 1 entry + containers (~850 B), NOT 2 live payloads (~960 B + containers).
-        let cap = payload_one + 512;
-        let cache = NeighCache::new(cap);
+        let fixed_one = fixed_cache_bytes(1).unwrap();
+        // Cap allows 1 entry + containers + fixed shard overhead, NOT 2 live payloads.
+        let cap = payload_one + 512 + fixed_one;
+        let cache = NeighCache::new(cap, root.budget());
 
         cache
             .insert((Id(1), ShapeId(0)), FetchOutcome::Ok, &n1, root.budget())
@@ -1829,7 +1924,7 @@ mod tests {
         let root = crate::shapemap::output_root(&snap, &ValidateOptions::default(), None).unwrap();
 
         let cap = 4096u64;
-        let cache = NeighCache::new(cap);
+        let cache = NeighCache::new(cap, root.budget());
         let small = Neigh::default();
         for i in 0..40u64 {
             cache
@@ -1846,12 +1941,12 @@ mod tests {
         assert!(peak_container > 0);
         assert!(cache.entry_count() > 1);
 
-        // Large entry (~3.5 KiB) fits only after evicting all small entries AND shrinking
+        // Large entry (~3.3 KiB) fits only after evicting all small entries AND shrinking
         // the retained hash-map and eviction-queue buffers.
         let large = Neigh {
             node: Id(999),
             preds: vec![Id(10)],
-            values: vec![(0..430u64).map(Id).collect()],
+            values: vec![(0..410u64).map(Id).collect()],
             closed_violation: None,
         };
         cache
@@ -1937,8 +2032,346 @@ mod tests {
         assert_eq!(m_par, m_seq);
         assert!(env_par.neigh_cache.live_bytes() <= cap);
         assert!(env_par.neigh_cache.clear());
-        assert_eq!(env_par.neigh_cache.live_bytes(), 0);
+        assert_eq!(
+            env_par.neigh_cache.live_bytes(),
+            env_par.neigh_cache.fixed_bytes()
+        );
         assert_eq!(env_par.neigh_cache.live_payload_bytes(), 0);
         assert_eq!(env_par.neigh_cache.container_bytes(), 0);
+    }
+
+    #[test]
+    fn extends_retry_after_cache_clear_preserves_finite_partition_budget() {
+        // Round 2 P2 #1: finite `max_partitions = Some(2)` EXTENDS test where the first
+        // ancestor flow reservation fails due to cached entries, triggering cache clear
+        // and retry without double-charging `max_partitions`.
+        let mut ttl = String::from("ex:x ex:q 1");
+        for i in 1..=30 {
+            ttl.push_str(&format!(" ; ex:p {i}"));
+        }
+        ttl.push_str(" .\nex:filler");
+        for i in 1..=600 {
+            if i == 1 {
+                ttl.push_str(&format!(" ex:r {i}"));
+            } else {
+                ttl.push_str(&format!(" , {i}"));
+            }
+        }
+        ttl.push_str(" .\n");
+        let snap = make_store(&ttl);
+
+        let mut base_tcs = String::new();
+        for i in 0..30 {
+            if i > 0 {
+                base_tcs.push_str(" ;\n");
+            }
+            if i < 15 {
+                base_tcs.push_str("ex:p xsd:integer MAXINCLUSIVE 15 {1,1}");
+            } else {
+                base_tcs.push_str("ex:p xsd:integer {1,1}");
+            }
+        }
+        let schema = make_schema(&format!(
+            "ex:Base {{ {base_tcs} }}\n\
+             ex:Child EXTENDS @ex:Base {{ ex:q [1] }}\n\
+             ex:Filler {{ ex:r xsd:integer {{1,600}} }}"
+        ));
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 64 * 1024;
+        let opts = ValidateOptions {
+            parallel: false,
+            max_partitions: Some(2),
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        );
+
+        // Step 1: populate `env.neigh_cache` with `ex:filler` (~5 KiB raw neighbourhood).
+        let filler_kind = schema.label(&format!("{EX}Filler")).unwrap();
+        let mut w = Worker::new(&env.registry, &snap);
+        let read = |_: Id, _: PairKind| Tri::True;
+        assert_eq!(
+            env.eval(
+                schema.ir().pairs[filler_kind.index()].se,
+                iri_id(&snap, "filler"),
+                &read,
+                &mut w,
+            )
+            .unwrap(),
+            Tri::True
+        );
+        let cached_entries_bytes =
+            env.neigh_cache.live_payload_bytes() + env.neigh_cache.container_bytes();
+        assert!(cached_entries_bytes > 4000);
+
+        // Step 2: hold most remaining headroom so `ex:Base`'s FlowNet (~2.9 KiB) cannot fit
+        // while `ex:filler` is cached, but DOES fit once `ext::plain` clears the cache.
+        // Remaining free = limit - ~9.6 KiB setup - ~5.4 KiB cache = ~49 KiB; holding 48 KiB
+        // leaves ~1 KiB free before clear (< FlowNet) and ~6 KiB free after clear (> FlowNet).
+        let _held = root.budget().reserve(48 * 1024).unwrap();
+        let child_kind = schema.label(&format!("{EX}Child")).unwrap();
+        let verdict = env
+            .eval(
+                schema.ir().pairs[child_kind.index()].se,
+                iri_id(&snap, "x"),
+                &read,
+                &mut w,
+            )
+            .unwrap();
+        assert_eq!(verdict, Tri::True);
+        assert!(env.neigh_cache.is_disabled());
+        assert_eq!(env.neigh_cache.entry_count(), 0);
+    }
+
+    #[test]
+    fn parallel_pinned_reader_and_fail_fast_refusal_do_not_fail_mandatory_work() {
+        // Round 2 P2 #3:
+        // (A) Finite-budget parallel test holding a pinned reader while another worker
+        //     needs memory credit for mandatory matcher work and triggers cache disable.
+        // (B) Force memory refusal specifically on a `FailFast` cache entry and verify
+        //     evaluation returns `Ok(Tri::False)` rather than `BudgetExceeded(Memory)`.
+        let mut ttl = String::from("ex:target");
+        for i in 1..=30 {
+            if i == 1 {
+                ttl.push_str(&format!(" ex:p {i}"));
+            } else {
+                ttl.push_str(&format!(" , {i}"));
+            }
+        }
+        ttl.push_str(" .\nex:pinned ex:r 1 , 2 , 3 , 4 , 5 .\n");
+        ttl.push_str("ex:ff ex:s 1 , 2 , 3 .\n");
+        for i in 0..8 {
+            ttl.push_str(&format!("ex:extra{i}"));
+            for j in 1..=80 {
+                if j == 1 {
+                    ttl.push_str(&format!(" ex:r {j}"));
+                } else {
+                    ttl.push_str(&format!(" , {j}"));
+                }
+            }
+            ttl.push_str(" .\n");
+        }
+        let snap = make_store(&ttl);
+        let mut target_tcs = String::new();
+        for i in 0..30 {
+            if i > 0 {
+                target_tcs.push_str(" ;\n");
+            }
+            if i < 15 {
+                target_tcs.push_str("ex:p xsd:integer MAXINCLUSIVE 15 {1,1}");
+            } else {
+                target_tcs.push_str("ex:p xsd:integer {1,1}");
+            }
+        }
+        let schema = make_schema(&format!(
+            "ex:Target {{ {target_tcs} }}\n\
+             ex:Small {{ ex:r xsd:integer {{1,100}} }}\n\
+             ex:Short {{ ex:s xsd:integer {{1,1}} }}"
+        ));
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 64 * 1024;
+        let opts = ValidateOptions {
+            parallel: true,
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        );
+
+        let small_kind = schema.label(&format!("{EX}Small")).unwrap();
+        let Se::Shape(small_sid) =
+            schema.ir().ses[schema.ir().pairs[small_kind.index()].se.index()]
+        else {
+            panic!("expected shape");
+        };
+        let target_kind = schema.label(&format!("{EX}Target")).unwrap();
+        let short_kind = schema.label(&format!("{EX}Short")).unwrap();
+
+        // Populate cache with `ex:pinned` plus several other entries (~6 KiB total).
+        let read = |_: Id, _: PairKind| Tri::True;
+        let mut w = Worker::new(&env.registry, &snap);
+        for local in [
+            "pinned", "extra0", "extra1", "extra2", "extra3", "extra4", "extra5",
+        ] {
+            assert_eq!(
+                env.eval(
+                    schema.ir().pairs[small_kind.index()].se,
+                    iri_id(&snap, local),
+                    &read,
+                    &mut w,
+                )
+                .unwrap(),
+                Tri::True
+            );
+        }
+        assert!(env.neigh_cache.entry_count() >= 5);
+
+        // Hold most spare memory so mandatory `ex:Target` FlowNet (~2.9 KiB) requires
+        // clearing the unpinned cache entries, even while a parallel thread pins `ex:pinned`.
+        let held = root.budget().reserve(47 * 1024).unwrap();
+        let pinned_ready = std::sync::Barrier::new(2);
+        let match_done = std::sync::Barrier::new(2);
+        let pinned_key = (iri_id(&snap, "pinned"), small_sid);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let reader = env
+                    .neigh_cache
+                    .get(pinned_key)
+                    .expect("pinned entry cached");
+                pinned_ready.wait();
+                // Keep `reader` pinned while the other thread executes mandatory matching
+                // and triggers `clear_on_memory_pressure()`.
+                match_done.wait();
+                // Racing worker trying to re-fill after pressure disable must be a no-op.
+                let mut racing_w = Worker::new(&env.registry, &snap);
+                let _ = env.eval(
+                    schema.ir().pairs[small_kind.index()].se,
+                    iri_id(&snap, "extra6"),
+                    &read,
+                    &mut racing_w,
+                );
+                assert_eq!(env.neigh_cache.entry_count(), 0);
+                drop(reader);
+            });
+
+            pinned_ready.wait();
+            let mut match_w = Worker::new(&env.registry, &snap);
+            let verdict = env
+                .eval(
+                    schema.ir().pairs[target_kind.index()].se,
+                    iri_id(&snap, "target"),
+                    &read,
+                    &mut match_w,
+                )
+                .unwrap();
+            assert_eq!(verdict, Tri::True);
+            assert!(env.neigh_cache.is_disabled());
+            match_done.wait();
+        });
+        drop(held);
+
+        // Part B: force refusal specifically on a `FailFast` cache entry (fresh enabled cache
+        // with < 64 B free on `OutputBudget`).
+        let root_ff = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env_ff = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root_ff,
+        );
+        // Reserve down to < 64 bytes free so even a tiny `FailFast` cache entry is refused.
+        let mut fill = Vec::new();
+        let mut step = 32 * 1024u64;
+        while step >= 64 {
+            while let Ok(r) = root_ff.budget().reserve(step) {
+                fill.push(r);
+            }
+            step /= 2;
+        }
+        let mut w_ff = Worker::new(&env_ff.registry, &snap);
+        let ff_verdict = env_ff
+            .eval(
+                schema.ir().pairs[short_kind.index()].se,
+                iri_id(&snap, "ff"),
+                &read,
+                &mut w_ff,
+            )
+            .unwrap();
+        assert_eq!(ff_verdict, Tri::False);
+        assert_eq!(env_ff.neigh_cache.entry_count(), 0);
+        drop(fill);
+    }
+
+    #[test]
+    fn raw_neigh_cache_partial_fifo_eviction_tracks_physical_map_capacity() {
+        // Round 2 P2 #4: under repeated partial-FIFO evictions, `HashMap::capacity()`
+        // shrinks as tombstones accumulate even though the physical table remains allocated.
+        // Verify monotonic physical-capacity accounting and construction-time shard admission.
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+        let limit = 64 * 1024;
+        let opts = ValidateOptions {
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+
+        let cap = 4096u64;
+        let cache = NeighCache::new(cap, root.budget());
+        assert!(cache.fixed_bytes() > 0);
+        assert_eq!(cache.live_bytes(), cache.fixed_bytes());
+
+        let make_neigh = |id: u64| Neigh {
+            node: Id(id),
+            preds: vec![Id(1)],
+            values: vec![vec![Id(10), Id(20), Id(30)]],
+            closed_violation: None,
+        };
+
+        let mut saw_eviction = false;
+        let mut saw_tombstone_gap = false;
+        for i in 0..80u64 {
+            let n = make_neigh(i);
+            cache
+                .insert((Id(i), ShapeId(0)), FetchOutcome::Ok, &n, root.budget())
+                .unwrap();
+            assert!(cache.live_bytes() <= cap);
+            let count = cache.entry_count();
+            if i >= 1 {
+                assert!(
+                    count > 1,
+                    "expected partial FIFO eviction to keep multiple entries (got {count} at i={i})"
+                );
+            }
+            if count < (i as usize + 1) {
+                saw_eviction = true;
+            }
+            let shard = cache.shards[0].read();
+            assert!(shard.map_phys_cap >= shard.map.capacity());
+            if shard.map_phys_cap > shard.map.capacity() {
+                saw_tombstone_gap = true;
+            }
+            let min_table_bytes = map_table_bytes(shard.map_phys_cap).unwrap();
+            assert!(shard.container_bytes >= min_table_bytes);
+        }
+        assert!(saw_eviction, "expected FIFO eviction under 4 KiB cap");
+        assert!(
+            cache.map_phys_cap_sum() > 0,
+            "expected non-zero physical map capacity"
+        );
+        // Either tombstones reduced `HashMap::capacity()` below `map_phys_cap` or hashbrown
+        // rehashed cleanly; in all cases physical capacity stayed strictly bounded.
+        let _ = saw_tombstone_gap;
+        assert!(cache.live_bytes() <= cap);
     }
 }

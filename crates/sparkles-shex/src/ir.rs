@@ -148,9 +148,46 @@ pub struct ShapeIr {
     /// the root (`None`: unbounded)
     pub max_occ: Vec<Option<u64>>,
     pub class: ShapeClass,
+    /// `true` when `root` consists solely of independently bounded triple constraints
+    /// (a single `Te::Tc` or a `{1,1}` `Te::EachOf` tree covering every `TcId` once),
+    /// eligible for the exact lower-bound flow feasibility check.
+    pub flat_each_of: bool,
     pub sem_acts: Vec<SemAct>,
     /// the shapes this one extends, `None` for a shape that extends nothing
     pub ext: Option<ExtPlan>,
+}
+
+/// Does `root` consist solely of independently bounded triple constraints: a single
+/// triple constraint, or a `{1,1}` `EachOf` tree whose leaves cover every constraint in
+/// `0..ntc` once? Nested or repeating `OneOf` and repeating/optional `EachOf` return
+/// `false` so they remain on the exact backtracking path.
+pub(crate) fn is_flat_each_of_te(te: &[Te], root: Option<TeId>, ntc: usize) -> bool {
+    let Some(root) = root else {
+        return false;
+    };
+    let mut seen = vec![false; ntc];
+    let mut visited = 0usize;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        match &te[id.index()] {
+            Te::Tc(tc) => {
+                let idx = tc.index();
+                if idx >= ntc || seen[idx] {
+                    return false;
+                }
+                seen[idx] = true;
+                visited += 1;
+            }
+            Te::EachOf {
+                kids,
+                min: 1,
+                max: Some(1),
+                ..
+            } => stack.extend_from_slice(kids),
+            _ => return false,
+        }
+    }
+    visited == ntc
 }
 
 /// How a shape that extends others is matched (ShEx 2.2): its arcs are partitioned over

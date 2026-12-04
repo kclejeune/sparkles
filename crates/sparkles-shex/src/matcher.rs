@@ -58,6 +58,19 @@ impl Budget {
         Budget { limit, used: 0 }
     }
 
+    /// Check whether `n` more partitions would fit without modifying [`Budget::used`].
+    fn check_charge(&self, n: u64) -> sparkles_core::Result<()> {
+        let next = self.used.saturating_add(n);
+        match self.limit {
+            Some(limit) if next > limit => Err(sparkles_core::Error::BudgetExceeded(Exceeded {
+                kind: BudgetKind::ValidationWork,
+                limit,
+                requested: next,
+            })),
+            _ => Ok(()),
+        }
+    }
+
     /// Count `n` more partitions; [`sparkles_core::Error::BudgetExceeded`] with the
     /// `validation-work` budget once past the limit.
     pub fn charge(&mut self, n: u64) -> sparkles_core::Result<()> {
@@ -353,36 +366,12 @@ fn is_flat(shape: &ShapeIr) -> bool {
     root_ok && shape.preds.iter().all(|(_, _, tcs)| tcs.len() == 1)
 }
 
-/// Does `root` consist solely of independently bounded triple constraints: a single
-/// triple constraint, or a `{1,1}` `EachOf` tree whose leaves cover every constraint in
-/// `shape.tcs` once? Nested or repeating `OneOf` and repeating/optional `EachOf` are
-/// excluded so they remain on the exact backtracking path.
-fn is_flat_each_of(shape: &ShapeIr, root: TeId) -> bool {
-    let ntc = shape.tcs.len();
-    let mut seen = SmallVec::<[bool; 32]>::from_elem(false, ntc);
-    let mut visited = 0usize;
-    let mut stack = SmallVec::<[TeId; 16]>::new();
-    stack.push(root);
-    while let Some(te) = stack.pop() {
-        match &shape.te[te.index()] {
-            Te::Tc(tc) => {
-                let idx = tc.index();
-                if idx >= ntc || seen[idx] {
-                    return false;
-                }
-                seen[idx] = true;
-                visited += 1;
-            }
-            Te::EachOf {
-                kids,
-                min: 1,
-                max: Some(1),
-                ..
-            } => stack.extend_from_slice(kids),
-            _ => return false,
-        }
-    }
-    visited == ntc
+/// Does `shape`'s compiled root consist solely of independently bounded triple
+/// constraints? Precomputed at compile time on [`ShapeIr::flat_each_of`] so matching
+/// allocates no eligibility buffers.
+#[inline]
+fn is_flat_each_of(shape: &ShapeIr) -> bool {
+    shape.flat_each_of
 }
 
 /// The value of an arc for a constraint: `True` without a value expression.
@@ -748,7 +737,7 @@ fn general<A: Acts>(
     // Nested/repeating `OneOf` and repeating/optional `EachOf` remain on `Search` below.
     // When semantic actions must still enumerate assignments (`advisory == true`), flow
     // only prunes infeasible shapes and does not charge an extra partition.
-    if match_opts.use_flow && is_flat_each_of(shape, root) {
+    if match_opts.use_flow && is_flat_each_of(shape) {
         let advisory = arc_acts && !unknown;
         let feasible = flat_each_of_feasible(shape, &fixed, classes, budget, match_opts, advisory)?;
         if !feasible {
@@ -927,6 +916,7 @@ impl FlowNet {
                     }
                     let mut first_sat = usize::MAX;
                     for (i, &e) in self.dfs_edge.iter().enumerate() {
+                        poll_controls(&mut work, check)?;
                         self.edges[e as usize].cap -= pushed;
                         self.edges[(e ^ 1) as usize].cap += pushed;
                         if self.edges[e as usize].cap == 0 && first_sat == usize::MAX {
@@ -1003,8 +993,11 @@ fn flat_each_of_feasible(
     let mut work = 0usize;
     let mut check = || match_opts.check();
     let mut total_arcs = 0u64;
+    let mut has_drop = false;
     for c in classes {
+        poll_controls(&mut work, &mut check)?;
         total_arcs = total_arcs.saturating_add(c.arcs.len() as u64);
+        has_drop |= c.opts.last() == Some(&drop);
     }
     if classes.is_empty() {
         for (t, tc) in shape.tcs.iter().enumerate() {
@@ -1018,7 +1011,6 @@ fn flat_each_of_feasible(
         return Ok(true);
     }
 
-    let has_drop = classes.iter().any(|c| c.opts.last() == Some(&drop));
     let mut total_rem_lo = 0u64;
     let mut total_rem_hi = 0u64;
     let mut n_fwd = classes.len();
@@ -1075,7 +1067,7 @@ fn flat_each_of_feasible(
     }
 
     if !advisory {
-        budget.charge(1)?;
+        budget.check_charge(1)?;
     }
     check()?;
     let n_nodes = 3usize
@@ -1084,10 +1076,16 @@ fn flat_each_of_feasible(
         .ok_or_else(mem_overflow)?;
     let n_edges = n_fwd.checked_mul(2).ok_or_else(mem_overflow)?;
     let mut net = FlowNet::new(n_nodes, n_edges, match_opts.memory)?;
+    // Charge the partition only after FlowNet memory admission succeeds so a memory
+    // refusal (e.g. before a cache-eviction retry) never consumes partition budget.
+    if !advisory {
+        budget.charge(1)?;
+    }
     let class_base = 3u32;
     let tc_base = 3u32 + classes.len() as u32;
 
     for (ci, c) in classes.iter().enumerate() {
+        poll_controls(&mut work, &mut check)?;
         let count = c.arcs.len() as u64;
         let cn = class_base + ci as u32;
         net.add_edge(FLOW_SRC, cn, count);
