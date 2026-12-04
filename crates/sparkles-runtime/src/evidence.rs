@@ -69,14 +69,7 @@ pub use claims::{propose_ingested, record_json};
 /// The response body: the canonical settings, their digest, the registry revision and
 /// the role graphs that are protected or detached.
 fn body(status: SettingsStatus) -> ApiResult<Json<J>> {
-    let settings = status.settings.canonical(&Control::none())?;
-    Ok(Json(json!({
-        "settings": settings.value(),
-        "digest": status.digest,
-        "revision": status.revision,
-        "managed": status.managed,
-        "detached": status.detached,
-    })))
+    Ok(Json(sparkles::evidence::wire::settings_body(status)?))
 }
 
 /// `GET /$/evidence/{ds}/settings`: the recorded settings, or the disabled defaults.
@@ -316,15 +309,7 @@ async fn reauthenticate(
                 "alreadyAuthenticated": r.already_authenticated,
             })).collect::<Vec<_>>(),
         });
-        if let Some(preview) = &outcome.preview {
-            let commit = preview.receipt_commit();
-            out["dryRun"] = json!({
-                "wouldCommit": matches!(preview.outcome(), sparkles::preview::Outcome::Commit),
-                "inserted": commit.inserted,
-                "deleted": commit.deleted,
-                "error": preview.error(),
-            });
-        }
+        sparkles::evidence::wire::preview_json(&mut out, outcome.preview.as_deref());
         fence.check_uncommitted(outcome.committed)?;
         Ok(out)
     })
@@ -369,26 +354,9 @@ fn branch_names(
     Ok(names)
 }
 
-fn hold_json(
-    h: &sparkles::evidence::SourceHold,
-    names: &std::collections::HashMap<uuid::Uuid, String>,
-    for_dataset: Option<uuid::Uuid>,
-) -> J {
-    let mut out = json!({
-        "id": h.id,
-        "owner": h.owner.as_str(),
-        "created": sparkles::commit::rfc3339_ms(h.created_ms),
-        "commits": h.commits.iter().map(|c| json!({
-            "branch": names.get(&c.branch_id),
-            "branchId": c.branch_id,
-            "commit": c.seq,
-        })).collect::<Vec<_>>(),
-    });
-    if let Some(ds) = for_dataset {
-        out["forDatasetId"] = json!(ds);
-    }
-    out
-}
+use sparkles::evidence::wire::{
+    FieldError, FieldErrorKind, HeldCommitJson, ResolveReferenceJson, StoredFactJson,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -436,7 +404,11 @@ async fn list_holds(
                 next = page.last().map(|p: &J| p["id"].clone());
                 break;
             }
-            page.push(hold_json(&h.hold, &names, h.for_dataset));
+            page.push(sparkles::evidence::wire::hold_json(
+                &h.hold,
+                &names,
+                h.for_dataset,
+            ));
         }
         Ok(Json(json!({
             "holds": page,
@@ -458,17 +430,9 @@ fn branch_id(store: &sparkles::store::Store, name: &str) -> ApiResult<uuid::Uuid
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct HeldCommit {
-    branch: Option<String>,
-    branch_id: Option<uuid::Uuid>,
-    commit: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Acquire {
     id: Option<uuid::Uuid>,
-    commits: Vec<HeldCommit>,
+    commits: Vec<HeldCommitJson>,
 }
 
 /// `POST /$/evidence/{ds}/holds` with `{"id"?, "commits": [{"branch" | "branchId",
@@ -534,7 +498,15 @@ async fn acquire_hold(
         } else {
             StatusCode::OK
         };
-        Ok((status, Json(hold_json(&acquired.hold, &names, None))).into_response())
+        Ok((
+            status,
+            Json(sparkles::evidence::wire::hold_json(
+                &acquired.hold,
+                &names,
+                None,
+            )),
+        )
+            .into_response())
     })
     .await
 }
@@ -566,146 +538,51 @@ async fn release_hold(
 
 // ------------------------------------------------------------- resolution ------
 
-use sparkles::evidence::resolve::{
-    BlankAnchor, GraphIdentity, RecordKind, RecordRequest, Reference, Resolution, StoredFactRef,
-    Verified,
-};
+use sparkles::evidence::resolve::{RecordKind, Reference, Resolution, StoredFactRef};
 
 /// The most bytes a resolution request body holds (spec C25 §8).
 const MAX_RESOLVE_BYTES: usize = 16 << 20;
-/// The most bytes of a reference key.
-const MAX_KEY_BYTES: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ResolveRequest {
-    references: Vec<ReferenceJson>,
+    references: Vec<ResolveReferenceJson>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ReferenceJson {
-    key: String,
-    stored_fact: Option<StoredFactJson>,
-    record: Option<RecordJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StoredFactJson {
-    dataset_id: uuid::Uuid,
-    branch_id: uuid::Uuid,
-    commit: u64,
-    /// the named graph's IRI; absent or `null` for the default graph
-    graph: Option<String>,
-    /// one N-Triples 1.2 triple without its final `.`
-    triple: String,
-    reifier: Option<String>,
-    import_map: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RecordJson {
-    iri: String,
-    #[serde(default)]
-    kinds: Vec<String>,
-    content_digest: Option<String>,
-}
-
-fn bad(field: String, why: impl std::fmt::Display) -> crate::http::ApiError {
+fn field_err(e: FieldError) -> crate::http::ApiError {
+    let code = match e.kind {
+        FieldErrorKind::Reference => "invalid-reference",
+        FieldErrorKind::Proposal => "invalid-proposal",
+    };
     crate::http::err_code(
         StatusCode::BAD_REQUEST,
-        "invalid-reference",
-        format!("{field}: {why}"),
+        code,
+        format!("{}: {}", e.field, e.message),
     )
 }
 
-fn named(field: &str, value: &str) -> ApiResult<oxrdf::NamedNode> {
-    oxrdf::NamedNode::new(value).map_err(|e| bad(field.to_string(), e))
+fn bad(field: String, why: impl std::fmt::Display) -> crate::http::ApiError {
+    field_err(FieldError::reference(field, why))
 }
 
-/// The record kind named `name` (`SourceRevision`, `Claim`, …).
-fn record_kind(name: &str) -> Option<RecordKind> {
-    use RecordKind::*;
-    [
-        SourceRevision,
-        Rendition,
-        Passage,
-        EvidenceRef,
-        Claim,
-        EvidenceLink,
-        Assessment,
-        Note,
-        Decision,
-        Task,
-        ReviewDecision,
-        IdentityProposal,
-        AcceptanceSupport,
-        Withdrawal,
-        Projection,
-    ]
-    .into_iter()
-    .find(|k| {
-        sparkles::evidence::resolve::kind_iri(*k).strip_prefix("urn:x-sparkles:evidence:")
-            == Some(name)
-    })
+fn named(field: &str, value: &str) -> ApiResult<oxrdf::NamedNode> {
+    sparkles::evidence::wire::named(field, value).map_err(field_err)
 }
 
 pub fn kind_name(kind: RecordKind) -> &'static str {
-    let iri = sparkles::evidence::resolve::kind_iri(kind);
-    iri.strip_prefix("urn:x-sparkles:evidence:").unwrap_or(iri)
+    sparkles::evidence::wire::kind_name(kind)
 }
 
 /// One N-Triples 1.2 triple, `<s> <p> <o>`, without its final dot.
 fn parse_triple(field: &str, text: &str) -> ApiResult<oxrdf::Triple> {
-    let line = format!("{text} .\n");
-    let mut quads =
-        oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::NTriples).for_slice(line.as_bytes());
-    let quad = match quads.next() {
-        Some(Ok(q)) => q,
-        Some(Err(e)) => return Err(bad(field.to_string(), e)),
-        None => return Err(bad(field.to_string(), "expected one triple")),
-    };
-    if quads.next().is_some() {
-        return Err(bad(field.to_string(), "expected one triple"));
-    }
-    Ok(oxrdf::Triple::new(
-        quad.subject,
-        quad.predicate,
-        quad.object,
-    ))
+    sparkles::evidence::wire::parse_triple(field, text).map_err(field_err)
 }
 
 /// A stored-fact reference of a request body, whose fields are named under `at`.
 fn stored_fact_ref(at: &str, f: StoredFactJson) -> ApiResult<StoredFactRef> {
-    let graph = match &f.graph {
-        None => GraphIdentity::Default,
-        Some(g) => GraphIdentity::Named(named(&format!("{at}.graph"), g)?),
-    };
-    let anchor = match (&f.reifier, &f.import_map) {
-        (Some(_), Some(_)) => {
-            return Err(bad(
-                at.to_string(),
-                "name a reifier or an import mapping, not both",
-            ));
-        }
-        (Some(r), None) => Some(BlankAnchor::Reifier(named(&format!("{at}.reifier"), r)?)),
-        (None, Some(m)) => Some(BlankAnchor::ImportMap(named(
-            &format!("{at}.importMap"),
-            m,
-        )?)),
-        (None, None) => None,
-    };
-    Ok(StoredFactRef {
-        dataset: f.dataset_id,
-        branch: f.branch_id,
-        commit: f.commit,
-        graph,
-        expected: parse_triple(&format!("{at}.triple"), &f.triple)?,
-        anchor,
-    })
+    sparkles::evidence::wire::stored_fact_ref(at, f).map_err(field_err)
 }
+
 fn parse_references(request: ResolveRequest) -> ApiResult<Vec<(String, Reference)>> {
     use sparkles::evidence::resolve::MAX_REFERENCES;
     if request.references.len() > MAX_REFERENCES {
@@ -718,46 +595,19 @@ fn parse_references(request: ResolveRequest) -> ApiResult<Vec<(String, Reference
     let mut out = Vec::with_capacity(request.references.len());
     for (i, r) in request.references.into_iter().enumerate() {
         let at = format!("references[{i}]");
-        if r.key.is_empty() || r.key.len() > MAX_KEY_BYTES {
-            return Err(bad(
-                format!("{at}.key"),
-                format!("a key has 1 to {MAX_KEY_BYTES} bytes"),
-            ));
-        }
-        if !keys.insert(r.key.clone()) {
+        let key =
+            sparkles::evidence::wire::key_of(format!("{at}.key"), &r.key).map_err(field_err)?;
+        if !keys.insert(key.clone()) {
             return Err(bad(format!("{at}.key"), "keys are unique"));
         }
         let reference = match (r.stored_fact, r.record) {
             (Some(f), None) => {
                 Reference::StoredFact(stored_fact_ref(&format!("{at}.storedFact"), f)?)
             }
-            (None, Some(rec)) => {
-                let at = format!("{at}.record");
-                let mut kinds = Vec::new();
-                for (j, k) in rec.kinds.iter().enumerate() {
-                    let kind = record_kind(k).ok_or_else(|| {
-                        bad(
-                            format!("{at}.kinds[{j}]"),
-                            format!("unknown record kind {k}"),
-                        )
-                    })?;
-                    if !kinds.contains(&kind) {
-                        kinds.push(kind);
-                    }
-                }
-                let content_digest = match &rec.content_digest {
-                    None => None,
-                    Some(d) => Some(
-                        d.parse()
-                            .map_err(|e| bad(format!("{at}.contentDigest"), e))?,
-                    ),
-                };
-                Reference::Record(RecordRequest {
-                    iri: named(&format!("{at}.iri"), &rec.iri)?,
-                    kinds,
-                    content_digest,
-                })
-            }
+            (None, Some(rec)) => Reference::Record(
+                sparkles::evidence::wire::parse_record_request(&format!("{at}.record"), &rec)
+                    .map_err(field_err)?,
+            ),
             _ => {
                 return Err(bad(
                     at,
@@ -765,54 +615,9 @@ fn parse_references(request: ResolveRequest) -> ApiResult<Vec<(String, Reference
                 ));
             }
         };
-        out.push((r.key, reference));
+        out.push((key, reference));
     }
     Ok(out)
-}
-
-fn graph_json(graph: &GraphIdentity) -> J {
-    match graph {
-        GraphIdentity::Default => J::Null,
-        GraphIdentity::Named(n) => J::String(n.as_str().to_string()),
-    }
-}
-
-fn verified_json(key: &str, v: &Verified) -> J {
-    match v {
-        Verified::Fact(f) => json!({
-            "key": key,
-            "storedFact": {
-                "datasetId": f.dataset,
-                "branchId": f.branch,
-                "commit": f.commit,
-                "servedBy": f.served_by,
-                "graph": graph_json(&f.graph),
-                "reifier": f.reifier.as_ref().map(|r| r.as_str()),
-            },
-        }),
-        Verified::Record(r) => json!({
-            "key": key,
-            "record": {
-                "iri": r.iri.as_str(),
-                "kind": kind_name(r.kind),
-                "graph": r.graph.as_str(),
-                "receipt": {
-                    "iri": r.receipt.iri.as_str(),
-                    "datasetId": r.receipt.dataset,
-                    "branchId": r.receipt.branch,
-                    "commit": r.receipt.commit,
-                },
-                "contentDigest": r.content_digest.map(|d| d.to_string()),
-                "recordDigest": r.record_digest.map(|d| d.to_string()),
-                "span": r.span.as_ref().map(|s| json!({
-                    "rendition": s.rendition.as_str(),
-                    "start": s.start,
-                    "end": s.end,
-                    "textDigest": s.text_digest.to_string(),
-                })),
-            },
-        }),
-    }
 }
 
 /// `POST /{ds}/claims/resolve` with `{"references": [{"key", "storedFact" | "record"}]}`:
@@ -888,7 +693,7 @@ fn resolve_now(
             &one,
             &mut access,
         ) {
-            Ok(mut v) => resolved.push(verified_json(key, &v.remove(0))),
+            Ok(mut v) => resolved.push(sparkles::evidence::wire::verified_json(key, &v.remove(0))),
             Err(sparkles::Error::Managed(m)) if sparkles::evidence::resolve::is_outcome(m.code) => {
                 let status =
                     StatusCode::from_u16(m.status()).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);

@@ -489,21 +489,15 @@ pub fn cli(a: VectorArgs, opts: StoreOptions) -> Result<()> {
 #[cfg(not(feature = "auth"))]
 fn run_remote(t: &Target, _: Action) -> Result<()> {
     let _ = (&t.server, &t.dataset, t.insecure_http);
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
+    crate::cli::common::remote_unavailable()
 }
 
 /// `sparkles vector … --server URL --dataset DS`
 #[cfg(feature = "auth")]
 fn run_remote(t: &Target, action: Action) -> Result<()> {
+    use crate::cli::common::{open_remote_dataset, percent_encode as enc, send_remote_request};
     use reqwest::Method;
-    let ds = t
-        .dataset
-        .as_deref()
-        .context("--dataset NAME is required with --server")?;
-    let r = crate::remote::Remote::open(t.server.as_deref(), t.insecure_http)?;
-    let enc = |s: &str| {
-        percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
-    };
+    let (r, ds) = open_remote_dataset(t.server.as_deref(), t.dataset.as_deref(), t.insecure_http)?;
     let base = format!("/$/vector/{}", enc(ds));
     // follow a build until it is over
     let wait = |name: &str| -> Result<J> {
@@ -528,12 +522,13 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
     };
     match action {
         Action::Create { name, config } => {
-            let resp = r.check(
-                r.req(Method::PUT, &format!("{base}/{}", enc(&name)))
-                    .header("content-type", "application/json")
-                    .body(serde_json::to_vec(&config)?)
-                    .send(),
+            let body = serde_json::to_value(&config)?;
+            let resp = send_remote_request(
+                &r,
+                Method::PUT,
+                &format!("{base}/{}", enc(&name)),
                 Some(ds),
+                Some(&body),
             )?;
             let what = if resp.status().as_u16() == reqwest::StatusCode::CREATED.as_u16() {
                 "created"
@@ -543,18 +538,22 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
             report(&name, what, &wait(&name)?)?;
         }
         Action::Drop { name } => {
-            r.check(
-                r.req(Method::DELETE, &format!("{base}/{}", enc(&name)))
-                    .send(),
+            send_remote_request(
+                &r,
+                Method::DELETE,
+                &format!("{base}/{}", enc(&name)),
                 Some(ds),
+                None,
             )?;
             eprintln!("vector index {name} dropped");
         }
         Action::Rebuild { name } => {
-            r.check(
-                r.req(Method::POST, &format!("{base}/{}/rebuild", enc(&name)))
-                    .send(),
+            send_remote_request(
+                &r,
+                Method::POST,
+                &format!("{base}/{}/rebuild", enc(&name)),
                 Some(ds),
+                None,
             )?;
             report(&name, "rebuilt", &wait(&name)?)?;
         }

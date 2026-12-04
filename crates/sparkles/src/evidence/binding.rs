@@ -5,25 +5,28 @@
 //! evidence operations so all three bindings validate and format records identically.
 
 use super::resolve::{
-    BlankAnchor, GraphIdentity, MAX_REFERENCES, RecordKind, RecordRequest, Reference, Resolution,
-    StoredFactRef, Verified,
+    BlankAnchor, GraphIdentity, MAX_REFERENCES, RecordRequest, Reference, Resolution, StoredFactRef,
+};
+use super::wire::{
+    self, AssessmentJson, BoundaryJson, ClaimJson, ConfidenceJson, ContentJson, DecisionJson,
+    EvidenceRefJson, FlexibleU64, HeldCommitJson, IdentityJson, LinkJson, MAX_KEY_BYTES,
+    MethodJson, PassageJson, RefJson, RenditionJson, ResolveReferenceJson, RevisionJson,
+    StoredFactJson, ValidityJson, WithdrawalJson, XSD, de_opt_u64, de_u32, de_u64,
 };
 use super::{
-    AssessmentInput, BoundaryInput, Changed, ClaimInput, ClaimKind, Confidence, ConfidenceFacets,
-    DecisionInput, Disposition, EvidenceInput, EvidenceLinkInput, EvidenceRefInput,
-    EvidenceRefTarget, EvidenceRelation, FoldChoice, IdentityInput, IdentityRelation,
-    MAX_ASSESSMENT_INPUTS, MAX_BATCH_CLAIMS, MAX_CHANGED, MAX_CLAIMS, MAX_COMMITS, MAX_DECISIONS,
-    MAX_IDENTITIES, MAX_IDENTITY_ENTITIES, MAX_LINKS, MAX_RESOLVE, MethodRef, NormalizationInput,
-    NormalizationStatus, PassageInput, Polarity, ProposeOptions, ProposedRecord, RecordKey,
-    RecordRef, RecordVersion, RenditionContent, RenditionInput, ReviewOptions, Scope,
-    SettingsStatus, Sha256Digest, SourceContent, SourceHold, SourceLineage, SourceMetadata,
-    SourceRevisionInput, SourceTimes, ValidityInput, WithdrawalInput,
+    AssessmentInput, BoundaryInput, ClaimInput, ClaimKind, Confidence, ConfidenceFacets,
+    EvidenceInput, EvidenceLinkInput, EvidenceRefInput, EvidenceRefTarget, IdentityInput,
+    IdentityRelation, MAX_ASSESSMENT_INPUTS, MAX_BATCH_CLAIMS, MAX_CHANGED, MAX_CLAIMS,
+    MAX_COMMITS, MAX_DECISIONS, MAX_IDENTITIES, MAX_IDENTITY_ENTITIES, MAX_LINKS, MAX_RESOLVE,
+    NormalizationInput, PassageInput, Polarity, ProposeOptions, RecordKey, RecordVersion,
+    RenditionContent, RenditionInput, ReviewOptions, Scope, Sha256Digest, SourceContent,
+    SourceLineage, SourceMetadata, SourceRevisionInput, SourceTimes, ValidityInput,
 };
 use crate::access::GraphAccess;
 use crate::task::Control;
 use crate::{Dataset, Error, Result};
 use oxrdf::{Literal, NamedNode, Term, Triple};
-use serde::{Deserialize, Deserializer, de};
+use serde::Deserialize;
 use serde_json::{Value as J, json};
 use sparkles_core::error::{Budget, BudgetKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -46,9 +49,6 @@ pub const MAX_REVIEW_BYTES: usize = 4 << 20;
 
 /// The most holds returned in one page.
 const MAX_PAGE: usize = 1000;
-/// The most bytes of a request key.
-const MAX_KEY_BYTES: usize = 256;
-const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
 fn budget_exceeded(limit: usize, requested: usize) -> Error {
     Error::BudgetExceeded(Budget {
@@ -89,76 +89,19 @@ fn bad(field: impl std::fmt::Display, why: impl std::fmt::Display) -> Error {
 }
 
 fn named(field: &str, value: &str) -> Result<NamedNode> {
-    NamedNode::new(value).map_err(|e| bad(field, e))
+    Ok(wire::named(field, value)?)
 }
 
 fn key_of(field: &str, key: &str) -> Result<String> {
-    if key.is_empty() || key.len() > MAX_KEY_BYTES {
-        return Err(bad(field, format!("a key has 1 to {MAX_KEY_BYTES} bytes")));
-    }
-    Ok(key.to_string())
+    Ok(wire::key_of(field, key)?)
 }
 
 fn record_key(field: &str, value: &str) -> Result<RecordKey> {
-    if value.len() > MAX_KEY_BYTES {
-        return Err(bad(field, format!("a key has 1 to {MAX_KEY_BYTES} bytes")));
-    }
-    RecordKey::new(value).map_err(|e| bad(field, e))
+    Ok(wire::record_key(field, value)?)
 }
 
 fn digest(field: &str, value: &str) -> Result<Sha256Digest> {
-    value.parse().map_err(|e| bad(field, e))
-}
-
-/// Accept a JSON unsigned integer or a decimal string (for Node.js BigInt serialization).
-fn de_u64<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<u64, D::Error> {
-    struct Visitor;
-    impl de::Visitor<'_> for Visitor {
-        type Value = u64;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an unsigned integer")
-        }
-        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<u64, E> {
-            Ok(v)
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<u64, E> {
-            v.parse::<u64>()
-                .map_err(|_| E::custom("expected an unsigned integer"))
-        }
-    }
-    deserializer.deserialize_any(Visitor)
-}
-
-fn de_opt_u64<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<u64>, D::Error> {
-    struct Visitor;
-    impl de::Visitor<'_> for Visitor {
-        type Value = Option<u64>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an optional unsigned integer")
-        }
-        fn visit_none<E: de::Error>(self) -> std::result::Result<Option<u64>, E> {
-            Ok(None)
-        }
-        fn visit_unit<E: de::Error>(self) -> std::result::Result<Option<u64>, E> {
-            Ok(None)
-        }
-        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Option<u64>, E> {
-            Ok(Some(v))
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Option<u64>, E> {
-            v.parse::<u64>()
-                .map(Some)
-                .map_err(|_| E::custom("expected an unsigned integer"))
-        }
-    }
-    deserializer.deserialize_any(Visitor)
-}
-
-fn de_u32<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<u32, D::Error> {
-    let v = de_u64(deserializer)?;
-    u32::try_from(v).map_err(|_| de::Error::custom("integer out of u32 range"))
+    Ok(wire::digest(field, value)?)
 }
 
 /// Resolve the logical dataset (`main` or a named branch) for an evidence operation.
@@ -194,21 +137,10 @@ fn all_read(_ds: &Dataset, _branch: &str) -> Option<Arc<GraphAccess>> {
 
 // ------------------------------------------------------------------ settings ----
 
-fn settings_body(status: SettingsStatus) -> Result<J> {
-    let settings = status.settings.canonical(&Control::none())?;
-    Ok(json!({
-        "settings": settings.value(),
-        "digest": status.digest,
-        "revision": status.revision,
-        "managed": status.managed,
-        "detached": status.detached,
-    }))
-}
-
 /// Read the dataset's evidence settings and current graph protection state.
 pub fn settings(dataset: &Dataset) -> Result<J> {
     require_main(dataset)?;
-    settings_body(super::settings(dataset)?)
+    wire::settings_body(super::settings(dataset)?)
 }
 
 /// Parse and record complete evidence settings, protecting the graphs of their roles.
@@ -217,13 +149,13 @@ pub fn configure(dataset: &Dataset, bytes: &[u8], control: &Control) -> Result<J
     require_main(dataset)?;
     check_raw_bytes(bytes, MAX_SETTINGS_BYTES)?;
     let parsed = super::parse_settings(bytes, control)?;
-    settings_body(super::configure(dataset, &parsed, control)?)
+    wire::settings_body(super::configure(dataset, &parsed, control)?)
 }
 
 /// Stop protecting one evidence role graph so ordinary writes can change it.
 pub fn detach(dataset: &Dataset, graph: &str) -> Result<J> {
     require_main(dataset)?;
-    settings_body(super::detach(dataset, graph)?)
+    wire::settings_body(super::detach(dataset, graph)?)
 }
 
 // --------------------------------------------------------------------- holds ----
@@ -237,19 +169,6 @@ fn branch_id(store: &crate::store::Store, name: &str) -> Result<Uuid> {
         return Ok(store.owner_dataset_id());
     }
     store.branch_id_of(name)
-}
-
-fn hold_json(h: &SourceHold, names: &HashMap<Uuid, String>) -> J {
-    json!({
-        "id": h.id,
-        "owner": h.owner.as_str(),
-        "created": crate::commit::rfc3339_ms(h.created_ms),
-        "commits": h.commits.iter().map(|c| json!({
-            "branch": names.get(&c.branch_id),
-            "branchId": c.branch_id,
-            "commit": c.seq,
-        })).collect::<Vec<_>>(),
-    })
 }
 
 /// List durable evidence holds, optionally filtered by branch and paginated by id.
@@ -287,7 +206,7 @@ pub fn holds(
             next = page.last().map(|p: &J| p["id"].clone());
             break;
         }
-        page.push(hold_json(h, &names));
+        page.push(wire::hold_json(h, &names, None));
     }
     Ok(json!({
         "holds": page,
@@ -299,18 +218,9 @@ pub fn holds(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct HeldCommitJson {
-    branch: Option<String>,
-    branch_id: Option<Uuid>,
-    #[serde(deserialize_with = "de_u64")]
-    commit: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AcquireHoldJson {
     id: Option<Uuid>,
-    commits: Vec<HeldCommitJson>,
+    commits: Vec<HeldCommitJson<FlexibleU64>>,
 }
 
 fn acquire_hold_req(dataset: &Dataset, req: AcquireHoldJson) -> Result<J> {
@@ -337,7 +247,7 @@ fn acquire_hold_req(dataset: &Dataset, req: AcquireHoldJson) -> Result<J> {
         };
         commits.push(super::CommitRef {
             branch_id: bid,
-            seq: c.commit,
+            seq: c.commit.0,
         });
     }
     let id = req.id.unwrap_or_else(Uuid::new_v4);
@@ -345,7 +255,7 @@ fn acquire_hold_req(dataset: &Dataset, req: AcquireHoldJson) -> Result<J> {
     let names = branch_names(store);
     Ok(json!({
         "created": acquired.created,
-        "hold": hold_json(&acquired.hold, &names),
+        "hold": wire::hold_json(&acquired.hold, &names, None),
     }))
 }
 
@@ -373,93 +283,24 @@ pub fn release_hold(dataset: &Dataset, id: &str) -> Result<bool> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ResolveRequestJson {
     branch: Option<String>,
-    references: Vec<ResolveReferenceJson>,
+    references: Vec<ResolveReferenceJson<FlexibleU64>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ResolveReferenceJson {
-    key: String,
-    stored_fact: Option<StoredFactJson>,
-    record: Option<RecordJson>,
+fn parse_triple(field: &str, text: &str) -> Result<Triple> {
+    Ok(wire::parse_triple(field, text)?)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StoredFactJson {
-    dataset_id: Uuid,
-    branch_id: Uuid,
-    #[serde(deserialize_with = "de_u64")]
-    commit: u64,
-    graph: Option<String>,
-    triple: String,
-    reifier: Option<String>,
-    import_map: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RecordJson {
-    iri: String,
-    #[serde(default)]
-    kinds: Vec<String>,
-    content_digest: Option<String>,
-}
-
-fn record_kind(name: &str) -> Option<RecordKind> {
-    use RecordKind::*;
-    [
-        SourceRevision,
-        Rendition,
-        Passage,
-        EvidenceRef,
-        Claim,
-        EvidenceLink,
-        Assessment,
-        Note,
-        Decision,
-        Task,
-        ReviewDecision,
-        IdentityProposal,
-        AcceptanceSupport,
-        Withdrawal,
-        Projection,
-    ]
-    .into_iter()
-    .find(|k| super::resolve::kind_iri(*k).strip_prefix("urn:x-sparkles:evidence:") == Some(name))
-}
-
-fn kind_name(kind: RecordKind) -> &'static str {
-    let iri = super::resolve::kind_iri(kind);
-    iri.strip_prefix("urn:x-sparkles:evidence:").unwrap_or(iri)
-}
-
-fn parse_triple_with<F, D>(field: F, text: &str) -> Result<Triple>
+fn parse_term_with<F, D>(field: F, text: &str) -> Result<Term>
 where
     F: FnOnce() -> D,
     D: std::fmt::Display,
 {
-    let line = format!("{text} .\n");
-    let mut quads =
-        oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::NTriples).for_slice(line.as_bytes());
-    let quad = match quads.next() {
-        Some(Ok(q)) => q,
-        Some(Err(e)) => return Err(bad(field(), e)),
-        None => return Err(bad(field(), "expected one triple")),
-    };
-    if quads.next().is_some() {
-        return Err(bad(field(), "expected one triple"));
-    }
-    Ok(Triple::new(quad.subject, quad.predicate, quad.object))
-}
-
-fn parse_triple(field: &str, text: &str) -> Result<Triple> {
-    parse_triple_with(|| field, text)
+    Ok(wire::parse_term_with(field, text)?)
 }
 
 fn stored_fact_ref_with(
     at: &str,
-    f: StoredFactJson,
+    f: StoredFactJson<FlexibleU64>,
     mut decoded_bytes: Option<&mut usize>,
     control: &Control,
 ) -> Result<StoredFactRef> {
@@ -501,56 +342,11 @@ fn stored_fact_ref_with(
     Ok(StoredFactRef {
         dataset: f.dataset_id,
         branch: f.branch_id,
-        commit: f.commit,
+        commit: f.commit.0,
         graph,
         expected,
         anchor,
     })
-}
-
-fn graph_json(graph: &GraphIdentity) -> J {
-    match graph {
-        GraphIdentity::Default => J::Null,
-        GraphIdentity::Named(n) => J::String(n.as_str().to_string()),
-    }
-}
-
-fn verified_json(key: &str, v: &Verified) -> J {
-    match v {
-        Verified::Fact(f) => json!({
-            "key": key,
-            "storedFact": {
-                "datasetId": f.dataset,
-                "branchId": f.branch,
-                "commit": f.commit,
-                "servedBy": f.served_by,
-                "graph": graph_json(&f.graph),
-                "reifier": f.reifier.as_ref().map(|r| r.as_str()),
-            },
-        }),
-        Verified::Record(r) => json!({
-            "key": key,
-            "record": {
-                "iri": r.iri.as_str(),
-                "kind": kind_name(r.kind),
-                "graph": r.graph.as_str(),
-                "receipt": {
-                    "iri": r.receipt.iri.as_str(),
-                    "datasetId": r.receipt.dataset,
-                    "branchId": r.receipt.branch,
-                    "commit": r.receipt.commit,
-                },
-                "contentDigest": r.content_digest.map(|d| d.to_string()),
-                "recordDigest": r.record_digest.map(|d| d.to_string()),
-                "span": r.span.as_ref().map(|s| json!({
-                    "rendition": s.rendition.as_str(),
-                    "start": s.start,
-                    "end": s.end,
-                    "textDigest": s.text_digest.to_string(),
-                })),
-            },
-        }),
-    }
 }
 
 fn resolve_req(
@@ -587,7 +383,7 @@ fn resolve_req(
                 let mut kinds = Vec::new();
                 for (j, k) in rec.kinds.iter().enumerate() {
                     control.check()?;
-                    let kind = record_kind(k).ok_or_else(|| {
+                    let kind = wire::record_kind(k).ok_or_else(|| {
                         bad(
                             format!("{at}.kinds[{j}]"),
                             format!("unknown record kind {k}"),
@@ -630,7 +426,7 @@ fn resolve_req(
     let resolved: Vec<J> = references
         .iter()
         .zip(verified.iter())
-        .map(|((k, _), v)| verified_json(k, v))
+        .map(|((k, _), v)| wire::verified_json(k, v))
         .collect();
     Ok(json!({ "resolved": resolved }))
 }
@@ -647,7 +443,7 @@ pub fn resolve_bytes(
     check_raw_bytes(bytes, MAX_RESOLVE_BYTES)?;
     let first = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
     let req = if first == Some(b'[') {
-        let references: Vec<ResolveReferenceJson> = serde_json::from_slice(bytes)
+        let references: Vec<ResolveReferenceJson<FlexibleU64>> = serde_json::from_slice(bytes)
             .map_err(|e| Error::invalid(format!("invalid resolution request: {e}")))?;
         ResolveRequestJson {
             branch: None,
@@ -682,9 +478,9 @@ struct ClaimsRequestJson {
     #[serde(default)]
     renditions: Vec<RenditionJson>,
     #[serde(default)]
-    passages: Vec<PassageJson>,
+    passages: Vec<PassageJson<FlexibleU64>>,
     #[serde(default)]
-    references: Vec<EvidenceRefJson>,
+    references: Vec<EvidenceRefJson<FlexibleU64>>,
     #[serde(default)]
     claims: Vec<ClaimJson>,
     #[serde(default)]
@@ -693,244 +489,6 @@ struct ClaimsRequestJson {
     assessments: Vec<AssessmentJson>,
     #[serde(default)]
     identities: Vec<IdentityJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct IdentityJson {
-    key: String,
-    occurrence_key: String,
-    entities: Vec<String>,
-    relation: String,
-    preferred_entity: Option<String>,
-    author: String,
-    method: Option<MethodJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RefJson {
-    key: Option<String>,
-    iri: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct MethodJson {
-    method: String,
-    version: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ContentJson {
-    text: Option<String>,
-    base64: Option<String>,
-    digest: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RevisionJson {
-    key: String,
-    source: String,
-    source_key: String,
-    upstream_version: Option<String>,
-    content: ContentJson,
-    expected_digest: Option<String>,
-    #[serde(default)]
-    locators: Vec<String>,
-    #[serde(default)]
-    reported_rights: Vec<String>,
-    published_at: Option<String>,
-    reported_available_at: Option<String>,
-    #[serde(default)]
-    upstream_revisions: Vec<RefJson>,
-    #[serde(default)]
-    families: Vec<String>,
-    was_revision_of: Option<RefJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RenditionJson {
-    key: String,
-    revision: RefJson,
-    occurrence_key: String,
-    conversion: MethodJson,
-    media_type: String,
-    language: Option<String>,
-    content: ContentJson,
-    expected_digest: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PassageJson {
-    key: String,
-    revision: RefJson,
-    rendition: RefJson,
-    occurrence_key: String,
-    #[serde(deserialize_with = "de_u64")]
-    start: u64,
-    #[serde(deserialize_with = "de_u64")]
-    end: u64,
-    text_digest: String,
-    quote: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct EvidenceRefJson {
-    key: String,
-    occurrence_key: String,
-    stored_fact: Option<StoredFactJson>,
-    passage: Option<PassageRefJson>,
-    structured: Option<StructuredJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PassageRefJson {
-    revision: RefJson,
-    rendition: RefJson,
-    passage: RefJson,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StructuredJson {
-    revision: RefJson,
-    pointer: String,
-    method: MethodJson,
-    value_digest: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ConfidenceJson {
-    scale: String,
-    value: String,
-    evaluator: String,
-    method: Option<MethodJson>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FacetsJson {
-    source: Option<ConfidenceJson>,
-    extraction: Option<ConfidenceJson>,
-    analyst: Option<ConfidenceJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ClaimJson {
-    key: String,
-    occurrence_key: String,
-    revision: RefJson,
-    proposition: String,
-    kind: String,
-    polarity: String,
-    author: String,
-    #[serde(default)]
-    scope: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    confidence: FacetsJson,
-    validity: Option<ValidityJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ValidityJson {
-    start: BoundaryJson,
-    end: BoundaryJson,
-    normalization: NormalizationJson,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BoundaryJson {
-    kind: String,
-    earliest: Option<String>,
-    latest: Option<String>,
-    precision: Option<String>,
-    source_value: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct NormalizationJson {
-    status: String,
-    method: String,
-    method_version: String,
-    calendar: String,
-    timezone_policy: Option<String>,
-    tzdb_version: Option<String>,
-    fold_choice: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct LinkJson {
-    key: String,
-    occurrence_key: String,
-    target: RefJson,
-    evidence: RefJson,
-    relation: String,
-    author: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AssessmentJson {
-    key: String,
-    occurrence_key: String,
-    target: RefJson,
-    conclusion: String,
-    method: MethodJson,
-    configuration_digest: String,
-    evaluated_at: String,
-    evaluator: String,
-    confidence: Option<ConfidenceJson>,
-    #[serde(default)]
-    scope: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    inputs: Vec<RefJson>,
-}
-
-fn reference(field: &str, r: &RefJson) -> Result<RecordRef> {
-    match (&r.key, &r.iri) {
-        (Some(k), None) => Ok(RecordRef::Local(record_key(&format!("{field}.key"), k)?)),
-        (None, Some(i)) => Ok(RecordRef::Existing(named(&format!("{field}.iri"), i)?)),
-        _ => Err(bad(
-            field,
-            "a record reference has exactly one of key and iri",
-        )),
-    }
-}
-
-fn method_ref(field: &str, m: &MethodJson) -> Result<MethodRef> {
-    Ok(MethodRef {
-        method: named(&format!("{field}.method"), &m.method)?,
-        version: record_key(&format!("{field}.version"), &m.version)?,
-    })
-}
-
-fn parse_term_with<F, D>(field: F, text: &str) -> Result<Term>
-where
-    F: FnOnce() -> D,
-    D: std::fmt::Display,
-{
-    Ok(parse_triple_with(
-        field,
-        &format!("<urn:x-sparkles:s> <urn:x-sparkles:p> {text}"),
-    )?
-    .object)
-}
-
-fn date_time(value: &str) -> Literal {
-    Literal::new_typed_literal(value, NamedNode::new_unchecked(format!("{XSD}dateTime")))
 }
 
 type Content = (Option<Vec<u8>>, Option<String>, Option<Sha256Digest>);
@@ -1420,7 +978,7 @@ fn parse_confidence(
         method: c
             .method
             .as_ref()
-            .map(|m| method_ref(&format!("{field}.method"), m))
+            .map(|m| wire::method_ref(&format!("{field}.method"), m))
             .transpose()?,
     })
 }
@@ -1436,43 +994,7 @@ fn parse_boundary(
     charge_opt_str(decoded_bytes, b.latest.as_deref())?;
     charge_opt_str(decoded_bytes, b.precision.as_deref())?;
     charge_opt_str(decoded_bytes, b.source_value.as_deref())?;
-    let finite = b.earliest.is_some() || b.latest.is_some() || b.precision.is_some();
-    Ok(match b.kind.as_str() {
-        "known" => {
-            let (Some(earliest), Some(latest), Some(precision), Some(source_value)) =
-                (&b.earliest, &b.latest, &b.precision, &b.source_value)
-            else {
-                return Err(bad(
-                    at,
-                    "a known boundary has earliest, latest, precision and sourceValue",
-                ));
-            };
-            BoundaryInput::Known {
-                earliest: date_time(earliest),
-                latest: date_time(latest),
-                precision: named(&format!("{at}.precision"), precision)?,
-                source_value: source_value.clone(),
-            }
-        }
-        "unknown" | "unbounded" if finite => {
-            return Err(bad(
-                at,
-                "an unknown or unbounded boundary has no earliest, latest or precision",
-            ));
-        }
-        "unknown" => BoundaryInput::Unknown {
-            source_value: b.source_value.clone(),
-        },
-        "unbounded" => BoundaryInput::Unbounded {
-            source_value: b.source_value.clone(),
-        },
-        _ => {
-            return Err(bad(
-                format!("{at}.kind"),
-                "kind is known, unknown or unbounded",
-            ));
-        }
-    })
+    Ok(wire::parse_boundary(at, b)?)
 }
 
 fn parse_validity(
@@ -1489,31 +1011,8 @@ fn parse_validity(
     charge_decoded(decoded_bytes, n.calendar.len())?;
     charge_opt_str(decoded_bytes, n.timezone_policy.as_deref())?;
     charge_opt_str(decoded_bytes, n.tzdb_version.as_deref())?;
-    let status = match n.status.as_str() {
-        "normalized" => NormalizationStatus::Normalized,
-        "unresolved" => NormalizationStatus::Unresolved,
-        "unsupportedCalendar" => NormalizationStatus::UnsupportedCalendar,
-        "unsupportedPrecision" => NormalizationStatus::UnsupportedPrecision,
-        "indeterminateOrder" => NormalizationStatus::IndeterminateOrder,
-        "nonexistentLocalTime" => NormalizationStatus::NonexistentLocalTime,
-        _ => {
-            return Err(bad(
-                format!("{at_n}.status"),
-                "status is normalized, unresolved, unsupportedCalendar, unsupportedPrecision, indeterminateOrder or nonexistentLocalTime",
-            ));
-        }
-    };
-    let fold_choice = match n.fold_choice.as_deref() {
-        None => None,
-        Some("earlier") => Some(FoldChoice::Earlier),
-        Some("later") => Some(FoldChoice::Later),
-        Some(_) => {
-            return Err(bad(
-                format!("{at_n}.foldChoice"),
-                "foldChoice is earlier or later",
-            ));
-        }
-    };
+    let status = wire::parse_normalization_status(&at_n, &n.status)?;
+    let fold_choice = wire::parse_fold_choice(&at_n, n.fold_choice.as_deref())?;
     Ok(ValidityInput {
         start: parse_boundary(&format!("{at}.start"), &v.start, decoded_bytes, control)?,
         end: parse_boundary(&format!("{at}.end"), &v.end, decoded_bytes, control)?,
@@ -1527,62 +1026,6 @@ fn parse_validity(
             fold_choice,
         },
     })
-}
-
-fn parse_claim_kind(field: &str, value: &str) -> Result<ClaimKind> {
-    Ok(match value {
-        "reported" => ClaimKind::Reported,
-        "observation" => ClaimKind::Observation,
-        "hypothesis" => ClaimKind::Hypothesis,
-        "preference" => ClaimKind::Preference,
-        _ => {
-            return Err(bad(
-                field,
-                "kind is reported, observation, hypothesis or preference",
-            ));
-        }
-    })
-}
-
-fn parse_polarity(field: &str, value: &str) -> Result<Polarity> {
-    Ok(match value {
-        "positive" => Polarity::Positive,
-        "negative" => Polarity::Negative,
-        "uncertain" => Polarity::Uncertain,
-        _ => return Err(bad(field, "polarity is positive, negative or uncertain")),
-    })
-}
-
-fn parse_relation(field: &str, value: &str) -> Result<EvidenceRelation> {
-    Ok(match value {
-        "supports" => EvidenceRelation::Supports,
-        "contradicts" => EvidenceRelation::Contradicts,
-        "mentions" => EvidenceRelation::Mentions,
-        _ => return Err(bad(field, "relation is supports, contradicts or mentions")),
-    })
-}
-
-fn record_json(r: &ProposedRecord) -> J {
-    json!({
-        "key": r.key,
-        "kind": kind_name(r.kind),
-        "iri": r.iri.as_str(),
-        "graph": r.graph.as_str(),
-        "recordDigest": r.digest.to_string(),
-        "existing": r.existing,
-    })
-}
-
-fn preview_json(out: &mut J, preview: Option<&crate::preview::Preview>) {
-    if let Some(preview) = preview {
-        let commit = preview.receipt_commit();
-        out["dryRun"] = json!({
-            "wouldCommit": matches!(preview.outcome(), crate::preview::Outcome::Commit),
-            "inserted": commit.inserted,
-            "deleted": commit.deleted,
-            "error": preview.error(),
-        });
-    }
 }
 
 fn propose_req(
@@ -1662,7 +1105,7 @@ fn propose_req(
         for (j, u) in v.upstream_revisions.iter().enumerate() {
             control.check()?;
             charge_ref(&mut decoded_bytes, u)?;
-            upstream.push(reference(&format!("{at}.upstreamRevisions[{j}]"), u)?);
+            upstream.push(wire::reference(&format!("{at}.upstreamRevisions[{j}]"), u)?);
         }
         let mut families = Vec::new();
         for (j, f) in v.families.iter().enumerate() {
@@ -1675,7 +1118,10 @@ fn propose_req(
             .as_ref()
             .map(|predecessor| {
                 charge_ref(&mut decoded_bytes, predecessor)?;
-                reference(&format!("{at}.wasRevisionOf"), predecessor)
+                Ok::<_, Error>(wire::reference(
+                    &format!("{at}.wasRevisionOf"),
+                    predecessor,
+                )?)
             })
             .transpose()?;
         input.revisions.push(SourceRevisionInput {
@@ -1694,8 +1140,8 @@ fn propose_req(
                 reported_rights: rights,
             },
             times: SourceTimes {
-                published_at: v.published_at.as_deref().map(date_time),
-                reported_available_at: v.reported_available_at.as_deref().map(date_time),
+                published_at: v.published_at.as_deref().map(wire::date_time),
+                reported_available_at: v.reported_available_at.as_deref().map(wire::date_time),
             },
             lineage: SourceLineage {
                 upstream_revisions: upstream,
@@ -1724,9 +1170,9 @@ fn propose_req(
         input.renditions.push(RenditionInput {
             version: RecordVersion::V1,
             key: record_key(&format!("{at}.key"), &v.key)?,
-            revision: reference(&format!("{at}.revision"), &v.revision)?,
+            revision: wire::reference(&format!("{at}.revision"), &v.revision)?,
             occurrence_key: record_key(&format!("{at}.occurrenceKey"), &v.occurrence_key)?,
-            conversion: method_ref(&format!("{at}.conversion"), &v.conversion)?,
+            conversion: wire::method_ref(&format!("{at}.conversion"), &v.conversion)?,
             media_type: v.media_type,
             language: v.language,
             content,
@@ -1750,11 +1196,11 @@ fn propose_req(
         input.passages.push(PassageInput {
             version: RecordVersion::V1,
             key: record_key(&format!("{at}.key"), &v.key)?,
-            revision: reference(&format!("{at}.revision"), &v.revision)?,
-            rendition: reference(&format!("{at}.rendition"), &v.rendition)?,
+            revision: wire::reference(&format!("{at}.revision"), &v.revision)?,
+            rendition: wire::reference(&format!("{at}.rendition"), &v.rendition)?,
             occurrence_key: record_key(&format!("{at}.occurrenceKey"), &v.occurrence_key)?,
-            start: v.start,
-            end: v.end,
+            start: v.start.0,
+            end: v.end.0,
             text_digest: digest(&format!("{at}.textDigest"), &v.text_digest)?,
             quote: v.quote,
         });
@@ -1776,9 +1222,9 @@ fn propose_req(
                 charge_ref(&mut decoded_bytes, &p.rendition)?;
                 charge_ref(&mut decoded_bytes, &p.passage)?;
                 EvidenceRefTarget::Passage {
-                    revision: reference(&format!("{at}.passage.revision"), &p.revision)?,
-                    rendition: reference(&format!("{at}.passage.rendition"), &p.rendition)?,
-                    passage: reference(&format!("{at}.passage.passage"), &p.passage)?,
+                    revision: wire::reference(&format!("{at}.passage.revision"), &p.revision)?,
+                    rendition: wire::reference(&format!("{at}.passage.rendition"), &p.rendition)?,
+                    passage: wire::reference(&format!("{at}.passage.passage"), &p.passage)?,
                 }
             }
             (None, None, Some(s)) => {
@@ -1786,9 +1232,9 @@ fn propose_req(
                 charge_decoded(&mut decoded_bytes, s.pointer.len())?;
                 charge_method(&mut decoded_bytes, &s.method)?;
                 EvidenceRefTarget::Structured {
-                    revision: reference(&format!("{at}.structured.revision"), &s.revision)?,
+                    revision: wire::reference(&format!("{at}.structured.revision"), &s.revision)?,
                     pointer: s.pointer,
-                    method: method_ref(&format!("{at}.structured.method"), &s.method)?,
+                    method: wire::method_ref(&format!("{at}.structured.method"), &s.method)?,
                     value_digest: digest(&format!("{at}.structured.valueDigest"), &s.value_digest)?,
                 }
             }
@@ -1868,10 +1314,10 @@ fn propose_req(
             version: RecordVersion::V1,
             key: record_key(&format!("{at}.key"), &v.key)?,
             occurrence_key: record_key(&format!("{at}.occurrenceKey"), &v.occurrence_key)?,
-            revision: reference(&format!("{at}.revision"), &v.revision)?,
+            revision: wire::reference(&format!("{at}.revision"), &v.revision)?,
             proposition,
-            kind: parse_claim_kind(&format!("{at}.kind"), &v.kind)?,
-            polarity: parse_polarity(&format!("{at}.polarity"), &v.polarity)?,
+            kind: wire::parse_claim_kind(&format!("{at}.kind"), &v.kind)?,
+            polarity: wire::parse_polarity(&format!("{at}.polarity"), &v.polarity)?,
             attributed_author: named(&format!("{at}.author"), &v.author)?,
             scope,
             confidence: ConfidenceFacets {
@@ -1894,9 +1340,9 @@ fn propose_req(
             version: RecordVersion::V1,
             key: record_key(&format!("{at}.key"), &v.key)?,
             occurrence_key: record_key(&format!("{at}.occurrenceKey"), &v.occurrence_key)?,
-            target: reference(&format!("{at}.target"), &v.target)?,
-            evidence: reference(&format!("{at}.evidence"), &v.evidence)?,
-            relation: parse_relation(&format!("{at}.relation"), &v.relation)?,
+            target: wire::reference(&format!("{at}.target"), &v.target)?,
+            evidence: wire::reference(&format!("{at}.evidence"), &v.evidence)?,
+            relation: wire::parse_relation(&format!("{at}.relation"), &v.relation)?,
             attributed_author: named(&format!("{at}.author"), &v.author)?,
         });
     }
@@ -1931,20 +1377,20 @@ fn propose_req(
         for (j, x) in v.inputs.iter().enumerate() {
             control.check()?;
             charge_ref(&mut decoded_bytes, x)?;
-            inputs.push(reference(&format!("{at}.inputs[{j}]"), x)?);
+            inputs.push(wire::reference(&format!("{at}.inputs[{j}]"), x)?);
         }
         input.assessments.push(AssessmentInput {
             version: RecordVersion::V1,
             key: record_key(&format!("{at}.key"), &v.key)?,
             occurrence_key: record_key(&format!("{at}.occurrenceKey"), &v.occurrence_key)?,
-            target: reference(&format!("{at}.target"), &v.target)?,
+            target: wire::reference(&format!("{at}.target"), &v.target)?,
             conclusion,
-            method: method_ref(&format!("{at}.method"), &v.method)?,
+            method: wire::method_ref(&format!("{at}.method"), &v.method)?,
             configuration_digest: digest(
                 &format!("{at}.configurationDigest"),
                 &v.configuration_digest,
             )?,
-            evaluated_at: date_time(&v.evaluated_at),
+            evaluated_at: wire::date_time(&v.evaluated_at),
             attributed_evaluator: named(&format!("{at}.evaluator"), &v.evaluator)?,
             confidence,
             scope,
@@ -1993,7 +1439,7 @@ fn propose_req(
             method: v
                 .method
                 .as_ref()
-                .map(|m| method_ref(&format!("{at}.method"), m))
+                .map(|m| wire::method_ref(&format!("{at}.method"), m))
                 .transpose()?,
         });
     }
@@ -2036,18 +1482,7 @@ fn propose_req(
     let logical = logical_dataset(main, effective_branch)?;
     let mut read = all_read;
     let proposed = super::propose(None, main, &logical, &input, &options, &mut read, control)?;
-    let mut out = json!({
-        "operation": proposed.operation.as_str(),
-        "committed": proposed.committed,
-        "replayed": proposed.replayed,
-        "commit": proposed.commit,
-        "branchId": proposed.branch,
-        "firstAvailableAt": proposed.first_available_at,
-        "hold": proposed.hold,
-        "records": proposed.records.iter().map(record_json).collect::<Vec<_>>(),
-    });
-    preview_json(&mut out, proposed.preview.as_deref());
-    Ok(out)
+    Ok(wire::propose_response_json(&proposed))
 }
 
 /// Publish an authenticated claim/evidence proposal batch from raw UTF-8 JSON bytes.
@@ -2089,16 +1524,6 @@ struct ReviewRequestJson {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DecisionJson {
-    key: String,
-    target: String,
-    target_digest: String,
-    disposition: String,
-    supersedes: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WithdrawRequestJson {
     branch: Option<String>,
     principal: Option<String>,
@@ -2110,47 +1535,6 @@ struct WithdrawRequestJson {
     dry_run: bool,
     message: Option<String>,
     withdrawals: Vec<WithdrawalJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WithdrawalJson {
-    key: String,
-    target: String,
-    target_digest: String,
-}
-
-fn changed_json(c: &Changed) -> J {
-    let change = |v: &[super::ProjectionChange]| -> J {
-        v.iter()
-            .map(|c| json!({ "output": c.output.as_str(), "triple": c.triple.to_string() }))
-            .collect::<Vec<_>>()
-            .into()
-    };
-    let names = |v: &[NamedNode]| -> J {
-        v.iter()
-            .map(|n| J::from(n.as_str()))
-            .collect::<Vec<_>>()
-            .into()
-    };
-    let mut out = json!({
-        "supportsAdded": names(&c.supports_added),
-        "supportsEnded": names(&c.supports_ended),
-        "inserted": change(&c.inserted),
-        "removed": change(&c.removed),
-    });
-    if let Some(m) = &c.map {
-        out["map"] = json!({
-            "policy": m.policy.as_str(),
-            "revision": m.revision.as_str(),
-            "number": m.number,
-            "previous": m.previous.as_ref().map(|p| p.as_str()),
-            "decisionsAdded": names(&m.decisions_added),
-            "decisionsEnded": names(&m.decisions_ended),
-            "entities": names(&m.entities),
-        });
-    }
-    out
 }
 
 fn review_req(
@@ -2171,23 +1555,7 @@ fn review_req(
     let mut decisions = Vec::with_capacity(r.decisions.len());
     for (i, d) in r.decisions.iter().enumerate() {
         control.check()?;
-        let at = format!("decisions[{i}]");
-        decisions.push(DecisionInput {
-            key: key_of(&format!("{at}.key"), &d.key)?,
-            target: named(&format!("{at}.target"), &d.target)?,
-            target_digest: digest(&format!("{at}.targetDigest"), &d.target_digest)?,
-            disposition: Disposition::from_name(&d.disposition).ok_or_else(|| {
-                bad(
-                    format!("{at}.disposition"),
-                    "use accepted, rejected or needsEvidence",
-                )
-            })?,
-            supersedes: d
-                .supersedes
-                .as_deref()
-                .map(|s| named(&format!("{at}.supersedes"), s))
-                .transpose()?,
-        });
+        decisions.push(wire::parse_decision(&format!("decisions[{i}]"), d)?);
     }
     if let Some(k) = &r.idempotency_key
         && (k.is_empty() || k.len() > MAX_KEY_BYTES)
@@ -2223,27 +1591,7 @@ fn review_req(
         &mut read,
         control,
     )?;
-    let mut out = json!({
-        "operation": reviewed.operation.as_str(),
-        "committed": reviewed.committed,
-        "replayed": reviewed.replayed,
-        "commit": reviewed.commit,
-        "branchId": reviewed.branch,
-        "decisions": reviewed.decisions.iter().map(|d| json!({
-            "key": d.key,
-            "iri": d.iri.as_str(),
-            "target": d.target.as_str(),
-            "disposition": d.disposition.name(),
-            "supersedes": d.supersedes.as_ref().map(|s| s.as_str()),
-            "support": d.support.as_ref().map(|s| s.as_str()),
-            "notProjected": d.not_projected,
-            "conflicts": d.conflicts.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
-        "changed": changed_json(&reviewed.changed),
-        "mapRevision": reviewed.map_revision.as_ref().map(|m| m.as_str()),
-    });
-    preview_json(&mut out, reviewed.preview.as_deref());
-    Ok(out)
+    Ok(wire::review_response_json(&reviewed))
 }
 
 /// Append review decisions from raw UTF-8 JSON bytes.
@@ -2281,12 +1629,7 @@ fn withdraw_req(
     let mut withdrawals = Vec::with_capacity(r.withdrawals.len());
     for (i, w) in r.withdrawals.iter().enumerate() {
         control.check()?;
-        let at = format!("withdrawals[{i}]");
-        withdrawals.push(WithdrawalInput {
-            key: key_of(&format!("{at}.key"), &w.key)?,
-            target: named(&format!("{at}.target"), &w.target)?,
-            target_digest: digest(&format!("{at}.targetDigest"), &w.target_digest)?,
-        });
+        withdrawals.push(wire::parse_withdrawal(&format!("withdrawals[{i}]"), w)?);
     }
     if let Some(k) = &r.idempotency_key
         && (k.is_empty() || k.len() > MAX_KEY_BYTES)
@@ -2312,22 +1655,7 @@ fn withdraw_req(
     let logical = logical_dataset(main, effective_branch)?;
     let mut read = all_read;
     let withdrawn = super::withdraw(main, &logical, &withdrawals, &options, &mut read, control)?;
-    let mut out = json!({
-        "operation": withdrawn.operation.as_str(),
-        "committed": withdrawn.committed,
-        "replayed": withdrawn.replayed,
-        "commit": withdrawn.commit,
-        "branchId": withdrawn.branch,
-        "withdrawals": withdrawn.withdrawals.iter().map(|w| json!({
-            "key": w.key,
-            "iri": w.iri.as_ref().map(|s| s.as_str()),
-            "target": w.target.as_str(),
-            "existing": w.existing,
-        })).collect::<Vec<_>>(),
-        "changed": changed_json(&withdrawn.changed),
-    });
-    preview_json(&mut out, withdrawn.preview.as_deref());
-    Ok(out)
+    Ok(wire::withdraw_response_json(&withdrawn))
 }
 
 /// Withdraw one or more claim occurrences from raw UTF-8 JSON bytes.
@@ -2480,22 +1808,7 @@ pub fn resolve_entities(
     }
     let logical = logical_dataset(main, branch)?;
     let resolved = super::resolve_entities(main, &logical, policy, &nodes, None, control)?;
-    fn names(v: &[NamedNode]) -> Vec<&str> {
-        v.iter().map(|n| n.as_str()).collect()
-    }
-    Ok(json!({
-        "policy": resolved.policy.as_str(),
-        "revision": resolved.revision.as_ref().map(|r| r.as_str()),
-        "number": resolved.number,
-        "commit": resolved.commit,
-        "entities": resolved.entities.iter().map(|e| json!({
-            "entity": e.entity.as_str(),
-            "representative": e.representative.as_str(),
-            "members": names(&e.members),
-            "membersComplete": e.members_complete,
-            "decisions": names(&e.decisions),
-        })).collect::<Vec<_>>(),
-    }))
+    Ok(wire::resolved_entities_json(&resolved))
 }
 
 /// Find authenticated assessments that depend on any of `changed`.

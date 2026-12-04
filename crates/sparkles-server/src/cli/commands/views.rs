@@ -142,7 +142,8 @@ fn local(loc: &std::path::Path, a: &ViewsArgs, opts: StoreOptions) -> Result<J> 
 
 #[cfg(feature = "auth")]
 fn remote(a: &ViewsArgs) -> Result<J> {
-    use crate::remote::{JsonBody, Remote};
+    use crate::cli::common::{send_remote_json, send_remote_request};
+    use crate::remote::Remote;
     use reqwest::Method;
     let Some(ds) = a.dataset.as_deref() else {
         bail!("give --loc (a local database) or --server URL --dataset NAME");
@@ -150,36 +151,54 @@ fn remote(a: &ViewsArgs) -> Result<J> {
     let r = Remote::open(a.server.as_deref(), a.insecure_http)?;
     let enc = |s: &str| -> String { form_urlencoded::byte_serialize(s.as_bytes()).collect() };
     let base = format!("/$/views/{}", enc(ds));
-    let req = match &a.cmd {
-        ViewsCmd::List => r.req(Method::GET, &base),
-        ViewsCmd::Get { name } => r.req(Method::GET, &format!("{base}/{}", enc(name))),
+    match &a.cmd {
+        ViewsCmd::List => send_remote_json(&r, Method::GET, &base, Some(ds), None),
+        ViewsCmd::Get { name } => send_remote_json(
+            &r,
+            Method::GET,
+            &format!("{base}/{}", enc(name)),
+            Some(ds),
+            None,
+        ),
         ViewsCmd::Put { name, .. } => {
             let def = definition(&a.cmd)?.expect("a put");
-            r.req(Method::PUT, &format!("{base}/{}", enc(name)))
-                .header("content-type", "application/json")
-                .body(serde_json::to_string(&def)?)
+            let body = serde_json::to_value(&def)?;
+            send_remote_json(
+                &r,
+                Method::PUT,
+                &format!("{base}/{}", enc(name)),
+                Some(ds),
+                Some(&body),
+            )
         }
         ViewsCmd::Delete { name } => {
-            r.check(
-                r.req(Method::DELETE, &format!("{base}/{}", enc(name)))
-                    .send(),
+            send_remote_request(
+                &r,
+                Method::DELETE,
+                &format!("{base}/{}", enc(name)),
                 Some(ds),
+                None,
             )?;
-            return Ok(json!({ "deleted": name }));
+            Ok(json!({ "deleted": name }))
         }
-        ViewsCmd::Rebuild { name } => r.req(Method::POST, &format!("{base}/{}/rebuild", enc(name))),
+        ViewsCmd::Rebuild { name } => send_remote_json(
+            &r,
+            Method::POST,
+            &format!("{base}/{}/rebuild", enc(name)),
+            Some(ds),
+            None,
+        ),
         ViewsCmd::Explain { .. } => {
             bail!(
                 "views explain runs on a local database (--loc); a server shows a view's plan in views get"
             )
         }
-    };
-    r.check(req.send(), Some(ds))?.json_value()
+    }
 }
 
 #[cfg(not(feature = "auth"))]
 fn remote(_: &ViewsArgs) -> Result<J> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
+    crate::cli::common::remote_unavailable()
 }
 
 fn state_text(v: &J) -> String {

@@ -71,32 +71,24 @@ fn local(loc: &std::path::Path, a: &CompactionArgs, opts: StoreOptions) -> Resul
 
 #[cfg(feature = "auth")]
 fn remote(a: &CompactionArgs) -> Result<J> {
-    use crate::remote::{JsonBody, Remote};
-    let Some(ds) = a.dataset.as_deref() else {
-        bail!("--dataset NAME is required with --server");
-    };
-    let r = Remote::open(a.server.as_deref(), a.insecure_http)?;
+    use crate::cli::common::{open_remote_dataset, send_remote_json};
+    let (r, ds) = open_remote_dataset(a.server.as_deref(), a.dataset.as_deref(), a.insecure_http)?;
     let path = format!("/$/compaction/{ds}");
-    let req = if a.default {
-        r.req(reqwest::Method::DELETE, &path)
+    if a.default {
+        send_remote_json(&r, reqwest::Method::DELETE, &path, Some(ds), None)
     } else if !a.set.is_empty() {
-        let cur = r
-            .check(r.req(reqwest::Method::GET, &path).send(), Some(ds))?
-            .json_value()?;
-        let own = CompactionSettings::from_json(&cur["own"])?;
-        let own = apply_sets(own, &a.set)?;
-        r.req(reqwest::Method::PUT, &path)
-            .header("content-type", "application/json")
-            .body(serde_json::to_string(&own)?)
+        let cur = send_remote_json(&r, reqwest::Method::GET, &path, Some(ds), None)?;
+        let own = apply_sets(CompactionSettings::from_json(&cur["own"])?, &a.set)?;
+        let body = serde_json::to_value(&own)?;
+        send_remote_json(&r, reqwest::Method::PUT, &path, Some(ds), Some(&body))
     } else {
-        r.req(reqwest::Method::GET, &path)
-    };
-    r.check(req.send(), Some(ds))?.json_value()
+        send_remote_json(&r, reqwest::Method::GET, &path, Some(ds), None)
+    }
 }
 
 #[cfg(not(feature = "auth"))]
 fn remote(_: &CompactionArgs) -> Result<J> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
+    crate::cli::common::remote_unavailable()
 }
 
 fn print(status: &J, format: &str) -> Result<()> {

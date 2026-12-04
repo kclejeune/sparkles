@@ -90,6 +90,7 @@ pub fn walk_takes(path: &Path) -> bool {
 
 /// The files under `paths`, each once, in command-line order (directories sorted by
 /// path), and the errors (`path: error: …`) of paths that cannot be read.
+#[cfg(test)]
 pub fn collect(paths: &[PathBuf], cwd: &Path, ignores: &Arc<Ignores>) -> (Vec<Input>, Vec<String>) {
     collect_with(
         paths,
@@ -198,7 +199,143 @@ pub fn collect_with(
 }
 
 /// The extensions a walk formats, for messages.
-const EXTENSIONS: [&str; 3] = [".rq", ".ru", ".sparql"];
+pub(crate) const EXTENSIONS: [&str; 3] = [".rq", ".ru", ".sparql"];
+
+/// Shared batch discovery state for `sparkles fmt` and `sparkles lint`: current working
+/// directory, config source (none, fixed, or per-directory discovery), ignore files, and
+/// once-per-broken-config reporting.
+pub(crate) struct BatchDiscovery {
+    cwd: PathBuf,
+    configs: super::config::Source,
+    ignores: Arc<Ignores>,
+    broken: HashSet<PathBuf>,
+}
+
+/// Metadata resolved for stdin input under `--stdin-filepath`.
+pub(crate) struct StdinTarget {
+    pub(crate) name: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) ignored: bool,
+}
+
+/// One discovered file paired with its resolved per-directory options (`None` when the
+/// nearest config file failed to load or parse).
+pub(crate) struct DiscoveredFile<T> {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) options: Option<Arc<T>>,
+}
+
+impl BatchDiscovery {
+    /// Load config source and ignore files relative to the current directory.
+    ///
+    /// Returns `Ok(Err(2))` after printing the diagnostic when a fixed `--config` file or
+    /// an ignore file fails to load.
+    pub(crate) fn open<T>(
+        config_path: Option<&Path>,
+        no_config: bool,
+        ignore_path: &[PathBuf],
+        check_fixed: impl FnOnce(&super::config::Config) -> &Result<T, String>,
+    ) -> anyhow::Result<Result<Self, i32>> {
+        use anyhow::Context as _;
+        let cwd = std::env::current_dir().context("the current directory")?;
+        let configs = match (config_path, no_config) {
+            (_, true) => super::config::Source::None,
+            (Some(path), _) => {
+                let c = super::config::Config::load(path, path);
+                if let Err(e) = check_fixed(&c) {
+                    eprintln!("{e}");
+                    return Ok(Err(2));
+                }
+                super::config::Source::Fixed(Arc::new(c))
+            }
+            (None, false) => super::config::Source::Discover {
+                cwd: cwd.clone(),
+                cache: std::collections::HashMap::new(),
+            },
+        };
+        let ignores = match Ignores::load(&cwd, ignore_path) {
+            Ok(i) => Arc::new(i),
+            Err(e) => {
+                eprintln!("{e}");
+                return Ok(Err(2));
+            }
+        };
+        Ok(Ok(Self {
+            cwd,
+            configs,
+            ignores,
+            broken: HashSet::new(),
+        }))
+    }
+
+    /// Resolve options for a file in `dir`, reporting any broken config file once.
+    pub(crate) fn options_in<T: Default + Clone>(
+        &mut self,
+        dir: &Path,
+        extract: impl Fn(&super::config::Config) -> &Result<T, String>,
+        apply: impl Fn(T) -> Option<T>,
+    ) -> Option<Arc<T>> {
+        let base = match self.configs.for_dir(dir) {
+            None => T::default(),
+            Some(c) => match extract(&c) {
+                Ok(o) => o.clone(),
+                Err(e) => {
+                    if self.broken.insert(c.path.clone()) {
+                        eprintln!("{e}");
+                    }
+                    return None;
+                }
+            },
+        };
+        apply(base).map(Arc::new)
+    }
+
+    /// Resolve the display name, directory, and ignore state for stdin input.
+    pub(crate) fn stdin_target(&self, stdin_filepath: Option<&Path>) -> StdinTarget {
+        let abs = stdin_filepath.map(|p| absolute(&self.cwd, p));
+        let ignored = abs
+            .as_deref()
+            .is_some_and(|a| self.ignores.ignored(a, false));
+        let dir = abs
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(&self.cwd)
+            .to_path_buf();
+        let name =
+            stdin_filepath.map_or_else(|| "<stdin>".to_string(), |p| p.display().to_string());
+        StdinTarget { name, dir, ignored }
+    }
+
+    /// Walk `paths`, report walk errors to stderr, and attach per-directory options to each
+    /// discovered file.
+    pub(crate) fn collect_files<T: Default + Clone>(
+        &mut self,
+        paths: &[PathBuf],
+        takes: fn(&Path) -> bool,
+        verb: (&str, &str),
+        extensions: &[&str],
+        extract: impl Fn(&super::config::Config) -> &Result<T, String>,
+        apply: impl Fn(T) -> Option<T>,
+    ) -> (Vec<DiscoveredFile<T>>, usize) {
+        let (inputs, walk_errors) =
+            collect_with(paths, &self.cwd, &self.ignores, takes, verb, extensions);
+        for e in &walk_errors {
+            eprintln!("{e}");
+        }
+        let mut files = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let dir = input.abs.parent().unwrap_or(&self.cwd).to_path_buf();
+            let options = self.options_in(&dir, &extract, &apply);
+            files.push(DiscoveredFile {
+                name: input.path.display().to_string(),
+                path: input.path,
+                options,
+            });
+        }
+        (files, walk_errors.len())
+    }
+}
 
 /// `path: error: …` with the path the walk failed at, shown under the directory given.
 fn walk_error(dir: &Path, abs: &Path, e: &ignore::Error) -> String {

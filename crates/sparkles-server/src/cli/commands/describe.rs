@@ -69,35 +69,28 @@ fn local(loc: &std::path::Path, a: &DescribeArgs, opts: StoreOptions) -> Result<
 
 #[cfg(feature = "auth")]
 fn remote(a: &DescribeArgs) -> Result<J> {
-    use crate::remote::{JsonBody, Remote};
-    let Some(ds) = a.dataset.as_deref() else {
-        bail!("--dataset NAME is required with --server");
-    };
-    let r = Remote::open(a.server.as_deref(), a.insecure_http)?;
+    use crate::cli::common::{open_remote_dataset, send_remote_json};
+    let (r, ds) = open_remote_dataset(a.server.as_deref(), a.dataset.as_deref(), a.insecure_http)?;
     let path = format!("/$/describe/{ds}");
-    let req = if a.default {
-        r.req(reqwest::Method::DELETE, &path)
+    if a.default {
+        send_remote_json(&r, reqwest::Method::DELETE, &path, Some(ds), None)
     } else if !a.set.is_empty() {
-        let mut cur = r
-            .check(r.req(reqwest::Method::GET, &path).send(), Some(ds))?
-            .json_value()?;
+        let mut cur = send_remote_json(&r, reqwest::Method::GET, &path, Some(ds), None)?;
         if let Some(o) = cur.as_object_mut() {
             o.remove("source");
             o.remove("modes");
         }
         let own = apply_sets(DescribeOptions::from_json(&cur)?, &a.set)?;
-        r.req(reqwest::Method::PUT, &path)
-            .header("content-type", "application/json")
-            .body(serde_json::to_string(&own)?)
+        let body = serde_json::to_value(&own)?;
+        send_remote_json(&r, reqwest::Method::PUT, &path, Some(ds), Some(&body))
     } else {
-        r.req(reqwest::Method::GET, &path)
-    };
-    r.check(req.send(), Some(ds))?.json_value()
+        send_remote_json(&r, reqwest::Method::GET, &path, Some(ds), None)
+    }
 }
 
 #[cfg(not(feature = "auth"))]
 fn remote(_: &DescribeArgs) -> Result<J> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
+    crate::cli::common::remote_unavailable()
 }
 
 fn print(j: &J, format: &str) -> Result<()> {

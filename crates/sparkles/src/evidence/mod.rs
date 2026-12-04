@@ -96,6 +96,8 @@ pub mod propose;
 pub mod reauth;
 pub mod resolve;
 pub mod review;
+#[doc(hidden)]
+pub mod wire;
 
 pub use contract::{
     ActiveGrants, AuthorizedTarget, BitemporalSelection, BranchPin, CompletenessStatus,

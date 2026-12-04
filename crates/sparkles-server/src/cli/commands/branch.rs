@@ -796,41 +796,30 @@ fn print_list(list: &[J], format: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "auth")]
 fn remote_get(t: &Target, rest: &str) -> Result<J> {
     remote_send(t, "GET", rest, None)
 }
 
-#[cfg(feature = "auth")]
 fn remote_send(t: &Target, method: &str, rest: &str, body: Option<J>) -> Result<J> {
-    use crate::remote::{JsonBody, Remote};
-    let method = reqwest::Method::from_bytes(method.as_bytes())?;
-    let ds = t
-        .dataset
-        .as_deref()
-        .context("--dataset NAME is required with --server")?;
-    let r = Remote::open(t.server.as_deref(), t.insecure_http)?;
-    let mut req = r.req(method.clone(), &format!("/$/branches/{ds}{rest}"));
-    if let Some(b) = body {
-        req = req
-            .header("content-type", "application/json")
-            .body(b.to_string());
-    }
-    let resp = r.check(req.send(), Some(ds))?;
-    if method == reqwest::Method::DELETE {
+    if method == "DELETE" {
+        crate::cli::common::remote_dataset_empty(
+            t.server.as_deref(),
+            t.dataset.as_deref(),
+            t.insecure_http,
+            method,
+            |ds| format!("/$/branches/{ds}{rest}"),
+            body.as_ref(),
+        )?;
         return Ok(J::Null);
     }
-    resp.json_value()
-}
-
-#[cfg(not(feature = "auth"))]
-fn remote_get(_: &Target, _: &str) -> Result<J> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
-}
-
-#[cfg(not(feature = "auth"))]
-fn remote_send(_: &Target, _: &str, _: &str, _: Option<J>) -> Result<J> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
+    crate::cli::common::remote_dataset_json(
+        t.server.as_deref(),
+        t.dataset.as_deref(),
+        t.insecure_http,
+        method,
+        |ds| format!("/$/branches/{ds}{rest}"),
+        body.as_ref(),
+    )
 }
 
 // ------------------------------------------------------------------- merge ------
@@ -1096,14 +1085,45 @@ fn parse_resolution(v: &J) -> Result<sparkles::branch::Resolution> {
 }
 
 #[cfg(feature = "auth")]
+fn remote_conflict_outcome(
+    r: &crate::remote::Remote,
+    ds: &str,
+    dry_run: bool,
+    get_path: String,
+    post_path: String,
+    body: &J,
+) -> Result<Out> {
+    use crate::remote::JsonBody;
+    let resp = if dry_run {
+        r.req(reqwest::Method::GET, &get_path).send()
+    } else {
+        r.req(reqwest::Method::POST, &post_path)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+    }
+    .with_context(|| format!("cannot reach {}", r.base))?;
+    if resp.status() == reqwest::StatusCode::CONFLICT {
+        let j = resp.json_value()?;
+        if j["code"] == "merge-conflict" {
+            return Ok(Out::Conflicts(j));
+        }
+        bail!("409: {}", j["error"].as_str().unwrap_or_default());
+    }
+    let j = r.check(Ok(resp), Some(ds))?.json_value()?;
+    if dry_run && j["conflictCount"].as_u64().unwrap_or(0) > 0 {
+        return Ok(Out::Conflicts(j));
+    }
+    Ok(Out::Done(j))
+}
+
+#[cfg(feature = "auth")]
 fn remote_merge(a: &MergeArgs, res: Option<J>) -> Result<Out> {
-    use crate::remote::{JsonBody, Remote};
-    let ds = a
-        .target
-        .dataset
-        .as_deref()
-        .context("--dataset NAME is required with --server")?;
-    let r = Remote::open(a.target.server.as_deref(), a.target.insecure_http)?;
+    let (r, ds) = crate::cli::common::open_remote_dataset(
+        a.target.server.as_deref(),
+        a.target.dataset.as_deref(),
+        a.target.insecure_http,
+    )?;
     let mut body = json!({
         "source": a.source,
         "target": a.into,
@@ -1123,41 +1143,27 @@ fn remote_merge(a: &MergeArgs, res: Option<J>) -> Result<Out> {
     if let Some(m) = &a.message {
         body["message"] = m.clone().into();
     }
-    let resp = if a.dry_run {
-        let q: String = form_urlencoded::Serializer::new(String::new())
-            .append_pair("source", &a.source)
-            .append_pair("target", &a.into)
-            .append_pair("conflicts", &a.conflicts)
-            .append_pair("onConflict", &a.on_conflict)
-            .append_pair("squash", if a.squash { "true" } else { "false" })
-            .append_pair("ff", if a.replay { "replay" } else { "auto" })
-            .finish();
-        r.req(reqwest::Method::GET, &format!("/$/merge/{ds}?{q}"))
-            .send()
-    } else {
-        r.req(reqwest::Method::POST, &format!("/$/merge/{ds}"))
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
-    }
-    .with_context(|| format!("cannot reach {}", r.base))?;
-    if resp.status() == reqwest::StatusCode::CONFLICT {
-        let j = resp.json_value()?;
-        if j["code"] == "merge-conflict" {
-            return Ok(Out::Conflicts(j));
-        }
-        bail!("409: {}", j["error"].as_str().unwrap_or_default());
-    }
-    let j = r.check(Ok(resp), Some(ds))?.json_value()?;
-    if a.dry_run && j["conflictCount"].as_u64().unwrap_or(0) > 0 {
-        return Ok(Out::Conflicts(j));
-    }
-    Ok(Out::Done(j))
+    let q: String = form_urlencoded::Serializer::new(String::new())
+        .append_pair("source", &a.source)
+        .append_pair("target", &a.into)
+        .append_pair("conflicts", &a.conflicts)
+        .append_pair("onConflict", &a.on_conflict)
+        .append_pair("squash", if a.squash { "true" } else { "false" })
+        .append_pair("ff", if a.replay { "replay" } else { "auto" })
+        .finish();
+    remote_conflict_outcome(
+        &r,
+        ds,
+        a.dry_run,
+        format!("/$/merge/{ds}?{q}"),
+        format!("/$/merge/{ds}"),
+        &body,
+    )
 }
 
 #[cfg(not(feature = "auth"))]
 fn remote_merge(_: &MergeArgs, _: Option<J>) -> Result<Out> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
+    crate::cli::common::remote_unavailable()
 }
 
 /// A term as text: a number or string literal's lexical form, else N-Triples.
@@ -1452,13 +1458,11 @@ fn local_pick(
 
 #[cfg(feature = "auth")]
 fn remote_pick(pick: &Pick, branch: &str, a: &PickArgs, res: Option<J>) -> Result<Out> {
-    use crate::remote::{JsonBody, Remote};
-    let ds = a
-        .target
-        .dataset
-        .as_deref()
-        .context("--dataset NAME is required with --server")?;
-    let r = Remote::open(a.target.server.as_deref(), a.target.insecure_http)?;
+    let (r, ds) = crate::cli::common::open_remote_dataset(
+        a.target.server.as_deref(),
+        a.target.dataset.as_deref(),
+        a.target.insecure_http,
+    )?;
     let mut q = form_urlencoded::Serializer::new(String::new());
     q.append_pair("branch", branch);
     let route = match pick {
@@ -1488,36 +1492,23 @@ fn remote_pick(pick: &Pick, branch: &str, a: &PickArgs, res: Option<J>) -> Resul
         body["message"] = m.clone().into();
     }
     let path = format!("/$/{route}/{ds}?{}", q.finish());
-    let resp = if a.dry_run {
-        let mut q = form_urlencoded::Serializer::new(String::new());
-        q.append_pair("conflicts", &a.conflicts)
-            .append_pair("onConflict", &a.on_conflict);
-        r.req(reqwest::Method::GET, &format!("{path}&{}", q.finish()))
-            .send()
-    } else {
-        r.req(reqwest::Method::POST, &path)
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
-    }
-    .with_context(|| format!("cannot reach {}", r.base))?;
-    if resp.status() == reqwest::StatusCode::CONFLICT {
-        let j = resp.json_value()?;
-        if j["code"] == "merge-conflict" {
-            return Ok(Out::Conflicts(j));
-        }
-        bail!("409: {}", j["error"].as_str().unwrap_or_default());
-    }
-    let j = r.check(Ok(resp), Some(ds))?.json_value()?;
-    if a.dry_run && j["conflictCount"].as_u64().unwrap_or(0) > 0 {
-        return Ok(Out::Conflicts(j));
-    }
-    Ok(Out::Done(j))
+    let mut dry_q = form_urlencoded::Serializer::new(String::new());
+    dry_q
+        .append_pair("conflicts", &a.conflicts)
+        .append_pair("onConflict", &a.on_conflict);
+    remote_conflict_outcome(
+        &r,
+        ds,
+        a.dry_run,
+        format!("{path}&{}", dry_q.finish()),
+        path,
+        &body,
+    )
 }
 
 #[cfg(not(feature = "auth"))]
 fn remote_pick(_: &Pick, _: &str, _: &PickArgs, _: Option<J>) -> Result<Out> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
+    crate::cli::common::remote_unavailable()
 }
 
 /// The IRIs of `--exempt`, as `<iri>` or plain.

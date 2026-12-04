@@ -456,7 +456,7 @@ fn with_query(path: &str, query: &[(&str, String)]) -> String {
 
 #[cfg(not(feature = "auth"))]
 fn remote(_: &DumpArgs, _: &Plan, _: Box<dyn FinishWrite>) -> Result<()> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
+    crate::cli::common::remote_unavailable()
 }
 
 #[cfg(test)]
