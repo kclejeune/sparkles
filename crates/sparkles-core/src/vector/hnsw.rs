@@ -28,11 +28,13 @@
 //!   sorted node numbers plus `M + 1` words per node. Both can be mapped from a file.
 
 use super::persist::Slice;
+use super::quant::Sq8Table;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as Mem};
 
 /// Build parameters.
@@ -111,6 +113,107 @@ pub struct Graph {
     pub level0: Slice<u32>,
     /// per upper layer (1..=top): its sorted nodes, and `M + 1` words per node
     pub upper: Vec<(Slice<u32>, Slice<u32>)>,
+    /// optional in-memory SQ8 quantized copy of the base nodes for fast SIMD traversal
+    pub(crate) quant: Option<Arc<Sq8Table>>,
+}
+
+/// Compact node-indexed predicate bitmask (1 bit per node; 1M nodes = 125 KiB in L2 cache).
+pub(crate) struct NodeMask {
+    words: Vec<u64>,
+    len: usize,
+    count: usize,
+}
+
+impl NodeMask {
+    /// Heap bytes needed for a mask covering `len` nodes (`None` on overflow).
+    pub(crate) fn bytes_for(len: usize) -> Option<u64> {
+        (len.div_ceil(64) as u64).checked_mul(size_of::<u64>() as u64)
+    }
+
+    pub(crate) fn new(len: usize) -> Self {
+        NodeMask {
+            words: vec![0u64; len.div_ceil(64)],
+            len,
+            count: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, i: u32) {
+        let idx = i as usize;
+        if idx < self.len {
+            let w = &mut self.words[idx >> 6];
+            let bit = 1u64 << (idx & 63);
+            if (*w & bit) == 0 {
+                *w |= bit;
+                self.count += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, i: u32) -> bool {
+        let idx = i as usize;
+        idx < self.len && ((self.words[idx >> 6] >> (idx & 63)) & 1) != 0
+    }
+
+    #[inline]
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Pick up to `max_seeds` evenly distributed accepted node IDs from the mask.
+    pub(crate) fn sample_seeds(&self, max_seeds: usize, out: &mut Vec<u32>) {
+        if self.count == 0 || max_seeds == 0 || self.words.is_empty() {
+            return;
+        }
+        let want = max_seeds.min(self.count);
+        let wlen = self.words.len();
+        if wlen <= want {
+            for (wi, &word) in self.words.iter().enumerate() {
+                let mut w = word;
+                while w != 0 && out.len() < want {
+                    let id = (wi << 6) + w.trailing_zeros() as usize;
+                    if id < self.len {
+                        out.push(id as u32);
+                    }
+                    w &= w - 1;
+                }
+                if out.len() >= want {
+                    break;
+                }
+            }
+            return;
+        }
+        for b in 0..want {
+            let lo = b * wlen / want;
+            let hi = (b + 1) * wlen / want;
+            for (wi, &word) in self.words[lo..hi].iter().enumerate() {
+                if word != 0 {
+                    let id = ((lo + wi) << 6) + word.trailing_zeros() as usize;
+                    if id < self.len {
+                        out.push(id as u32);
+                        break;
+                    }
+                }
+            }
+        }
+        if out.len() < want {
+            for (wi, &word) in self.words.iter().enumerate() {
+                let mut w = word;
+                while w != 0 && out.len() < want {
+                    let id = ((wi << 6) + w.trailing_zeros() as usize) as u32;
+                    if (id as usize) < self.len && !out.contains(&id) {
+                        out.push(id);
+                    }
+                    w &= w - 1;
+                }
+                if out.len() >= want {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn splitmix(mut z: u64) -> u64 {
@@ -129,12 +232,57 @@ pub(crate) fn level_of(i: u32, p: &Params) -> usize {
 }
 
 thread_local! {
-    /// visit marks: a stamp per node, the current stamp
+    /// visit marks: per-node stamp (`base | 1` = scored, `base | 2` = 2-hop expanded),
+    /// and the current base stamp (always a non-zero multiple of 4).
     static VISITED: RefCell<(Vec<u32>, u32)> = const { RefCell::new((Vec::new(), 0)) };
 }
 
-/// Run `f` with an empty visited set over `n` nodes.
-pub(crate) fn with_visited<R>(n: usize, f: impl FnOnce(&mut dyn FnMut(u32) -> bool) -> R) -> R {
+struct VisitState<'a> {
+    marks: &'a mut [u32],
+    base: u32,
+}
+
+impl VisitState<'_> {
+    #[inline]
+    fn mark_scored(&mut self, i: u32) -> bool {
+        match self.marks.get_mut(i as usize) {
+            Some(m) => {
+                let cur = *m;
+                if (cur & !3) == self.base {
+                    if (cur & 1) != 0 {
+                        return false;
+                    }
+                    *m = cur | 1;
+                } else {
+                    *m = self.base | 1;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[inline]
+    fn mark_two_hop(&mut self, i: u32) -> bool {
+        match self.marks.get_mut(i as usize) {
+            Some(m) => {
+                let cur = *m;
+                if (cur & !3) == self.base {
+                    if (cur & 2) != 0 {
+                        return false;
+                    }
+                    *m = cur | 2;
+                } else {
+                    *m = self.base | 2;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+fn with_visit_state<R>(n: usize, f: impl FnOnce(&mut VisitState<'_>) -> R) -> R {
     VISITED.with(|v| {
         let mut v = v.borrow_mut();
         let (marks, stamp) = &mut *v;
@@ -143,19 +291,23 @@ pub(crate) fn with_visited<R>(n: usize, f: impl FnOnce(&mut dyn FnMut(u32) -> bo
             marks.resize(n, 0);
             *stamp = 0;
         }
-        *stamp = stamp.wrapping_add(1);
+        *stamp = stamp.wrapping_add(4);
         if *stamp == 0 {
             marks.fill(0);
-            *stamp = 1;
+            *stamp = 4;
         }
-        let s = *stamp;
-        let mut visit = |i: u32| match marks.get_mut(i as usize) {
-            Some(m) if *m != s => {
-                *m = s;
-                true
-            }
-            _ => false,
+        let mut state = VisitState {
+            marks,
+            base: *stamp,
         };
+        f(&mut state)
+    })
+}
+
+/// Run `f` with an empty visited set over `n` nodes.
+pub(crate) fn with_visited<R>(n: usize, f: impl FnOnce(&mut dyn FnMut(u32) -> bool) -> R) -> R {
+    with_visit_state(n, |st| {
+        let mut visit = |i: u32| st.mark_scored(i);
         f(&mut visit)
     })
 }
@@ -170,8 +322,19 @@ pub(crate) fn search_layer(
     accept: &dyn Fn(u32) -> bool,
     visit: &mut dyn FnMut(u32) -> bool,
 ) -> Vec<Near> {
-    search_layer_admitted(eps, ef, dist, links, accept, visit, 64, |_| Ok(()))
-        .expect("unlimited graph search")
+    search_layer_admitted(
+        eps,
+        ef,
+        dist,
+        &|_| {},
+        links,
+        accept,
+        visit,
+        64,
+        &|| Ok(()),
+        |_| Ok(()),
+    )
+    .expect("unlimited graph search")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -179,17 +342,20 @@ fn search_layer_admitted(
     eps: &[Near],
     ef: usize,
     dist: &dyn Fn(u32) -> f32,
+    prefetch: &dyn Fn(u32),
     links: &dyn Fn(u32, &mut Vec<u32>),
     accept: &dyn Fn(u32) -> bool,
     visit: &mut dyn FnMut(u32) -> bool,
     links_cap: usize,
+    check: &dyn Fn() -> crate::error::Result<()>,
     mut admit: impl FnMut(u64) -> crate::error::Result<()>,
 ) -> crate::error::Result<Vec<Near>> {
     let cand_cap = ef.saturating_mul(2).max(eps.len());
     let best_cap = ef.saturating_add(1);
-    let fixed =
-        best_cap as u64 * size_of::<Near>() as u64 + links_cap as u64 * size_of::<u32>() as u64;
-    let candidate_bytes = |cap: usize| cap as u64 * size_of::<Near>() as u64;
+    let fixed = (best_cap as u64)
+        .saturating_mul(size_of::<Near>() as u64)
+        .saturating_add((links_cap as u64).saturating_mul(size_of::<u32>() as u64));
+    let candidate_bytes = |cap: usize| (cap as u64).saturating_mul(size_of::<Near>() as u64);
     admit(fixed.saturating_add(candidate_bytes(cand_cap)))?;
     let mut cand: BinaryHeap<Reverse<Near>> = BinaryHeap::with_capacity(cand_cap);
     let mut best: BinaryHeap<Near> = BinaryHeap::with_capacity(best_cap);
@@ -206,13 +372,21 @@ fn search_layer_admitted(
         }
     }
     let mut buf = Vec::with_capacity(links_cap);
+    let mut pops = 0usize;
     while let Some(Reverse(c)) = cand.pop() {
+        if pops & 255 == 0 {
+            check()?;
+        }
+        pops += 1;
         let bound = best.peek().map_or(f32::INFINITY, |b| b.0);
         if c.0 > bound && best.len() >= ef {
             break;
         }
         buf.clear();
         links(c.1, &mut buf);
+        for &n in &buf {
+            prefetch(n);
+        }
         for &n in &buf {
             if !visit(n) {
                 continue;
@@ -236,6 +410,204 @@ fn search_layer_admitted(
             }
         }
     }
+    let mut v = best.into_vec();
+    v.sort_unstable();
+    Ok(v)
+}
+
+/// ACORN-style predicate-aware layer-0 search over a bitmask `mask`:
+/// tests 1-hop neighbors in 1 cycle against `mask`, expands 2-hop masked neighbors when a
+/// node's direct masked degree falls below `M / 2`, and bridges through rejected nodes only
+/// when the beam is unfilled or locally starved.
+#[allow(clippy::too_many_arguments)]
+fn search_layer_filtered_admitted(
+    eps: &[Near],
+    ef: usize,
+    dist: &dyn Fn(u32) -> f32,
+    prefetch: &dyn Fn(u32),
+    links: &dyn Fn(u32, &mut Vec<u32>),
+    mask: &NodeMask,
+    m: usize,
+    visit: &mut VisitState<'_>,
+    links_cap: usize,
+    check: &dyn Fn() -> crate::error::Result<()>,
+    mut admit: impl FnMut(u64) -> crate::error::Result<()>,
+) -> crate::error::Result<Vec<Near>> {
+    if mask.count() == 0 || ef == 0 {
+        return Ok(Vec::new());
+    }
+    let ef = ef.min(mask.count());
+    let two_hop_target = m.max(4);
+    let two_hop_cap = (2 * m).max(16);
+    let score_cap = two_hop_cap.max(links_cap);
+    let cand_cap = ef.saturating_mul(2).max(eps.len());
+    let best_cap = ef.saturating_add(1);
+    let u32_bytes = |n: usize| (n as u64).saturating_mul(size_of::<u32>() as u64);
+    let fixed = (best_cap as u64)
+        .saturating_mul(size_of::<Near>() as u64)
+        .saturating_add(u32_bytes(links_cap)) // buf (1-hop)
+        .saturating_add(u32_bytes(links_cap)) // buf2 (2-hop)
+        .saturating_add(u32_bytes(links_cap)) // rejected
+        .saturating_add(u32_bytes(score_cap)); // to_score
+    let candidate_bytes = |cap: usize| (cap as u64).saturating_mul(size_of::<Near>() as u64);
+    admit(fixed.saturating_add(candidate_bytes(cand_cap)))?;
+
+    let mut cand: BinaryHeap<Reverse<Near>> = BinaryHeap::with_capacity(cand_cap);
+    let mut best: BinaryHeap<Near> = BinaryHeap::with_capacity(best_cap);
+    for &e in eps {
+        if !visit.mark_scored(e.1) {
+            continue;
+        }
+        cand.push(Reverse(e));
+        if mask.get(e.1) {
+            best.push(e);
+            if best.len() > ef {
+                best.pop();
+            }
+        }
+    }
+
+    let mut buf = Vec::with_capacity(links_cap);
+    let mut buf2 = Vec::with_capacity(links_cap);
+    let mut rejected = Vec::with_capacity(links_cap);
+    let mut to_score = Vec::with_capacity(score_cap);
+    let mut pops = 0usize;
+
+    while let Some(Reverse(c)) = cand.pop() {
+        if pops & 255 == 0 {
+            check()?;
+        }
+        pops += 1;
+        let bound = best.peek().map_or(f32::INFINITY, |b| b.0);
+        if c.0 > bound && best.len() >= ef {
+            break;
+        }
+        buf.clear();
+        links(c.1, &mut buf);
+        rejected.clear();
+        to_score.clear();
+        let mut accepted_1hop = 0usize;
+        for &n in &buf {
+            if mask.get(n) {
+                accepted_1hop += 1;
+                if visit.mark_scored(n) {
+                    prefetch(n);
+                    to_score.push(n);
+                }
+            } else {
+                rejected.push(n);
+            }
+        }
+        for &n in &to_score {
+            let d = dist(n);
+            let bound = best.peek().map_or(f32::INFINITY, |b| b.0);
+            if best.len() < ef || d < bound {
+                if cand.len() == cand.capacity() {
+                    let old = cand.capacity();
+                    let new =
+                        sparkles_budget::sizes::vec_grown(old, cand.len(), 1, size_of::<Near>());
+                    admit(fixed.saturating_add(candidate_bytes(old.saturating_add(new))))?;
+                }
+                cand.push(Reverse(Near(d, n)));
+                best.push(Near(d, n));
+                if best.len() > ef {
+                    best.pop();
+                }
+            }
+        }
+
+        // ACORN 2-hop predicate expansion when direct masked degree is below M/2.
+        let mut accepted_2hop = 0usize;
+        if !rejected.is_empty() && accepted_1hop < two_hop_target {
+            to_score.clear();
+            let budget_2hop = two_hop_cap.saturating_sub(accepted_1hop);
+            for (ri, &r) in rejected.iter().enumerate() {
+                if ri & 63 == 63 {
+                    check()?;
+                }
+                if !visit.mark_two_hop(r) {
+                    continue;
+                }
+                buf2.clear();
+                links(r, &mut buf2);
+                for &z in &buf2 {
+                    if mask.get(z) && visit.mark_scored(z) {
+                        prefetch(z);
+                        to_score.push(z);
+                        accepted_2hop += 1;
+                        if accepted_2hop >= budget_2hop {
+                            break;
+                        }
+                    }
+                }
+                if accepted_2hop >= budget_2hop {
+                    break;
+                }
+            }
+            for &z in &to_score {
+                let d = dist(z);
+                let bound = best.peek().map_or(f32::INFINITY, |b| b.0);
+                if best.len() < ef || d < bound {
+                    if cand.len() == cand.capacity() {
+                        let old = cand.capacity();
+                        let new = sparkles_budget::sizes::vec_grown(
+                            old,
+                            cand.len(),
+                            1,
+                            size_of::<Near>(),
+                        );
+                        admit(fixed.saturating_add(candidate_bytes(old.saturating_add(new))))?;
+                    }
+                    cand.push(Reverse(Near(d, z)));
+                    best.push(Near(d, z));
+                    if best.len() > ef {
+                        best.pop();
+                    }
+                }
+            }
+        }
+
+        // Bridge through rejected 1-hop neighbours only on true local starvation (no
+        // accepted 1+2-hop neighbours found, or `cand` is about to run dry before filling
+        // `best`), avoiding flooding `cand` with rejected nodes at low selectivity.
+        if !rejected.is_empty()
+            && (accepted_1hop + accepted_2hop == 0 || (cand.len() < 2 && best.len() < ef))
+        {
+            to_score.clear();
+            let cap = if cand.is_empty() && best.len() < ef {
+                rejected.len()
+            } else {
+                4.min(m.max(2))
+            };
+            for &r in &rejected {
+                if visit.mark_scored(r) {
+                    prefetch(r);
+                    to_score.push(r);
+                    if to_score.len() >= cap {
+                        break;
+                    }
+                }
+            }
+            for &r in &to_score {
+                let d = dist(r);
+                let bound = best.peek().map_or(f32::INFINITY, |b| b.0);
+                if best.len() < ef || d < bound {
+                    if cand.len() == cand.capacity() {
+                        let old = cand.capacity();
+                        let new = sparkles_budget::sizes::vec_grown(
+                            old,
+                            cand.len(),
+                            1,
+                            size_of::<Near>(),
+                        );
+                        admit(fixed.saturating_add(candidate_bytes(old.saturating_add(new))))?;
+                    }
+                    cand.push(Reverse(Near(d, r)));
+                }
+            }
+        }
+    }
+
     let mut v = best.into_vec();
     v.sort_unstable();
     Ok(v)
@@ -305,18 +677,34 @@ pub fn search(
     .collect()
 }
 
+/// Number of strided accepted seeds added to layer-0 entry points when searching with a
+/// predicate mask, so spatially correlated predicates always start inside accepted regions.
+const FILTERED_SEEDS: usize = 8;
+
 /// Search with a reservation for the visited marks, layer queues and hit transfer.
+/// When `mask` is `Some`, layer 0 uses ACORN-style 2-hop predicate-aware traversal seeded
+/// with both the upper-layer greedy landing point and strided accepted nodes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn search_with_admit(
     g: &dyn Layers,
     dist: &dyn Fn(u32) -> f32,
+    prefetch: &dyn Fn(u32),
     ef: usize,
     accept: &dyn Fn(u32) -> bool,
+    mask: Option<&NodeMask>,
+    m: usize,
     links_cap: usize,
+    check: &dyn Fn() -> crate::error::Result<()>,
     admit: &mut dyn FnMut(u64) -> crate::error::Result<()>,
 ) -> crate::error::Result<Vec<(f32, u32)>> {
     let Some((ep, top)) = g.entry() else {
         return Ok(Vec::new());
     };
+    if let Some(mask) = mask
+        && mask.count() == 0
+    {
+        return Ok(Vec::new());
+    }
     let n = g.len();
     let (mark_bytes, growth_bytes) = VISITED.with(|v| {
         let v = v.borrow();
@@ -324,10 +712,13 @@ pub(super) fn search_with_admit(
         let elem = size_of::<u32>();
         if n > cap {
             let new = sparkles_budget::sizes::vec_grown(cap, 0, n, elem);
-            (new as u64 * elem as u64, cap as u64 * elem as u64)
+            (
+                (new as u64).saturating_mul(elem as u64),
+                (cap as u64).saturating_mul(elem as u64),
+            )
         } else {
             // Only the marks indexed by this query are in use when reusing the arena.
-            (n as u64 * elem as u64, 0)
+            ((n as u64).saturating_mul(elem as u64), 0)
         }
     });
     let near_bytes = |n: usize| (n as u64).saturating_mul(size_of::<Near>() as u64);
@@ -337,27 +728,106 @@ pub(super) fn search_with_admit(
             .saturating_add(near_bytes(1)),
     )?;
     let mut eps = vec![Near(dist(ep), ep)];
-    for l in (0..=top).rev() {
-        let allowed: &dyn Fn(u32) -> bool = if l == 0 { accept } else { &|_| true };
+    let all = |_: u32| true;
+    for l in (1..=top).rev() {
+        check()?;
         let links = |x: u32, out: &mut Vec<u32>| g.links(l, x, out);
         let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
         eps = with_visited(n, |visit| {
             search_layer_admitted(
                 &eps,
-                if l == 0 { ef.max(1) } else { 1 },
+                1,
                 dist,
+                prefetch,
                 &links,
-                allowed,
+                &all,
                 visit,
                 links_cap,
+                check,
                 |b| admit(base.saturating_add(b)),
             )
         })?;
     }
+    check()?;
+    let links = |x: u32, out: &mut Vec<u32>| g.links(0, x, out);
+    eps = if let Some(mask) = mask {
+        if mask.count().saturating_mul(2) >= n {
+            // High selectivity (>= 50%): standard full-graph traversal with 1-cycle
+            // bitmask checks keeps full HNSW connectivity without 2-hop overhead.
+            let mask_accept = |x: u32| mask.get(x);
+            let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
+            with_visited(n, |visit| {
+                search_layer_admitted(
+                    &eps,
+                    ef.max(1).min(mask.count()),
+                    dist,
+                    prefetch,
+                    &links,
+                    &mask_accept,
+                    visit,
+                    links_cap,
+                    check,
+                    |b| admit(base.saturating_add(b)),
+                )
+            })?
+        } else {
+            let seed_budget = 1 + FILTERED_SEEDS;
+            admit(
+                mark_bytes
+                    .saturating_add(near_bytes(eps.capacity().saturating_add(seed_budget)))
+                    .saturating_add(
+                        (FILTERED_SEEDS as u64).saturating_mul(size_of::<u32>() as u64),
+                    ),
+            )?;
+            let mut seeds = Vec::with_capacity(FILTERED_SEEDS);
+            mask.sample_seeds(FILTERED_SEEDS, &mut seeds);
+            for &s in &seeds {
+                prefetch(s);
+            }
+            eps.reserve(seeds.len());
+            for s in seeds {
+                if !eps.iter().any(|e| e.1 == s) {
+                    eps.push(Near(dist(s), s));
+                }
+            }
+            let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
+            with_visit_state(n, |visit| {
+                search_layer_filtered_admitted(
+                    &eps,
+                    ef.max(1),
+                    dist,
+                    prefetch,
+                    &links,
+                    mask,
+                    m,
+                    visit,
+                    links_cap,
+                    check,
+                    |b| admit(base.saturating_add(b)),
+                )
+            })?
+        }
+    } else {
+        let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
+        with_visited(n, |visit| {
+            search_layer_admitted(
+                &eps,
+                ef.max(1),
+                dist,
+                prefetch,
+                &links,
+                accept,
+                visit,
+                links_cap,
+                check,
+                |b| admit(base.saturating_add(b)),
+            )
+        })?
+    };
     admit(
         mark_bytes
             .saturating_add(near_bytes(eps.capacity()))
-            .saturating_add(eps.len() as u64 * size_of::<(f32, u32)>() as u64),
+            .saturating_add((eps.len() as u64).saturating_mul(size_of::<(f32, u32)>() as u64)),
     )?;
     Ok(eps.into_iter().map(|x| (x.0, x.1)).collect())
 }
@@ -650,6 +1120,7 @@ impl<'a> Builder<'a> {
                 .into_iter()
                 .map(|(a, b)| (Slice::Owned(a), Slice::Owned(b)))
                 .collect(),
+            quant: None,
         }
     }
 }
@@ -714,7 +1185,7 @@ impl Graph {
         out
     }
 
-    /// Bytes of the packed links.
+    /// Bytes of the packed links (and optional resident SQ8 table).
     pub fn bytes(&self) -> u64 {
         4 * (self.level0.len()
             + self
@@ -722,6 +1193,7 @@ impl Graph {
                 .iter()
                 .map(|(a, b)| a.len() + b.len())
                 .sum::<usize>()) as u64
+            + self.quant.as_ref().map_or(0, |q| q.bytes())
     }
 
     /// The `ef` nearest accepted nodes to a query whose distance to a node is `dist`,
@@ -917,5 +1389,190 @@ mod tests {
             },
         );
         assert!(cancelled.is_none());
+    }
+
+    #[test]
+    fn acorn_filtered_recall_across_selectivities_and_correlated_subsets() {
+        let n = 6_000usize;
+        let pts = Points(points(n, 42));
+        let p = Params {
+            m: 12,
+            ef_construction: 96,
+            seed: 17,
+            sequential: true,
+        };
+        let g = Graph::build(&pts, &p, &ctl()).unwrap();
+        let queries = points(40, 123);
+
+        // Uniform masks from 100% down to 1%, plus empty (0%).
+        for step in [1usize, 2, 4, 10, 20, 50, 100] {
+            let mut mask = NodeMask::new(n);
+            for i in (0..n).step_by(step) {
+                mask.set(i as u32);
+            }
+            let mut hits = 0usize;
+            for q in &queries {
+                let mut exact: Vec<(f32, u32)> = (0..n as u32)
+                    .filter(|&i| mask.get(i))
+                    .map(|i| (l2(q, &pts.0[i as usize]), i))
+                    .collect();
+                exact.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                let got = search_with_admit(
+                    &g,
+                    &|x| l2(q, &pts.0[x as usize]),
+                    &|_| {},
+                    64,
+                    &|x| mask.get(x),
+                    Some(&mask),
+                    g.m,
+                    (2 * g.m).max(64),
+                    &|| Ok(()),
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+                assert!(
+                    got.iter().all(|(_, x)| mask.get(*x)),
+                    "unauthorized node for step={step}"
+                );
+                assert!(got.windows(2).all(|w| w[0].0 <= w[1].0));
+                hits += exact[..10]
+                    .iter()
+                    .filter(|e| got[..10.min(got.len())].iter().any(|x| x.1 == e.1))
+                    .count();
+            }
+            let r = hits as f64 / (queries.len() * 10) as f64;
+            assert!(r >= 0.95, "uniform step={step} recall@10={r:.4}");
+        }
+
+        // Spatially correlated subset: only nodes in one corner of the 4D hypercube (~3-6%).
+        let mut corr = NodeMask::new(n);
+        for (i, pt) in pts.0.iter().enumerate() {
+            if pt[0] < 0.45 && pt[1] < 0.45 && pt[2] < 0.45 {
+                corr.set(i as u32);
+            }
+        }
+        assert!(corr.count() >= 50, "correlated count={}", corr.count());
+        let mut corr_hits = 0usize;
+        for q in &queries {
+            let mut exact: Vec<(f32, u32)> = (0..n as u32)
+                .filter(|&i| corr.get(i))
+                .map(|i| (l2(q, &pts.0[i as usize]), i))
+                .collect();
+            exact.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let got = search_with_admit(
+                &g,
+                &|x| l2(q, &pts.0[x as usize]),
+                &|_| {},
+                64,
+                &|x| corr.get(x),
+                Some(&corr),
+                g.m,
+                (2 * g.m).max(64),
+                &|| Ok(()),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+            assert!(got.iter().all(|(_, x)| corr.get(*x)));
+            corr_hits += exact[..10]
+                .iter()
+                .filter(|e| got[..10.min(got.len())].iter().any(|x| x.1 == e.1))
+                .count();
+        }
+        let corr_r = corr_hits as f64 / (queries.len() * 10) as f64;
+        assert!(corr_r >= 0.95, "correlated subset recall@10={corr_r:.4}");
+
+        // Empty mask returns immediately.
+        let empty_mask = NodeMask::new(n);
+        let got = search_with_admit(
+            &g,
+            &|x| l2(&queries[0], &pts.0[x as usize]),
+            &|_| {},
+            64,
+            &|x| empty_mask.get(x),
+            Some(&empty_mask),
+            g.m,
+            (2 * g.m).max(64),
+            &|| Ok(()),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn filtered_search_respects_cancellation_and_budget_admission() {
+        let n = 2_000usize;
+        let pts = Points(points(n, 99));
+        let p = Params {
+            m: 8,
+            ef_construction: 48,
+            seed: 5,
+            sequential: true,
+        };
+        let g = Graph::build(&pts, &p, &ctl()).unwrap();
+        let mut mask = NodeMask::new(n);
+        for i in (0..n).step_by(10) {
+            mask.set(i as u32);
+        }
+        let q = &points(1, 77)[0];
+
+        // Cancellation stops search cleanly.
+        let err = search_with_admit(
+            &g,
+            &|x| l2(q, &pts.0[x as usize]),
+            &|_| {},
+            64,
+            &|x| mask.get(x),
+            Some(&mask),
+            g.m,
+            (2 * g.m).max(64),
+            &|| Err(crate::error::Error::Cancelled),
+            &mut |_| Ok(()),
+        );
+        assert!(matches!(err, Err(crate::error::Error::Cancelled)));
+
+        // Admission charges visited marks + filtered scratch and stops on refusal.
+        let mut peak = 0u64;
+        let _ = search_with_admit(
+            &g,
+            &|x| l2(q, &pts.0[x as usize]),
+            &|_| {},
+            64,
+            &|x| mask.get(x),
+            Some(&mask),
+            g.m,
+            (2 * g.m).max(64),
+            &|| Ok(()),
+            &mut |b| {
+                peak = peak.max(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(peak >= (n * size_of::<u32>()) as u64, "peak={peak}");
+
+        let err = search_with_admit(
+            &g,
+            &|x| l2(q, &pts.0[x as usize]),
+            &|_| {},
+            64,
+            &|x| mask.get(x),
+            Some(&mask),
+            g.m,
+            (2 * g.m).max(64),
+            &|| Ok(()),
+            &mut |b| {
+                if b > 64 {
+                    Err(crate::error::Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Memory,
+                        limit: 64,
+                        requested: b,
+                    }))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(err, Err(crate::error::Error::BudgetExceeded(_))));
     }
 }

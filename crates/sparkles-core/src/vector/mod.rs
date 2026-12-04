@@ -281,12 +281,75 @@ fn lanes(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32) -> f32 {
 }
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if a.len() == b.len() && a.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was verified at run time and `a.len() == b.len()`.
+        return unsafe { exact_x86::dot(a, b) };
+    }
     lanes(a, b, |x, y| x * y)
 }
 
 /// Squared Euclidean distance.
 pub(crate) fn l2sq(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if a.len() == b.len() && a.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was verified at run time and `a.len() == b.len()`.
+        return unsafe { exact_x86::l2sq(a, b) };
+    }
     lanes(a, b, |x, y| (x - y) * (x - y))
+}
+
+#[cfg(target_arch = "x86_64")]
+mod exact_x86 {
+    use std::arch::x86_64::*;
+
+    /// Bit-identical 8-lane IEEE-754 dot product (no FMA contraction).
+    #[target_feature(enable = "avx2")]
+    pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len();
+        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        let mut acc = _mm256_setzero_ps();
+        let mut i = 0;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n == a.len() == b.len()`.
+            let vx = unsafe { _mm256_loadu_ps(pa.add(i)) };
+            let vy = unsafe { _mm256_loadu_ps(pb.add(i)) };
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(vx, vy));
+            i += 8;
+        }
+        let mut out = [0f32; 8];
+        // SAFETY: `out` has 8 elements.
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), acc) };
+        for (l, (x, y)) in a[i..].iter().zip(&b[i..]).enumerate() {
+            out[l] += *x * *y;
+        }
+        ((out[0] + out[4]) + (out[1] + out[5])) + ((out[2] + out[6]) + (out[3] + out[7]))
+    }
+
+    /// Bit-identical 8-lane IEEE-754 squared Euclidean distance (no FMA contraction).
+    #[target_feature(enable = "avx2")]
+    pub fn l2sq(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len();
+        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        let mut acc = _mm256_setzero_ps();
+        let mut i = 0;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n == a.len() == b.len()`.
+            let vx = unsafe { _mm256_loadu_ps(pa.add(i)) };
+            let vy = unsafe { _mm256_loadu_ps(pb.add(i)) };
+            let d = _mm256_sub_ps(vx, vy);
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(d, d));
+            i += 8;
+        }
+        let mut out = [0f32; 8];
+        // SAFETY: `out` has 8 elements.
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), acc) };
+        for (l, (x, y)) in a[i..].iter().zip(&b[i..]).enumerate() {
+            let d = *x - *y;
+            out[l] += d * d;
+        }
+        ((out[0] + out[4]) + (out[1] + out[5])) + ((out[2] + out[6]) + (out[3] + out[7]))
+    }
 }
 
 /// The distance the HNSW graph orders by (lower is nearer): `1 − cosine`, `−dot` or the
@@ -653,6 +716,7 @@ mod index;
 pub mod live;
 pub mod persist;
 pub mod projection;
+pub(crate) mod quant;
 mod search;
 
 pub use config::{HnswConfig, SearchMode, VectorConfigFile, VectorIndexConfig, VectorIndexStatus};
@@ -742,6 +806,21 @@ mod tests {
         assert_eq!(dot(&long, &long), dot(&long, &long));
         let c = score(Metric::Cosine, &long, norm(&long), &long, norm(&long)).unwrap();
         assert!((c - 1.0).abs() < 1e-6);
+        // bit-exact parity between runtime-dispatched AVX2 and portable 8-lane scalar
+        for n in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 100, 384, 385, 1000] {
+            let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+            let y: Vec<f32> = (0..n).map(|i| (i as f32 * 0.11).cos()).collect();
+            assert_eq!(
+                dot(&x, &y).to_bits(),
+                lanes(&x, &y, |u, v| u * v).to_bits(),
+                "dot bit-exact len={n}"
+            );
+            assert_eq!(
+                l2sq(&x, &y).to_bits(),
+                lanes(&x, &y, |u, v| (u - v) * (u - v)).to_bits(),
+                "l2sq bit-exact len={n}"
+            );
+        }
     }
 
     /// The graph's kernels agree with the scoring ones up to rounding, at every length

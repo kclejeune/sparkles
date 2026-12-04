@@ -4,6 +4,7 @@
 use super::config::{VectorIndexConfig, VectorSkipped};
 use super::hnsw::{self, Graph};
 use super::persist::{self, Identity, Mapped, Out, Problem, Slice};
+use super::quant::Sq8Table;
 use super::{Metric, from_key, graph_dist, norm};
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
@@ -911,7 +912,11 @@ pub(crate) fn build_index(
     if let (Some((dir, ident)), true) = (&ctl.files, ctl.load) {
         let path = persist::file_of(dir, name);
         match read_file(&path, ident, name, cfg, pred) {
-            Ok(b) => return Ok(Outcome::Ready(Arc::new(b))),
+            Ok(mut b) => {
+                let used = gv.used_bytes_without(name, pred);
+                attach_sq8(&mut b, used, ctl.budget);
+                return Ok(Outcome::Ready(Arc::new(b)));
+            }
             Err(Problem::Missing) => {}
             Err(p) => {
                 tracing::warn!(
@@ -1088,13 +1093,23 @@ pub(crate) fn build_index(
             _ => None,
         };
         built.carried = carried.is_some();
-        let g = match carried {
+        let mut g = match carried {
             Some(g) => g,
             None => match Graph::build(space, &params, &hctl) {
                 Some(g) => g,
                 None => return Ok(Outcome::Cancelled),
             },
         };
+        drop(half);
+        if let Some(sq8_bytes) = Sq8Table::estimated_bytes(nodes.len(), segment.dim) {
+            let base_bytes = segment
+                .bytes()
+                .saturating_add(g.bytes())
+                .saturating_add((nodes.len() as u64).saturating_mul(4));
+            if used.saturating_add(base_bytes).saturating_add(sq8_bytes) <= ctl.budget {
+                g.quant = Sq8Table::build(&segment, &nodes, cfg.metric).map(Arc::new);
+            }
+        }
         built.live = Arc::new(super::live::Live::new(g.nodes, segment.dim));
         built.graph = Some(Arc::new(g));
         built.node_rows = Arc::new(Slice::Owned(nodes));
@@ -1117,6 +1132,12 @@ pub(crate) fn build_index(
         });
         match written.flatten() {
             Some(Ok(mut b)) => {
+                if let (Some(src), Some(dst)) = (
+                    built.graph.as_ref().and_then(|g| g.quant.clone()),
+                    b.graph.as_mut().and_then(Arc::get_mut),
+                ) {
+                    dst.quant = Some(src);
+                }
                 b.opened = false;
                 b.built_ms = built.built_ms;
                 b.carried = built.carried;
@@ -1131,6 +1152,24 @@ pub(crate) fn build_index(
         }
     }
     Ok(Outcome::Ready(Arc::new(built)))
+}
+
+/// Attach an in-memory SQ8 table to `b`'s graph when it fits in `budget`.
+fn attach_sq8(b: &mut Built, used_without: u64, budget: u64) {
+    let Some(sq8_bytes) = Sq8Table::estimated_bytes(b.node_rows.len(), b.segment.dim) else {
+        return;
+    };
+    if used_without
+        .saturating_add(b.bytes())
+        .saturating_add(sq8_bytes)
+        > budget
+    {
+        return;
+    }
+    let quant = Sq8Table::build(&b.segment, &b.node_rows, b.config.metric).map(Arc::new);
+    if let Some(g) = b.graph.as_mut().and_then(Arc::get_mut) {
+        g.quant = quant;
+    }
 }
 
 /// A copy of `b` sharing its parts.
@@ -1272,6 +1311,7 @@ fn read_file(
             nodes,
             level0: f.slice(5).ok_or_else(|| bad("bad graph layer"))?,
             upper,
+            quant: None,
         };
         if !g.check() {
             return Err(bad("damaged graph"));
