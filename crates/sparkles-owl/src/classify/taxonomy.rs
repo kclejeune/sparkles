@@ -2,6 +2,9 @@
 //! subsumptions between the groups, computed from the saturated contexts by the
 //! transitive reduction of ELK (JAR 2014, §6).
 
+mod incremental;
+pub(super) use incremental::{PATCH_FLOOR, RetainedTaxonomy};
+
 use super::Saturation;
 use super::index::{Ex, Node as Ix, TOP};
 use crate::model::*;
@@ -614,6 +617,7 @@ pub(super) enum Halt {
 /// `close` is set for a partial answer, whose contexts did not all saturate: the rows of
 /// subsumers are closed first, as [`close_rows`] says, since the rest of the build needs
 /// the closed rows that a whole saturation gives.
+#[cfg(test)]
 pub(super) fn build(
     k: &Saturation,
     consistent: bool,
@@ -622,6 +626,19 @@ pub(super) fn build(
     stop: &(dyn Fn() -> bool + Sync),
     budget: &dyn Fn(usize) -> bool,
 ) -> Result<(Taxonomy, usize), Halt> {
+    build_with_retained(k, consistent, threads, close, false, stop, budget)
+        .map(|(tax, bytes, _)| (tax, bytes))
+}
+
+pub(super) fn build_with_retained(
+    k: &Saturation,
+    consistent: bool,
+    threads: usize,
+    close: bool,
+    retain: bool,
+    stop: &(dyn Fn() -> bool + Sync),
+    budget: &dyn Fn(usize) -> bool,
+) -> Result<(Taxonomy, usize, Option<RetainedTaxonomy>), Halt> {
     // the classes the normalization met, by class id in parallel chunks
     let met = &k.interner.met;
     let found = super::par_map(met, threads, super::MIN_CLASSES, |at, chunk| {
@@ -673,6 +690,7 @@ pub(super) fn build(
                 memory: None,
             },
             bytes,
+            None,
         ));
     }
     let n = classes.len();
@@ -834,6 +852,18 @@ pub(super) fn build(
         stop,
         budget,
     )?;
+    let retained_top_subs = if retain && !close {
+        let mut ts: Vec<Ex> = Vec::with_capacity(top.len().saturating_add(top_hidden.len()));
+        for &p in &top {
+            ts.push(classes[p as usize].1);
+        }
+        ts.extend(top_hidden.iter().copied());
+        ts.sort_unstable();
+        ts.dedup();
+        ts
+    } else {
+        Vec::new()
+    };
     drop((top, top_hidden));
     for i in 0..n {
         if at_top[i] {
@@ -938,6 +968,21 @@ pub(super) fn build(
         nodes[j + 2].parents = ps;
     }
     debug_assert!(children_ascend(&nodes));
+    drop(subs);
+    let retained = if retain && !close {
+        RetainedTaxonomy::capture(
+            k,
+            &classes,
+            &nodes,
+            &at,
+            retained_top_subs,
+            bytes,
+            stop,
+            budget,
+        )?
+    } else {
+        None
+    };
     Ok((
         Taxonomy {
             nodes,
@@ -945,6 +990,7 @@ pub(super) fn build(
             memory: None,
         },
         bytes,
+        retained,
     ))
 }
 
@@ -1190,8 +1236,13 @@ fn sort_by_iri(mut v: Vec<(&Class, Ex)>, threads: usize) -> Vec<(&Class, Ex)> {
     joined(sorted)
 }
 
-/// The vectors joined in order, by moving their items.
-fn joined<T>(parts: Vec<Vec<T>>) -> Vec<T> {
+/// The vectors joined in order, by moving their items. When only one worker chunk exists
+/// (serial execution or inputs within `MIN_CLASSES`), returns that vector directly without
+/// allocating a second full buffer.
+fn joined<T>(mut parts: Vec<Vec<T>>) -> Vec<T> {
+    if parts.len() == 1 {
+        return parts.pop().unwrap();
+    }
     let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
     for p in parts {
         out.extend(p);
