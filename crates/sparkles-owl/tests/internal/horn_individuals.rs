@@ -941,8 +941,33 @@ fn at_least_above_one_beside_individuals_keeps_simple_role_and_bound_guards() {
     assert_eq!(ex.len(), 1, "{ex:#?}");
     assert_eq!(out.stats.tier, Tier::Horn);
 
-    // Cardinality above MAX_AT_LEAST (64) stays left out and reported.
+    // Cardinality above MAX_AT_LEAST (64) stays left out and reported on Tier::Horn when
+    // algebraic counting is disabled, and is taken whole by algebraic cardinality under
+    // default counting (item 603) while still rejecting non-simple roles.
+    let over_max = axioms(
+        "SubClassOf(:A ObjectMinCardinality(65 :r :C))
+         ClassAssertion(:A :a)",
+    );
+    for threads in [1, 8] {
+        let mut k = Classifier::of(&over_max);
+        let out = k
+            .classify(&Limits {
+                threads,
+                counting: false,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert_eq!(k.excluded().len(), 1, "{:#?}", k.excluded());
+        assert_eq!(out.stats.tier, Tier::Horn);
+    }
     let (out, ex) = run("SubClassOf(:A ObjectMinCardinality(65 :r :C))
+         ClassAssertion(:A :a)");
+    assert!(ex.is_empty(), "{ex:#?}");
+    assert_eq!(out.stats.tier, Tier::Horn);
+    assert_eq!(out.consistency, Consistency::Consistent);
+
+    let (out, ex) = run("TransitiveObjectProperty(:r)
+         SubClassOf(:A ObjectMinCardinality(65 :r :C))
          ClassAssertion(:A :a)");
     assert_eq!(ex.len(), 1, "{ex:#?}");
     assert_eq!(out.stats.tier, Tier::Horn);

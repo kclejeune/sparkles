@@ -3601,7 +3601,7 @@ impl Index {
         drop(new_sets);
         poll()?;
         if let (Some(a), Some(b)) = (&old.dl, &self.dl) {
-            b.changed(a, &mut changed, poll)?;
+            b.changed_with_heads(a, Some(&old.heads), &mut changed, poll)?;
         }
         Ok(changed)
     }

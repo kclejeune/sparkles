@@ -2044,6 +2044,9 @@ impl<S: Sink> Sink for Guard<'_, S> {
     fn subsumed_reads(&self) -> Option<&std::cell::Cell<usize>> {
         self.out.subsumed_reads()
     }
+    fn card_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        self.out.card_reads()
+    }
     fn busy(&self) -> bool {
         self.out.busy()
     }
@@ -2214,6 +2217,9 @@ impl<S: Sink> Sink for DlGuard<'_, S> {
     fn subsumed_reads(&self) -> Option<&std::cell::Cell<usize>> {
         self.out.subsumed_reads()
     }
+    fn card_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        self.out.card_reads()
+    }
     fn busy(&self) -> bool {
         self.out.busy()
     }
@@ -2347,6 +2353,9 @@ impl<S: Sink> Sink for CreditGuard<'_, S> {
     }
     fn subsumed_reads(&self) -> Option<&std::cell::Cell<usize>> {
         self.out.subsumed_reads()
+    }
+    fn card_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        self.out.card_reads()
     }
     fn busy(&self) -> bool {
         self.out.busy()
@@ -2750,6 +2759,9 @@ struct ActivationMeter {
     /// carried remainder `< SUBSUME_WORK_READS` of billed subsumption-skip reads
     /// ([`Sink::subsumed_reads`], item 1435)
     sub_reads: std::cell::Cell<usize>,
+    /// carried remainder `< WORK_READS` of billed algebraic cardinality reads
+    /// ([`Sink::card_reads`], item 603)
+    card_reads: std::cell::Cell<usize>,
 }
 
 /// Where a context's rules send their conclusions: to itself, applied in the same pass,
@@ -3098,6 +3110,11 @@ pub trait Sink {
     /// Carried remainder of billed subsumption-skip reads for this activation (item 1435),
     /// shared across rules so repeated short skipped checks still accrue work.
     fn subsumed_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        None
+    }
+    /// Carried remainder of billed algebraic cardinality reads for this activation (item 603),
+    /// kept per-activation so parallel `dl_steps` threads never race on work billing.
+    fn card_reads(&self) -> Option<&std::cell::Cell<usize>> {
         None
     }
     /// what the contexts of Tier D share
@@ -3573,6 +3590,9 @@ impl Sink for Out<'_, '_> {
     }
     fn subsumed_reads(&self) -> Option<&std::cell::Cell<usize>> {
         Some(&self.meter.sub_reads)
+    }
+    fn card_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        Some(&self.meter.card_reads)
     }
 
     #[inline]

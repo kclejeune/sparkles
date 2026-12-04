@@ -733,10 +733,11 @@ fn the_fixtures_with_minimums_keep_their_answers_with_the_order() {
     // that derive only their least unions (item 969) keep three more within it with the
     // order and two more without it. Item 1555 gave the holders of `sriq-010`'s minimums
     // their own witness terms beside its loop, and algebraic cardinality reasoning with
-    // metered solver work brings `sriq-010` back within the default bound in both modes.
+    // scoped disjunctive-clause evaluation brings both `sriq-010` and the remaining
+    // unordered case within the default bound (205/206 in both modes).
     assert_eq!(
         (within_on, within_off),
-        (205, 204),
+        (205, 205),
         "the cases within the bound with the order and without it"
     );
 }

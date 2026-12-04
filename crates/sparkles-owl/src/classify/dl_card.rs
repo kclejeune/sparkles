@@ -9834,6 +9834,228 @@ impl CardIx {
             + self.tracked_roles.len() * size_of::<Role>()
             + self.bg.logical_bytes()
     }
+
+    /// Whether `self` and `other` have the exact same compact-minimum holders and bounds
+    /// (`kind == Min && n > max_min`).
+    pub(crate) fn same_compact_mins_poll<E>(
+        &self,
+        other: &Self,
+        max_min: u64,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.compact_min_holders.len() != other.compact_min_holders.len() {
+            return Ok(false);
+        }
+        for &h in &self.compact_min_holders {
+            tick(1)?;
+            if !other.compact_min_holders.contains(&h) {
+                return Ok(false);
+            }
+            let Some(a_ids) = self.by_holder.get(&h) else {
+                return Ok(false);
+            };
+            let Some(b_ids) = other.by_holder.get(&h) else {
+                return Ok(false);
+            };
+            let mut a_count = 0usize;
+            for &aid in a_ids {
+                tick(1)?;
+                let ap = &self.premises[aid as usize];
+                if ap.kind == CardKind::Min && ap.n > max_min {
+                    a_count += 1;
+                    if !b_ids.iter().any(|&bid| {
+                        let bp = &other.premises[bid as usize];
+                        bp.kind == CardKind::Min
+                            && bp.n == ap.n
+                            && bp.role == ap.role
+                            && bp.filler == ap.filler
+                    }) {
+                        return Ok(false);
+                    }
+                }
+            }
+            let b_count = b_ids
+                .iter()
+                .filter(|&&bid| {
+                    let bp = &other.premises[bid as usize];
+                    bp.kind == CardKind::Min && bp.n > max_min
+                })
+                .count();
+            if a_count != b_count {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Cooperatively compares every semantic table in `self` and `other` without allocating.
+    pub(crate) fn equals_poll<E>(
+        &self,
+        other: &Self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.premises.len() != other.premises.len()
+            || self.targets.len() != other.targets.len()
+            || self.universals.len() != other.universals.len()
+            || self.subset_exists.len() != other.subset_exists.len()
+            || self.ex_to_atom.len() != other.ex_to_atom.len()
+            || self.exist_filler.len() != other.exist_filler.len()
+            || self.disjoint_with_atom.len() != other.disjoint_with_atom.len()
+            || self.filler_disj_tags.len() != other.filler_disj_tags.len()
+            || self.tracked_roles.len() != other.tracked_roles.len()
+            || self.bg.role_supers.len() != other.bg.role_supers.len()
+            || self.bg.role_disjoint.len() != other.bg.role_disjoint.len()
+            || self.bg.role_ranges.len() != other.bg.role_ranges.len()
+            || self.bg.atom_subs.len() != other.bg.atom_subs.len()
+            || self.bg.atom_disjoint.len() != other.bg.atom_disjoint.len()
+            || self.bg.atom_clauses.len() != other.bg.atom_clauses.len()
+            || self.bg.atom_caps.len() != other.bg.atom_caps.len()
+            || self.bg.projection_incomplete != other.bg.projection_incomplete
+        {
+            return Ok(false);
+        }
+        for (a, b) in self.premises.iter().zip(&other.premises) {
+            tick(1)?;
+            if a != b {
+                return Ok(false);
+            }
+        }
+        for (a, b) in self.targets.iter().zip(&other.targets) {
+            tick(1)?;
+            if a != b {
+                return Ok(false);
+            }
+        }
+        for (k, v) in &self.universals {
+            tick(1)?;
+            if other.universals.get(k) != Some(v) {
+                return Ok(false);
+            }
+        }
+        for (a, b) in self.subset_exists.iter().zip(&other.subset_exists) {
+            tick(1)?;
+            if a != b {
+                return Ok(false);
+            }
+        }
+        for (k, v) in &self.ex_to_atom {
+            tick(1)?;
+            if other.ex_to_atom.get(k) != Some(v) {
+                return Ok(false);
+            }
+        }
+        for (k, v) in &self.exist_filler {
+            tick(1)?;
+            if other.exist_filler.get(k) != Some(v) {
+                return Ok(false);
+            }
+        }
+        for (k, v) in &self.disjoint_with_atom {
+            tick(1)?;
+            if other.disjoint_with_atom.get(k) != Some(v) {
+                return Ok(false);
+            }
+        }
+        for (k, v) in &self.filler_disj_tags {
+            tick(1)?;
+            if other.filler_disj_tags.get(k) != Some(v) {
+                return Ok(false);
+            }
+        }
+        for r in &self.tracked_roles {
+            tick(1)?;
+            if !other.tracked_roles.contains(r) {
+                return Ok(false);
+            }
+        }
+        for (k, v) in &self.bg.role_supers {
+            tick(1)?;
+            if other.bg.role_supers.get(k) != Some(v) {
+                return Ok(false);
+            }
+        }
+        for (a, b) in self.bg.role_disjoint.iter().zip(&other.bg.role_disjoint) {
+            tick(1)?;
+            if a != b {
+                return Ok(false);
+            }
+        }
+        for (a, b) in self.bg.role_ranges.iter().zip(&other.bg.role_ranges) {
+            tick(1)?;
+            if a != b {
+                return Ok(false);
+            }
+        }
+        for (a, b) in self.bg.atom_subs.iter().zip(&other.bg.atom_subs) {
+            tick(1)?;
+            if a != b {
+                return Ok(false);
+            }
+        }
+        for (a, b) in self.bg.atom_disjoint.iter().zip(&other.bg.atom_disjoint) {
+            tick(1)?;
+            if a != b {
+                return Ok(false);
+            }
+        }
+        for (a, b) in self.bg.atom_clauses.iter().zip(&other.bg.atom_clauses) {
+            tick(1)?;
+            if a != b {
+                return Ok(false);
+            }
+        }
+        for (a, b) in self.bg.atom_caps.iter().zip(&other.bg.atom_caps) {
+            tick(1)?;
+            if a != b {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Marks every expression `e < changed.len()` that can trigger `algebraic_card` or
+    /// `algebraic_card_on_clause` in an unrooted kept context.
+    pub(crate) fn mark_triggers_poll<E>(
+        &self,
+        old_heads: Option<&[super::index::Head]>,
+        changed: &mut [bool],
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for &e in self.by_holder.keys() {
+            tick(1)?;
+            if let Some(c) = changed.get_mut(e as usize) {
+                *c = true;
+            }
+        }
+        for &e in &self.target_guards {
+            tick(1)?;
+            if let Some(c) = changed.get_mut(e as usize) {
+                *c = true;
+            }
+        }
+        for &e in self.universals.keys() {
+            tick(1)?;
+            if let Some(c) = changed.get_mut(e as usize) {
+                *c = true;
+            }
+        }
+        if let Some(heads) = old_heads {
+            for (e, h) in heads.iter().enumerate().take(changed.len()) {
+                tick(1)?;
+                let hit = match h.node {
+                    super::index::Node::Forall(r, _) | super::index::Node::Exist(r, _) => {
+                        self.tracked_roles.contains(&r)
+                    }
+                    super::index::Node::SelfLoop(_) => true,
+                    _ => false,
+                };
+                if hit {
+                    changed[e] = true;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
