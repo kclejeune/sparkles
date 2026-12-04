@@ -5799,69 +5799,7 @@ mod tests {
     /// `publish_fence`, so `try_write()` stays `Some` and this test fails deterministically.
     #[test]
     fn grouped_drive_sealed_acquires_publish_fence_before_group_vocab() {
-        use std::sync::{Condvar, Mutex};
-        use std::time::{Duration, Instant};
-
-        struct BoundedGate {
-            state: Mutex<(bool, bool)>,
-            cv: Condvar,
-        }
-        impl BoundedGate {
-            fn new() -> Arc<Self> {
-                Arc::new(Self {
-                    state: Mutex::new((false, false)),
-                    cv: Condvar::new(),
-                })
-            }
-            fn enter_and_wait(&self, timeout: Duration) {
-                let deadline = Instant::now() + timeout;
-                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                g.0 = true;
-                self.cv.notify_all();
-                while !g.1 {
-                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                        break;
-                    };
-                    let (next, res) = self
-                        .cv
-                        .wait_timeout(g, rem)
-                        .unwrap_or_else(|e| e.into_inner());
-                    g = next;
-                    if res.timed_out() {
-                        break;
-                    }
-                }
-            }
-            fn wait_entered(&self, timeout: Duration) -> bool {
-                let deadline = Instant::now() + timeout;
-                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                while !g.0 {
-                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                        return false;
-                    };
-                    let (next, res) = self
-                        .cv
-                        .wait_timeout(g, rem)
-                        .unwrap_or_else(|e| e.into_inner());
-                    g = next;
-                    if res.timed_out() && !g.0 {
-                        return false;
-                    }
-                }
-                true
-            }
-            fn release(&self) {
-                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                g.1 = true;
-                self.cv.notify_all();
-            }
-        }
-        struct ReleaseOnDrop(Arc<BoundedGate>);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                self.0.release();
-            }
-        }
+        use crate::store::branching::BoundedGate;
 
         let dir = tempfile::tempdir().unwrap();
         let main = Store::open(
@@ -5887,7 +5825,7 @@ mod tests {
         );
 
         let res = std::thread::scope(|s| {
-            let _release_gate = ReleaseOnDrop(Arc::clone(&gate));
+            let _release_gate = gate.release_on_drop();
             let d = &dev;
             let t = s.spawn(move || insert(d, "grouped-pf-before-vocab"));
             assert!(

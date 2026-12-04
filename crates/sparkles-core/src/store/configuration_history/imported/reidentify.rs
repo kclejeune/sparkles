@@ -462,7 +462,13 @@ impl DiskClosure {
                     "imported legacy base is missing its original physical assignment",
                 ));
             }
-            self.verify_legacy_unbound_base(actual.commit.seq, preparation)?;
+            context::verify_legacy_unbound_base(
+                self.nodes
+                    .iter()
+                    .map(|node| (&node.directory, &node.descriptor.value)),
+                actual.commit.seq,
+                preparation,
+            )?;
         } else {
             native.generation(
                 family_root,
@@ -472,38 +478,6 @@ impl DiskClosure {
             )?;
         }
         Ok(native)
-    }
-
-    fn verify_legacy_unbound_base(&self, seq: u64, preparation: &Preparation) -> Result<()> {
-        let mut covered_by_source = false;
-        for node in &self.nodes {
-            preparation.check()?;
-            let Some(main_root) = node.descriptor.value.roots.get("main") else {
-                continue;
-            };
-            if main_root.head < seq {
-                continue;
-            }
-            covered_by_source = true;
-            let mut header = documents::source_header(
-                &node.directory,
-                &node.descriptor.value,
-                "main",
-                preparation,
-            )?;
-            header.generation_using(
-                preparation,
-                seq,
-                ConfigurationBinding::LegacyUnbound,
-                &mut |_| Ok(()),
-            )?;
-        }
-        if !covered_by_source {
-            return Err(managed_history::unavailable(
-                "imported legacy base has no declared source covering its sequence",
-            ));
-        }
-        preparation.check()
     }
 
     /// Return whether `gen_name` declares any imported WAL intervals.
