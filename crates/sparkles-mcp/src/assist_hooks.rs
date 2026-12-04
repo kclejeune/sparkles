@@ -61,7 +61,7 @@ pub type SeedCommunitiesHook = fn(
 ) -> Result<SeedCommunities, sparkles::error::Error>;
 
 /// Hook providing extra HTTP routes for local routers such as `sparkles memory --loc`.
-pub type ExtraRoutesHook = fn(&Arc<AppState>) -> sparkles_runtime::http::ExtraRoutes;
+pub type ExtraRoutesHook = fn(&Arc<AppState>) -> sparkles_http::ExtraRoutes;
 
 /// Function-pointer hook table installed per [`AppState`] instance (via
 /// `AppStateBuilder::with_extension(Arc::new(hooks))` or [`install_assist_hooks`]) so

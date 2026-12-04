@@ -12,6 +12,7 @@ doctest = false
 
 [dependencies]
 sparkles-runtime = { workspace = true, features = ["mcp"] }
+sparkles-http = { workspace = true, features = ["mcp"] }
 sparkles-mcp.workspace = true
 sparkles = { workspace = true, features = ["zstd", "brotli"] }
 sparkles-memory-import.workspace = true
@@ -60,17 +61,17 @@ tracing-subscriber.workspace = true
 
 [features]
 default = ["reasoning", "ontology", "shacl", "shex", "text", "geo", "otel", "auth", "backup", "fmt", "graphql", "memory", "pdf", "pdf-ocr", "office"]
-reasoning = ["sparkles-runtime/reasoning", "sparkles-mcp/reasoning", "sparkles/reasoning"]
-ontology = ["reasoning", "sparkles-runtime/ontology", "sparkles-mcp/ontology", "sparkles/ontology"]
-shacl = ["sparkles-runtime/shacl", "sparkles-mcp/shacl", "sparkles/shacl"]
-shex = ["sparkles-runtime/shex", "sparkles-mcp/shex", "sparkles/shex"]
-text = ["sparkles-runtime/text", "sparkles-mcp/text", "sparkles/text"]
-geo = ["sparkles-runtime/geo", "sparkles-mcp/geo", "sparkles/geo"]
-auth = ["sparkles-runtime/auth", "sparkles-mcp/auth"]
-backup = ["sparkles-runtime/backup", "sparkles-mcp/backup"]
-otel = ["sparkles-runtime/otel", "sparkles-mcp/otel"]
-fmt = ["dep:sparkles-fmt", "sparkles-runtime/fmt", "sparkles-mcp/fmt", "sparkles/fmt"]
-graphql = ["sparkles-runtime/graphql", "sparkles-mcp/graphql"]
+reasoning = ["sparkles-runtime/reasoning", "sparkles-http/reasoning", "sparkles-mcp/reasoning", "sparkles/reasoning"]
+ontology = ["reasoning", "sparkles-runtime/ontology", "sparkles-http/ontology", "sparkles-mcp/ontology", "sparkles/ontology"]
+shacl = ["sparkles-runtime/shacl", "sparkles-http/shacl", "sparkles-mcp/shacl", "sparkles/shacl"]
+shex = ["sparkles-runtime/shex", "sparkles-http/shex", "sparkles-mcp/shex", "sparkles/shex"]
+text = ["sparkles-runtime/text", "sparkles-http/text", "sparkles-mcp/text", "sparkles/text"]
+geo = ["sparkles-runtime/geo", "sparkles-http/geo", "sparkles-mcp/geo", "sparkles/geo"]
+auth = ["sparkles-runtime/auth", "sparkles-http/auth", "sparkles-mcp/auth"]
+backup = ["sparkles-runtime/backup", "sparkles-http/backup", "sparkles-mcp/backup"]
+otel = ["sparkles-runtime/otel", "sparkles-http/otel", "sparkles-mcp/otel"]
+fmt = ["dep:sparkles-fmt", "sparkles-runtime/fmt", "sparkles-http/fmt", "sparkles-mcp/fmt", "sparkles/fmt"]
+graphql = ["sparkles-runtime/graphql", "sparkles-http/graphql", "sparkles-mcp/graphql"]
 memory = ["auth", "sparkles-mcp/memory"]
 pdf = ["dep:pdf-inspector"]
 pdf-ocr = ["pdf", "pdf-inspector/ocr"]

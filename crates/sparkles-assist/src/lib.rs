@@ -23,7 +23,7 @@ pub use sparkles_runtime::{
 pub(crate) mod router_tests;
 
 pub mod http {
-    pub use sparkles_runtime::http::*;
+    pub use sparkles_http::*;
 
     pub fn router(state: std::sync::Arc<crate::state::AppState>) -> axum::Router {
         crate::router(state)
@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 /// All HTTP routes provided by `sparkles-assist` (Ask, Explain, Ingest, Memory
 /// maintenance, and GraphRAG).
-pub fn routes(state: &Arc<AppState>) -> sparkles_runtime::http::ExtraRoutes {
+pub fn routes(state: &Arc<AppState>) -> sparkles_http::ExtraRoutes {
     install_hooks(state);
     let app = Router::new()
         .merge(ask::http::routes())
@@ -48,7 +48,7 @@ pub fn routes(state: &Arc<AppState>) -> sparkles_runtime::http::ExtraRoutes {
         .merge(ingest::http::routes())
         .merge(ingest::maintain::routes())
         .merge(graphrag::http::routes());
-    sparkles_runtime::http::ExtraRoutes::new(app)
+    sparkles_http::ExtraRoutes::new(app)
 }
 
 /// Combined Prometheus metrics contributed by `sparkles-mcp` and `sparkles-assist`
@@ -151,7 +151,7 @@ pub fn install_hooks(state: &AppState) {
 pub fn router(state: Arc<AppState>) -> Router {
     install_hooks(&state);
     let extra = sparkles_mcp::routes(&state).merge(routes(&state));
-    sparkles_runtime::http::router_with_extra(state, extra)
+    sparkles_http::router_with_extra(state, extra)
 }
 
 #[cfg(test)]
