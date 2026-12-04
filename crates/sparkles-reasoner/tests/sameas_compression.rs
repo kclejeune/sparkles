@@ -1234,6 +1234,39 @@ fn datatype_builtin_admission_is_order_independent() {
     }
 }
 
+// ================================================== Sol review r3 regressions ===
+
+/// r3 P1: A diagonal `owl:sameAs` head whose endpoint is bound by `listMember(?l, ?x)` must
+/// not widen the concrete asserted list element `ex:a` to the rest of its equivalence class.
+#[test]
+fn list_member_diagonal_sameas_head_falls_back_with_exact_parity() {
+    let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+    let rules = format!(
+        "{FIVE_EQ_RULES}\n[list-diag: (ex:holder ex:list ?l), listMember(?l, ?x) -> (?x owl:sameAs ?x)]\n"
+    );
+    let ttl = "
+        ex:holder ex:list ( ex:a ) .
+        ex:a owl:sameAs ex:b .
+    ";
+    assert_custom_rules_parity(&rules, ttl, "list-member-diagonal-sameas-head");
+    let s = store(ttl);
+    let c = infer_compressed(s.snapshot(), &Profile::Rules(rules), &opts_compressed()).unwrap();
+    assert!(
+        !c.is_compressed(),
+        "listMember-bound diagonal sameAs head must fall back"
+    );
+    assert!(
+        c.entails(&Triple::new(ex_iri("a"), same_as.clone(), ex_term("a")))
+            .unwrap(),
+        "ex:a owl:sameAs ex:a must be derived"
+    );
+    assert!(
+        !c.entails(&Triple::new(ex_iri("b"), same_as, ex_term("b")))
+            .unwrap(),
+        "ex:b owl:sameAs ex:b must not be derived"
+    );
+}
+
 #[test]
 #[ignore = "manual release scaling benchmark: mbx test --release -p sparkles-reasoner --test sameas_compression bench_sameas_clique_scaling -- --ignored --nocapture"]
 fn bench_sameas_clique_scaling() {

@@ -246,20 +246,19 @@ impl EquivTable {
 
     /// Derived diagonal `owl:sameAs` terms (`(x, owl:sameAs, x)` not asserted in `base`
     /// and not already emitted by a reflexive `!irreflexive` plural class), sorted and
-    /// deduplicated, charged to `budget`, polling `cancel` during class walks.
+    /// deduplicated, charged to `budget`, polling `stopped` during class walks.
     pub(crate) fn try_extra_derived_selfs(
         &self,
         budget: &Arc<Budget>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        stopped: &dyn Fn() -> bool,
     ) -> anyhow::Result<(Vec<u64>, Held)> {
-        let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
-        if is_cancelled() {
+        if stopped() {
             anyhow::bail!("reasoning cancelled");
         }
         let mut ticks = 0usize;
         let mut check_cancel = || -> anyhow::Result<()> {
             ticks += 1;
-            if ticks & 0x3FF == 0 && is_cancelled() {
+            if ticks & 0x3FF == 0 && stopped() {
                 anyhow::bail!("reasoning cancelled");
             }
             Ok(())
@@ -295,7 +294,7 @@ impl EquivTable {
                 out.push(r);
             }
         }
-        if is_cancelled() {
+        if stopped() {
             anyhow::bail!("reasoning cancelled");
         }
         out.sort_unstable();
@@ -1049,13 +1048,8 @@ fn rule_same_as_self_mode(
     let is_symp = is_prp_symp(r, guard.rdf_type, sym_prop);
     let var_constrained_by_builtin = |v: usize| -> bool {
         r.builtins.iter().any(|b| {
-            matches!(
-                b.kind,
-                BuiltinKind::NotEqual
-                    | BuiltinKind::Equal
-                    | BuiltinKind::IsDType
-                    | BuiltinKind::NotDType
-            ) && b.args.contains(&Slot::Var(v))
+            !matches!(b.kind, BuiltinKind::IsLiteral | BuiltinKind::NotLiteral)
+                && b.args.contains(&Slot::Var(v))
         })
     };
     let mut mode = SameAsSelfMode::None;
@@ -1370,40 +1364,28 @@ impl SameAsSchemaGuard {
         false
     }
 
-    /// Verify that `base` has no non-standard schema axioms on `owl:sameAs`, polling
-    /// `stopped` periodically (including across skipped `(sameAs, sameAs, _)` rows).
+    /// Verify that `base` has no non-standard schema axioms on `owl:sameAs`, metering raw
+    /// store rows so cancellation and deadlines are checked even across rows discarded by
+    /// input-graph filtering or skipped `(owl:sameAs, owl:sameAs, _)` edges.
     pub(crate) fn base_has_custom(
         &self,
         base: &crate::facts::Base,
-        stopped: &dyn Fn() -> bool,
+        check_stop: &mut dyn FnMut() -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
-        if stopped() {
-            return Ok(false);
-        }
+        check_stop()?;
         let mut custom = false;
-        let mut aborted = false;
-        let mut ticks = 0usize;
-        base.for_each(Some(self.same_as), None, None, |t| {
-            ticks += 1;
-            if ticks & 0x3FF == 0 && stopped() {
-                aborted = true;
-                return false;
-            }
+        base.for_each_metered(Some(self.same_as), None, None, &mut |_| check_stop(), |t| {
             if t[1] != self.same_as && self.is_custom(&t) {
                 custom = true;
                 return false;
             }
             true
         })?;
-        if custom || aborted || stopped() {
-            return Ok(custom);
+        if custom {
+            return Ok(true);
         }
-        base.for_each(None, None, Some(self.same_as), |t| {
-            ticks += 1;
-            if ticks & 0x3FF == 0 && stopped() {
-                aborted = true;
-                return false;
-            }
+        check_stop()?;
+        base.for_each_metered(None, None, Some(self.same_as), &mut |_| check_stop(), |t| {
             if t[1] != self.same_as && self.is_custom(&t) {
                 custom = true;
                 return false;
@@ -1640,7 +1622,8 @@ pub(crate) fn stream_derived_ids(
             }
         }
         if !stopped {
-            let (extra_selfs, _selfs_held) = eq.try_extra_derived_selfs(g.budget(), cancel)?;
+            let (extra_selfs, _selfs_held) =
+                eq.try_extra_derived_selfs(g.budget(), &is_cancelled)?;
             for x in extra_selfs {
                 check_cancel()?;
                 let cand = [x, same_as, x];
@@ -2470,22 +2453,25 @@ mod tests {
 
     #[test]
     fn preprocessing_scans_poll_cancellation_mid_walk() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // 1. `SameAsSchemaGuard::base_has_custom` polls `stopped` while skipping a long run
-        //    of `(owl:sameAs, owl:sameAs, ?o)` rows.
+        // 1. `SameAsSchemaGuard::base_has_custom` polls through `Base::for_each_metered`
+        //    even when every row in the `Osp` scan belongs to an unselected named graph
+        //    and is discarded before the callback.
         let store = sparkles_core::store::Store::in_memory(Default::default());
-        let mut ttl = String::from(
+        let mut trig = String::from(
             "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
-             @prefix ex: <http://ex.org/> .\n",
+             @prefix ex: <http://ex.org/> .\n\
+             <http://ex.org/unselected> {\n",
         );
-        for i in 0..3_000 {
-            ttl += &format!("owl:sameAs owl:sameAs ex:o{i} .\n");
+        for i in 0..4_500 {
+            trig += &format!("  ex:item{i} ex:p owl:sameAs .\n");
         }
+        trig += "}\n";
         store
             .load(&[sparkles_core::io::Source::from_bytes(
-                ttl.into_bytes(),
-                sparkles_core::io::RdfFormat::Turtle,
+                trig.into_bytes(),
+                sparkles_core::io::RdfFormat::TriG,
                 None,
             )])
             .unwrap();
@@ -2497,28 +2483,43 @@ mod tests {
             )))
             .unwrap();
         let guard = SameAsSchemaGuard::new(same_as, &terms).unwrap();
+        // Select only the empty default graph so all 4,500 named-graph rows are filtered out.
         let base = crate::facts::Base::new(snap, &[sparkles_core::id::Id::DEFAULT_GRAPH]).unwrap();
 
+        // Poll 1 = entry check, Poll 2 = between-scan check (subject scan is empty),
+        // Poll 3 = first 1,024 raw rows discarded by graph filtering inside `Osp`.
+        // Refusing on poll 3 proves inner raw-row polling ran and stopped well before
+        // scanning all 4,500 rows (which would trigger 4+ inner polls).
         let polls = AtomicUsize::new(0);
-        let stopped = || polls.fetch_add(1, Ordering::Relaxed) >= 2;
-        let custom = guard.base_has_custom(&base, &stopped).unwrap();
-        assert!(!custom);
-        assert!(
-            polls.load(Ordering::Relaxed) >= 2,
-            "base_has_custom must poll stopped during skipped (sameAs, sameAs, ?o) scan"
-        );
+        let err = guard
+            .base_has_custom(&base, &mut || {
+                let n = polls.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= 3 {
+                    anyhow::bail!("reasoning cancelled at poll {n}");
+                }
+                Ok(())
+            })
+            .expect_err("base_has_custom must cancel mid-scan across unselected-graph rows");
+        assert!(err.to_string().contains("cancelled at poll 3"), "{err:#}");
+        assert_eq!(polls.load(Ordering::Relaxed), 3);
 
-        // 2. `EquivTable::try_extra_derived_selfs` polls `cancel` mid-walk on a large class.
+        // 2. `EquivTable::try_extra_derived_selfs` polls `stopped` mid-walk on a large class
+        //    (entry poll returns false; inner class walk triggers poll 2 at tick 1,024).
         let budget = Budget::unlimited();
         let mut uf = EquivTable::new(1, true, FxHashSet::default(), &budget).unwrap();
-        for i in 0..3_000u64 {
+        for i in 0..4_000u64 {
             uf.union(10_000 + i, 10_001 + i).unwrap();
         }
         uf.record_derived_self_class(10_000).unwrap();
-        let cancel = AtomicBool::new(true);
-        let err = uf
-            .try_extra_derived_selfs(&budget, Some(&cancel))
-            .expect_err("try_extra_derived_selfs must honor cancellation");
-        assert!(err.to_string().contains("cancelled"), "{err:#}");
+        let walk_polls = AtomicUsize::new(0);
+        let err2 = uf
+            .try_extra_derived_selfs(&budget, &|| walk_polls.fetch_add(1, Ordering::Relaxed) >= 1)
+            .expect_err("try_extra_derived_selfs must cancel mid-class-walk");
+        assert!(err2.to_string().contains("cancelled"), "{err2:#}");
+        assert_eq!(
+            walk_polls.load(Ordering::Relaxed),
+            2,
+            "entry poll (1) passes; inner class-walk poll (2) stops early"
+        );
     }
 }

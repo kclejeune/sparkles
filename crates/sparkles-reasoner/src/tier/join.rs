@@ -375,7 +375,7 @@ impl BinaryJoinSpec {
             let mut pos = 0;
             while pos < ids.len() {
                 ticks += 1;
-                if ticks & 0x3FF == 0 && stopped() {
+                if ticks & 0x3F == 0 && stopped() {
                     return Ok((Vec::new(), held));
                 }
                 let mut end = (pos + JOIN_CHUNK).min(ids.len());
@@ -1220,8 +1220,47 @@ mod tests {
         assert_eq!(slices[0].start, 0);
         assert_eq!(slices[0].end, 5_000);
 
-        // Verify `stopped` aborts `slices` promptly.
-        let (stopped_slices, _) = spec.slices(&g, &budget, &|| true).unwrap();
+        // Verify inner slice-loop polling cancels mid-slicing (entry & run-entry polls
+        // return false; inner poll at slice 64 stops before finishing all ~70 slices).
+        let mut g2 = Graph::with_base_in(
+            Arc::new(
+                crate::facts::Base::new(store.snapshot(), &[sparkles_core::id::Id::DEFAULT_GRAPH])
+                    .unwrap(),
+            ),
+            &budget,
+        )
+        .unwrap();
+        let ds2 = g2.len();
+        let n_rows = (JOIN_CHUNK * 70) as u64;
+        let mut batch2: Vec<Triple> = (0..n_rows).map(|i| [10_000 + i, p0, 20_000]).collect();
+        batch2.push([10_000, p1, 30_000]);
+        g2.try_add_batch(batch2).unwrap();
+        let de2 = g2.len();
+        let steps2 = vec![
+            Step::Atom {
+                atom: 0,
+                lo: ds2,
+                hi: de2,
+            },
+            Step::Atom {
+                atom: 1,
+                lo: 0,
+                hi: de2,
+            },
+        ];
+        let spec2 = BinaryJoinSpec::detect(&g2, &rule, &steps2, None).expect("eligible");
+        let slice_polls = std::sync::atomic::AtomicUsize::new(0);
+        let (stopped_slices, _) = spec2
+            .slices(&g2, &budget, &|| {
+                // Poll 1 = entry, Poll 2 = run loop entry, Poll 3 = inner while loop at tick 64.
+                slice_polls.fetch_add(1, Ordering::Relaxed) >= 2
+            })
+            .unwrap();
         assert!(stopped_slices.is_empty());
+        assert_eq!(
+            slice_polls.load(Ordering::Relaxed),
+            3,
+            "entry (1) and run-entry (2) pass; inner loop poll (3) aborts mid-slicing"
+        );
     }
 }

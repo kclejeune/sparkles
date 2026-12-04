@@ -3389,10 +3389,13 @@ fn setup_same_as_compression(
         return Ok(None);
     };
     if let Some(base) = g.base() {
-        let custom = guard.base_has_custom(base, &|| limits.stopped())?;
-        if limits.stopped() {
-            return Err(limits.stop_error());
-        }
+        let custom = guard.base_has_custom(base, &mut || {
+            if limits.stopped() {
+                Err(limits.stop_error())
+            } else {
+                Ok(())
+            }
+        })?;
         if custom {
             return Ok(None);
         }
