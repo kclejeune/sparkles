@@ -176,7 +176,7 @@ pub fn qparse(a: QparseArgs, opts: StoreOptions) -> Result<()> {
             "plan" | "opt" => {
                 let s = match store.take() {
                     Some(s) => s,
-                    None => crate::open_or_load(a.loc.clone(), &a.data, opts.clone())?,
+                    None => crate::cli::common::open_or_load(a.loc.clone(), &a.data, opts.clone())?,
                 };
                 let qopts = QueryOptions {
                     base_iri: a.base.clone(),

@@ -1,0 +1,446 @@
+//! Shared CLI helpers: store options, write-time validation opening/reporting, remote
+//! dataset naming, and memory-profile flag parsing.
+
+use super::Cli;
+use super::commands::branch;
+use crate::{auth, server_memory, write_validation};
+use anyhow::{Context, Result, bail};
+use sparkles::io::Source;
+use sparkles::store::{Store, StoreOptions};
+use std::path::{Path, PathBuf};
+#[cfg(any(feature = "reasoning", feature = "shacl"))]
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum LogFormat {
+    Text,
+    Json,
+}
+
+pub(crate) fn report_index_overrides(
+    store: &Store,
+    vocab_codec: Option<sparkles::builder::VocabCodec>,
+    no_patterns: bool,
+) {
+    let saved = store.index_settings_layer();
+    if let (Some(requested), Some(saved)) = (vocab_codec, saved.vocab_codec)
+        && requested != saved
+    {
+        eprintln!(
+            "dataset index settings choose vocabulary codec {saved}. The --vocab-codec {requested} flag supplies the default"
+        );
+    }
+    if no_patterns && saved.patterns == Some(true) {
+        eprintln!(
+            "dataset index settings enable predicate patterns. The --no-patterns flag supplies the default"
+        );
+    }
+}
+
+pub(crate) fn cache_flags(cli: &Cli) -> server_memory::CacheFlags {
+    server_memory::CacheFlags {
+        memory_profile: cli.memory_profile,
+        cache_mb: cli.cache_mb,
+        result_cache_mb: cli.result_cache_mb,
+        service_cache_mb: cli.service_cache_mb,
+        history_cache_mb: cli.history_cache_mb,
+        #[cfg(feature = "reasoning")]
+        derived_table_cache_mb: cli.derived_table_cache_mb,
+    }
+}
+
+pub(crate) fn store_opts(cli: &Cli) -> StoreOptions {
+    let flags = cache_flags(cli);
+    #[cfg(feature = "reasoning")]
+    sparkles_reasoner::tables::set_capacity(server_memory::derived_table_cache_bytes(&flags));
+    sparkles::vector::set_budget(cli.vector_memory_mb << 20);
+    let sizes = server_memory::cache_sizes(&flags);
+    sparkles::algo::pool::configure(cli.algo_threads, cli.algo_max_threads_per_call);
+    sparkles::algo::cache::set_limit(cli.algo_cache_mb << 20);
+    sparkles::algo::pool::set_exact_betweenness_max(cli.algo_exact_betweenness_max);
+    auth::set_service_cache_mgmt(cli.service_cache_mgmt);
+    StoreOptions {
+        cache_bytes: sizes.blocks,
+        result_cache_bytes: sizes.results,
+        service_cache_bytes: sizes.service,
+        service_cache_ttl: std::time::Duration::from_secs(cli.service_cache_ttl),
+        service_cache_disk_bytes: cli.service_cache_disk_mb << 20,
+        union_default_graph: cli.union_default_graph,
+        aggregate_errors: cli
+            .aggregate_errors
+            .as_deref()
+            .map(|m| m.parse().expect("clap admits only the readings"))
+            .unwrap_or_default(),
+        history_cache_bytes: sizes.history,
+        history_max_generations: cli.history_max_generations,
+        max_snapshots: cli.max_snapshots,
+        max_branches: cli.max_branches,
+        max_branch_depth: cli.max_branch_depth,
+        max_prefixes: cli.max_prefixes,
+        commit_digests: cli.commit_digests,
+        wal_prealloc_bytes: cli.wal_prealloc_kb << 10,
+        group_commit: {
+            let (on, warning) = group_commit_setting(
+                cli.no_group_commit,
+                std::env::var("SPARKLES_GROUP_COMMIT").ok(),
+            );
+            if let Some(w) = warning {
+                tracing::warn!(target: "sparkles::server", "{w}");
+            }
+            on
+        },
+        change_log: !cli.no_change_log,
+        change_log_max_bytes: cli.change_log_mb << 20,
+        build: sparkles::builder::BuildOptions {
+            patterns: !cli.no_patterns,
+            pattern_bytes: cli.pattern_memory_mb << 20,
+            vocab_codec: cli.vocab_codec,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// A write rejected by write-time validation exits with status 3, its findings on stderr.
+pub(crate) fn rejected_exit(e: anyhow::Error) -> anyhow::Error {
+    if let Some(sparkles::Error::Rejected(r)) = e.downcast_ref::<sparkles::Error>() {
+        eprintln!("{r}");
+        if r.summary.guards.is_empty() {
+            print_validation_findings(&r.summary);
+        } else {
+            for section in &r.summary.guards {
+                eprintln!("{} ({}):", section.language.title(), section.status.name());
+                if let Some(error) = &section.shapes_error {
+                    eprintln!("  {error}");
+                }
+                print_validation_findings(section);
+            }
+        }
+        std::process::exit(3);
+    }
+    e
+}
+
+fn print_validation_findings(s: &sparkles::guard::ValidationSummary) {
+    for res in s.results.iter().take(10) {
+        let t = |k: &str| res[k]["value"].as_str().unwrap_or("").to_string();
+        if s.language == sparkles::guard::GuardLanguage::Shex {
+            // a ShEx result: node, shape (or START) and the first failure
+            let shape = match res["shape"]["type"].as_str() {
+                Some("start") => "START".to_string(),
+                _ => t("shape"),
+            };
+            let reason = res["reason"].as_str().unwrap_or("");
+            eprintln!("  {} @ {shape}: {reason}", t("node"));
+            continue;
+        }
+        let msg = res["messages"][0].as_str().unwrap_or("");
+        eprintln!(
+            "  {} at {}{}",
+            t("sourceConstraintComponent")
+                .rsplit('#')
+                .next()
+                .unwrap_or(""),
+            t("focusNode"),
+            if msg.is_empty() {
+                String::new()
+            } else {
+                format!(": {msg}")
+            }
+        );
+    }
+    if s.blocking > 10 {
+        eprintln!("  … {} more", s.blocking - 10);
+    }
+}
+
+/// A limit of inferred triples from the command line, where 0 means none.
+pub(crate) fn no_limit_if_zero(n: usize) -> usize {
+    if n == 0 { usize::MAX } else { n }
+}
+
+/// ` · validation passed in 14 ms`: the write-time validation of a CLI write, for its
+/// summary line (empty when the database is not validated).
+pub(crate) fn validation_note(v: Option<&sparkles::guard::ValidationSummary>) -> String {
+    use sparkles::guard::{GuardStatus, Strategy};
+    match v {
+        None => String::new(),
+        Some(v) if v.strategy == Strategy::None => format!(" · validation {}", v.status.name()),
+        Some(v) if v.status == GuardStatus::Warned => format!(
+            " · validation warned: {} blocking of {} results in {} ms",
+            v.blocking, v.total, v.millis
+        ),
+        Some(v) => format!(" · validation {} in {} ms", v.status.name(), v.millis),
+    }
+}
+
+/// Open a database for a CLI write, with its write-time validation installed (unless
+/// `--no-validate`, which skips it and says so).
+pub(crate) fn open_for_write(
+    loc: &Path,
+    opts: StoreOptions,
+    no_validate: bool,
+) -> Result<branch::Db> {
+    open_local_write(opts, no_validate, |opts| branch::open_db(loc, opts))
+}
+
+pub(crate) fn open_local_write(
+    mut opts: StoreOptions,
+    no_validate: bool,
+    open: impl FnOnce(StoreOptions) -> Result<branch::Db>,
+) -> Result<branch::Db> {
+    if no_validate {
+        opts.unvalidated_writes = true;
+    }
+    let store = open(opts)?;
+    if no_validate {
+        if store.guard_required() {
+            eprintln!("warning: --no-validate: write-time validation is skipped");
+        }
+        return Ok(store);
+    }
+    write_validation::install(&store)?;
+    Ok(store)
+}
+
+/// The dataset of a `--server` command, with the global `--branch` in the path form
+/// (`ds@branch`) that every dataset endpoint takes.
+pub(crate) fn remote_dataset(server: Option<&str>, dataset: Option<&str>) -> Result<String> {
+    if server.is_none() {
+        bail!("give --loc (a local database) or --server URL --dataset NAME");
+    }
+    let ds = dataset.context("--dataset NAME is required with --server")?;
+    Ok(branch::remote_name(ds))
+}
+
+#[cfg(not(feature = "auth"))]
+pub(crate) fn no_remote<T>(_: &str, _: bool) -> Result<T> {
+    bail!("--server: built without the remote client (cargo feature \"auth\")")
+}
+
+/// The dataset of an existing database directory, set up as the server sets it up
+/// (`sparkles::Dataset::open_with`). A directory that is not a database is an error,
+/// and nothing is created.
+pub(crate) fn open_dataset(loc: &Path, opts: StoreOptions) -> Result<sparkles::Dataset> {
+    if !loc.join("CURRENT").exists() {
+        bail!("{} is not a database directory", loc.display());
+    }
+    Ok(sparkles::Dataset::open_with(loc, opts)?)
+}
+
+/// A database directory, or the given files loaded into an in-memory store.
+pub(crate) fn open_or_load(
+    loc: Option<PathBuf>,
+    data: &[PathBuf],
+    opts: StoreOptions,
+) -> Result<branch::Db> {
+    Ok(match loc {
+        Some(l) => branch::open_db(&l, opts)?,
+        None => {
+            if branch::branch().is_some() {
+                bail!("--branch needs a database (--loc)");
+            }
+            let s = Store::in_memory(opts);
+            let sources = data
+                .iter()
+                .map(|f| Source::from_path(f, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            if !sources.is_empty() {
+                s.load(&sources)?;
+            }
+            s.into()
+        }
+    })
+}
+
+#[cfg(any(feature = "reasoning", feature = "shacl"))]
+pub(crate) fn validation_timeout(seconds: Option<f64>) -> Option<Duration> {
+    seconds.map(|seconds| {
+        if let Ok(duration) = Duration::try_from_secs_f64(seconds)
+            && Instant::now().checked_add(duration).is_some()
+        {
+            return duration;
+        }
+        eprintln!("error: --timeout must be a finite, representable number of nonnegative seconds");
+        std::process::exit(2)
+    })
+}
+
+/// Whether persistent stores group commits: on unless `--no-group-commit` is given or
+/// `SPARKLES_GROUP_COMMIT` is `off`, `false`, `no` or `0`. `on`, `true`, `yes`, `1` and an
+/// empty value keep it on. Any other value keeps it on too, with a warning to log, so a
+/// typo in an attempt to turn it off is not silent.
+pub(crate) fn group_commit_setting(no_flag: bool, env: Option<String>) -> (bool, Option<String>) {
+    let v = env.as_deref().map(|v| v.trim().to_ascii_lowercase());
+    let (on, warning) = match v.as_deref() {
+        None | Some("" | "on" | "true" | "yes" | "1") => (true, None),
+        Some("off" | "false" | "no" | "0") => (false, None),
+        Some(_) => {
+            let v = env.as_deref().unwrap_or_default();
+            (
+                true,
+                Some(if no_flag {
+                    format!(
+                        "SPARKLES_GROUP_COMMIT={v} is not recognised and is ignored; --no-group-commit turns group commit off"
+                    )
+                } else {
+                    format!(
+                        "SPARKLES_GROUP_COMMIT={v} is not recognised, so group commit stays on; use off to turn it off"
+                    )
+                }),
+            )
+        }
+    };
+    (on && !no_flag, warning)
+}
+
+#[cfg(test)]
+mod group_options_tests {
+    use super::*;
+    use crate::THREAD_STACK;
+    use clap::Parser;
+
+    #[test]
+    fn group_commit_is_on_by_default_and_turned_off_by_flag_or_variable() {
+        // The complete CLI parser needs the same stack as the server workers,
+        // rather than the test harness's smaller default thread stack.
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(|| {
+                let default = Cli::try_parse_from(["sparkles", "serve"]).unwrap();
+                assert!(!default.no_group_commit);
+                let off = Cli::try_parse_from(["sparkles", "--no-group-commit", "serve"]).unwrap();
+                assert!(off.no_group_commit);
+                let after =
+                    Cli::try_parse_from(["sparkles", "serve", "--no-group-commit"]).unwrap();
+                assert!(after.no_group_commit);
+                // the experimental opt-in is gone, now that grouping is the default
+                assert!(
+                    Cli::try_parse_from(["sparkles", "--experimental-group-commit", "serve"])
+                        .is_err()
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(group_commit_setting(false, None), (true, None));
+        assert_eq!(group_commit_setting(true, None), (false, None));
+        for v in ["off", "OFF", "false", "no", " 0 "] {
+            assert_eq!(
+                group_commit_setting(false, Some(v.into())),
+                (false, None),
+                "{v}"
+            );
+        }
+        for v in ["on", "1", "true", "yes", ""] {
+            assert_eq!(
+                group_commit_setting(false, Some(v.into())),
+                (true, None),
+                "{v}"
+            );
+        }
+        assert_eq!(group_commit_setting(true, Some("on".into())), (false, None));
+        // an unrecognised value keeps the default and says so
+        for v in ["disabled", "none", "of"] {
+            let (on, warning) = group_commit_setting(false, Some(v.into()));
+            assert!(on, "{v}");
+            assert!(warning.is_some_and(|w| w.contains(v)), "{v}");
+        }
+        // with the flag the warning does not claim that grouping stays on
+        let (on, warning) = group_commit_setting(true, Some("disabled".into()));
+        assert!(!on);
+        let warning = warning.unwrap();
+        assert!(
+            warning.contains("--no-group-commit") && !warning.contains("stays on"),
+            "{warning}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod server_memory_cli_tests {
+    use super::*;
+    use crate::THREAD_STACK;
+    use clap::Parser;
+    use sparkles::store::caches::CacheSizes;
+
+    fn sizes(args: &[&str]) -> CacheSizes {
+        let mut v = vec!["sparkles"];
+        v.extend_from_slice(args);
+        v.push("serve");
+        server_memory::cache_sizes(&cache_flags(&Cli::try_parse_from(v).unwrap()))
+    }
+
+    #[test]
+    fn profiles_set_defaults_and_flags_override_them() {
+        // the complete CLI parser needs the stack of the server's workers
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(|| {
+                assert_eq!(sizes(&[]), CacheSizes::default());
+                assert_eq!(sizes(&["--memory-profile", "small"]), CacheSizes::small());
+                let s = sizes(&["--memory-profile", "small", "--cache-mb", "512"]);
+                assert_eq!(s.blocks, 512 << 20);
+                assert_eq!(s.results, CacheSizes::small().results);
+                assert_eq!(sizes(&["--result-cache-mb", "0"]).results, 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn derived_table_cache_flag_preserves_defaults_and_rejects_overflow() {
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(|| {
+                for profile in ["default", "small"] {
+                    let cli =
+                        Cli::try_parse_from(["sparkles", "--memory-profile", profile, "serve"])
+                            .unwrap();
+                    assert_eq!(
+                        server_memory::derived_table_cache_bytes(&cache_flags(&cli)),
+                        sparkles_reasoner::tables::DEFAULT_CAPACITY
+                    );
+                }
+                let cli =
+                    Cli::try_parse_from(["sparkles", "serve", "--derived-table-cache-mb", "0"])
+                        .unwrap();
+                assert_eq!(
+                    server_memory::derived_table_cache_bytes(&cache_flags(&cli)),
+                    0
+                );
+                let maximum = (u64::MAX >> 20).to_string();
+                let cli = Cli::try_parse_from([
+                    "sparkles",
+                    "serve",
+                    "--derived-table-cache-mb",
+                    maximum.as_str(),
+                ])
+                .unwrap();
+                assert_eq!(
+                    server_memory::derived_table_cache_bytes(&cache_flags(&cli)),
+                    (u64::MAX >> 20) << 20
+                );
+                for bad in [
+                    "-1".to_string(),
+                    "not-a-size".to_string(),
+                    ((u64::MAX >> 20) + 1).to_string(),
+                ] {
+                    assert!(
+                        Cli::try_parse_from([
+                            "sparkles",
+                            "serve",
+                            "--derived-table-cache-mb",
+                            bad.as_str()
+                        ])
+                        .is_err()
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
