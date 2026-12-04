@@ -55,6 +55,8 @@ fn record(size: usize) {
 // to System. The counters only observe sizes and never inspect or change a pointer.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc`'s preconditions (`layout.size() > 0`),
+        // delegated directly to `System`.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             record(layout.size());
@@ -62,9 +64,13 @@ unsafe impl GlobalAlloc for Counting {
         pointer
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: caller upholds `GlobalAlloc::dealloc`'s preconditions that `pointer` was
+        // allocated by `System` with `layout`.
         unsafe { System.dealloc(pointer, layout) };
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::realloc`'s preconditions for `pointer`,
+        // `layout`, and `size`, delegated directly to `System`.
         let pointer = unsafe { System.realloc(pointer, layout, size) };
         if !pointer.is_null() {
             record(size);

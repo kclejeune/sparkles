@@ -77,6 +77,8 @@ impl Loaded {
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&cfg.weights, dtype, &device) }
             .map_err(cerr)?;
         let weight_bytes = {
+            // SAFETY: snapshot weight files are written to a staging directory and never
+            // modified once completed, so the mapping remains valid while reading metadata.
             let st = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&cfg.weights) }
                 .map_err(cerr)?;
             st.tensors()
