@@ -388,7 +388,14 @@ pub(crate) fn visible_key(
 
 impl Net<'_> {
     fn grow(&self, bytes: usize) -> Result<()> {
-        self.admission.map_or(Ok(()), |admit| admit(bytes as u64))
+        self.grow_u64(bytes as u64)
+    }
+
+    fn grow_u64(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.admission.map_or(Ok(()), |admit| admit(bytes))
     }
 
     fn toggle(&mut self, k: QuadKey, added: bool) -> Result<()> {
@@ -854,6 +861,644 @@ impl crate::history::ReadControl for DiffCursorControl<'_> {
     }
 }
 
+/// Minimum source quads before cross-generation `compare_states` switches from
+/// on-demand cached lookups + full sort to streaming dictionary-merged GSPO diff.
+const STREAMING_DIFF_MIN_ROWS: u64 = 4_096;
+
+#[inline]
+fn has_delta_slot(k: &Key) -> bool {
+    Id(k[0]).tag() == Tag::Delta
+        || Id(k[1]).tag() == Tag::Delta
+        || Id(k[2]).tag() == Tag::Delta
+        || Id(k[3]).tag() == Tag::Delta
+}
+
+fn memory_overflow() -> Error {
+    Error::BudgetExceeded(crate::Budget {
+        kind: crate::BudgetKind::Memory,
+        limit: u64::MAX,
+        requested: u64::MAX,
+    })
+}
+
+/// Admit capacity growth from `old_cap` to either `doubled` (falling back to exact
+/// `needed` under a tight memory budget) for elements of type `T`.
+fn admit_count_growth<T>(
+    old_cap: usize,
+    needed: usize,
+    doubled: usize,
+    net: &Net<'_>,
+) -> Result<usize> {
+    let elem = size_of::<T>() as u64;
+    let try_admit = |target: usize| -> Result<()> {
+        let delta = (target.saturating_sub(old_cap) as u64)
+            .checked_mul(elem)
+            .ok_or_else(memory_overflow)?;
+        net.grow_u64(delta)
+    };
+    match try_admit(doubled) {
+        Ok(()) => Ok(doubled),
+        Err(Error::BudgetExceeded(ref b))
+            if matches!(
+                b.kind,
+                crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+            ) && doubled > needed =>
+        {
+            try_admit(needed)?;
+            Ok(needed)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn admit_buf_growth(
+    buf: &mut Vec<u8>,
+    admitted_cap: &mut usize,
+    needed: usize,
+    net: &Net<'_>,
+) -> Result<()> {
+    if needed <= *admitted_cap {
+        return Ok(());
+    }
+    let old_cap = *admitted_cap;
+    let doubled = needed.max(old_cap.saturating_mul(2)).max(1024);
+    let target = admit_count_growth::<u8>(old_cap, needed, doubled, net)?;
+    if target > buf.capacity() {
+        buf.reserve_exact(target - buf.len());
+    }
+    *admitted_cap = target;
+    Ok(())
+}
+
+fn push_admitted_key(
+    vec: &mut Vec<Key>,
+    admitted_cap: &mut usize,
+    key: Key,
+    net: &Net<'_>,
+) -> Result<()> {
+    let needed = vec.len().checked_add(1).ok_or_else(memory_overflow)?;
+    if needed > *admitted_cap {
+        let old_cap = *admitted_cap;
+        let doubled = needed.max(old_cap.saturating_mul(2)).max(64);
+        let target = admit_count_growth::<Key>(old_cap, needed, doubled, net)?;
+        if target > vec.capacity() {
+            vec.reserve_exact(target - vec.len());
+        }
+        *admitted_cap = target;
+    }
+    vec.push(key);
+    Ok(())
+}
+
+/// Copy key `id` from `dvocab` into `buf`, admitting any buffer growth before allocation
+/// and without holding the delta-vocabulary lock across admission.
+fn copy_dvocab_key(
+    dvocab: &crate::vocab::DeltaVocab,
+    id: u64,
+    buf: &mut Vec<u8>,
+    admitted_cap: &mut usize,
+    net: &Net<'_>,
+) -> Result<bool> {
+    enum Step {
+        Done,
+        Missing,
+        Need(usize),
+    }
+    buf.clear();
+    let step = dvocab.with(|dv| match dv.get(id) {
+        None => Step::Missing,
+        Some(k) if k.len() <= *admitted_cap && k.len() <= buf.capacity() => {
+            buf.extend_from_slice(k);
+            Step::Done
+        }
+        Some(k) => Step::Need(k.len()),
+    });
+    match step {
+        Step::Missing => Ok(false),
+        Step::Done => Ok(true),
+        Step::Need(len) => {
+            admit_buf_growth(buf, admitted_cap, len, net)?;
+            Ok(dvocab.with(|dv| {
+                if let Some(k) = dv.get(id) {
+                    buf.extend_from_slice(k);
+                    true
+                } else {
+                    false
+                }
+            }))
+        }
+    }
+}
+
+/// Compact bitset of target `Tag::Delta` payloads reachable by translating source terms.
+/// Allocates lazily on the first target delta hit so base-to-base diffs pay zero bytes.
+struct DeltaBitset {
+    words: Vec<u64>,
+    any: bool,
+}
+
+impl DeltaBitset {
+    fn new() -> Self {
+        Self {
+            words: Vec::new(),
+            any: false,
+        }
+    }
+
+    fn set(&mut self, payload: u64, dvocab_len: u64, net: &Net<'_>) -> Result<()> {
+        if self.words.is_empty() {
+            let n_words =
+                usize::try_from(dvocab_len.div_ceil(64)).map_err(|_| memory_overflow())?;
+            let bytes = (n_words as u64)
+                .checked_mul(size_of::<u64>() as u64)
+                .ok_or_else(memory_overflow)?;
+            net.grow_u64(bytes)?;
+            self.words = vec![0u64; n_words];
+        }
+        let w = (payload >> 6) as usize;
+        if let Some(word) = self.words.get_mut(w) {
+            *word |= 1u64 << (payload & 63);
+            self.any = true;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn contains(&self, payload: u64) -> bool {
+        self.any
+            && self
+                .words
+                .get((payload >> 6) as usize)
+                .is_some_and(|w| (w >> (payload & 63)) & 1 != 0)
+    }
+
+    /// Whether every `Tag::Delta` slot in `k` is reachable from the source snapshot.
+    #[inline]
+    fn all_delta_slots_reachable(&self, k: &Key) -> bool {
+        if !self.any {
+            return false;
+        }
+        for &raw in k {
+            let id = Id(raw);
+            if id.tag() == Tag::Delta && !self.contains(id.payload()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Pull-based streaming reader over a sorted base [`crate::vocab::Vocab`], decoding one
+/// small batch of front-coded blocks per refill with admitted reusable buffers.
+struct VocabChunkCursor<'a> {
+    vocab: &'a crate::vocab::Vocab,
+    next_id: u64,
+    len: u64,
+    chunk_size: usize,
+    ids: Vec<u64>,
+    buf: Vec<u8>,
+    admitted_buf_cap: usize,
+    offsets: Vec<usize>,
+    base_id: u64,
+    pos: usize,
+    admitted_decode_scratch: usize,
+}
+
+impl<'a> VocabChunkCursor<'a> {
+    fn new(vocab: &'a crate::vocab::Vocab, net: &Net<'_>) -> Result<Self> {
+        let len = vocab.len();
+        let chunk_size = if net.admission.is_some() {
+            crate::vocab::FC_BLOCK
+        } else {
+            crate::vocab::FC_BLOCK * 16
+        };
+        let chunk = usize::try_from(len).map_or(chunk_size, |n| n.min(chunk_size));
+        let fixed_bytes = ((chunk as u64)
+            .checked_mul(size_of::<u64>() as u64)
+            .ok_or_else(memory_overflow)?)
+        .checked_add(
+            ((chunk + 1) as u64)
+                .checked_mul(size_of::<usize>() as u64)
+                .ok_or_else(memory_overflow)?,
+        )
+        .ok_or_else(memory_overflow)?;
+        if chunk > 0 {
+            net.grow_u64(fixed_bytes)?;
+        }
+        Ok(Self {
+            vocab,
+            next_id: 0,
+            len,
+            chunk_size: chunk.max(1),
+            ids: Vec::with_capacity(chunk),
+            buf: Vec::new(),
+            admitted_buf_cap: 0,
+            offsets: Vec::with_capacity(chunk + 1),
+            base_id: 0,
+            pos: 0,
+            admitted_decode_scratch: 0,
+        })
+    }
+
+    #[inline]
+    fn chunk_len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    fn ensure_loaded(&mut self, opts: &DiffOptions, net: &Net<'_>) -> Result<bool> {
+        if self.pos < self.chunk_len() {
+            return Ok(true);
+        }
+        opts.check()?;
+        if self.next_id >= self.len {
+            return Ok(false);
+        }
+        let count = ((self.len - self.next_id) as usize).min(self.chunk_size);
+        self.base_id = self.next_id;
+        self.ids.clear();
+        self.ids.extend(self.base_id..self.base_id + count as u64);
+        self.buf.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+
+        let mut admitted_scratch = self.admitted_decode_scratch;
+        let mut admitted_buf = self.admitted_buf_cap;
+        let buf = &mut self.buf;
+        let offsets = &mut self.offsets;
+
+        let res = self.vocab.get_sorted_owned_with_ahead(
+            &self.ids,
+            |scratch_cap| {
+                opts.check()?;
+                if scratch_cap > admitted_scratch {
+                    net.grow(scratch_cap - admitted_scratch)?;
+                    admitted_scratch = scratch_cap;
+                }
+                Ok(())
+            },
+            |_id, key| {
+                opts.check()?;
+                let needed = buf
+                    .len()
+                    .checked_add(key.len())
+                    .ok_or_else(memory_overflow)?;
+                admit_buf_growth(buf, &mut admitted_buf, needed, net)?;
+                buf.extend_from_slice(key);
+                offsets.push(buf.len());
+                Ok(())
+            },
+            true,
+        );
+        self.admitted_decode_scratch = admitted_scratch;
+        self.admitted_buf_cap = admitted_buf;
+        res?;
+
+        self.next_id += count as u64;
+        self.pos = 0;
+        Ok(self.chunk_len() > 0)
+    }
+
+    #[inline]
+    fn current(&self) -> (u64, &[u8]) {
+        let start = self.offsets[self.pos];
+        let end = self.offsets[self.pos + 1];
+        (self.base_id + self.pos as u64, &self.buf[start..end])
+    }
+
+    #[inline]
+    fn advance(&mut self) {
+        self.pos += 1;
+    }
+}
+
+/// Cross-generation translation table for source base-vocabulary IDs into target IDs.
+struct BaseVocabMap {
+    /// Indexed by source `Tag::Vocab` payload; `Id::UNDEF` means absent in target.
+    /// Empty when `a_vocab_len == 0` or when target has neither base nor visible delta vocab.
+    base_a_to_b: Vec<Id>,
+    a_vocab_len: u64,
+    b_delta_reachable: DeltaBitset,
+}
+
+impl BaseVocabMap {
+    #[inline]
+    fn lookup(&self, id: Id) -> Result<Id> {
+        let idx = id.payload();
+        if idx >= self.a_vocab_len {
+            return Err(dangling(id));
+        }
+        if self.base_a_to_b.is_empty() {
+            return Ok(Id::UNDEF);
+        }
+        Ok(self.base_a_to_b[idx as usize])
+    }
+}
+
+/// Build the source base-vocabulary translation table by a linear two-pointer merge of
+/// the sorted base vocabularies, plus resolution of source base keys that exist only in
+/// the target's visible delta vocabulary.
+fn build_base_vocab_map(a: &Snapshot, b: &Snapshot, net: &Net<'_>) -> Result<BaseVocabMap> {
+    let opts = net.opts;
+    opts.check()?;
+    let va = &a.generation.vocab;
+    let vb = &b.generation.vocab;
+    let na = va.len();
+    let nb = vb.len();
+    let mut b_delta_reachable = DeltaBitset::new();
+
+    if na == 0 || (nb == 0 && b.dvocab_len == 0) {
+        return Ok(BaseVocabMap {
+            base_a_to_b: Vec::new(),
+            a_vocab_len: na,
+            b_delta_reachable,
+        });
+    }
+
+    let na_usize = usize::try_from(na).map_err(|_| memory_overflow())?;
+    let map_bytes = na
+        .checked_mul(size_of::<Id>() as u64)
+        .ok_or_else(memory_overflow)?;
+    net.grow_u64(map_bytes)?;
+    let mut base_a_to_b = vec![Id::UNDEF; na_usize];
+
+    // When target has a relatively small visible delta vocabulary, avoid probing it for
+    // every unmatched base key during the merge and instead probe `va` once per target
+    // delta entry after the linear base-to-base merge.
+    let small_target_dvocab = b.dvocab_len > 0 && b.dvocab_len.saturating_mul(16) < na;
+    let check_dvb_inline = b.dvocab_len > 0 && !small_target_dvocab;
+
+    if nb > 0 || check_dvb_inline {
+        let mut ca = VocabChunkCursor::new(va, net)?;
+        let mut cb = VocabChunkCursor::new(vb, net)?;
+        let mut merged_steps = 0u64;
+        while ca.ensure_loaded(opts, net)? {
+            let (id_a, key_a) = ca.current();
+            if cb.ensure_loaded(opts, net)? {
+                let (id_b, key_b) = cb.current();
+                match key_a.cmp(key_b) {
+                    std::cmp::Ordering::Equal => {
+                        base_a_to_b[id_a as usize] = Id::vocab(id_b);
+                        ca.advance();
+                        cb.advance();
+                    }
+                    std::cmp::Ordering::Less => {
+                        if check_dvb_inline
+                            && let Some(d) =
+                                b.generation
+                                    .dvocab
+                                    .find_prepared(key_a, b.dvocab_len, || opts.check())?
+                        {
+                            base_a_to_b[id_a as usize] = Id::delta(d);
+                            b_delta_reachable.set(d, b.dvocab_len, net)?;
+                        }
+                        ca.advance();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        cb.advance();
+                    }
+                }
+            } else if check_dvb_inline {
+                if let Some(d) = b
+                    .generation
+                    .dvocab
+                    .find_prepared(key_a, b.dvocab_len, || opts.check())?
+                {
+                    base_a_to_b[id_a as usize] = Id::delta(d);
+                    b_delta_reachable.set(d, b.dvocab_len, net)?;
+                }
+                ca.advance();
+            } else {
+                break;
+            }
+            merged_steps += 1;
+            if merged_steps & 0xFFFF == 0 {
+                opts.check()?;
+            }
+        }
+    }
+
+    if small_target_dvocab {
+        let mut key_buf = Vec::new();
+        let mut admitted_key_buf = 0usize;
+        for d in 0..b.dvocab_len {
+            if d & 0xFF == 0 {
+                opts.check()?;
+            }
+            if !copy_dvocab_key(
+                &b.generation.dvocab,
+                d,
+                &mut key_buf,
+                &mut admitted_key_buf,
+                net,
+            )? {
+                continue;
+            }
+            if let Ok(a_id) = va.find_exact_controlled(&key_buf, |_| opts.check())? {
+                let slot = &mut base_a_to_b[a_id as usize];
+                // Base vocabulary always takes precedence over delta vocabulary.
+                if slot.is_undef() {
+                    *slot = Id::delta(d);
+                    b_delta_reachable.set(d, b.dvocab_len, net)?;
+                }
+            }
+        }
+    }
+
+    Ok(BaseVocabMap {
+        base_a_to_b,
+        a_vocab_len: na,
+        b_delta_reachable,
+    })
+}
+
+/// Pull-based streaming GSPO scan over one [`Snapshot`], merging its base permutation
+/// blocks with `delta.ins` and `delta.del` in the snapshot's own ID space.
+struct GspoCursor<'a> {
+    snap: &'a Snapshot,
+    base: &'a PermIndex,
+    lo: Key,
+    hi: Key,
+    block_idx: usize,
+    block_end: usize,
+    cur_block: Option<Block>,
+    row: usize,
+    row_end: usize,
+    block_has_ins: bool,
+    block_has_del: bool,
+    ins: std::iter::Peekable<crate::store::keyset::Iter<'a>>,
+    del: std::iter::Peekable<crate::store::keyset::Iter<'a>>,
+    ahead: crate::index::ReadAhead,
+    opts: &'a DiffOptions,
+    skipped_dels: u64,
+}
+
+impl<'a> GspoCursor<'a> {
+    fn new(snap: &'a Snapshot, prefix: &[u64], opts: &'a DiffOptions) -> Self {
+        let lo = crate::index::pad(prefix, 0);
+        let hi = crate::index::pad(prefix, u64::MAX);
+        let pi = Perm::Gspo.index();
+        let base = snap.perm(Perm::Gspo);
+        let (block_idx, block_end) = if base.rows > 0 {
+            base.key_block_range(&lo, &hi)
+        } else {
+            (0, 0)
+        };
+        Self {
+            snap,
+            base,
+            lo,
+            hi,
+            block_idx,
+            block_end,
+            cur_block: None,
+            row: 0,
+            row_end: 0,
+            block_has_ins: false,
+            block_has_del: false,
+            ins: Delta::key_range(&snap.delta.ins[pi], lo, hi).peekable(),
+            del: Delta::key_range(&snap.delta.del[pi], lo, hi).peekable(),
+            ahead: crate::index::ReadAhead::default(),
+            opts,
+            skipped_dels: 0,
+        }
+    }
+
+    fn load_next_block(&mut self) -> Result<()> {
+        self.cur_block = None;
+        self.row = 0;
+        self.row_end = 0;
+        self.block_has_ins = false;
+        self.block_has_del = false;
+        while self.block_idx < self.block_end {
+            self.opts.check()?;
+            let b = self.block_idx;
+            self.block_idx += 1;
+            let fallback_hint =
+                self.ahead
+                    .before(self.base, &self.snap.cache, b, self.block_end, &|_| {
+                        crate::index::ALL_COLS
+                    });
+            let blk = self.snap.cache.get_cols_hinted(
+                self.base,
+                b,
+                crate::index::ALL_COLS,
+                fallback_hint,
+            )?;
+            let m = &self.base.blocks[b];
+            let whole = m.first >= self.lo && m.last <= self.hi;
+            let (s, e) = if whole {
+                (0, blk.len())
+            } else {
+                blk.key_range(&self.lo, &self.hi)
+            };
+            if s < e {
+                let last = blk.key(e - 1);
+                self.block_has_ins = self.ins.peek().is_some_and(|k| **k <= last);
+                self.block_has_del = self.del.peek().is_some_and(|k| **k <= last);
+                self.cur_block = Some(blk);
+                self.row = s;
+                self.row_end = e;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Yield the next live GSPO key and whether it came from `delta.ins`.
+    #[inline]
+    fn next_row(&mut self) -> Result<Option<(Key, bool)>> {
+        // Fast path for clean blocks with no overlapping delta inserts or deletions.
+        if !self.block_has_ins && !self.block_has_del && self.row < self.row_end {
+            let k = self.cur_block.as_ref().expect("block loaded").key(self.row);
+            self.row += 1;
+            return Ok(Some((k, false)));
+        }
+        self.next_row_slow()
+    }
+
+    fn next_row_slow(&mut self) -> Result<Option<(Key, bool)>> {
+        loop {
+            if self.row >= self.row_end {
+                self.load_next_block()?;
+                if !self.block_has_ins && !self.block_has_del && self.row < self.row_end {
+                    let k = self.cur_block.as_ref().expect("block loaded").key(self.row);
+                    self.row += 1;
+                    return Ok(Some((k, false)));
+                }
+            }
+            let base_key = if self.row < self.row_end {
+                Some(self.cur_block.as_ref().expect("block loaded").key(self.row))
+            } else {
+                None
+            };
+            let ins_key = self.ins.peek().map(|k| **k);
+            match (base_key, ins_key) {
+                (None, None) => return Ok(None),
+                (None, Some(ik)) => {
+                    self.ins.next();
+                    return Ok(Some((ik, true)));
+                }
+                (Some(bk), Some(ik)) if ik < bk => {
+                    self.ins.next();
+                    return Ok(Some((ik, true)));
+                }
+                (Some(bk), _) => {
+                    while self.del.peek().is_some_and(|dk| **dk < bk) {
+                        self.del.next();
+                    }
+                    if self.del.peek().is_some_and(|dk| **dk == bk) {
+                        self.del.next();
+                        self.row += 1;
+                        self.skipped_dels += 1;
+                        if self.skipped_dels & 0xFFF == 0 {
+                            self.opts.check()?;
+                        }
+                        continue;
+                    }
+                    self.row += 1;
+                    return Ok(Some((bk, false)));
+                }
+            }
+        }
+    }
+}
+
+/// Decide whether a cross-generation state comparison should use the streaming
+/// dictionary-merged GSPO merge instead of the selective on-demand lookup + sort path.
+fn should_use_streaming_diff(
+    a: &Snapshot,
+    b: &Snapshot,
+    prefix_a: &[u64],
+    prefix_b: &[u64],
+    graph_missing_side: bool,
+) -> Result<bool> {
+    if graph_missing_side {
+        return Ok(false);
+    }
+    let (rows_a, rows_b) = if prefix_a.is_empty() {
+        (a.len(), b.len())
+    } else {
+        (
+            a.count(Perm::Gspo, prefix_a)?,
+            b.count(Perm::Gspo, prefix_b)?,
+        )
+    };
+    if rows_a < STREAMING_DIFF_MIN_ROWS || rows_b == 0 {
+        return Ok(false);
+    }
+    let vocab_total = a
+        .generation
+        .vocab
+        .len()
+        .saturating_add(b.generation.vocab.len());
+    // Whole-store diffs tolerate wider vocabulary skew (e.g. a large bulk load into `b`)
+    // while still avoiding a full vocab merge on a heavily tombstoned snapshot; selective
+    // graph probes switch to streaming only when the graph covers a substantial share of
+    // the vocabulary.
+    let factor: u64 = if prefix_a.is_empty() { 32 } else { 16 };
+    Ok(rows_a.saturating_mul(factor) >= vocab_total)
+}
+
 /// Add the difference between states `a` and `b` (as changes from `a` to `b`) to `net`.
 /// Returns the quads read.
 fn compare_states(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> {
@@ -862,23 +1507,39 @@ fn compare_states(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> 
         return compare_deltas(a, b, net);
     }
     let (ga, gb) = (&a.generation, &b.generation);
-    let prefix_a: Vec<u64>;
-    let prefix_b: Vec<u64>;
-    match &opts.graph {
+    let (prefix_a, prefix_b, graph_missing_side) = match &opts.graph {
         Some(g) => {
             let (ia, ib) = (graph_id(ga, g), graph_id(gb, g));
             if ia.is_none() && ib.is_none() {
                 return Ok(0);
             }
             // a graph one side does not know is empty there
-            prefix_a = vec![ia.map_or(u64::MAX, |i| i.0)];
-            prefix_b = vec![ib.map_or(u64::MAX, |i| i.0)];
+            (
+                vec![ia.map_or(u64::MAX, |i| i.0)],
+                vec![ib.map_or(u64::MAX, |i| i.0)],
+                ia.is_none() || ib.is_none(),
+            )
         }
-        None => {
-            prefix_a = Vec::new();
-            prefix_b = Vec::new();
-        }
+        None => (Vec::new(), Vec::new(), false),
+    };
+    if should_use_streaming_diff(a, b, &prefix_a, &prefix_b, graph_missing_side)? {
+        compare_states_streaming(a, b, &prefix_a, &prefix_b, net)
+    } else {
+        compare_states_selective(a, b, &prefix_a, &prefix_b, net)
     }
+}
+
+/// Selective cross-generation state comparison: translates scanned source quads with a
+/// bounded on-demand lookup cache, sorts surviving keys, and merges with target's scan.
+fn compare_states_selective(
+    a: &Snapshot,
+    b: &Snapshot,
+    prefix_a: &[u64],
+    prefix_b: &[u64],
+    net: &mut Net<'_>,
+) -> Result<u64> {
+    let opts = net.opts;
+    let (ga, gb) = (&a.generation, &b.generation);
     let mut keys_a = Keys::with_admission(ga, net.admission);
     let mut keys_b = Keys::with_admission(gb, net.admission);
     // a's quads in b's ids, as GSPO keys; quads with a term b does not know are removed
@@ -887,7 +1548,7 @@ fn compare_states(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> 
     let mut read = 0u64;
     let mut gone: Vec<[Id; 4]> = Vec::new();
     let mut err: Option<Error> = None;
-    a.scan(Perm::Gspo, &prefix_a, |c| {
+    a.scan(Perm::Gspo, prefix_a, |c| {
         let mut visit = |k: &Key| -> Result<()> {
             net.grow(256)?;
             read += 1;
@@ -953,7 +1614,7 @@ fn compare_states(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> 
     // merge with b's sorted scan
     let mut i = 0usize;
     let mut err: Option<Error> = None;
-    b.scan(Perm::Gspo, &prefix_b, |c| {
+    b.scan(Perm::Gspo, prefix_b, |c| {
         let mut visit = |k: Key| -> Result<()> {
             read += 1;
             if read & 0xFFFF == 0 {
@@ -991,6 +1652,365 @@ fn compare_states(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> 
         let q = keys_b.quad(&Perm::Gspo.to_quad(k))?;
         net.toggle(q, false)?;
     }
+    Ok(read)
+}
+
+/// Streaming dictionary-merged cross-generation state comparison.
+///
+/// Builds the base-vocabulary translation table via a linear two-pointer merge of the
+/// sorted base vocabularies, then partitions translated keys into two disjoint universes
+/// in target ID space:
+///
+/// 1. **No target `Tag::Delta` slots**: regular source rows (no source `Tag::Delta`, no
+///    target `Tag::Delta`) preserve strict GSPO order under base-to-base translation and
+///    stream-merge directly against target's non-delta GSPO scan alongside pre-sorted
+///    delta-to-base rows from `a.delta.ins`.
+/// 2. **At least one target `Tag::Delta` slot**: base-to-delta and delta-to-delta rows
+///    break monotonicity (their tag changes to `Tag::Delta`, which sorts after `Tag::Vocab`
+///    and in insertion order) and are sorted separately and merged against target's
+///    reachable delta-tagged rows.
+///
+/// Unmappable source rows are emitted directly as removals in `a`'s original ID space,
+/// and snapshot deletions (`delta.del`) are resolved by each side's `GspoCursor` in its
+/// own original ID space.
+fn compare_states_streaming(
+    a: &Snapshot,
+    b: &Snapshot,
+    prefix_a: &[u64],
+    prefix_b: &[u64],
+    net: &mut Net<'_>,
+) -> Result<u64> {
+    let opts = net.opts;
+    opts.check()?;
+    let (ga, gb) = (&a.generation, &b.generation);
+
+    let mut base_map = build_base_vocab_map(a, b, net)?;
+    let mut keys_a = Keys::with_admission(ga, net.admission);
+    let mut keys_b = Keys::with_admission(gb, net.admission);
+
+    // Lazy cache for source `Tag::Delta` IDs (populated only for live delta-tagged rows).
+    let mut delta_a_to_b: FxHashMap<u64, Id> = FxHashMap::default();
+    let mut delta_key_buf = Vec::new();
+    let mut admitted_delta_key_buf = 0usize;
+
+    let mut translate_delta_a = |id: Id, net: &Net<'_>| -> Result<Id> {
+        let payload = id.payload();
+        if let Some(&mapped) = delta_a_to_b.get(&payload) {
+            return Ok(mapped);
+        }
+        if payload >= a.dvocab_len
+            || !copy_dvocab_key(
+                &ga.dvocab,
+                payload,
+                &mut delta_key_buf,
+                &mut admitted_delta_key_buf,
+                net,
+            )?
+        {
+            return Err(dangling(id));
+        }
+        let mapped = b
+            .lookup_key_controlled(&delta_key_buf, |_, _| Ok(()), |_| Ok(()), || opts.check())?
+            .unwrap_or(Id::UNDEF);
+        if delta_a_to_b.len() >= 1 << 22 {
+            delta_a_to_b.clear();
+        }
+        net.grow(32)?;
+        delta_a_to_b.insert(payload, mapped);
+        Ok(mapped)
+    };
+
+    // Exceptional rows whose source quad has a `Tag::Delta` slot (which only reside in
+    // `a.delta.ins`). Rows mapping to non-delta target keys go into `a_delta_to_b_base`
+    // (Universe 1); rows mapping to target keys with a `Tag::Delta` slot go into
+    // `a_to_b_delta` (Universe 2).
+    let mut a_delta_to_b_base: Vec<Key> = Vec::new();
+    let mut a_delta_to_b_base_cap = 0usize;
+    let mut a_to_b_delta: Vec<Key> = Vec::new();
+    let mut a_to_b_delta_cap = 0usize;
+    let mut read = 0u64;
+
+    let gspo = Perm::Gspo.index();
+    let has_a_dels = !a.delta.del[gspo].is_empty();
+    for k_a in Delta::range(&a.delta.ins[gspo], prefix_a) {
+        if !has_delta_slot(k_a) {
+            continue;
+        }
+        if has_a_dels && a.delta.del[gspo].contains(k_a) {
+            continue;
+        }
+        read += 1;
+        if read & 0xFFF == 0 {
+            opts.check()?;
+        }
+        let mut k_b = [0u64; 4];
+        let mut unmappable = false;
+        let mut target_has_delta = false;
+        for c in 0..4 {
+            let id = Id(k_a[c]);
+            let mapped = match id.tag() {
+                Tag::Vocab => base_map.lookup(id)?,
+                Tag::Delta => translate_delta_a(id, net)?,
+                _ => id,
+            };
+            if mapped.is_undef() {
+                unmappable = true;
+                break;
+            }
+            if mapped.tag() == Tag::Delta {
+                target_has_delta = true;
+            }
+            k_b[c] = mapped.0;
+        }
+        if unmappable {
+            let q = Perm::Gspo.to_quad(k_a);
+            net.toggle(keys_a.quad(&q)?, false)?;
+        } else if target_has_delta {
+            for &raw in &k_b {
+                let id = Id(raw);
+                if id.tag() == Tag::Delta {
+                    base_map
+                        .b_delta_reachable
+                        .set(id.payload(), b.dvocab_len, net)?;
+                }
+            }
+            push_admitted_key(&mut a_to_b_delta, &mut a_to_b_delta_cap, k_b, net)?;
+            opts.over((a_delta_to_b_base.len() + a_to_b_delta.len()) as u64)?;
+        } else {
+            push_admitted_key(&mut a_delta_to_b_base, &mut a_delta_to_b_base_cap, k_b, net)?;
+            opts.over((a_delta_to_b_base.len() + a_to_b_delta.len()) as u64)?;
+        }
+    }
+
+    opts.check()?;
+    a_delta_to_b_base.sort_unstable();
+
+    let mut b_delta_rows: Vec<Key> = Vec::new();
+    let mut b_delta_rows_cap = 0usize;
+    let mut read_b = 0u64;
+
+    {
+        let mut a_cursor = GspoCursor::new(a, prefix_a, opts);
+        let mut b_cursor = GspoCursor::new(b, prefix_b, opts);
+        let mut prev_regular_a: Option<Key> = None;
+
+        // Pull the next monotonic regular translated key from `a` (no source or target
+        // `Tag::Delta` slots), emitting unmappable removals directly in `a`'s ID space
+        // and diverting base-to-delta rows to `a_to_b_delta`.
+        let mut next_regular_a = |net: &mut Net<'_>| -> Result<Option<Key>> {
+            while let Some((k_a, from_ins)) = a_cursor.next_row()? {
+                if from_ins && has_delta_slot(&k_a) {
+                    continue;
+                }
+                debug_assert!(
+                    !has_delta_slot(&k_a),
+                    "base index row unexpectedly contains a Tag::Delta id"
+                );
+                read += 1;
+                if read & 0xFFFF == 0 {
+                    opts.check()?;
+                }
+                let mut k_b = [0u64; 4];
+                let mut unmappable = false;
+                let mut target_has_delta = false;
+                for c in 0..4 {
+                    let id = Id(k_a[c]);
+                    let mapped = match id.tag() {
+                        Tag::Vocab => base_map.lookup(id)?,
+                        Tag::Delta => translate_delta_a(id, net)?,
+                        _ => id,
+                    };
+                    if mapped.is_undef() {
+                        unmappable = true;
+                        break;
+                    }
+                    if mapped.tag() == Tag::Delta {
+                        target_has_delta = true;
+                    }
+                    k_b[c] = mapped.0;
+                }
+                if unmappable {
+                    let q = Perm::Gspo.to_quad(&k_a);
+                    net.toggle(keys_a.quad(&q)?, false)?;
+                    continue;
+                }
+                if target_has_delta {
+                    // Base-to-delta: target tag is `Tag::Delta`, breaking monotonicity.
+                    push_admitted_key(&mut a_to_b_delta, &mut a_to_b_delta_cap, k_b, net)?;
+                    opts.over((a_delta_to_b_base.len() + a_to_b_delta.len()) as u64)?;
+                    continue;
+                }
+                debug_assert!(
+                    prev_regular_a.is_none_or(|p| p < k_b),
+                    "regular translated GSPO keys must be strictly ascending"
+                );
+                prev_regular_a = Some(k_b);
+                return Ok(Some(k_b));
+            }
+            Ok(None)
+        };
+
+        // Pull the next Universe 1 key from `b` (no `Tag::Delta` slots), diverting
+        // reachable delta-tagged rows to `b_delta_rows` and emitting unreachable delta
+        // rows directly as additions.
+        let mut next_u1_b = |net: &mut Net<'_>, keys_b: &mut Keys<'_>| -> Result<Option<Key>> {
+            while let Some((k_b, _from_ins)) = b_cursor.next_row()? {
+                read_b += 1;
+                if read_b & 0xFFFF == 0 {
+                    opts.check()?;
+                }
+                if has_delta_slot(&k_b) {
+                    if base_map.b_delta_reachable.all_delta_slots_reachable(&k_b) {
+                        push_admitted_key(&mut b_delta_rows, &mut b_delta_rows_cap, k_b, net)?;
+                        if opts.max_quads > 0
+                            && (b_delta_rows.len() as u64) > opts.max_quads.saturating_mul(2)
+                        {
+                            opts.over(b_delta_rows.len() as u64)?;
+                        }
+                    } else {
+                        let q = Perm::Gspo.to_quad(&k_b);
+                        net.toggle(keys_b.quad(&q)?, true)?;
+                    }
+                    continue;
+                }
+                return Ok(Some(k_b));
+            }
+            Ok(None)
+        };
+
+        // Universe 1 streaming merge: merge `(regular_a ∪ a_delta_to_b_base)` vs `u1_b`.
+        let mut cur_reg_a = next_regular_a(net)?;
+        let mut ea_idx = 0usize;
+        let mut next_u1_a = |net: &mut Net<'_>| -> Result<Option<Key>> {
+            match (cur_reg_a, a_delta_to_b_base.get(ea_idx).copied()) {
+                (None, None) => Ok(None),
+                (Some(ra), None) => {
+                    cur_reg_a = next_regular_a(net)?;
+                    Ok(Some(ra))
+                }
+                (None, Some(ea)) => {
+                    ea_idx += 1;
+                    Ok(Some(ea))
+                }
+                (Some(ra), Some(ea)) => {
+                    debug_assert_ne!(
+                        ra, ea,
+                        "regular and source-delta Universe 1 rows must be disjoint"
+                    );
+                    if ra < ea {
+                        cur_reg_a = next_regular_a(net)?;
+                        Ok(Some(ra))
+                    } else {
+                        ea_idx += 1;
+                        Ok(Some(ea))
+                    }
+                }
+            }
+        };
+
+        let mut cur_a = next_u1_a(net)?;
+        let mut cur_b = next_u1_b(net, &mut keys_b)?;
+        let mut steps = 0u64;
+        while let (Some(ka), Some(kb)) = (cur_a, cur_b) {
+            steps += 1;
+            if steps & 0xFFFF == 0 {
+                opts.check()?;
+            }
+            match ka.cmp(&kb) {
+                std::cmp::Ordering::Equal => {
+                    cur_a = next_u1_a(net)?;
+                    cur_b = next_u1_b(net, &mut keys_b)?;
+                }
+                std::cmp::Ordering::Less => {
+                    let q = Perm::Gspo.to_quad(&ka);
+                    net.toggle(keys_b.quad(&q)?, false)?;
+                    cur_a = next_u1_a(net)?;
+                }
+                std::cmp::Ordering::Greater => {
+                    let q = Perm::Gspo.to_quad(&kb);
+                    net.toggle(keys_b.quad(&q)?, true)?;
+                    cur_b = next_u1_b(net, &mut keys_b)?;
+                }
+            }
+        }
+        while let Some(ka) = cur_a {
+            steps += 1;
+            if steps & 0xFFFF == 0 {
+                opts.check()?;
+            }
+            let q = Perm::Gspo.to_quad(&ka);
+            net.toggle(keys_b.quad(&q)?, false)?;
+            cur_a = next_u1_a(net)?;
+        }
+        while let Some(kb) = cur_b {
+            steps += 1;
+            if steps & 0xFFFF == 0 {
+                opts.check()?;
+            }
+            let q = Perm::Gspo.to_quad(&kb);
+            net.toggle(keys_b.quad(&q)?, true)?;
+            cur_b = next_u1_b(net, &mut keys_b)?;
+        }
+    }
+    read += read_b;
+
+    // Drop source translation structures before sorting/merging Universe 2.
+    drop(base_map);
+    drop(delta_a_to_b);
+    drop(delta_key_buf);
+    drop(a_delta_to_b_base);
+    drop(keys_a);
+
+    // Universe 2 merge: sorted `a_to_b_delta` vs already-sorted `b_delta_rows`.
+    if !a_to_b_delta.is_empty() || !b_delta_rows.is_empty() {
+        opts.check()?;
+        a_to_b_delta.sort_unstable();
+        debug_assert!(
+            b_delta_rows.windows(2).all(|w| w[0] < w[1]),
+            "target delta rows from GSPO cursor must already be strictly sorted"
+        );
+        let (mut ia, mut ib) = (0usize, 0usize);
+        let mut steps = 0u64;
+        while ia < a_to_b_delta.len() && ib < b_delta_rows.len() {
+            steps += 1;
+            if steps & 0xFFFF == 0 {
+                opts.check()?;
+            }
+            match a_to_b_delta[ia].cmp(&b_delta_rows[ib]) {
+                std::cmp::Ordering::Equal => {
+                    ia += 1;
+                    ib += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    let q = Perm::Gspo.to_quad(&a_to_b_delta[ia]);
+                    net.toggle(keys_b.quad(&q)?, false)?;
+                    ia += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    let q = Perm::Gspo.to_quad(&b_delta_rows[ib]);
+                    net.toggle(keys_b.quad(&q)?, true)?;
+                    ib += 1;
+                }
+            }
+        }
+        for k in &a_to_b_delta[ia..] {
+            steps += 1;
+            if steps & 0xFFFF == 0 {
+                opts.check()?;
+            }
+            let q = Perm::Gspo.to_quad(k);
+            net.toggle(keys_b.quad(&q)?, false)?;
+        }
+        for k in &b_delta_rows[ib..] {
+            steps += 1;
+            if steps & 0xFFFF == 0 {
+                opts.check()?;
+            }
+            let q = Perm::Gspo.to_quad(k);
+            net.toggle(keys_b.quad(&q)?, true)?;
+        }
+    }
+
     Ok(read)
 }
 
@@ -3651,5 +4671,927 @@ mod tests {
             "expected Memory BudgetExceeded when digest admission exceeds shared budget, got {err:?}"
         );
         assert_eq!(tight_live.get(), 0);
+    }
+
+    fn compare_pair_prefixes(
+        a: &Snapshot,
+        b: &Snapshot,
+        opts: &DiffOptions,
+    ) -> Option<(Vec<u64>, Vec<u64>)> {
+        match &opts.graph {
+            Some(g) => {
+                let (ia, ib) = (graph_id(&a.generation, g), graph_id(&b.generation, g));
+                if ia.is_none() && ib.is_none() {
+                    return None;
+                }
+                Some((
+                    vec![ia.map_or(u64::MAX, |i| i.0)],
+                    vec![ib.map_or(u64::MAX, |i| i.0)],
+                ))
+            }
+            None => Some((Vec::new(), Vec::new())),
+        }
+    }
+
+    fn run_diff_fn(
+        a: &Snapshot,
+        b: &Snapshot,
+        opts: &DiffOptions,
+        streaming: bool,
+    ) -> Result<(u64, Vec<(QuadKey, bool)>)> {
+        let Some((prefix_a, prefix_b)) = compare_pair_prefixes(a, b, opts) else {
+            return Ok((0, Vec::new()));
+        };
+        let mut net = Net {
+            admission: None,
+            map: FxHashMap::default(),
+            opts,
+            readable: FxHashMap::default(),
+        };
+        let read = if streaming {
+            compare_states_streaming(a, b, &prefix_a, &prefix_b, &mut net)?
+        } else {
+            compare_states_selective(a, b, &prefix_a, &prefix_b, &mut net)?
+        };
+        opts.over(net.map.len() as u64)?;
+        let mut changes: Vec<(QuadKey, bool)> = net.map.into_iter().collect();
+        changes.sort_unstable_by(|x, y| (x.1, &x.0).cmp(&(y.1, &y.0)));
+        Ok((read, changes))
+    }
+
+    fn assert_streaming_matches_selective(
+        a: &Snapshot,
+        b: &Snapshot,
+        opts: &DiffOptions,
+        label: &str,
+    ) -> Vec<(QuadKey, bool)> {
+        let (read_sel, changes_sel) = run_diff_fn(a, b, opts, false)
+            .unwrap_or_else(|e| panic!("{label}: selective diff failed: {e:?}"));
+        let (read_str, changes_str) = run_diff_fn(a, b, opts, true)
+            .unwrap_or_else(|e| panic!("{label}: streaming diff failed: {e:?}"));
+        assert_eq!(
+            read_str, read_sel,
+            "{label}: compared quad count mismatch (streaming={read_str}, selective={read_sel})"
+        );
+        assert_eq!(
+            changes_str,
+            changes_sel,
+            "{label}: diff changes mismatch (streaming={}, selective={})",
+            changes_str.len(),
+            changes_sel.len()
+        );
+        changes_str
+    }
+
+    fn open_diff_store(root: &std::path::Path) -> Store {
+        let store = Store::open(
+            root,
+            StoreOptions {
+                bulk_threshold: 100_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .set_retention(crate::history::Retention {
+                keep_commits: Some(200),
+                keep_age_ms: None,
+                max_bytes: None,
+            })
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn streaming_diff_matches_selective_base_to_base_shifted_vocab_and_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_diff_store(&dir.path().join("db"));
+
+        // Generation 1: mix of IRIs, inline literals (int/double/bool/decimal/date),
+        // non-canonical vocab literals, blank nodes, and named graphs.
+        let mut seed = String::from("INSERT DATA { ");
+        for i in 0..80 {
+            seed.push_str(&format!(
+                "<urn:item:{i:03}> <urn:p:num> {i} ; \
+                 <urn:p:dbl> \"{i}.5\"^^<http://www.w3.org/2001/XMLSchema#double> ; \
+                 <urn:p:noncanon> \"0{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> ; \
+                 <urn:p:flag> {} ; \
+                 <urn:p:str> \"val-{i}\" . ",
+                i % 2 == 0
+            ));
+        }
+        seed.push_str(
+            "GRAPH <urn:g:alpha> { \
+               _:b1 <urn:p:link> <urn:item:010> . \
+               <urn:item:005> <urn:p:date> \"2026-05-01\"^^<http://www.w3.org/2001/XMLSchema#date> . \
+             } \
+             GRAPH <urn:g:beta> { \
+               <urn:item:020> <urn:p:dec> \"12.34\"^^<http://www.w3.org/2001/XMLSchema#decimal> . \
+             } }",
+        );
+        crate::sparql::update::update(&store, &seed, &Default::default()).unwrap();
+        store.compact().unwrap();
+        let sa = store.snapshot();
+
+        // Mutate: insert lexically earlier/interleaved IRIs so every base vocab ID shifts,
+        // remove some quads, and add new ones, then compact into Generation 2.
+        let mut edit = String::from("DELETE DATA { ");
+        for i in (0..80).step_by(4) {
+            edit.push_str(&format!("<urn:item:{i:03}> <urn:p:num> {i} . "));
+        }
+        edit.push_str("<urn:item:001> <urn:p:str> \"val-1\" . }; INSERT DATA { ");
+        for i in 0..40 {
+            edit.push_str(&format!(
+                "<urn:aaa:shift:{i:03}> <urn:p:shift> <urn:item:{:03}> . ",
+                i * 2
+            ));
+            edit.push_str(&format!("<urn:item:{i:03}> <urn:p:extra> \"extra-{i}\" . "));
+        }
+        edit.push_str(
+            "GRAPH <urn:g:alpha> { <urn:aaa:shift:000> <urn:p:link> <urn:item:010> . } }",
+        );
+        crate::sparql::update::update(&store, &edit, &Default::default()).unwrap();
+        store.compact().unwrap();
+        let sb = store.snapshot();
+
+        assert!(!Arc::ptr_eq(&sa.generation, &sb.generation));
+        // Confirm base vocab IDs shifted between generations.
+        let id_a = sa.lookup_iri("urn:item:010").unwrap();
+        let id_b = sb.lookup_iri("urn:item:010").unwrap();
+        assert_eq!(id_a.tag(), Tag::Vocab);
+        assert_eq!(id_b.tag(), Tag::Vocab);
+        assert_ne!(id_a, id_b, "expected shifted base vocabulary IDs");
+
+        let opts = DiffOptions::default();
+        let fwd = assert_streaming_matches_selective(&sa, &sb, &opts, "base-to-base fwd");
+        assert!(!fwd.is_empty());
+        let rev = assert_streaming_matches_selective(&sb, &sa, &opts, "base-to-base rev");
+        assert_eq!(fwd.len(), rev.len());
+    }
+
+    #[test]
+    fn streaming_diff_matches_selective_base_to_delta_non_monotonic_tags() {
+        // Test BOTH `small_target_dvocab` (`b.dvocab_len * 16 < na`) and inline `dvb`
+        // lookup (`b.dvocab_len * 16 >= na`) with base-to-delta non-monotonic target tags.
+        for &(base_pad_terms, case_name) in &[
+            (200usize, "base-to-delta small_target_dvocab"),
+            (4usize, "base-to-delta inline_dvb"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open_diff_store(&dir.path().join("db"));
+
+            // Seed Generation 1 with base-vocab terms that will later move to target's
+            // delta vocabulary, interleaved lexically with regular base-to-base terms.
+            let mut seed = String::from("INSERT DATA { ");
+            for i in 0..base_pad_terms {
+                seed.push_str(&format!("<urn:pad:{i:04}> <urn:p:keep> {i} . "));
+            }
+            seed.push_str(
+                "<urn:b2d:01_a> <urn:p:keep> <urn:b2d:02_m> . \
+                 <urn:b2d:02_m> <urn:p:keep> <urn:b2d:03_z> . \
+                 <urn:b2d:03_z> <urn:p:keep> \"unchanged-b2d\" . \
+                 <urn:b2d:01_a> <urn:p:keep> \"removed-b2d-quad\" . \
+                 <urn:b2d:02_m> <urn:p:keep> <urn:only_in_a> . \
+                 GRAPH <urn:g:moved> { \
+                   <urn:b2d:03_z> <urn:p:keep> <urn:pad:0000> . \
+                   <urn:pad:0001> <urn:p:keep> <urn:b2d:01_a> . \
+                 } \
+                 GRAPH <urn:g:stable> { \
+                   <urn:b2d:01_a> <urn:p:keep> 42 . \
+                   <urn:pad:0002> <urn:p:keep> 99 . \
+                 } }",
+            );
+            crate::sparql::update::update(&store, &seed, &Default::default()).unwrap();
+            store.compact().unwrap();
+            let sa = store.snapshot();
+            assert_eq!(
+                sa.dvocab_len, 0,
+                "{case_name}: sa should have no delta terms"
+            );
+
+            // Drop all `<urn:b2d:*>`, `<urn:only_in_a>`, and `<urn:g:moved>` quads and
+            // compact so those IRIs disappear completely from Generation 2's base vocab.
+            crate::sparql::update::update(
+                &store,
+                "DELETE DATA { \
+                   <urn:b2d:01_a> <urn:p:keep> <urn:b2d:02_m> . \
+                   <urn:b2d:02_m> <urn:p:keep> <urn:b2d:03_z> . \
+                   <urn:b2d:03_z> <urn:p:keep> \"unchanged-b2d\" . \
+                   <urn:b2d:01_a> <urn:p:keep> \"removed-b2d-quad\" . \
+                   <urn:b2d:02_m> <urn:p:keep> <urn:only_in_a> . \
+                   GRAPH <urn:g:moved> { \
+                     <urn:b2d:03_z> <urn:p:keep> <urn:pad:0000> . \
+                     <urn:pad:0001> <urn:p:keep> <urn:b2d:01_a> . \
+                   } \
+                   GRAPH <urn:g:stable> { \
+                     <urn:b2d:01_a> <urn:p:keep> 42 . \
+                   } \
+                 }",
+                &Default::default(),
+            )
+            .unwrap();
+            store.compact().unwrap();
+
+            // Re-insert them via SPARQL Update in REVERSE/SCRAMBLED order so their target
+            // `Tag::Delta` IDs break both tag monotonicity (Tag::Vocab -> Tag::Delta) and
+            // lexical order (`03_z` < `01_a` < `02_m` in delta IDs!).
+            crate::sparql::update::update(
+                &store,
+                "INSERT DATA { \
+                   <urn:b2d:03_z> <urn:p:keep> \"unchanged-b2d\" . \
+                   <urn:b2d:01_a> <urn:p:keep> <urn:b2d:02_m> . \
+                   <urn:b2d:02_m> <urn:p:keep> <urn:b2d:03_z> . \
+                   <urn:b2d:03_z> <urn:p:keep> <urn:brand_new_delta_only> . \
+                   <urn:b2d:01_a> <urn:p:keep> <urn:pad:0003> . \
+                   GRAPH <urn:g:moved> { \
+                     <urn:b2d:03_z> <urn:p:keep> <urn:pad:0000> . \
+                     <urn:pad:0001> <urn:p:keep> <urn:b2d:01_a> . \
+                     <urn:b2d:02_m> <urn:p:keep> <urn:brand_new_delta_only> . \
+                   } \
+                   GRAPH <urn:g:stable> { \
+                     <urn:b2d:01_a> <urn:p:keep> 42 . \
+                   } \
+                 }",
+                &Default::default(),
+            )
+            .unwrap();
+            // Also keep `"removed-b2d-quad"` in target's dvocab by inserting & deleting a
+            // different quad referencing it, so the quad itself is absent while all terms exist!
+            crate::sparql::update::update(
+                &store,
+                "INSERT DATA { <urn:pad:0000> <urn:p:keep> \"removed-b2d-quad\" }",
+                &Default::default(),
+            )
+            .unwrap();
+            crate::sparql::update::update(
+                &store,
+                "DELETE DATA { <urn:pad:0000> <urn:p:keep> \"removed-b2d-quad\" }",
+                &Default::default(),
+            )
+            .unwrap();
+            let sb = store.snapshot();
+
+            assert!(!Arc::ptr_eq(&sa.generation, &sb.generation));
+            for iri in [
+                "urn:b2d:01_a",
+                "urn:b2d:02_m",
+                "urn:b2d:03_z",
+                "urn:g:moved",
+            ] {
+                assert_eq!(
+                    sa.lookup_iri(iri).unwrap().tag(),
+                    Tag::Vocab,
+                    "{case_name}: {iri} must be Tag::Vocab in sa"
+                );
+                assert_eq!(
+                    sb.lookup_iri(iri).unwrap().tag(),
+                    Tag::Delta,
+                    "{case_name}: {iri} must be Tag::Delta in sb"
+                );
+            }
+            // Confirm reverse delta order broke lexical order.
+            assert!(
+                sb.lookup_iri("urn:b2d:03_z").unwrap() < sb.lookup_iri("urn:b2d:01_a").unwrap(),
+                "{case_name}: expected reversed delta IDs"
+            );
+
+            // Confirm we actually exercised the intended dvocab merge strategy.
+            let is_small =
+                sb.dvocab_len > 0 && sb.dvocab_len.saturating_mul(16) < sa.generation.vocab.len();
+            assert_eq!(
+                is_small,
+                base_pad_terms == 200,
+                "{case_name}: unexpected dvocab branch (dvocab_len={}, na={})",
+                sb.dvocab_len,
+                sa.generation.vocab.len()
+            );
+
+            // Whole-store differential check in both directions (base-to-delta AND delta-to-base).
+            let whole = DiffOptions::default();
+            let fwd = assert_streaming_matches_selective(
+                &sa,
+                &sb,
+                &whole,
+                &format!("{case_name} whole fwd"),
+            );
+            let rev = assert_streaming_matches_selective(
+                &sb,
+                &sa,
+                &whole,
+                &format!("{case_name} whole rev"),
+            );
+            assert_eq!(fwd.len(), rev.len());
+            // Verify expected changes: 2 removals (`removed-b2d-quad`, `only_in_a`), 3 additions.
+            assert_eq!(
+                fwd.iter().filter(|(_, add)| !*add).count(),
+                2,
+                "{case_name}"
+            );
+            assert_eq!(fwd.iter().filter(|(_, add)| *add).count(), 3, "{case_name}");
+
+            // Named graph differential checks: default graph, moved graph (Vocab->Delta),
+            // stable graph (Vocab->Vocab containing base-to-delta subjects).
+            for g in [
+                GraphName::DefaultGraph,
+                GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:g:moved")),
+                GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:g:stable")),
+            ] {
+                let g_opts = DiffOptions {
+                    graph: Some(g.clone()),
+                    ..Default::default()
+                };
+                assert_streaming_matches_selective(
+                    &sa,
+                    &sb,
+                    &g_opts,
+                    &format!("{case_name} graph {g} fwd"),
+                );
+                assert_streaming_matches_selective(
+                    &sb,
+                    &sa,
+                    &g_opts,
+                    &format!("{case_name} graph {g} rev"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_diff_matches_selective_delta_to_base_delta_to_delta_and_mixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_diff_store(&dir.path().join("db"));
+
+        // Generation 1 base.
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { \
+               <urn:base:1> <urn:p:1> <urn:base:2> . \
+               <urn:base:2> <urn:p:1> <urn:base:3> . \
+               <urn:base:to_del> <urn:p:1> <urn:base:1> . \
+               <urn:base:to_b2d> <urn:p:1> <urn:base:1> . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+
+        // Add delta inserts (creating Tag::Delta terms in order: d_z, d_a, d_drop, d_keep_delta)
+        // plus a base-only delta insert and a base deletion tombstone.
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { \
+               <urn:d:z> <urn:p:1> <urn:d:a> . \
+               <urn:d:a> <urn:p:1> <urn:base:1> . \
+               <urn:d:drop> <urn:p:1> <urn:base:2> . \
+               <urn:d:keep_delta> <urn:p:1> <urn:d:z> . \
+               <urn:d:keep_delta> <urn:p:1> <urn:base:to_b2d> . \
+               <urn:base:1> <urn:p:1> <urn:base:3> . \
+             }; \
+             DELETE DATA { <urn:base:to_del> <urn:p:1> <urn:base:1> . }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sa = store.snapshot();
+        assert_eq!(sa.lookup_iri("urn:d:z").unwrap().tag(), Tag::Delta);
+        assert_eq!(sa.lookup_iri("urn:d:a").unwrap().tag(), Tag::Delta);
+        assert_eq!(sa.lookup_iri("urn:d:keep_delta").unwrap().tag(), Tag::Delta);
+        assert_eq!(sa.lookup_iri("urn:base:to_b2d").unwrap().tag(), Tag::Vocab);
+        assert_eq!(sa.delta.deletes(), 1);
+
+        // Generation 2A (pure compaction -> delta-to-base).
+        store.compact().unwrap();
+        let sb_compact = store.snapshot();
+        assert!(!Arc::ptr_eq(&sa.generation, &sb_compact.generation));
+        assert_eq!(sb_compact.lookup_iri("urn:d:z").unwrap().tag(), Tag::Vocab);
+        let compact_changes = assert_streaming_matches_selective(
+            &sa,
+            &sb_compact,
+            &DiffOptions::default(),
+            "delta-to-base compact",
+        );
+        assert!(
+            compact_changes.is_empty(),
+            "compaction must produce zero net diff"
+        );
+        assert_streaming_matches_selective(
+            &sb_compact,
+            &sa,
+            &DiffOptions::default(),
+            "base-to-delta-src compact",
+        );
+
+        // Generation 2B: remove `<urn:d:keep_delta>`, `<urn:d:drop>`, `<urn:base:to_b2d>`,
+        // compact so they leave base vocab, then re-insert `<urn:base:to_b2d>` and
+        // `<urn:d:keep_delta>` in reversed order so we simultaneously exercise:
+        // - delta-to-base (`urn:d:z`, `urn:d:a`)
+        // - delta-to-delta with different delta IDs (`urn:d:keep_delta`)
+        // - delta-to-mixed (`urn:d:keep_delta` [Delta->Delta] + `urn:d:z` [Delta->Vocab])
+        // - base-to-delta (`urn:base:to_b2d` [Vocab->Delta])
+        // - unmappable delta removal (`urn:d:drop` [Delta->None])
+        // - base deletions in target (`sb.delta.del`)
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { \
+               <urn:d:drop> <urn:p:1> <urn:base:2> . \
+               <urn:d:keep_delta> <urn:p:1> <urn:d:z> . \
+               <urn:d:keep_delta> <urn:p:1> <urn:base:to_b2d> . \
+               <urn:base:to_b2d> <urn:p:1> <urn:base:1> . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { \
+               <urn:new:first_delta> <urn:p:1> 1 . \
+               <urn:base:to_b2d> <urn:p:1> <urn:base:1> . \
+               <urn:d:keep_delta> <urn:p:1> <urn:d:z> . \
+               <urn:d:keep_delta> <urn:p:1> <urn:base:to_b2d> . \
+             }; \
+             DELETE DATA { <urn:base:2> <urn:p:1> <urn:base:3> . }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sb_mixed = store.snapshot();
+
+        assert_eq!(sb_mixed.lookup_iri("urn:d:z").unwrap().tag(), Tag::Vocab);
+        assert_eq!(
+            sb_mixed.lookup_iri("urn:d:keep_delta").unwrap().tag(),
+            Tag::Delta
+        );
+        assert_eq!(
+            sb_mixed.lookup_iri("urn:base:to_b2d").unwrap().tag(),
+            Tag::Delta
+        );
+        assert!(sb_mixed.lookup_iri("urn:d:drop").is_none());
+        assert_ne!(
+            sa.lookup_iri("urn:d:keep_delta").unwrap(),
+            sb_mixed.lookup_iri("urn:d:keep_delta").unwrap()
+        );
+        assert_eq!(sb_mixed.delta.deletes(), 1);
+
+        assert_streaming_matches_selective(&sa, &sb_mixed, &DiffOptions::default(), "mixed fwd");
+        assert_streaming_matches_selective(&sb_mixed, &sa, &DiffOptions::default(), "mixed rev");
+    }
+
+    #[test]
+    fn streaming_diff_matches_selective_deletions_named_graphs_and_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_diff_store(&dir.path().join("db"));
+
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { \
+               <urn:s:1> <urn:p> 1 . \
+               <urn:s:2> <urn:p> 2 . \
+               GRAPH <urn:g:only_a> { <urn:s:a> <urn:p> <urn:o:a> . } \
+               GRAPH <urn:g:both> { <urn:s:b1> <urn:p> 10 . <urn:s:b2> <urn:p> 20 . } \
+               GRAPH <urn:g:del_all> { <urn:s:d1> <urn:p> 30 . <urn:s:d2> <urn:p> 31 . } \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        // Delete one quad in `g:both` and all quads in `g:del_all` inside `sa`'s delta.
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { \
+               GRAPH <urn:g:both> { <urn:s:b2> <urn:p> 20 . } \
+               GRAPH <urn:g:del_all> { <urn:s:d1> <urn:p> 30 . <urn:s:d2> <urn:p> 31 . } \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sa = store.snapshot();
+
+        // Compact into a new generation, drop `g:only_a`, add `g:only_b`, and delete `s:1` in delta.
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { GRAPH <urn:g:only_a> { <urn:s:a> <urn:p> <urn:o:a> . } }; \
+             INSERT DATA { \
+               GRAPH <urn:g:both> { <urn:s:b3> <urn:p> 21 . } \
+               GRAPH <urn:g:only_b> { <urn:s:ob> <urn:p> 99 . } \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { <urn:s:1> <urn:p> 1 . }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sb = store.snapshot();
+
+        // Whole store, every graph (including missing graphs), and term filter.
+        assert_streaming_matches_selective(&sa, &sb, &DiffOptions::default(), "graphs whole");
+        for g in [
+            GraphName::DefaultGraph,
+            GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:g:only_a")),
+            GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:g:only_b")),
+            GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:g:both")),
+            GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:g:del_all")),
+            GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:g:neither")),
+        ] {
+            let opts = DiffOptions {
+                graph: Some(g.clone()),
+                ..Default::default()
+            };
+            assert_streaming_matches_selective(&sa, &sb, &opts, &format!("graph {g} fwd"));
+            assert_streaming_matches_selective(&sb, &sa, &opts, &format!("graph {g} rev"));
+        }
+
+        let term_s1 = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:s:1"));
+        let term_b3 = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:s:b3"));
+        let term_opts = DiffOptions::default().only_terms([&term_s1, &term_b3]);
+        let filtered = assert_streaming_matches_selective(&sa, &sb, &term_opts, "only_terms");
+        assert_eq!(filtered.len(), 2);
+
+        // Shared-generation shortcut (`compare_deltas`) still works directly via `compare_states`.
+        let sb_head = store.snapshot();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:same_gen> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sb_next = store.snapshot();
+        assert!(Arc::ptr_eq(&sb_head.generation, &sb_next.generation));
+        let mut net = Net {
+            admission: None,
+            map: FxHashMap::default(),
+            opts: &DiffOptions::default(),
+            readable: FxHashMap::default(),
+        };
+        let compared = compare_states(&sb_head, &sb_next, &mut net).unwrap();
+        assert_eq!(net.map.len(), 1);
+        assert!(
+            compared <= 4,
+            "shared-generation shortcut should touch only delta rows, got {compared}"
+        );
+    }
+
+    #[test]
+    fn streaming_diff_large_whole_store_dispatch_limits_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                bulk_threshold: 2_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .set_retention(crate::history::Retention {
+                keep_commits: Some(50),
+                keep_age_ms: None,
+                max_bytes: None,
+            })
+            .unwrap();
+
+        // Bulk load > STREAMING_DIFF_MIN_ROWS (4_500 quads in default graph + 20 in a small named graph).
+        let mut body = String::from("INSERT DATA { ");
+        for i in 0..4_500usize {
+            body.push_str(&format!(
+                "<urn:large:s{i:05}> <urn:large:p> <urn:large:o{i:05}> . "
+            ));
+        }
+        for i in 0..20usize {
+            body.push_str(&format!(
+                "GRAPH <urn:large:tiny_graph> {{ <urn:tiny:s{i:02}> <urn:large:p> {i} . }} "
+            ));
+        }
+        body.push('}');
+        crate::sparql::update::update(&store, &body, &Default::default()).unwrap();
+        store.compact().unwrap();
+        let c1 = store.head_commit().seq;
+        let sa = store.snapshot();
+        assert!(
+            sa.generation.vocab.len() >= 9_000,
+            "compacted generation 1 should populate base vocab"
+        );
+
+        // Make 6 net changes (3 deletes, 3 inserts) and compact into a new generation.
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { \
+               <urn:large:s00010> <urn:large:p> <urn:large:o00010> . \
+               <urn:large:s02000> <urn:large:p> <urn:large:o02000> . \
+               <urn:large:s04499> <urn:large:p> <urn:large:o04499> . \
+             }; \
+             INSERT DATA { \
+               <urn:large:new0> <urn:large:p> <urn:large:v0> . \
+               <urn:large:new1> <urn:large:p> <urn:large:v1> . \
+               <urn:large:new2> <urn:large:p> <urn:large:v2> . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        let sb = store.snapshot();
+        assert!(!Arc::ptr_eq(&sa.generation, &sb.generation));
+
+        // Verify dispatch policy: whole-store uses streaming, selective tiny graph stays selective.
+        assert!(
+            should_use_streaming_diff(&sa, &sb, &[], &[], false).unwrap(),
+            "large whole-store diff should select streaming path"
+        );
+        let tiny_g = GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:large:tiny_graph"));
+        let tiny_pa = vec![graph_id(&sa.generation, &tiny_g).unwrap().0];
+        let tiny_pb = vec![graph_id(&sb.generation, &tiny_g).unwrap().0];
+        assert!(
+            !should_use_streaming_diff(&sa, &sb, &tiny_pa, &tiny_pb, false).unwrap(),
+            "small selective graph probe must stay on selective path"
+        );
+
+        // Differential check on the large pair.
+        let changes =
+            assert_streaming_matches_selective(&sa, &sb, &DiffOptions::default(), "large 4520");
+        assert_eq!(changes.len(), 6);
+
+        // `max_quads = 10` SUCCEEDS via streaming (no 4,520-row sort buffer!),
+        // whereas `max_quads = 5` FAILS cleanly with `BudgetKind::Rows`.
+        let ok_changes = compare_changes(
+            &sa,
+            &sb,
+            &DiffOptions {
+                max_quads: 10,
+                ..Default::default()
+            },
+        )
+        .expect("streaming diff with 6 net changes should pass max_quads=10");
+        assert_eq!(ok_changes.len(), 6);
+
+        let err = compare_changes(
+            &sa,
+            &sb,
+            &DiffOptions {
+                max_quads: 5,
+                ..Default::default()
+            },
+        )
+        .expect_err("6 net changes must fail max_quads=5");
+        assert!(
+            matches!(
+                err,
+                Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Rows && b.limit == 5
+            ),
+            "expected Rows BudgetExceeded(5), got {err:?}"
+        );
+
+        // Exceptional sort buffer exceeding `max_quads` must also refuse with Rows budget.
+        let mut delta_batch = String::from("INSERT DATA { ");
+        for i in 0..12usize {
+            delta_batch.push_str(&format!("<urn:exc:d{i:02}> <urn:large:p> {i} . "));
+        }
+        delta_batch.push('}');
+        crate::sparql::update::update(&store, &delta_batch, &Default::default()).unwrap();
+        let sb_with_delta = store.snapshot();
+        store.compact().unwrap();
+        let sc = store.snapshot();
+        let exc_err = compare_changes(
+            &sb_with_delta,
+            &sc,
+            &DiffOptions {
+                max_quads: 10,
+                ..Default::default()
+            },
+        )
+        .expect_err("12 delta-to-base exceptional rows must fail max_quads=10");
+        assert!(
+            matches!(
+                exc_err,
+                Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Rows && b.limit == 10
+            ),
+            "expected Rows BudgetExceeded(10) on exceptional buffer, got {exc_err:?}"
+        );
+
+        // Cancellation via AtomicBool.
+        let cancelled = compare_changes(
+            &sa,
+            &sb,
+            &DiffOptions {
+                cancel: Some(Arc::new(AtomicBool::new(true))),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(cancelled, Err(Error::Cancelled)),
+            "expected Cancelled, got {cancelled:?}"
+        );
+
+        // Cancellation triggered mid-vocab-merge via `task::Cancellation`.
+        let flag = Arc::new(AtomicBool::new(false));
+        let calls = std::cell::Cell::new(0usize);
+        let cancel_admit = |_bytes: u64| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            if n == 2 {
+                flag.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        };
+        let cancel_opts = DiffOptions {
+            cancellation: Some(crate::task::Cancellation::from_flags([flag.clone()])),
+            ..Default::default()
+        };
+        let mut cancel_net = Net {
+            admission: Some(&cancel_admit),
+            map: FxHashMap::default(),
+            opts: &cancel_opts,
+            readable: FxHashMap::default(),
+        };
+        let mid_cancel = compare_states_streaming(&sa, &sb, &[], &[], &mut cancel_net);
+        assert!(
+            matches!(mid_cancel, Err(Error::Cancelled)),
+            "expected mid-merge Cancelled, got {mid_cancel:?}"
+        );
+
+        // Expired deadline returns Timeout.
+        let timed_out = compare_changes(
+            &sa,
+            &sb,
+            &DiffOptions {
+                deadline: Some(Instant::now() - std::time::Duration::from_secs(1)),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(timed_out, Err(Error::Timeout)),
+            "expected Timeout, got {timed_out:?}"
+        );
+
+        // End-to-end Store::diff across generations matches expected net changes.
+        let diff = store
+            .diff(&At::Commit(c1), &At::Head, &DiffOptions::default())
+            .unwrap();
+        assert_eq!(diff.added, 15);
+        assert_eq!(diff.removed, 3);
+    }
+
+    #[test]
+    fn streaming_diff_tight_memory_admission_counts_dictionary_and_net() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                bulk_threshold: 2_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut body = String::from("INSERT DATA { ");
+        for i in 0..4_200usize {
+            body.push_str(&format!(
+                "<urn:mem:s{i:05}> <urn:mem:p> <urn:mem:o{i:05}> . "
+            ));
+        }
+        body.push('}');
+        crate::sparql::update::update(&store, &body, &Default::default()).unwrap();
+        store.compact().unwrap();
+        let sa = store.snapshot();
+
+        // Modify 10 quads and create a new generation, plus add 2 base-to-delta terms.
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { \
+               <urn:mem:s00000> <urn:mem:p> <urn:mem:o00000> . \
+               <urn:mem:s00001> <urn:mem:p> <urn:mem:o00001> . \
+               <urn:mem:s00002> <urn:mem:p> <urn:mem:o00002> . \
+               <urn:mem:s00003> <urn:mem:p> <urn:mem:o00003> . \
+               <urn:mem:s00004> <urn:mem:p> <urn:mem:o00004> . \
+             }; \
+             INSERT DATA { \
+               <urn:mem:new0> <urn:mem:p> <urn:mem:nv0> . \
+               <urn:mem:new1> <urn:mem:p> <urn:mem:nv1> . \
+               <urn:mem:new2> <urn:mem:p> <urn:mem:nv2> . \
+               <urn:mem:new3> <urn:mem:p> <urn:mem:nv3> . \
+               <urn:mem:new4> <urn:mem:p> <urn:mem:nv4> . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        // Re-insert s00000 into target delta so `b_delta_reachable` and `a_to_b_delta` are active too.
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:mem:s00000> <urn:mem:p> <urn:mem:o00000> . }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sb = store.snapshot();
+
+        let dict_bytes = sa.generation.vocab.len() * size_of::<Id>() as u64;
+        assert!(dict_bytes > 0);
+
+        // 1. Measure exact total admission for streaming and selective paths.
+        let measure = |streaming: bool| -> (u64, Vec<(QuadKey, bool)>) {
+            let used = std::cell::Cell::new(0u64);
+            let admit = |bytes: u64| {
+                used.set(used.get().saturating_add(bytes));
+                Ok(())
+            };
+            let opts = DiffOptions::default();
+            let mut net = Net {
+                admission: Some(&admit),
+                map: FxHashMap::default(),
+                opts: &opts,
+                readable: FxHashMap::default(),
+            };
+            if streaming {
+                compare_states_streaming(&sa, &sb, &[], &[], &mut net).unwrap();
+            } else {
+                compare_states_selective(&sa, &sb, &[], &[], &mut net).unwrap();
+            }
+            let mut changes: Vec<(QuadKey, bool)> = net.map.into_iter().collect();
+            changes.sort_unstable_by(|x, y| (x.1, &x.0).cmp(&(y.1, &y.0)));
+            (used.get(), changes)
+        };
+
+        let (streaming_bytes, streaming_changes) = measure(true);
+        let (selective_bytes, selective_changes) = measure(false);
+        assert_eq!(streaming_changes, selective_changes);
+        assert_eq!(streaming_changes.len(), 9);
+        assert!(
+            streaming_bytes > dict_bytes,
+            "streaming admission ({streaming_bytes}) must include dictionary map ({dict_bytes}) plus scratch and net result"
+        );
+        assert!(
+            streaming_bytes < selective_bytes / 4,
+            "expected streaming admission ({streaming_bytes}) << selective ({selective_bytes}) on low-diff large store"
+        );
+
+        let run_with_cap = |cap: u64| -> Result<(usize, u64)> {
+            let used = std::cell::Cell::new(0u64);
+            let admit = |bytes: u64| {
+                let next = used.get().saturating_add(bytes);
+                if next > cap {
+                    return Err(Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Memory,
+                        limit: cap,
+                        requested: next,
+                    }));
+                }
+                used.set(next);
+                Ok(())
+            };
+            let opts = DiffOptions::default();
+            let mut net = Net {
+                admission: Some(&admit),
+                map: FxHashMap::default(),
+                opts: &opts,
+                readable: FxHashMap::default(),
+            };
+            compare_states_streaming(&sa, &sb, &[], &[], &mut net)?;
+            Ok((net.map.len(), used.get()))
+        };
+
+        // 2. Cap strictly below dictionary map size must fail before scanning.
+        let err_dict =
+            run_with_cap(dict_bytes - 1).expect_err("cap below dictionary map size must refuse");
+        assert!(
+            matches!(err_dict, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded below dict_bytes, got {err_dict:?}"
+        );
+
+        // 3. Cap that fits dictionary map alone but excludes scratch/exceptional/net must fail.
+        let err_net = run_with_cap(dict_bytes)
+            .expect_err("cap fitting only dictionary map must refuse net result/scratch");
+        assert!(
+            matches!(err_net, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded at dict_bytes, got {err_net:?}"
+        );
+
+        // 4. Find the exact tight-fit admission threshold and verify cap-1 refuses while cap succeeds.
+        let (mut lo, mut hi) = (dict_bytes + 1, streaming_bytes);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match run_with_cap(mid) {
+                Ok(_) => hi = mid,
+                Err(Error::BudgetExceeded(ref b)) if b.kind == crate::BudgetKind::Memory => {
+                    lo = mid + 1;
+                }
+                Err(e) => panic!("unexpected error under memory cap {mid}: {e:?}"),
+            }
+        }
+        let min_cap = lo;
+        assert!(
+            min_cap > dict_bytes + 2_000,
+            "minimum passing cap ({min_cap}) must include dictionary ({dict_bytes}), scratch, and net changes"
+        );
+        let err_tight =
+            run_with_cap(min_cap - 1).expect_err("cap 1 byte below minimum tight peak must refuse");
+        assert!(
+            matches!(err_tight, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded at min_cap-1, got {err_tight:?}"
+        );
+        let (count, exact_used) =
+            run_with_cap(min_cap).expect("cap at minimum tight peak must succeed");
+        assert_eq!(count, 9);
+        assert!(exact_used <= min_cap);
     }
 }
