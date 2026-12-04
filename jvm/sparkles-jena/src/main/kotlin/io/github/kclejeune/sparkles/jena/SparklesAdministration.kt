@@ -9,18 +9,34 @@ import java.time.Instant
 import java.util.function.Consumer
 
 /** Cancellation, deadline and progress (polled or push callback) for one native operation. */
-public class SparklesOperation @JvmOverloads public constructor(
-    timeoutMillis: Long? = null,
-    onProgress: Consumer<OperationProgress>? = null,
+public class SparklesOperation private constructor(
+    internal val native: FfiOperation,
 ) : AutoCloseable {
-    internal val native: FfiOperation = run {
-        io.github.kclejeune.sparkles.jena.internal.NativeLoader.load()
-        val timeout = timeoutMillis?.also { require(it >= 0) }?.toULong()
-        if (onProgress == null) {
-            FfiOperation(timeout)
-        } else {
-            val log = LoggerFactory.getLogger(SparklesOperation::class.java)
-            FfiOperation.withListener(
+    @JvmOverloads
+    public constructor(timeoutMillis: Long? = null) : this(createNative(timeoutMillis, null))
+
+    public constructor(
+        timeoutMillis: Long?,
+        onProgress: Consumer<OperationProgress>?,
+    ) : this(createNative(timeoutMillis, onProgress))
+
+    public fun cancel(): Unit = native.cancel()
+    public fun progress(): OperationProgress = native.progress().let { OperationProgress(it.fraction, it.message) }
+    override fun close(): Unit = native.close()
+
+    public companion object {
+        private val log = LoggerFactory.getLogger(SparklesOperation::class.java)
+
+        private fun createNative(
+            timeoutMillis: Long?,
+            onProgress: Consumer<OperationProgress>?,
+        ): FfiOperation {
+            io.github.kclejeune.sparkles.jena.internal.NativeLoader.load()
+            val timeout = timeoutMillis?.also { require(it >= 0) }?.toULong()
+            if (onProgress == null) {
+                return FfiOperation(timeout)
+            }
+            return FfiOperation.withListener(
                 timeout,
                 object : FfiProgressListener {
                     override fun onProgress(fraction: Float, message: String) {
@@ -33,12 +49,7 @@ public class SparklesOperation @JvmOverloads public constructor(
                 },
             )
         }
-    }
-    public fun cancel(): Unit = native.cancel()
-    public fun progress(): OperationProgress = native.progress().let { OperationProgress(it.fraction, it.message) }
-    override fun close(): Unit = native.close()
 
-    public companion object {
         @JvmStatic
         public fun withProgress(onProgress: Consumer<OperationProgress>): SparklesOperation =
             SparklesOperation(null, onProgress)

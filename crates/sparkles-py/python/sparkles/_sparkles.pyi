@@ -487,7 +487,11 @@ _QueryResult = Union[QuerySolutions, bool, QueryTriples]
 
 @final
 class PreparedQuery:
-    """A SPARQL query parsed once for repeated execution with different bindings."""
+    """A SPARQL query parsed and validated once for repeated parameterized execution.
+
+    Eager executions reuse the parsed AST while planning per execution against the
+    target snapshot; `base_iri` and `prefixes` are fixed at `Dataset.prepare()` time.
+    """
 
     @property
     def kind(self) -> str: ...
@@ -501,8 +505,6 @@ class PreparedQuery:
         self,
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         *,
-        base_iri: str | None = None,
-        prefixes: Mapping[str, str] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -519,8 +521,6 @@ class PreparedQuery:
         self,
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         *,
-        base_iri: str | None = None,
-        prefixes: Mapping[str, str] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -537,8 +537,6 @@ class PreparedQuery:
         self,
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         *,
-        base_iri: str | None = None,
-        prefixes: Mapping[str, str] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -555,8 +553,6 @@ class PreparedQuery:
         self,
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         *,
-        base_iri: str | None = None,
-        prefixes: Mapping[str, str] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -573,8 +569,6 @@ class PreparedQuery:
         self,
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         *,
-        base_iri: str | None = None,
-        prefixes: Mapping[str, str] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -594,8 +588,6 @@ class PreparedQuery:
         self,
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         *,
-        base_iri: str | None = None,
-        prefixes: Mapping[str, str] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -615,8 +607,6 @@ class PreparedQuery:
         self,
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         *,
-        base_iri: str | None = None,
-        prefixes: Mapping[str, str] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -665,8 +655,11 @@ class Dataset:
         key: str | None = None,
         parse_mode: str = "auto",
         auto_buffer_bytes: int | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
     ) -> int: ...
-    def load_files(self, paths: Iterable[_Path], *, to_graph: NamedNode | str | None = None, parse_mode: str = "auto", auto_buffer_bytes: int | None = None) -> int: ...
+    def load_files(self, paths: Iterable[_Path], *, to_graph: NamedNode | str | None = None, parse_mode: str = "auto", auto_buffer_bytes: int | None = None, cancel: CancelToken | None = None, progress: Callable[[float, str], None] | None = None, timeout: float | None = None) -> int: ...
     def prepare(
         self,
         query: str,

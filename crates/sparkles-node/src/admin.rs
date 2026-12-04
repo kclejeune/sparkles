@@ -489,10 +489,8 @@ impl NativeDataset {
         let shared = self.get(false)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
-        let (progress, guard) = crate::progress::bridge(on_progress)?;
         let opts = shared.options.clone();
-        env.spawn_future(async move {
-            let _guard = guard;
+        crate::progress::spawn(env, on_progress, move |progress| async move {
             let _permit = permit(shared.writers.clone(), &v, &flag).await?;
             let ds = blocking(move || {
                 let ctl = sparkles::task::Control {
@@ -500,6 +498,7 @@ impl NativeDataset {
                     progress,
                     ..sparkles::task::Control::with_cancel(flag)
                 };
+                ctl.progress.report(0.0, "cloning");
                 let c = shared.ds.clone_to_memory_with(
                     &name,
                     &sparkles::cloning::Spec {
@@ -513,6 +512,7 @@ impl NativeDataset {
                     },
                     &ctl,
                 )?;
+                ctl.progress.report(1.0, "cloned");
                 let ds = sparkles::Dataset::from_store_with(
                     c.store,
                     sparkles::DatasetOptions {
@@ -598,9 +598,7 @@ impl NativeDataset {
         let shared = self.get(write)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
-        let (progress, guard) = crate::progress::bridge(on_progress)?;
-        env.spawn_future(async move {
-            let _guard = guard;
+        crate::progress::spawn(env, on_progress, move |progress| async move {
             let _permit = if write {
                 Some(permit(shared.writers.clone(), &v, &flag).await?)
             } else {
@@ -624,6 +622,7 @@ impl NativeDataset {
                 } else {
                     run_admin(&shared.ds, &op, &a, &v, flag, &ctl)?
                 };
+                ctl.progress.report(1.0, "complete");
                 Ok(if op == "graphql.execute" {
                     result.to_string()
                 } else if matches!(op.as_str(), "history.prune" | "reasoning.clear") {

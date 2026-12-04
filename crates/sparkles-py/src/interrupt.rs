@@ -239,6 +239,10 @@ pub fn run<T: Send + 'static>(
 pub struct StreamSignals {
     /// set when a signal handler raised: the request stops at its next check
     pub cancel: Arc<AtomicBool>,
+    /// additional cancellation flags (such as combined async caller tokens)
+    additional: Option<sparkles::task::Cancellation>,
+    /// optional wall-clock deadline checked between reads and before publication
+    deadline: Option<std::time::Instant>,
     /// set by the signal watcher, without the GIL, when a signal arrives
     signalled: Arc<AtomicBool>,
     /// where a checkpoint asks the waiting main thread to run the signal handlers
@@ -253,10 +257,16 @@ enum Event {
 }
 
 impl StreamSignals {
-    /// Controls that cancel through `cancel`.
-    pub fn new(cancel: Arc<AtomicBool>) -> Arc<StreamSignals> {
+    /// Controls that cancel through `cancel` or `additional`, and enforce `deadline`.
+    pub fn new_with(
+        cancel: Arc<AtomicBool>,
+        additional: Option<sparkles::task::Cancellation>,
+        deadline: Option<std::time::Instant>,
+    ) -> Arc<StreamSignals> {
         Arc::new(StreamSignals {
             cancel,
+            additional,
+            deadline,
             signalled: Arc::new(AtomicBool::new(false)),
             checks: Mutex::new(None),
         })
@@ -264,6 +274,15 @@ impl StreamSignals {
 
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+            || self
+                .additional
+                .as_ref()
+                .is_some_and(|extra| extra.check().is_err())
+    }
+
+    pub fn timed_out(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
     }
 
     /// Whether a signal waits for its handlers. The reader then makes a checkpoint
@@ -300,6 +319,8 @@ impl StreamSignals {
         sparkles::guard::PublishHook::new(move || {
             if signals.checkpoint() {
                 Err(sparkles::Error::Cancelled)
+            } else if signals.timed_out() {
+                Err(sparkles::Error::Timeout)
             } else {
                 Ok(())
             }
@@ -542,6 +563,26 @@ mod wakeup {
     }
 }
 
+/// Parse an optional timeout in seconds into an [`std::time::Instant`] deadline.
+pub fn parse_deadline(timeout: Option<f64>) -> PyResult<Option<std::time::Instant>> {
+    timeout
+        .map(|s| {
+            if !s.is_finite() || s < 0.0 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "timeout must be finite and nonnegative",
+                ));
+            }
+            std::time::Instant::now()
+                .checked_add(
+                    Duration::try_from_secs_f64(s).map_err(|_| {
+                        pyo3::exceptions::PyValueError::new_err("timeout is too large")
+                    })?,
+                )
+                .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("timeout is too large"))
+        })
+        .transpose()
+}
+
 /// Run a controlled operation, retaining a callback exception until the worker has
 /// stopped. Progress may arrive from multiple engine threads; serialize reports and
 /// throttle them before acquiring the GIL.
@@ -552,7 +593,16 @@ pub fn controlled<T: Send + 'static>(
     timeout: Option<f64>,
     f: impl FnOnce(sparkles::task::Control) -> sparkles::Result<T> + Send + 'static,
 ) -> PyResult<T> {
-    controlled_inner(py, flag(token)?, None, callback, timeout, false, f)
+    controlled_inner(
+        py,
+        flag(token)?,
+        additional(token)?,
+        None,
+        callback,
+        parse_deadline(timeout)?,
+        false,
+        f,
+    )
 }
 
 /// Like [`controlled`], but preserves a committed `Ok(result)` even if cancellation or
@@ -565,48 +615,45 @@ pub fn controlled_write<T: Send + 'static>(
     timeout: Option<f64>,
     f: impl FnOnce(sparkles::task::Control) -> sparkles::Result<T> + Send + 'static,
 ) -> PyResult<T> {
-    controlled_inner(py, flag(token)?, None, callback, timeout, true, f)
+    controlled_inner(
+        py,
+        flag(token)?,
+        additional(token)?,
+        None,
+        callback,
+        parse_deadline(timeout)?,
+        true,
+        f,
+    )
 }
 
-/// [`controlled`] with the cancellation flag `cancel`, run by [`run_stream`] when the
-/// operation reads a Python stream with `signals`, whose flag must be `cancel`.
-pub fn controlled_stream<T: Send + 'static>(
+/// Like [`controlled_write`], run by [`run_stream`] when the operation reads a Python
+/// stream with `signals`.
+pub fn controlled_write_stream<T: Send + 'static>(
     py: Python<'_>,
     cancel: Arc<AtomicBool>,
+    extra: Option<sparkles::task::Cancellation>,
     signals: Option<Arc<StreamSignals>>,
     callback: Option<&Bound<'_, PyAny>>,
-    timeout: Option<f64>,
+    deadline: Option<std::time::Instant>,
     f: impl FnOnce(sparkles::task::Control) -> sparkles::Result<T> + Send + 'static,
 ) -> PyResult<T> {
-    controlled_inner(py, cancel, signals, callback, timeout, false, f)
+    controlled_inner(py, cancel, extra, signals, callback, deadline, true, f)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn controlled_inner<T: Send + 'static>(
     py: Python<'_>,
     cancel: Arc<AtomicBool>,
+    additional: Option<sparkles::task::Cancellation>,
     signals: Option<Arc<StreamSignals>>,
     callback: Option<&Bound<'_, PyAny>>,
-    timeout: Option<f64>,
+    deadline: Option<std::time::Instant>,
     preserve_outcome: bool,
     f: impl FnOnce(sparkles::task::Control) -> sparkles::Result<T> + Send + 'static,
 ) -> PyResult<T> {
     use sparkles::task::{Control, Progress};
     use std::time::Instant;
-    let deadline =
-        timeout
-            .map(|s| {
-                if !s.is_finite() || s < 0.0 {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "timeout must be finite and nonnegative",
-                    ));
-                }
-                Instant::now()
-                    .checked_add(Duration::try_from_secs_f64(s).map_err(|_| {
-                        pyo3::exceptions::PyValueError::new_err("timeout is too large")
-                    })?)
-                    .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("timeout is too large"))
-            })
-            .transpose()?;
     let failure = Arc::new(Mutex::new(None::<PyErr>));
     let progress = match callback.filter(|c| !c.is_none()) {
         None => Progress::default(),
@@ -652,13 +699,22 @@ fn controlled_inner<T: Send + 'static>(
     };
     let job = move || {
         ctl.check()?;
+        if let Some(extra) = &additional {
+            extra.check()?;
+        }
         let result = f(ctl.clone())?;
         if !preserve_outcome {
             ctl.check()?;
+            if let Some(extra) = &additional {
+                extra.check()?;
+            }
         }
         ctl.progress.report(1.0, "completed");
         if !preserve_outcome {
             ctl.check()?;
+            if let Some(extra) = &additional {
+                extra.check()?;
+            }
         }
         Ok(result)
     };

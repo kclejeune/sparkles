@@ -452,12 +452,26 @@ public class DatasetGraphSparkles internal constructor(
     /** Load RDF data with cancellation, deadline, and progress reporting. */
     public fun load(input: InputStream, lang: Lang, base: String?, operation: SparklesOperation): CommitReceipt {
         checkNoTxn("load")
-        val bytes = input.readAllBytes()
+        val bytes = readBytesChecked(input, operation)
         val r = ffi {
             handle.ffi.loadBytesWith(bytes, lang.contentType.contentTypeStr, base, null, operation.native)
         }.toReceipt()
         handle.lastReceipt.set(r)
         return r
+    }
+
+    private fun readBytesChecked(input: InputStream, operation: SparklesOperation): ByteArray {
+        ffi { operation.native.check() }
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(65536)
+        while (true) {
+            ffi { operation.native.check() }
+            val n = input.read(buf)
+            if (n < 0) break
+            if (n > 0) out.write(buf, 0, n)
+        }
+        ffi { operation.native.check() }
+        return out.toByteArray()
     }
 
     /**
@@ -471,7 +485,7 @@ public class DatasetGraphSparkles internal constructor(
 
     public fun applyPatch(input: InputStream, binary: Boolean, operation: SparklesOperation): PatchReport {
         checkNoTxn("applyPatch")
-        val bytes = input.readAllBytes()
+        val bytes = readBytesChecked(input, operation)
         val r = ffi { handle.ffi.applyPatch(bytes, binary, operation.native) }
         val receipt = r.receipt.toReceipt()
         handle.lastReceipt.set(receipt)
@@ -632,8 +646,9 @@ public class DatasetGraphSparkles internal constructor(
     )
 
     /**
-     * Parse and validate a SPARQL query once for repeated parameterized execution
-     * without re-parsing on each call (spec X10 §7.3 / P04 item 32).
+     * Parse and validate a SPARQL query once and retain the parsed AST for repeated
+     * parameterized execution without re-parsing on each call (spec X10 §7.3 / P04 item 32).
+     * Each execution plans against the target snapshot.
      */
     @JvmOverloads
     public fun prepare(
@@ -668,11 +683,22 @@ public class DatasetGraphSparkles internal constructor(
         includeInferred: Boolean = false,
     ): SparklesPreparedQuery = prepare(query.serialize(), query.baseURI, includeInferred)
 
-    /** Lightweight point-in-time store, cache, and JVM execution metrics (P04 item 76). */
-    public fun metrics(): DatasetMetrics {
+    /**
+     * Lightweight point-in-time store, cache, and JVM execution metrics (P04 item 76).
+     *
+     * Pass `includeDiskBytes = false` on hot polling paths to skip the recursive
+     * directory walk that computes [DatasetMetrics.diskBytes] (returning `0L` for it).
+     */
+    @JvmOverloads
+    public fun metrics(includeDiskBytes: Boolean = true): DatasetMetrics {
         checkOpen()
-        val native = ffi { handle.ffi.metrics() }
+        val native = ffi { handle.ffi.metrics(includeDiskBytes) }
         return DatasetMetrics.from(native, handle)
+    }
+
+    internal fun diskBytes(): Long {
+        checkOpen()
+        return ffi { handle.ffi.diskBytes() }.toLong()
     }
 
     internal fun pinnedRead(): FfiReadTxn? = pinned

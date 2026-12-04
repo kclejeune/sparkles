@@ -117,6 +117,7 @@ public interface SparklesDatasetMXBean {
     public fun getCommit(): Long
     public fun getQuads(): Long
     public fun getDiskBytes(): Long
+    public fun refreshDiskBytes(): Long
     public fun getWalBytes(): Long
     public fun getBlockCacheEntries(): Long
     public fun getBlockCacheBytes(): Long
@@ -138,29 +139,71 @@ public interface SparklesDatasetMXBean {
 }
 
 private class SparklesDatasetMBeanImpl(private val dataset: DatasetGraphSparkles) : SparklesDatasetMXBean {
-    private fun read(): DatasetMetrics? = if (dataset.isClosed()) null else dataset.metrics()
+    @Volatile
+    private var cachedDiskBytes: Long = 0L
 
-    override fun getCommit(): Long = read()?.commit ?: -1L
-    override fun getQuads(): Long = read()?.quads ?: 0L
-    override fun getDiskBytes(): Long = read()?.diskBytes ?: 0L
-    override fun getWalBytes(): Long = read()?.walBytes ?: 0L
-    override fun getBlockCacheEntries(): Long = read()?.blockCacheEntries ?: 0L
-    override fun getBlockCacheBytes(): Long = read()?.blockCacheBytes ?: 0L
-    override fun getBlockCacheHits(): Long = read()?.blockCacheHits ?: 0L
-    override fun getBlockCacheMisses(): Long = read()?.blockCacheMisses ?: 0L
-    override fun getResultCacheEntries(): Long = read()?.resultCacheEntries ?: 0L
-    override fun getResultCacheBytes(): Long = read()?.resultCacheBytes ?: 0L
-    override fun getResultCacheHits(): Long = read()?.resultCacheHits ?: 0L
-    override fun getResultCacheMisses(): Long = read()?.resultCacheMisses ?: 0L
-    override fun getNativeQueries(): Long = read()?.nativeQueries ?: 0L
-    override fun getPreparedQueries(): Long = read()?.preparedQueries ?: 0L
-    override fun getFallbackQueries(): Long = read()?.fallbackQueries ?: 0L
-    override fun getSmallQueries(): Long = read()?.smallQueries ?: 0L
-    override fun getNativeUpdates(): Long = read()?.nativeUpdates ?: 0L
-    override fun getFallbackUpdates(): Long = read()?.fallbackUpdates ?: 0L
-    override fun getQueryFailures(): Long = read()?.queryFailures ?: 0L
-    override fun getTotalQueryTimeNanos(): Long = read()?.totalQueryTimeNanos ?: 0L
+    @Volatile
+    private var diskBytesUpdatedAtNanos: Long = Long.MIN_VALUE
+
+    /** Read store/cache atomics without triggering a recursive directory walk. */
+    private fun readStoreCounters(): DatasetMetrics? {
+        if (dataset.isClosed()) return null
+        return try {
+            dataset.metrics(includeDiskBytes = false)
+        } catch (_: SparklesInvalidException) {
+            null
+        }
+    }
+
+    override fun getCommit(): Long = readStoreCounters()?.commit ?: -1L
+    override fun getQuads(): Long = readStoreCounters()?.quads ?: 0L
+
+    override fun getDiskBytes(): Long {
+        if (dataset.isClosed()) return 0L
+        val now = System.nanoTime()
+        val last = diskBytesUpdatedAtNanos
+        if (last != Long.MIN_VALUE && now - last < DISK_BYTES_TTL_NANOS) {
+            return cachedDiskBytes
+        }
+        return refreshDiskBytes()
+    }
+
+    override fun refreshDiskBytes(): Long {
+        if (dataset.isClosed()) return 0L
+        return try {
+            val bytes = dataset.diskBytes()
+            cachedDiskBytes = bytes
+            diskBytesUpdatedAtNanos = System.nanoTime()
+            bytes
+        } catch (_: SparklesInvalidException) {
+            0L
+        }
+    }
+
+    override fun getWalBytes(): Long = readStoreCounters()?.walBytes ?: 0L
+    override fun getBlockCacheEntries(): Long = readStoreCounters()?.blockCacheEntries ?: 0L
+    override fun getBlockCacheBytes(): Long = readStoreCounters()?.blockCacheBytes ?: 0L
+    override fun getBlockCacheHits(): Long = readStoreCounters()?.blockCacheHits ?: 0L
+    override fun getBlockCacheMisses(): Long = readStoreCounters()?.blockCacheMisses ?: 0L
+    override fun getResultCacheEntries(): Long = readStoreCounters()?.resultCacheEntries ?: 0L
+    override fun getResultCacheBytes(): Long = readStoreCounters()?.resultCacheBytes ?: 0L
+    override fun getResultCacheHits(): Long = readStoreCounters()?.resultCacheHits ?: 0L
+    override fun getResultCacheMisses(): Long = readStoreCounters()?.resultCacheMisses ?: 0L
+
+    // JVM execution counters read directly from atomics with zero FFI overhead.
+    override fun getNativeQueries(): Long = if (dataset.isClosed()) 0L else dataset.handle.nativeQueries.get()
+    override fun getPreparedQueries(): Long = if (dataset.isClosed()) 0L else dataset.handle.preparedQueries.get()
+    override fun getFallbackQueries(): Long = if (dataset.isClosed()) 0L else dataset.handle.fallbackQueries.get()
+    override fun getSmallQueries(): Long = if (dataset.isClosed()) 0L else dataset.handle.smallQueries.get()
+    override fun getNativeUpdates(): Long = if (dataset.isClosed()) 0L else dataset.handle.nativeUpdates.get()
+    override fun getFallbackUpdates(): Long = if (dataset.isClosed()) 0L else dataset.handle.fallbackUpdates.get()
+    override fun getQueryFailures(): Long = if (dataset.isClosed()) 0L else dataset.handle.queryFailures.get()
+    override fun getTotalQueryTimeNanos(): Long = if (dataset.isClosed()) 0L else dataset.handle.queryTimeNanos.get()
     override fun isClosed(): Boolean = dataset.isClosed()
+
+    private companion object {
+        const val DISK_BYTES_TTL_NANOS = 5_000_000_000L
+    }
 }
 
 /** Registers and unregisters [DatasetGraphSparkles] instances as JMX MXBeans (P04 item 76). */

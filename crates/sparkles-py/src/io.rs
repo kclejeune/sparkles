@@ -519,9 +519,12 @@ impl Read for PyFileReader {
             if (signals.pending() && signals.checkpoint()) || signals.cancelled() {
                 return Err(Self::cancelled());
             }
+            if signals.timed_out() {
+                return Err(std::io::Error::other(sparkles::Error::Timeout));
+            }
         }
         let want = buf.len().min(PY_READ_BYTES);
-        Python::attach(|py| -> PyResult<usize> {
+        let n = Python::attach(|py| -> PyResult<usize> {
             let data = self.obj.bind(py).call_method1("read", (want,))?;
             let mut put = |bytes: &[u8]| {
                 let n = bytes.len().min(buf.len());
@@ -544,7 +547,16 @@ impl Read for PyFileReader {
             }
             Ok(put(&data.extract::<Vec<u8>>()?))
         })
-        .map_err(std::io::Error::other)
+        .map_err(std::io::Error::other)?;
+        if let Some(signals) = &self.signals {
+            if signals.cancelled() {
+                return Err(Self::cancelled());
+            }
+            if signals.timed_out() {
+                return Err(std::io::Error::other(sparkles::Error::Timeout));
+            }
+        }
+        Ok(n)
     }
 }
 

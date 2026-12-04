@@ -404,15 +404,8 @@ class Dataset:
         progress: Callable[[float, str], None] | None = None,
         timeout: float | None = None,
     ) -> int:
-        def run(
-            ds: _NativeDataset,
-            _tok: CancelToken,
-            prog: Callable[[float, str], None] | None,
-            _rem: float | None,
-        ) -> int:
-            if prog is not None:
-                prog(0.0, "loading")
-            count = ds.load(
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.load(
                 input,
                 format,
                 path=path,
@@ -425,13 +418,14 @@ class Dataset:
                 key=key,
                 parse_mode=parse_mode,
                 auto_buffer_bytes=auto_buffer_bytes,
-            )
-            if prog is not None:
-                prog(1.0, "loaded")
-            return count
-
-        return await self._controlled(
-            run, cancel=cancel, progress=progress, timeout=timeout, write=True
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+            write=True,
         )
 
     async def load_files(
@@ -446,27 +440,20 @@ class Dataset:
         timeout: float | None = None,
     ) -> int:
         path_list = list(paths)
-
-        def run(
-            ds: _NativeDataset,
-            _tok: CancelToken,
-            prog: Callable[[float, str], None] | None,
-            _rem: float | None,
-        ) -> int:
-            if prog is not None:
-                prog(0.0, "loading files")
-            count = ds.load_files(
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.load_files(
                 path_list,
                 to_graph=to_graph,
                 parse_mode=parse_mode,
                 auto_buffer_bytes=auto_buffer_bytes,
-            )
-            if prog is not None:
-                prog(1.0, "loaded files")
-            return count
-
-        return await self._controlled(
-            run, cancel=cancel, progress=progress, timeout=timeout, write=True
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+            write=True,
         )
 
     async def dump(
@@ -565,10 +552,24 @@ class Dataset:
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> int:
-        items = list(quads)
-        return await self._call(
-            lambda ds: ds.extend(items), cancel=cancel, timeout=timeout, write=True
-        )
+        deadline = _deadline({"timeout": timeout})
+        native = await self._ensure_open()
+        token = _token(cancel)
+
+        def run() -> int:
+            items: list[Any] = []
+            for idx, quad in enumerate(quads):
+                if idx % 64 == 0:
+                    if token.cancelled:
+                        raise CancelledError("extend cancelled")
+                    _remaining(deadline)
+                items.append(quad)
+            if token.cancelled:
+                raise CancelledError("extend cancelled")
+            _remaining(deadline)
+            return native.extend(items)
+
+        return await self._worker.call(run, token, write_completion=True)
 
     async def contains(
         self,

@@ -23,10 +23,10 @@ public enum class PreparedQueryKind {
 }
 
 /**
- * A SPARQL query parsed and validated once for repeated parameterized execution
- * without re-parsing on each call (spec X10 §7.3 / P04 item 32).
+ * A SPARQL query parsed and validated once, retaining its parsed AST for repeated
+ * parameterized execution without re-parsing on each call (spec X10 §7.3 / P04 item 32).
  *
- * Each execution runs against the calling thread's active transaction on the owning
+ * Each execution plans against the calling thread's active transaction on the owning
  * [DatasetGraphSparkles] (read, write, or pinned historical view), or against the
  * dataset's current head snapshot when outside a transaction.
  */

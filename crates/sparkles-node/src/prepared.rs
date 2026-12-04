@@ -1,8 +1,9 @@
-//! Reusable prepared SPARQL queries (spec X10 §7.4 / P05 item 32).
+//! Prepared SPARQL queries with parsed-AST reuse and parameter validation.
 //!
 //! `NativeDataset::prepare` parses and validates the query once off the JavaScript thread,
-//! retaining the parsed AST inside an executor closure so repeated executions skip SPARQL
-//! parsing (`parse_ms == 0.0`) while validating bound parameter names against the query.
+//! derives query form, outer projection variables, and parameter variables from the parsed
+//! algebra (SSE), and retains the parsed AST so eager executions skip SPARQL parsing
+//! (`parseMs === 0`) while planning per execution against the target snapshot.
 
 use super::*;
 use sparkles::store::Snapshot;
@@ -11,33 +12,35 @@ use std::collections::HashSet;
 type ParsedExecutor =
     Arc<dyn Fn(Arc<Snapshot>, &QueryOptions) -> sparkles::Result<QueryResult> + Send + Sync>;
 
-/// Extracted metadata of a parsed SPARQL query from its canonical `Display` form.
+/// Metadata extracted from a parsed SPARQL query's algebra (SSE).
 pub(crate) struct QueryMetadata {
     pub(crate) kind: &'static str,
     pub(crate) variables: Vec<String>,
     pub(crate) parameters: Vec<String>,
 }
 
-/// Inspect the canonical SPARQL serialization produced by `spargebra::Query::fmt`.
-pub(crate) fn inspect_canonical(canonical: &str, original: &str) -> QueryMetadata {
-    let body = strip_leading_base(canonical);
-    let kind = if starts_keyword(body, "SELECT") {
-        "select"
-    } else if starts_keyword(body, "ASK") {
-        "ask"
-    } else if starts_keyword(body, "CONSTRUCT") {
-        "construct"
-    } else if starts_keyword(body, "DESCRIBE") {
-        "describe"
-    } else {
-        "select"
-    };
-    let parameters = extract_variables(canonical);
-    let variables = if kind == "select" {
-        extract_select_variables(body, original, &parameters)
-    } else {
-        Vec::new()
-    };
+/// Inspect a parsed SPARQL query via its SSE algebra serialization (`spargebra::Query::to_sse`).
+///
+/// Using SSE guarantees UTF-8 safety for Unicode variable names, exact query-form detection,
+/// and exact outer projection scope (excluding subquery-local variables and avoiding
+/// false clause-boundary matches on variables such as `?where` or `?from`).
+pub(crate) fn inspect_sse(sse: &str, original: &str) -> QueryMetadata {
+    let tokens = tokenize_sse(sse);
+    let mut parameters = Vec::new();
+    let mut seen_params = HashSet::new();
+    for tok in &tokens {
+        if let SseTok::Var(name) = tok
+            && seen_params.insert(name.clone())
+        {
+            parameters.push(name.clone());
+        }
+    }
+
+    let (kind, mut variables) = inspect_outer_form(&tokens);
+    if kind == "select" && is_outer_select_star(original) && variables.len() > 1 {
+        reorder_select_star(original, &mut variables);
+    }
+
     QueryMetadata {
         kind,
         variables,
@@ -45,212 +48,276 @@ pub(crate) fn inspect_canonical(canonical: &str, original: &str) -> QueryMetadat
     }
 }
 
-fn strip_leading_base(s: &str) -> &str {
-    let mut rest = s.trim_start();
-    while starts_keyword(rest, "BASE") || starts_keyword(rest, "PREFIX") {
-        if let Some(pos) = rest.find('\n') {
-            rest = rest[pos + 1..].trim_start();
-        } else {
-            break;
-        }
-    }
-    rest
+#[derive(Debug, PartialEq, Eq)]
+enum SseTok {
+    LParen,
+    RParen,
+    Var(String),
+    Atom(String),
 }
 
-fn starts_keyword(s: &str, kw: &str) -> bool {
-    s.len() >= kw.len()
-        && s[..kw.len()].eq_ignore_ascii_case(kw)
-        && s.as_bytes()
-            .get(kw.len())
-            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-}
-
-/// Scan all SPARQL `?var` / `$var` tokens outside IRIs (`<...>`) and string literals.
-fn extract_variables(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut seen = HashSet::new();
+/// UTF-8 safe tokenizer for spargebra SSE output.
+///
+/// Skips `<...>` IRIs and `"..."` string literals (with backslash escapes) as opaque atoms
+/// so variable names inside IRIs or string literals are never treated as variables.
+fn tokenize_sse(sse: &str) -> Vec<SseTok> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'<' => {
-                // Skip IRI reference (note: `<` can also be less-than, so only skip if closed on same token without whitespace)
-                let mut j = i + 1;
-                let mut closed = false;
-                while j < bytes.len() {
-                    let b = bytes[j];
-                    if b == b'>' {
-                        closed = true;
-                        j += 1;
+    let mut chars = sse.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        match ch {
+            '(' => out.push(SseTok::LParen),
+            ')' => out.push(SseTok::RParen),
+            '<' => {
+                let mut end = idx + ch.len_utf8();
+                for (j, c) in chars.by_ref() {
+                    end = j + c.len_utf8();
+                    if c == '>' {
                         break;
                     }
-                    if b.is_ascii_whitespace() || b == b'<' || b == b'"' {
-                        break;
-                    }
-                    j += 1;
                 }
-                i = if closed { j } else { i + 1 };
+                out.push(SseTok::Atom(sse[idx..end].to_owned()));
             }
-            b'"' | b'\'' => {
-                let q = bytes[i];
-                let triple = bytes.get(i..i + 3) == Some(&[q, q, q]);
-                i += if triple { 3 } else { 1 };
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
+            '"' => {
+                let mut end = idx + ch.len_utf8();
+                let mut escaped = false;
+                for (j, c) in chars.by_ref() {
+                    end = j + c.len_utf8();
+                    if escaped {
+                        escaped = false;
                         continue;
                     }
-                    if triple {
-                        if bytes.get(i..i + 3) == Some(&[q, q, q]) {
-                            i += 3;
-                            break;
-                        }
-                    } else if bytes[i] == q {
-                        i += 1;
+                    if c == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if c == '"' {
                         break;
                     }
-                    i += 1;
                 }
+                // Consume optional language tag (@en) or datatype (^^<...>)
+                while let Some(&(_, next)) = chars.peek() {
+                    if next.is_whitespace() || next == '(' || next == ')' {
+                        break;
+                    }
+                    if next == '<' {
+                        for (j, c) in chars.by_ref() {
+                            end = j + c.len_utf8();
+                            if c == '>' {
+                                break;
+                            }
+                        }
+                    } else if let Some((j, c)) = chars.next() {
+                        end = j + c.len_utf8();
+                    }
+                }
+                out.push(SseTok::Atom(sse[idx..end].to_owned()));
             }
-            b'?' | b'$' => {
-                let start = i + 1;
+            '?' => {
+                let start = idx + ch.len_utf8();
                 let mut end = start;
-                while end < bytes.len() && is_var_char(bytes[end]) {
-                    end += 1;
+                while let Some(&(j, next)) = chars.peek() {
+                    if next.is_whitespace() || next == '(' || next == ')' {
+                        break;
+                    }
+                    end = j + next.len_utf8();
+                    chars.next();
                 }
                 if end > start {
-                    let name = &text[start..end];
-                    if seen.insert(name.to_owned()) {
-                        out.push(name.to_owned());
-                    }
-                    i = end;
+                    out.push(SseTok::Var(sse[start..end].to_owned()));
                 } else {
-                    i += 1;
+                    out.push(SseTok::Atom("?".to_owned()));
                 }
             }
-            _ => i += 1,
+            _ => {
+                let mut end = idx + ch.len_utf8();
+                while let Some(&(j, next)) = chars.peek() {
+                    if next.is_whitespace() || next == '(' || next == ')' {
+                        break;
+                    }
+                    end = j + next.len_utf8();
+                    chars.next();
+                }
+                out.push(SseTok::Atom(sse[idx..end].to_owned()));
+            }
         }
     }
     out
 }
 
-fn is_var_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+/// Skip one complete S-expression (atom or balanced `(...)`) starting at `pos`.
+fn skip_sexp(tokens: &[SseTok], pos: usize) -> usize {
+    match tokens.get(pos) {
+        None => pos,
+        Some(SseTok::LParen) => {
+            let mut depth = 1usize;
+            let mut i = pos + 1;
+            while i < tokens.len() && depth > 0 {
+                match tokens[i] {
+                    SseTok::LParen => depth += 1,
+                    SseTok::RParen => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            i
+        }
+        Some(_) => pos + 1,
+    }
 }
 
-fn is_select_star(original: &str) -> bool {
-    let body = strip_leading_base(original);
-    if !starts_keyword(body, "SELECT") {
+fn inspect_outer_form(tokens: &[SseTok]) -> (&'static str, Vec<String>) {
+    let mut pos = 0usize;
+    // Unwrap optional `(base <iri> <form>)` and `(dataset (...) <form>)`.
+    loop {
+        if tokens.get(pos) != Some(&SseTok::LParen) {
+            break;
+        }
+        match tokens.get(pos + 1) {
+            Some(SseTok::Atom(head)) if head == "base" => {
+                pos = skip_sexp(tokens, pos + 2);
+            }
+            Some(SseTok::Atom(head)) if head == "dataset" => {
+                pos = skip_sexp(tokens, pos + 2);
+            }
+            _ => break,
+        }
+    }
+
+    if tokens.get(pos) != Some(&SseTok::LParen) {
+        return ("select", Vec::new());
+    }
+    match tokens.get(pos + 1) {
+        Some(SseTok::Atom(head)) if head == "construct" => return ("construct", Vec::new()),
+        Some(SseTok::Atom(head)) if head == "describe" => return ("describe", Vec::new()),
+        Some(SseTok::Atom(head)) if head == "ask" => return ("ask", Vec::new()),
+        _ => {}
+    }
+
+    // SELECT query: unwrap outer solution modifiers (slice, distinct, reduced, order)
+    // to locate the outermost `(project (?v1 ?v2 ...) <inner>)`.
+    loop {
+        if tokens.get(pos) != Some(&SseTok::LParen) {
+            return ("select", Vec::new());
+        }
+        match tokens.get(pos + 1) {
+            Some(SseTok::Atom(head)) if head == "project" => {
+                let mut vars = Vec::new();
+                if tokens.get(pos + 2) == Some(&SseTok::LParen) {
+                    let mut i = pos + 3;
+                    while i < tokens.len() && tokens[i] != SseTok::RParen {
+                        if let SseTok::Var(name) = &tokens[i] {
+                            vars.push(name.clone());
+                        }
+                        i += 1;
+                    }
+                }
+                return ("select", vars);
+            }
+            Some(SseTok::Atom(head)) if head == "distinct" || head == "reduced" => {
+                pos += 2;
+            }
+            Some(SseTok::Atom(head)) if head == "slice" => {
+                // `(slice <start> <len> <inner>)`
+                let after_start = skip_sexp(tokens, pos + 2);
+                pos = skip_sexp(tokens, after_start);
+            }
+            Some(SseTok::Atom(head)) if head == "order" => {
+                // `(order (<cond>...) <inner>)`
+                pos = skip_sexp(tokens, pos + 2);
+            }
+            _ => return ("select", Vec::new()),
+        }
+    }
+}
+
+/// Check whether the outermost query clause (ignoring comments, BASE, PREFIX) is `SELECT *`.
+fn is_outer_select_star(original: &str) -> bool {
+    let mut rest = skip_ws_and_comments(original);
+    loop {
+        if let Some(after) = strip_keyword(rest, "BASE") {
+            let after = skip_ws_and_comments(after);
+            rest = skip_ws_and_comments(skip_iri(after));
+        } else if let Some(after) = strip_keyword(rest, "PREFIX") {
+            let after = skip_ws_and_comments(after);
+            // Skip prefix name up to ':' then IRI
+            let Some(colon) = after.find(':') else {
+                return false;
+            };
+            let after_colon = skip_ws_and_comments(&after[colon + 1..]);
+            rest = skip_ws_and_comments(skip_iri(after_colon));
+        } else {
+            break;
+        }
+    }
+    let Some(after_select) = strip_keyword(rest, "SELECT") else {
         return false;
+    };
+    let mut after = skip_ws_and_comments(after_select);
+    if let Some(a) = strip_keyword(after, "DISTINCT") {
+        after = skip_ws_and_comments(a);
+    } else if let Some(a) = strip_keyword(after, "REDUCED") {
+        after = skip_ws_and_comments(a);
     }
-    let mut rest = body["SELECT".len()..].trim_start();
-    if starts_keyword(rest, "DISTINCT") {
-        rest = rest["DISTINCT".len()..].trim_start();
-    } else if starts_keyword(rest, "REDUCED") {
-        rest = rest["REDUCED".len()..].trim_start();
-    }
-    rest.starts_with('*')
+    after.starts_with('*')
 }
 
-fn extract_select_variables(body: &str, original: &str, all_vars: &[String]) -> Vec<String> {
-    if is_select_star(original) {
-        let orig = extract_variables(original);
-        return if orig.is_empty() {
-            all_vars.to_vec()
+fn skip_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if s.starts_with('#') {
+            match s.find('\n') {
+                Some(nl) => s = &s[nl + 1..],
+                None => return "",
+            }
         } else {
-            orig
-        };
-    }
-    // Find header slice between SELECT [DISTINCT|REDUCED] and WHERE / FROM / {
-    let mut rest = body["SELECT".len()..].trim_start();
-    if starts_keyword(rest, "DISTINCT") {
-        rest = rest["DISTINCT".len()..].trim_start();
-    } else if starts_keyword(rest, "REDUCED") {
-        rest = rest["REDUCED".len()..].trim_start();
-    }
-    let mut header_end = rest.len();
-    let mut depth = 0usize;
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b'{' if depth == 0 => {
-                header_end = i;
-                break;
-            }
-            _ if depth == 0 => {
-                let tail = &rest[i..];
-                if (i == 0 || !is_var_char(bytes[i - 1]))
-                    && (starts_keyword(tail, "WHERE") || starts_keyword(tail, "FROM"))
-                {
-                    header_end = i;
-                    break;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let header = rest[..header_end].trim();
-    if header == "*" {
-        // Preserve original text order for SELECT *
-        let orig = extract_variables(original);
-        return if orig.is_empty() {
-            all_vars.to_vec()
-        } else {
-            orig
-        };
-    }
-    // Extract top-level projected variables: bare `?v` or `(... AS ?v)`
-    let mut vars = Vec::new();
-    let mut seen = HashSet::new();
-    let mut pos = 0;
-    let hbytes = header.as_bytes();
-    while pos < hbytes.len() {
-        if hbytes[pos] == b'(' {
-            let start = pos;
-            let mut d = 1usize;
-            pos += 1;
-            while pos < hbytes.len() && d > 0 {
-                if hbytes[pos] == b'(' {
-                    d += 1;
-                } else if hbytes[pos] == b')' {
-                    d -= 1;
-                }
-                pos += 1;
-            }
-            let expr = &header[start..pos];
-            // Last variable in `(... AS ?alias)` is the projected variable
-            if let Some(last) = extract_variables(expr).into_iter().last()
-                && seen.insert(last.clone())
-            {
-                vars.push(last);
-            }
-        } else if matches!(hbytes[pos], b'?' | b'$') {
-            let start = pos + 1;
-            let mut end = start;
-            while end < hbytes.len() && is_var_char(hbytes[end]) {
-                end += 1;
-            }
-            if end > start {
-                let name = header[start..end].to_owned();
-                if seen.insert(name.clone()) {
-                    vars.push(name);
-                }
-            }
-            pos = end;
-        } else {
-            pos += 1;
+            return s;
         }
     }
-    vars
+}
+
+fn skip_iri(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix('<')
+        && let Some(end) = rest.find('>')
+    {
+        return &rest[end + 1..];
+    }
+    s
+}
+
+fn strip_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let head = s.get(..kw.len())?;
+    if !head.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    let rest = &s[kw.len()..];
+    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Reorder the already-projected outer variables of `SELECT *` by first appearance in `original`,
+/// matching `sparkles_core::sparql::select_star_order` without introducing subquery-local vars.
+fn reorder_select_star(original: &str, vars: &mut [String]) {
+    let pos = |v: &str| {
+        [format!("?{v}"), format!("${v}")]
+            .iter()
+            .filter_map(|pat| {
+                original
+                    .match_indices(pat.as_str())
+                    .find(|(i, _)| {
+                        !original[i + pat.len()..]
+                            .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    })
+                    .map(|(i, _)| i)
+            })
+            .min()
+            .unwrap_or(usize::MAX)
+    };
+    vars.sort_by_cached_key(|v| pos(v));
 }
 
 fn promote_graph_bindings(opts: &mut QueryOptions) {
@@ -283,9 +350,58 @@ fn execute_prepared_on(
     Ok(result)
 }
 
+fn open_prepared_cursor(
+    ds: &Dataset,
+    text: &str,
+    kind: &str,
+    v: &Value,
+    flag: Arc<AtomicBool>,
+    mode: sparkles::sparql::ExecutionMode,
+) -> sparkles::Result<sparkles::sparql::QueryExecution> {
+    let mut opts = query_options(v, flag)?;
+    if matches!(kind, "construct" | "describe") && !opts.initial_bindings.is_empty() {
+        promote_graph_bindings(&mut opts);
+    }
+    let cursor_opts = sparkles::sparql::CursorOptions {
+        batch_rows: v["batchSize"]
+            .as_u64()
+            .unwrap_or(4096)
+            .try_into()
+            .map_err(|_| EngineError::invalid("batchSize is too large"))?,
+        batch_bytes: v["batchBytes"]
+            .as_u64()
+            .unwrap_or(1 << 20)
+            .try_into()
+            .map_err(|_| EngineError::invalid("batchBytes is too large"))?,
+        fallback: if v["allowMaterialization"].as_bool() == Some(false) {
+            sparkles::sparql::FallbackPolicy::RejectMaterialization
+        } else {
+            sparkles::sparql::FallbackPolicy::AllowMaterialization
+        },
+    };
+    if let Some(at) = v["at"].as_str() {
+        let history = sparkles::history::HistoryOptions {
+            cancel: opts.cancel.clone(),
+            deadline: opts.timeout.and_then(|t| Instant::now().checked_add(t)),
+        };
+        let snapshot = ds.store().snapshot_at(&at.parse()?, &history)?.0;
+        sparkles::sparql::query_execution(
+            snapshot,
+            text,
+            &ds.with_query_defaults(&opts),
+            &cursor_opts,
+            mode,
+        )
+    } else {
+        ds.query_execution_with(text, &opts, &cursor_opts, mode)
+    }
+}
+
 #[napi]
 pub struct NativePreparedQuery {
-    shared: Mutex<Option<Arc<Shared>>>,
+    /// Weak reference so an unclosed prepared handle never keeps a closed persistent store
+    /// or its directory lock alive.
+    shared: Mutex<Option<Weak<Shared>>>,
     text: String,
     base_iri: Option<String>,
     prefixes: Vec<(String, String)>,
@@ -323,11 +439,27 @@ impl NativePreparedQuery {
         let shared = self
             .shared
             .lock()
-            .clone()
-            .ok_or_else(|| invalid("prepared query is closed"))?;
+            .as_ref()
+            .ok_or_else(|| invalid("prepared query is closed"))?
+            .upgrade()
+            .ok_or_else(|| invalid("the dataset is closed"))?;
         let mut v = parse(&options)?;
-        // Validate every binding key is mentioned in the prepared query (X10 §2.2).
+        // Parse-affecting options are fixed at prepare() time so every execution mode
+        // evaluates identical resolved IRIs.
+        if !v["baseIri"].is_null() {
+            return Err(invalid(
+                "baseIri is fixed when the query is prepared and cannot be overridden per execution",
+            ));
+        }
+        if !v["prefixes"].is_null() {
+            return Err(invalid(
+                "prefixes are fixed when the query is prepared and cannot be overridden per execution",
+            ));
+        }
+        // Validate every binding key is mentioned in the prepared query.
+        let mut has_bindings = false;
         if let Some(bindings) = v.get("bindings").and_then(Value::as_object) {
+            has_bindings = !bindings.is_empty();
             for k in bindings.keys() {
                 let name = k.trim_start_matches(['?', '$']);
                 if !self.parameter_set.contains(name) {
@@ -337,81 +469,68 @@ impl NativePreparedQuery {
                 }
             }
         }
-        // Merge prepared baseIri and prefixes as defaults unless overridden per execution.
-        if v["baseIri"].is_null()
-            && let Some(base) = &self.base_iri
-        {
+        // Apply preparation-time baseIri and prefixes uniformly across all modes.
+        if let Some(base) = &self.base_iri {
             v["baseIri"] = Value::String(base.clone());
         }
         if !self.prefixes.is_empty() {
-            let mut merged = serde_json::Map::new();
+            let mut map = serde_json::Map::new();
             for (k, uri) in &self.prefixes {
-                merged.insert(k.clone(), Value::String(uri.clone()));
+                map.insert(k.clone(), Value::String(uri.clone()));
             }
-            if let Some(extra) = v.get("prefixes").and_then(Value::as_object) {
-                for (k, val) in extra {
-                    merged.insert(k.clone(), val.clone());
-                }
-            }
-            v["prefixes"] = Value::Object(merged);
+            v["prefixes"] = Value::Object(map);
         }
 
         let flag = cancel.flag.clone();
         let mode = execution(&v, false)?;
+        let strict = v["allowMaterialization"].as_bool() == Some(false);
         let text = self.text.clone();
         let kind = self.kind;
         let executor = self.executor.clone();
-        match mode {
-            sparkles::sparql::ExecutionMode::Streaming => {
-                let permit = query_permit(&v, &flag).await?;
-                let cancellation = flag.clone();
-                let cursor =
-                    blocking(move || open_query_cursor(&shared.ds, &text, &v, flag, mode)).await?;
-                drop(permit);
-                NativeResult::streaming(cursor, cancellation).map_err(err)
-            }
-            sparkles::sparql::ExecutionMode::Auto if v["at"].is_null() => {
-                // In auto mode, execute via the pre-parsed AST for eager queries, avoiding
-                // re-parsing on every execution.
-                let _permit = query_permit(&v, &flag).await?;
-                let first = first_batch_option(&v);
-                blocking(move || {
-                    let opts = query_options(&v, flag)?;
-                    let applied = shared.ds.with_query_defaults(&opts).into_owned();
-                    let result =
-                        execute_prepared_on(shared.ds.snapshot(), &text, kind, &executor, applied)?;
-                    NativeResult::query(result).with_first(first)
-                })
-                .await
-            }
-            _ => {
-                let _permit = query_permit(&v, &flag).await?;
-                let first = first_batch_option(&v);
-                blocking(move || {
-                    let opts = query_options(&v, flag)?;
-                    let snap = if let Some(at) = v["at"].as_str() {
-                        shared
-                            .ds
-                            .store()
-                            .snapshot_at(
-                                &at.parse()?,
-                                &sparkles::history::HistoryOptions {
-                                    cancel: opts.cancel.clone(),
-                                    deadline: opts
-                                        .timeout
-                                        .and_then(|t| Instant::now().checked_add(t)),
-                                },
-                            )?
-                            .0
-                    } else {
-                        shared.ds.snapshot()
-                    };
-                    let applied = shared.ds.with_query_defaults(&opts).into_owned();
-                    let result = execute_prepared_on(snap, &text, kind, &executor, applied)?;
-                    NativeResult::query(result).with_first(first)
-                })
-                .await
-            }
+
+        // Preserve ordinary automatic streaming and strict materialization refusal:
+        // - Explicit Streaming always opens a cursor.
+        // - Auto with `allowMaterialization: false` routes through strict cursor admission.
+        // - Auto without bindings routes through `query_execution` so large scans stream
+        //   and OOM-retryable queries fall back to a cursor.
+        // - Eager (and Auto with bindings when materialization is allowed, where core
+        //   never auto-streams) executes the retained parsed AST directly (`parseMs == 0`).
+        let use_policy_cursor = mode == sparkles::sparql::ExecutionMode::Streaming
+            || (mode == sparkles::sparql::ExecutionMode::Auto && (strict || !has_bindings));
+
+        if use_policy_cursor {
+            let permit = query_permit(&v, &flag).await?;
+            let cancellation = flag.clone();
+            let cursor =
+                blocking(move || open_prepared_cursor(&shared.ds, &text, kind, &v, flag, mode))
+                    .await?;
+            drop(permit);
+            NativeResult::streaming(cursor, cancellation).map_err(err)
+        } else {
+            let _permit = query_permit(&v, &flag).await?;
+            let first = first_batch_option(&v);
+            blocking(move || {
+                let opts = query_options(&v, flag)?;
+                let snap = if let Some(at) = v["at"].as_str() {
+                    shared
+                        .ds
+                        .store()
+                        .snapshot_at(
+                            &at.parse()?,
+                            &sparkles::history::HistoryOptions {
+                                cancel: opts.cancel.clone(),
+                                deadline: opts.timeout.and_then(|t| Instant::now().checked_add(t)),
+                            },
+                        )?
+                        .0
+                } else {
+                    shared.ds.snapshot()
+                };
+                let applied = shared.ds.with_query_defaults(&opts).into_owned();
+                let result = execute_prepared_on(snap, &text, kind, &executor, applied)?;
+                NativeResult::query(result).with_first(first)
+            })
+            .await
         }
     }
 }
@@ -425,6 +544,7 @@ impl NativeDataset {
         options: String,
     ) -> napi::Result<NativePreparedQuery> {
         let shared = self.get(false)?;
+        let weak_shared = Arc::downgrade(&shared);
         let v = parse(&options)?;
         let base_iri = v["baseIri"].as_str().map(str::to_owned);
         let mut prefixes = Vec::new();
@@ -440,14 +560,14 @@ impl NativeDataset {
         }
         blocking(move || {
             let parsed = sparkles::sparql::parse_query(&text, base_iri.as_deref(), &prefixes)?;
-            let canonical = parsed.to_string();
-            let meta = inspect_canonical(&canonical, &text);
+            let sse = parsed.to_sse();
+            let meta = inspect_sse(&sse, &text);
             let parameter_set: HashSet<String> = meta.parameters.iter().cloned().collect();
             let executor: ParsedExecutor = Arc::new(move |snap, opts| {
                 sparkles::sparql::execute_query(snap, &parsed, opts, 0.0)
             });
             Ok(NativePreparedQuery {
-                shared: Mutex::new(Some(shared)),
+                shared: Mutex::new(Some(weak_shared)),
                 text,
                 base_iri,
                 prefixes,
@@ -467,21 +587,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inspects_select_ask_construct_describe() {
+    fn inspects_select_ask_construct_unicode_keywords_and_subqueries() {
         let q = "SELECT ?s ?name WHERE { ?s <http://ex.org/name> ?name . FILTER(?name != \"?ignored\") }";
         let parsed = sparkles::sparql::parse_query(q, None, &[]).unwrap();
-        let meta = inspect_canonical(&parsed.to_string(), q);
+        let meta = inspect_sse(&parsed.to_sse(), q);
         assert_eq!(meta.kind, "select");
         assert_eq!(meta.variables, vec!["s", "name"]);
         assert!(meta.parameters.contains(&"s".to_string()));
         assert!(meta.parameters.contains(&"name".to_string()));
         assert!(!meta.parameters.contains(&"ignored".to_string()));
 
+        // Unicode variable names must never panic
+        let uni = "SELECT ?é WHERE { ?é <urn:p> ?o . }";
+        let parsed_uni = sparkles::sparql::parse_query(uni, None, &[]).unwrap();
+        let meta_uni = inspect_sse(&parsed_uni.to_sse(), uni);
+        assert_eq!(meta_uni.kind, "select");
+        assert_eq!(meta_uni.variables, vec!["é"]);
+        assert!(meta_uni.parameters.contains(&"é".to_string()));
+        assert!(meta_uni.parameters.contains(&"o".to_string()));
+
+        // Variables named ?where and ?from must not truncate the projection
+        let kw = "SELECT ?where ?from WHERE { ?where <urn:p> ?from }";
+        let parsed_kw = sparkles::sparql::parse_query(kw, None, &[]).unwrap();
+        let meta_kw = inspect_sse(&parsed_kw.to_sse(), kw);
+        assert_eq!(meta_kw.variables, vec!["where", "from"]);
+
+        // Subquery-local variables must not leak into outer SELECT * projection
+        let sub = "SELECT * WHERE { { SELECT ?x WHERE { ?x <urn:p> ?hidden } } }";
+        let parsed_sub = sparkles::sparql::parse_query(sub, None, &[]).unwrap();
+        let meta_sub = inspect_sse(&parsed_sub.to_sse(), sub);
+        assert_eq!(meta_sub.kind, "select");
+        assert_eq!(meta_sub.variables, vec!["x"]);
+
+        // Outer SELECT * preserves original variable order of projected variables
+        let star = "SELECT * WHERE { ?b <urn:p> ?a }";
+        let parsed_star = sparkles::sparql::parse_query(star, None, &[]).unwrap();
+        let meta_star = inspect_sse(&parsed_star.to_sse(), star);
+        assert_eq!(meta_star.variables, vec!["b", "a"]);
+
+        // ASK & CONSTRUCT
         let ask = "ASK { ?s <http://ex.org/p> ?o }";
         let parsed_ask = sparkles::sparql::parse_query(ask, None, &[]).unwrap();
-        let meta_ask = inspect_canonical(&parsed_ask.to_string(), ask);
+        let meta_ask = inspect_sse(&parsed_ask.to_sse(), ask);
         assert_eq!(meta_ask.kind, "ask");
         assert!(meta_ask.variables.is_empty());
         assert_eq!(meta_ask.parameters, vec!["s", "o"]);
+
+        let con = "CONSTRUCT { ?s <urn:p> ?o } WHERE { ?s <urn:q> ?o }";
+        let parsed_con = sparkles::sparql::parse_query(con, None, &[]).unwrap();
+        let meta_con = inspect_sse(&parsed_con.to_sse(), con);
+        assert_eq!(meta_con.kind, "construct");
+        assert!(meta_con.variables.is_empty());
     }
 }

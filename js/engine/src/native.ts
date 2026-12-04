@@ -45,7 +45,7 @@ export interface NativeByteStream {
 }
 export interface NativeUpload {
   push(bytes: Buffer): Promise<void>;
-  finish(): Promise<string>;
+  finish(onProgress?: NativeProgressCallback): Promise<string>;
   abort(): void;
 }
 export type NativeProgressCallback = (fraction: number, message: string) => void;

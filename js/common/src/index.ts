@@ -612,7 +612,7 @@ export interface OperationOptions {
   signal?: AbortSignal;
   timeout?: number;
   /** Optional latest-only progress callback for long-running operations. */
-  onProgress?: (event: ProgressEvent) => void;
+  onProgress?: (event: ProgressEvent) => void | Promise<void>;
 }
 export interface QueryOptions extends OperationOptions {
   /**

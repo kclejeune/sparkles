@@ -99,6 +99,11 @@ impl FfiOperation {
     pub fn cancel(&self) {
         self.control.cancel.cancel();
     }
+    /// Fail immediately with `Cancelled` or `Timeout` when the operation has already been
+    /// cancelled or its deadline has passed.
+    pub fn check(&self) -> FfiResult<()> {
+        Ok(self.control.check()?)
+    }
     pub fn progress(&self) -> OperationProgress {
         self.progress
             .lock()
@@ -208,7 +213,10 @@ fn rdf_format(s: &str) -> FfiResult<oxrdfio::RdfFormat> {
 #[uniffi::export]
 impl FfiDataset {
     /// Lightweight store and cache counters read from atomics and the head snapshot.
-    pub fn metrics(&self) -> FfiDatasetMetrics {
+    ///
+    /// Pass `include_disk_bytes = false` on hot polling paths (such as JMX attribute reads)
+    /// to skip the recursive directory walk that computes on-disk usage.
+    pub fn metrics(&self, include_disk_bytes: bool) -> FfiDatasetMetrics {
         let store = self.inner.ds.store();
         let snap = self.inner.ds.snapshot();
         let block = store.cache();
@@ -220,7 +228,11 @@ impl FfiDataset {
             generation_quads: snap.generation.meta.quads,
             delta_inserts: snap.delta.inserts() as u64,
             delta_deletes: snap.delta.deletes() as u64,
-            disk_bytes: store.disk_bytes(),
+            disk_bytes: if include_disk_bytes {
+                store.disk_bytes()
+            } else {
+                0
+            },
             wal_bytes: store.wal_bytes(),
             block_cache_entries: block.entries() as u64,
             block_cache_bytes: block.bytes(),
@@ -237,6 +249,11 @@ impl FfiDataset {
             service_cache_hits: service.hits(),
             service_cache_misses: service.misses(),
         }
+    }
+
+    /// Total bytes on disk for a persistent store, or `0` for an in-memory store.
+    pub fn disk_bytes(&self) -> u64 {
+        self.inner.ds.store().disk_bytes()
     }
 
     pub fn begin_read_at(&self, at: String) -> FfiResult<Arc<FfiReadTxn>> {

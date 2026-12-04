@@ -1055,9 +1055,15 @@ fn progress_listener_and_load_with_report_monotonic_progress_and_cancel() {
 
 #[test]
 fn dataset_metrics_reports_store_and_cache_counters() {
-    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
-    let m0 = ds.metrics();
+    let dir = tempfile::tempdir().unwrap();
+    let ds = FfiDataset::open(
+        dir.path().to_str().unwrap().into(),
+        opts(BlankNodeMode::Dataset),
+    )
+    .unwrap();
+    let m0 = ds.metrics(false);
     assert_eq!(m0.quads, 0);
+    assert_eq!(m0.disk_bytes, 0);
     ds.load_bytes(
         b"<http://ex.org/a> <http://ex.org/p> \"1\" .\n<http://ex.org/b> <http://ex.org/p> \"2\" .\n".to_vec(),
         "ntriples".into(),
@@ -1065,7 +1071,81 @@ fn dataset_metrics_reports_store_and_cache_counters() {
         None,
     )
     .unwrap();
-    let m1 = ds.metrics();
-    assert_eq!(m1.quads, 2);
-    assert!(m1.commit >= 1);
+    let m_fast = ds.metrics(false);
+    assert_eq!(m_fast.quads, 2);
+    assert!(m_fast.commit >= 1);
+    assert_eq!(m_fast.disk_bytes, 0);
+
+    let m_full = ds.metrics(true);
+    assert_eq!(m_full.quads, 2);
+    assert!(m_full.disk_bytes > 0);
+    assert_eq!(ds.disk_bytes(), m_full.disk_bytes);
+}
+
+#[test]
+fn prepared_plan_unicode_keywords_subquery_and_weak_dataset_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_owned();
+    let ds = FfiDataset::open(path.clone(), opts(BlankNodeMode::Dataset)).unwrap();
+    ds.load_bytes(
+        b"<http://ex.org/alice> <http://ex.org/name> \"Alice\" .\n<http://ex.org/bob> <http://ex.org/name> \"Bob\" .\n".to_vec(),
+        "ntriples".into(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Multi-byte Unicode variable name must not panic
+    let uni = ds
+        .prepare_plan(
+            "SELECT ?\u{00e9} WHERE { ?s <http://ex.org/name> ?\u{00e9} }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(uni.kind(), FfiQueryKind::Select);
+    assert_eq!(uni.variables(), vec!["\u{00e9}".to_owned()]);
+    assert!(uni.parameters().contains(&"\u{00e9}".to_owned()));
+
+    // Variables named ?where and ?from must be extracted cleanly
+    let kw = ds
+        .prepare_plan(
+            "SELECT ?where ?from WHERE { ?where <http://ex.org/name> ?from }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(kw.variables(), vec!["where".to_owned(), "from".to_owned()]);
+
+    // SELECT * over a subquery exposes only outer visible variables, not inner locals
+    let sub = ds
+        .prepare_plan(
+            "SELECT * WHERE { { SELECT ?outer WHERE { ?inner <http://ex.org/name> ?outer } } }"
+                .into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(sub.variables(), vec!["outer".to_owned()]);
+
+    // Holding an unclosed FfiPlan must NOT pin the persistent store lock once FfiDataset drops
+    drop(ds);
+    assert_eq!(
+        uni.bind(Vec::new(), Vec::new(), None, None)
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::Invalid
+    );
+    let reopened = FfiDataset::open(path, opts(BlankNodeMode::Dataset)).unwrap();
+    assert_eq!(reopened.metrics(false).quads, 2);
+}
+
+#[test]
+fn operation_check_reports_cancel_and_timeout() {
+    let op = FfiOperation::new(None);
+    assert!(op.check().is_ok());
+    op.cancel();
+    assert_eq!(op.check().unwrap_err().kind(), ErrorKind::Cancelled);
+
+    let timed = FfiOperation::new(Some(1));
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    assert_eq!(timed.check().unwrap_err().kind(), ErrorKind::Timeout);
 }

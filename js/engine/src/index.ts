@@ -150,7 +150,7 @@ export interface DumpOptions extends OperationOptions {
 }
 import type { RdfInput } from './rdf.js';
 export type { RdfInput } from './rdf.js';
-function makeProgress(onProgress?: (event: ProgressEvent) => void): {
+function makeProgress(onProgress?: (event: ProgressEvent) => void | Promise<void>): {
   callback?: NativeProgressCallback;
   stop(): void;
 } {
@@ -164,9 +164,16 @@ function makeProgress(onProgress?: (event: ProgressEvent) => void): {
       const clamped = Math.max(last, Math.min(1, fraction));
       last = clamped;
       try {
-        onProgress({ fraction: clamped, message });
+        const result = onProgress({ fraction: clamped, message });
+        if (
+          result !== null &&
+          typeof result === 'object' &&
+          typeof (result as PromiseLike<unknown>).then === 'function'
+        ) {
+          Promise.resolve(result).catch(() => {});
+        }
       } catch {
-        // A throwing progress consumer must not crash native callbacks or alter operation outcome.
+        // A throwing or rejecting progress consumer must not crash native callbacks or alter operation outcome.
       }
     },
     stop() {
@@ -493,7 +500,10 @@ export class Dataset extends Queryable {
   private tokens = new Set<any>();
   private transactions = new Set<Transaction>();
   private results = new Set<{ close(): Promise<void> }>();
-  private preparedQueries = new Set<PreparedQuery>();
+  private preparedQueries = new Set<WeakRef<PreparedQuery>>();
+  private preparedFinalizer = new FinalizationRegistry<WeakRef<PreparedQuery>>((ref) => {
+    this.preparedQueries.delete(ref);
+  });
   private family: string;
   private administration: Administration;
   /** @internal */ readonly terms: TermCache;
@@ -1011,7 +1021,7 @@ export class Dataset extends Queryable {
   }
   /**
    * Parse and validate a SPARQL query once so it can be executed repeatedly with
-   * different variable bindings without re-parsing (spec X10 §7.4).
+   * different variable bindings without re-parsing on eager executions.
    */
   async prepare(text: string, options: PrepareOptions = {}): Promise<PreparedQuery> {
     const handle = await this.run<NativePreparedQuery>(options, () =>
@@ -1023,8 +1033,14 @@ export class Dataset extends Queryable {
         }),
       ),
     );
-    const pq = new PreparedQuery(this, handle, () => this.preparedQueries.delete(pq));
-    this.preparedQueries.add(pq);
+    let ref!: WeakRef<PreparedQuery>;
+    const pq = new PreparedQuery(this, handle, () => {
+      this.preparedQueries.delete(ref);
+      this.preparedFinalizer.unregister(ref);
+    });
+    ref = new WeakRef(pq);
+    this.preparedQueries.add(ref);
+    this.preparedFinalizer.register(pq, ref, ref);
     return pq;
   }
   protected read(text: string, options: QueryOptions) {
@@ -1287,7 +1303,7 @@ export class Dataset extends Queryable {
                   stopped,
                 ]);
             }
-            const result = JSON.parse(await upload.finish());
+            const result = JSON.parse(await upload.finish(progress.callback));
             return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
           } catch (e) {
             upload.abort();
@@ -1438,7 +1454,11 @@ export class Dataset extends Queryable {
     return (this.closePromise ??= (async () => {
       this.closing = true;
       for (const cancel of this.tokens) cancel.cancel();
-      for (const pq of [...this.preparedQueries]) await pq.close();
+      for (const ref of [...this.preparedQueries]) {
+        const pq = ref.deref();
+        if (pq) await pq.close();
+      }
+      this.preparedQueries.clear();
       await Promise.allSettled([...this.transactions].map((tx) => tx.rollback()));
       await Promise.allSettled([...this.results].map((r) => r.close()));
       await Promise.allSettled([...this.operations]);
@@ -1457,8 +1477,11 @@ export interface PrepareOptions extends OperationOptions {
 }
 
 /**
- * A SPARQL query parsed and validated once for repeated execution with different
- * variable bindings (spec X10 §7.4).
+ * A SPARQL query parsed and validated once for repeated parameterized execution.
+ *
+ * Eager executions reuse the parsed AST (`timing.parseMs === 0`) while planning per
+ * execution against the target snapshot; `baseIri` and `prefixes` are fixed at
+ * `Dataset.prepare()` time so eager and streaming modes always evaluate the same query.
  */
 export class PreparedQuery {
   readonly kind: 'select' | 'ask' | 'construct' | 'describe';

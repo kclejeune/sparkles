@@ -9,8 +9,8 @@ use parking_lot::Mutex;
 use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
 use sparkles::store::Snapshot;
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 type ParsedExecutor =
@@ -22,25 +22,23 @@ struct QueryMetadata {
     parameters: Vec<String>,
 }
 
-fn inspect_canonical(canonical: &str, original: &str) -> QueryMetadata {
-    let body = strip_leading_base(canonical);
-    let kind = if starts_keyword(body, "SELECT") {
-        FfiQueryKind::Select
-    } else if starts_keyword(body, "ASK") {
-        FfiQueryKind::Ask
-    } else if starts_keyword(body, "CONSTRUCT") {
-        FfiQueryKind::Construct
-    } else if starts_keyword(body, "DESCRIBE") {
-        FfiQueryKind::Describe
-    } else {
-        FfiQueryKind::Select
-    };
-    let parameters = extract_variables(canonical);
-    let variables = if kind == FfiQueryKind::Select {
-        extract_select_variables(body, original, &parameters)
-    } else {
-        Vec::new()
-    };
+fn inspect_sse(sse: &str, original: &str) -> QueryMetadata {
+    let tokens = tokenize_sse(sse);
+    let mut parameters = Vec::new();
+    let mut seen_params = HashSet::new();
+    for tok in &tokens {
+        if let SseTok::Var(name) = tok
+            && seen_params.insert(name.clone())
+        {
+            parameters.push(name.clone());
+        }
+    }
+
+    let (kind, mut variables) = inspect_outer_form(&tokens);
+    if kind == FfiQueryKind::Select && is_outer_select_star(original) && variables.len() > 1 {
+        reorder_select_star(original, &mut variables);
+    }
+
     QueryMetadata {
         kind,
         variables,
@@ -48,198 +46,265 @@ fn inspect_canonical(canonical: &str, original: &str) -> QueryMetadata {
     }
 }
 
-fn strip_leading_base(s: &str) -> &str {
-    let mut rest = s.trim_start();
-    while starts_keyword(rest, "BASE") || starts_keyword(rest, "PREFIX") {
-        if let Some(pos) = rest.find('\n') {
-            rest = rest[pos + 1..].trim_start();
-        } else {
-            break;
-        }
-    }
-    rest
+#[derive(Debug, PartialEq, Eq)]
+enum SseTok {
+    LParen,
+    RParen,
+    Var(String),
+    Atom(String),
 }
 
-fn starts_keyword(s: &str, kw: &str) -> bool {
-    s.len() >= kw.len()
-        && s[..kw.len()].eq_ignore_ascii_case(kw)
-        && s.as_bytes()
-            .get(kw.len())
-            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-}
-
-fn is_var_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
-}
-
-fn extract_variables(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut seen = HashSet::new();
+fn tokenize_sse(sse: &str) -> Vec<SseTok> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'<' => {
-                let mut j = i + 1;
-                let mut closed = false;
-                while j < bytes.len() {
-                    let b = bytes[j];
-                    if b == b'>' {
-                        closed = true;
-                        j += 1;
+    let mut chars = sse.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        match ch {
+            '(' => out.push(SseTok::LParen),
+            ')' => out.push(SseTok::RParen),
+            '<' => {
+                let mut end = idx + ch.len_utf8();
+                for (j, c) in chars.by_ref() {
+                    end = j + c.len_utf8();
+                    if c == '>' {
                         break;
                     }
-                    if b.is_ascii_whitespace() || b == b'<' || b == b'"' {
-                        break;
-                    }
-                    j += 1;
                 }
-                i = if closed { j } else { i + 1 };
+                out.push(SseTok::Atom(sse[idx..end].to_owned()));
             }
-            b'"' | b'\'' => {
-                let q = bytes[i];
-                let triple = bytes.get(i..i + 3) == Some(&[q, q, q]);
-                i += if triple { 3 } else { 1 };
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
+            '"' => {
+                let mut end = idx + ch.len_utf8();
+                let mut escaped = false;
+                for (j, c) in chars.by_ref() {
+                    end = j + c.len_utf8();
+                    if escaped {
+                        escaped = false;
                         continue;
                     }
-                    if triple {
-                        if bytes.get(i..i + 3) == Some(&[q, q, q]) {
-                            i += 3;
-                            break;
-                        }
-                    } else if bytes[i] == q {
-                        i += 1;
+                    if c == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if c == '"' {
                         break;
                     }
-                    i += 1;
                 }
+                while let Some(&(_, next)) = chars.peek() {
+                    if next.is_whitespace() || next == '(' || next == ')' {
+                        break;
+                    }
+                    if next == '<' {
+                        for (j, c) in chars.by_ref() {
+                            end = j + c.len_utf8();
+                            if c == '>' {
+                                break;
+                            }
+                        }
+                    } else if let Some((j, c)) = chars.next() {
+                        end = j + c.len_utf8();
+                    }
+                }
+                out.push(SseTok::Atom(sse[idx..end].to_owned()));
             }
-            b'?' | b'$' => {
-                let start = i + 1;
+            '?' => {
+                let start = idx + ch.len_utf8();
                 let mut end = start;
-                while end < bytes.len() && is_var_char(bytes[end]) {
-                    end += 1;
+                while let Some(&(j, next)) = chars.peek() {
+                    if next.is_whitespace() || next == '(' || next == ')' {
+                        break;
+                    }
+                    end = j + next.len_utf8();
+                    chars.next();
                 }
                 if end > start {
-                    let name = &text[start..end];
-                    if seen.insert(name.to_owned()) {
-                        out.push(name.to_owned());
-                    }
-                    i = end;
+                    out.push(SseTok::Var(sse[start..end].to_owned()));
                 } else {
-                    i += 1;
+                    out.push(SseTok::Atom("?".to_owned()));
                 }
             }
-            _ => i += 1,
+            _ => {
+                let mut end = idx + ch.len_utf8();
+                while let Some(&(j, next)) = chars.peek() {
+                    if next.is_whitespace() || next == '(' || next == ')' {
+                        break;
+                    }
+                    end = j + next.len_utf8();
+                    chars.next();
+                }
+                out.push(SseTok::Atom(sse[idx..end].to_owned()));
+            }
         }
     }
     out
 }
 
-fn is_select_star(original: &str) -> bool {
-    let body = strip_leading_base(original);
-    if !starts_keyword(body, "SELECT") {
-        return false;
+fn skip_sexp(tokens: &[SseTok], pos: usize) -> usize {
+    match tokens.get(pos) {
+        None => pos,
+        Some(SseTok::LParen) => {
+            let mut depth = 1usize;
+            let mut i = pos + 1;
+            while i < tokens.len() && depth > 0 {
+                match tokens[i] {
+                    SseTok::LParen => depth += 1,
+                    SseTok::RParen => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            i
+        }
+        Some(_) => pos + 1,
     }
-    let mut rest = body["SELECT".len()..].trim_start();
-    if starts_keyword(rest, "DISTINCT") {
-        rest = rest["DISTINCT".len()..].trim_start();
-    } else if starts_keyword(rest, "REDUCED") {
-        rest = rest["REDUCED".len()..].trim_start();
-    }
-    rest.starts_with('*')
 }
 
-fn extract_select_variables(body: &str, original: &str, all_vars: &[String]) -> Vec<String> {
-    if is_select_star(original) {
-        let orig = extract_variables(original);
-        return if orig.is_empty() {
-            all_vars.to_vec()
-        } else {
-            orig
-        };
-    }
-    let mut rest = body["SELECT".len()..].trim_start();
-    if starts_keyword(rest, "DISTINCT") {
-        rest = rest["DISTINCT".len()..].trim_start();
-    } else if starts_keyword(rest, "REDUCED") {
-        rest = rest["REDUCED".len()..].trim_start();
-    }
-    let mut header_end = rest.len();
-    let mut depth = 0usize;
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b'{' if depth == 0 => {
-                header_end = i;
-                break;
-            }
-            _ if depth == 0 => {
-                let tail = &rest[i..];
-                if (i == 0 || !is_var_char(bytes[i - 1]))
-                    && (starts_keyword(tail, "WHERE") || starts_keyword(tail, "FROM"))
-                {
-                    header_end = i;
-                    break;
-                }
-            }
-            _ => {}
+fn inspect_outer_form(tokens: &[SseTok]) -> (FfiQueryKind, Vec<String>) {
+    let mut pos = 0usize;
+    loop {
+        if tokens.get(pos) != Some(&SseTok::LParen) {
+            break;
         }
-        i += 1;
-    }
-    let header = rest[..header_end].trim();
-    let mut vars = Vec::new();
-    let mut seen = HashSet::new();
-    let mut pos = 0;
-    let hbytes = header.as_bytes();
-    while pos < hbytes.len() {
-        if hbytes[pos] == b'(' {
-            let start = pos;
-            let mut d = 1usize;
-            pos += 1;
-            while pos < hbytes.len() && d > 0 {
-                if hbytes[pos] == b'(' {
-                    d += 1;
-                } else if hbytes[pos] == b')' {
-                    d -= 1;
-                }
-                pos += 1;
+        match tokens.get(pos + 1) {
+            Some(SseTok::Atom(head)) if head == "base" => {
+                pos = skip_sexp(tokens, pos + 2);
             }
-            let expr = &header[start..pos];
-            if let Some(last) = extract_variables(expr).into_iter().last()
-                && seen.insert(last.clone())
-            {
-                vars.push(last);
+            Some(SseTok::Atom(head)) if head == "dataset" => {
+                pos = skip_sexp(tokens, pos + 2);
             }
-        } else if matches!(hbytes[pos], b'?' | b'$') {
-            let start = pos + 1;
-            let mut end = start;
-            while end < hbytes.len() && is_var_char(hbytes[end]) {
-                end += 1;
-            }
-            if end > start {
-                let name = header[start..end].to_owned();
-                if seen.insert(name.clone()) {
-                    vars.push(name);
-                }
-            }
-            pos = end;
-        } else {
-            pos += 1;
+            _ => break,
         }
     }
-    vars
+
+    if tokens.get(pos) != Some(&SseTok::LParen) {
+        return (FfiQueryKind::Select, Vec::new());
+    }
+    match tokens.get(pos + 1) {
+        Some(SseTok::Atom(head)) if head == "construct" => {
+            return (FfiQueryKind::Construct, Vec::new());
+        }
+        Some(SseTok::Atom(head)) if head == "describe" => {
+            return (FfiQueryKind::Describe, Vec::new());
+        }
+        Some(SseTok::Atom(head)) if head == "ask" => return (FfiQueryKind::Ask, Vec::new()),
+        _ => {}
+    }
+
+    loop {
+        if tokens.get(pos) != Some(&SseTok::LParen) {
+            return (FfiQueryKind::Select, Vec::new());
+        }
+        match tokens.get(pos + 1) {
+            Some(SseTok::Atom(head)) if head == "project" => {
+                let mut vars = Vec::new();
+                if tokens.get(pos + 2) == Some(&SseTok::LParen) {
+                    let mut i = pos + 3;
+                    while i < tokens.len() && tokens[i] != SseTok::RParen {
+                        if let SseTok::Var(name) = &tokens[i] {
+                            vars.push(name.clone());
+                        }
+                        i += 1;
+                    }
+                }
+                return (FfiQueryKind::Select, vars);
+            }
+            Some(SseTok::Atom(head)) if head == "distinct" || head == "reduced" => {
+                pos += 2;
+            }
+            Some(SseTok::Atom(head)) if head == "slice" => {
+                let after_start = skip_sexp(tokens, pos + 2);
+                pos = skip_sexp(tokens, after_start);
+            }
+            Some(SseTok::Atom(head)) if head == "order" => {
+                pos = skip_sexp(tokens, pos + 2);
+            }
+            _ => return (FfiQueryKind::Select, Vec::new()),
+        }
+    }
+}
+
+fn is_outer_select_star(original: &str) -> bool {
+    let mut rest = skip_ws_and_comments(original);
+    loop {
+        if let Some(after) = strip_keyword(rest, "BASE") {
+            let after = skip_ws_and_comments(after);
+            rest = skip_ws_and_comments(skip_iri(after));
+        } else if let Some(after) = strip_keyword(rest, "PREFIX") {
+            let after = skip_ws_and_comments(after);
+            let Some(colon) = after.find(':') else {
+                return false;
+            };
+            let after_colon = skip_ws_and_comments(&after[colon + 1..]);
+            rest = skip_ws_and_comments(skip_iri(after_colon));
+        } else {
+            break;
+        }
+    }
+    let Some(after_select) = strip_keyword(rest, "SELECT") else {
+        return false;
+    };
+    let mut after = skip_ws_and_comments(after_select);
+    if let Some(a) = strip_keyword(after, "DISTINCT") {
+        after = skip_ws_and_comments(a);
+    } else if let Some(a) = strip_keyword(after, "REDUCED") {
+        after = skip_ws_and_comments(a);
+    }
+    after.starts_with('*')
+}
+
+fn skip_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if s.starts_with('#') {
+            match s.find('\n') {
+                Some(nl) => s = &s[nl + 1..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+fn skip_iri(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix('<')
+        && let Some(end) = rest.find('>')
+    {
+        return &rest[end + 1..];
+    }
+    s
+}
+
+fn strip_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let head = s.get(..kw.len())?;
+    if !head.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    let rest = &s[kw.len()..];
+    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(rest)
+}
+
+fn reorder_select_star(original: &str, vars: &mut [String]) {
+    let pos = |v: &str| {
+        [format!("?{v}"), format!("${v}")]
+            .iter()
+            .filter_map(|pat| {
+                original
+                    .match_indices(pat.as_str())
+                    .find(|(i, _)| {
+                        !original[i + pat.len()..]
+                            .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    })
+                    .map(|(i, _)| i)
+            })
+            .min()
+            .unwrap_or(usize::MAX)
+    };
+    vars.sort_by_cached_key(|v| pos(v));
 }
 
 fn promote_graph_bindings(opts: &QueryOptions) -> QueryOptions {
@@ -800,13 +865,14 @@ impl FfiQuery {
     }
 }
 
-/// A reusable pre-parsed SPARQL query plan (spec X10 §7.3 / P04 item 32).
+/// A reusable pre-parsed SPARQL query handle (spec X10 §7.3 / P04 item 32).
 ///
-/// Parses and validates the query once; each `bind*` call produces an [`FfiQuery`]
-/// bound to a snapshot and optional parameter values without re-parsing the SPARQL text.
+/// Parses and validates the query once and retains the parsed AST; each `bind*` call
+/// produces an [`FfiQuery`] bound to a snapshot and optional parameter values, skipping
+/// re-parsing while planning against the target snapshot.
 #[derive(uniffi::Object)]
 pub struct FfiPlan {
-    ds: Arc<crate::Inner>,
+    ds: Weak<crate::Inner>,
     text: String,
     base_opts: QueryOptions,
     kind: FfiQueryKind,
@@ -834,13 +900,13 @@ impl FfiPlan {
             base_opts.base_iri.as_deref(),
             &base_opts.prefixes,
         )?;
-        let canonical = parsed.to_string();
-        let meta = inspect_canonical(&canonical, &text);
+        let sse = parsed.to_sse();
+        let meta = inspect_sse(&sse, &text);
         let parameter_set: HashSet<String> = meta.parameters.iter().cloned().collect();
         let executor: ParsedExecutor =
             Arc::new(move |snap, opts| sparkles::sparql::execute_query(snap, &parsed, opts, 0.0));
         Ok(Self {
-            ds,
+            ds: Arc::downgrade(&ds),
             text,
             base_opts,
             kind: meta.kind,
@@ -851,9 +917,16 @@ impl FfiPlan {
         })
     }
 
+    fn dataset(&self) -> FfiResult<Arc<crate::Inner>> {
+        self.ds
+            .upgrade()
+            .ok_or_else(|| FfiError::new(ErrorKind::Invalid, "the dataset is closed"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn bind_on(
         &self,
+        ds: &crate::Inner,
         snap: Arc<Snapshot>,
         labels: Labels,
         cursor_allowed: bool,
@@ -897,7 +970,7 @@ impl FfiPlan {
             opts,
             cancel,
             labels,
-            self.ds.term_cache(),
+            ds.term_cache(),
             cursor_allowed,
             self.executor.clone(),
             self.kind,
@@ -931,9 +1004,11 @@ impl FfiPlan {
         timeout_ms: Option<u64>,
         max_rows: Option<u64>,
     ) -> FfiResult<Arc<FfiQuery>> {
+        let ds = self.dataset()?;
         self.bind_on(
-            self.ds.ds.snapshot(),
-            self.ds.labels(),
+            &ds,
+            ds.ds.snapshot(),
+            ds.labels(),
             true,
             &binding_names,
             &binding_values,
@@ -951,13 +1026,15 @@ impl FfiPlan {
         timeout_ms: Option<u64>,
         max_rows: Option<u64>,
     ) -> FfiResult<Arc<FfiQuery>> {
-        if !Arc::ptr_eq(&self.ds, &txn.ds) {
+        let ds = self.dataset()?;
+        if !Arc::ptr_eq(&ds, &txn.ds) {
             return Err(FfiError::new(
                 ErrorKind::Invalid,
                 "read transaction belongs to a different dataset",
             ));
         }
         self.bind_on(
+            &ds,
             txn.snap.clone(),
             txn.ds.labels(),
             true,
@@ -977,7 +1054,8 @@ impl FfiPlan {
         timeout_ms: Option<u64>,
         max_rows: Option<u64>,
     ) -> FfiResult<Arc<FfiQuery>> {
-        if !Arc::ptr_eq(&self.ds, &txn.ds) {
+        let ds = self.dataset()?;
+        if !Arc::ptr_eq(&ds, &txn.ds) {
             return Err(FfiError::new(
                 ErrorKind::Invalid,
                 "write transaction belongs to a different dataset",
@@ -985,6 +1063,7 @@ impl FfiPlan {
         }
         let snap = txn.view()?;
         self.bind_on(
+            &ds,
             snap,
             txn.labels(),
             false,

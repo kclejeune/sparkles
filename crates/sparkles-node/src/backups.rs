@@ -134,9 +134,7 @@ impl NativeDataset {
         let a = parse(&args)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
-        let (progress, guard) = crate::progress::bridge(on_progress)?;
-        env.spawn_future(async move {
-            let _guard = guard;
+        crate::progress::spawn(env, on_progress, move |progress| async move {
             let _permit = if write {
                 Some(permit(shared.writers.clone(), &v, &flag).await?)
             } else {

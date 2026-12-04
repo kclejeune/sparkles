@@ -222,11 +222,9 @@ impl NativeCatalog {
         let shared = wrap(ds, state.options.clone(), self.read_only).get(false)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
-        let (progress, guard) = crate::progress::bridge(on_progress)?;
         let read_only = self.read_only;
         let opts = state.options.clone();
-        env.spawn_future(async move {
-            let _guard = guard;
+        crate::progress::spawn(env, on_progress, move |progress| async move {
             let _permit = permit(shared.writers.clone(), &v, &flag).await?;
             let ds = blocking(move || {
                 let ctl = sparkles::task::Control {
@@ -235,12 +233,15 @@ impl NativeCatalog {
                     ..sparkles::task::Control::with_cancel(flag)
                 };
                 ctl.check()?;
-                state.catalog.clone_dataset(
+                ctl.progress.report(0.0, "cloning");
+                let cloned = state.catalog.clone_dataset(
                     &source,
                     &name,
                     &sparkles::catalog::CloneRequest::default(),
                     &ctl,
-                )
+                )?;
+                ctl.progress.report(1.0, "cloned");
+                Ok(cloned)
             })
             .await?;
             Ok(wrap(ds, opts, read_only))
@@ -391,7 +392,6 @@ impl NativeCatalog {
             )));
         }
         let flag = cancel.flag.clone();
-        let (progress, guard) = crate::progress::bridge(on_progress)?;
         // A capture takes core writer locks. Share Node's admission order with all
         // dataset wrappers, and use one stable order across concurrent policy runs.
         let mut shared = std::collections::BTreeMap::new();
@@ -410,8 +410,7 @@ impl NativeCatalog {
                     .or_insert(wrap(ds, state.options.clone(), self.read_only).get(false)?);
             }
         }
-        env.spawn_future(async move {
-            let _guard = guard;
+        crate::progress::spawn(env, on_progress, move |progress| async move {
             let shared = shared.into_values().collect::<Vec<_>>();
             let mut permits = Vec::new();
             for item in &shared {
@@ -423,11 +422,13 @@ impl NativeCatalog {
                     progress,
                     ..sparkles::task::Control::with_cancel(flag)
                 };
-                Ok(lossless(
+                let out = lossless(
                     serde_json::to_value(state.catalog.run_policy(&policy, &ctl)?)
                         .map_err(|e| EngineError::invalid(e.to_string()))?,
                 )
-                .to_string())
+                .to_string();
+                ctl.progress.report(1.0, "complete");
+                Ok(out)
             })
             .await;
             drop(permits);
@@ -473,25 +474,26 @@ impl NativeCatalog {
         let repo = repo.get()?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
-        let (progress, guard) = crate::progress::bridge(on_progress)?;
         let options = state.options.clone();
         let read_only = self.read_only;
-        env.spawn_future(async move {
-            let _guard = guard;
+        crate::progress::spawn(env, on_progress, move |progress| async move {
             let ds = off_runtime(move || {
-                state.catalog.restore(
+                let ctl = sparkles::task::Control {
+                    deadline: write_options(&v, flag.clone())?.deadline,
+                    progress,
+                    ..sparkles::task::Control::with_cancel(flag)
+                };
+                let restored = state.catalog.restore(
                     &repo,
                     &name,
                     &sparkles::backup::RestoreRequest {
                         target: Some(target),
                         ..Default::default()
                     },
-                    &sparkles::task::Control {
-                        deadline: write_options(&v, flag.clone())?.deadline,
-                        progress,
-                        ..sparkles::task::Control::with_cancel(flag)
-                    },
-                )
+                    &ctl,
+                )?;
+                ctl.progress.report(1.0, "restored");
+                Ok(restored)
             })
             .await?;
             Ok(wrap(ds, options, read_only))

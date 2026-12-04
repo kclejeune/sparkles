@@ -197,10 +197,37 @@ class Transaction:
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> int:
-        items = list(quads)
-        return await self._run_op(
-            lambda tx: tx.extend(items), cancel=cancel, timeout=timeout
-        )
+        native = self._require_open()
+        deadline = _deadline({"timeout": timeout}, self._deadline)
+        token = _token(cancel)._with_cancel(self._lifetime)
+
+        def run() -> int:
+            total = 0
+            chunk: list[Any] = []
+            for quad in quads:
+                if token.cancelled:
+                    raise CancelledError("transaction extend cancelled")
+                _remaining(deadline)
+                chunk.append(quad)
+                if len(chunk) >= 64:
+                    total += native.extend(chunk)
+                    chunk.clear()
+            if chunk:
+                if token.cancelled:
+                    raise CancelledError("transaction extend cancelled")
+                _remaining(deadline)
+                total += native.extend(chunk)
+            return total
+
+        try:
+            return await self._worker.call(run, token)
+        except asyncio.CancelledError as cancelled:
+            self._lifetime.cancel()
+            try:
+                await self.aclose()
+            except BaseException as cleanup:
+                raise cancelled from cleanup
+            raise
 
     async def contains(
         self, quad: Any, *, cancel: CancelToken | None = None, timeout: float | None = None

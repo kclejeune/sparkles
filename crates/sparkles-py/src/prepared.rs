@@ -1,8 +1,10 @@
-//! Reusable prepared SPARQL queries (spec X10 §7.2 / P01 item 32).
+//! Prepared SPARQL queries with parsed-AST reuse and parameter validation.
 //!
-//! `Dataset.prepare(query, *, base_iri=None, prefixes=None)` parses and validates the
-//! query once, capturing the parsed AST so repeated executions skip SPARQL parsing while
-//! validating every bound variable against the query's parameters.
+//! `Dataset.prepare` parses and validates the query once, derives its query form,
+//! outer projection variables, and parameter variables from the parsed algebra (SSE),
+//! and retains the parsed AST so eager executions skip SPARQL parsing while planning
+//! per execution against the target snapshot. `base_iri` and `prefixes` are fixed at
+//! preparation time so eager and cursor modes evaluate the same resolved IRIs.
 
 use crate::dataset::{
     PyDataset, QueryArgs, apply_defaults, query_args, query_options, result_to_py,
@@ -27,25 +29,23 @@ struct QueryMetadata {
     parameters: Vec<String>,
 }
 
-fn inspect_canonical(canonical: &str, original: &str) -> QueryMetadata {
-    let body = strip_leading_base(canonical);
-    let kind = if starts_keyword(body, "SELECT") {
-        "select"
-    } else if starts_keyword(body, "ASK") {
-        "ask"
-    } else if starts_keyword(body, "CONSTRUCT") {
-        "construct"
-    } else if starts_keyword(body, "DESCRIBE") {
-        "describe"
-    } else {
-        "select"
-    };
-    let parameters = extract_variables(canonical);
-    let variables = if kind == "select" {
-        extract_select_variables(body, original, &parameters)
-    } else {
-        Vec::new()
-    };
+fn inspect_sse(sse: &str, original: &str) -> QueryMetadata {
+    let tokens = tokenize_sse(sse);
+    let mut parameters = Vec::new();
+    let mut seen_params = HashSet::new();
+    for tok in &tokens {
+        if let SseTok::Var(name) = tok
+            && seen_params.insert(name.clone())
+        {
+            parameters.push(name.clone());
+        }
+    }
+
+    let (kind, mut variables) = inspect_outer_form(&tokens);
+    if kind == "select" && is_outer_select_star(original) && variables.len() > 1 {
+        reorder_select_star(original, &mut variables);
+    }
+
     QueryMetadata {
         kind,
         variables,
@@ -53,209 +53,279 @@ fn inspect_canonical(canonical: &str, original: &str) -> QueryMetadata {
     }
 }
 
-fn strip_leading_base(s: &str) -> &str {
-    let mut rest = s.trim_start();
-    while starts_keyword(rest, "BASE") || starts_keyword(rest, "PREFIX") {
-        if let Some(pos) = rest.find('\n') {
-            rest = rest[pos + 1..].trim_start();
-        } else {
-            break;
-        }
-    }
-    rest
+#[derive(Debug, PartialEq, Eq)]
+enum SseTok {
+    LParen,
+    RParen,
+    Var(String),
+    Atom(String),
 }
 
-fn starts_keyword(s: &str, kw: &str) -> bool {
-    s.len() >= kw.len()
-        && s[..kw.len()].eq_ignore_ascii_case(kw)
-        && s.as_bytes()
-            .get(kw.len())
-            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-}
-
-fn is_var_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
-}
-
-fn extract_variables(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut seen = HashSet::new();
+fn tokenize_sse(sse: &str) -> Vec<SseTok> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'<' => {
-                let mut j = i + 1;
-                let mut closed = false;
-                while j < bytes.len() {
-                    let b = bytes[j];
-                    if b == b'>' {
-                        closed = true;
-                        j += 1;
+    let mut chars = sse.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        match ch {
+            '(' => out.push(SseTok::LParen),
+            ')' => out.push(SseTok::RParen),
+            '<' => {
+                let mut end = idx + ch.len_utf8();
+                for (j, c) in chars.by_ref() {
+                    end = j + c.len_utf8();
+                    if c == '>' {
                         break;
                     }
-                    if b.is_ascii_whitespace() || b == b'<' || b == b'"' {
-                        break;
-                    }
-                    j += 1;
                 }
-                i = if closed { j } else { i + 1 };
+                out.push(SseTok::Atom(sse[idx..end].to_owned()));
             }
-            b'"' | b'\'' => {
-                let q = bytes[i];
-                let triple = bytes.get(i..i + 3) == Some(&[q, q, q]);
-                i += if triple { 3 } else { 1 };
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
+            '"' => {
+                let mut end = idx + ch.len_utf8();
+                let mut escaped = false;
+                for (j, c) in chars.by_ref() {
+                    end = j + c.len_utf8();
+                    if escaped {
+                        escaped = false;
                         continue;
                     }
-                    if triple {
-                        if bytes.get(i..i + 3) == Some(&[q, q, q]) {
-                            i += 3;
-                            break;
-                        }
-                    } else if bytes[i] == q {
-                        i += 1;
+                    if c == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if c == '"' {
                         break;
                     }
-                    i += 1;
                 }
+                while let Some(&(_, next)) = chars.peek() {
+                    if next.is_whitespace() || next == '(' || next == ')' {
+                        break;
+                    }
+                    if next == '<' {
+                        for (j, c) in chars.by_ref() {
+                            end = j + c.len_utf8();
+                            if c == '>' {
+                                break;
+                            }
+                        }
+                    } else if let Some((j, c)) = chars.next() {
+                        end = j + c.len_utf8();
+                    }
+                }
+                out.push(SseTok::Atom(sse[idx..end].to_owned()));
             }
-            b'?' | b'$' => {
-                let start = i + 1;
+            '?' => {
+                let start = idx + ch.len_utf8();
                 let mut end = start;
-                while end < bytes.len() && is_var_char(bytes[end]) {
-                    end += 1;
+                while let Some(&(j, next)) = chars.peek() {
+                    if next.is_whitespace() || next == '(' || next == ')' {
+                        break;
+                    }
+                    end = j + next.len_utf8();
+                    chars.next();
                 }
                 if end > start {
-                    let name = &text[start..end];
-                    if seen.insert(name.to_owned()) {
-                        out.push(name.to_owned());
-                    }
-                    i = end;
+                    out.push(SseTok::Var(sse[start..end].to_owned()));
                 } else {
-                    i += 1;
+                    out.push(SseTok::Atom("?".to_owned()));
                 }
             }
-            _ => i += 1,
+            _ => {
+                let mut end = idx + ch.len_utf8();
+                while let Some(&(j, next)) = chars.peek() {
+                    if next.is_whitespace() || next == '(' || next == ')' {
+                        break;
+                    }
+                    end = j + next.len_utf8();
+                    chars.next();
+                }
+                out.push(SseTok::Atom(sse[idx..end].to_owned()));
+            }
         }
     }
     out
 }
 
-fn is_select_star(original: &str) -> bool {
-    let body = strip_leading_base(original);
-    if !starts_keyword(body, "SELECT") {
+fn skip_sexp(tokens: &[SseTok], pos: usize) -> usize {
+    match tokens.get(pos) {
+        None => pos,
+        Some(SseTok::LParen) => {
+            let mut depth = 1usize;
+            let mut i = pos + 1;
+            while i < tokens.len() && depth > 0 {
+                match tokens[i] {
+                    SseTok::LParen => depth += 1,
+                    SseTok::RParen => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            i
+        }
+        Some(_) => pos + 1,
+    }
+}
+
+fn inspect_outer_form(tokens: &[SseTok]) -> (&'static str, Vec<String>) {
+    let mut pos = 0usize;
+    loop {
+        if tokens.get(pos) != Some(&SseTok::LParen) {
+            break;
+        }
+        match tokens.get(pos + 1) {
+            Some(SseTok::Atom(head)) if head == "base" => {
+                pos = skip_sexp(tokens, pos + 2);
+            }
+            Some(SseTok::Atom(head)) if head == "dataset" => {
+                pos = skip_sexp(tokens, pos + 2);
+            }
+            _ => break,
+        }
+    }
+
+    if tokens.get(pos) != Some(&SseTok::LParen) {
+        return ("select", Vec::new());
+    }
+    match tokens.get(pos + 1) {
+        Some(SseTok::Atom(head)) if head == "construct" => return ("construct", Vec::new()),
+        Some(SseTok::Atom(head)) if head == "describe" => return ("describe", Vec::new()),
+        Some(SseTok::Atom(head)) if head == "ask" => return ("ask", Vec::new()),
+        _ => {}
+    }
+
+    loop {
+        if tokens.get(pos) != Some(&SseTok::LParen) {
+            return ("select", Vec::new());
+        }
+        match tokens.get(pos + 1) {
+            Some(SseTok::Atom(head)) if head == "project" => {
+                let mut vars = Vec::new();
+                if tokens.get(pos + 2) == Some(&SseTok::LParen) {
+                    let mut i = pos + 3;
+                    while i < tokens.len() && tokens[i] != SseTok::RParen {
+                        if let SseTok::Var(name) = &tokens[i] {
+                            vars.push(name.clone());
+                        }
+                        i += 1;
+                    }
+                }
+                return ("select", vars);
+            }
+            Some(SseTok::Atom(head)) if head == "distinct" || head == "reduced" => {
+                pos += 2;
+            }
+            Some(SseTok::Atom(head)) if head == "slice" => {
+                let after_start = skip_sexp(tokens, pos + 2);
+                pos = skip_sexp(tokens, after_start);
+            }
+            Some(SseTok::Atom(head)) if head == "order" => {
+                pos = skip_sexp(tokens, pos + 2);
+            }
+            _ => return ("select", Vec::new()),
+        }
+    }
+}
+
+fn is_outer_select_star(original: &str) -> bool {
+    let mut rest = skip_ws_and_comments(original);
+    loop {
+        if let Some(after) = strip_keyword(rest, "BASE") {
+            let after = skip_ws_and_comments(after);
+            rest = skip_ws_and_comments(skip_iri(after));
+        } else if let Some(after) = strip_keyword(rest, "PREFIX") {
+            let after = skip_ws_and_comments(after);
+            let Some(colon) = after.find(':') else {
+                return false;
+            };
+            let after_colon = skip_ws_and_comments(&after[colon + 1..]);
+            rest = skip_ws_and_comments(skip_iri(after_colon));
+        } else {
+            break;
+        }
+    }
+    let Some(after_select) = strip_keyword(rest, "SELECT") else {
         return false;
+    };
+    let mut after = skip_ws_and_comments(after_select);
+    if let Some(a) = strip_keyword(after, "DISTINCT") {
+        after = skip_ws_and_comments(a);
+    } else if let Some(a) = strip_keyword(after, "REDUCED") {
+        after = skip_ws_and_comments(a);
     }
-    let mut rest = body["SELECT".len()..].trim_start();
-    if starts_keyword(rest, "DISTINCT") {
-        rest = rest["DISTINCT".len()..].trim_start();
-    } else if starts_keyword(rest, "REDUCED") {
-        rest = rest["REDUCED".len()..].trim_start();
-    }
-    rest.starts_with('*')
+    after.starts_with('*')
 }
 
-fn extract_select_variables(body: &str, original: &str, all_vars: &[String]) -> Vec<String> {
-    if is_select_star(original) {
-        let orig = extract_variables(original);
-        return if orig.is_empty() {
-            all_vars.to_vec()
+fn skip_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if s.starts_with('#') {
+            match s.find('\n') {
+                Some(nl) => s = &s[nl + 1..],
+                None => return "",
+            }
         } else {
-            orig
-        };
-    }
-    let mut rest = body["SELECT".len()..].trim_start();
-    if starts_keyword(rest, "DISTINCT") {
-        rest = rest["DISTINCT".len()..].trim_start();
-    } else if starts_keyword(rest, "REDUCED") {
-        rest = rest["REDUCED".len()..].trim_start();
-    }
-    let mut header_end = rest.len();
-    let mut depth = 0usize;
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b'{' if depth == 0 => {
-                header_end = i;
-                break;
-            }
-            _ if depth == 0 => {
-                let tail = &rest[i..];
-                if (i == 0 || !is_var_char(bytes[i - 1]))
-                    && (starts_keyword(tail, "WHERE") || starts_keyword(tail, "FROM"))
-                {
-                    header_end = i;
-                    break;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let header = rest[..header_end].trim();
-    if header == "*" {
-        let orig = extract_variables(original);
-        return if orig.is_empty() {
-            all_vars.to_vec()
-        } else {
-            orig
-        };
-    }
-    let mut vars = Vec::new();
-    let mut seen = HashSet::new();
-    let mut pos = 0;
-    let hbytes = header.as_bytes();
-    while pos < hbytes.len() {
-        if hbytes[pos] == b'(' {
-            let start = pos;
-            let mut d = 1usize;
-            pos += 1;
-            while pos < hbytes.len() && d > 0 {
-                if hbytes[pos] == b'(' {
-                    d += 1;
-                } else if hbytes[pos] == b')' {
-                    d -= 1;
-                }
-                pos += 1;
-            }
-            let expr = &header[start..pos];
-            if let Some(last) = extract_variables(expr).into_iter().last()
-                && seen.insert(last.clone())
-            {
-                vars.push(last);
-            }
-        } else if matches!(hbytes[pos], b'?' | b'$') {
-            let start = pos + 1;
-            let mut end = start;
-            while end < hbytes.len() && is_var_char(hbytes[end]) {
-                end += 1;
-            }
-            if end > start {
-                let name = header[start..end].to_owned();
-                if seen.insert(name.clone()) {
-                    vars.push(name);
-                }
-            }
-            pos = end;
-        } else {
-            pos += 1;
+            return s;
         }
     }
-    vars
 }
 
-/// A SPARQL query parsed once and reusable across executions with different bindings.
+fn skip_iri(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix('<')
+        && let Some(end) = rest.find('>')
+    {
+        return &rest[end + 1..];
+    }
+    s
+}
+
+fn strip_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let head = s.get(..kw.len())?;
+    if !head.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    let rest = &s[kw.len()..];
+    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(rest)
+}
+
+fn reorder_select_star(original: &str, vars: &mut [String]) {
+    let pos = |v: &str| {
+        [format!("?{v}"), format!("${v}")]
+            .iter()
+            .filter_map(|pat| {
+                original
+                    .match_indices(pat.as_str())
+                    .find(|(i, _)| {
+                        !original[i + pat.len()..]
+                            .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    })
+                    .map(|(i, _)| i)
+            })
+            .min()
+            .unwrap_or(usize::MAX)
+    };
+    vars.sort_by_cached_key(|v| pos(v));
+}
+
+fn promote_graph_bindings(opts: &mut QueryOptions) {
+    let mut kept = Vec::new();
+    for (name, term) in std::mem::take(&mut opts.initial_bindings) {
+        if matches!(term, oxrdf::Term::NamedNode(_) | oxrdf::Term::Literal(_)) {
+            opts.list_bindings.push((name, vec![term]));
+        } else {
+            kept.push((name, term));
+        }
+    }
+    opts.initial_bindings = kept;
+}
+
+/// A SPARQL query parsed and validated once for repeated parameterized execution.
+///
+/// Eager executions reuse the parsed AST while planning per execution against the
+/// target snapshot; `base_iri` and `prefixes` are fixed when the query is prepared.
 #[pyclass(frozen, module = "sparkles", name = "PreparedQuery")]
 pub struct PyPreparedQuery {
     owner: Py<PyDataset>,
@@ -285,18 +355,18 @@ impl PyPreparedQuery {
             .collect();
         let text = query.clone();
         let base_clone = base_iri.clone();
-        let (canonical, executor) = py
+        let (sse, executor) = py
             .detach(move || {
                 let parsed =
                     sparkles::sparql::parse_query(&text, base_clone.as_deref(), &prefix_vec)?;
-                let canonical = parsed.to_string();
+                let sse = parsed.to_sse();
                 let executor: ParsedExecutor = Arc::new(move |snap, opts| {
                     sparkles::sparql::execute_query(snap, &parsed, opts, 0.0)
                 });
-                sparkles::Result::Ok((canonical, executor))
+                sparkles::Result::Ok((sse, executor))
             })
             .py(py)?;
-        let meta = inspect_canonical(&canonical, &query);
+        let meta = inspect_sse(&sse, &query);
         let parameter_set: HashSet<String> = meta.parameters.iter().cloned().collect();
         Ok(Self {
             owner,
@@ -311,18 +381,8 @@ impl PyPreparedQuery {
         })
     }
 
-    fn merge_prefixes(
-        &self,
-        extra: Option<BTreeMap<String, String>>,
-    ) -> Option<BTreeMap<String, String>> {
-        if self.prefixes.is_empty() {
-            return extra;
-        }
-        let mut merged = self.prefixes.clone();
-        if let Some(extra) = extra {
-            merged.extend(extra);
-        }
-        Some(merged)
+    fn fixed_prefixes(&self) -> Option<BTreeMap<String, String>> {
+        (!self.prefixes.is_empty()).then(|| self.prefixes.clone())
     }
 
     fn validate_bindings(&self, py: Python<'_>, opts: &QueryOptions) -> PyResult<()> {
@@ -377,15 +437,7 @@ impl PyPreparedQuery {
                 }
             };
             if matches!(kind, "construct" | "describe") && !opts.initial_bindings.is_empty() {
-                let mut kept = Vec::new();
-                for (name, term) in std::mem::take(&mut opts.initial_bindings) {
-                    if matches!(term, oxrdf::Term::NamedNode(_) | oxrdf::Term::Literal(_)) {
-                        opts.list_bindings.push((name, vec![term]));
-                    } else {
-                        kept.push((name, term));
-                    }
-                }
-                opts.initial_bindings = kept;
+                promote_graph_bindings(&mut opts);
             }
             if opts.list_bindings.is_empty() {
                 let mut res = executor(snap, &opts)?;
@@ -429,14 +481,12 @@ impl PyPreparedQuery {
             .collect()
     }
 
-    #[pyo3(signature = (bindings = None, *, base_iri = None, prefixes = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn query<'py>(
         &self,
         py: Python<'py>,
         bindings: Option<Bound<'py, PyAny>>,
-        base_iri: Option<String>,
-        prefixes: Option<BTreeMap<String, String>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
         include_inferred: bool,
@@ -450,8 +500,8 @@ impl PyPreparedQuery {
         aggregate_errors: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
-            base_iri.or_else(|| self.base_iri.clone()),
-            self.merge_prefixes(prefixes),
+            self.base_iri.clone(),
+            self.fixed_prefixes(),
             bindings,
             default_graph,
             named_graphs,
@@ -468,14 +518,12 @@ impl PyPreparedQuery {
         self.run_prepared(py, args, None)
     }
 
-    #[pyo3(signature = (bindings = None, *, base_iri = None, prefixes = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn select<'py>(
         &self,
         py: Python<'py>,
         bindings: Option<Bound<'py, PyAny>>,
-        base_iri: Option<String>,
-        prefixes: Option<BTreeMap<String, String>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
         include_inferred: bool,
@@ -489,8 +537,8 @@ impl PyPreparedQuery {
         aggregate_errors: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
-            base_iri.or_else(|| self.base_iri.clone()),
-            self.merge_prefixes(prefixes),
+            self.base_iri.clone(),
+            self.fixed_prefixes(),
             bindings,
             default_graph,
             named_graphs,
@@ -507,14 +555,12 @@ impl PyPreparedQuery {
         self.run_prepared(py, args, Some(&[QueryKind::Select]))
     }
 
-    #[pyo3(signature = (bindings = None, *, base_iri = None, prefixes = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn ask<'py>(
         &self,
         py: Python<'py>,
         bindings: Option<Bound<'py, PyAny>>,
-        base_iri: Option<String>,
-        prefixes: Option<BTreeMap<String, String>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
         include_inferred: bool,
@@ -528,8 +574,8 @@ impl PyPreparedQuery {
         aggregate_errors: Option<String>,
     ) -> PyResult<bool> {
         let args = query_args(
-            base_iri.or_else(|| self.base_iri.clone()),
-            self.merge_prefixes(prefixes),
+            self.base_iri.clone(),
+            self.fixed_prefixes(),
             bindings,
             default_graph,
             named_graphs,
@@ -547,14 +593,12 @@ impl PyPreparedQuery {
             .extract()
     }
 
-    #[pyo3(signature = (bindings = None, *, base_iri = None, prefixes = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn construct<'py>(
         &self,
         py: Python<'py>,
         bindings: Option<Bound<'py, PyAny>>,
-        base_iri: Option<String>,
-        prefixes: Option<BTreeMap<String, String>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
         include_inferred: bool,
@@ -568,8 +612,8 @@ impl PyPreparedQuery {
         aggregate_errors: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
-            base_iri.or_else(|| self.base_iri.clone()),
-            self.merge_prefixes(prefixes),
+            self.base_iri.clone(),
+            self.fixed_prefixes(),
             bindings,
             default_graph,
             named_graphs,
@@ -586,14 +630,12 @@ impl PyPreparedQuery {
         self.run_prepared(py, args, Some(&[QueryKind::Construct, QueryKind::Describe]))
     }
 
-    #[pyo3(signature = (bindings = None, *, base_iri = None, prefixes = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn select_cursor<'py>(
         &self,
         py: Python<'py>,
         bindings: Option<Bound<'py, PyAny>>,
-        base_iri: Option<String>,
-        prefixes: Option<BTreeMap<String, String>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
         include_inferred: bool,
@@ -610,8 +652,8 @@ impl PyPreparedQuery {
         allow_materialization: bool,
     ) -> PyResult<crate::query_cursor::PyQueryCursor> {
         let args = query_args(
-            base_iri.or_else(|| self.base_iri.clone()),
-            self.merge_prefixes(prefixes),
+            self.base_iri.clone(),
+            self.fixed_prefixes(),
             bindings,
             default_graph,
             named_graphs,
@@ -625,7 +667,7 @@ impl PyPreparedQuery {
             describe,
             aggregate_errors,
         );
-        let ds = self.owner.borrow(py).ds_for_write(py)?;
+        let ds = self.owner.borrow(py).ds(py)?;
         let (mut opts, at) = query_options(&args)?;
         self.validate_bindings(py, &opts)?;
         apply_defaults(&mut opts, &ds.query_options(), &args)?;
@@ -657,14 +699,12 @@ impl PyPreparedQuery {
         crate::query_cursor::PyQueryCursor::new(cursor, cancel).py(py)
     }
 
-    #[pyo3(signature = (bindings = None, *, base_iri = None, prefixes = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn graph_cursor<'py>(
         &self,
         py: Python<'py>,
         bindings: Option<Bound<'py, PyAny>>,
-        base_iri: Option<String>,
-        prefixes: Option<BTreeMap<String, String>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
         include_inferred: bool,
@@ -681,8 +721,8 @@ impl PyPreparedQuery {
         allow_materialization: bool,
     ) -> PyResult<crate::query_cursor::PyGraphCursor> {
         let args = query_args(
-            base_iri.or_else(|| self.base_iri.clone()),
-            self.merge_prefixes(prefixes),
+            self.base_iri.clone(),
+            self.fixed_prefixes(),
             bindings,
             default_graph,
             named_graphs,
@@ -696,10 +736,13 @@ impl PyPreparedQuery {
             describe,
             aggregate_errors,
         );
-        let ds = self.owner.borrow(py).ds_for_write(py)?;
+        let ds = self.owner.borrow(py).ds(py)?;
         let (mut opts, at) = query_options(&args)?;
         self.validate_bindings(py, &opts)?;
         apply_defaults(&mut opts, &ds.query_options(), &args)?;
+        if !opts.initial_bindings.is_empty() {
+            promote_graph_bindings(&mut opts);
+        }
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
         let query = self.text.clone();
@@ -728,14 +771,12 @@ impl PyPreparedQuery {
         crate::query_cursor::PyGraphCursor::new(cursor, cancel).py(py)
     }
 
-    #[pyo3(signature = (bindings = None, *, base_iri = None, prefixes = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn cursor<'py>(
         &self,
         py: Python<'py>,
         bindings: Option<Bound<'py, PyAny>>,
-        base_iri: Option<String>,
-        prefixes: Option<BTreeMap<String, String>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
         include_inferred: bool,
@@ -756,8 +797,6 @@ impl PyPreparedQuery {
                 .select_cursor(
                     py,
                     bindings,
-                    base_iri,
-                    prefixes,
                     default_graph,
                     named_graphs,
                     include_inferred,
@@ -779,8 +818,6 @@ impl PyPreparedQuery {
                 .graph_cursor(
                     py,
                     bindings,
-                    base_iri,
-                    prefixes,
                     default_graph,
                     named_graphs,
                     include_inferred,

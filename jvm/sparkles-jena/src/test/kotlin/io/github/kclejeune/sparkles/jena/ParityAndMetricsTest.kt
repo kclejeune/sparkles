@@ -247,4 +247,164 @@ class ParityAndMetricsTest {
             assertFalse(ManagementFactory.getPlatformMBeanServer().isRegistered(objectName))
         }
     }
+
+    @Test
+    fun prepared_query_handles_unicode_keywords_subquery_and_releases_lock_on_close(@TempDir tmp: Path) {
+        val dbDir = tmp.resolve("weak_lock_db")
+        val leakedPrepared: SparklesPreparedQuery
+        SparklesDatasets.open(dbDir).use { ds ->
+            ds.load(
+                ByteArrayInputStream(
+                    """
+                    <http://ex.org/alice> <http://ex.org/name> "Alice" .
+                    <http://ex.org/bob> <http://ex.org/name> "Bob" .
+                    """.trimIndent().toByteArray(),
+                ),
+                Lang.NTRIPLES,
+            )
+
+            // Unicode variable name must not panic
+            ds.prepare("SELECT ?\u00e9 WHERE { ?s <http://ex.org/name> ?\u00e9 }").use { uni ->
+                assertEquals(listOf("\u00e9"), uni.variables)
+                val rows = uni.executeSelect(mapOf("s" to iri("alice")))
+                assertEquals(1, rows.size)
+                assertEquals("Alice", rows[0].get(Var.alloc("\u00e9")).literalLexicalForm)
+            }
+
+            // Variables named ?where and ?from
+            ds.prepare("SELECT ?where ?from WHERE { ?where <http://ex.org/name> ?from }").use { kw ->
+                assertEquals(listOf("where", "from"), kw.variables)
+                val rows = kw.executeSelect(mapOf("where" to iri("bob")))
+                assertEquals(1, rows.size)
+                assertEquals("Bob", rows[0].get(Var.alloc("from")).literalLexicalForm)
+            }
+
+            // Subquery SELECT * exposes only outer visible variables
+            ds.prepare(
+                "SELECT * WHERE { { SELECT ?outer WHERE { ?inner <http://ex.org/name> ?outer } } }",
+            ).use { sub ->
+                assertEquals(listOf("outer"), sub.variables)
+                assertEquals(2, sub.executeSelect().size)
+            }
+
+            // Intentionally leave a prepared query unclosed when ds closes
+            leakedPrepared = ds.prepare("ASK { ?s <http://ex.org/name> ?o }")
+        }
+
+        // Unclosed prepared query must reject execution and must not keep the directory locked
+        assertThrows(SparklesInvalidException::class.java) {
+            leakedPrepared.executeAsk()
+        }
+        SparklesDatasets.open(dbDir).use { reopened ->
+            assertEquals(2L, reopened.metrics(false).quads)
+            assertEquals(0L, reopened.metrics(false).diskBytes)
+            assertTrue(reopened.metrics(true).diskBytes > 0L)
+        }
+        leakedPrepared.close()
+    }
+
+    @Test
+    fun load_checks_operation_before_reading_stream_and_between_chunks() {
+        SparklesDatasets.memory().use { ds ->
+            // Pre-cancelled operation must fail without calling InputStream.read()
+            SparklesOperation().use { op ->
+                op.cancel()
+                val failOnRead = object : java.io.InputStream() {
+                    override fun read(): Int {
+                        fail<Unit>("InputStream.read() must not be called for a cancelled operation")
+                        return -1
+                    }
+                }
+                assertThrows(org.apache.jena.query.QueryCancelledException::class.java) {
+                    ds.load(failOnRead, Lang.NTRIPLES, null, op)
+                }
+            }
+
+            // Cancelling mid-stream stops reading before EOF
+            SparklesOperation().use { op ->
+                var reads = 0
+                val cancelAfterFirstChunk = object : java.io.InputStream() {
+                    override fun read(): Int = -1
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        reads++
+                        if (reads == 1) {
+                            val chunk = "<http://ex.org/a> <http://ex.org/p> \"1\" .\n".toByteArray()
+                            System.arraycopy(chunk, 0, b, off, chunk.size)
+                            op.cancel()
+                            return chunk.size
+                        }
+                        fail<Unit>("InputStream.read() must stop after cancellation")
+                        return -1
+                    }
+                }
+                assertThrows(org.apache.jena.query.QueryCancelledException::class.java) {
+                    ds.load(cancelAfterFirstChunk, Lang.NTRIPLES, null, op)
+                }
+                assertEquals(1, reads)
+            }
+            assertEquals(0L, ds.metrics(false).quads)
+        }
+    }
+
+    @Test
+    fun streaming_queries_record_time_and_failures_and_jmx_caches_disk_bytes(@TempDir tmp: Path) {
+        val dbDir = tmp.resolve("streaming_metrics_db")
+        SparklesDatasets.open(dbDir).use { ds ->
+            val sb = StringBuilder()
+            for (i in 0 until 500) {
+                sb.append("<http://ex.org/s").append(i).append("> <http://ex.org/p> \"").append(i).append("\" .\n")
+            }
+            ds.load(ByteArrayInputStream(sb.toString().toByteArray()), Lang.NTRIPLES)
+            ds.compact()
+
+            val beforeTime = ds.metrics(false).totalQueryTimeNanos
+            // Successful streaming query records elapsed time
+            QueryExec.dataset(ds)
+                .query("SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }")
+                .set(Sparkles.STREAMING_EXECUTION, true)
+                .build()
+                .use { qe ->
+                    val rs = qe.select()
+                    var count = 0
+                    while (rs.hasNext()) {
+                        rs.next()
+                        count++
+                    }
+                    assertEquals(500, count)
+                }
+            val afterSuccess = ds.metrics(false)
+            assertTrue(afterSuccess.totalQueryTimeNanos > beforeTime)
+            assertEquals(0L, afterSuccess.queryFailures)
+
+            // Failing streaming query (exceeding MAX_ROWS) increments queryFailures
+            assertThrows(RuntimeException::class.java) {
+                QueryExec.dataset(ds)
+                    .query("SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }")
+                    .set(Sparkles.STREAMING_EXECUTION, true)
+                    .set(Sparkles.MAX_ROWS, 5L)
+                    .build()
+                    .use { qe ->
+                        val rs = qe.select()
+                        while (rs.hasNext()) {
+                            rs.next()
+                        }
+                    }
+            }
+            val afterFail = ds.metrics(false)
+            assertTrue(afterFail.queryFailures >= 1L)
+
+            // JMX DiskBytes and refreshDiskBytes work on persistent store
+            val objectName = SparklesJmx.register(ds, "streaming-test-${System.nanoTime()}")
+            try {
+                val mbs = ManagementFactory.getPlatformMBeanServer()
+                val disk = mbs.getAttribute(objectName, "DiskBytes") as Long
+                assertTrue(disk > 0L)
+                val refreshed = mbs.invoke(objectName, "refreshDiskBytes", emptyArray(), emptyArray()) as Long
+                assertTrue(refreshed > 0L)
+                assertEquals(afterFail.queryFailures, mbs.getAttribute(objectName, "QueryFailures"))
+            } finally {
+                SparklesJmx.unregister(objectName)
+            }
+        }
+    }
 }

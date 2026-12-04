@@ -83,24 +83,110 @@ test('prepared queries parse once, validate bindings, and execute across forms a
     assert.equal(quads.length, 1);
     assert.equal(quads[0].object.value, 'Alice');
 
-    // Prefixes supplied at prepare time apply across executions
+    // Prefixes and baseIri supplied at prepare time apply identically in eager & streaming modes
     const prefPq = await ds.prepare('SELECT ?name WHERE { ?s ex:name ?name }', {
       prefixes: { ex: 'http://ex.org/' },
     });
     const prefRows = await (await prefPq.select({ s: ex('bob') })).toArray();
     assert.equal(prefRows[0].get('name')?.value, 'Bob');
+    const prefStreamRows = await (
+      await prefPq.select({ s: ex('bob') }, { execution: 'streaming' })
+    ).toArray();
+    assert.equal(prefStreamRows[0].get('name')?.value, 'Bob');
+    await assert.rejects(
+      () => prefPq.select({ s: ex('bob') }, { prefixes: { ex: 'http://other.org/' } }),
+      InvalidInputError,
+    );
+    await assert.rejects(
+      () => prefPq.select({ s: ex('bob') }, { baseIri: 'http://other.org/' }),
+      InvalidInputError,
+    );
+
+    // Unicode variables, ?where/?from, and subquery SELECT * projection (P1 #1)
+    const uniPq = await ds.prepare('SELECT ?é WHERE { ?é <http://ex.org/name> ?o . }');
+    assert.deepEqual(
+      uniPq.variables.map((v) => v.value),
+      ['é'],
+    );
+    const uniRows = await (await uniPq.select({ é: ex('alice') })).toArray();
+    assert.equal(uniRows.length, 1);
+    assert.equal(uniRows[0].get('é')?.value, 'http://ex.org/alice');
+
+    const kwPq = await ds.prepare(
+      'SELECT ?where ?from WHERE { ?where <http://ex.org/name> ?from }',
+    );
+    assert.deepEqual(
+      kwPq.variables.map((v) => v.value),
+      ['where', 'from'],
+    );
+
+    const subPq = await ds.prepare(
+      'SELECT * WHERE { { SELECT ?x WHERE { ?x <http://ex.org/name> ?hidden } } }',
+    );
+    assert.deepEqual(
+      subPq.variables.map((v) => v.value),
+      ['x'],
+    );
 
     await sel.close();
     await assert.rejects(() => sel.select({ person: ex('alice') }), InvalidInputError);
     await askPq.close();
     await conPq.close();
     await prefPq.close();
+    await uniPq.close();
+    await kwPq.close();
+    await subPq.close();
   } finally {
     await ds.close();
   }
 });
 
-test('onProgress delivers monotonic updates on compact, load, clone and tolerates throwing consumers', async () => {
+test('prepared queries preserve Auto streaming and strict allowMaterialization policy', async () => {
+  const ds = Dataset.memory();
+  try {
+    const lines = [];
+    for (let i = 0; i < 5000; i++) {
+      lines.push(`<http://ex.org/s${i}> <http://ex.org/p> "${i}" .`);
+    }
+    await ds.load(lines.join('\n') + '\n', { format: 'nt' });
+    await ds.compact();
+
+    // Large prepared SELECT in Auto mode streams (size === undefined) just like Dataset.select
+    const scanPq = await ds.prepare('SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }');
+    const ordinary = await ds.select('SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }');
+    const prepared = await scanPq.select();
+    assert.equal(prepared.size, ordinary.size);
+    assert.equal(prepared.size, undefined);
+    assert.equal((await prepared.toArray()).length, 5000);
+    await ordinary.close();
+
+    // Explicit eager mode reuses the parsed AST (parseMs === 0) and knows exact size
+    const eager = await scanPq.select(undefined, { execution: 'eager' });
+    assert.equal(eager.size, 5000);
+    assert.equal(eager.timing.parseMs, 0);
+    await eager.close();
+    await scanPq.close();
+
+    // Auto + allowMaterialization: false routes even a small query through strict cursor admission
+    const smallQuery = 'SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o } LIMIT 5';
+    const smallPq = await ds.prepare(smallQuery);
+    const autoDefault = await smallPq.select();
+    assert.equal(autoDefault.size, 5);
+    await autoDefault.close();
+
+    const ordinaryStrict = await ds.select(smallQuery, { allowMaterialization: false });
+    const preparedStrict = await smallPq.select(undefined, { allowMaterialization: false });
+    assert.equal(preparedStrict.size, ordinaryStrict.size);
+    assert.equal(preparedStrict.size, undefined);
+    assert.equal((await preparedStrict.toArray()).length, 5);
+    await ordinaryStrict.close();
+    await smallPq.close();
+  } finally {
+    await ds.close();
+  }
+});
+
+test('onProgress delivers final completion update and tolerates throwing or rejecting consumers', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sparkles-node-progress-'));
   const cloneDir = join(dir, 'clone');
   const dataFile = join(dir, 'data.nt');
@@ -110,9 +196,13 @@ test('onProgress delivers monotonic updates on compact, load, clone and tolerate
   }
   await writeFile(dataFile, lines.join('\n') + '\n');
 
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
   const ds = await Dataset.open(join(dir, 'db'));
   try {
-    // Path load with monotonic progress
+    // Path load guarantees monotonic progress including final 1.0 before promise settles
     const loadEvents = [];
     const loaded = await ds.loadFiles([dataFile], {
       onProgress(ev) {
@@ -120,13 +210,27 @@ test('onProgress delivers monotonic updates on compact, load, clone and tolerate
       },
     });
     assert.equal(loaded.inserted, 6000n);
+    assert(loadEvents.length >= 1, 'expected at least final progress event on loadFiles');
+    assert.equal(loadEvents[loadEvents.length - 1].fraction, 1);
     for (let i = 0; i < loadEvents.length; i++) {
       assert(loadEvents[i].fraction >= 0 && loadEvents[i].fraction <= 1);
       assert.equal(typeof loadEvents[i].message, 'string');
       if (i > 0) assert(loadEvents[i].fraction >= loadEvents[i - 1].fraction);
     }
 
-    // Stream load with throwing consumer must still succeed cleanly
+    // Stream load delivers final 1.0 before settling, even on a tiny 1-triple payload
+    const streamEvents = [];
+    const streamOk = await ds.load('<http://ex.org/tiny> <http://ex.org/p> "ok" .\n', {
+      format: 'nt',
+      onProgress(ev) {
+        streamEvents.push(ev);
+      },
+    });
+    assert.equal(streamOk.inserted, 1n);
+    assert(streamEvents.length >= 1, 'expected progress event on short stream load');
+    assert.equal(streamEvents[streamEvents.length - 1].fraction, 1);
+
+    // Sync-throwing and async-rejecting progress consumers must not fail op or leak unhandledRejection
     const streamLoaded = await ds.load('<http://ex.org/extra> <http://ex.org/p> "ok" .\n', {
       format: 'nt',
       onProgress() {
@@ -135,24 +239,41 @@ test('onProgress delivers monotonic updates on compact, load, clone and tolerate
     });
     assert.equal(streamLoaded.inserted, 1n);
 
-    // Compact with progress
+    await ds.load('<http://ex.org/async_err> <http://ex.org/p> "ok" .\n', {
+      format: 'nt',
+      async onProgress() {
+        throw new Error('async consumer failed');
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(
+      unhandled.length,
+      0,
+      'rejected async onProgress must not escape as unhandledRejection',
+    );
+
+    // Compact delivers final 1.0 before settling
     const compactEvents = [];
     await ds.compact({
       onProgress(ev) {
         compactEvents.push(ev);
       },
     });
+    assert(compactEvents.length >= 1, 'expected progress event on compact');
+    assert.equal(compactEvents[compactEvents.length - 1].fraction, 1);
     for (let i = 1; i < compactEvents.length; i++) {
       assert(compactEvents[i].fraction >= compactEvents[i - 1].fraction);
     }
 
-    // Clone to disk with progress
+    // Clone to disk delivers final 1.0 before settling
     const cloneEvents = [];
     await ds.cloneTo(cloneDir, {
       onProgress(ev) {
         cloneEvents.push(ev);
       },
     });
+    assert(cloneEvents.length >= 1, 'expected progress event on cloneTo');
+    assert.equal(cloneEvents[cloneEvents.length - 1].fraction, 1);
     for (let i = 1; i < cloneEvents.length; i++) {
       assert(cloneEvents[i].fraction >= cloneEvents[i - 1].fraction);
     }
@@ -160,6 +281,7 @@ test('onProgress delivers monotonic updates on compact, load, clone and tolerate
     // Non-function onProgress fails eagerly with TypeError
     await assert.rejects(() => ds.compact({ onProgress: 'not-a-fn' }), TypeError);
   } finally {
+    process.off('unhandledRejection', onUnhandled);
     await ds.close();
     await rm(dir, { recursive: true, force: true });
   }

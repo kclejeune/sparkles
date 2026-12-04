@@ -480,7 +480,7 @@ impl PyDataset {
 
     /// Load RDF from `input` (str, bytes or a binary file object) or the file at
     /// `path`; returns the number of new quads.
-    #[pyo3(signature = (input = None, format = None, *, path = None, base_iri = None, to_graph = None, compression = None, lenient = false, mapping = None, template = None, key = None, parse_mode = "auto", auto_buffer_bytes = None))]
+    #[pyo3(signature = (input = None, format = None, *, path = None, base_iri = None, to_graph = None, compression = None, lenient = false, mapping = None, template = None, key = None, parse_mode = "auto", auto_buffer_bytes = None, cancel = None, progress = None, timeout = None))]
     #[allow(clippy::too_many_arguments)]
     fn load(
         &self,
@@ -497,6 +497,9 @@ impl PyDataset {
         key: Option<String>,
         parse_mode: &str,
         auto_buffer_bytes: Option<usize>,
+        cancel: Option<&Bound<'_, PyAny>>,
+        progress: Option<&Bound<'_, PyAny>>,
+        timeout: Option<f64>,
     ) -> PyResult<u64> {
         let mode: sparkles::io::ParseMode = parse_mode.parse().py(py)?;
         let graph = opt(to_graph, iri_from_py)?;
@@ -510,6 +513,9 @@ impl PyDataset {
                 base: base_iri,
                 compression: codec_from_py(py, compression)?,
             };
+            let flag = interrupt::flag(cancel)?;
+            let extra = interrupt::additional(cancel)?;
+            let deadline = interrupt::parse_deadline(timeout)?;
             let ds = self.ds_for_write(py)?;
             return crate::io::load_table(
                 py,
@@ -520,7 +526,17 @@ impl PyDataset {
                 move |mut src| {
                     src.parse_mode = mode;
                     src.auto_buffer_bytes = auto_buffer_bytes;
-                    ds.store().load(&[src])
+                    let o = sparkles::guard::WriteOptions {
+                        cancel: Some(flag),
+                        cancellation: extra,
+                        deadline,
+                        ..Default::default()
+                    };
+                    o.check()?;
+                    let r = ds
+                        .store()
+                        .load_with(&[src], sparkles::commit::CommitKind::Load, &o)?;
+                    Ok(if r.committed { r.commit.inserted } else { 0 })
                 },
             );
         }
@@ -546,35 +562,48 @@ impl PyDataset {
         src.parse_mode = mode;
         src.auto_buffer_bytes = auto_buffer_bytes;
         let ds = self.ds_for_write(py)?;
-        let Some(obj) = file_object else {
-            return py.detach(|| ds.store().load(&[src])).py(py);
-        };
-        // A file object is read once as the loader parses it. A signal handler that
-        // raises, such as Ctrl-C's, fails the next read and stops the loader at its next
-        // check, and the store waits for the handlers right before it publishes.
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let signals = interrupt::StreamSignals::new(cancel.clone());
-        src.data = sparkles::io::SourceData::reader(
-            crate::io::PyFileReader::new(obj).with_signals(signals.clone()),
-        );
-        let flag = cancel.clone();
-        let hook = signals.publish_hook();
-        let _writing = StreamWrite::begin(&ds);
-        interrupt::run_stream(py, &signals, move || {
-            let o = sparkles::guard::WriteOptions {
-                cancel: Some(flag),
-                before_publish: Some(hook),
-                ..Default::default()
-            };
-            let r = ds
-                .store()
-                .load_with(&[src], sparkles::commit::CommitKind::Load, &o)?;
-            Ok(if r.committed { r.commit.inserted } else { 0 })
-        })
+        let flag = interrupt::flag(cancel)?;
+        let extra = interrupt::additional(cancel)?;
+        let deadline = interrupt::parse_deadline(timeout)?;
+        let signals = file_object.map(|obj| {
+            let signals = interrupt::StreamSignals::new_with(flag.clone(), extra.clone(), deadline);
+            src.data = sparkles::io::SourceData::reader(
+                crate::io::PyFileReader::new(obj).with_signals(signals.clone()),
+            );
+            signals
+        });
+        let hook = signals.as_ref().map(interrupt::StreamSignals::publish_hook);
+        let _writing = signals.as_ref().map(|_| StreamWrite::begin(&ds));
+        let write_extra = extra.clone();
+        interrupt::controlled_write_stream(
+            py,
+            flag,
+            extra,
+            signals,
+            progress,
+            deadline,
+            move |ctl| {
+                ctl.progress.report(0.0, "loading data");
+                ctl.check()?;
+                let o = sparkles::guard::WriteOptions {
+                    cancel: Some(ctl.cancel.flag()),
+                    cancellation: write_extra,
+                    deadline: ctl.deadline,
+                    before_publish: hook,
+                    ..Default::default()
+                };
+                let r = ds
+                    .store()
+                    .load_with(&[src], sparkles::commit::CommitKind::Load, &o)?;
+                ctl.progress.report(1.0, "loaded data");
+                Ok(if r.committed { r.commit.inserted } else { 0 })
+            },
+        )
     }
 
     /// Load many files in one commit (the parallel bulk path); returns the new quads.
-    #[pyo3(signature = (paths, *, to_graph = None, parse_mode = "auto", auto_buffer_bytes = None))]
+    #[pyo3(signature = (paths, *, to_graph = None, parse_mode = "auto", auto_buffer_bytes = None, cancel = None, progress = None, timeout = None))]
+    #[allow(clippy::too_many_arguments)]
     fn load_files(
         &self,
         py: Python<'_>,
@@ -582,6 +611,9 @@ impl PyDataset {
         to_graph: Option<&Bound<'_, PyAny>>,
         parse_mode: &str,
         auto_buffer_bytes: Option<usize>,
+        cancel: Option<&Bound<'_, PyAny>>,
+        progress: Option<&Bound<'_, PyAny>>,
+        timeout: Option<f64>,
     ) -> PyResult<u64> {
         let mode: sparkles::io::ParseMode = parse_mode.parse().py(py)?;
         let graph = opt(to_graph, iri_from_py)?;
@@ -606,7 +638,22 @@ impl PyDataset {
             })
             .collect::<PyResult<Vec<_>>>()?;
         let ds = self.ds_for_write(py)?;
-        py.detach(|| ds.store().load(&sources)).py(py)
+        let write_extra = interrupt::additional(cancel)?;
+        interrupt::controlled_write(py, cancel, progress, timeout, move |ctl| {
+            ctl.progress.report(0.0, "loading files");
+            ctl.check()?;
+            let o = sparkles::guard::WriteOptions {
+                cancel: Some(ctl.cancel.flag()),
+                cancellation: write_extra,
+                deadline: ctl.deadline,
+                ..Default::default()
+            };
+            let r = ds
+                .store()
+                .load_with(&sources, sparkles::commit::CommitKind::Load, &o)?;
+            ctl.progress.report(1.0, "loaded files");
+            Ok(if r.committed { r.commit.inserted } else { 0 })
+        })
     }
 
     // ----------------------------------------------------------------- SPARQL ----
@@ -1512,9 +1559,11 @@ impl PyDataset {
             lenient,
         )?;
         let flag = interrupt::flag(cancel)?;
+        let extra = interrupt::additional(cancel)?;
+        let deadline = interrupt::parse_deadline(timeout)?;
         // a file object is read by the replacement, which its signals and the token stop
         let signals = file_object.map(|obj| {
-            let signals = interrupt::StreamSignals::new(flag.clone());
+            let signals = interrupt::StreamSignals::new_with(flag.clone(), extra.clone(), deadline);
             src.data = sparkles::io::SourceData::reader(
                 crate::io::PyFileReader::new(obj).with_signals(signals.clone()),
             );
@@ -1522,27 +1571,37 @@ impl PyDataset {
         });
         let hook = signals.as_ref().map(interrupt::StreamSignals::publish_hook);
         let _writing = signals.as_ref().map(|_| StreamWrite::begin(&ds));
-        let r = interrupt::controlled_stream(py, flag, signals, progress, timeout, move |ctl| {
-            ctl.progress.report(0.0, "replacing data");
-            ctl.check()?;
-            let o = sparkles::guard::WriteOptions {
-                cancel: Some(ctl.cancel.flag()),
-                deadline: ctl.deadline,
-                before_publish: hook,
-                ..Default::default()
-            };
-            let r = ds
-                .store()
-                .replace_with(
-                    target,
-                    &[src],
-                    sparkles::commit::CommitKind::Transaction,
-                    &o,
-                )?
-                .0;
-            ctl.progress.report(1.0, "replaced data");
-            Ok(r)
-        })?;
+        let write_extra = extra.clone();
+        let r = interrupt::controlled_write_stream(
+            py,
+            flag,
+            extra,
+            signals,
+            progress,
+            deadline,
+            move |ctl| {
+                ctl.progress.report(0.0, "replacing data");
+                ctl.check()?;
+                let o = sparkles::guard::WriteOptions {
+                    cancel: Some(ctl.cancel.flag()),
+                    cancellation: write_extra,
+                    deadline: ctl.deadline,
+                    before_publish: hook,
+                    ..Default::default()
+                };
+                let r = ds
+                    .store()
+                    .replace_with(
+                        target,
+                        &[src],
+                        sparkles::commit::CommitKind::Transaction,
+                        &o,
+                    )?
+                    .0;
+                ctl.progress.report(1.0, "replaced data");
+                Ok(r)
+            },
+        )?;
         admin::to_py(py, &r)
     }
 

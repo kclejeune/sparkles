@@ -367,3 +367,180 @@ def test_async_admin_handles_and_maintenance(tmp_path: Path) -> None:
         await assert_no_owned_threads()
 
     asyncio.run(run())
+
+
+def test_prepared_query_unicode_keywords_subquery_and_base_prefix_consistency() -> None:
+    ds = Dataset()
+    ex = lambda local: NamedNode(f"http://ex.org/{local}")
+    ds.extend(
+        [
+            Quad(ex("alice"), ex("name"), Literal("Alice")),
+            Quad(ex("bob"), ex("name"), Literal("Bob")),
+            Quad(ex("alice"), ex("knows"), ex("bob")),
+        ]
+    )
+
+    # Multi-byte Unicode variable name must not panic and must project/bind cleanly
+    uni = ds.prepare("SELECT ?é WHERE { ?s <http://ex.org/name> ?é }")
+    assert uni.kind == "select"
+    assert uni.variables == [Variable("é")]
+    assert Variable("é") in uni.parameters
+    assert [r["é"].value for r in uni.select({"s": ex("alice")})] == ["Alice"]
+
+    # Variables named ?where and ?from must not confuse projection extraction
+    kw = ds.prepare(
+        "SELECT ?where ?from WHERE { ?where <http://ex.org/name> ?from }"
+    )
+    assert kw.variables == [Variable("where"), Variable("from")]
+    kw_rows = list(kw.select({"where": ex("bob")}))
+    assert [(r["where"], r["from"].value) for r in kw_rows] == [(ex("bob"), "Bob")]
+
+    # SELECT * with a subquery must expose only outer visible variables, not inner locals
+    sub = ds.prepare(
+        "SELECT * WHERE { { SELECT ?outer WHERE { ?inner <http://ex.org/name> ?outer } } }"
+    )
+    assert sub.variables == [Variable("outer")]
+    assert sorted(r["outer"].value for r in sub.select()) == ["Alice", "Bob"]
+
+    # Prepared base_iri and prefixes apply consistently in eager and cursor modes,
+    # and execution-time overrides are rejected.
+    rel = ds.prepare(
+        "SELECT ?name WHERE { ?s <name> ?name . ?s ex:knows ?other }",
+        base_iri="http://ex.org/",
+        prefixes={"ex": "http://ex.org/"},
+    )
+    assert [r["name"].value for r in rel.select({"s": ex("alice")})] == ["Alice"]
+    with rel.select_cursor({"s": ex("alice")}) as cur:
+        assert [r["name"].value for r in cur] == ["Alice"]
+    with pytest.raises(TypeError):
+        rel.select({"s": ex("alice")}, base_iri="http://other.org/")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        rel.select({"s": ex("alice")}, prefixes={"ex": "http://other.org/"})  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        rel.select_cursor({"s": ex("alice")}, base_iri="http://other.org/")  # type: ignore[call-arg]
+
+    # CONSTRUCT with prepared prefixes + graph_cursor with IRI binding
+    con = ds.prepare(
+        "CONSTRUCT { ?s ex:label ?name } WHERE { ?s ex:name ?name }",
+        prefixes={"ex": "http://ex.org/"},
+    )
+    assert len(list(con.construct({"s": ex("alice")}))) == 1
+    with con.graph_cursor({"s": ex("alice")}) as gcur:
+        assert len(list(gcur)) == 1
+
+
+def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
+    import time
+
+    class CancellingStream:
+        def __init__(self, tok: CancelToken) -> None:
+            self._tok = tok
+            self._calls = 0
+
+        def read(self, _n: int = -1) -> bytes:
+            self._calls += 1
+            if self._calls == 1:
+                return b'<http://ex.org/s0> <http://ex.org/p> "0" .\n'
+            self._tok.cancel()
+            return b'<http://ex.org/s1> <http://ex.org/p> "1" .\n'
+
+    class SlowStream:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def read(self, _n: int = -1) -> bytes:
+            self._calls += 1
+            if self._calls == 1:
+                return b'<http://ex.org/s0> <http://ex.org/p> "0" .\n'
+            time.sleep(0.25)
+            return b""
+
+    async def run() -> None:
+        ex = lambda local: NamedNode(f"http://ex.org/{local}")
+        async with aio.Dataset(tmp_path / "cancel_db") as ds:
+            # 1. Post-dispatch cancel during aio.Dataset.load()
+            tok_load = CancelToken()
+            with pytest.raises(sparkles.CancelledError):
+                await ds.load(
+                    CancellingStream(tok_load),
+                    "ntriples",
+                    cancel=tok_load,
+                )
+            assert await ds.count() == 0
+
+            # 2. Post-dispatch timeout during aio.Dataset.load()
+            with pytest.raises(sparkles.QueryTimeoutError):
+                await ds.load(SlowStream(), "ntriples", timeout=0.05)
+            assert await ds.count() == 0
+
+            # 3. Post-dispatch cancel during aio.Dataset.load_files()
+            files = []
+            for i in range(6):
+                p = tmp_path / f"chunk_{i}.nt"
+                p.write_text(
+                    "".join(
+                        f'<http://ex.org/s{i}_{j}> <http://ex.org/p> "{j}" .\n'
+                        for j in range(50)
+                    ),
+                    encoding="utf-8",
+                )
+                files.append(p)
+            tok_files = CancelToken()
+
+            def cancel_on_progress(_f: float, _m: str) -> None:
+                tok_files.cancel()
+
+            with pytest.raises(sparkles.CancelledError):
+                await ds.load_files(
+                    files, cancel=tok_files, progress=cancel_on_progress
+                )
+            assert await ds.count() == 0
+
+            # 4. Post-dispatch cancel during aio.Transaction.extend()
+            tok_tx = CancelToken()
+
+            def cancelling_quads():
+                for i in range(200):
+                    if i == 10:
+                        tok_tx.cancel()
+                    yield Quad(ex(f"t{i}"), ex("p"), Literal(str(i)))
+
+            with pytest.raises(sparkles.CancelledError):
+                async with ds.transaction() as tx:
+                    await tx.extend(cancelling_quads(), cancel=tok_tx)
+            assert await ds.count() == 0
+
+            # 5. Post-dispatch timeout during aio.Transaction.extend()
+            def slow_quads():
+                for i in range(200):
+                    if i == 1:
+                        time.sleep(0.15)
+                    yield Quad(ex(f"slow{i}"), ex("p"), Literal(str(i)))
+
+            with pytest.raises(sparkles.QueryTimeoutError):
+                async with ds.transaction() as tx:
+                    await tx.extend(slow_quads(), timeout=0.05)
+            assert await ds.count() == 0
+
+            # 6. Post-dispatch cancel during aio.Dataset.extend()
+            tok_ext = CancelToken()
+
+            def cancelling_ds_quads():
+                for i in range(200):
+                    if i == 5:
+                        tok_ext.cancel()
+                    yield Quad(ex(f"d{i}"), ex("p"), Literal(str(i)))
+
+            with pytest.raises(sparkles.CancelledError):
+                await ds.extend(cancelling_ds_quads(), cancel=tok_ext)
+            assert await ds.count() == 0
+
+            # 7. clone_to accepts Iterable[str] graphs cleanly
+            await ds.add(Quad(ex("g1s"), ex("p"), Literal("v"), ex("g1")))
+            cloned = await ds.clone_to(
+                tmp_path / "clone_graph", graphs=["http://ex.org/g1"]
+            )
+            assert cloned["quads"] == 1
+        await assert_no_owned_threads()
+
+    asyncio.run(run())
