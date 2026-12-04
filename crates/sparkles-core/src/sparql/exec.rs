@@ -11733,14 +11733,15 @@ impl Graph<'_> {
         if let Some((lo, hi)) = self.spec.count {
             return self.reach_counted(start, forward, lo, hi);
         }
+        // Every growth of `seen`, `out`, `frontier`, and `next` is admitted (including
+        // reallocation overlap) BEFORE allocation so a wide level can never outgrow the
+        // query or server memory budget. Declare `held` first so all scratch buffers
+        // drop before `held` releases its pool charge.
+        let held = self.ctx.charge(64)?;
         let mut out: Vec<u64> = Vec::new();
         let mut seen = PathVisited::default();
         let mut frontier: Vec<u64> = Vec::new();
         let mut next: Vec<u64> = Vec::new();
-        // Every growth of `seen`, `out`, `frontier`, and `next` is admitted (including
-        // reallocation overlap) BEFORE allocation so a wide level can never outgrow the
-        // query or server memory budget.
-        let held = self.ctx.charge(64)?;
         let mut checked_rows = 0usize;
         admit_path_vec_push(&mut frontier, start, &held, 0)?;
         if self.spec.min == 0 {
@@ -11791,15 +11792,15 @@ impl Graph<'_> {
                 }
                 Ok(())
             })?;
-            if self.spec.max_one && depth >= 1 {
-                break;
-            }
-            std::mem::swap(&mut frontier, &mut next);
             self.ctx.check_output_rows(out.len())?;
             if out.len() >= checked_rows.saturating_mul(2).max(1024) {
                 self.ctx.check_output_bytes(out.len(), 1)?;
                 checked_rows = out.len();
             }
+            if self.spec.max_one && depth >= 1 {
+                break;
+            }
+            std::mem::swap(&mut frontier, &mut next);
         }
         Ok(out)
     }
@@ -20677,6 +20678,130 @@ mod map_batch_tests {
         assert_eq!(reached.len(), 10_001);
         assert!(ample.mem_peak() >= 240_000, "peak was {}", ample.mem_peak());
         assert!(ample.mem_peak() <= ample.mem_limit);
+
+        // Exact geometric growth ceiling pin: 900 unique neighbors (901 nodes total)
+        // trigger `seen`'s 1024 -> 2048 bucket reallocation at node #897, whose overlap
+        // admission strictly exceeds both batched (16 KiB) and unbatched (48 B/node)
+        // post-allocation charging (`64 + 900 * 48 = 43,264 B`). Setting `mem_limit` to
+        // `step_peak - 1` must refuse that exact admission before allocating.
+        let mut step_fwd: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+        step_fwd.insert(hub, (10..910u64).collect());
+        let mut step_probe = Ctx::new(store.snapshot());
+        step_probe.mem_limit = 4 << 20;
+        let g_step_probe = Graph {
+            ctx: &step_probe,
+            spec: &spec,
+            graph: GraphFilter::Default,
+            fwd: Some(&step_fwd),
+            bwd: None,
+            sweeps: &sweeps,
+        };
+        assert_eq!(g_step_probe.reach(hub, true).unwrap().len(), 901);
+        let step_peak = step_probe.mem_peak();
+        let unbatched_post_charge = 64 + 900 * 48;
+        assert!(
+            step_peak > unbatched_post_charge,
+            "geometric capacity overlap peak {step_peak} must exceed post-allocation 48 B/node charge {unbatched_post_charge}"
+        );
+
+        let cap = step_peak - 1;
+        let mut exact_refuse = Ctx::new(store.snapshot());
+        exact_refuse.mem_limit = cap;
+        let g_exact_refuse = Graph {
+            ctx: &exact_refuse,
+            spec: &spec,
+            graph: GraphFilter::Default,
+            fwd: Some(&step_fwd),
+            bwd: None,
+            sweeps: &sweeps,
+        };
+        let err = g_exact_refuse.reach(hub, true).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::Error::BudgetExceeded(b)
+                    if b.kind == crate::BudgetKind::Memory
+                        && b.limit == cap
+                        && b.requested == step_peak
+            ),
+            "expected Memory BudgetExceeded(limit={cap}, requested={step_peak}), got {err:?}"
+        );
+        assert!(
+            exact_refuse.mem_peak() <= cap,
+            "peak {} exceeded cap {cap}",
+            exact_refuse.mem_peak()
+        );
+
+        let mut exact_allow = Ctx::new(store.snapshot());
+        exact_allow.mem_limit = step_peak;
+        let g_exact_allow = Graph {
+            ctx: &exact_allow,
+            spec: &spec,
+            graph: GraphFilter::Default,
+            fwd: Some(&step_fwd),
+            bwd: None,
+            sweeps: &sweeps,
+        };
+        assert_eq!(g_exact_allow.reach(hub, true).unwrap().len(), 901);
+        assert_eq!(exact_allow.mem_peak(), step_peak);
+    }
+
+    #[test]
+    fn max_one_reach_enforces_row_budget_before_early_break() {
+        let store = Store::in_memory(StoreOptions::default());
+        let hub = 1u64;
+        let mut fwd: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+        fwd.insert(hub, (10..710u64).collect());
+        let spec = PathSpec {
+            subj: PathEnd::Const(Id(hub)),
+            obj: PathEnd::Var(0),
+            min: 0,
+            max_one: true,
+            simple: None,
+            preds: None,
+            graph: GraphFilter::Default,
+            graph_var: None,
+            edge_vars: None,
+            count: None,
+            src: None,
+        };
+        let sweeps = std::cell::Cell::new(0);
+
+        // `out` last grows from 512 -> 1024 at row 513 (<= 600), so only the end-of-level
+        // row check catches the 701-row `p?` result before `max_one` breaks out.
+        let mut limited = Ctx::new(store.snapshot());
+        limited.max_rows = 600;
+        let g_limited = Graph {
+            ctx: &limited,
+            spec: &spec,
+            graph: GraphFilter::Default,
+            fwd: Some(&fwd),
+            bwd: None,
+            sweeps: &sweeps,
+        };
+        let err = g_limited.reach(hub, true).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::Error::BudgetExceeded(b)
+                    if b.kind == crate::BudgetKind::Rows
+                        && b.limit == 600
+                        && b.requested == 701
+            ),
+            "expected Rows BudgetExceeded(limit=600, requested=701), got {err:?}"
+        );
+
+        let mut exact = Ctx::new(store.snapshot());
+        exact.max_rows = 701;
+        let g_exact = Graph {
+            ctx: &exact,
+            spec: &spec,
+            graph: GraphFilter::Default,
+            fwd: Some(&fwd),
+            bwd: None,
+            sweeps: &sweeps,
+        };
+        assert_eq!(g_exact.reach(hub, true).unwrap().len(), 701);
     }
 
     #[test]
