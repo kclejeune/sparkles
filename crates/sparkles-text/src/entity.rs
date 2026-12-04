@@ -1868,13 +1868,37 @@ mod index_impl {
         }
     }
 
+    /// Atomic no-clobber copy fallback for Windows filesystems without hard links (e.g. exFAT).
+    ///
+    /// Opens `dst` with `create_new(true)` and `FILE_SHARE_DELETE` (`0x4`) so if copying or
+    /// syncing fails, `remove_file(dst)` marks this exact open handle delete-on-close before
+    /// closing it (never close-then-delete by path).
+    #[cfg(windows)]
+    pub(super) fn copy_file_create_new_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        let mut reader = std::fs::File::open(src)?;
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(dst)?;
+        if let Err(copy_err) =
+            std::io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all())
+        {
+            let _ = std::fs::remove_file(dst);
+            drop(writer);
+            return Err(copy_err);
+        }
+        Ok(())
+    }
+
     /// Publishes a single staged file `src` into locked destination `dst` on Windows
     /// without clobbering any existing file.
     ///
     /// Prefers `hard_link` on NTFS. When hard links are unsupported (e.g. exFAT / FAT32,
     /// returning `Unsupported`, `ERROR_INVALID_FUNCTION` (1), or `ERROR_NOT_SUPPORTED` (50)),
-    /// falls back directly to atomic no-clobber `OpenOptions::create_new` + `std::io::copy`
-    /// + `sync_all`.
+    /// falls back directly to [`copy_file_create_new_windows`].
     #[cfg(windows)]
     fn publish_staged_file_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
         match std::fs::hard_link(src, dst) {
@@ -1883,16 +1907,7 @@ mod index_impl {
                 if e.kind() == std::io::ErrorKind::Unsupported
                     || matches!(e.raw_os_error(), Some(1 | 50)) =>
             {
-                let mut reader = std::fs::File::open(src)?;
-                let mut writer = OpenOptions::new().write(true).create_new(true).open(dst)?;
-                if let Err(copy_err) =
-                    std::io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all())
-                {
-                    drop(writer);
-                    let _ = std::fs::remove_file(dst);
-                    return Err(copy_err);
-                }
-                Ok(())
+                copy_file_create_new_windows(src, dst)
             }
             Err(e) => Err(e),
         }
@@ -4562,31 +4577,34 @@ mod tests {
         // 4. Pause rollback right after `remove_file(.entity.init.lock)` while the handle
         //    is still open: a competing creator cannot claim the destination until cleanup
         //    closes the handle, after which replacement creation succeeds cleanly.
+        let timeout = std::time::Duration::from_secs(5);
         let interleave = base.join("interleave");
         std::fs::create_dir(&interleave).unwrap();
-        let paused_after_mark = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let resume_close = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         let dir_a = interleave.clone();
         let cfg_a = cfg.clone();
-        let paused_a = std::sync::Arc::clone(&paused_after_mark);
-        let resume_a = std::sync::Arc::clone(&resume_close);
         let handle_a = std::thread::spawn(move || {
             index_impl::TEST_FAIL_AFTER_PUBLISH.with(|f| f.set(true));
             index_impl::TEST_ON_ROLLBACK_LOCK_REMOVE.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
-                    paused_a.wait();
-                    resume_a.wait();
+                    let _ = paused_tx.send(());
+                    resume_rx
+                        .recv_timeout(timeout)
+                        .expect("timed out waiting to resume rollback close");
                 }));
             });
             EntityIndex::create_with_budget(&dir_a, cfg_a, budget)
         });
 
-        paused_after_mark.wait();
+        paused_rx
+            .recv_timeout(timeout)
+            .expect("rollback pause hook did not fire");
         assert!(
             EntityIndex::create_with_budget(&interleave, cfg.clone(), budget).is_err(),
             "competing creator must not claim destination while rollback handle is delete-pending"
         );
-        resume_close.wait();
+        resume_tx.send(()).unwrap();
         assert!(handle_a.join().unwrap().is_err());
 
         {
@@ -4621,17 +4639,17 @@ mod tests {
         .unwrap();
         std::fs::write(rec_interleave.join(".entity.init.lock"), b"old-abandoned-a").unwrap();
 
-        let rec_paused = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let rec_resume = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (rec_paused_tx, rec_paused_rx) = std::sync::mpsc::channel();
+        let (rec_resume_tx, rec_resume_rx) = std::sync::mpsc::channel();
         let dir_rec = rec_interleave.clone();
         let cfg_rec = cfg.clone();
-        let rec_paused_a = std::sync::Arc::clone(&rec_paused);
-        let rec_resume_a = std::sync::Arc::clone(&rec_resume);
         let handle_rec = std::thread::spawn(move || {
             index_impl::TEST_ON_ROLLBACK_LOCK_REMOVE.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
-                    rec_paused_a.wait();
-                    rec_resume_a.wait();
+                    let _ = rec_paused_tx.send(());
+                    rec_resume_rx
+                        .recv_timeout(timeout)
+                        .expect("timed out waiting to resume recovery close");
                 }));
             });
             // Stop after recovery during staging so we can test a replacement creator's
@@ -4640,12 +4658,14 @@ mod tests {
             EntityIndex::create_with_budget(&dir_rec, cfg_rec, budget)
         });
 
-        rec_paused.wait();
+        rec_paused_rx
+            .recv_timeout(timeout)
+            .expect("recovery pause hook did not fire");
         assert!(
             EntityIndex::create_with_budget(&rec_interleave, cfg.clone(), budget).is_err(),
             "competing creator must not claim destination while recovery handle is delete-pending"
         );
-        rec_resume.wait();
+        rec_resume_tx.send(()).unwrap();
         assert!(handle_rec.join().unwrap().is_err());
         assert!(std::fs::read_dir(&rec_interleave).unwrap().next().is_none());
 
@@ -4681,6 +4701,24 @@ mod tests {
                 .unwrap(),
             1
         );
+
+        // 6. `copy_file_create_new_windows` copies cleanly into a new path and returns
+        //    `AlreadyExists` without overwriting an existing destination file.
+        let copy_dir = base.join("copy-fallback");
+        std::fs::create_dir(&copy_dir).unwrap();
+        let src_file = copy_dir.join("src.bin");
+        let fresh_dst = copy_dir.join("fresh.bin");
+        let existing_dst = copy_dir.join("existing.bin");
+        std::fs::write(&src_file, b"new-staged-bytes").unwrap();
+        std::fs::write(&existing_dst, b"do-not-overwrite").unwrap();
+
+        index_impl::copy_file_create_new_windows(&src_file, &fresh_dst).unwrap();
+        assert_eq!(std::fs::read(&fresh_dst).unwrap(), b"new-staged-bytes");
+
+        let err = index_impl::copy_file_create_new_windows(&src_file, &existing_dst).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&existing_dst).unwrap(), b"do-not-overwrite");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
