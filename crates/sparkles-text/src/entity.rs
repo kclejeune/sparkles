@@ -1501,6 +1501,9 @@ mod index_impl {
         #[cfg(windows)]
         #[allow(clippy::type_complexity)]
         pub(super) static TEST_ON_ROLLBACK_LOCK_REMOVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        #[cfg(windows)]
+        #[allow(clippy::type_complexity)]
+        pub(super) static TEST_ON_ROLLBACK_LOCK_POST_UNLINK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     }
 
     struct CreateTarget {
@@ -1655,6 +1658,10 @@ mod index_impl {
             hook();
         }
         let _ = std::fs::remove_file(&lock_path);
+        #[cfg(all(test, windows))]
+        if let Some(hook) = TEST_ON_ROLLBACK_LOCK_POST_UNLINK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
         drop(lock_file);
         Ok(true)
     }
@@ -1860,6 +1867,12 @@ mod index_impl {
                 // so on both Unix and Windows (`FILE_SHARE_DELETE`) deletion targets this
                 // exact open file object and cannot delete a replacement marker.
                 let _ = std::fs::remove_file(&lock_path);
+                #[cfg(all(test, windows))]
+                if let Some(hook) =
+                    TEST_ON_ROLLBACK_LOCK_POST_UNLINK.with(|h| h.borrow_mut().take())
+                {
+                    hook();
+                }
             }
             drop(self.init_lock_file.take());
             if self.remove_dir_on_rollback {
@@ -4627,7 +4640,10 @@ mod tests {
             "competing creator must not claim destination while rollback holds live lock"
         );
         resume_tx.send(()).unwrap();
-        let err_a = handle_a.join().unwrap().unwrap_err();
+        let err_a = match handle_a.join().unwrap() {
+            Err(e) => e,
+            Ok(_) => panic!("expected injected post-publish error"),
+        };
         assert!(
             matches!(err_a, EntityError::Io(ref e) if e.to_string().contains("injected post-publish create failure")),
             "expected injected post-publish error, got {err_a:?}"
@@ -4667,6 +4683,8 @@ mod tests {
 
         let (rec_paused_tx, rec_paused_rx) = std::sync::mpsc::channel();
         let (rec_resume_tx, rec_resume_rx) = std::sync::mpsc::channel();
+        let (post_unlink_tx, post_unlink_rx) = std::sync::mpsc::channel();
+        let (post_resume_tx, post_resume_rx) = std::sync::mpsc::channel();
         let dir_rec = rec_interleave.clone();
         let cfg_rec = cfg.clone();
         let handle_rec = std::thread::spawn(move || {
@@ -4675,62 +4693,106 @@ mod tests {
                     let _ = rec_paused_tx.send(());
                     rec_resume_rx
                         .recv_timeout(timeout)
+                        .expect("timed out waiting to resume recovery unlink");
+                }));
+            });
+            index_impl::TEST_ON_ROLLBACK_LOCK_POST_UNLINK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let _ = post_unlink_tx.send(());
+                    post_resume_rx
+                        .recv_timeout(timeout)
                         .expect("timed out waiting to resume recovery close");
                 }));
             });
             // Stop after recovery during staging so we can test a replacement creator's
-            // abandoned marker immediately afterwards.
+            // survival across handle close and abandoned marker recovery.
             index_impl::TEST_FAIL_STAGE_META.with(|f| f.set(true));
             EntityIndex::create_with_budget(&dir_rec, cfg_rec, budget)
         });
 
         rec_paused_rx
             .recv_timeout(timeout)
-            .expect("recovery pause hook did not fire");
+            .expect("recovery pre-unlink pause hook did not fire");
         assert!(
             EntityIndex::create_with_budget(&rec_interleave, cfg.clone(), budget).is_err(),
             "competing creator must not claim destination while recovery holds live lock"
         );
         rec_resume_tx.send(()).unwrap();
-        let err_rec = handle_rec.join().unwrap().unwrap_err();
+
+        // Post-unlink / pre-close window: under Windows POSIX-delete semantics a
+        // replacement creator may already reuse the name and must survive `drop(lock_file)`;
+        // under classic delete-pending semantics creation fails until `drop(lock_file)`.
+        post_unlink_rx
+            .recv_timeout(timeout)
+            .expect("recovery post-unlink pause hook did not fire");
+        let early_repl = EntityIndex::create_with_budget(&rec_interleave, cfg.clone(), budget);
+        post_resume_tx.send(()).unwrap();
+
+        let err_rec = match handle_rec.join().unwrap() {
+            Err(e) => e,
+            Ok(_) => panic!("expected injected pre-publish metadata error"),
+        };
         assert!(
             matches!(err_rec, EntityError::Io(ref e) if e.to_string().contains("injected pre-publish metadata write failure")),
             "expected injected pre-publish metadata error, got {err_rec:?}"
         );
-        assert!(std::fs::read_dir(&rec_interleave).unwrap().next().is_none());
 
-        // Replacement creator abandons a fresh nonempty marker; subsequent create recovers it
-        let repl_lock_path = rec_interleave.join(".entity.init.lock");
-        let mut repl_lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .share_mode(FILE_SHARE_DELETE)
-            .open(&repl_lock_path)
-            .unwrap();
-        repl_lock.try_lock().unwrap();
-        repl_lock.write_all(b"replacement-abandoned-b").unwrap();
-        std::fs::write(rec_interleave.join("meta.json"), b"repl-meta").unwrap();
-        std::fs::write(rec_interleave.join(".entity.meta.staged"), b"repl-staged").unwrap();
-        drop(repl_lock);
-        assert!(repl_lock_path.exists());
+        match early_repl {
+            Ok(mut idx) => {
+                // Replacement created during post-unlink window must survive old handle close
+                assert!(!rec_interleave.join(".entity.init.lock").exists());
+                idx.upsert_entity(
+                    EntityDocument::new(EntityId::new("ex:win-rec-posix"))
+                        .with_field("title", "ok"),
+                )
+                .unwrap();
+                idx.commit().unwrap();
+                assert_eq!(
+                    EntityIndex::open_read_only(&rec_interleave)
+                        .unwrap()
+                        .num_entities()
+                        .unwrap(),
+                    1
+                );
+            }
+            Err(_) => {
+                assert!(std::fs::read_dir(&rec_interleave).unwrap().next().is_none());
+                // Replacement creator abandons a fresh nonempty marker; subsequent create recovers it
+                let repl_lock_path = rec_interleave.join(".entity.init.lock");
+                let mut repl_lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(FILE_SHARE_DELETE)
+                    .open(&repl_lock_path)
+                    .unwrap();
+                repl_lock.try_lock().unwrap();
+                repl_lock.write_all(b"replacement-abandoned-b").unwrap();
+                std::fs::write(rec_interleave.join("meta.json"), b"repl-meta").unwrap();
+                std::fs::write(rec_interleave.join(".entity.meta.staged"), b"repl-staged").unwrap();
+                drop(repl_lock);
+                assert!(repl_lock_path.exists());
 
-        {
-            let mut idx = EntityIndex::create_with_budget(&rec_interleave, cfg, budget).unwrap();
-            assert!(!repl_lock_path.exists());
-            idx.upsert_entity(
-                EntityDocument::new(EntityId::new("ex:win-rec-repl")).with_field("title", "ok"),
-            )
-            .unwrap();
-            idx.commit().unwrap();
+                {
+                    let mut idx =
+                        EntityIndex::create_with_budget(&rec_interleave, cfg, budget).unwrap();
+                    assert!(!repl_lock_path.exists());
+                    idx.upsert_entity(
+                        EntityDocument::new(EntityId::new("ex:win-rec-repl"))
+                            .with_field("title", "ok"),
+                    )
+                    .unwrap();
+                    idx.commit().unwrap();
+                }
+                assert_eq!(
+                    EntityIndex::open_read_only(&rec_interleave)
+                        .unwrap()
+                        .num_entities()
+                        .unwrap(),
+                    1
+                );
+            }
         }
-        assert_eq!(
-            EntityIndex::open_read_only(&rec_interleave)
-                .unwrap()
-                .num_entities()
-                .unwrap(),
-            1
-        );
 
         // 6. `move_file_no_clobber_windows` (`MoveFileExW` with `dwFlags = 0`) moves cleanly
         //    into a fresh path and returns `AlreadyExists` preserving sentinel bytes on collision.
