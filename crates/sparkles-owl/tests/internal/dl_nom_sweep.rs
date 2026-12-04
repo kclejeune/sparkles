@@ -246,7 +246,9 @@ fn sweep() {
     let mut lines =
         vec!["case\tdeclined\tover\twhole\tcomplete\textra\tmissing\tconsistency".to_string()];
     for d in dirs {
-        let mut cases: Vec<PathBuf> = std::fs::read_dir(root().join(d))
+        let corpus_dir = root().join(d);
+        let packed = super::oracle_store::is_packed_corpus(&corpus_dir);
+        let mut cases: Vec<PathBuf> = std::fs::read_dir(&corpus_dir)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
@@ -254,7 +256,7 @@ fn sweep() {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.ends_with(".ofn") && n.matches('.').count() == 1)
             })
-            .filter(|p| super::oracle_store::has_oracle(p, "hermit").unwrap())
+            .filter(|p| packed || super::oracle_store::has_oracle(p, "hermit").unwrap())
             .collect();
         cases.sort();
         for case in cases {

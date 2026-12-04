@@ -13,8 +13,13 @@ import {
 const JS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 function verifyInternEmptyParameters() {
-  const docAndField = [
-    '/** Mentions EmptyParameters in JSDoc. */',
+  const docCommentAndSimilarId = [
+    '/**',
+    ' * Mentions EmptyParameters in JSDoc, including an unindented declaration example:',
+    'type EmptyParameters = unknown;',
+    ' */',
+    '// type EmptyParameters = unknown;',
+    'export type EmptyParameters$ = Record<string, never>;',
     'export interface paths {',
     '    "/$/ping": {',
     '        parameters: {',
@@ -28,14 +33,16 @@ function verifyInternEmptyParameters() {
     '}',
     '',
   ].join('\n');
-  const interned = internEmptyParameters(docAndField);
+  const interned = internEmptyParameters(docCommentAndSimilarId);
   assert.match(interned, /^type EmptyParameters = \{/m);
   assert.match(interned, /parameters: EmptyParameters;/);
   assert.match(interned, /EmptyParameters\?: string;/);
+  assert.match(interned, /export type EmptyParameters\$ = Record<string, never>;/);
 
   for (const conflict of [
     'export type EmptyParameters = Record<string, never>;\nexport interface paths {}',
     'interface EmptyParameters {}\nexport interface paths {}',
+    'declare const EmptyParameters: number;\nexport interface paths {}',
   ]) {
     assert.throws(() => internEmptyParameters(conflict), /already declare a top-level/);
   }
@@ -45,7 +52,8 @@ verifyInternEmptyParameters();
 
 const temp = await mkdtemp(join(tmpdir(), 'sparkles-openapi-'));
 try {
-  const target = join(temp, 'openapi.d.ts');
+  // Exercise recursive parent directory creation beside atomic staging/rename.
+  const target = join(temp, 'nested', 'out', 'openapi.d.ts');
   const generated = await generateOpenApiTypes(target);
   if (generated !== (await readFile(OPENAPI_TYPES_PATH, 'utf8')))
     throw new Error('Generated client types are stale: pnpm client:gen');

@@ -1,7 +1,8 @@
-import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import ts from 'typescript';
 
 const JS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SPEC_PATH = resolve(JS_DIR, '../docs/openapi.json');
@@ -20,17 +21,66 @@ const EMPTY_PARAMETERS_ALIAS_DECL = [
 const EMPTY_PARAMETERS_BLOCK =
   /^([ \t]*)parameters: \{\n\1    query\?: never;\n\1    header\?: never;\n\1    path\?: never;\n\1    cookie\?: never;\n\1\};$/gm;
 
-// Only reject conflicting top-level declarations, never JSDoc text or indented schema fields.
-const TOP_LEVEL_COLLISION = new RegExp(
-  `^(?:export\\s+)?(?:declare\\s+)?(?:type|interface|class|enum|namespace|const|let|var|function)\\s+${EMPTY_PARAMETERS_ALIAS_NAME}\\b`,
-  'm',
-);
-
 const PATHS_ANCHOR = 'export interface paths {';
+
+function hasTopLevelDeclaration(source, name) {
+  const sourceFile = ts.createSourceFile(
+    'openapi.d.ts',
+    source,
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.TS,
+  );
+  for (const stmt of sourceFile.statements) {
+    if (
+      (ts.isTypeAliasDeclaration(stmt) ||
+        ts.isInterfaceDeclaration(stmt) ||
+        ts.isClassDeclaration(stmt) ||
+        ts.isEnumDeclaration(stmt) ||
+        ts.isModuleDeclaration(stmt) ||
+        ts.isFunctionDeclaration(stmt)) &&
+      stmt.name?.text === name
+    ) {
+      return true;
+    }
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === name) {
+          return true;
+        }
+      }
+    }
+    if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+      if (stmt.importClause.name?.text === name) {
+        return true;
+      }
+      const bindings = stmt.importClause.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings) && bindings.name.text === name) {
+        return true;
+      }
+      if (
+        bindings &&
+        ts.isNamedImports(bindings) &&
+        bindings.elements.some((el) => el.name.text === name)
+      ) {
+        return true;
+      }
+    }
+    if (
+      ts.isExportDeclaration(stmt) &&
+      stmt.exportClause &&
+      ts.isNamedExports(stmt.exportClause) &&
+      stmt.exportClause.elements.some((el) => el.name.text === name)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function internEmptyParameters(source) {
   const normalized = source.replaceAll('\r\n', '\n');
-  if (TOP_LEVEL_COLLISION.test(normalized)) {
+  if (hasTopLevelDeclaration(normalized, EMPTY_PARAMETERS_ALIAS_NAME)) {
     throw new Error(
       `Generated OpenAPI types already declare a top-level ${EMPTY_PARAMETERS_ALIAS_NAME}`,
     );
@@ -60,6 +110,7 @@ export function internEmptyParameters(source) {
 
 export async function generateOpenApiTypes(outputPath = OPENAPI_TYPES_PATH) {
   const outDir = dirname(outputPath);
+  await mkdir(outDir, { recursive: true });
   const stagingDir = await mkdtemp(join(outDir, '.openapi-gen-'));
   try {
     const rawPath = join(stagingDir, 'raw.d.ts');

@@ -294,6 +294,11 @@ fn manifest_parser_rejects_missing_or_unknown_version_and_crlf() {
             format!("{MANIFEST_HEADER}\r\n{digest}  case-000.hermit.ofn\r\n").into_bytes(),
             "CR byte found",
         ),
+        (
+            "missing-trailing-lf",
+            format!("{MANIFEST_HEADER}\n{digest}  case-000.hermit.ofn").into_bytes(),
+            "must end with a single LF newline",
+        ),
     ];
 
     for (label, content, expected_msg) in cases {
@@ -318,6 +323,12 @@ fn manifest_parser_rejects_unsafe_basenames_and_suffixes_before_writing() {
         "nested/case.hermit.ofn",
         "nested\\case.hermit.ofn",
         "C:case.hermit.ofn",
+        "case\t000.hermit.ofn",
+        "case\u{000b}000.hermit.ofn",
+        "case\u{000c}000.hermit.ofn",
+        "case\u{0085}000.hermit.ofn",
+        "case\u{2028}000.hermit.ofn",
+        "case\u{2029}000.hermit.ofn",
         ".hermit.ofn",
         "case.ofn",
         "case.txt",

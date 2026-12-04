@@ -45,7 +45,8 @@ pub fn is_packed_corpus(corpus_dir: &Path) -> bool {
 }
 
 /// Validates that `name` is a safe oracle basename (`<stem>.hermit.ofn` or
-/// `<stem>.konclude.ofn`) with no path separators, drive prefixes, or traversal components.
+/// `<stem>.konclude.ofn`) with no path separators, drive prefixes, control/line-break
+/// characters, or traversal components.
 pub fn validate_oracle_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("empty oracle filename".to_owned());
@@ -54,6 +55,14 @@ pub fn validate_oracle_name(name: &str) -> Result<(), String> {
         return Err(format!(
             "invalid path characters in oracle filename `{name}`"
         ));
+    }
+    for ch in name.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            return Err(format!(
+                "control or line-break character `{}` in oracle filename `{name}`",
+                ch.escape_unicode()
+            ));
+        }
     }
     let path = Path::new(name);
     if path.is_absolute() {
@@ -80,7 +89,7 @@ pub fn validate_oracle_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parses and validates a versioned `oracles.sha256` manifest file.
+/// Parses and validates a versioned, strictly LF-delimited `oracles.sha256` manifest file.
 pub fn parse_manifest(manifest_path: &Path) -> io::Result<BTreeMap<String, String>> {
     let raw = std::fs::read(manifest_path)?;
     if raw.contains(&b'\r') {
@@ -99,8 +108,7 @@ pub fn parse_manifest(manifest_path: &Path) -> io::Result<BTreeMap<String, Strin
         )
     })?;
 
-    let mut lines = text.lines();
-    let Some(first) = lines.next() else {
+    if text.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -108,7 +116,20 @@ pub fn parse_manifest(manifest_path: &Path) -> io::Result<BTreeMap<String, Strin
                 manifest_path.display()
             ),
         ));
+    }
+    let Some(body) = text.strip_suffix('\n') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: manifest must end with a single LF newline",
+                manifest_path.display()
+            ),
+        ));
     };
+
+    // Split strictly on LF to match `oracles.py`'s line-boundary grammar.
+    let mut lines = body.split('\n');
+    let first = lines.next().unwrap_or_default();
     if first != MANIFEST_HEADER {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
