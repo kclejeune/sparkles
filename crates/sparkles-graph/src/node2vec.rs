@@ -561,23 +561,67 @@ fn flip_prob(rng: &mut Rng, p: f64) -> bool {
     (rng.next_u64() as u128) < thresh
 }
 
+/// Return `true` with probability `item_w / (old_sum + item_w)` without losing precision
+/// when one summand dominates the other (`1.0 - eps` rounding to `1.0`).
+#[inline]
+fn reservoir_replace(rng: &mut Rng, old_sum: f64, item_w: f64) -> bool {
+    if old_sum <= 0.0 {
+        return true;
+    }
+    let new_sum = old_sum + item_w;
+    if item_w <= old_sum {
+        flip_prob(rng, item_w / new_sum)
+    } else {
+        !flip_prob(rng, old_sum / new_sum)
+    }
+}
+
+/// Test whether a stratified column residue `frac` (stepped by `k` from `frac_min(j) in 0..k`)
+/// accepts under a 64-bit threshold `thresh in 0..=2^64`.
+///
+/// Equivalent to `(frac - frac % k) < thresh`, giving `ceil(thresh / k)` accepting 64-bit
+/// states in every column `j in 0..k`:
+/// - `thresh == 0` never accepts (even when `frac == 0`).
+/// - `thresh == 2^64` always accepts.
+/// - Every `thresh >= 1` has at least one accepting state in every column `j` for any `k`,
+///   with absolute probability error strictly below `2^-64`.
+#[inline]
+fn residue_accepts(frac: u64, k: usize, thresh: u128) -> bool {
+    if thresh == 0 {
+        return false;
+    }
+    let f = frac as u128;
+    if f < thresh {
+        return true;
+    }
+    let ku = k as u128;
+    if f >= thresh + ku {
+        return false;
+    }
+    ((frac - (frac % (k as u64))) as u128) < thresh
+}
+
+/// Test whether a stratified sub-interval residue `r in [0, width)` accepts under a 64-bit
+/// threshold `thresh in 0..=2^64`, i.e. `r / width < thresh / 2^64` without overflow.
+#[inline]
+fn subinterval_accepts(r: u128, width: u128, thresh: u128) -> bool {
+    if thresh == 0 {
+        return false;
+    }
+    if thresh == (1u128 << 64) {
+        return true;
+    }
+    (r << 64) < width * thresh
+}
+
 /// Sample one index from a non-empty Vose alias slice using a single 64-bit SplitMix64 draw.
 ///
 /// Computes `prod = (rng.next_u64() as u128) * (len as u128)`, selecting column
-/// `j = (prod >> 64) as usize` and accepting `j` when the 64-bit fractional residue
-/// `frac = prod as u64` is below `prob_threshold_u128(prob[j])` (else `alias[j]`).
-///
-/// Within every column `j in 0..len`, `frac` visits residues spaced by `len` starting at
-/// `frac_min(j) in 0..len`, so the number of accepting 64-bit states for column `j` is within
-/// `±1` of `(prob[j] / len) * 2^64`:
-/// - Any column with `floor(prob[j] * 2^64) >= len` (i.e., `prob[j] >= len * 2^-64`, which
-///   holds for every rare item whose Vose-scaled probability reflects `w_j / total >= 2^-64`)
-///   is guaranteed reachable across [`Rng`] for every degree `len` and column `j`.
-/// - For power-of-two degrees (`len` dividing `2^64`, including `len = 2`), `frac_min(j) == 0`
-///   for every column, so even threshold `1` (`prob[j] >= 2^-64`) is reachable for every column.
-/// - For non-power-of-two degrees, thresholds below `len` represent item probabilities strictly
-///   below `2^-64` (finer than one state of the 64-bit generator) and may have zero accepting
-///   states in columns whose `frac_min(j) >= thresh`.
+/// `j = (prod >> 64) as usize` and testing its column-aligned residue
+/// `u_shifted = frac - (frac % len)` against `prob_threshold_u128(prob[j])` via
+/// [`residue_accepts`]. Every column `j in 0..len` with `prob[j] >= 2^-64` (`thresh >= 1`)
+/// has `ceil(thresh / len) >= 1` accepting 64-bit states across [`Rng`], while values below
+/// `2^-64` map to `0` and never accept.
 #[inline]
 fn sample_alias_column(prob: &[f64], alias: &[u32], rng: &mut Rng) -> usize {
     let len = prob.len();
@@ -587,11 +631,42 @@ fn sample_alias_column(prob: &[f64], alias: &[u32], rng: &mut Rng) -> usize {
     }
     let prod = (rng.next_u64() as u128) * (len as u128);
     let j = (prod >> 64) as usize;
-    let frac = (prod as u64) as u128;
-    if frac < prob_threshold_u128(prob[j]) {
+    let frac = prod as u64;
+    if residue_accepts(frac, len, prob_threshold_u128(prob[j])) {
         j
     } else {
         alias[j] as usize
+    }
+}
+
+/// Draw one weighted edge proposal `(j, r, width)` from a single 64-bit SplitMix64 value,
+/// where `r in [0, width)` is the column-aligned residue (stepped by `k`) conditioned on
+/// the chosen alias branch so second-order bias acceptance stays decorrelated from the
+/// column selection and reachable for every non-zero threshold `>= 1`.
+#[inline]
+fn sample_weighted_proposal(
+    ea: &EdgeAlias<'_>,
+    start: usize,
+    k: usize,
+    rng: &mut Rng,
+) -> (usize, u128, u128) {
+    let prod = (rng.next_u64() as u128) * (k as u128);
+    let j_col = (prod >> 64) as usize;
+    let frac = prod as u64;
+    let u_shifted = (frac - (frac % (k as u64))) as u128;
+    let idx = start + j_col;
+    let alias_t = prob_threshold_u128(ea.prob[idx]);
+    if u_shifted < alias_t {
+        (j_col, u_shifted, alias_t)
+    } else {
+        let ku = k as u128;
+        let first_alias = alias_t.next_multiple_of(ku);
+        debug_assert!(u_shifted >= first_alias && first_alias < (1u128 << 64));
+        (
+            ea.alias[idx] as usize,
+            u_shifted - first_alias,
+            (1u128 << 64) - first_alias,
+        )
     }
 }
 
@@ -897,37 +972,75 @@ fn step(
         return Ok(Some(row[j]));
     }
     let max_trials = k.min(64);
-    for _ in 0..max_trials {
-        work.tick("neighbor")?;
-        let j = match edge_alias {
-            Some(ea) => ea.sample_nonempty(range.start, k, rng),
-            None => rng.below(k),
-        };
-        let x = row[j];
-        let u = rng.next_u64() as u128;
-        if x == t {
-            if u < bias.thresh_return {
-                return Ok(Some(x));
+    match edge_alias {
+        None => {
+            for _ in 0..max_trials {
+                work.tick("neighbor")?;
+                let prod = (rng.next_u64() as u128) * (k as u128);
+                let j = (prod >> 64) as usize;
+                let frac = prod as u64;
+                let x = row[j];
+                if x == t {
+                    if residue_accepts(frac, k, bias.thresh_return) {
+                        return Ok(Some(x));
+                    }
+                } else if residue_accepts(frac, k, bias.min_non_return_thresh) {
+                    return Ok(Some(x));
+                } else if residue_accepts(frac, k, bias.max_non_return_thresh) {
+                    let alpha = if g.out.has(t, x) {
+                        bias.thresh_common
+                    } else {
+                        bias.thresh_out
+                    };
+                    if residue_accepts(frac, k, alpha) {
+                        return Ok(Some(x));
+                    }
+                }
             }
-        } else if u < bias.min_non_return_thresh {
-            return Ok(Some(x));
-        } else if u < bias.max_non_return_thresh {
-            let alpha = if g.out.has(t, x) {
-                bias.thresh_common
-            } else {
-                bias.thresh_out
-            };
-            if u < alpha {
-                return Ok(Some(x));
+        }
+        Some(ea) => {
+            for _ in 0..max_trials {
+                work.tick("neighbor")?;
+                let (j, r, width) = sample_weighted_proposal(ea, range.start, k, rng);
+                let x = row[j];
+                if x == t {
+                    if subinterval_accepts(r, width, bias.thresh_return) {
+                        return Ok(Some(x));
+                    }
+                } else if subinterval_accepts(r, width, bias.min_non_return_thresh) {
+                    return Ok(Some(x));
+                } else if subinterval_accepts(r, width, bias.max_non_return_thresh) {
+                    let alpha = if g.out.has(t, x) {
+                        bias.thresh_common
+                    } else {
+                        bias.thresh_out
+                    };
+                    if subinterval_accepts(r, width, alpha) {
+                        return Ok(Some(x));
+                    }
+                }
             }
         }
     }
-    // Single-pass class-stratified reservoir fallback when rejection rate is extreme or
-    // global normalization would lose precision to subnormals.
-    // Within each bias class `c in {0: return, 1: common, 2: outward}`, sample a candidate
-    // proportional to normalized base edge weights (`w / max_w`), then pick among active
-    // classes (`class_sum[c] > 0`) in log-space `ln(class_sum[c]) - ln(divisor[c])` so
-    // absent classes never distort the relative weights of present classes.
+    step_fallback(g, bias, t, cur, row, rng, work)
+}
+
+/// Single-pass class-stratified reservoir fallback when bounded rejection trials are exhausted.
+///
+/// Within each bias class `c in {0: return, 1: common, 2: outward}`, samples a candidate
+/// proportional to normalized base edge weights (`w / max_w`) using [`reservoir_replace`],
+/// then selects among active classes (`class_sum[c] > 0`) in descending weight order so
+/// absent classes never distort active ratios and dominant classes never round away rare
+/// active classes above the 64-bit floor.
+fn step_fallback(
+    g: super::graph::GraphView<'_>,
+    bias: &Bias,
+    t: u32,
+    cur: u32,
+    row: &[u32],
+    rng: &mut Rng,
+    work: &mut Work<'_>,
+) -> Result<Option<u32>> {
     let w = g.out.wrow(cur);
     let max_w = match w {
         Some(ws) => {
@@ -958,10 +1071,11 @@ fn step(
         } else {
             2
         };
-        class_sum[class] += base;
-        if class_chosen[class].is_none() || flip_prob(rng, base / class_sum[class]) {
+        let prev_sum = class_sum[class];
+        if class_chosen[class].is_none() || reservoir_replace(rng, prev_sum, base) {
             class_chosen[class] = Some(x);
         }
+        class_sum[class] = prev_sum + base;
     }
     let divisors = [bias.return_factor, 1.0, bias.in_out_factor];
     let mut log_w = [f64::NEG_INFINITY; 3];
@@ -978,16 +1092,37 @@ fn step(
     if !max_log.is_finite() {
         return Ok(None);
     }
+    // Sort active classes in descending `log_w` so the dominant class (`rw = 1.0`) is first.
+    let mut order = [0usize, 1, 2];
+    if log_w[order[0]] < log_w[order[1]] {
+        order.swap(0, 1);
+    }
+    if log_w[order[1]] < log_w[order[2]] {
+        order.swap(1, 2);
+    }
+    if log_w[order[0]] < log_w[order[1]] {
+        order.swap(0, 1);
+    }
+    let c_max = order[0];
     let mut rel_total = 0.0f64;
     let mut selected = None;
-    for c in 0..3 {
+    for c in order {
         if class_sum[c] > 0.0 {
-            let rw = (log_w[c] - max_log).exp();
+            let rw = if c == c_max {
+                1.0
+            } else {
+                let ratio = (class_sum[c] / class_sum[c_max]) * (divisors[c_max] / divisors[c]);
+                if ratio.is_finite() && ratio > 0.0 {
+                    ratio
+                } else {
+                    (log_w[c] - max_log).exp()
+                }
+            };
             if rw > 0.0 {
-                rel_total += rw;
-                if selected.is_none() || flip_prob(rng, rw / rel_total) {
+                if selected.is_none() || reservoir_replace(rng, rel_total, rw) {
                     selected = class_chosen[c];
                 }
+                rel_total += rw;
             }
         }
     }
@@ -3074,11 +3209,26 @@ mod tests {
         );
 
         // Positive bias factors below the 64-bit proposal coin precision (`< 2^-64`) must
-        // never spuriously accept on a raw `0` proposal coin draw: force draw #2 (the first
-        // proposal acceptance coin) to return `0` on `0 -> 1, 0 -> 2, 1 -> 2, 1 -> 3` with
-        // `p = f64::from_bits(1), q = 0.75` (absent return class) and verify both bounded
-        // trials reject and `step()` enters the 2-edge class-stratified fallback (4 ticks).
+        // never spuriously accept on a zero-residue draw: force draw #1 to produce residue 0
+        // in both column 0 (`raw = 0`) and column 1 (`raw = 1 << 63`) on
+        // `0 -> 1, 0 -> 2, 1 -> 2, 1 -> 3` with `p = f64::from_bits(1), q = 0.75` (absent
+        // return class), and verify both bounded trials reject and `step()` enters the 2-edge
+        // class-stratified fallback (4 ticks unweighted, 6 ticks weighted including `max_w`).
         let g_absent_ret = digraph(4, &[(0, 1), (0, 2), (1, 2), (1, 3)]);
+        let g_absent_ret_w = Graph::build(
+            super::super::RawEdges {
+                nodes: vec![0, 1, 2, 3],
+                src: vec![0, 0, 1, 1],
+                dst: vec![1, 2, 2, 3],
+                w: Some(vec![1.0, 1.0, 1.0, 2.0]),
+                symmetric: false,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &ctl,
+        )
+        .unwrap();
+        let ea_absent = EdgeAlias::build(g_absent_ret_w.as_view(), 2, &ctl, &mut work).unwrap();
         let bias_sub = Bias::new(&Params {
             return_factor: f64::from_bits(1),
             in_out_factor: 0.75,
@@ -3086,31 +3236,190 @@ mod tests {
         });
         assert_eq!(bias_sub.thresh_common, 0);
         assert_eq!(bias_sub.thresh_out, 0);
-        let seed_zero_coin = invert_splitmix_mixer(0).wrapping_sub(GAMMA.wrapping_mul(2)) ^ GAMMA;
-        let mut check_rng = Rng::new(seed_zero_coin);
-        let _ = check_rng.below(2);
-        assert_eq!(check_rng.next_u64(), 0);
+        for raw_zero_res in [0u64, 1u64 << 63] {
+            let seed_zero_res = invert_splitmix_mixer(raw_zero_res).wrapping_sub(GAMMA) ^ GAMMA;
+            let mut check_rng = Rng::new(seed_zero_res);
+            assert_eq!(check_rng.next_u64(), raw_zero_res);
 
+            ticks.set(0);
+            let mut zrng = Rng::new(seed_zero_res);
+            let picked = step(
+                g_absent_ret.as_view(),
+                &bias_sub,
+                None,
+                Some(0),
+                1,
+                &mut zrng,
+                &mut work,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(picked == 2 || picked == 3);
+            assert_eq!(
+                ticks.get(),
+                4,
+                "unweighted raw={raw_zero_res:#x}: expected 2 rejected proposals + 2 fallback ticks (got {})",
+                ticks.get()
+            );
+
+            ticks.set(0);
+            let mut wzrng = Rng::new(seed_zero_res);
+            let wpicked = step(
+                g_absent_ret_w.as_view(),
+                &bias_sub,
+                Some(&ea_absent),
+                Some(0),
+                1,
+                &mut wzrng,
+                &mut work,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(wpicked == 2 || wpicked == 3);
+            assert_eq!(
+                ticks.get(),
+                6,
+                "weighted raw={raw_zero_res:#x}: expected 2 rejected proposals + 2 max_w + 2 fallback ticks (got {})",
+                ticks.get()
+            );
+        }
+    }
+
+    #[test]
+    fn second_hop_rare_bias_transition_is_reachable_in_rejection_and_fallback() {
+        use std::{cell::Cell, rc::Rc};
+
+        const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+        let seed_for_first_u64 =
+            |target: u64| -> u64 { invert_splitmix_mixer(target).wrapping_sub(GAMMA) ^ GAMMA };
+        let ctl = Control::unlimited();
+        let mut work = Work::new(&ctl).unwrap();
+        let q_rare = 3.0 * 2.0f64.powi(-65);
+        let bias = Bias::new(&Params {
+            return_factor: 1.0,
+            in_out_factor: q_rare,
+            ..Params::default()
+        });
+        assert_eq!(bias.thresh_common, 1);
+        assert_eq!(bias.thresh_out, 1u128 << 64);
+
+        let ticks = Rc::new(Cell::new(0usize));
+        let obs = ticks.clone();
+        let _hook = probe::install(move |point| {
+            if let probe::Point::Work("neighbor") = point {
+                obs.set(obs.get() + 1);
+            }
+        });
+
+        // 1. Exact round-4 reviewer fixture: unweighted `0 -> 1, 0 -> 3, 1 -> 2, 1 -> 3`,
+        //    stepping `0 -> 1` with `p = 1, q = 3 * 2^-65`. Common node 3 is in column 1
+        //    with exact transition probability `q / (1 + q) > 2^-64`.
+        let g_r4 = digraph(4, &[(0, 1), (0, 3), (1, 2), (1, 3)]);
+        let seed_col1 = seed_for_first_u64(1u64 << 63);
         ticks.set(0);
-        let mut zrng = Rng::new(seed_zero_coin);
-        let picked = step(
-            g_absent_ret.as_view(),
-            &bias_sub,
-            None,
-            Some(0),
-            1,
-            &mut zrng,
-            &mut work,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(picked == 2 || picked == 3);
+        let mut rng = Rng::new(seed_col1);
         assert_eq!(
-            ticks.get(),
-            4,
-            "expected 2 rejected proposals + 2 fallback scan ticks (got {}), zero coin draw spuriously accepted",
-            ticks.get()
+            step(g_r4.as_view(), &bias, None, Some(0), 1, &mut rng, &mut work).unwrap(),
+            Some(3),
+            "unweighted second-hop common node 3 (column 1, thresh=1) was unreachable"
         );
+        assert_eq!(ticks.get(), 1);
+
+        // Also check column-0 placement (`0 -> 1, 0 -> 2, 1 -> 2, 1 -> 3`, common node 2).
+        let g_col0 = digraph(4, &[(0, 1), (0, 2), (1, 2), (1, 3)]);
+        let seed_col0 = seed_for_first_u64(0);
+        ticks.set(0);
+        let mut rng0 = Rng::new(seed_col0);
+        assert_eq!(
+            step(
+                g_col0.as_view(),
+                &bias,
+                None,
+                Some(0),
+                1,
+                &mut rng0,
+                &mut work
+            )
+            .unwrap(),
+            Some(2),
+            "unweighted second-hop common node 2 (column 0, thresh=1) was unreachable"
+        );
+        assert_eq!(ticks.get(), 1);
+
+        // 2. Non-power-of-two degree 3 (`1 -> 2, 1 -> 3, 1 -> 4`, common node 3 in column 1
+        //    where `frac_min(1) = 2 >= thresh_common = 1`): column-aligned residue still
+        //    reaches node 3 on trial 1.
+        let g_deg3 = digraph(5, &[(0, 1), (0, 3), (1, 2), (1, 3), (1, 4)]);
+        let raw_deg3_col1 = ((1u128 << 64).div_ceil(3)) as u64;
+        ticks.set(0);
+        let mut rng3 = Rng::new(seed_for_first_u64(raw_deg3_col1));
+        assert_eq!(
+            step(
+                g_deg3.as_view(),
+                &bias,
+                None,
+                Some(0),
+                1,
+                &mut rng3,
+                &mut work
+            )
+            .unwrap(),
+            Some(3),
+            "degree-3 non-power-of-two common node 3 (column 1, thresh=1) was unreachable"
+        );
+        assert_eq!(ticks.get(), 1);
+
+        // 3. Weighted variants of the exact 4-edge fixture (both equal and skewed edge weights).
+        for weights in [[1.0f32, 1.0, 1.0, 1.0], [1.0f32, 1.0, 1.0, 0.5]] {
+            let gw = Graph::build(
+                super::super::RawEdges {
+                    nodes: vec![0, 1, 2, 3],
+                    src: vec![0, 0, 1, 1],
+                    dst: vec![1, 3, 2, 3],
+                    w: Some(weights.to_vec()),
+                    symmetric: false,
+                },
+                super::super::Aggregate::None,
+                &Par::single(),
+                &ctl,
+            )
+            .unwrap();
+            let ea = EdgeAlias::build(gw.as_view(), 2, &ctl, &mut work).unwrap();
+            ticks.set(0);
+            let mut wrng = Rng::new(seed_col1);
+            assert_eq!(
+                step(
+                    gw.as_view(),
+                    &bias,
+                    Some(&ea),
+                    Some(0),
+                    1,
+                    &mut wrng,
+                    &mut work
+                )
+                .unwrap(),
+                Some(3),
+                "weighted second-hop (weights={weights:?}) common node 3 was unreachable"
+            );
+            assert_eq!(ticks.get(), 1);
+        }
+
+        // 4. Direct fallback check on the exact 4-edge fixture: descending class order +
+        //    `reservoir_replace` preserves common node 3 instead of rounding `1.0 + q` to `1.0`.
+        let range = g_r4.as_view().out.range(1);
+        let row = &g_r4.as_view().out.adj[range];
+        let mut fb_rng = Rng::new(seed_for_first_u64(0));
+        assert_eq!(
+            step_fallback(g_r4.as_view(), &bias, 0, 1, row, &mut fb_rng, &mut work).unwrap(),
+            Some(3),
+            "fallback class selection dropped rare common node 3 at q = 3 * 2^-65"
+        );
+
+        // 5. `reservoir_replace` preserves tiny items in both insertion orders.
+        let mut r_after = Rng::new(seed_for_first_u64(0));
+        assert!(reservoir_replace(&mut r_after, 1.0, q_rare));
+        let mut r_before = Rng::new(seed_for_first_u64(0));
+        assert!(!reservoir_replace(&mut r_before, q_rare, 1.0));
     }
 
     #[test]
