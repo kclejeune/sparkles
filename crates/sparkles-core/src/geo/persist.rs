@@ -30,8 +30,9 @@
 //! * `rtree.spkg`: index = engine, terms, then the counts of base rows, skipped rows,
 //!   predicate slots, tree bytes and Basic Geo pairs; data = the base rows (`[s, p, o, g]`,
 //!   `u64` each, PSO order, the tree's items), the skipped rows, the rows per predicate
-//!   slot (`u64`), the flatbush buffer of the packed tree, the Basic Geo pairs (`[id,
-//!   lat, long]` plus the two quads' base flags).
+//!   slot (`u64`), the per-slot completeness and WGS 84 certificates (`16` bytes each),
+//!   the flatbush buffer of the packed tree, the Basic Geo pairs (`[id, lat, long]` plus
+//!   the two quads' base flags).
 //! * `column.spkg`: index = engine, terms, entry count, the CRS table (IRIs), then one
 //!   80-byte entry per literal sorted by id (`o: u64`, record offset `u64`, the `f32`
 //!   CRS84 envelope, record length `u32`, vertices `u32`, kind `u32`, CRS `u32`,
@@ -62,12 +63,11 @@ pub const COLUMN_FILE: &str = "column.spkg";
 
 pub const MAGIC: [u8; 8] = *b"SPKGEO\0\x01";
 pub const FOOTER_MAGIC: [u8; 8] = *b"SPKGEOF\x01";
-/// Format version 3 adds precomputed SI geometry metrics (`area_m2`, `length_m`,
-/// `perimeter_m`) and lightweight metadata (`dim`, `metric_model`, `flags`, `declared`)
-/// to each 80-byte `column.spkg` index entry so metric queries answer in O(1) without
-/// decoding coordinates. Files of any other version (v1, v2, or unknown newer) are
-/// cleanly refused and rebuilt.
-pub const FILE_VERSION: u32 = 3;
+/// Format version 4 adds per-predicate-slot completeness and WGS 84 certificates
+/// (`SlotCert`, 16 bytes per configured predicate slot) to `rtree.spkg`, building on v3's
+/// precomputed SI geometry metrics and lightweight metadata in `column.spkg`. Files of
+/// any other version (v1, v2, v3, or unknown newer) are cleanly refused and rebuilt.
+pub const FILE_VERSION: u32 = 4;
 pub const HEADER_BYTES: usize = 64;
 pub const FOOTER_BYTES: usize = 32;
 
@@ -1030,7 +1030,7 @@ mod tests {
             assert!(open(&p2, &ident).is_err(), "byte {i} flipped");
         }
         // Unknown newer and older file versions are cleanly refused with a version message.
-        for bad_version in [1u32, 2u32, FILE_VERSION + 1, 99] {
+        for bad_version in [1u32, 2u32, 3u32, FILE_VERSION + 1, 99] {
             let mut b = bytes.clone();
             let mut h = Header::decode(&b).unwrap();
             h.version = bad_version;

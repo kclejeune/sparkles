@@ -952,6 +952,14 @@ impl Column {
         self.base_counts.bytes + self.extra.read().counts.bytes + slots * 32 + decoded
     }
 
+    /// Bytes of geometry records decoded from the mapped `column.spkg` file so far.
+    #[cfg(test)]
+    pub(crate) fn decoded_bytes(&self) -> u64 {
+        self.file
+            .as_ref()
+            .map_or(0, |f| f.decoded.load(Ordering::Relaxed))
+    }
+
     /// Write the base literals to `path` (`column.spkg`), for the generation and
     /// configuration `ident`.
     pub fn write(&self, path: &Path, ident: &Identity) -> crate::error::Result<()> {
