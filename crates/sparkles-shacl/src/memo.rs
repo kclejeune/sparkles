@@ -5,20 +5,18 @@
 //! on the active recursion stack is reachable from `si`.
 
 use crate::shapes::{Constraint, ShapeId, Shapes};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::Query;
 use spargebra::algebra::{
     AggregateExpression, Expression, Function, GraphPattern, OrderExpression,
+    PropertyPathExpression,
 };
+use spargebra::term::{NamedNodePattern, TriplePattern};
 use sparkles_core::id::Id;
-use std::sync::RwLock;
+use std::sync::{LazyLock, RwLock};
 
 /// Number of lock shards for concurrent parallel validation.
 const CONFORMS_SHARDS: usize = 64;
-
-/// Approximate memory cost per cached `(ShapeId, Id) -> CachedConform` entry including
-/// hash-table load-factor and metadata overhead.
-const BYTES_PER_ENTRY: usize = 32;
 
 /// Default upper bound on memory retained by the `conforms` memo table (16 MiB).
 const DEFAULT_MAX_BYTES: usize = 16 << 20;
@@ -26,6 +24,39 @@ const DEFAULT_MAX_BYTES: usize = 16 << 20;
 /// Below this explicit memory budget, disable memoization so tight memory caps are never
 /// disturbed by auxiliary cache overhead.
 const MIN_BUDGET_BYTES: u64 = 256 * 1024;
+
+/// Conservative upper bound in bytes for a hashbrown table with `buckets` buckets of `T`
+/// (including per-bucket control bytes, SIMD group trailer, and alignment padding).
+#[inline]
+pub(crate) const fn hash_table_bytes<T>(buckets: usize) -> usize {
+    if buckets == 0 {
+        return 0;
+    }
+    let align = std::mem::align_of::<T>();
+    let ctrl = buckets + 16;
+    let ctrl_aligned = (ctrl + align - 1) & !(align - 1);
+    buckets * std::mem::size_of::<T>() + ctrl_aligned
+}
+
+/// Number of hashbrown buckets allocated to hold at least `len` entries.
+#[inline]
+pub(crate) const fn hash_buckets_for_len(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else if len <= 3 {
+        4
+    } else if len <= 7 {
+        8
+    } else {
+        (len * 8).div_ceil(7).next_power_of_two()
+    }
+}
+
+/// Conservative upper bound in bytes for a hashbrown table holding `len` entries of `T`.
+#[inline]
+pub(crate) const fn hash_bytes_for_len<T>(len: usize) -> usize {
+    hash_table_bytes::<T>(hash_buckets_for_len(len))
+}
 
 /// Packed `(conforms, subdepth)` cache entry.
 /// Bit 15 stores `conforms`; bits 0..=14 store the maximum stack-depth increase needed
@@ -109,10 +140,10 @@ impl ShapeStratification {
                     Constraint::Expression(_) | Constraint::NodeByExpression(_) => {
                         is_impure = true;
                     }
-                    Constraint::Sparql(sc) if query_is_volatile(&sc.parsed) => {
+                    Constraint::Sparql(sc) if !query_is_pure(&sc.parsed) => {
                         is_impure = true;
                     }
-                    Constraint::Component(cc) if query_is_volatile(&cc.parsed) => {
+                    Constraint::Component(cc) if !query_is_pure(&cc.parsed) => {
                         is_impure = true;
                     }
                     _ => {}
@@ -259,11 +290,13 @@ impl ShapeStratification {
     }
 }
 
+type MemoEntry = ((ShapeId, Id), CachedConform);
 type ShardMap = RwLock<FxHashMap<(ShapeId, Id), CachedConform>>;
 
 /// Bounded sharded cache mapping `(ShapeId, Id)` to [`CachedConform`].
 pub(crate) struct ConformsMemo {
     max_per_shard: usize,
+    shard_byte_budget: usize,
     shards: Box<[ShardMap]>,
     #[cfg(test)]
     hits: std::sync::atomic::AtomicUsize,
@@ -271,13 +304,18 @@ pub(crate) struct ConformsMemo {
 
 impl ConformsMemo {
     pub(crate) fn new(mem_budget: Option<u64>) -> Self {
-        let max_per_shard = Self::per_shard_cap(mem_budget);
-        let shards = (0..CONFORMS_SHARDS)
-            .map(|_| RwLock::new(FxHashMap::default()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let (max_per_shard, shard_byte_budget) = Self::per_shard_limits(mem_budget);
+        let shards = if max_per_shard == 0 {
+            Box::new([])
+        } else {
+            (0..CONFORMS_SHARDS)
+                .map(|_| RwLock::new(FxHashMap::default()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        };
         Self {
             max_per_shard,
+            shard_byte_budget,
             shards,
             #[cfg(test)]
             hits: std::sync::atomic::AtomicUsize::new(0),
@@ -289,18 +327,52 @@ impl ConformsMemo {
         self.hits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Tighten the cache capacity if an enclosing caller provides a smaller memory budget.
-    pub(crate) fn tighten_budget(&mut self, mem_budget: Option<u64>) {
-        self.max_per_shard = self.max_per_shard.min(Self::per_shard_cap(mem_budget));
+    #[cfg(test)]
+    pub(crate) fn allocated_bytes_upper_bound(&self) -> usize {
+        let mut total = self.shards.len() * std::mem::size_of::<ShardMap>();
+        for shard in self.shards.iter() {
+            let cap = shard.read().unwrap().capacity();
+            total += hash_bytes_for_len::<MemoEntry>(cap);
+        }
+        total
     }
 
-    fn per_shard_cap(mem_budget: Option<u64>) -> usize {
+    /// Tighten the cache capacity if an enclosing caller provides a smaller memory budget.
+    pub(crate) fn tighten_budget(&mut self, mem_budget: Option<u64>) {
+        let (new_max, new_budget) = Self::per_shard_limits(mem_budget);
+        self.max_per_shard = self.max_per_shard.min(new_max);
+        self.shard_byte_budget = self.shard_byte_budget.min(new_budget);
+        if self.max_per_shard == 0 {
+            self.shards = Box::new([]);
+        }
+    }
+
+    fn per_shard_limits(mem_budget: Option<u64>) -> (usize, usize) {
         let cap_bytes = match mem_budget {
             Some(m) if m < MIN_BUDGET_BYTES => 0,
             Some(m) => ((m / 8) as usize).min(DEFAULT_MAX_BYTES),
             None => DEFAULT_MAX_BYTES,
         };
-        (cap_bytes / BYTES_PER_ENTRY) / CONFORMS_SHARDS
+        let shard_array_bytes = CONFORMS_SHARDS * std::mem::size_of::<ShardMap>();
+        if cap_bytes <= shard_array_bytes {
+            return (0, 0);
+        }
+        let shard_byte_budget = (cap_bytes - shard_array_bytes) / CONFORMS_SHARDS;
+        let mut max_buckets = 0usize;
+        let mut buckets = 4usize;
+        while hash_table_bytes::<MemoEntry>(buckets) <= shard_byte_budget {
+            max_buckets = buckets;
+            match buckets.checked_mul(2) {
+                Some(next) => buckets = next,
+                None => break,
+            }
+        }
+        let max_per_shard = match max_buckets {
+            0 => 0,
+            4 => 3,
+            b => (b * 7) / 8,
+        };
+        (max_per_shard, shard_byte_budget)
     }
 
     #[inline]
@@ -311,7 +383,7 @@ impl ConformsMemo {
 
     #[inline]
     pub(crate) fn get(&self, si: ShapeId, v: Id) -> Option<CachedConform> {
-        if self.max_per_shard == 0 {
+        if self.shards.is_empty() || self.max_per_shard == 0 {
             return None;
         }
         let hit = self.shards[Self::shard_idx(si, v)]
@@ -328,28 +400,166 @@ impl ConformsMemo {
 
     #[inline]
     pub(crate) fn insert(&self, si: ShapeId, v: Id, val: CachedConform) {
-        if self.max_per_shard == 0 {
+        if self.shards.is_empty() || self.max_per_shard == 0 {
             return;
         }
         let mut map = self.shards[Self::shard_idx(si, v)].write().unwrap();
+        if let Some(slot) = map.get_mut(&(si, v)) {
+            *slot = val;
+            return;
+        }
         if map.len() < self.max_per_shard {
-            map.insert((si, v), val);
+            let next_len = map.len() + 1;
+            if next_len <= map.capacity()
+                || hash_bytes_for_len::<MemoEntry>(next_len) <= self.shard_byte_budget
+            {
+                map.insert((si, v), val);
+            }
         }
     }
 }
 
-/// Whether a SPARQL query calls a volatile function whose result may vary across calls.
-pub(crate) fn query_is_volatile(q: &Query) -> bool {
+/// Property-function IRIs recognized by the SPARQL engine that either rely on initial
+/// per-focus bindings at the call site or read mutable state outside the RDF snapshot.
+fn property_function_iris() -> &'static FxHashSet<String> {
+    static SET: LazyLock<FxHashSet<String>> = LazyLock::new(|| {
+        let mut s: FxHashSet<String> = sparkles_core::sparql::catalog::property_functions()
+            .into_iter()
+            .collect();
+        s.insert(sparkles_core::sparql::georewrite::SPATIAL_EQUALS.to_owned());
+        s
+    });
+    &SET
+}
+
+#[inline]
+pub(crate) fn is_property_function_iri(iri: &str) -> bool {
+    property_function_iris().contains(iri)
+        || sparkles_core::geo::SpatialPfKind::from_iri(iri).is_some()
+        || sparkles_core::geo::Relation::from_property(iri).is_some()
+}
+
+/// Whether a BGP contains only plain RDF triple patterns (no ARQ, full-text, vector,
+/// spatial, service-cache, or `hasPredicate` property-function calls).
+pub(crate) fn bgp_is_plain(patterns: &[TriplePattern]) -> bool {
+    if sparkles_core::sparql::arqpf::has_calls(patterns) {
+        return false;
+    }
+    patterns.iter().all(|t| {
+        if sparkles_core::sparql::patternplan::is_has_predicate(&t.predicate) {
+            return false;
+        }
+        match &t.predicate {
+            NamedNodePattern::NamedNode(n) => !is_property_function_iri(n.as_str()),
+            NamedNodePattern::Variable(_) => true,
+        }
+    })
+}
+
+/// Whether a SPARQL property path uses only standard path operators over plain RDF
+/// predicates (no property-function IRIs or selection-order-sensitive extensions).
+pub(crate) fn path_is_plain(root: &PropertyPathExpression) -> bool {
+    use PropertyPathExpression as PP;
+    let mut stack = vec![root];
+    while let Some(p) = stack.pop() {
+        match p {
+            PP::NamedNode(n) => {
+                if is_property_function_iri(n.as_str()) {
+                    return false;
+                }
+            }
+            PP::NegatedPropertySet(_) => {}
+            PP::Reverse(a) | PP::ZeroOrMore(a) | PP::OneOrMore(a) | PP::ZeroOrOne(a) => {
+                stack.push(a);
+            }
+            PP::Sequence(a, b) | PP::Alternative(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            PP::Range { path, .. } => stack.push(path),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Conservative whitelist of pure SPARQL functions whose outputs depend solely on their
+/// arguments (matching `sparkles-core`'s stability classifier). Rejects volatile built-ins
+/// (`RAND`, `NOW`, `UUID`, `STRUUID`, `BNODE`, `ADJUST`), all ARQ extension aliases
+/// (`afn:now`, `afn:struuid`, `afn:eval`, etc.), dynamic dispatch (`fn:apply`), cache
+/// side-effect functions, and unknown custom IRIs.
+pub(crate) fn function_is_pure(f: &Function) -> bool {
+    use Function as F;
+    match f {
+        F::Str
+        | F::Lang
+        | F::LangMatches
+        | F::Datatype
+        | F::Iri
+        | F::Abs
+        | F::Ceil
+        | F::Floor
+        | F::Round
+        | F::Concat
+        | F::SubStr
+        | F::StrLen
+        | F::Replace
+        | F::UCase
+        | F::LCase
+        | F::EncodeForUri
+        | F::Contains
+        | F::StrStarts
+        | F::StrEnds
+        | F::StrBefore
+        | F::StrAfter
+        | F::Year
+        | F::Month
+        | F::Day
+        | F::Hours
+        | F::Minutes
+        | F::Seconds
+        | F::Timezone
+        | F::Tz
+        | F::Md5
+        | F::Sha1
+        | F::Sha256
+        | F::Sha384
+        | F::Sha512
+        | F::StrLang
+        | F::StrDt
+        | F::IsIri
+        | F::IsBlank
+        | F::IsLiteral
+        | F::IsNumeric
+        | F::Regex
+        | F::Triple
+        | F::Subject
+        | F::Predicate
+        | F::Object
+        | F::IsTriple
+        | F::LangDir
+        | F::HasLang
+        | F::HasLangDir
+        | F::StrLangDir => true,
+        F::Custom(name) => sparkles_core::sparql::expr::is_cast(name.as_str()),
+        _ => false,
+    }
+}
+
+/// Whether a SPARQL query is conservatively pure: depends only on the immutable RDF
+/// snapshot and its input bindings, with no volatile built-ins, ARQ/custom functions,
+/// property functions, or `SERVICE` calls.
+pub(crate) fn query_is_pure(q: &Query) -> bool {
     let root = match q {
         Query::Select { pattern, .. }
         | Query::Ask { pattern, .. }
         | Query::Construct { pattern, .. }
         | Query::Describe { pattern, .. } => pattern,
     };
-    pattern_is_volatile(root)
+    pattern_is_pure(root)
 }
 
-fn pattern_is_volatile(root: &GraphPattern) -> bool {
+fn pattern_is_pure(root: &GraphPattern) -> bool {
     enum Item<'a> {
         Pat(&'a GraphPattern),
         Expr(&'a Expression),
@@ -360,9 +570,18 @@ fn pattern_is_volatile(root: &GraphPattern) -> bool {
     while let Some(item) = stack.pop() {
         match item {
             Item::Pat(gp) => match gp {
-                GraphPattern::Bgp { .. }
-                | GraphPattern::Path { .. }
-                | GraphPattern::Values { .. } => {}
+                GraphPattern::Bgp { patterns } => {
+                    if !bgp_is_plain(patterns) {
+                        return false;
+                    }
+                }
+                GraphPattern::Path { path, .. } => {
+                    if !path_is_plain(path) {
+                        return false;
+                    }
+                }
+                GraphPattern::Values { .. } => {}
+                GraphPattern::Service { .. } => return false,
                 GraphPattern::Join { left, right }
                 | GraphPattern::Lateral { left, right }
                 | GraphPattern::Union { left, right }
@@ -391,8 +610,7 @@ fn pattern_is_volatile(root: &GraphPattern) -> bool {
                 | GraphPattern::Distinct { inner }
                 | GraphPattern::Reduced { inner }
                 | GraphPattern::Slice { inner, .. }
-                | GraphPattern::Project { inner, .. }
-                | GraphPattern::Service { inner, .. } => {
+                | GraphPattern::Project { inner, .. } => {
                     stack.push(Item::Pat(inner));
                 }
                 GraphPattern::Extend {
@@ -444,15 +662,15 @@ fn pattern_is_volatile(root: &GraphPattern) -> bool {
                 }
             },
             Item::Expr(expr) => match expr {
-                Expression::FunctionCall(
-                    Function::Rand
-                    | Function::Now
-                    | Function::Uuid
-                    | Function::StrUuid
-                    | Function::BNode,
-                    _,
-                ) => return true,
-                Expression::FunctionCall(_, args) | Expression::Coalesce(args) => {
+                Expression::FunctionCall(f, args) => {
+                    if !function_is_pure(f) {
+                        return false;
+                    }
+                    for a in args {
+                        stack.push(Item::Expr(a));
+                    }
+                }
+                Expression::Coalesce(args) => {
                     for a in args {
                         stack.push(Item::Expr(a));
                     }
@@ -494,7 +712,7 @@ fn pattern_is_volatile(root: &GraphPattern) -> bool {
             },
         }
     }
-    false
+    true
 }
 
 #[cfg(test)]
@@ -655,5 +873,113 @@ mod tests {
             shapes.by_node[&Term::NamedNode(NamedNode::new_unchecked("http://ex.org/Outer"))];
         assert!(!strat.is_memo_eligible(vol, &[]));
         assert!(!strat.is_memo_eligible(outer, &[]));
+    }
+
+    #[test]
+    fn arq_volatile_aliases_and_custom_functions_are_not_memoized() {
+        let shapes = Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> . @prefix ex: <http://ex.org/> .
+                 ex:AfnNow a sh:NodeShape ;
+                     sh:sparql [ sh:select 'SELECT $this WHERE {{ FILTER(<http://jena.apache.org/ARQ/function#now>() > \"1970-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }}' ] .
+                 ex:AfnStrUuid a sh:NodeShape ;
+                     sh:sparql [ sh:select 'SELECT $this WHERE {{ BIND(<http://jena.apache.org/ARQ/function#struuid>() AS ?u) }}' ] .
+                 ex:FnApply a sh:NodeShape ;
+                     sh:sparql [ sh:select 'SELECT $this WHERE {{ FILTER(<http://www.w3.org/2005/xpath-functions#apply>(<http://jena.apache.org/ARQ/function#now>)) }}' ] .
+                 ex:PureCast a sh:NodeShape ;
+                     sh:sparql [ sh:select 'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT $this WHERE {{ FILTER(xsd:integer(\"1\") = 1) }}' ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let strat = ShapeStratification::build(&shapes, &|| Ok(())).unwrap();
+        for iri in [
+            "http://ex.org/AfnNow",
+            "http://ex.org/AfnStrUuid",
+            "http://ex.org/FnApply",
+        ] {
+            let sid = shapes.by_node[&Term::NamedNode(NamedNode::new_unchecked(iri))];
+            assert!(!strat.is_memo_eligible(sid, &[]), "{iri} must not memoize");
+        }
+        let pure_cast =
+            shapes.by_node[&Term::NamedNode(NamedNode::new_unchecked("http://ex.org/PureCast"))];
+        assert!(strat.is_memo_eligible(pure_cast, &[]));
+
+        // Behavioral check: two focus nodes sharing one sh:node target containing afn:now()
+        // must re-evaluate the query for each focus with zero memo hits.
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                b"@prefix ex: <http://ex.org/> .
+                  ex:e1 a ex:E ; ex:ref ex:shared .
+                  ex:e2 a ex:E ; ex:ref ex:shared ."
+                    .to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let run_shapes = Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> . @prefix ex: <http://ex.org/> .
+                 ex:NowShape a sh:NodeShape ;
+                     sh:sparql [ sh:select 'SELECT $this WHERE {{ FILTER(<http://jena.apache.org/ARQ/function#now>() < \"1970-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }}' ] .
+                 ex:Outer a sh:NodeShape ;
+                     sh:targetClass ex:E ;
+                     sh:property [ sh:path ex:ref ; sh:node ex:NowShape ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let (dg, ids) = DataGraph::new(snap, None, &[], &[], &run_shapes).unwrap();
+        let engine = Engine::new(
+            &run_shapes,
+            &dg,
+            ids,
+            &ValidateOptions {
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::sparql::take_embedded_plans();
+        let rep = engine.run_all_for_test().unwrap();
+        assert!(rep.conforms);
+        assert_eq!(engine.memo_hits(), 0);
+        assert_eq!(crate::sparql::take_embedded_plans(), 2);
+    }
+
+    #[test]
+    fn memo_respects_hash_table_byte_cap_and_avoids_allocating_when_disabled() {
+        let disabled = ConformsMemo::new(Some(64 * 1024));
+        assert!(disabled.shards.is_empty());
+        assert_eq!(disabled.allocated_bytes_upper_bound(), 0);
+        disabled.insert(0, Id::from_i64(1).unwrap(), CachedConform::new(true, 1));
+        assert!(disabled.get(0, Id::from_i64(1).unwrap()).is_none());
+
+        let mut tightened = ConformsMemo::new(None);
+        assert!(!tightened.shards.is_empty());
+        tightened.tighten_budget(Some(64 * 1024));
+        assert!(tightened.shards.is_empty());
+        assert_eq!(tightened.allocated_bytes_upper_bound(), 0);
+
+        let budget = 256 * 1024u64;
+        let cap_bytes = (budget / 8) as usize;
+        let memo = ConformsMemo::new(Some(budget));
+        for i in 0..5_000i64 {
+            memo.insert(
+                0,
+                Id::from_i64(i).unwrap(),
+                CachedConform::new(i % 2 == 0, 2),
+            );
+        }
+        assert!(
+            memo.allocated_bytes_upper_bound() <= cap_bytes,
+            "memo upper bound {} exceeded cap {}",
+            memo.allocated_bytes_upper_bound(),
+            cap_bytes
+        );
     }
 }

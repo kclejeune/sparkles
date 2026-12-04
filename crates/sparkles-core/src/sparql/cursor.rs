@@ -3856,6 +3856,7 @@ fn supported(kind: &Kind) -> bool {
         kind,
         Kind::Scan(_)
             | Kind::Values(_)
+            | Kind::SharedValues(_)
             | Kind::GraphNames(_)
             | Kind::GraphBranches(_)
             | Kind::Empty
@@ -4067,6 +4068,7 @@ fn output_order(
         Kind::Sort(vars) if node.children.len() == 1 => vars.clone(),
         Kind::Scan(spec) | Kind::RangeScan(spec, _) => spec.cols.iter().map(|&(_, v)| v).collect(),
         Kind::Values(table) => table.sorted.clone(),
+        Kind::SharedValues(table) => table.sorted.clone(),
         // Pairs come in subject order and each subject's predicates in order.
         Kind::PatternScan(_) => node.sorted.clone(),
         Kind::Path { .. } if walk::eligible(node) => walk::order(node),
@@ -4715,6 +4717,10 @@ impl Operator {
                     };
                     State::Values { table, at: 0 }
                 }
+                Kind::SharedValues(table) => State::Values {
+                    table: (**table).clone(),
+                    at: 0,
+                },
                 Kind::GraphNames(names) => State::GraphNames {
                     names: names.clone(),
                     at: 0,

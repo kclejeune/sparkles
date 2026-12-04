@@ -291,7 +291,7 @@ fn probe_var(
             let n = &l[0];
             n.certain.contains(&v)
                 && match &n.kind {
-                    Kind::Values(_) => n.desc != super::plan::INPUT_TABLE_DESC,
+                    Kind::Values(_) => true,
                     Kind::Scan(_) => n.est <= SOURCE_ROWS,
                     _ => false,
                 }

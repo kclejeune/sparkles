@@ -15,34 +15,39 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-type NormalizedResult = (
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    String,
-    String,
-    Vec<String>,
-);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct NormalizedResult {
+    focus_node: String,
+    result_path: Option<String>,
+    value: Option<String>,
+    source_shape: String,
+    source_constraint_component: String,
+    source_constraint: Option<String>,
+    severity: String,
+    messages: Vec<String>,
+    details: Vec<NormalizedResult>,
+}
+
+fn normalize_result(r: &ValidationResult) -> NormalizedResult {
+    let mut messages: Vec<String> = r.messages.iter().map(|m| m.to_string()).collect();
+    messages.sort();
+    let mut details: Vec<NormalizedResult> = r.details.iter().map(normalize_result).collect();
+    details.sort();
+    NormalizedResult {
+        focus_node: r.focus_node.to_string(),
+        result_path: r.result_path.as_ref().map(|p| p.to_sparql()),
+        value: r.value.as_ref().map(|v| v.to_string()),
+        source_shape: r.source_shape.to_string(),
+        source_constraint_component: r.source_constraint_component.as_str().to_string(),
+        source_constraint: r.source_constraint.as_ref().map(|t| t.to_string()),
+        severity: r.severity.as_str().to_string(),
+        messages,
+        details,
+    }
+}
 
 fn normalize(report: &ValidationReport) -> (bool, Vec<NormalizedResult>) {
-    let mut rows: Vec<NormalizedResult> = report
-        .results
-        .iter()
-        .map(|r: &ValidationResult| {
-            let mut msgs: Vec<String> = r.messages.iter().map(|m| m.to_string()).collect();
-            msgs.sort();
-            (
-                r.focus_node.to_string(),
-                r.result_path.as_ref().map(|p| p.to_sparql()),
-                r.value.as_ref().map(|v| v.to_string()),
-                r.source_shape.to_string(),
-                r.source_constraint_component.as_str().to_string(),
-                r.severity.as_str().to_string(),
-                msgs,
-            )
-        })
-        .collect();
+    let mut rows: Vec<NormalizedResult> = report.results.iter().map(normalize_result).collect();
     rows.sort();
     (report.conforms, rows)
 }
@@ -792,5 +797,416 @@ fn reproducible_micro_benchmark_vectorized_vs_per_focus() {
     assert!(
         core_speedup > 1.5,
         "expected vectorized core SHACL speedup > 1.5x, got {core_speedup:.2}x"
+    );
+}
+
+#[test]
+fn mutual_property_cycle_does_not_overflow_and_matches_scalar() {
+    // Tests both below (< 256) and above (>= 256) the sweep threshold, with and without
+    // sh:sparql constraints inside a mutual sh:property cycle.
+    for count in [2usize, 260usize] {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        let mut focus_iris = Vec::with_capacity(count);
+        for i in 0..count {
+            focus_iris.push(format!("http://ex.org/n{i}"));
+            writeln!(ttl, "ex:n{i} a ex:T ; ex:v {i} .").unwrap();
+        }
+        store
+            .load(&[Source::from_bytes(
+                ttl.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+
+        let shapes = Shapes::parse(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .
+             @prefix ex: <http://ex.org/> .
+             ex:A a sh:NodeShape ;
+                 sh:targetClass ex:T ;
+                 sh:nodeKind sh:Literal ;
+                 sh:property ex:B .
+             ex:B a sh:NodeShape ;
+                 sh:property ex:A ;
+                 sh:sparql [
+                     sh:select 'PREFIX ex: <http://ex.org/> SELECT $this ?value WHERE { $this ex:v ?value . FILTER(?value < 2) }' ;
+                 ] .",
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+
+        let opts = ValidateOptions {
+            parallel: false,
+            ..Default::default()
+        };
+        let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &opts);
+        let actual = validate(&snap, &shapes, &opts).unwrap();
+        assert_eq!(normalize(&actual), normalize(&oracle), "count={count}");
+    }
+}
+
+#[test]
+fn arq_property_functions_preserve_initial_binding_in_select_and_ask() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"@prefix ex: <http://ex.org/> .
+              ex:x a ex:T ; ex:p \"alpha\" .
+              ex:y a ex:T ; ex:p \"beta\" .
+              ex:z a ex:T ; ex:p \"alpha\" ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let focus_iris = vec![
+        "http://ex.org/x".to_string(),
+        "http://ex.org/y".to_string(),
+        "http://ex.org/z".to_string(),
+    ];
+
+    let shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         @prefix apf: <http://jena.apache.org/ARQ/property#> .
+
+         ex:StrEqComp a sh:ConstraintComponent ;
+             sh:parameter [ sh:path ex:mustEqual ] ;
+             sh:validator [
+                 sh:ask 'PREFIX apf: <http://jena.apache.org/ARQ/property#> ASK { ?s apf:str $value . FILTER(?s = $mustEqual) }' ;
+             ] .
+
+         ex:S a sh:NodeShape ;
+             sh:targetClass ex:T ;
+             sh:sparql [
+                 sh:select 'PREFIX apf: <http://jena.apache.org/ARQ/property#> SELECT $this ?value WHERE { ?value apf:str $this }' ;
+             ] ;
+             sh:sparql [
+                 sh:select 'PREFIX apf: <http://jena.apache.org/ARQ/property#> SELECT $this ?value WHERE { OPTIONAL { ?value apf:str $this } }' ;
+             ] ;
+             sh:property [
+                 sh:path ex:p ;
+                 ex:mustEqual \"alpha\" ;
+             ] .",
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    let opts = ValidateOptions {
+        parallel: false,
+        ..Default::default()
+    };
+    let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &opts);
+    let actual = validate(&snap, &shapes, &opts).unwrap();
+    assert!(!oracle.conforms);
+    assert_eq!(normalize(&actual), normalize(&oracle));
+}
+
+#[test]
+fn batched_select_and_ask_preserve_scalar_max_rows_budget() {
+    // Exact Sol review reproduction: 40 distinct ex:p objects each on ex:x and ex:y
+    // under max_rows = Some(64). Each per-focus invocation fits in 64 rows, whereas
+    // combining both targets produces 80 rows.
+    let store = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..40 {
+        writeln!(ttl, "ex:x ex:p {i} .").unwrap();
+        writeln!(ttl, "ex:y ex:p {i} .").unwrap();
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let focus_iris = vec!["http://ex.org/x".to_string(), "http://ex.org/y".to_string()];
+
+    let select_shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         ex:S a sh:NodeShape ;
+             sh:targetNode ex:x, ex:y ;
+             sh:sparql [
+                 sh:select 'PREFIX ex: <http://ex.org/> SELECT $this ?value WHERE { $this ex:p ?value }' ;
+             ] .",
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    let ask_shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         ex:HasP a sh:ConstraintComponent ;
+             sh:parameter [ sh:path ex:flag ] ;
+             sh:validator [
+                 sh:ask 'PREFIX ex: <http://ex.org/> ASK { $this ex:p ?o }' ;
+             ] .
+         ex:S a sh:NodeShape ;
+             sh:targetNode ex:x, ex:y ;
+             ex:flag true .",
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    let v_opts = ValidateOptions {
+        parallel: false,
+        ..Default::default()
+    };
+    let q_opts = QueryOptions {
+        max_rows: Some(64),
+        ..Default::default()
+    };
+
+    for shapes in [&select_shapes, &ask_shapes] {
+        let oracle = per_focus_oracle(&snap, shapes, &focus_iris, &v_opts);
+        let actual = validate_controlled(&snap, shapes, &v_opts, &q_opts, None)
+            .expect("scalar-fitting max_rows must not fail in set-oriented validation");
+        assert_eq!(normalize(&actual), normalize(&oracle));
+    }
+}
+
+#[test]
+fn volatile_bnode_and_afn_now_match_scalar_behavior() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"@prefix ex: <http://ex.org/> .
+              ex:x a ex:T .
+              ex:y a ex:T ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let focus_iris = vec!["http://ex.org/x".to_string(), "http://ex.org/y".to_string()];
+
+    let shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         ex:S a sh:NodeShape ;
+             sh:targetNode ex:x, ex:y ;
+             sh:sparql [
+                 sh:message 'blank={$b}' ;
+                 sh:select 'SELECT $this (BNODE() AS ?b) WHERE { }' ;
+             ] .",
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    let opts = ValidateOptions {
+        parallel: false,
+        ..Default::default()
+    };
+    let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &opts);
+    let actual = validate(&snap, &shapes, &opts).unwrap();
+    assert_eq!(normalize(&actual), normalize(&oracle));
+}
+
+#[test]
+fn batched_select_with_sh_values_and_default_value_still_evaluates_expressions() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"@prefix ex: <http://ex.org/> .
+              ex:x a ex:T .
+              ex:y a ex:T ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+
+    for prop_clause in ["sh:values ex:computed ;", "sh:defaultValue ex:fallback ;"] {
+        let shapes = Shapes::parse(
+            &format!(
+                "@prefix sh: <http://www.w3.org/ns/shacl#> .
+                 @prefix ex: <http://ex.org/> .
+                 ex:S a sh:NodeShape ;
+                     sh:targetNode ex:x, ex:y ;
+                     sh:path ex:p ;
+                     {prop_clause}
+                     sh:sparql [ sh:select 'SELECT $this WHERE {{ }}' ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+
+        let opts = ValidateOptions {
+            parallel: false,
+            max_expr_nodes: 0,
+            ..Default::default()
+        };
+        let err = validate(&snap, &shapes, &opts)
+            .expect_err("sh:values/sh:defaultValue must still be evaluated under max_expr_nodes=0");
+        assert!(
+            matches!(
+                err.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::BudgetExceeded(b))
+                    if b.kind == sparkles_core::BudgetKind::ValidationWork
+            ),
+            "expected ValidationWork BudgetExceeded for {prop_clause}, got {err:#}"
+        );
+    }
+}
+
+#[test]
+fn synthetic_this_does_not_leak_into_sh_message_template() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"@prefix ex: <http://ex.org/> .
+              ex:x a ex:T .
+              ex:y a ex:T ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let focus_iris = vec!["http://ex.org/x".to_string(), "http://ex.org/y".to_string()];
+
+    let shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         ex:S a sh:NodeShape ;
+             sh:targetNode ex:x, ex:y ;
+             sh:sparql [
+                 sh:message 'at {$this} val {$val}' ;
+                 sh:select 'SELECT (1 AS ?val) WHERE { }' ;
+             ] .",
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    let opts = ValidateOptions {
+        parallel: false,
+        ..Default::default()
+    };
+    let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &opts);
+    let actual = validate(&snap, &shapes, &opts).unwrap();
+    assert_eq!(normalize(&actual), normalize(&oracle));
+    for r in &actual.results {
+        assert_eq!(r.message(), Some("at {$this} val 1"));
+    }
+}
+
+#[test]
+fn wide_union_shares_batch_input_table_under_tight_memory() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    let mut focus_iris = Vec::new();
+    for i in 0..64 {
+        let iri = format!("http://ex.org/u{i}");
+        focus_iris.push(iri);
+        writeln!(ttl, "ex:u{i} a ex:T ; ex:p{} {i} .", i % 16).unwrap();
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+
+    // 128-branch UNION query that previously cloned the batch input table per branch.
+    let mut branches = Vec::with_capacity(128);
+    for b in 0..128 {
+        branches.push(format!("{{ $this ex:p{b} ?value }}"));
+    }
+    let query = format!(
+        "PREFIX ex: <http://ex.org/> SELECT $this ?value WHERE {{ {} }}",
+        branches.join(" UNION ")
+    );
+    let shapes = Shapes::parse(
+        &format!(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .
+             @prefix ex: <http://ex.org/> .
+             ex:S a sh:NodeShape ;
+                 sh:targetClass ex:T ;
+                 sh:sparql [ sh:select '''{query}''' ] ."
+        ),
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    let opts = ValidateOptions {
+        parallel: false,
+        query_memory: Some(256 * 1024),
+        ..Default::default()
+    };
+    let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &opts);
+    let actual = validate(&snap, &shapes, &opts).unwrap();
+    assert_eq!(normalize(&actual), normalize(&oracle));
+}
+
+#[test]
+fn max_results_preserves_scalar_error_precedence_over_sparql_failure() {
+    // Exact Sol review reproduction: sh:class + sh:nodeKind fail on ex:x before sh:sparql
+    // reports ?failure = true, so max_results = Some(1) must return TooManyResults.
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"@prefix ex: <http://ex.org/> .
+              ex:x a ex:T .
+              ex:y a ex:T ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+
+    let shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         ex:S a sh:NodeShape ;
+             sh:targetNode ex:x, ex:y ;
+             sh:class ex:Missing ;
+             sh:nodeKind sh:Literal ;
+             sh:sparql [
+                 sh:select 'SELECT $this (true AS ?failure) WHERE { }' ;
+             ] .",
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    let opts = ValidateOptions {
+        parallel: false,
+        max_results: Some(1),
+        ..Default::default()
+    };
+    let scalar_err = validate_node(
+        &snap,
+        &shapes,
+        &Term::NamedNode(NamedNode::new_unchecked("http://ex.org/x")),
+        &opts,
+    )
+    .unwrap_err();
+    assert!(
+        scalar_err.downcast_ref::<TooManyResults>().is_some(),
+        "scalar oracle should return TooManyResults, got {scalar_err:#}"
+    );
+
+    let err = validate(&snap, &shapes, &opts).unwrap_err();
+    assert!(
+        err.downcast_ref::<TooManyResults>().is_some(),
+        "expected TooManyResults matching scalar precedence, got {err:#}"
     );
 }

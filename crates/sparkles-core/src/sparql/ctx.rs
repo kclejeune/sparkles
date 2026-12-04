@@ -3258,6 +3258,13 @@ impl Ctx {
         Ok(())
     }
 
+    /// Reset the per-execution produced-row counter between independent batch chunks when
+    /// no shared enclosing work counter is attached.
+    #[inline]
+    pub fn reset_rows_produced(&self) {
+        self.rows_produced.store(0, Ordering::Relaxed);
+    }
+
     /// The rows produced by all operators so far.
     pub fn rows_produced(&self) -> u64 {
         self.rows_produced.load(Ordering::Relaxed)

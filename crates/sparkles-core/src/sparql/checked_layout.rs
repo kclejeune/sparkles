@@ -611,6 +611,7 @@ impl<'a> Layout<'a> {
                 Ok(())
             }
             Kind::Values(table) => self.table(table),
+            Kind::SharedValues(_) => Ok(()),
             Kind::Join { keys, .. }
             | Kind::CountJoin { keys, .. }
             | Kind::Sort(keys)

@@ -567,6 +567,12 @@ impl<'a> Engine<'a> {
         self.controls.check()
     }
 
+    /// Whether a result-count or report-byte cap is active (which requires exact scalar
+    /// focus and constraint evaluation order to preserve error precedence).
+    pub(crate) fn has_result_cap(&self) -> bool {
+        self.max_results.is_some() || self.report_bytes.is_some()
+    }
+
     /// Admit a report entry or a nested detail before retaining it.
     fn admit_result(&self, result: &ValidationResult) -> Result<()> {
         if let Some(bytes) = &self.report_bytes {
@@ -659,15 +665,17 @@ impl<'a> Engine<'a> {
                 }
             };
             run.focus = focus.len();
-            if focus.len() >= crate::sweep::SWEEP_MIN_FOCUS
-                || (focus.len() >= 2 && self.shape_has_batchable_sparql(si))
+            if !self.has_result_cap()
+                && (focus.len() >= crate::sweep::SWEEP_MIN_FOCUS
+                    || (focus.len() >= 2 && self.shape_has_batchable_sparql(si)))
             {
                 let mut sorted_focus = focus;
                 sorted_focus.sort_unstable();
                 sorted_focus.dedup();
-                self.validate_shape_batch(si, &sorted_focus, false, &mut run.results)?;
+                self.validate_shape_batch(si, &sorted_focus, &[], &mut run.results)?;
+                self.check_limits()?;
             } else {
-                run.results = self.run_focus_slice(si, &focus, None, false)?;
+                run.results = self.run_focus_slice(si, &focus, None, &[])?;
             }
             runs.push(run);
         }
@@ -679,7 +687,7 @@ impl<'a> Engine<'a> {
         si: ShapeId,
         focus: &[Id],
         only_constraints: Option<&[usize]>,
-        push_stack: bool,
+        stack_frames: &[ShapeId],
     ) -> Result<Vec<ValidationResult>> {
         let chunk = |nodes: &[Id]| -> Result<Vec<ValidationResult>> {
             let mut out = Out::collect();
@@ -688,16 +696,15 @@ impl<'a> Engine<'a> {
                 if i % 256 == 0 {
                     self.check_limits()?;
                 }
-                if push_stack {
-                    cx.stack.push((si, f));
-                    cx.note_peak_depth(cx.stack.len());
+                for &frame in stack_frames {
+                    cx.push_frame(frame, f);
                 }
                 let r = match only_constraints {
                     None => self.validate_focus(si, f, &mut out, &mut cx),
                     Some(indices) => self.validate_focus_subset(si, f, indices, &mut out, &mut cx),
                 };
-                if push_stack {
-                    cx.stack.pop();
+                for _ in 0..stack_frames.len() {
+                    cx.pop_frame();
                 }
                 r?;
             }
@@ -747,8 +754,23 @@ impl<'a> Engine<'a> {
     }
 
     fn shape_has_batchable_sparql(&self, si: ShapeId) -> bool {
+        let mut visited = FxHashSet::default();
+        self.shape_has_batchable_sparql_rec(si, &mut visited)
+    }
+
+    fn shape_has_batchable_sparql_rec(
+        &self,
+        si: ShapeId,
+        visited: &mut FxHashSet<ShapeId>,
+    ) -> bool {
+        if !visited.insert(si) {
+            return false;
+        }
         let shape = &self.shapes.shapes[si];
-        if shape.deactivated || shape.deactivated_expr.is_some() {
+        if shape.deactivated
+            || shape.deactivated_expr.is_some()
+            || (shape.path.is_some() && (shape.values.is_some() || shape.default_value.is_some()))
+        {
             return false;
         }
         if shape
@@ -761,8 +783,7 @@ impl<'a> Engine<'a> {
         if shape.path.is_none() {
             for c in &shape.constraints {
                 if let Constraint::Property(ps) = c
-                    && *ps != si
-                    && self.shape_has_batchable_sparql(*ps)
+                    && self.shape_has_batchable_sparql_rec(*ps, visited)
                 {
                     return true;
                 }
@@ -775,20 +796,19 @@ impl<'a> Engine<'a> {
         &self,
         si: ShapeId,
         sorted_focus: &[Id],
-        push_stack: bool,
+        stack_frames: &[ShapeId],
         results: &mut Vec<ValidationResult>,
     ) -> Result<()> {
         let shape = &self.shapes.shapes[si];
-        if shape.deactivated || shape.deactivated_expr.is_some() {
-            results.extend(self.run_focus_slice(si, sorted_focus, None, push_stack)?);
+        if shape.deactivated
+            || shape.deactivated_expr.is_some()
+            || (shape.path.is_some() && (shape.values.is_some() || shape.default_value.is_some()))
+        {
+            results.extend(self.run_focus_slice(si, sorted_focus, None, stack_frames)?);
             return Ok(());
         }
         let sweep_eligible = sorted_focus.len() >= crate::sweep::SWEEP_MIN_FOCUS;
-        let simple_prop = if shape.values.is_none() && shape.default_value.is_none() {
-            self.paths[si].as_ref().and_then(crate::sweep::simple_pred)
-        } else {
-            None
-        };
+        let simple_prop = self.paths[si].as_ref().and_then(crate::sweep::simple_pred);
         let mut remaining: Vec<usize> = Vec::new();
         for (idx, c) in shape.constraints.iter().enumerate() {
             self.check_limits()?;
@@ -809,12 +829,7 @@ impl<'a> Engine<'a> {
                         remaining.push(idx);
                     }
                 }
-                Constraint::Component(cc)
-                    if cc.ask
-                        && shape.values.is_none()
-                        && shape.default_value.is_none()
-                        && sorted_focus.len() >= 2 =>
-                {
+                Constraint::Component(cc) if cc.ask && sorted_focus.len() >= 2 => {
                     if let Some(mut session) = self.begin_ask_batch(si, cc)? {
                         let mut out = Out::collect();
                         let mut buf: Vec<(Id, Id)> = Vec::with_capacity(
@@ -870,14 +885,29 @@ impl<'a> Engine<'a> {
                         remaining.push(idx);
                     }
                 }
-                Constraint::Property(ps)
-                    if shape.path.is_none()
-                        && *ps != si
-                        && !self.shapes.shapes[*ps].deactivated
-                        && self.shapes.shapes[*ps].deactivated_expr.is_none()
-                        && (sweep_eligible || self.shape_has_batchable_sparql(*ps)) =>
-                {
-                    self.validate_shape_batch(*ps, sorted_focus, true, results)?;
+                Constraint::Property(ps) if shape.path.is_none() => {
+                    if stack_frames.contains(ps) {
+                        // In scalar mode, `Constraint::Property(*ps)` on a node shape
+                        // (`values == &[focus]`) skips `(*ps, focus)` when already on
+                        // `cx.stack`.
+                        continue;
+                    }
+                    let child = &self.shapes.shapes[*ps];
+                    let child_has_computed_values = child.path.is_some()
+                        && (child.values.is_some() || child.default_value.is_some());
+                    if stack_frames.len() < 64
+                        && !child.deactivated
+                        && child.deactivated_expr.is_none()
+                        && !child_has_computed_values
+                        && (sweep_eligible || self.shape_has_batchable_sparql(*ps))
+                    {
+                        let mut next_frames = Vec::with_capacity(stack_frames.len() + 1);
+                        next_frames.extend_from_slice(stack_frames);
+                        next_frames.push(*ps);
+                        self.validate_shape_batch(*ps, sorted_focus, &next_frames, results)?;
+                    } else {
+                        remaining.push(idx);
+                    }
                 }
                 _ => remaining.push(idx),
             }
@@ -892,18 +922,24 @@ impl<'a> Engine<'a> {
                         inverse,
                         sorted_focus,
                         &prepared,
-                        push_stack,
+                        stack_frames,
                         results,
                     )?;
                 } else if shape.path.is_none() {
                     let prepared = self.prepare_constraints(si, &remaining, sorted_focus.len())?;
-                    self.sweep_node_constraints(si, sorted_focus, &prepared, push_stack, results)?;
+                    self.sweep_node_constraints(
+                        si,
+                        sorted_focus,
+                        &prepared,
+                        stack_frames,
+                        results,
+                    )?;
                 } else {
                     results.extend(self.run_focus_slice(
                         si,
                         sorted_focus,
                         Some(&remaining),
-                        push_stack,
+                        stack_frames,
                     )?);
                 }
             } else {
@@ -911,7 +947,7 @@ impl<'a> Engine<'a> {
                     si,
                     sorted_focus,
                     Some(&remaining),
-                    push_stack,
+                    stack_frames,
                 )?);
             }
         }

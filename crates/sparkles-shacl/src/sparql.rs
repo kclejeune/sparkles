@@ -717,10 +717,13 @@ const MIN_SPARQL_BATCH_MEMORY: u64 = 64 * 1024;
 
 /// Whether a SELECT constraint query is safe to evaluate in set-oriented batches over
 /// `$this`, returning the rewritten pattern (with `$this` ensured in top-level `Project`
-/// and any non-empty `Group`). Returns `None` for constructs that require per-focus
-/// execution (`ORDER BY`, `LIMIT`/`OFFSET`, ungrouped aggregates, subqueries, `GRAPH`,
-/// `VALUES`, `MINUS`, `LATERAL`, `SERVICE`, `UNFOLD`).
-pub(crate) fn prepare_batched_select(q: &Query) -> Option<GraphPattern> {
+/// and any non-empty `Group`). Returns `(batched_pattern, this_projected)` where
+/// `this_projected` records whether the user query originally projected `$this` (so a
+/// synthetic `$this` routing column never leaks into `sh:message` templates). Returns
+/// `None` for constructs that require per-focus execution (`ORDER BY`, `LIMIT`/`OFFSET`,
+/// ungrouped aggregates, subqueries, `GRAPH`, `VALUES`, `MINUS`, `LATERAL`, `SERVICE`,
+/// `UNFOLD`, property functions, or volatile/custom expressions).
+pub(crate) fn prepare_batched_select(q: &Query) -> Option<(GraphPattern, bool)> {
     let Query::Select {
         dataset: None,
         pattern,
@@ -736,33 +739,54 @@ fn prepare_select_top(
     gp: &GraphPattern,
     seen_project: bool,
     seen_group: bool,
-) -> Option<GraphPattern> {
+) -> Option<(GraphPattern, bool)> {
     use GraphPattern as GP;
     match gp {
-        GP::Distinct { inner } if !seen_project && !seen_group => Some(GP::Distinct {
-            inner: Box::new(prepare_select_top(inner, false, false)?),
-        }),
-        GP::Reduced { inner } if !seen_project && !seen_group => Some(GP::Reduced {
-            inner: Box::new(prepare_select_top(inner, false, false)?),
-        }),
+        GP::Distinct { inner } if !seen_project && !seen_group => {
+            let (inner, this_projected) = prepare_select_top(inner, false, false)?;
+            Some((
+                GP::Distinct {
+                    inner: Box::new(inner),
+                },
+                this_projected,
+            ))
+        }
+        GP::Reduced { inner } if !seen_project && !seen_group => {
+            let (inner, this_projected) = prepare_select_top(inner, false, false)?;
+            Some((
+                GP::Reduced {
+                    inner: Box::new(inner),
+                },
+                this_projected,
+            ))
+        }
         GP::Project { inner, variables } if !seen_project && !seen_group => {
+            let this_projected = variables.iter().any(|v| v.as_str() == "this");
             let mut vars = variables.clone();
-            if !vars.iter().any(|v| v.as_str() == "this") {
+            if !this_projected {
                 vars.push(oxrdf::Variable::new_unchecked("this"));
             }
-            Some(GP::Project {
-                inner: Box::new(prepare_select_top(inner, true, false)?),
-                variables: vars,
-            })
+            let (inner, _) = prepare_select_top(inner, true, false)?;
+            Some((
+                GP::Project {
+                    inner: Box::new(inner),
+                    variables: vars,
+                },
+                this_projected,
+            ))
         }
         GP::Filter { expr, inner } if !seen_group => {
             if !expr_is_batchable(expr) {
                 return None;
             }
-            Some(GP::Filter {
-                expr: expr.clone(),
-                inner: Box::new(prepare_select_top(inner, seen_project, false)?),
-            })
+            let (inner, this_projected) = prepare_select_top(inner, seen_project, false)?;
+            Some((
+                GP::Filter {
+                    expr: expr.clone(),
+                    inner: Box::new(inner),
+                },
+                this_projected,
+            ))
         }
         GP::Extend {
             inner,
@@ -772,11 +796,15 @@ fn prepare_select_top(
             if !expr_is_batchable(expression) {
                 return None;
             }
-            Some(GP::Extend {
-                inner: Box::new(prepare_select_top(inner, seen_project, false)?),
-                variable: variable.clone(),
-                expression: expression.clone(),
-            })
+            let (inner, this_projected) = prepare_select_top(inner, seen_project, false)?;
+            Some((
+                GP::Extend {
+                    inner: Box::new(inner),
+                    variable: variable.clone(),
+                    expression: expression.clone(),
+                },
+                this_projected,
+            ))
         }
         GP::Assign {
             inner,
@@ -786,11 +814,15 @@ fn prepare_select_top(
             if !expr_is_batchable(expression) {
                 return None;
             }
-            Some(GP::Assign {
-                inner: Box::new(prepare_select_top(inner, seen_project, false)?),
-                variable: variable.clone(),
-                expression: expression.clone(),
-            })
+            let (inner, this_projected) = prepare_select_top(inner, seen_project, false)?;
+            Some((
+                GP::Assign {
+                    inner: Box::new(inner),
+                    variable: variable.clone(),
+                    expression: expression.clone(),
+                },
+                this_projected,
+            ))
         }
         GP::Group {
             inner,
@@ -805,8 +837,12 @@ fn prepare_select_top(
             for (_, agg) in aggregates {
                 match agg {
                     spargebra::algebra::AggregateExpression::CountSolutions { .. } => {}
-                    spargebra::algebra::AggregateExpression::FunctionCall { expr, .. } => {
-                        if !expr_is_batchable(expr) {
+                    spargebra::algebra::AggregateExpression::FunctionCall {
+                        name, expr, ..
+                    } => {
+                        if matches!(name, spargebra::algebra::AggregateFunction::Custom(_))
+                            || !expr_is_batchable(expr)
+                        {
                             return None;
                         }
                     }
@@ -820,17 +856,20 @@ fn prepare_select_top(
             if !vars.iter().any(|v| v.as_str() == "this") {
                 vars.insert(0, oxrdf::Variable::new_unchecked("this"));
             }
-            Some(GP::Group {
-                inner: inner.clone(),
-                variables: vars,
-                aggregates: aggregates.clone(),
-            })
+            Some((
+                GP::Group {
+                    inner: inner.clone(),
+                    variables: vars,
+                    aggregates: aggregates.clone(),
+                },
+                true,
+            ))
         }
         other => {
             if !body_is_batchable(other) {
                 return None;
             }
-            Some(other.clone())
+            Some((other.clone(), true))
         }
     }
 }
@@ -887,7 +926,16 @@ fn body_is_batchable(root: &GraphPattern) -> bool {
     let mut stack = vec![root];
     while let Some(gp) = stack.pop() {
         match gp {
-            GP::Bgp { .. } | GP::Path { .. } => {}
+            GP::Bgp { patterns } => {
+                if !crate::memo::bgp_is_plain(patterns) {
+                    return false;
+                }
+            }
+            GP::Path { path, .. } => {
+                if !crate::memo::path_is_plain(path) {
+                    return false;
+                }
+            }
             GP::Join { left, right } | GP::Union { left, right } => {
                 stack.push(left);
                 stack.push(right);
@@ -978,7 +1026,15 @@ fn expr_is_batchable(root: &spargebra::algebra::Expression) -> bool {
                 stack.push(b);
                 stack.push(c);
             }
-            E::FunctionCall(_, args) | E::Coalesce(args) => {
+            E::FunctionCall(f, args) => {
+                if !crate::memo::function_is_pure(f) {
+                    return false;
+                }
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            E::Coalesce(args) => {
                 for a in args {
                     stack.push(a);
                 }
@@ -1159,10 +1215,16 @@ impl Engine<'_> {
         Ok(ctx)
     }
 
-    /// Bounded chunk size for batched SHACL-SPARQL execution, or `None` when memory/row
-    /// limits are too tight for batching and per-focus execution should be used.
+    /// Bounded chunk size for batched SHACL-SPARQL execution, or `None` when result, row,
+    /// work, or memory limits require per-focus scalar execution to preserve exact scalar
+    /// budget and error ordering semantics.
     pub(crate) fn sparql_batch_chunk(&self) -> Option<usize> {
-        if self.max_results == Some(0) {
+        if self.has_result_cap() {
+            return None;
+        }
+        if let Some(q) = &self.query_limits
+            && (q.max_rows.is_some() || q.max_rows_produced.is_some() || q.work.is_some())
+        {
             return None;
         }
         let mut chunk = SPARQL_BATCH_CHUNK;
@@ -1176,12 +1238,6 @@ impl Engine<'_> {
                 return None;
             }
             chunk = chunk.min(((m / 1024) as usize).max(32));
-        }
-        if let Some(max_rows) = self.query_limits.as_ref().and_then(|q| q.max_rows) {
-            if max_rows < 64 {
-                return None;
-            }
-            chunk = chunk.min((max_rows / 4).max(32));
         }
         Some(chunk)
     }
@@ -1535,7 +1591,7 @@ impl Engine<'_> {
         let Some(chunk_size) = self.sparql_batch_chunk() else {
             return Ok(false);
         };
-        let Some(batched_pat) = prepare_batched_select(q) else {
+        let Some((batched_pat, this_projected)) = prepare_batched_select(q) else {
             return Ok(false);
         };
         let depth = depth::check_query(q)?;
@@ -1544,23 +1600,33 @@ impl Engine<'_> {
             let v_this = ctx.var("this");
             let mut chunks = sorted_focus.chunks(chunk_size);
             let first_chunk = chunks.next().expect("sorted_focus.len() >= 2");
-            let table0 = self.build_this_table(&ctx, v_this, first_chunk)?;
+            let table0 = Arc::new(self.build_this_table(&ctx, v_this, first_chunk)?);
             let mut node = {
                 let mut planner = Planner::new(&ctx);
                 self.bind_shape_constants(si, &ctx, &mut planner, params);
-                planner.plan_with_input_table(&batched_pat, &ActiveGraph::Default, table0)?
+                match planner.plan_with_input_table(&batched_pat, &ActiveGraph::Default, table0) {
+                    Ok(n) => n,
+                    Err(e) if is_recoverable_core_budget(&e) => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                }
             };
             #[cfg(test)]
             EMBEDDED_PLANS.with(|plans| plans.set(plans.get() + 1));
             let ctx = ctx.into_shared();
 
-            // Chunk 0
+            // Chunk 0 — if batching itself hits a row/memory budget before emitting anything,
+            // fall back cleanly to scalar per-focus execution for this constraint.
             self.check_limits()?;
-            let (table, _) = exec::execute(&ctx, &node)?;
+            let table = match exec::execute(&ctx, &node) {
+                Ok((table, _)) => table,
+                Err(e) if is_recoverable_core_budget(&e) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
             self.select_results_batch(
                 si,
                 &table,
                 &ctx,
+                this_projected,
                 messages,
                 source_constraint,
                 &component,
@@ -1574,25 +1640,82 @@ impl Engine<'_> {
             // Remaining chunks reuse the compiled plan without re-planning.
             for chunk in chunks {
                 self.check_limits()?;
-                let next_table = self.build_this_table(&ctx, v_this, chunk)?;
+                ctx.reset_rows_produced();
+                let next_table = Arc::new(self.build_this_table(&ctx, v_this, chunk)?);
                 node.replace_input_table(next_table);
-                let (table, _) = exec::execute(&ctx, &node)?;
-                self.select_results_batch(
-                    si,
-                    &table,
-                    &ctx,
-                    messages,
-                    source_constraint,
-                    &component,
-                    params,
-                    out,
-                )?;
+                match exec::execute(&ctx, &node) {
+                    Ok((table, _)) => {
+                        self.select_results_batch(
+                            si,
+                            &table,
+                            &ctx,
+                            this_projected,
+                            messages,
+                            source_constraint,
+                            &component,
+                            params,
+                            out,
+                        )?;
+                    }
+                    Err(e) if is_recoverable_core_budget(&e) => {
+                        self.run_select_scalar_chunk(
+                            si,
+                            q,
+                            chunk,
+                            messages,
+                            source_constraint,
+                            &component,
+                            params,
+                            out,
+                        )?;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
                 if out.stop() {
                     return Ok(true);
                 }
             }
             Ok(true)
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_select_scalar_chunk(
+        &self,
+        si: ShapeId,
+        q: &Query,
+        chunk: &[Id],
+        messages: &[Literal],
+        source_constraint: Option<&Term>,
+        component: &NamedNode,
+        params: &[(String, Term)],
+        out: &mut Out,
+    ) -> Result<()> {
+        for (i, &focus) in chunk.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                self.check_limits()?;
+            }
+            let mut binds = self.base_bindings(si, focus)?;
+            for (n, t) in params {
+                binds.push((n.as_str(), t.clone()));
+            }
+            let (table, ctx) = self.run_query(q, &binds)?;
+            self.select_results(
+                si,
+                &table,
+                &ctx,
+                focus,
+                messages,
+                source_constraint.cloned(),
+                component.clone(),
+                params,
+                out,
+            )?;
+            if out.stop() {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     fn build_this_table(
@@ -1631,6 +1754,7 @@ impl Engine<'_> {
         si: ShapeId,
         table: &Table,
         ctx: &Ctx,
+        this_projected: bool,
         messages: &[Literal],
         source_constraint: Option<&Term>,
         component: &NamedNode,
@@ -1693,6 +1817,9 @@ impl Engine<'_> {
                 _ => try_fill_template(messages, &|v| {
                     if let Some((_, t)) = params.iter().find(|(n, _)| n == v) {
                         return Ok(Some(display(t)));
+                    }
+                    if v == "this" && !this_projected {
+                        return Ok(None);
                     }
                     let Some(c) = table.col_of(ctx.var(v)) else {
                         return Ok(None);
@@ -1769,6 +1896,19 @@ pub(crate) struct AskBatchSession<'c> {
     compiled: Option<(sparkles_core::sparql::plan::Node, Arc<Ctx>)>,
 }
 
+fn is_recoverable_core_budget(err: &sparkles_core::Error) -> bool {
+    matches!(
+        err,
+        sparkles_core::Error::BudgetExceeded(b)
+            if matches!(
+                b.kind,
+                sparkles_core::BudgetKind::Rows
+                    | sparkles_core::BudgetKind::Memory
+                    | sparkles_core::BudgetKind::ServerMemory
+            )
+    )
+}
+
 impl AskBatchSession<'_> {
     pub(crate) fn run_chunk(
         &mut self,
@@ -1825,14 +1965,23 @@ impl AskBatchSession<'_> {
                     col_this.push(f_id);
                     col_val.push(v_id);
                 }
-                let input_table = Table {
+                let input_table = Arc::new(Table {
                     vars: vec![self.v_this, self.v_value],
                     cols: vec![col_this, col_val],
                     len: uniq.len(),
                     sorted: vec![self.v_this, self.v_value],
+                });
+                let res = match self.exec_batch(engine, input_table) {
+                    Ok(t) => t,
+                    Err(e) if is_recoverable_core_budget(&e) => {
+                        self.run_scalar_chunk(engine, shape, comp, &param, chunk, out)?;
+                        if out.stop() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
                 };
-                let (node, shared_ctx) = self.prepare_plan(engine, input_table)?;
-                let (res, _) = exec::execute(shared_ctx, node)?;
                 let c_this = res.col_of(self.v_this).ok_or_else(|| {
                     anyhow!("batched ASK missing $this column for shape {}", shape.node)
                 })?;
@@ -1874,14 +2023,23 @@ impl AskBatchSession<'_> {
                 uniq_vals.sort_unstable();
                 uniq_vals.dedup();
                 let len = uniq_vals.len();
-                let input_table = Table {
+                let input_table = Arc::new(Table {
                     vars: vec![self.v_value],
                     cols: vec![uniq_vals],
                     len,
                     sorted: vec![self.v_value],
+                });
+                let res = match self.exec_batch(engine, input_table) {
+                    Ok(t) => t,
+                    Err(e) if is_recoverable_core_budget(&e) => {
+                        self.run_scalar_chunk(engine, shape, comp, &param, chunk, out)?;
+                        if out.stop() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
                 };
-                let (node, shared_ctx) = self.prepare_plan(engine, input_table)?;
-                let (res, _) = exec::execute(shared_ctx, node)?;
                 let c_val = res.col_of(self.v_value).ok_or_else(|| {
                     anyhow!("batched ASK missing $value column for shape {}", shape.node)
                 })?;
@@ -1905,18 +2063,21 @@ impl AskBatchSession<'_> {
         Ok(())
     }
 
-    fn prepare_plan(
+    fn exec_batch(
         &mut self,
         engine: &Engine<'_>,
-        input_table: Table,
-    ) -> Result<(&mut sparkles_core::sparql::plan::Node, &Arc<Ctx>)> {
-        if let Some((node, _)) = &mut self.compiled {
+        input_table: Arc<Table>,
+    ) -> sparkles_core::Result<Table> {
+        if let Some((node, shared_ctx)) = &mut self.compiled {
+            shared_ctx.reset_rows_produced();
             node.replace_input_table(input_table);
+            let (res, _) = exec::execute(shared_ctx, node)?;
+            Ok(res)
         } else {
-            let ctx = self.ctx_slot.take().expect("ctx available");
+            let ctx_ref = self.ctx_slot.as_ref().expect("ctx available");
             let node = {
-                let mut planner = Planner::new(&ctx);
-                engine.bind_shape_constants(self.si, &ctx, &mut planner, &self.cc.bindings);
+                let mut planner = Planner::new(ctx_ref);
+                engine.bind_shape_constants(self.si, ctx_ref, &mut planner, &self.cc.bindings);
                 planner.plan_with_input_table(
                     &self.batched_pat,
                     &ActiveGraph::Default,
@@ -1925,11 +2086,43 @@ impl AskBatchSession<'_> {
             };
             #[cfg(test)]
             EMBEDDED_PLANS.with(|plans| plans.set(plans.get() + 1));
-            let shared_ctx = ctx.into_shared();
+            let shared_ctx = self.ctx_slot.take().expect("ctx available").into_shared();
             self.compiled = Some((node, shared_ctx));
+            let (node, shared_ctx) = self.compiled.as_mut().expect("compiled");
+            let (res, _) = exec::execute(shared_ctx, node)?;
+            Ok(res)
         }
-        let (node, shared_ctx) = self.compiled.as_mut().expect("compiled");
-        Ok((node, shared_ctx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_scalar_chunk(
+        &self,
+        engine: &Engine<'_>,
+        shape: &crate::shapes::Shape,
+        comp: &NamedNode,
+        param: &dyn Fn(&str) -> Option<String>,
+        chunk: &[(Id, Id)],
+        out: &mut Out,
+    ) -> Result<()> {
+        for (i, &(focus, value)) in chunk.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                engine.check_limits()?;
+            }
+            let mut binds = engine.base_bindings(self.si, focus)?;
+            for (n, t) in &self.cc.bindings {
+                binds.push((n.as_str(), t.clone()));
+            }
+            let vt = engine.term(value)?;
+            binds.push(("value", vt));
+            let (table, _) = engine.run_query(&self.cc.parsed, &binds)?;
+            if table.is_empty() {
+                self.report_ask_violation(engine, shape, comp, param, focus, value, out)?;
+                if out.stop() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2626,5 +2819,112 @@ mod tests {
         a.sort();
         b.sort();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn volatile_and_property_function_queries_fall_back_to_per_focus_plans() {
+        use crate::vocab::SH_NS;
+        use sparkles_core::io::{RdfFormat, Source};
+        use std::fmt::Write;
+
+        // 1. Value-only ASK with RAND() over 128 targets sharing one ex:p value must run
+        //    once per focus (128 plans), never collapsed into a single batched evaluation.
+        let mut data = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..128 {
+            writeln!(data, "ex:n{i} a ex:Item ; ex:p \"same\" .").unwrap();
+        }
+        let store = sparkles_core::store::Store::in_memory(Default::default());
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+
+        let rand_shapes = crate::Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> .
+                 @prefix ex: <http://ex.org/> .
+                 ex:RandComp a sh:ConstraintComponent ;
+                     sh:parameter [ sh:path ex:flag ] ;
+                     sh:validator [ sh:ask 'ASK {{ FILTER(RAND() < 0.5) }}' ] .
+                 ex:S a sh:NodeShape ;
+                     sh:targetClass ex:Item ;
+                     sh:property [ sh:path ex:p ; ex:flag true ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        super::take_embedded_plans();
+        let _ = crate::validate(
+            &snap,
+            &rand_shapes,
+            &crate::ValidateOptions {
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            super::take_embedded_plans(),
+            128,
+            "RAND() ASK must execute once per focus, not be batched or deduplicated"
+        );
+
+        // 2. BNODE() in SELECT must fall back to per-focus so every focus gets its own
+        //    query blank-node scope (matching validate_node lexical labels).
+        let bnode_shapes = crate::Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> .
+                 @prefix ex: <http://ex.org/> .
+                 ex:S a sh:NodeShape ;
+                     sh:targetNode ex:n0, ex:n1 ;
+                     sh:sparql [
+                         sh:message 'blank={{$b}}' ;
+                         sh:select 'SELECT $this (BNODE() AS ?b) WHERE {{ }}' ;
+                     ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        super::take_embedded_plans();
+        let report = crate::validate(
+            &snap,
+            &bnode_shapes,
+            &crate::ValidateOptions {
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(super::take_embedded_plans(), 2);
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(report.results[0].messages, report.results[1].messages);
+
+        // 3. ARQ property functions (including nested in OPTIONAL / EXISTS / paths) must
+        //    be rejected by the batch gate.
+        for q in [
+            "SELECT $this ?value WHERE { ?value <http://jena.apache.org/ARQ/property#str> $this }",
+            "SELECT $this ?value WHERE { OPTIONAL { ?value <http://jena.apache.org/ARQ/property#str> $this } }",
+            "SELECT $this WHERE { FILTER EXISTS { ?v <http://jena.apache.org/ARQ/property#str> $this } }",
+            "SELECT $this ?value WHERE { ?value <http://jena.apache.org/ARQ/property#str>+ $this }",
+        ] {
+            let parsed = sparkles_core::sparql::parse_query(q, None, &[]).unwrap();
+            assert!(
+                super::prepare_batched_select(&parsed).is_none(),
+                "expected batch gate to reject: {q}"
+            );
+        }
+        let ask_apf = sparkles_core::sparql::parse_query(
+            "ASK { ?text <http://jena.apache.org/ARQ/property#str> $value }",
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(super::prepare_batched_ask(&ask_apf).is_none());
     }
 }

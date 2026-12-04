@@ -1076,6 +1076,7 @@ fn execute_owned_with_diagnostics<'ctx>(
             Kind::Scan(_)
                 | Kind::RangeScan(..)
                 | Kind::Values(_)
+                | Kind::SharedValues(_)
                 | Kind::GraphNames(_)
                 | Kind::GraphBranches(_)
                 | Kind::Empty
@@ -1371,6 +1372,11 @@ fn run_node<'ctx>(
     let mut table = match &n.kind {
         Kind::Empty => Table::empty(n.vars.clone()),
         Kind::Values(t) => {
+            let (table, credit) = Materialized::clone_fast(ctx, t)?.into_fast_parts()?;
+            output_fast = Some(credit);
+            table
+        }
+        Kind::SharedValues(t) => {
             let (table, credit) = Materialized::clone_fast(ctx, t)?.into_fast_parts()?;
             output_fast = Some(credit);
             table
@@ -3182,7 +3188,7 @@ pub(super) fn leaf_rows<'ctx>(
             out.table.len = count;
             finish(out, Vec::new(), count == names.table.len())
         }
-        Kind::Values(_) | Kind::Empty => {
+        Kind::Values(_) | Kind::SharedValues(_) | Kind::Empty => {
             let (t, info) = execute_materialized(ctx, n)?;
             Ok(Some((t, info, true)))
         }
@@ -5488,7 +5494,12 @@ fn plain_cross_input(ctx: &Ctx, n: &Node) -> Result<bool> {
         examined += 1;
         if !matches!(
             n.kind,
-            Kind::Scan(_) | Kind::Values(_) | Kind::Project(_) | Kind::Sort(_) | Kind::Join { .. }
+            Kind::Scan(_)
+                | Kind::Values(_)
+                | Kind::SharedValues(_)
+                | Kind::Project(_)
+                | Kind::Sort(_)
+                | Kind::Join { .. }
         ) {
             return Ok(false);
         }

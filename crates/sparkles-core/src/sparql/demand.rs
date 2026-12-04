@@ -231,6 +231,7 @@ fn upper_rows(ctx: &Ctx, node: &Node, left: &mut usize, bytes: &mut u64) -> Opti
             scan_rows(ctx, spec)?
         }
         Kind::Values(table) => table.len() as u64,
+        Kind::SharedValues(table) => table.len() as u64,
         Kind::GraphNames(names) => names.table.len() as u64,
         Kind::Empty => 0,
         Kind::Project(_) | Kind::Distinct | Kind::Sort(_) => upper_rows(ctx, only()?, left, bytes)?,
@@ -350,6 +351,7 @@ fn plain(node: &Node, left: &mut usize) -> bool {
         Kind::Scan(_)
         | Kind::RangeScan(..)
         | Kind::Values(_)
+        | Kind::SharedValues(_)
         | Kind::GraphNames(_)
         | Kind::Empty
         | Kind::PatternScan(_)
@@ -432,6 +434,7 @@ fn first_cost(node: &Node, want: f64, left: &mut usize) -> f64 {
         | Kind::RangeScan(..)
         | Kind::PatternScan(_)
         | Kind::Values(_)
+        | Kind::SharedValues(_)
         | Kind::GraphNames(_) => whole * share(want, node.est),
         Kind::Empty => 0.0,
         Kind::Project(_) | Kind::Extend(..) | Kind::Filter(_) | Kind::IndexJoin(_)

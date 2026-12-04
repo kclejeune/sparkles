@@ -479,6 +479,7 @@ pub enum Kind {
     /// ORDER BY + LIMIT over a scan, read in value order (see [`OrderedTopK`])
     OrderedTopK(Box<OrderedTopK>),
     Values(Table),
+    SharedValues(Arc<Table>),
     GraphNames(Arc<PreparedGraphNames>),
     GraphBranches(Arc<PreparedGraphBranches>),
     Empty,
@@ -735,41 +736,19 @@ impl Node {
     }
 
     /// Replace every injected input-table leaf created by [`Planner::plan_with_input_table`]
-    /// with `table`, allowing a plan compiled once to execute over subsequent bounded chunks.
-    pub fn replace_input_table(&mut self, table: Table) {
-        let mut count = 0usize;
-        self.count_input_tables(&mut count);
-        if count == 0 {
-            return;
-        }
-        let mut rem = count;
-        let mut slot = Some(table);
-        self.replace_input_table_inner(&mut slot, &mut rem);
+    /// with `table`, sharing the single allocation across all branches via `Arc`.
+    pub fn replace_input_table(&mut self, table: Arc<Table>) {
+        self.replace_input_table_inner(&table);
     }
 
-    fn count_input_tables(&self, count: &mut usize) {
-        if matches!(self.kind, Kind::Values(_)) && self.desc == INPUT_TABLE_DESC {
-            *count += 1;
-        }
-        for child in &self.children {
-            child.count_input_tables(count);
-        }
-    }
-
-    fn replace_input_table_inner(&mut self, slot: &mut Option<Table>, rem: &mut usize) {
-        if matches!(self.kind, Kind::Values(_)) && self.desc == INPUT_TABLE_DESC {
-            *rem -= 1;
-            let next = if *rem == 0 {
-                slot.take().expect("input table slot")
-            } else {
-                slot.as_ref().expect("input table slot").clone()
-            };
-            self.est = next.len() as f64;
-            self.sorted = next.sorted.clone();
-            self.kind = Kind::Values(next);
+    fn replace_input_table_inner(&mut self, table: &Arc<Table>) {
+        if matches!(self.kind, Kind::SharedValues(_)) && self.desc == INPUT_TABLE_DESC {
+            self.est = table.len() as f64;
+            self.sorted = table.sorted.clone();
+            self.kind = Kind::SharedValues(Arc::clone(table));
         }
         for child in &mut self.children {
-            child.replace_input_table_inner(slot, rem);
+            child.replace_input_table_inner(table);
         }
     }
 
@@ -807,7 +786,7 @@ impl Node {
             Kind::Scan(_) => "IndexScan",
             Kind::RangeScan(..) => "IndexRangeScan",
             Kind::OrderedTopK(_) => "IndexTopK",
-            Kind::Values(_) => "Values",
+            Kind::Values(_) | Kind::SharedValues(_) => "Values",
             Kind::GraphNames(_) => "GraphNames",
             Kind::GraphBranches(_) => "GraphBranches",
             Kind::Empty => "Empty",
@@ -1024,8 +1003,8 @@ pub struct Planner<'a> {
     branch_shared_payload: std::cell::RefCell<Option<Reservation>>,
     pub subst: FxHashMap<VarId, Id>,
     /// Optional raw-`Id` input table injected into base join groups by
-    /// [`Planner::plan_with_input_table`].
-    input_table: Option<Table>,
+    /// [`Planner::plan_with_input_table`], shared across branches via `Arc`.
+    input_table: Option<Arc<Table>>,
     /// The variables of `subst` that a sub-select hides unless it projects them: a
     /// `LATERAL`'s substitutions, where a variable a sub-select does not project is a
     /// different variable. Initial bindings and EXISTS substitute everywhere.
@@ -1598,13 +1577,14 @@ impl<'a> Planner<'a> {
 
     // ------------------------------------------------------------------ plan ------
 
-    /// Plan `gp` with a pre-built raw-`Id` [`Table`] injected as a `Values` leaf across
-    /// base join groups, left-join sides, and union branches.
+    /// Plan `gp` with a pre-built raw-`Id` [`Table`] injected as a shared `Values` leaf
+    /// across base join groups, left-join sides, and union branches without duplicating its
+    /// columns per branch.
     pub fn plan_with_input_table(
         &mut self,
         gp: &GraphPattern,
         g: &ActiveGraph,
-        input: Table,
+        input: Arc<Table>,
     ) -> Result<Node> {
         let prev = self.input_table.replace(input);
         let result = self.plan(gp, g, Vec::new());
@@ -1616,7 +1596,12 @@ impl<'a> Planner<'a> {
         let t = self.input_table.as_ref()?;
         let vars = t.vars.clone();
         let est = t.len() as f64;
-        let mut n = Node::leaf(Kind::Values(t.clone()), vars, est, INPUT_TABLE_DESC.into());
+        let mut n = Node::leaf(
+            Kind::SharedValues(Arc::clone(t)),
+            vars,
+            est,
+            INPUT_TABLE_DESC.into(),
+        );
         n.sorted = t.sorted.clone();
         n.cost = est * 0.25;
         Some(n)

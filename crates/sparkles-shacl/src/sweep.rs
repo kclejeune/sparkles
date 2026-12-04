@@ -8,6 +8,7 @@
 //! numeric ranges, `sh:in`, `sh:class`, `sh:closed`) are pre-compiled once per shape and
 //! evaluated on raw `Id` tags/inline values where possible.
 
+use crate::memo::hash_bytes_for_len;
 use crate::path::CPath;
 use crate::report::ValidationResult;
 use crate::shapes::{Constraint, NodeKind, ShapeId, Tid};
@@ -16,7 +17,7 @@ use anyhow::Result;
 use oxrdf::vocab::xsd as xsd_iri;
 use oxrdf::{Literal, NamedNode, Term};
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::index::Perm;
 use sparkles_core::sparql::value::{self, Value};
@@ -31,11 +32,31 @@ pub(crate) const SWEEP_MIN_FOCUS: usize = 256;
 /// Target number of focus nodes per parallel sweep partition.
 const PAR_SWEEP_CHUNK: usize = 4_096;
 
-/// Upper bound on entries in a pre-materialized `sh:class` instance set (~6 MiB).
-const MAX_CLASS_INSTANCE_SET: usize = 262_144;
+/// Default aggregate byte upper bound across all pre-materialized `sh:class` instance
+/// sets prepared for a single shape (8 MiB).
+const DEFAULT_CLASS_CACHE_BYTES: usize = 8 << 20;
 
 /// Explicit memory budgets below this threshold skip `sh:class` instance-set caching.
 const MIN_CLASS_CACHE_BUDGET: u64 = 256 * 1024;
+
+#[cfg(test)]
+type FinalFlushHook = Option<Box<dyn FnMut()>>;
+#[cfg(test)]
+type ValuePollHook = Option<Box<dyn FnMut(usize)>>;
+
+#[cfg(test)]
+thread_local! {
+    static SWEEP_FINAL_FLUSH_HOOK: std::cell::RefCell<FinalFlushHook> =
+        const { std::cell::RefCell::new(None) };
+    static SWEEP_VALUE_POLL_HOOK: std::cell::RefCell<ValuePollHook> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_sweep_test_hooks(final_flush: FinalFlushHook, value_poll: ValuePollHook) {
+    SWEEP_FINAL_FLUSH_HOOK.with(|h| *h.borrow_mut() = final_flush);
+    SWEEP_VALUE_POLL_HOOK.with(|h| *h.borrow_mut() = value_poll);
+}
 
 /// If `path` simplifies to a single forward or inverse predicate, return `(predicate_id,
 /// is_inverse)`.
@@ -64,8 +85,9 @@ fn msg(s: String) -> Vec<Literal> {
 }
 
 pub(crate) enum PreparedClass {
-    /// Pre-materialized set of all SHACL instances of `class` (including subclasses).
-    Instances(FxHashSet<Id>),
+    /// Pre-materialized set of all SHACL instances of `class` (including subclasses),
+    /// shared across identical `sh:class` constraints in the same shape.
+    Instances(Arc<FxHashSet<Id>>),
     /// Subclass closure (`class` + all `rdfs:subClassOf*` subclasses), checked via
     /// zero-allocation `SPO` scan on `rdf:type`.
     Subclasses(Arc<FxHashSet<Id>>),
@@ -228,7 +250,7 @@ impl PreparedConstraint<'_> {
 }
 
 impl<'a> Engine<'a> {
-    fn class_instance_cap(&self) -> usize {
+    pub(crate) fn class_instance_budget_bytes(&self) -> usize {
         let mem = self
             .query_memory
             .into_iter()
@@ -236,8 +258,8 @@ impl<'a> Engine<'a> {
             .min();
         match mem {
             Some(m) if m < MIN_CLASS_CACHE_BUDGET => 0,
-            Some(m) => ((m / 16) as usize / 24).min(MAX_CLASS_INSTANCE_SET),
-            None => MAX_CLASS_INSTANCE_SET,
+            Some(m) => ((m / 16) as usize).min(DEFAULT_CLASS_CACHE_BYTES),
+            None => DEFAULT_CLASS_CACHE_BYTES,
         }
     }
 
@@ -249,7 +271,8 @@ impl<'a> Engine<'a> {
     ) -> Result<Vec<PreparedConstraint<'a>>> {
         let shape = &self.shapes.shapes[si];
         let mut out = Vec::with_capacity(indices.len());
-        let class_cap = self.class_instance_cap();
+        let mut remaining_class_bytes = self.class_instance_budget_bytes();
+        let mut cached_classes: FxHashMap<Id, Arc<FxHashSet<Id>>> = FxHashMap::default();
         let check = || self.check_data_scan();
 
         for &idx in indices {
@@ -259,38 +282,53 @@ impl<'a> Engine<'a> {
             let p = match c {
                 Constraint::Class(cls) => {
                     let cid = self.id(*cls);
-                    let subs = self.data.subclasses_checked(cid, check)?;
-                    let checker = if class_cap > 0 && is_stored(self.data.rdf_type) {
-                        let mut est = 0u64;
-                        let max_est = (focus_len as u64)
-                            .saturating_mul(8)
-                            .max(65_536)
-                            .min(class_cap as u64);
-                        for &sub in subs.iter() {
-                            if is_stored(sub) {
-                                est = est.saturating_add(
-                                    self.data
-                                        .snap
-                                        .count(Perm::Pos, &[self.data.rdf_type.0, sub.0])?,
-                                );
-                                if est > max_est {
-                                    break;
+                    let checker = if let Some(existing) = cached_classes.get(&cid) {
+                        PreparedClass::Instances(Arc::clone(existing))
+                    } else {
+                        let subs = self.data.subclasses_checked(cid, check)?;
+                        if remaining_class_bytes > 0 && is_stored(self.data.rdf_type) {
+                            let mut est = 0u64;
+                            let max_est = (focus_len as u64).saturating_mul(8).max(65_536);
+                            let mut fits = true;
+                            for &sub in subs.iter() {
+                                if is_stored(sub) {
+                                    est = est.saturating_add(
+                                        self.data
+                                            .snap
+                                            .count(Perm::Pos, &[self.data.rdf_type.0, sub.0])?,
+                                    );
+                                    if est > max_est
+                                        || hash_bytes_for_len::<Id>(est as usize)
+                                            > remaining_class_bytes
+                                    {
+                                        fits = false;
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        if est <= max_est {
-                            let instances = self.data.instances_checked(cid, check)?;
-                            if instances.len() <= class_cap {
-                                let set: FxHashSet<Id> = instances.into_iter().collect();
-                                PreparedClass::Instances(set)
+                            if fits {
+                                let instances = self.data.instances_checked(cid, check)?;
+                                let set_bytes = hash_bytes_for_len::<Id>(instances.len());
+                                if set_bytes <= remaining_class_bytes {
+                                    let set: Arc<FxHashSet<Id>> =
+                                        Arc::new(instances.into_iter().collect());
+                                    let actual_bytes = hash_bytes_for_len::<Id>(set.capacity());
+                                    if actual_bytes <= remaining_class_bytes {
+                                        remaining_class_bytes -= actual_bytes;
+                                        cached_classes.insert(cid, Arc::clone(&set));
+                                        PreparedClass::Instances(set)
+                                    } else {
+                                        PreparedClass::Subclasses(subs)
+                                    }
+                                } else {
+                                    PreparedClass::Subclasses(subs)
+                                }
                             } else {
                                 PreparedClass::Subclasses(subs)
                             }
                         } else {
                             PreparedClass::Subclasses(subs)
                         }
-                    } else {
-                        PreparedClass::Subclasses(subs)
                     };
                     PreparedConstraint::Class {
                         cls_tid: *cls,
@@ -434,7 +472,16 @@ impl<'a> Engine<'a> {
                     checker,
                     component,
                 } => {
-                    for &v in values {
+                    for (idx, &v) in values.iter().enumerate() {
+                        if idx.is_multiple_of(256) {
+                            #[cfg(test)]
+                            SWEEP_VALUE_POLL_HOOK.with(|h| {
+                                if let Some(f) = h.borrow_mut().as_mut() {
+                                    f(idx);
+                                }
+                            });
+                            self.check_limits()?;
+                        }
                         let ok = match checker {
                             PreparedClass::Instances(set) => set.contains(&v),
                             PreparedClass::Subclasses(subs) => {
@@ -475,7 +522,16 @@ impl<'a> Engine<'a> {
                     fast,
                     component,
                 } => {
-                    for &v in values {
+                    for (idx, &v) in values.iter().enumerate() {
+                        if idx.is_multiple_of(256) {
+                            #[cfg(test)]
+                            SWEEP_VALUE_POLL_HOOK.with(|h| {
+                                if let Some(f) = h.borrow_mut().as_mut() {
+                                    f(idx);
+                                }
+                            });
+                            self.check_limits()?;
+                        }
                         if !fast.matches(self, dt, v)? {
                             self.report(
                                 out,
@@ -499,7 +555,16 @@ impl<'a> Engine<'a> {
                     }
                 }
                 PreparedConstraint::NodeKind { kind, component } => {
-                    for &v in values {
+                    for (idx, &v) in values.iter().enumerate() {
+                        if idx.is_multiple_of(256) {
+                            #[cfg(test)]
+                            SWEEP_VALUE_POLL_HOOK.with(|h| {
+                                if let Some(f) = h.borrow_mut().as_mut() {
+                                    f(idx);
+                                }
+                            });
+                            self.check_limits()?;
+                        }
                         let ok = match self.data.snap.term_kind(v) {
                             TermKind::Iri => kind.matches(true, false, false),
                             TermKind::BNode => kind.matches(false, true, false),
@@ -545,7 +610,16 @@ impl<'a> Engine<'a> {
                     fast_i64,
                     component,
                 } => {
-                    for &v in values {
+                    for (idx, &v) in values.iter().enumerate() {
+                        if idx.is_multiple_of(256) {
+                            #[cfg(test)]
+                            SWEEP_VALUE_POLL_HOOK.with(|h| {
+                                if let Some(f) = h.borrow_mut().as_mut() {
+                                    f(idx);
+                                }
+                            });
+                            self.check_limits()?;
+                        }
                         let ok = if v.tag() == Tag::Int
                             && let Some(b) = *fast_i64
                         {
@@ -586,7 +660,22 @@ impl<'a> Engine<'a> {
                     want,
                     component,
                 } => {
-                    if !values.contains(want) {
+                    let mut found = false;
+                    for (chunk_idx, chunk) in values.chunks(256).enumerate() {
+                        #[cfg(test)]
+                        SWEEP_VALUE_POLL_HOOK.with(|h| {
+                            if let Some(f) = h.borrow_mut().as_mut() {
+                                f(chunk_idx * 256);
+                            }
+                        });
+                        let _ = chunk_idx;
+                        self.check_limits()?;
+                        if chunk.contains(want) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
                         self.report(
                             out,
                             si,
@@ -605,7 +694,16 @@ impl<'a> Engine<'a> {
                     component,
                 } => {
                     let use_bsearch = allowed.len() > 16;
-                    for &v in values {
+                    for (idx, &v) in values.iter().enumerate() {
+                        if idx.is_multiple_of(256) {
+                            #[cfg(test)]
+                            SWEEP_VALUE_POLL_HOOK.with(|h| {
+                                if let Some(f) = h.borrow_mut().as_mut() {
+                                    f(idx);
+                                }
+                            });
+                            self.check_limits()?;
+                        }
                         let ok = if use_bsearch {
                             allowed.binary_search(&v).is_ok()
                         } else {
@@ -643,7 +741,16 @@ impl<'a> Engine<'a> {
                     component,
                 } => {
                     let use_bsearch = allowed_sorted.len() > 16;
-                    for &v in values {
+                    for (idx, &v) in values.iter().enumerate() {
+                        if idx.is_multiple_of(256) {
+                            #[cfg(test)]
+                            SWEEP_VALUE_POLL_HOOK.with(|h| {
+                                if let Some(f) = h.borrow_mut().as_mut() {
+                                    f(idx);
+                                }
+                            });
+                            self.check_limits()?;
+                        }
                         let edges = if self.controls.active() {
                             self.data.out_edges_checked(v, || self.check_data_scan())?
                         } else {
@@ -702,7 +809,7 @@ impl<'a> Engine<'a> {
         si: ShapeId,
         sorted_focus: &[Id],
         prepared: &[PreparedConstraint<'_>],
-        push_stack: bool,
+        stack_frames: &[ShapeId],
         results: &mut Vec<ValidationResult>,
     ) -> Result<()> {
         let run_chunk = |chunk: &[Id]| -> Result<Vec<ValidationResult>> {
@@ -712,15 +819,16 @@ impl<'a> Engine<'a> {
                 if i.is_multiple_of(256) {
                     self.check_limits()?;
                 }
-                if push_stack {
-                    cx.push_frame(si, f);
+                for &frame in stack_frames {
+                    cx.push_frame(frame, f);
                 }
                 let r = self.eval_prepared_constraints(si, f, &[f], prepared, &mut out, &mut cx);
-                if push_stack {
+                for _ in 0..stack_frames.len() {
                     cx.pop_frame();
                 }
                 r?;
             }
+            self.check_limits()?;
             Ok(out.results)
         };
         if self.parallel && sorted_focus.len() >= 512 {
@@ -737,6 +845,7 @@ impl<'a> Engine<'a> {
         } else {
             results.extend(run_chunk(sorted_focus)?);
         }
+        self.check_limits()?;
         Ok(())
     }
 
@@ -750,7 +859,7 @@ impl<'a> Engine<'a> {
         inverse: bool,
         sorted_focus: &[Id],
         prepared: &[PreparedConstraint<'_>],
-        push_stack: bool,
+        stack_frames: &[ShapeId],
         results: &mut Vec<ValidationResult>,
     ) -> Result<()> {
         if sorted_focus.is_empty() || prepared.is_empty() {
@@ -767,6 +876,7 @@ impl<'a> Engine<'a> {
         // Fast exit when the predicate has zero triples in the store.
         if pred_count == 0 {
             if !has_empty_sensitive {
+                self.check_limits()?;
                 return Ok(());
             }
             let run_empty = |chunk: &[Id]| -> Result<Vec<ValidationResult>> {
@@ -776,15 +886,16 @@ impl<'a> Engine<'a> {
                     if i.is_multiple_of(256) {
                         self.check_limits()?;
                     }
-                    if push_stack {
-                        cx.push_frame(si, f);
+                    for &frame in stack_frames {
+                        cx.push_frame(frame, f);
                     }
                     let r = self.eval_prepared_constraints(si, f, &[], prepared, &mut out, &mut cx);
-                    if push_stack {
+                    for _ in 0..stack_frames.len() {
                         cx.pop_frame();
                     }
                     r?;
                 }
+                self.check_limits()?;
                 Ok(out.results)
             };
             if self.parallel && sorted_focus.len() >= 512 {
@@ -801,6 +912,7 @@ impl<'a> Engine<'a> {
             } else {
                 results.extend(run_empty(sorted_focus)?);
             }
+            self.check_limits()?;
             return Ok(());
         }
 
@@ -814,12 +926,12 @@ impl<'a> Engine<'a> {
             let mut cx = Cx::default();
             if use_pso_sweep {
                 self.sweep_pso_chunk(perm, pred, chunk, has_empty_sensitive, |f, vals| {
-                    if push_stack {
-                        cx.push_frame(si, f);
+                    for &frame in stack_frames {
+                        cx.push_frame(frame, f);
                     }
                     let r =
                         self.eval_prepared_constraints(si, f, vals, prepared, &mut out, &mut cx);
-                    if push_stack {
+                    for _ in 0..stack_frames.len() {
                         cx.pop_frame();
                     }
                     r
@@ -839,16 +951,17 @@ impl<'a> Engine<'a> {
                     if vals.is_empty() && !has_empty_sensitive {
                         continue;
                     }
-                    if push_stack {
-                        cx.push_frame(si, f);
+                    for &frame in stack_frames {
+                        cx.push_frame(frame, f);
                     }
                     let r =
                         self.eval_prepared_constraints(si, f, &vals, prepared, &mut out, &mut cx);
-                    if push_stack {
+                    for _ in 0..stack_frames.len() {
                         cx.pop_frame();
                     }
                     r?;
                 }
+                self.check_limits()?;
             }
             Ok(out.results)
         };
@@ -870,6 +983,7 @@ impl<'a> Engine<'a> {
         } else {
             results.extend(run_chunk(sorted_focus)?);
         }
+        self.check_limits()?;
         Ok(())
     }
 
@@ -1077,6 +1191,12 @@ impl<'a> Engine<'a> {
         if fi < chunk.len() {
             if !vals.is_empty() || call_on_empty {
                 on_focus(chunk[fi], &vals)?;
+                #[cfg(test)]
+                SWEEP_FINAL_FLUSH_HOOK.with(|h| {
+                    if let Some(f) = h.borrow_mut().as_mut() {
+                        f();
+                    }
+                });
             }
             fi += 1;
         }
@@ -1089,6 +1209,219 @@ impl<'a> Engine<'a> {
                 fi += 1;
             }
         }
+        self.check_limits()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn prepared_class_bytes(prepared: &[PreparedConstraint<'_>]) -> usize {
+    let mut seen: FxHashSet<usize> = FxHashSet::default();
+    let mut total = 0usize;
+    for p in prepared {
+        if let PreparedConstraint::Class {
+            checker: PreparedClass::Instances(set),
+            ..
+        } = p
+        {
+            let ptr = Arc::as_ptr(set) as usize;
+            if seen.insert(ptr) {
+                total += hash_bytes_for_len::<Id>(set.capacity());
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::DataGraph;
+    use crate::shapes::Shapes;
+    use crate::validate::ValidateOptions;
+    use crate::vocab::SH_NS;
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+    use std::fmt::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct HookGuard;
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            set_sweep_test_hooks(None, None);
+        }
+    }
+
+    #[test]
+    fn aggregate_class_instance_budget_caps_total_bytes_across_many_constraints() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..500 {
+            writeln!(ttl, "ex:x{i} a ex:Target ; ex:v ex:inst{} .", i % 200).unwrap();
+        }
+        for c in 0..80 {
+            for j in 0..200 {
+                writeln!(ttl, "ex:inst{j} a ex:C{c} .").unwrap();
+            }
+        }
+        store
+            .load(&[Source::from_bytes(
+                ttl.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+
+        let mut shape_ttl = format!(
+            "@prefix sh: <{SH_NS}> .\n@prefix ex: <http://ex.org/> .\n\
+             ex:S a sh:NodeShape ; sh:targetClass ex:Target ; sh:property [\n  sh:path ex:v ;\n"
+        );
+        for c in 0..80 {
+            writeln!(shape_ttl, "  sh:class ex:C{c} ;").unwrap();
+        }
+        shape_ttl.push_str("] .\n");
+        let shapes = Shapes::parse(&shape_ttl, RdfFormat::Turtle, None).unwrap();
+
+        let opts = ValidateOptions {
+            parallel: false,
+            query_memory: Some(256 * 1024),
+            ..Default::default()
+        };
+        let (dg, ids) = DataGraph::new(snap.clone(), None, &[], &[], &shapes).unwrap();
+        let engine = Engine::new(&shapes, &dg, ids, &opts).unwrap();
+        let prop_si = shapes
+            .shapes
+            .iter()
+            .position(|s| s.path.is_some())
+            .expect("property shape");
+        let indices: Vec<usize> = (0..shapes.shapes[prop_si].constraints.len()).collect();
+        let prepared = engine.prepare_constraints(prop_si, &indices, 500).unwrap();
+        let used = prepared_class_bytes(&prepared);
+        let budget = engine.class_instance_budget_bytes();
+        assert!(
+            used <= budget,
+            "aggregate prepared sh:class bytes {used} exceeded budget {budget}"
+        );
+        // With 80 classes of 200 instances each (~2304 B each), only a subset should be
+        // materialized while the rest fall back cleanly to subclass scans.
+        let materialized = prepared
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    PreparedConstraint::Class {
+                        checker: PreparedClass::Instances(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(materialized > 0 && materialized < 80);
+
+        let report = crate::validate(&snap, &shapes, &opts).unwrap();
+        assert!(report.conforms);
+    }
+
+    #[test]
+    fn prepared_sweep_observes_cancellation_inside_value_loop_and_after_final_callback() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..256 {
+            writeln!(ttl, "ex:x{i:03} a ex:Target ; ex:v 1 .").unwrap();
+        }
+        // Give the last focus 16,000 valid integer values so direct-Id value loops run
+        // well past multiple 256-value polling boundaries.
+        for j in 2..16_002 {
+            writeln!(ttl, "ex:x255 ex:v {j} .").unwrap();
+        }
+        store
+            .load(&[Source::from_bytes(
+                ttl.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+
+        let shapes = Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> .
+                 @prefix ex: <http://ex.org/> .
+                 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+                 ex:S a sh:NodeShape ;
+                     sh:targetClass ex:Target ;
+                     sh:property [
+                         sh:path ex:v ;
+                         sh:datatype xsd:integer ;
+                         sh:minInclusive 0 ;
+                     ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+
+        // 1. Cancel mid-way through a 16,000-value direct-Id loop (at idx == 1024).
+        {
+            let _guard = HookGuard;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let c_hook = Arc::clone(&cancel);
+            set_sweep_test_hooks(
+                None,
+                Some(Box::new(move |idx| {
+                    if idx >= 1024 {
+                        c_hook.store(true, Ordering::Relaxed);
+                    }
+                })),
+            );
+            let err = crate::validate(
+                &snap,
+                &shapes,
+                &ValidateOptions {
+                    parallel: false,
+                    cancel: Some(cancel),
+                    ..Default::default()
+                },
+            )
+            .expect_err("cancellation inside direct-Id value loop must fail");
+            assert!(
+                matches!(
+                    err.downcast_ref::<sparkles_core::Error>(),
+                    Some(sparkles_core::Error::Cancelled)
+                ),
+                "expected Cancelled, got {err:#}"
+            );
+        }
+
+        // 2. Cancel right at the final focus callback boundary after all values complete.
+        {
+            let _guard = HookGuard;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let c_hook = Arc::clone(&cancel);
+            set_sweep_test_hooks(
+                Some(Box::new(move || {
+                    c_hook.store(true, Ordering::Relaxed);
+                })),
+                None,
+            );
+            let err = crate::validate(
+                &snap,
+                &shapes,
+                &ValidateOptions {
+                    parallel: false,
+                    cancel: Some(cancel),
+                    ..Default::default()
+                },
+            )
+            .expect_err("cancellation at final sweep callback boundary must fail");
+            assert!(
+                matches!(
+                    err.downcast_ref::<sparkles_core::Error>(),
+                    Some(sparkles_core::Error::Cancelled)
+                ),
+                "expected Cancelled, got {err:#}"
+            );
+        }
     }
 }

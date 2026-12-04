@@ -731,6 +731,7 @@ mod on {
             Kind::Scan(_)
             | Kind::RangeScan(..)
             | Kind::Values(_)
+            | Kind::SharedValues(_)
             | Kind::VectorSearch(_)
             | Kind::HybridSearch(_)
             | Kind::SpatialScan(_)
