@@ -426,9 +426,7 @@ mod tests {
         assert_eq!(meta_ask.kind, QueryKind::Ask);
         assert_eq!(meta_ask.kind_name(), "ask");
         assert!(meta_ask.variables.is_empty());
-        let mut ask_params = meta_ask.parameters.clone();
-        ask_params.sort();
-        assert_eq!(ask_params, vec!["o", "s"]);
+        assert_eq!(meta_ask.parameters, vec!["o", "s"]);
 
         let con = "CONSTRUCT { ?s <urn:p> ?o } WHERE { ?s <urn:q> ?o }";
         let parsed_con = crate::sparql::parse_query(con, None, &[]).unwrap();
@@ -467,9 +465,7 @@ mod tests {
         let meta_nbsp_ask = inspect_sse(&parsed_nbsp_ask.to_sse(), nbsp_ask);
         assert_eq!(meta_nbsp_ask.kind, QueryKind::Ask);
         assert!(meta_nbsp_ask.variables.is_empty());
-        let mut nbsp_ask_params = meta_nbsp_ask.parameters.clone();
-        nbsp_ask_params.sort();
-        assert_eq!(nbsp_ask_params, vec!["s", "v"]);
+        assert_eq!(meta_nbsp_ask.parameters, vec!["s", "v"]);
 
         let nbsp_sel = "SELECT ?s WHERE { ?s <http://example.org/p\u{00a0}?ghost)> ?v }";
         let parsed_nbsp_sel = crate::sparql::parse_query(nbsp_sel, None, &[]).unwrap();
