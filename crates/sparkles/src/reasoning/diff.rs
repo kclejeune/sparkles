@@ -359,26 +359,26 @@ fn compare_resolved(
         let b = analysis::stored(&to_dataset, to, &program, &to_options, control, a.bytes)?;
         (a, b)
     } else {
-        let a = analysis::analyze(
+        let a = analysis::analyze(analysis::AnalyzeRequest {
             dataset,
-            from,
-            &program,
-            &from_options,
+            snapshot: from,
+            program: &program,
+            options: &from_options,
             control,
-            0,
-            None,
-            &[],
-        )?;
-        let b = analysis::analyze(
+            retained: 0,
+            subset: None,
+            checks: &[],
+        })?;
+        let b = analysis::analyze(analysis::AnalyzeRequest {
             dataset,
-            to,
-            &program,
-            &to_options,
+            snapshot: to,
+            program: &program,
+            options: &to_options,
             control,
-            a.bytes,
-            None,
-            &[],
-        )?;
+            retained: a.bytes,
+            subset: None,
+            checks: &[],
+        })?;
         (a, b)
     };
     delta(
@@ -625,16 +625,16 @@ mod review_regressions {
         });
         let control = AnalysisControl::new(&request.analysis).unwrap();
         let program = analysis::program(&dataset, &request.analysis).unwrap();
-        let a = analysis::analyze(
-            &dataset,
-            &snapshot,
-            &program,
-            &request.analysis,
-            &control,
-            0,
-            None,
-            &[],
-        )
+        let a = analysis::analyze(analysis::AnalyzeRequest {
+            dataset: &dataset,
+            snapshot: &snapshot,
+            program: &program,
+            options: &request.analysis,
+            control: &control,
+            retained: 0,
+            subset: None,
+            checks: &[],
+        })
         .unwrap();
         dataset
             .update(&format!(
@@ -642,16 +642,16 @@ mod review_regressions {
                 "a".repeat(32768)
             ))
             .unwrap();
-        let b = analysis::analyze(
-            &dataset,
-            &snapshot,
-            &program,
-            &request.analysis,
-            &control,
-            a.bytes,
-            None,
-            &[],
-        )
+        let b = analysis::analyze(analysis::AnalyzeRequest {
+            dataset: &dataset,
+            snapshot: &snapshot,
+            program: &program,
+            options: &request.analysis,
+            control: &control,
+            retained: a.bytes,
+            subset: None,
+            checks: &[],
+        })
         .unwrap();
         delta(
             a,
@@ -695,27 +695,27 @@ mod review_regressions {
         let control = AnalysisControl::new(&request.analysis).unwrap();
         let program = analysis::program(&dataset, &request.analysis).unwrap();
         let states = || {
-            let a = analysis::analyze(
-                &dataset,
-                &older,
-                &program,
-                &request.analysis,
-                &control,
-                0,
-                None,
-                &[],
-            )
+            let a = analysis::analyze(analysis::AnalyzeRequest {
+                dataset: &dataset,
+                snapshot: &older,
+                program: &program,
+                options: &request.analysis,
+                control: &control,
+                retained: 0,
+                subset: None,
+                checks: &[],
+            })
             .unwrap();
-            let b = analysis::analyze(
-                &dataset,
-                &newer,
-                &program,
-                &request.analysis,
-                &control,
-                a.bytes,
-                None,
-                &[],
-            )
+            let b = analysis::analyze(analysis::AnalyzeRequest {
+                dataset: &dataset,
+                snapshot: &newer,
+                program: &program,
+                options: &request.analysis,
+                control: &control,
+                retained: a.bytes,
+                subset: None,
+                checks: &[],
+            })
             .unwrap();
             (a, b)
         };
@@ -871,16 +871,16 @@ mod review_regressions {
         });
         let control = AnalysisControl::new(&request.analysis).unwrap();
         let program = request.analysis.program.as_ref().unwrap();
-        let error = match analysis::analyze(
-            &dataset,
-            &snapshot,
+        let error = match analysis::analyze(analysis::AnalyzeRequest {
+            dataset: &dataset,
+            snapshot: &snapshot,
             program,
-            &request.analysis,
-            &control,
-            0,
-            None,
-            &[],
-        ) {
+            options: &request.analysis,
+            control: &control,
+            retained: 0,
+            subset: None,
+            checks: &[],
+        }) {
             Err(error) => error,
             Ok(state) => panic!(
                 "recursive closure unexpectedly stopped: {:?}",

@@ -733,16 +733,16 @@ fn corrupt_and_truncated_persisted_files_fail_safely_and_recover() {
         let ds = Dataset::open(dir.path()).unwrap();
         let snap = ds.store().snapshot();
         let expected = InputKey::of(&ds.ontology(), &req, &snap);
-        let direct = persist::read_slot(
-            dir.path(),
-            persist::SlotKey::terminology(false),
-            ds.store().branch_id(),
-            &snap,
-            snap.commit,
-            &expected,
-            &QueryOptions::default(),
-            None,
-        );
+        let direct = persist::read_slot(persist::ReadSlotRequest {
+            root: dir.path(),
+            slot: persist::SlotKey::terminology(false),
+            bound_store_id: ds.store().branch_id(),
+            snap: &snap,
+            head_commit: snap.commit,
+            expected_input: &expected,
+            opts: &QueryOptions::default(),
+            pool: None,
+        });
         assert!(
             matches!(direct, Err(Error::Corrupt(_))),
             "{label}: expected Corrupt, got {:?}",
@@ -1613,16 +1613,16 @@ fn r1_p1_4_excluded_decoding_pre_admits_json_before_value_tree_expansion() {
         ..Default::default()
     };
     let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), &snap);
-    let err = persist::read_slot(
-        dir.path(),
+    let err = persist::read_slot(persist::ReadSlotRequest {
+        root: dir.path(),
         slot,
-        ds.store().branch_id(),
-        &snap,
-        snap.commit,
-        &expected,
-        &tight,
-        None,
-    )
+        bound_store_id: ds.store().branch_id(),
+        snap: &snap,
+        head_commit: snap.commit,
+        expected_input: &expected,
+        opts: &tight,
+        pool: None,
+    })
     .err()
     .expect("must refuse oversized JSON value tree under tight budget");
     assert!(
@@ -2092,16 +2092,16 @@ fn r1_p2_10_semantic_taxonomy_corruption_and_varint_tenth_byte_rejected() {
     let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), &snap);
     for (label, body) in cases {
         std::fs::write(&slot_path, wrap_spkclsf_v1(&body)).unwrap();
-        let res = persist::read_slot(
-            dir.path(),
+        let res = persist::read_slot(persist::ReadSlotRequest {
+            root: dir.path(),
             slot,
-            ds.store().branch_id(),
-            &snap,
-            snap.commit,
-            &expected,
-            &QueryOptions::default(),
-            None,
-        );
+            bound_store_id: ds.store().branch_id(),
+            snap: &snap,
+            head_commit: snap.commit,
+            expected_input: &expected,
+            opts: &QueryOptions::default(),
+            pool: None,
+        });
         assert!(
             matches!(res, Err(Error::Corrupt(_))),
             "case '{label}': expected Error::Corrupt, got {}",
@@ -2132,16 +2132,16 @@ fn r1_p2_10_semantic_taxonomy_corruption_and_varint_tenth_byte_rejected() {
     // Wait: if generation becomes "", pin check returns MismatchedPin (Ok) instead of Corrupt!
     overflow_body.extend_from_slice(&bad_varint_body[56 + 1 + gen_len..]);
     std::fs::write(&slot_path, wrap_spkclsf_v1(&overflow_body)).unwrap();
-    let res = persist::read_slot(
-        dir.path(),
+    let res = persist::read_slot(persist::ReadSlotRequest {
+        root: dir.path(),
         slot,
-        ds.store().branch_id(),
-        &snap,
-        snap.commit,
-        &expected,
-        &QueryOptions::default(),
-        None,
-    );
+        bound_store_id: ds.store().branch_id(),
+        snap: &snap,
+        head_commit: snap.commit,
+        expected_input: &expected,
+        opts: &QueryOptions::default(),
+        pool: None,
+    });
     assert!(
         matches!(res, Err(Error::Corrupt(_))),
         "10th-byte varint overflow (0x02 << 63) must return Error::Corrupt, got {}",
@@ -2532,16 +2532,16 @@ fn r3_p1_typed_exclusion_conversion_honors_cancellation_and_deadline() {
             deadline,
             ..Default::default()
         };
-        let outcome = persist::read_slot(
-            dir.path(),
+        let outcome = persist::read_slot(persist::ReadSlotRequest {
+            root: dir.path(),
             slot,
-            ds.store().branch_id(),
-            &snap,
-            snap.commit,
-            &expected,
-            &opts,
-            None,
-        );
+            bound_store_id: ds.store().branch_id(),
+            snap: &snap,
+            head_commit: snap.commit,
+            expected_input: &expected,
+            opts: &opts,
+            pool: None,
+        });
         persist::TYPED_DECODE_POLL.with(|hook| hook.borrow_mut().take());
         outcomes.push(outcome.err());
     }
@@ -2819,16 +2819,16 @@ fn r3_taxonomy_consistency_mismatch(consistent: bool) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, wrap_spkclsf_v1(&body)).unwrap();
     let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), &snap);
-    let outcome = persist::read_slot(
-        dir.path(),
+    let outcome = persist::read_slot(persist::ReadSlotRequest {
+        root: dir.path(),
         slot,
-        ds.store().branch_id(),
-        &snap,
-        snap.commit,
-        &expected,
-        &QueryOptions::default(),
-        None,
-    );
+        bound_store_id: ds.store().branch_id(),
+        snap: &snap,
+        head_commit: snap.commit,
+        expected_input: &expected,
+        opts: &QueryOptions::default(),
+        pool: None,
+    });
     assert!(
         matches!(outcome, Err(Error::Corrupt(_))),
         "contradictory consistency bit was not rejected"
@@ -2917,16 +2917,16 @@ fn r4_consistency_fixture(consistent: bool, tag: u8) -> Result<persist::LoadOutc
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, wrap_spkclsf_v1(&body)).unwrap();
     let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), &snap);
-    persist::read_slot(
-        dir.path(),
+    persist::read_slot(persist::ReadSlotRequest {
+        root: dir.path(),
         slot,
-        ds.store().branch_id(),
-        &snap,
-        snap.commit,
-        &expected,
-        &QueryOptions::default(),
-        None,
-    )
+        bound_store_id: ds.store().branch_id(),
+        snap: &snap,
+        head_commit: snap.commit,
+        expected_input: &expected,
+        opts: &QueryOptions::default(),
+        pool: None,
+    })
 }
 
 #[test]

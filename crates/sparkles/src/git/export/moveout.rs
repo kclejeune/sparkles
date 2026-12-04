@@ -6,7 +6,7 @@ use super::*;
 use std::ffi::{CStr, CString};
 
 #[cfg(unix)]
-use super::dirfd_ops::VerifiedDir as Dir;
+use super::dirfd::VerifiedDir as Dir;
 #[cfg(not(unix))]
 use path_ops::Dir;
 

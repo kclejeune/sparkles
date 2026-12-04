@@ -194,23 +194,43 @@ pub fn clone_into(
     progress: Option<ProgressFn>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<CloneReport> {
-    clone_into_controlled(
-        store, name, reasoning, tmp, dst, spec, progress, cancel, None,
-    )
+    clone_into_controlled(CloneIntoRequest {
+        store,
+        name,
+        reasoning,
+        tmp,
+        dst,
+        spec,
+        progress,
+        cancel,
+        control: None,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn clone_into_controlled(
-    store: &Store,
-    name: &str,
-    reasoning: Option<ReasoningInfo>,
-    tmp: &Path,
-    dst: &Path,
-    spec: &Spec,
-    progress: Option<ProgressFn>,
-    cancel: Option<Arc<AtomicBool>>,
-    control: Option<&crate::task::Control>,
-) -> Result<CloneReport> {
+pub(crate) struct CloneIntoRequest<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) name: &'a str,
+    pub(crate) reasoning: Option<ReasoningInfo>,
+    pub(crate) tmp: &'a Path,
+    pub(crate) dst: &'a Path,
+    pub(crate) spec: &'a Spec,
+    pub(crate) progress: Option<ProgressFn>,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+    pub(crate) control: Option<&'a crate::task::Control>,
+}
+
+pub(crate) fn clone_into_controlled(req: CloneIntoRequest<'_>) -> Result<CloneReport> {
+    let CloneIntoRequest {
+        store,
+        name,
+        reasoning,
+        tmp,
+        dst,
+        spec,
+        progress,
+        cancel,
+        control,
+    } = req;
     if tmp.exists() {
         bail!("{} already exists", tmp.display());
     }
@@ -302,23 +322,43 @@ pub fn clone_into_memory(
     progress: Option<ProgressFn>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<MemoryClone> {
-    clone_into_memory_controlled(
-        store, name, target, reasoning, spec, store_opts, progress, cancel, None,
-    )
+    clone_into_memory_controlled(CloneIntoMemoryRequest {
+        store,
+        name,
+        target,
+        reasoning,
+        spec,
+        store_opts,
+        progress,
+        cancel,
+        control: None,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn clone_into_memory_controlled(
-    store: &Store,
-    name: &str,
-    target: &str,
+struct CloneIntoMemoryRequest<'a> {
+    store: &'a Store,
+    name: &'a str,
+    target: &'a str,
     reasoning: Option<ReasoningInfo>,
-    spec: &Spec,
+    spec: &'a Spec,
     store_opts: StoreOptions,
     progress: Option<ProgressFn>,
     cancel: Option<Arc<AtomicBool>>,
-    control: Option<&crate::task::Control>,
-) -> Result<MemoryClone> {
+    control: Option<&'a crate::task::Control>,
+}
+
+fn clone_into_memory_controlled(req: CloneIntoMemoryRequest<'_>) -> Result<MemoryClone> {
+    let CloneIntoMemoryRequest {
+        store,
+        name,
+        target,
+        reasoning,
+        spec,
+        store_opts,
+        progress,
+        cancel,
+        control,
+    } = req;
     let mut opts = spec.options(target, progress, cancel);
     opts.deadline = control.and_then(|c| c.deadline);
     let (clone, report) = store.clone_to_memory(&opts, store_opts)?;
@@ -442,17 +482,17 @@ impl crate::Dataset {
             .root()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        clone_into_controlled(
-            self.store(),
-            self.name().unwrap_or(&source_name),
-            self.reasoning_record(),
-            Path::new(&tmp),
+        clone_into_controlled(CloneIntoRequest {
+            store: self.store(),
+            name: self.name().unwrap_or(&source_name),
+            reasoning: self.reasoning_record(),
+            tmp: Path::new(&tmp),
             dst,
             spec,
-            ctl.progress.as_fn(),
-            Some(ctl.cancel.flag()),
-            Some(ctl),
-        )
+            progress: ctl.progress.as_fn(),
+            cancel: Some(ctl.cancel.flag()),
+            control: Some(ctl),
+        })
         .map_err(crate::catalog::component)
     }
     pub fn clone_to_memory_with(
@@ -466,17 +506,17 @@ impl crate::Dataset {
         // their own, so that clearing or counting one dataset leaves the other alone
         let mut options = self.store().options().clone();
         options.shared = options.shared.as_ref().map(|s| s.caches.scope());
-        let cloned = clone_into_memory_controlled(
-            self.store(),
-            self.name().unwrap_or(""),
+        let cloned = clone_into_memory_controlled(CloneIntoMemoryRequest {
+            store: self.store(),
+            name: self.name().unwrap_or(""),
             target,
-            self.reasoning_record(),
+            reasoning: self.reasoning_record(),
             spec,
-            options,
-            ctl.progress.as_fn(),
-            Some(ctl.cancel.flag()),
-            Some(ctl),
-        )
+            store_opts: options,
+            progress: ctl.progress.as_fn(),
+            cancel: Some(ctl.cancel.flag()),
+            control: Some(ctl),
+        })
         .map_err(crate::catalog::component)?;
         ctl.check()?;
         Ok(cloned)

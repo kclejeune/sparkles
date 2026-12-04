@@ -571,21 +571,31 @@ fn four_slot_isolation_lru_eviction_and_kept_reads() {
         .unwrap();
     let h = ds.ontology();
     let opened = h.open(&req(), &opts()).unwrap();
-    h.with_kept(&opened, &req(), true, false, &opts(), "classify", |_e| {
-        let abox_status = read(
-            &ds,
-            &req(),
-            &KeptQuery {
-                assertions: true,
-                ..Default::default()
-            },
-        );
-        assert_eq!(abox_status.status, Status::Running);
-        let tbox_status = read(&ds, &req(), &KeptQuery::default());
-        assert_eq!(tbox_status.status, Status::Mismatch);
-        assert!(tbox_status.activity.is_none());
-        Ok(((), true))
-    })
+    h.with_kept(
+        super::super::classify::KeptFlightRequest {
+            opened: &opened,
+            req: &req(),
+            assertions: true,
+            el_only: false,
+            opts: &opts(),
+            kind: "classify",
+        },
+        |_e| {
+            let abox_status = read(
+                &ds,
+                &req(),
+                &KeptQuery {
+                    assertions: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(abox_status.status, Status::Running);
+            let tbox_status = read(&ds, &req(), &KeptQuery::default());
+            assert_eq!(tbox_status.status, Status::Mismatch);
+            assert!(tbox_status.activity.is_none());
+            Ok(((), true))
+        },
+    )
     .unwrap();
 
     // LRU eviction under combined cap: evicts oldest slot(s) while keeping total <= cap.
@@ -951,9 +961,17 @@ fn kept_assertions_refusal_cancel_and_deadline_before_mutation_preserve_old_entr
                 cancel: Some(flag),
                 ..opts()
             };
-            h.with_kept(&o, &req(), true, false, &options, "classify", |_| {
-                Ok(((), true))
-            })
+            h.with_kept(
+                super::super::classify::KeptFlightRequest {
+                    opened: &o,
+                    req: &req(),
+                    assertions: true,
+                    el_only: false,
+                    opts: &options,
+                    kind: "classify",
+                },
+                |_| Ok(((), true)),
+            )
         });
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
         wait_cancel.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -1920,12 +1920,14 @@ impl Ontologies {
         }
         let work = working(opts, o);
         self.with_kept_flight(
-            o,
-            req,
-            c.assertions,
-            c.el_only,
-            opts,
-            "classify",
+            KeptFlightRequest {
+                opened: o,
+                req,
+                assertions: c.assertions,
+                el_only: c.el_only,
+                opts,
+                kind: "classify",
+            },
             |flight| {
                 let e = flight.entry();
                 if let Some(p) = &e.result
@@ -1962,15 +1964,17 @@ impl Ontologies {
                     e.run_over_assertions(o, prepared, Vec::new(), opts, |s, axioms, changes| {
                         run(
                             s,
-                            axioms,
-                            changes,
-                            par,
-                            opts,
-                            c,
-                            None,
-                            &unmapped,
-                            &work,
-                            reused_credit,
+                            ClassifyRun {
+                                axioms,
+                                changes,
+                                par,
+                                opts,
+                                request: c,
+                                dropped: None,
+                                unmapped: &unmapped,
+                                work: &work,
+                                reused_credit,
+                            },
                         )
                     })?
                 } else {
@@ -1989,15 +1993,17 @@ impl Ontologies {
                     let answer = e.run_over(o, Vec::new(), |s, axioms, changes| {
                         run(
                             s,
-                            axioms,
-                            changes,
-                            par,
-                            opts,
-                            c,
-                            Some(&mut dropped),
-                            &unmapped,
-                            &work,
-                            reused_credit,
+                            ClassifyRun {
+                                axioms,
+                                changes,
+                                par,
+                                opts,
+                                request: c,
+                                dropped: Some(&mut dropped),
+                                unmapped: &unmapped,
+                                work: &work,
+                                reused_credit,
+                            },
                         )
                     });
                     if let Some(error) = refused.borrow_mut().take() {
@@ -2113,22 +2119,14 @@ impl Ontologies {
     /// [`with_kept_flight`](Self::with_kept_flight) through a handle with no pin, whose
     /// flight always runs.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn with_kept<T>(
         &self,
-        o: &Opened,
-        req: &OntologyRequest,
-        assertions: bool,
-        el_only: bool,
-        opts: &QueryOptions,
-        kind: &'static str,
+        flight_req: KeptFlightRequest<'_>,
         f: impl FnOnce(&mut CacheEntry) -> Result<(T, bool)>,
     ) -> Result<T> {
         assert!(self.pinned.is_none());
-        self.with_kept_flight(o, req, assertions, el_only, opts, kind, |flight| {
-            f(flight.entry())
-        })
-        .map(|out| out.expect("an unpinned flight always runs"))
+        self.with_kept_flight(flight_req, |flight| f(flight.entry()))
+            .map(|out| out.expect("an unpinned flight always runs"))
     }
 
     /// One owned computing flight. Readers never take this lock or construct an
@@ -2137,17 +2135,19 @@ impl Ontologies {
     /// handle checks once it holds the flight that its pin is still the head, since a
     /// newer commit can be classified while it waits, and answers `None` without
     /// touching the kept state when it is not.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn with_kept_flight<T>(
         &self,
-        o: &Opened,
-        req: &OntologyRequest,
-        assertions: bool,
-        el_only: bool,
-        opts: &QueryOptions,
-        kind: &'static str,
+        flight_req: KeptFlightRequest<'_>,
         f: impl FnOnce(&mut KeptFlight<'_>) -> Result<(T, bool)>,
     ) -> Result<Option<T>> {
+        let KeptFlightRequest {
+            opened: o,
+            req,
+            assertions,
+            el_only,
+            opts,
+            kind,
+        } = flight_req;
         sparkles_core::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
             check(opts)?;
             let key = InputKey::of(self, req, &o.snapshot);
@@ -2475,7 +2475,18 @@ pub(crate) fn classify_once_working(
     let par = admit(c.threads, opts)?;
     let staged = work.lock().bytes();
     let (out, witness) = run(
-        &mut s, axioms, None, par, opts, c, dropped, unmapped, work, 0,
+        &mut s,
+        ClassifyRun {
+            axioms,
+            changes: None,
+            par,
+            opts,
+            request: c,
+            dropped,
+            unmapped,
+            work,
+            reused_credit: 0,
+        },
     )?;
     work.lock()
         .shrink_to(staged.saturating_add(out.stats.memory as u64));
@@ -3245,22 +3256,55 @@ pub(crate) fn file_working(opts: &QueryOptions) -> Working {
 /// cancellation and memory budget, with the rules, the partial answer and the expansion
 /// strategy that `c` asks for.
 ///
+pub(super) struct KeptFlightRequest<'a> {
+    pub(super) opened: &'a Opened,
+    pub(super) req: &'a OntologyRequest,
+    pub(super) assertions: bool,
+    pub(super) el_only: bool,
+    pub(super) opts: &'a QueryOptions,
+    pub(super) kind: &'static str,
+}
+
+struct ClassifyRun<'a, 'd> {
+    axioms: &'a [&'a AxiomKind],
+    changes: Option<Changes<'a>>,
+    par: Par,
+    opts: &'a QueryOptions,
+    request: &'a ClassifyRequest,
+    dropped: Option<&'a mut Dropped<'d>>,
+    unmapped: &'a dyn Fn() -> Unmapped,
+    work: &'a Working,
+    reused_credit: u64,
+}
+
+pub(super) struct SaturateRun<'a> {
+    pub(super) axioms: &'a [&'a AxiomKind],
+    pub(super) changes: Option<Changes<'a>>,
+    pub(super) par: Par,
+    pub(super) el_only: bool,
+    pub(super) opts: &'a QueryOptions,
+    pub(super) work: &'a Working,
+    pub(super) reused_credit: u64,
+}
+
 /// The modules' pass ([`Classification::cover`]) runs after the saturation under the same
 /// bounds, with the `dropped` axioms, and answers the one of them it reports as left out.
 /// The triples that `unmapped` then counts are left out too.
-#[allow(clippy::too_many_arguments)]
 fn run(
     k: &mut Saturation,
-    axioms: &[&AxiomKind],
-    changes: Option<Changes<'_>>,
-    par: Par,
-    opts: &QueryOptions,
-    c: &ClassifyRequest,
-    dropped: Option<&mut Dropped<'_>>,
-    unmapped: &dyn Fn() -> Unmapped,
-    work: &Working,
-    reused_credit: u64,
+    input: ClassifyRun<'_, '_>,
 ) -> Result<(Classification, Option<Excluded>)> {
+    let ClassifyRun {
+        axioms,
+        changes,
+        par,
+        opts,
+        request: c,
+        dropped,
+        unmapped,
+        work,
+        reused_credit,
+    } = input;
     bounded(par, opts, work, reused_credit, |limits| {
         let limits = Limits {
             el_only: c.el_only,
@@ -3278,17 +3322,19 @@ fn run(
 }
 
 /// Saturates without a taxonomy, under the bounds [`run`] sets.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn saturate(
     k: &mut Saturation,
-    axioms: &[&AxiomKind],
-    changes: Option<Changes<'_>>,
-    par: Par,
-    el_only: bool,
-    opts: &QueryOptions,
-    work: &Working,
-    reused_credit: u64,
+    input: SaturateRun<'_>,
 ) -> Result<sparkles_owl::classify::Saturated> {
+    let SaturateRun {
+        axioms,
+        changes,
+        par,
+        el_only,
+        opts,
+        work,
+        reused_credit,
+    } = input;
     bounded(par, opts, work, reused_credit, |limits| {
         let limits = Limits {
             el_only,

@@ -123,20 +123,21 @@ impl Search<'_> {
         *self.checks += 1;
         let mut subset = self.fixed.clone();
         subset.extend(support.iter().map(|&index| self.quads[index]));
-        let state = match analysis::analyze(
-            self.dataset,
-            &self.snapshot,
-            &self.program,
-            self.options,
-            self.control,
-            self.bytes,
-            Some(&subset),
-            &if self.probe.is_some() {
-                Vec::new()
-            } else {
-                vec![self.target.check.to_string()]
-            },
-        ) {
+        let check_list = if self.probe.is_some() {
+            Vec::new()
+        } else {
+            vec![self.target.check.to_string()]
+        };
+        let state = match analysis::analyze(analysis::AnalyzeRequest {
+            dataset: self.dataset,
+            snapshot: &self.snapshot,
+            program: &self.program,
+            options: self.options,
+            control: self.control,
+            retained: self.bytes,
+            subset: Some(&subset),
+            checks: &check_list,
+        }) {
             Ok(state) => state,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(error) => {
@@ -371,19 +372,30 @@ fn monotone(program: &AnalysisProgram) -> Result<bool> {
             .all(safe))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finding_support(
-    dataset: &Dataset,
+struct FindingSupportRequest<'a> {
+    dataset: &'a Dataset,
     snapshot: Arc<Snapshot>,
     program: AnalysisProgram,
-    options: &AnalysisOptions,
-    control: &AnalysisControl,
+    options: &'a AnalysisOptions,
+    control: &'a AnalysisControl,
     target: Finding,
     fixed: HashSet<[Id; 4]>,
-    checks: &mut usize,
-    request: &JustifyRequest,
+    request: &'a JustifyRequest,
     probe: Option<Term>,
-) -> Result<JustifiedTarget> {
+}
+
+fn finding_support(req: FindingSupportRequest<'_>, checks: &mut usize) -> Result<JustifiedTarget> {
+    let FindingSupportRequest {
+        dataset,
+        snapshot,
+        program,
+        options,
+        control,
+        target,
+        fixed,
+        request,
+        probe,
+    } = req;
     let view = analysis::view(&snapshot, options)?;
     let (graphs, graphs_bytes) = analysis::input_graphs_controlled(
         &view,
@@ -479,7 +491,6 @@ fn finding_support(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn probe_conflict(finding: &Finding, probe: &Term) -> bool {
     finding.severity == Severity::Inconsistency
         && (finding.focus == *probe
@@ -489,17 +500,26 @@ fn probe_conflict(finding: &Finding, probe: &Term) -> bool {
             }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn class_support(
-    dataset: &Dataset,
-    snapshot: &Arc<Snapshot>,
-    program: &AnalysisProgram,
-    options: &AnalysisOptions,
-    control: &AnalysisControl,
+struct ClassSupportRequest<'a> {
+    dataset: &'a Dataset,
+    snapshot: &'a Arc<Snapshot>,
+    program: &'a AnalysisProgram,
+    options: &'a AnalysisOptions,
+    control: &'a AnalysisControl,
     class: NamedNode,
-    checks: &mut usize,
-    request: &JustifyRequest,
-) -> Result<JustifiedTarget> {
+    request: &'a JustifyRequest,
+}
+
+fn class_support(req: ClassSupportRequest<'_>, checks: &mut usize) -> Result<JustifiedTarget> {
+    let ClassSupportRequest {
+        dataset,
+        snapshot,
+        program,
+        options,
+        control,
+        class,
+        request,
+    } = req;
     let view = analysis::view(snapshot, options)?;
     let pool = dataset.state().pool.clone();
     let (graphs, graphs_bytes) = analysis::input_graphs_controlled(
@@ -565,16 +585,16 @@ fn class_support(
         });
     }
     *checks += 1;
-    let state = analysis::analyze(
-        &copied,
-        &snapshot,
-        &program,
-        &options,
+    let state = analysis::analyze(analysis::AnalyzeRequest {
+        dataset: &copied,
+        snapshot: &snapshot,
+        program: &program,
+        options: &options,
         control,
-        0,
-        None,
-        &[],
-    )?;
+        retained: 0,
+        subset: None,
+        checks: &[],
+    })?;
     let finding = state
         .diagnostics
         .findings
@@ -597,16 +617,18 @@ fn class_support(
         });
     };
     let mut result = finding_support(
-        &copied,
-        snapshot,
-        program,
-        &options,
-        control,
-        finding,
-        HashSet::from([probe_quad]),
+        FindingSupportRequest {
+            dataset: &copied,
+            snapshot,
+            program,
+            options: &options,
+            control,
+            target: finding,
+            fixed: HashSet::from([probe_quad]),
+            request,
+            probe: Some(probe),
+        },
         checks,
-        request,
-        Some(probe),
     )?;
     result.class = Some(class);
     Ok(result)
@@ -659,42 +681,46 @@ pub fn justify(dataset: &Dataset, request: &JustifyRequest) -> Result<Justificat
     let mut exhausted = true;
     match &request.target {
         JustifyTarget::Finding(finding) => results.push(finding_support(
-            dataset,
-            snapshot.clone(),
-            program,
-            &request.analysis,
-            &control,
-            finding.clone(),
-            HashSet::new(),
+            FindingSupportRequest {
+                dataset,
+                snapshot: snapshot.clone(),
+                program,
+                options: &request.analysis,
+                control: &control,
+                target: finding.clone(),
+                fixed: HashSet::new(),
+                request,
+                probe: None,
+            },
             &mut checks,
-            request,
-            None,
         )?),
         JustifyTarget::Class(class) => results.push(class_support(
-            dataset,
-            &snapshot,
-            &program,
-            &request.analysis,
-            &control,
-            class.clone(),
+            ClassSupportRequest {
+                dataset,
+                snapshot: &snapshot,
+                program: &program,
+                options: &request.analysis,
+                control: &control,
+                class: class.clone(),
+                request,
+            },
             &mut checks,
-            request,
         )?),
         JustifyTarget::AllClasses => {
             if request.max_checks == 0 {
                 exhausted = false;
             } else {
                 checks += 1;
-                let state = analysis::analyze(
+                let state = analysis::analyze(analysis::AnalyzeRequest {
                     dataset,
-                    &snapshot,
-                    &program,
-                    &request.analysis,
-                    &control,
-                    0,
-                    None,
-                    &["unsatisfiable-class".into()],
-                )?;
+                    snapshot: &snapshot,
+                    program: &program,
+                    options: &request.analysis,
+                    control: &control,
+                    retained: 0,
+                    subset: None,
+                    checks: &["unsatisfiable-class".into()],
+                })?;
                 let classes = relevant_classes(
                     &state.closure,
                     &control,
@@ -724,14 +750,16 @@ pub fn justify(dataset: &Dataset, request: &JustifyRequest) -> Result<Justificat
                         })
                         .transpose()?;
                     let result = class_support(
-                        dataset,
-                        &snapshot,
-                        &program,
-                        &available,
-                        &control,
-                        class,
+                        ClassSupportRequest {
+                            dataset,
+                            snapshot: &snapshot,
+                            program: &program,
+                            options: &available,
+                            control: &control,
+                            class,
+                            request,
+                        },
                         &mut checks,
-                        request,
                     )?;
                     hold(
                         request.analysis.max_memory,
@@ -1159,16 +1187,18 @@ pub fn diagnose(
         request.max_checks = max_checks;
         request.max_justifications = 1;
         let mut result = finding_support(
-            dataset,
-            snapshot.clone(),
-            program.clone(),
-            &available,
-            &control,
-            finding.clone(),
-            HashSet::new(),
+            FindingSupportRequest {
+                dataset,
+                snapshot: snapshot.clone(),
+                program: program.clone(),
+                options: &available,
+                control: &control,
+                target: finding.clone(),
+                fixed: HashSet::new(),
+                request: &request,
+                probe: None,
+            },
             &mut checks,
-            &request,
-            None,
         )?;
         // The endpoint asks for one certified support, not exhaustion of all
         // alternatives. Every returned support has already passed minimality checks.

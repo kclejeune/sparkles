@@ -1097,16 +1097,16 @@ impl Ontologies {
                     p.domain_stats().retained_capacity == 0 && Arc::ptr_eq(g.pool(), p)
                 })
             });
-            match persist::read_slot(
+            match persist::read_slot(persist::ReadSlotRequest {
                 root,
-                slot_key,
-                self.ds.store().branch_id(),
-                snapshot,
+                slot: slot_key,
+                bound_store_id: self.ds.store().branch_id(),
+                snap: snapshot,
                 head_commit,
                 expected_input,
                 opts,
                 pool,
-            ) {
+            }) {
                 Ok(LoadOutcome::NotFound) => {
                     let mut cache = state.classify_cache.lock();
                     let slot = cache.slot_for_mut(slot_key);

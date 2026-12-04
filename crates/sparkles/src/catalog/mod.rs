@@ -1961,18 +1961,19 @@ impl Catalog {
                     .parent()
                     .expect("database parent")
                     .join(format!(".clone-{}", Uuid::new_v4()));
-                let report = crate::cloning::clone_into_controlled(
-                    ds.store(),
-                    ds.name().unwrap_or(""),
-                    ds.reasoning_record(),
-                    &tmp,
-                    &dst,
-                    &req.spec,
-                    ctl.part(0.0, 0.95).progress.as_fn(),
-                    Some(ctl.cancel.flag()),
-                    Some(ctl),
-                )
-                .map_err(component)?;
+                let report =
+                    crate::cloning::clone_into_controlled(crate::cloning::CloneIntoRequest {
+                        store: ds.store(),
+                        name: ds.name().unwrap_or(""),
+                        reasoning: ds.reasoning_record(),
+                        tmp: &tmp,
+                        dst: &dst,
+                        spec: &req.spec,
+                        progress: ctl.part(0.0, 0.95).progress.as_fn(),
+                        cancel: Some(ctl.cancel.flag()),
+                        control: Some(ctl),
+                    })
+                    .map_err(component)?;
                 (self.adopt(r)?, report)
             }
             DatasetKind::Memory => {

@@ -2305,14 +2305,16 @@ impl Ontologies {
         let outcome = self
             .apply_edit_in_txn(
                 txn,
-                head,
-                o,
-                &req,
-                &edit,
-                target_id,
-                None,
-                &opts,
-                Extra::default(),
+                ApplyEditRequest {
+                    head,
+                    opened: o,
+                    req: &req,
+                    edit: &edit,
+                    target_id,
+                    entity: None,
+                    opts: &opts,
+                    extra: Extra::default(),
+                },
             )
             .map_err(EditFromHeadError::Store)?;
         Ok((outcome, extra_val))
@@ -2372,22 +2374,36 @@ impl Ontologies {
                     .map_err(|e| Error::invalid(format!("graph <{g}>: {e}")))?,
             ))?,
         };
-        self.apply_edit_in_txn(txn, head, o, req, edit, target_id, entity, &opts, extra)
+        self.apply_edit_in_txn(
+            txn,
+            ApplyEditRequest {
+                head,
+                opened: o,
+                req,
+                edit,
+                target_id,
+                entity,
+                opts: &opts,
+                extra,
+            },
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_edit_in_txn(
         &self,
         mut txn: crate::store::WriteTxn<'_>,
-        head: Arc<Snapshot>,
-        o: Opened,
-        req: &OntologyRequest,
-        edit: &EditRequest,
-        target_id: Id,
-        entity: Option<&str>,
-        opts: &QueryOptions,
-        mut extra: Extra<'_>,
+        input: ApplyEditRequest<'_>,
     ) -> Result<EditOutcome> {
+        let ApplyEditRequest {
+            head,
+            opened: o,
+            req,
+            edit,
+            target_id,
+            entity,
+            opts,
+            mut extra,
+        } = input;
         let mut outcome = Plan::default();
         // removals edit the graphs the request names and the target it names (§5.4):
         // an axiom read from an imported graph is removed there only when the edit
@@ -2652,6 +2668,17 @@ impl Ontologies {
             removed_axioms: outcome.removed_axioms,
         })
     }
+}
+
+struct ApplyEditRequest<'a> {
+    head: Arc<Snapshot>,
+    opened: Opened,
+    req: &'a OntologyRequest,
+    edit: &'a EditRequest,
+    target_id: Id,
+    entity: Option<&'a str>,
+    opts: &'a QueryOptions,
+    extra: Extra<'a>,
 }
 
 /// What an edit does besides its axioms, for callers inside the handle.

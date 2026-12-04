@@ -229,16 +229,16 @@ pub fn check_consistency(
             service_cache_bytes: 0,
             ..Default::default()
         };
-        let before = analysis::analyze(
-            &base,
-            &base_snapshot,
-            &program,
-            &private_options,
-            &control,
-            0,
-            None,
-            &checks,
-        )?;
+        let before = analysis::analyze(analysis::AnalyzeRequest {
+            dataset: &base,
+            snapshot: &base_snapshot,
+            program: &program,
+            options: &private_options,
+            control: &control,
+            retained: 0,
+            subset: None,
+            checks: &checks,
+        })?;
         let known: HashSet<_> = before
             .diagnostics
             .findings
@@ -293,16 +293,17 @@ pub fn check_consistency(
                 Ok(())
             })()
             .map_err(|error| control.error(error))?;
-            let after = analysis::analyze(
-                &candidate,
-                &candidate.store().snapshot(),
-                &program,
-                &private_options,
-                &control,
-                before.bytes,
-                None,
-                &checks,
-            )?;
+            let candidate_snapshot = candidate.store().snapshot();
+            let after = analysis::analyze(analysis::AnalyzeRequest {
+                dataset: &candidate,
+                snapshot: &candidate_snapshot,
+                program: &program,
+                options: &private_options,
+                control: &control,
+                retained: before.bytes,
+                subset: None,
+                checks: &checks,
+            })?;
             let new = after.diagnostics.findings.iter().any(|finding| {
                 !known.contains(&finding_key(finding))
                     && check_complete(&before.diagnostics, finding.check)

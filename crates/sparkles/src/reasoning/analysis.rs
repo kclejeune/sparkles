@@ -527,36 +527,34 @@ pub(crate) fn diagnostic_error(control: &AnalysisControl, error: anyhow::Error) 
     control.error(share_error(crate::handles::from_anyhow(error)))
 }
 
-/// Full-closure fallback on a private writable copy. Data and blank identities come
-/// from the immutable caller view; only the resolved visible inputs reach the copy.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn analyze(
-    dataset: &Dataset,
-    snapshot: &Arc<Snapshot>,
-    program: &AnalysisProgram,
-    options: &AnalysisOptions,
-    control: &AnalysisControl,
-    retained: usize,
-    subset: Option<&std::collections::HashSet<[crate::id::Id; 4]>>,
-    checks: &[String],
-) -> Result<State> {
-    analyze_with_cache_limit(
-        dataset, snapshot, program, options, control, retained, subset, checks, None,
-    )
+pub(crate) struct AnalyzeRequest<'a> {
+    pub(crate) dataset: &'a Dataset,
+    pub(crate) snapshot: &'a Arc<Snapshot>,
+    pub(crate) program: &'a AnalysisProgram,
+    pub(crate) options: &'a AnalysisOptions,
+    pub(crate) control: &'a AnalysisControl,
+    pub(crate) retained: usize,
+    pub(crate) subset: Option<&'a std::collections::HashSet<[crate::id::Id; 4]>>,
+    pub(crate) checks: &'a [String],
 }
 
-#[allow(clippy::too_many_arguments)]
-fn analyze_with_cache_limit(
-    dataset: &Dataset,
-    snapshot: &Arc<Snapshot>,
-    program: &AnalysisProgram,
-    options: &AnalysisOptions,
-    control: &AnalysisControl,
-    retained: usize,
-    subset: Option<&std::collections::HashSet<[crate::id::Id; 4]>>,
-    checks: &[String],
-    cache_limit: Option<usize>,
-) -> Result<State> {
+/// Full-closure fallback on a private writable copy. Data and blank identities come
+/// from the immutable caller view; only the resolved visible inputs reach the copy.
+pub(crate) fn analyze(req: AnalyzeRequest<'_>) -> Result<State> {
+    analyze_with_cache_limit(req, None)
+}
+
+fn analyze_with_cache_limit(req: AnalyzeRequest<'_>, cache_limit: Option<usize>) -> Result<State> {
+    let AnalyzeRequest {
+        dataset,
+        snapshot,
+        program,
+        options,
+        control,
+        retained,
+        subset,
+        checks,
+    } = req;
     use sparkles_reasoner::{GraphRef, ImportMode};
     control.check()?;
     let snapshot = view(snapshot, options)?;
@@ -927,15 +925,18 @@ mod review_regressions {
         let program=AnalysisProgram {profile:Profile::Rules("[typing: (<urn:s> <urn:p> <urn:o>) -> (\"abc\" <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2001/XMLSchema#integer>)]".into()),extras:Default::default(),inputs:Default::default()};
         let options = AnalysisOptions::default();
         let control = AnalysisControl::new(&options).unwrap();
+        let snapshot = dataset.store().snapshot();
         let state = analyze_with_cache_limit(
-            &dataset,
-            &dataset.store().snapshot(),
-            &program,
-            &options,
-            &control,
-            0,
-            None,
-            &["literal-not-in-datatype".into()],
+            AnalyzeRequest {
+                dataset: &dataset,
+                snapshot: &snapshot,
+                program: &program,
+                options: &options,
+                control: &control,
+                retained: 0,
+                subset: None,
+                checks: &["literal-not-in-datatype".into()],
+            },
             Some(0),
         )
         .unwrap();
