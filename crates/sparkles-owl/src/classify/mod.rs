@@ -2181,9 +2181,13 @@ pub struct Saturation {
     /// tracked EL dependency graph for merges, real reachability, keys, universal facts,
     /// and conditional worlds across incremental edits (roadmap item 664)
     el_deps: ElDeps,
-    /// cached upward top closure and equivalence-inferred bottom closure for
-    /// [`Saturation::describe`], cleared whenever a new run starts or finishes
-    query_cache: std::sync::OnceLock<query::QueryClosure>,
+    /// cached upward top closure, equivalence-inferred bottom closure, and lazy reverse
+    /// taxonomy & instance index for [`Saturation::describe`], cleared whenever a new run
+    /// starts, finishes, or invalidates
+    query_cache: query::QueryCache,
+    /// memory budget and pool charge state from the last completed run, used to pre-admit
+    /// and charge lazy reverse index construction in [`Saturation::describe`]
+    query_budget: query::QueryBudget,
     /// whether the last run's contexts depend on one another through individuals in ways
     /// the invalidation does not follow: a context merged with an individual, a world, a
     /// key or a fact of a universal role
@@ -5473,7 +5477,8 @@ impl Saturation {
             dirty: true,
             worlds: PhysHashMap::default(),
             el_deps: ElDeps::default(),
-            query_cache: std::sync::OnceLock::new(),
+            query_cache: query::QueryCache::default(),
+            query_budget: query::QueryBudget::default(),
             entangled: false,
             el_no_track: false,
             el_track_memory_stop: None,
@@ -5558,11 +5563,18 @@ impl Saturation {
         }
     }
 
+    /// Clears cached query closures and any lazy reverse index.
+    fn clear_query_cache(&mut self) {
+        self.query_cache = query::QueryCache::default();
+    }
+
     /// Invalidates any retained classification/saturation answer before returning an
     /// error through a public API (`Classifier::classify`, `Saturation::classify`, or
     /// split abort) so `describe(&C)` returns `None`.
     fn invalidate_for_error(&mut self) {
         self.dirty = true;
+        self.clear_query_cache();
+        self.query_budget = query::QueryBudget::default();
         self.retained_taxonomy = None;
         self.retained_coverage = None;
         #[cfg(test)]
@@ -5670,6 +5682,10 @@ impl Saturation {
                 .memory
                 .saturating_sub(prev_cov_bytes);
         }
+        self.query_budget.update_retained(
+            admitted.classification.stats.memory,
+            admitted.admission.paid_memory,
+        );
         Ok(admitted)
     }
 
@@ -6022,6 +6038,8 @@ impl Saturation {
         {
             self.split_answer = None;
         }
+        let caller_max_memory = limits.max_memory;
+        let caller_charge = limits.charge.as_ref().map(std::sync::Arc::downgrade);
         // the class assertions that another one stands for add nothing (roadmap item
         // 1281), and the run reads the other axioms, whose list it holds beside the
         // caller's
@@ -6031,6 +6049,8 @@ impl Saturation {
                 Err(e) => {
                     // the caller has applied its changes, which a later run must still read
                     self.dirty = true;
+                    self.clear_query_cache();
+                    self.query_budget = query::QueryBudget::default();
                     return Err(e);
                 }
             };
@@ -6099,6 +6119,15 @@ impl Saturation {
             } else {
                 0
             };
+            self.query_budget = query::QueryBudget::new(
+                stats.memory,
+                caller_max_memory,
+                caller_charge,
+                self.last_paid,
+            );
+        } else {
+            self.clear_query_cache();
+            self.query_budget = query::QueryBudget::default();
         }
         r
     }
@@ -8651,6 +8680,7 @@ impl Saturation {
         self.leaf_individuals = Vec::new();
         self.reduced = false;
         self.dirty = false;
+        self.clear_query_cache();
         self.consistent = consistent;
         let split_bytes = split_answer.owned_bytes();
         self.split_answer = Some(split_answer);
@@ -13152,7 +13182,7 @@ impl Saturation {
         let again = self.dirty || self.index.is_none();
         // until the saturation ends, a stop leaves the state for a run that starts again
         self.dirty = true;
-        self.query_cache = std::sync::OnceLock::new();
+        self.clear_query_cache();
         self.horn_tried = false;
         self.dl_tried = false;
         self.partial_over = false;
@@ -13303,7 +13333,7 @@ impl Saturation {
         // Allocated only AFTER `build_with` admits `prev_tax_bytes` (which includes
         // `tax_dirty_reserved`) against `limits.max_memory` and `limits.charge`.
         let mut tax_dirty = TaxDirty::empty();
-        self.query_cache = std::sync::OnceLock::new();
+        self.clear_query_cache();
         if full {
             self.interner = Interner::default();
             #[cfg(test)]
@@ -18525,7 +18555,7 @@ impl Saturation {
         // the saturated state is complete: a stop from here on keeps it for the next run. A
         // partial answer's is not, and the next run starts again.
         self.dirty = open.is_some();
-        self.query_cache = std::sync::OnceLock::new();
+        self.clear_query_cache();
         self.kept = kept_now;
         let ix_nominals = ix.nominals.clone();
         self.index = Some(ix);

@@ -6,13 +6,300 @@ use super::Saturation;
 use super::index::{BOTTOM, Ex, Node, TOP};
 use crate::model::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, Weak};
 
 /// Cached top and inferred-bottom closures for [`Saturation::describe`], matching the
 /// taxonomy's equivalence-inferred bottom propagation and upward top lifting.
 #[derive(Debug)]
-pub(super) struct QueryClosure {
+struct QueryClosure {
     top: FxHashSet<Ex>,
     bottom: FxHashSet<Ex>,
+}
+
+impl QueryClosure {
+    fn retained_bytes(&self) -> usize {
+        [self.top.capacity(), self.bottom.capacity()]
+            .into_iter()
+            .map(|capacity| super::saturate::table_bytes(capacity, size_of::<Ex>()))
+            .sum()
+    }
+}
+
+/// Reference to an individual's name stored either in `Saturation::interner.individuals`
+/// or in [`ReverseIndex::alias_names`].
+#[derive(Clone, Copy, Debug)]
+enum IndRef {
+    Interned(u32),
+    Alias(u32),
+}
+
+/// Compact CSR reverse taxonomy and instance index amortized across repeated
+/// [`Saturation::describe`] calls on one saturated state.
+#[derive(Debug)]
+struct ReverseIndex {
+    /// Visible met classes for `!consistent` runs.
+    inconsistent_classes: Vec<Ex>,
+    /// Satisfiable met classes with a saturated context (`named_subsumers == Some((false, _))`).
+    satisfiable_classes: Vec<Ex>,
+    /// Unsatisfiable met classes (`unsatisfiable(e)`).
+    unsatisfiable_classes: Vec<Ex>,
+    /// Visible, satisfiable, non-reduction-prefix classes in `closure.top`.
+    visible_top: Vec<Ex>,
+    /// CSR offsets indexed by `class_id` (`0..=num_classes`) into `sub_data`.
+    sub_offsets: Vec<usize>,
+    /// Flat reverse subsumption lists: for each non-top met class `s`, all distinct
+    /// satisfiable met classes `e != s` whose saturated row contains `s`.
+    sub_data: Vec<Ex>,
+    /// Deduplicated, IRI-sorted table of all met individuals (and non-hub canonical aliases)
+    /// that have a saturated context.
+    all_individuals: Vec<IndRef>,
+    /// Heap-owned canonical alias IRIs that are not interned in `interner.individuals`.
+    alias_names: Vec<NamedIndividual>,
+    /// Sorted, deduplicated indices into `all_individuals` whose nominal context is
+    /// unsatisfiable (and therefore an instance of every class).
+    bottom_individuals: Vec<u32>,
+    /// CSR offsets indexed by `class_id` (`0..=num_classes`) into `inst_data`.
+    inst_offsets: Vec<usize>,
+    /// Flat reverse instance lists: for each non-top met class `s`, sorted, deduplicated
+    /// indices into `all_individuals` whose satisfiable nominal context contains `s`.
+    inst_data: Vec<u32>,
+    /// Retained heap bytes accounted for this index (excluding [`QueryClosure`]).
+    retained_bytes: usize,
+}
+
+impl ReverseIndex {
+    fn sub_slice(&self, class_id: u32) -> &[Ex] {
+        let id = class_id as usize;
+        if id + 1 < self.sub_offsets.len() {
+            &self.sub_data[self.sub_offsets[id]..self.sub_offsets[id + 1]]
+        } else {
+            &[]
+        }
+    }
+
+    fn inst_slice(&self, class_id: u32) -> &[u32] {
+        let id = class_id as usize;
+        if id + 1 < self.inst_offsets.len() {
+            &self.inst_data[self.inst_offsets[id]..self.inst_offsets[id + 1]]
+        } else {
+            &[]
+        }
+    }
+
+    fn compute_retained_bytes(&self) -> usize {
+        let vec_bytes = size_of::<Self>()
+            .saturating_add(
+                self.inconsistent_classes
+                    .capacity()
+                    .saturating_mul(size_of::<Ex>()),
+            )
+            .saturating_add(
+                self.satisfiable_classes
+                    .capacity()
+                    .saturating_mul(size_of::<Ex>()),
+            )
+            .saturating_add(
+                self.unsatisfiable_classes
+                    .capacity()
+                    .saturating_mul(size_of::<Ex>()),
+            )
+            .saturating_add(self.visible_top.capacity().saturating_mul(size_of::<Ex>()))
+            .saturating_add(
+                self.sub_offsets
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            )
+            .saturating_add(self.sub_data.capacity().saturating_mul(size_of::<Ex>()))
+            .saturating_add(
+                self.all_individuals
+                    .capacity()
+                    .saturating_mul(size_of::<IndRef>()),
+            )
+            .saturating_add(
+                self.alias_names
+                    .capacity()
+                    .saturating_mul(size_of::<NamedIndividual>()),
+            )
+            .saturating_add(
+                self.bottom_individuals
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
+            .saturating_add(
+                self.inst_offsets
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            )
+            .saturating_add(self.inst_data.capacity().saturating_mul(size_of::<u32>()));
+        let alias_str_bytes: usize = self.alias_names.iter().map(|i| i.as_str().len()).sum();
+        vec_bytes.saturating_add(alias_str_bytes)
+    }
+}
+
+#[derive(Debug)]
+enum ReverseIndexState {
+    Built(Box<ReverseIndex>),
+    Refused,
+}
+
+/// Per-saturation query caches and lazy reverse index state, cleared whenever a new
+/// saturation run begins, finishes, or invalidates.
+#[derive(Debug, Default)]
+pub(super) struct QueryCache {
+    closure: OnceLock<QueryClosure>,
+    seen_describe: AtomicBool,
+    reverse: OnceLock<ReverseIndexState>,
+}
+
+impl QueryCache {
+    fn closure_bytes(&self) -> usize {
+        self.closure.get().map_or(0, QueryClosure::retained_bytes)
+    }
+
+    fn reverse_bytes(&self) -> usize {
+        match self.reverse.get() {
+            Some(ReverseIndexState::Built(rev)) => rev.retained_bytes,
+            Some(ReverseIndexState::Refused) | None => 0,
+        }
+    }
+}
+
+/// Memory budget and pool charge state captured from the last completed run on a
+/// [`Saturation`], used to pre-admit and charge lazy reverse index construction.
+#[derive(Default)]
+pub(super) struct QueryBudget {
+    base_memory: usize,
+    max_memory: Option<usize>,
+    charge: Option<Weak<dyn Fn(usize) -> bool + Send + Sync>>,
+    paid: parking_lot::Mutex<usize>,
+}
+
+impl QueryBudget {
+    pub(super) fn new(
+        base_memory: usize,
+        max_memory: Option<usize>,
+        charge: Option<Weak<dyn Fn(usize) -> bool + Send + Sync>>,
+        paid: usize,
+    ) -> Self {
+        Self {
+            base_memory,
+            max_memory,
+            charge,
+            paid: parking_lot::Mutex::new(paid),
+        }
+    }
+
+    pub(super) fn update_retained(&mut self, base_memory: usize, paid: usize) {
+        self.base_memory = base_memory;
+        *self.paid.get_mut() = paid;
+    }
+
+    fn admit(&self, total_used: usize) -> bool {
+        if self.max_memory.is_some_and(|max| total_used > max) {
+            return false;
+        }
+        let Some(weak) = &self.charge else {
+            return true;
+        };
+        let Some(cb) = weak.upgrade() else {
+            // The originating run's pool charge callback is no longer live; refuse rather
+            // than allocating uncharged memory against a bounded pool.
+            return false;
+        };
+        let mut paid = self.paid.lock();
+        super::cover_memory(total_used, self.max_memory, Some(&*cb), &mut paid)
+    }
+}
+
+/// Tracks simultaneous live and peak bytes during [`ReverseIndex`] construction,
+/// pre-admitting every allocation against [`QueryBudget`] before reserving memory.
+struct RevMeter<'a> {
+    budget: &'a QueryBudget,
+    floor: usize,
+    live: usize,
+}
+
+impl<'a> RevMeter<'a> {
+    fn new(budget: &'a QueryBudget, closure_bytes: usize) -> Option<Self> {
+        let floor = budget.base_memory.checked_add(closure_bytes)?;
+        Some(Self {
+            budget,
+            floor,
+            live: 0,
+        })
+    }
+
+    fn admit_add(&mut self, bytes: usize) -> bool {
+        let Some(next) = self.live.checked_add(bytes) else {
+            return false;
+        };
+        let Some(total) = self.floor.checked_add(next) else {
+            return false;
+        };
+        if !self.budget.admit(total) {
+            return false;
+        }
+        self.live = next;
+        true
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.live = self.live.saturating_sub(bytes);
+    }
+
+    fn try_vec_exact<T>(&mut self, len: usize) -> Option<Vec<T>> {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let bytes = len.checked_mul(size_of::<T>())?;
+        if !self.admit_add(bytes) {
+            return None;
+        }
+        let mut v = Vec::new();
+        if v.try_reserve_exact(len).is_err() {
+            return None;
+        }
+        let cap = v.capacity();
+        if cap > len {
+            let extra = (cap - len).checked_mul(size_of::<T>())?;
+            if !self.admit_add(extra) {
+                return None;
+            }
+        }
+        Some(v)
+    }
+
+    fn try_vec_filled<T: Copy>(&mut self, len: usize, value: T) -> Option<Vec<T>> {
+        let mut v = self.try_vec_exact::<T>(len)?;
+        v.resize(len, value);
+        Some(v)
+    }
+}
+
+fn merge_sorted_indices(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
 }
 
 /// What a run says about one class. Classes are sorted by IRI, and the class itself is
@@ -63,15 +350,13 @@ impl Saturation {
             .saturating_add(interner.canon_bytes().saturating_mul(4))
     }
 
-    /// Heap added to the saturation by a description's cached closures.
+    /// Heap added to the saturation by a description's cached closures and lazy reverse
+    /// index.
     #[doc(hidden)]
     pub fn cached_description_bytes(&self) -> usize {
-        self.query_cache.get().map_or(0, |closure| {
-            [closure.top.capacity(), closure.bottom.capacity()]
-                .into_iter()
-                .map(|capacity| super::saturate::table_bytes(capacity, size_of::<Ex>()))
-                .sum()
-        })
+        self.query_cache
+            .closure_bytes()
+            .saturating_add(self.query_cache.reverse_bytes())
     }
 
     /// What the last run says about the class `c`, from its saturated contexts and
@@ -182,6 +467,33 @@ impl Saturation {
         })
     }
 
+    fn has_context(&self, e: Ex) -> bool {
+        self.worlds.contains_key(&e) || self.ctx.get(e as usize).and_then(|c| c.get()).is_some()
+    }
+
+    fn class_of(&self, e: Ex) -> Option<Class> {
+        match self.interner.nodes[e as usize] {
+            Node::Class(id) => Some(self.interner.classes[id as usize].clone()),
+            Node::Top => Some(Class::thing()),
+            Node::Bottom => Some(Class::nothing()),
+            _ => None,
+        }
+    }
+
+    fn ind_ref_str<'a>(&'a self, r: IndRef, alias_names: &'a [NamedIndividual]) -> &'a str {
+        match r {
+            IndRef::Interned(id) => self.interner.individuals[id as usize].as_str(),
+            IndRef::Alias(id) => alias_names[id as usize].as_str(),
+        }
+    }
+
+    fn ind_ref_owned(&self, r: IndRef, alias_names: &[NamedIndividual]) -> NamedIndividual {
+        match r {
+            IndRef::Interned(id) => self.interner.individuals[id as usize].clone(),
+            IndRef::Alias(id) => alias_names[id as usize].clone(),
+        }
+    }
+
     fn met_individual_pairs(&self) -> Vec<(Ex, NamedIndividual)> {
         let mut out: Vec<(Ex, NamedIndividual)> = self
             .interner
@@ -194,7 +506,7 @@ impl Saturation {
                     .get(&Node::Nominal(i as u32))
                     .map(|e| (e, self.interner.individuals[i].clone()))
             })
-            .filter(|(e, _)| self.named_subsumers(*e).is_some())
+            .filter(|(e, _)| self.has_context(*e))
             .collect();
         if let Some(canon) = &self.interner.canon {
             let hub = canon.generated_hub();
@@ -210,7 +522,7 @@ impl Saturation {
                         .copied()
                         .unwrap_or(false)
                     && let Some(e) = self.interner.get(&Node::Nominal(id))
-                    && self.named_subsumers(e).is_some()
+                    && self.has_context(e)
                 {
                     out.push((e, alias.clone()));
                 }
@@ -233,72 +545,67 @@ impl Saturation {
         if q != TOP && q != BOTTOM && !self.interner.in_signature(c) {
             return None;
         }
-        let class_of = |e: Ex| -> Option<Class> {
-            match self.interner.nodes[e as usize] {
-                Node::Class(id) => Some(self.interner.classes[id as usize].clone()),
-                Node::Top => Some(Class::thing()),
-                Node::Bottom => Some(Class::nothing()),
-                _ => None,
-            }
-        };
-        let sorted = |mut v: Vec<Class>| {
-            v.sort();
-            v.dedup();
-            v
-        };
-        // the named classes of the signature with their expressions
-        let named: Vec<(Ex, Class)> = self
-            .interner
-            .met_classes()
-            .filter_map(|e| class_of(e).map(|k| (e, k)))
-            .collect();
-        let individuals = || self.met_individual_pairs();
-        if !self.consistent {
-            let mut eq: Vec<Class> = named.iter().map(|(_, k)| k.clone()).collect();
-            eq.push(Class::thing());
-            eq.push(Class::nothing());
-            eq.retain(|k| k != c);
-            let mut is: Vec<NamedIndividual> = individuals().into_iter().map(|(_, i)| i).collect();
-            is.sort();
-            is.dedup();
-            return Some(Description {
-                satisfiable: false,
-                equivalents: sorted(eq),
-                instances: is,
-                ..Default::default()
-            });
+        // Keep the single-call route low-cost without constructing the reverse index;
+        // amortize the index lazily from the second description onward.
+        if self.query_cache.seen_describe.swap(true, Ordering::AcqRel)
+            && let Some(rev) = self.reverse_index()
+        {
+            return Some(self.describe_all_indexed(c, q, rev));
         }
-        let closure = self.query_closure();
-        let bottom = &closure.bottom;
-        let top = &closure.top;
+        Some(self.describe_all_unindexed(c, q))
+    }
+
+    fn sorted_classes(mut v: Vec<Class>) -> Vec<Class> {
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    fn below_in(&self, a: Ex, b: Ex, top: &FxHashSet<Ex>, bottom: &FxHashSet<Ex>) -> bool {
+        if b == TOP
+            || a == b
+            || top.contains(&b)
+            || a == BOTTOM
+            || bottom.contains(&a)
+            || self.is_bottom(a)
+        {
+            return true;
+        }
+        if let Some((is_bot, subs)) = self.worlds.get(&a) {
+            return *is_bot || subs.contains(&b);
+        }
+        self.ctx
+            .get(a as usize)
+            .and_then(|x| x.get())
+            .is_some_and(|x| {
+                let st = x.st.lock();
+                st.bottom || st.subs.contains(&b)
+            })
+    }
+
+    fn compute_equivalents_and_supers(
+        &self,
+        q: Ex,
+        top: &FxHashSet<Ex>,
+        bottom: &FxHashSet<Ex>,
+        visible_top: Option<&[Ex]>,
+        mut subsumers: Vec<Ex>,
+    ) -> (Vec<Ex>, Vec<Ex>, Vec<Ex>) {
         let unsatisfiable = |e: Ex| e == BOTTOM || bottom.contains(&e) || self.is_bottom(e);
-        let (raw_bottom, mut subsumers) = self
-            .named_subsumers(q)
-            .unwrap_or((q == BOTTOM, vec![q, TOP]));
-        if raw_bottom || unsatisfiable(q) {
-            let mut eq: Vec<Class> = named
-                .iter()
-                .filter(|(e, _)| unsatisfiable(*e))
-                .map(|(_, k)| k.clone())
-                .collect();
-            eq.push(Class::nothing());
-            eq.retain(|k| k != c);
-            return Some(Description {
-                satisfiable: false,
-                equivalents: sorted(eq),
-                ..Default::default()
-            });
-        }
         // Every satisfiable class reachable upward from owl:Thing is equivalent to
         // owl:Thing, including through hidden internal classes (item 1086).
-        for &e in top {
-            let visible = match self.interner.nodes[e as usize] {
-                Node::Top => true,
-                Node::Class(id) => self.interner.met.get(id as usize).copied().unwrap_or(false),
-                _ => false,
-            };
-            if visible {
-                subsumers.push(e);
+        if let Some(vtop) = visible_top {
+            subsumers.extend_from_slice(vtop);
+        } else {
+            for &e in top {
+                let visible = match self.interner.nodes[e as usize] {
+                    Node::Top => true,
+                    Node::Class(id) => self.interner.met.get(id as usize).copied().unwrap_or(false),
+                    _ => false,
+                };
+                if visible {
+                    subsumers.push(e);
+                }
             }
         }
         // Unsatisfiable classes stay at bottom even if an incomplete row named one.
@@ -307,35 +614,19 @@ impl Saturation {
             // the made-up classes of item 805's reductions take no part in the answer,
             // whose direct superclasses are those among the visible ones
             subsumers.retain(|&e| {
-                class_of(e).is_none_or(|k| !k.as_str().starts_with(super::dl_reduce::PREFIX))
+                self.class_of(e)
+                    .is_none_or(|k| !k.as_str().starts_with(super::dl_reduce::PREFIX))
             });
         }
         subsumers.sort_unstable();
         subsumers.dedup();
-        // `a ⊑ b` among saturated contexts, where a class classified in a world of its
-        // own reads its subsumers from that world
-        let below = |a: Ex, b: Ex| -> bool {
-            if b == TOP || a == b || top.contains(&b) || unsatisfiable(a) {
-                return true;
-            }
-            if let Some((bottom, subs)) = self.worlds.get(&a) {
-                return *bottom || subs.contains(&b);
-            }
-            self.ctx
-                .get(a as usize)
-                .and_then(|x| x.get())
-                .is_some_and(|x| {
-                    let st = x.st.lock();
-                    st.bottom || st.subs.contains(&b)
-                })
-        };
         let mut equivalents = Vec::new();
         let mut supers: Vec<Ex> = Vec::new();
         for s in subsumers {
             if s == q {
                 continue;
             }
-            if below(s, q) {
+            if self.below_in(s, q, top, bottom) {
                 equivalents.push(s);
             } else {
                 supers.push(s);
@@ -345,57 +636,740 @@ impl Saturation {
             .iter()
             .copied()
             .filter(|&s| {
-                !supers
-                    .iter()
-                    .any(|&t| t != s && below(t, s) && !below(s, t))
+                !supers.iter().any(|&t| {
+                    t != s && self.below_in(t, s, top, bottom) && !self.below_in(s, t, top, bottom)
+                })
             })
             .collect();
-        // the subclasses: the satisfiable named classes whose context has `q`, with
-        // their named subsumers for the direct ones
-        let mut subs: FxHashMap<Ex, Vec<Ex>> = FxHashMap::default();
-        let eq_set: FxHashSet<Ex> = equivalents.iter().copied().collect();
-        for (e, _) in &named {
-            if *e == q || eq_set.contains(e) || unsatisfiable(*e) {
-                continue;
-            }
-            if let Some((false, ss)) = self.named_subsumers(*e)
-                && (top.contains(&q) || ss.contains(&q))
-            {
-                subs.insert(*e, ss);
+        (equivalents, supers, direct_supers)
+    }
+
+    /// Computes direct subclasses among `subs_set` without holding two context locks at once.
+    fn compute_direct_subclasses(&self, subs_set: &FxHashSet<Ex>) -> Vec<Ex> {
+        if subs_set.is_empty() {
+            return Vec::new();
+        }
+        let mut direct_subs = Vec::new();
+        let mut parents = Vec::new();
+        for &x in subs_set {
+            parents.clear();
+            let _ = self.visit_satisfiable_named_subsumers(
+                x,
+                || Ok::<(), std::convert::Infallible>(()),
+                |y| {
+                    if y != x && subs_set.contains(&y) {
+                        parents.push(y);
+                    }
+                    Ok(())
+                },
+            );
+            // Context lock on `x` is released before probing `raw_has_subsumer(y, x)`.
+            if !parents.iter().any(|&y| !self.raw_has_subsumer(y, x)) {
+                direct_subs.push(x);
             }
         }
-        let direct_subs: Vec<Ex> = subs
-            .iter()
-            .filter(|(x, ss)| {
-                !ss.iter()
-                    .any(|y| y != *x && subs.get(y).is_some_and(|ys| !ys.contains(x)))
-            })
-            .map(|(x, _)| *x)
-            .collect();
-        let instances: Vec<NamedIndividual> = individuals()
+        direct_subs
+    }
+
+    fn describe_all_unindexed(&self, c: &Class, q: Ex) -> Description {
+        let classes =
+            |es: &[Ex]| Self::sorted_classes(es.iter().filter_map(|&e| self.class_of(e)).collect());
+        if !self.consistent {
+            let mut eq: Vec<Class> = self
+                .interner
+                .met_classes()
+                .filter_map(|e| self.class_of(e))
+                .collect();
+            eq.push(Class::thing());
+            eq.push(Class::nothing());
+            eq.retain(|k| k != c);
+            let mut is: Vec<NamedIndividual> = self
+                .met_individual_pairs()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect();
+            is.sort();
+            is.dedup();
+            return Description {
+                satisfiable: false,
+                equivalents: Self::sorted_classes(eq),
+                instances: is,
+                ..Default::default()
+            };
+        }
+        let closure = self.query_closure();
+        let bottom = &closure.bottom;
+        let top = &closure.top;
+        let unsatisfiable = |e: Ex| e == BOTTOM || bottom.contains(&e) || self.is_bottom(e);
+        let (raw_bottom, subsumers) = self
+            .named_subsumers(q)
+            .unwrap_or((q == BOTTOM, vec![q, TOP]));
+        if raw_bottom || unsatisfiable(q) {
+            let mut eq: Vec<Class> = self
+                .interner
+                .met_classes()
+                .filter(|&e| unsatisfiable(e))
+                .filter_map(|e| self.class_of(e))
+                .collect();
+            eq.push(Class::nothing());
+            eq.retain(|k| k != c);
+            return Description {
+                satisfiable: false,
+                equivalents: Self::sorted_classes(eq),
+                ..Default::default()
+            };
+        }
+        let (equivalents, supers, direct_supers) =
+            self.compute_equivalents_and_supers(q, top, bottom, None, subsumers);
+        let eq_set: FxHashSet<Ex> = equivalents.iter().copied().collect();
+        let q_is_top = top.contains(&q);
+        let mut subs_set: FxHashSet<Ex> = FxHashSet::default();
+        for e in self.interner.met_classes() {
+            if e == q || eq_set.contains(&e) || unsatisfiable(e) {
+                continue;
+            }
+            if self.has_context(e) && (q_is_top || self.raw_has_subsumer(e, q)) {
+                subs_set.insert(e);
+            }
+        }
+        let direct_subs = self.compute_direct_subclasses(&subs_set);
+        let mut instances: Vec<NamedIndividual> = self
+            .met_individual_pairs()
             .into_iter()
-            .filter(|(e, _)| below(*e, q))
+            .filter(|(e, _)| self.below_in(*e, q, top, bottom))
             .map(|(_, i)| i)
             .collect();
-        let classes = |es: &[Ex]| sorted(es.iter().filter_map(|e| class_of(*e)).collect());
-        let mut instances = instances;
         instances.sort();
         instances.dedup();
-        Some(Description {
+        Description {
             satisfiable: true,
             equivalents: classes(&equivalents),
             superclasses: classes(&supers),
             direct_superclasses: classes(&direct_supers),
-            subclasses: classes(&subs.keys().copied().collect::<Vec<_>>()),
+            subclasses: classes(&subs_set.iter().copied().collect::<Vec<_>>()),
             direct_subclasses: classes(&direct_subs),
             instances,
-        })
+        }
+    }
+
+    fn describe_all_indexed(&self, c: &Class, q: Ex, rev: &ReverseIndex) -> Description {
+        let classes =
+            |es: &[Ex]| Self::sorted_classes(es.iter().filter_map(|&e| self.class_of(e)).collect());
+        if !self.consistent {
+            let mut eq: Vec<Class> = Vec::with_capacity(rev.inconsistent_classes.len() + 2);
+            for &e in &rev.inconsistent_classes {
+                if let Some(k) = self.class_of(e) {
+                    eq.push(k);
+                }
+            }
+            eq.push(Class::thing());
+            eq.push(Class::nothing());
+            eq.retain(|k| k != c);
+            let instances: Vec<NamedIndividual> = rev
+                .all_individuals
+                .iter()
+                .map(|&r| self.ind_ref_owned(r, &rev.alias_names))
+                .collect();
+            return Description {
+                satisfiable: false,
+                equivalents: Self::sorted_classes(eq),
+                instances,
+                ..Default::default()
+            };
+        }
+        let closure = self.query_closure();
+        let bottom = &closure.bottom;
+        let top = &closure.top;
+        let unsatisfiable = |e: Ex| e == BOTTOM || bottom.contains(&e) || self.is_bottom(e);
+        let (raw_bottom, subsumers) = self
+            .named_subsumers(q)
+            .unwrap_or((q == BOTTOM, vec![q, TOP]));
+        if raw_bottom || unsatisfiable(q) {
+            let mut eq: Vec<Class> = Vec::with_capacity(rev.unsatisfiable_classes.len() + 1);
+            for &e in &rev.unsatisfiable_classes {
+                if let Some(k) = self.class_of(e) {
+                    eq.push(k);
+                }
+            }
+            eq.push(Class::nothing());
+            eq.retain(|k| k != c);
+            return Description {
+                satisfiable: false,
+                equivalents: Self::sorted_classes(eq),
+                ..Default::default()
+            };
+        }
+        let (equivalents, supers, direct_supers) =
+            self.compute_equivalents_and_supers(q, top, bottom, Some(&rev.visible_top), subsumers);
+        let eq_set: FxHashSet<Ex> = equivalents.iter().copied().collect();
+        let q_is_top = top.contains(&q);
+        let candidates: &[Ex] = if q_is_top {
+            &rev.satisfiable_classes
+        } else if let Node::Class(q_id) = self.interner.nodes[q as usize] {
+            rev.sub_slice(q_id)
+        } else {
+            &[]
+        };
+        let mut subs_set: FxHashSet<Ex> = FxHashSet::default();
+        if !candidates.is_empty() {
+            subs_set.reserve(candidates.len());
+            for &e in candidates {
+                if e != q && !eq_set.contains(&e) {
+                    subs_set.insert(e);
+                }
+            }
+        }
+        let direct_subs = self.compute_direct_subclasses(&subs_set);
+        let instances: Vec<NamedIndividual> = if rev.all_individuals.is_empty() {
+            Vec::new()
+        } else if q_is_top {
+            rev.all_individuals
+                .iter()
+                .map(|&r| self.ind_ref_owned(r, &rev.alias_names))
+                .collect()
+        } else {
+            let direct = match self.interner.nodes[q as usize] {
+                Node::Class(q_id) => rev.inst_slice(q_id),
+                _ => &[],
+            };
+            if rev.bottom_individuals.is_empty() {
+                direct
+                    .iter()
+                    .map(|&idx| {
+                        self.ind_ref_owned(rev.all_individuals[idx as usize], &rev.alias_names)
+                    })
+                    .collect()
+            } else {
+                merge_sorted_indices(direct, &rev.bottom_individuals)
+                    .into_iter()
+                    .map(|idx| {
+                        self.ind_ref_owned(rev.all_individuals[idx as usize], &rev.alias_names)
+                    })
+                    .collect()
+            }
+        };
+        Description {
+            satisfiable: true,
+            equivalents: classes(&equivalents),
+            superclasses: classes(&supers),
+            direct_superclasses: classes(&direct_supers),
+            subclasses: classes(&subs_set.iter().copied().collect::<Vec<_>>()),
+            direct_subclasses: classes(&direct_subs),
+            instances,
+        }
+    }
+
+    /// Lazily constructs and caches the reverse taxonomy & instance index, returning `None`
+    /// when the OWL memory budget refuses its construction peak or retained bytes.
+    fn reverse_index(&self) -> Option<&ReverseIndex> {
+        let state = self
+            .query_cache
+            .reverse
+            .get_or_init(|| match self.build_reverse_index() {
+                Some(rev) => ReverseIndexState::Built(rev),
+                None => ReverseIndexState::Refused,
+            });
+        match state {
+            ReverseIndexState::Built(rev) => Some(rev),
+            ReverseIndexState::Refused => None,
+        }
+    }
+
+    /// Visits every distinct named subsumer (`Node::Class` or `Node::Top`) of a satisfiable
+    /// context `e`, deduplicating `self.worlds` rows via `world_scratch` under `meter`.
+    /// Returns `None` on memory refusal.
+    fn visit_dedup_satisfiable_named_subsumers(
+        &self,
+        e: Ex,
+        world_scratch: &mut Vec<Ex>,
+        meter: &mut RevMeter<'_>,
+        mut f: impl FnMut(Ex),
+    ) -> Option<Option<bool>> {
+        if let Some((bottom, subs)) = self.worlds.get(&e) {
+            if *bottom {
+                return Some(Some(true));
+            }
+            world_scratch.clear();
+            let needed = subs
+                .iter()
+                .filter(|&&s| matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top))
+                .count();
+            let old_cap = world_scratch.capacity();
+            if needed > old_cap {
+                let extra = (needed - old_cap).checked_mul(size_of::<Ex>())?;
+                if !meter.admit_add(extra) {
+                    return None;
+                }
+                if world_scratch.try_reserve_exact(needed).is_err() {
+                    return None;
+                }
+                let actual_cap = world_scratch.capacity();
+                if actual_cap > needed {
+                    let over = (actual_cap - needed).checked_mul(size_of::<Ex>())?;
+                    if !meter.admit_add(over) {
+                        return None;
+                    }
+                }
+            }
+            for &s in subs {
+                if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                    world_scratch.push(s);
+                }
+            }
+            world_scratch.sort_unstable();
+            world_scratch.dedup();
+            for &s in world_scratch.iter() {
+                f(s);
+            }
+            return Some(Some(false));
+        }
+        let Ok(res) = self.visit_satisfiable_named_subsumers(
+            e,
+            || Ok::<(), std::convert::Infallible>(()),
+            |s| {
+                f(s);
+                Ok(())
+            },
+        );
+        Some(res)
+    }
+
+    fn build_reverse_index(&self) -> Option<Box<ReverseIndex>> {
+        // Ensure `query_closure` is initialized first when consistent so `closure_bytes` is
+        // included in the admission floor.
+        let closure = self.consistent.then(|| self.query_closure());
+        let closure_bytes = self.query_cache.closure_bytes();
+        let mut meter = RevMeter::new(&self.query_budget, closure_bytes)?;
+        if !meter.admit_add(size_of::<ReverseIndex>()) {
+            return None;
+        }
+
+        // 1. Collect met individuals and non-hub canonical aliases with contexts.
+        let mut raw_count = 0usize;
+        let mut alias_count = 0usize;
+        let mut alias_str_bytes = 0usize;
+        for (i, &m) in self.interner.met_individuals.iter().enumerate() {
+            if m && self
+                .interner
+                .get(&Node::Nominal(i as u32))
+                .is_some_and(|e| self.has_context(e))
+            {
+                raw_count += 1;
+            }
+        }
+        if let Some(canon) = &self.interner.canon {
+            let hub = canon.generated_hub();
+            for (alias, rep) in canon.iter() {
+                if hub.is_some_and(|h| h == alias) {
+                    continue;
+                }
+                if let Some(id) = self.interner.individuals.get(rep)
+                    && self
+                        .interner
+                        .met_individuals
+                        .get(id as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    && let Some(e) = self.interner.get(&Node::Nominal(id))
+                    && self.has_context(e)
+                {
+                    raw_count += 1;
+                    if self.interner.individuals.get(alias).is_none() {
+                        alias_count += 1;
+                        alias_str_bytes = alias_str_bytes.checked_add(alias.as_str().len())?;
+                    }
+                }
+            }
+        }
+        if alias_str_bytes > 0 && !meter.admit_add(alias_str_bytes) {
+            return None;
+        }
+        let mut alias_names: Vec<NamedIndividual> = meter.try_vec_exact(alias_count)?;
+        let mut raw_pairs: Vec<(Ex, IndRef)> = meter.try_vec_exact(raw_count)?;
+        for (i, &m) in self.interner.met_individuals.iter().enumerate() {
+            if m && let Some(e) = self.interner.get(&Node::Nominal(i as u32))
+                && self.has_context(e)
+            {
+                raw_pairs.push((e, IndRef::Interned(i as u32)));
+            }
+        }
+        if let Some(canon) = &self.interner.canon {
+            let hub = canon.generated_hub();
+            for (alias, rep) in canon.iter() {
+                if hub.is_some_and(|h| h == alias) {
+                    continue;
+                }
+                if let Some(id) = self.interner.individuals.get(rep)
+                    && self
+                        .interner
+                        .met_individuals
+                        .get(id as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    && let Some(e) = self.interner.get(&Node::Nominal(id))
+                    && self.has_context(e)
+                {
+                    let iref = match self.interner.individuals.get(alias) {
+                        Some(aid) => IndRef::Interned(aid),
+                        None => {
+                            let aidx = u32::try_from(alias_names.len()).ok()?;
+                            alias_names.push(alias.clone());
+                            IndRef::Alias(aidx)
+                        }
+                    };
+                    raw_pairs.push((e, iref));
+                }
+            }
+        }
+        let mut all_individuals: Vec<IndRef> = meter.try_vec_exact(raw_pairs.len())?;
+        for &(_, r) in &raw_pairs {
+            all_individuals.push(r);
+        }
+        all_individuals.sort_by(|&a, &b| {
+            self.ind_ref_str(a, &alias_names)
+                .cmp(self.ind_ref_str(b, &alias_names))
+        });
+        all_individuals.dedup_by(|a, b| {
+            self.ind_ref_str(*a, &alias_names) == self.ind_ref_str(*b, &alias_names)
+        });
+
+        // 2. Inconsistent runs only need all met classes and deduplicated individuals.
+        if !self.consistent {
+            let raw_bytes = raw_pairs
+                .capacity()
+                .saturating_mul(size_of::<(Ex, IndRef)>());
+            drop(raw_pairs);
+            meter.release(raw_bytes);
+            let cls_count = self.interner.met_classes().count();
+            let mut inconsistent_classes: Vec<Ex> = meter.try_vec_exact(cls_count)?;
+            inconsistent_classes.extend(self.interner.met_classes());
+            let mut rev = ReverseIndex {
+                inconsistent_classes,
+                satisfiable_classes: Vec::new(),
+                unsatisfiable_classes: Vec::new(),
+                visible_top: Vec::new(),
+                sub_offsets: Vec::new(),
+                sub_data: Vec::new(),
+                all_individuals,
+                alias_names,
+                bottom_individuals: Vec::new(),
+                inst_offsets: Vec::new(),
+                inst_data: Vec::new(),
+                retained_bytes: 0,
+            };
+            rev.retained_bytes = rev.compute_retained_bytes();
+            let final_total = meter.floor.checked_add(rev.retained_bytes)?;
+            if !self.query_budget.admit(final_total) {
+                return None;
+            }
+            return Some(Box::new(rev));
+        }
+
+        let closure = closure.expect("consistent closure initialized");
+        let top = &closure.top;
+        let bottom = &closure.bottom;
+        let unsatisfiable = |e: Ex| e == BOTTOM || bottom.contains(&e) || self.is_bottom(e);
+
+        // 3. Visible, satisfiable, non-reduction-prefix top classes.
+        let is_visible_top = |&e: &Ex| -> bool {
+            let visible = match self.interner.nodes[e as usize] {
+                Node::Top => true,
+                Node::Class(id) => self.interner.met.get(id as usize).copied().unwrap_or(false),
+                _ => false,
+            };
+            visible
+                && !unsatisfiable(e)
+                && (!self.reduced
+                    || self
+                        .class_of(e)
+                        .is_none_or(|k| !k.as_str().starts_with(super::dl_reduce::PREFIX)))
+        };
+        let vtop_count = top.iter().filter(|e| is_visible_top(e)).count();
+        let mut visible_top: Vec<Ex> = meter.try_vec_exact(vtop_count)?;
+        for &e in top {
+            if is_visible_top(&e) {
+                visible_top.push(e);
+            }
+        }
+
+        // 4. Reverse subsumption CSR over met classes (2-pass exact pre-admission).
+        let num_classes = self.interner.classes.len();
+        let mut sub_offsets: Vec<usize> = if num_classes > 0 {
+            meter.try_vec_filled(num_classes + 1, 0)?
+        } else {
+            Vec::new()
+        };
+        let mut world_scratch: Vec<Ex> = Vec::new();
+        let mut sat_count = 0usize;
+        let mut unsat_count = 0usize;
+        for e in self.interner.met_classes() {
+            if unsatisfiable(e) {
+                unsat_count += 1;
+                continue;
+            }
+            let visited = self.visit_dedup_satisfiable_named_subsumers(
+                e,
+                &mut world_scratch,
+                &mut meter,
+                |s| {
+                    if s != e
+                        && !top.contains(&s)
+                        && let Node::Class(s_id) = self.interner.nodes[s as usize]
+                        && self
+                            .interner
+                            .met
+                            .get(s_id as usize)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        sub_offsets[s_id as usize] += 1;
+                    }
+                },
+            )?;
+            if matches!(visited, Some(false)) {
+                sat_count += 1;
+            }
+        }
+        let mut total_sub_edges = 0usize;
+        for slot in sub_offsets.iter_mut().take(num_classes) {
+            let c = *slot;
+            *slot = total_sub_edges;
+            total_sub_edges = total_sub_edges.checked_add(c)?;
+        }
+        if num_classes > 0 {
+            sub_offsets[num_classes] = total_sub_edges;
+        }
+        let mut satisfiable_classes: Vec<Ex> = meter.try_vec_exact(sat_count)?;
+        let mut unsatisfiable_classes: Vec<Ex> = meter.try_vec_exact(unsat_count)?;
+        let mut sub_data: Vec<Ex> = meter.try_vec_filled(total_sub_edges, 0)?;
+        for e in self.interner.met_classes() {
+            if unsatisfiable(e) {
+                unsatisfiable_classes.push(e);
+                continue;
+            }
+            let visited = self.visit_dedup_satisfiable_named_subsumers(
+                e,
+                &mut world_scratch,
+                &mut meter,
+                |s| {
+                    if s != e
+                        && !top.contains(&s)
+                        && let Node::Class(s_id) = self.interner.nodes[s as usize]
+                        && self
+                            .interner
+                            .met
+                            .get(s_id as usize)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        let pos = sub_offsets[s_id as usize];
+                        sub_data[pos] = e;
+                        sub_offsets[s_id as usize] = pos + 1;
+                    }
+                },
+            )?;
+            if matches!(visited, Some(false)) {
+                satisfiable_classes.push(e);
+            }
+        }
+        if num_classes > 0 {
+            sub_offsets.copy_within(0..num_classes, 1);
+            sub_offsets[0] = 0;
+        }
+
+        // 5. Reverse instance CSR over met individuals and canonical aliases (2-pass).
+        let mut bottom_individuals: Vec<u32> = Vec::new();
+        let mut inst_offsets: Vec<usize> = Vec::new();
+        let mut inst_data: Vec<u32> = Vec::new();
+        if !raw_pairs.is_empty() && num_classes > 0 {
+            let mut ex_ind_pairs: Vec<(Ex, u32)> = meter.try_vec_exact(raw_pairs.len())?;
+            for &(e, r) in &raw_pairs {
+                let s = self.ind_ref_str(r, &alias_names);
+                let idx = all_individuals
+                    .binary_search_by(|&a| self.ind_ref_str(a, &alias_names).cmp(s))
+                    .ok()?;
+                ex_ind_pairs.push((e, u32::try_from(idx).ok()?));
+            }
+            let raw_bytes = raw_pairs
+                .capacity()
+                .saturating_mul(size_of::<(Ex, IndRef)>());
+            drop(raw_pairs);
+            meter.release(raw_bytes);
+            ex_ind_pairs.sort_unstable();
+            ex_ind_pairs.dedup();
+
+            inst_offsets = meter.try_vec_filled(num_classes + 1, 0)?;
+            let mut bot_ind_count = 0usize;
+            let mut g_start = 0usize;
+            while g_start < ex_ind_pairs.len() {
+                let e = ex_ind_pairs[g_start].0;
+                let mut g_end = g_start + 1;
+                while g_end < ex_ind_pairs.len() && ex_ind_pairs[g_end].0 == e {
+                    g_end += 1;
+                }
+                let group_len = g_end - g_start;
+                if unsatisfiable(e) {
+                    bot_ind_count = bot_ind_count.checked_add(group_len)?;
+                } else {
+                    let visited = self.visit_dedup_satisfiable_named_subsumers(
+                        e,
+                        &mut world_scratch,
+                        &mut meter,
+                        |s| {
+                            if !top.contains(&s)
+                                && let Node::Class(s_id) = self.interner.nodes[s as usize]
+                                && self
+                                    .interner
+                                    .met
+                                    .get(s_id as usize)
+                                    .copied()
+                                    .unwrap_or(false)
+                            {
+                                inst_offsets[s_id as usize] += group_len;
+                            }
+                        },
+                    )?;
+                    if matches!(visited, Some(true)) {
+                        bot_ind_count = bot_ind_count.checked_add(group_len)?;
+                    }
+                }
+                g_start = g_end;
+            }
+            let mut total_inst_edges = 0usize;
+            for slot in inst_offsets.iter_mut().take(num_classes) {
+                let c = *slot;
+                *slot = total_inst_edges;
+                total_inst_edges = total_inst_edges.checked_add(c)?;
+            }
+            inst_offsets[num_classes] = total_inst_edges;
+
+            bottom_individuals = meter.try_vec_exact(bot_ind_count)?;
+            inst_data = meter.try_vec_filled(total_inst_edges, 0)?;
+
+            let mut g_start = 0usize;
+            while g_start < ex_ind_pairs.len() {
+                let e = ex_ind_pairs[g_start].0;
+                let mut g_end = g_start + 1;
+                while g_end < ex_ind_pairs.len() && ex_ind_pairs[g_end].0 == e {
+                    g_end += 1;
+                }
+                let group = &ex_ind_pairs[g_start..g_end];
+                if unsatisfiable(e) {
+                    for &(_, idx) in group {
+                        bottom_individuals.push(idx);
+                    }
+                } else {
+                    let visited = self.visit_dedup_satisfiable_named_subsumers(
+                        e,
+                        &mut world_scratch,
+                        &mut meter,
+                        |s| {
+                            if !top.contains(&s)
+                                && let Node::Class(s_id) = self.interner.nodes[s as usize]
+                                && self
+                                    .interner
+                                    .met
+                                    .get(s_id as usize)
+                                    .copied()
+                                    .unwrap_or(false)
+                            {
+                                let pos = inst_offsets[s_id as usize];
+                                for (offset, &(_, idx)) in group.iter().enumerate() {
+                                    inst_data[pos + offset] = idx;
+                                }
+                                inst_offsets[s_id as usize] = pos + group.len();
+                            }
+                        },
+                    )?;
+                    if matches!(visited, Some(true)) {
+                        for &(_, idx) in group {
+                            bottom_individuals.push(idx);
+                        }
+                    }
+                }
+                g_start = g_end;
+            }
+            inst_offsets.copy_within(0..num_classes, 1);
+            inst_offsets[0] = 0;
+
+            let ex_ind_bytes = ex_ind_pairs
+                .capacity()
+                .saturating_mul(size_of::<(Ex, u32)>());
+            drop(ex_ind_pairs);
+            meter.release(ex_ind_bytes);
+
+            bottom_individuals.sort_unstable();
+            bottom_individuals.dedup();
+            let mut any_dup = false;
+            for id in 0..num_classes {
+                let start = inst_offsets[id];
+                let end = inst_offsets[id + 1];
+                let slice = &mut inst_data[start..end];
+                slice.sort_unstable();
+                if slice.windows(2).any(|w| w[0] == w[1]) {
+                    any_dup = true;
+                }
+            }
+            if any_dup {
+                let mut write = 0usize;
+                let mut prev_start = 0usize;
+                for id in 0..num_classes {
+                    let start = prev_start;
+                    let end = inst_offsets[id + 1];
+                    prev_start = end;
+                    inst_offsets[id] = write;
+                    let mut last: Option<u32> = None;
+                    for read in start..end {
+                        let v = inst_data[read];
+                        if last != Some(v) {
+                            inst_data[write] = v;
+                            write += 1;
+                            last = Some(v);
+                        }
+                    }
+                }
+                inst_offsets[num_classes] = write;
+                inst_data.truncate(write);
+            }
+        } else {
+            let raw_bytes = raw_pairs
+                .capacity()
+                .saturating_mul(size_of::<(Ex, IndRef)>());
+            drop(raw_pairs);
+            meter.release(raw_bytes);
+        }
+
+        let scratch_bytes = world_scratch.capacity().saturating_mul(size_of::<Ex>());
+        drop(world_scratch);
+        meter.release(scratch_bytes);
+
+        let mut rev = ReverseIndex {
+            inconsistent_classes: Vec::new(),
+            satisfiable_classes,
+            unsatisfiable_classes,
+            visible_top,
+            sub_offsets,
+            sub_data,
+            all_individuals,
+            alias_names,
+            bottom_individuals,
+            inst_offsets,
+            inst_data,
+            retained_bytes: 0,
+        };
+        rev.retained_bytes = rev.compute_retained_bytes();
+        let final_total = meter.floor.checked_add(rev.retained_bytes)?;
+        if !self.query_budget.admit(final_total) {
+            return None;
+        }
+        Some(Box::new(rev))
     }
 
     /// Cached top and inferred-bottom closures across descriptions of the same saturated
     /// state.
     fn query_closure(&self) -> &QueryClosure {
         self.query_cache
+            .closure
             .get_or_init(|| self.compute_query_closure())
     }
 
@@ -515,7 +1489,7 @@ fn take_top_closure_row_visits() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classify::{Classifier, Limits};
+    use crate::classify::{Classifier, Limits, dl_reduce, index, measure_allocations};
 
     fn c(s: &str) -> Class {
         Class::new(format!("http://ex.org/{s}"))
@@ -679,5 +1653,972 @@ mod tests {
         let real = clf.realization().expect("realization");
         assert!(!real.consistent);
         assert_eq!(real.types, vec![(ind, Vec::new())]);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ReverseState {
+        Unbuilt,
+        Built,
+        Refused,
+    }
+
+    fn reverse_state(sat: &Saturation) -> ReverseState {
+        match sat.query_cache.reverse.get() {
+            None => ReverseState::Unbuilt,
+            Some(ReverseIndexState::Built(_)) => ReverseState::Built,
+            Some(ReverseIndexState::Refused) => ReverseState::Refused,
+        }
+    }
+
+    /// Verbatim reference implementation of the original unindexed `describe_all` scan,
+    /// used as an independent oracle for differential tests.
+    fn describe_all_naive_oracle(sat: &Saturation, c: &Class) -> Option<Description> {
+        if sat.dirty {
+            return None;
+        }
+        if let Some(split) = &sat.split_answer {
+            return split.describe(c);
+        }
+        let _ = sat.index.as_ref()?;
+        let q = sat.interner.class_ex(c)?;
+        if q != TOP && q != BOTTOM && !sat.interner.in_signature(c) {
+            return None;
+        }
+        let class_of = |e: Ex| -> Option<Class> {
+            match sat.interner.nodes[e as usize] {
+                Node::Class(id) => Some(sat.interner.classes[id as usize].clone()),
+                Node::Top => Some(Class::thing()),
+                Node::Bottom => Some(Class::nothing()),
+                _ => None,
+            }
+        };
+        let sorted = |mut v: Vec<Class>| {
+            v.sort();
+            v.dedup();
+            v
+        };
+        let named: Vec<(Ex, Class)> = sat
+            .interner
+            .met_classes()
+            .filter_map(|e| class_of(e).map(|k| (e, k)))
+            .collect();
+        let individuals = || {
+            let mut out: Vec<(Ex, NamedIndividual)> = sat
+                .interner
+                .met_individuals
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| **m)
+                .filter_map(|(i, _)| {
+                    sat.interner
+                        .get(&Node::Nominal(i as u32))
+                        .map(|e| (e, sat.interner.individuals[i].clone()))
+                })
+                .filter(|(e, _)| sat.named_subsumers(*e).is_some())
+                .collect();
+            if let Some(canon) = &sat.interner.canon {
+                let hub = canon.generated_hub();
+                for (alias, rep) in canon.iter() {
+                    if hub.is_some_and(|h| h == alias) {
+                        continue;
+                    }
+                    if let Some(id) = sat.interner.individuals.get(rep)
+                        && sat
+                            .interner
+                            .met_individuals
+                            .get(id as usize)
+                            .copied()
+                            .unwrap_or(false)
+                        && let Some(e) = sat.interner.get(&Node::Nominal(id))
+                        && sat.named_subsumers(e).is_some()
+                    {
+                        out.push((e, alias.clone()));
+                    }
+                }
+            }
+            out
+        };
+        if !sat.consistent {
+            let mut eq: Vec<Class> = named.iter().map(|(_, k)| k.clone()).collect();
+            eq.push(Class::thing());
+            eq.push(Class::nothing());
+            eq.retain(|k| k != c);
+            let mut is: Vec<NamedIndividual> = individuals().into_iter().map(|(_, i)| i).collect();
+            is.sort();
+            is.dedup();
+            return Some(Description {
+                satisfiable: false,
+                equivalents: sorted(eq),
+                instances: is,
+                ..Default::default()
+            });
+        }
+        let closure = sat.compute_query_closure();
+        let bottom = &closure.bottom;
+        let top = &closure.top;
+        let unsatisfiable = |e: Ex| e == BOTTOM || bottom.contains(&e) || sat.is_bottom(e);
+        let (raw_bottom, mut subsumers) = sat
+            .named_subsumers(q)
+            .unwrap_or((q == BOTTOM, vec![q, TOP]));
+        if raw_bottom || unsatisfiable(q) {
+            let mut eq: Vec<Class> = named
+                .iter()
+                .filter(|(e, _)| unsatisfiable(*e))
+                .map(|(_, k)| k.clone())
+                .collect();
+            eq.push(Class::nothing());
+            eq.retain(|k| k != c);
+            return Some(Description {
+                satisfiable: false,
+                equivalents: sorted(eq),
+                ..Default::default()
+            });
+        }
+        for &e in top {
+            let visible = match sat.interner.nodes[e as usize] {
+                Node::Top => true,
+                Node::Class(id) => sat.interner.met.get(id as usize).copied().unwrap_or(false),
+                _ => false,
+            };
+            if visible {
+                subsumers.push(e);
+            }
+        }
+        subsumers.retain(|&s| !unsatisfiable(s));
+        if sat.reduced {
+            subsumers.retain(|&e| {
+                class_of(e).is_none_or(|k| !k.as_str().starts_with(dl_reduce::PREFIX))
+            });
+        }
+        subsumers.sort_unstable();
+        subsumers.dedup();
+        let below = |a: Ex, b: Ex| -> bool {
+            if b == TOP || a == b || top.contains(&b) || unsatisfiable(a) {
+                return true;
+            }
+            if let Some((bottom, subs)) = sat.worlds.get(&a) {
+                return *bottom || subs.contains(&b);
+            }
+            sat.ctx
+                .get(a as usize)
+                .and_then(|x| x.get())
+                .is_some_and(|x| {
+                    let st = x.st.lock();
+                    st.bottom || st.subs.contains(&b)
+                })
+        };
+        let mut equivalents = Vec::new();
+        let mut supers: Vec<Ex> = Vec::new();
+        for s in subsumers {
+            if s == q {
+                continue;
+            }
+            if below(s, q) {
+                equivalents.push(s);
+            } else {
+                supers.push(s);
+            }
+        }
+        let direct_supers: Vec<Ex> = supers
+            .iter()
+            .copied()
+            .filter(|&s| {
+                !supers
+                    .iter()
+                    .any(|&t| t != s && below(t, s) && !below(s, t))
+            })
+            .collect();
+        let mut subs: FxHashMap<Ex, Vec<Ex>> = FxHashMap::default();
+        let eq_set: FxHashSet<Ex> = equivalents.iter().copied().collect();
+        for (e, _) in &named {
+            if *e == q || eq_set.contains(e) || unsatisfiable(*e) {
+                continue;
+            }
+            if let Some((false, ss)) = sat.named_subsumers(*e)
+                && (top.contains(&q) || ss.contains(&q))
+            {
+                subs.insert(*e, ss);
+            }
+        }
+        let direct_subs: Vec<Ex> = subs
+            .iter()
+            .filter(|(x, ss)| {
+                !ss.iter()
+                    .any(|y| y != *x && subs.get(y).is_some_and(|ys| !ys.contains(x)))
+            })
+            .map(|(x, _)| *x)
+            .collect();
+        let mut instances: Vec<NamedIndividual> = individuals()
+            .into_iter()
+            .filter(|(e, _)| below(*e, q))
+            .map(|(_, i)| i)
+            .collect();
+        let classes = |es: &[Ex]| sorted(es.iter().filter_map(|e| class_of(*e)).collect());
+        instances.sort();
+        instances.dedup();
+        Some(Description {
+            satisfiable: true,
+            equivalents: classes(&equivalents),
+            superclasses: classes(&supers),
+            direct_superclasses: classes(&direct_supers),
+            subclasses: classes(&subs.keys().copied().collect::<Vec<_>>()),
+            direct_subclasses: classes(&direct_subs),
+            instances,
+        })
+    }
+
+    fn describe_naive_oracle(sat: &Saturation, c: &Class) -> Option<Description> {
+        let mut d = describe_all_naive_oracle(sat, c)?;
+        d.instances.retain(|i| !index::is_anonymous(i));
+        if sat.reduced {
+            let ours = |s: &str| !s.starts_with(dl_reduce::PREFIX);
+            for v in [
+                &mut d.equivalents,
+                &mut d.superclasses,
+                &mut d.direct_superclasses,
+                &mut d.subclasses,
+                &mut d.direct_subclasses,
+            ] {
+                v.retain(|k| ours(k.as_str()));
+            }
+            d.instances.retain(|i| ours(i.as_str()));
+        }
+        Some(d)
+    }
+
+    /// Asserts 100% bit-exact parity of every field of `describe_all` and `describe`
+    /// across every signature class, `owl:Thing`, `owl:Nothing`, and any `extra` classes,
+    /// checking both the unindexed first-call path and the lazy reverse-indexed path.
+    fn assert_full_parity(sat: &Saturation, extra: &[Class], expect_built: bool) {
+        let mut targets: Vec<Class> = sat
+            .interner
+            .met_classes()
+            .filter_map(|e| sat.class_of(e))
+            .collect();
+        targets.push(Class::thing());
+        targets.push(Class::nothing());
+        targets.extend(extra.iter().cloned());
+        targets.sort();
+        targets.dedup();
+
+        // Check `describe_all` and `describe` across every target twice so the first valid
+        // call exercises the unindexed route and all subsequent calls exercise the indexed
+        // (or cleanly refused) route.
+        for (i, cls) in targets.iter().enumerate() {
+            let expected_all = describe_all_naive_oracle(sat, cls);
+            let actual_all = sat.describe_all(cls);
+            assert_eq!(
+                actual_all, expected_all,
+                "describe_all mismatch on pass 1 for {cls:?} (index {i})"
+            );
+            let expected = describe_naive_oracle(sat, cls);
+            let actual = sat.describe(cls);
+            assert_eq!(
+                actual, expected,
+                "describe mismatch on pass 1 for {cls:?} (index {i})"
+            );
+        }
+        if expect_built {
+            assert_eq!(
+                reverse_state(sat),
+                ReverseState::Built,
+                "repeated descriptions should build the lazy reverse index"
+            );
+        }
+        // Re-check every target from the built (or refused) state so the first target
+        // (which ran unindexed on pass 1) is verified against the reverse index too.
+        for cls in &targets {
+            assert_eq!(
+                sat.describe_all(cls),
+                describe_all_naive_oracle(sat, cls),
+                "describe_all mismatch on indexed pass for {cls:?}"
+            );
+            assert_eq!(
+                sat.describe(cls),
+                describe_naive_oracle(sat, cls),
+                "describe mismatch on indexed pass for {cls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_describe_stays_unindexed_and_second_builds_reverse_index() {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+        let axioms = [
+            Axiom::sub_class_of(c("Leaf"), c("Mid")),
+            Axiom::sub_class_of(c("Mid"), c("Top")),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("Leaf").into(),
+                Individual::Named(ind("x")),
+            )),
+        ];
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        sat.saturate(&kinds, None, &Limits::default()).unwrap();
+
+        assert_eq!(reverse_state(&sat), ReverseState::Unbuilt);
+        assert_eq!(sat.cached_description_bytes(), 0);
+
+        // Describing an unseen class returns None and must not arm or build the index.
+        assert!(sat.describe(&c("NotInOntology")).is_none());
+        assert_eq!(reverse_state(&sat), ReverseState::Unbuilt);
+        assert!(!sat.query_cache.seen_describe.load(Ordering::Acquire));
+
+        // First valid describe uses the low-cost unindexed path without building ReverseIndex.
+        let first = sat.describe(&c("Top")).unwrap();
+        assert_eq!(Some(first.clone()), describe_naive_oracle(&sat, &c("Top")));
+        assert_eq!(reverse_state(&sat), ReverseState::Unbuilt);
+        let closure_only_bytes = sat.cached_description_bytes();
+
+        // Second valid describe lazily builds the reverse index and reuses it thereafter.
+        let second = sat.describe(&c("Mid")).unwrap();
+        assert_eq!(Some(second), describe_naive_oracle(&sat, &c("Mid")));
+        assert_eq!(reverse_state(&sat), ReverseState::Built);
+        let with_rev_bytes = sat.cached_description_bytes();
+        assert!(
+            with_rev_bytes > closure_only_bytes,
+            "cached_description_bytes ({with_rev_bytes}) must include reverse index above closure ({closure_only_bytes})"
+        );
+        let rev_ptr = match sat.query_cache.reverse.get() {
+            Some(ReverseIndexState::Built(r)) => std::ptr::from_ref(r.as_ref()),
+            other => panic!("expected built reverse index, got {other:?}"),
+        };
+
+        // Subsequent calls reuse the exact same cached ReverseIndex instance.
+        assert_eq!(sat.describe(&c("Top")).unwrap(), first);
+        let rev_ptr_after = match sat.query_cache.reverse.get() {
+            Some(ReverseIndexState::Built(r)) => std::ptr::from_ref(r.as_ref()),
+            other => panic!("expected built reverse index, got {other:?}"),
+        };
+        assert_eq!(rev_ptr, rev_ptr_after);
+        assert_full_parity(&sat, &[c("NotInOntology")], true);
+    }
+
+    #[test]
+    fn differential_parity_consistent_el_horn_dl_top_bottom_equivalences() {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+        let r = ObjectProperty::new("http://ex.org/r");
+        let axioms = vec![
+            // Top equivalence chain
+            Axiom::sub_class_of(Class::thing(), c("TopEq1")),
+            Axiom::sub_class_of(c("TopEq1"), c("TopEq2")),
+            // Diamond with equivalent cliques at middle and direct-subclass levels
+            Axiom::sub_class_of(c("Mid1"), c("Root")),
+            Axiom::equivalent_classes([c("Mid1").into(), c("Mid2").into()]),
+            Axiom::sub_class_of(c("Side"), c("Root")),
+            Axiom::sub_class_of(c("ChildA"), c("Mid1")),
+            Axiom::equivalent_classes([c("ChildA").into(), c("ChildB").into()]),
+            Axiom::sub_class_of(c("GrandChild"), c("ChildA")),
+            Axiom::sub_class_of(c("GrandChild"), c("Side")),
+            // Disjunction & universal restriction for indirect types
+            Axiom::sub_class_of(c("Branch1"), c("UnionSuper")),
+            Axiom::sub_class_of(c("Branch2"), c("UnionSuper")),
+            Axiom::sub_class_of(
+                c("UnionSuper"),
+                ClassExpression::all(r.clone(), c("AllTarget")),
+            ),
+            Axiom::new(AxiomKind::ClassAssertion(
+                ClassExpression::ObjectUnionOf([c("Branch1").into(), c("Branch2").into()].into()),
+                Individual::Named(ind("i_union")),
+            )),
+            Axiom::new(AxiomKind::ObjectPropertyAssertion(
+                r.clone().into(),
+                Individual::Named(ind("i_union")),
+                Individual::Named(ind("i_target")),
+            )),
+            // Named and anonymous individuals
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("GrandChild").into(),
+                Individual::Named(ind("i_gc")),
+            )),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("ChildB").into(),
+                Individual::Anonymous(AnonymousIndividual::new("b0")),
+            )),
+            // Unsatisfiable clique (direct + equivalence-inferred)
+            Axiom::sub_class_of(c("Unsat1"), Class::nothing()),
+            Axiom::equivalent_classes([c("Unsat1").into(), c("Unsat2").into()]),
+            Axiom::sub_class_of(c("UnsatSub"), c("Unsat2")),
+            // Isolated leaf class
+            Axiom::new(AxiomKind::Declaration(Entity::Class(c("Isolated")))),
+        ];
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        let out = sat.classify(&kinds, None, &Limits::default()).unwrap();
+        assert!(out.consistent && out.complete);
+        assert_full_parity(&sat, &[c("Missing"), c("Isolated")], true);
+    }
+
+    #[test]
+    fn differential_parity_inconsistent_ontology() {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+        let axioms = [
+            Axiom::sub_class_of(c("A"), c("B")),
+            Axiom::sub_class_of(c("B"), Class::nothing()),
+            Axiom::sub_class_of(c("C"), c("D")),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("A").into(),
+                Individual::Named(ind("i1")),
+            )),
+            Axiom::new(AxiomKind::SameIndividual(
+                [Individual::Named(ind("i1")), Individual::Named(ind("i2"))].into(),
+            )),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("C").into(),
+                Individual::Anonymous(AnonymousIndividual::new("anon1")),
+            )),
+        ];
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        let out = sat.classify(&kinds, None, &Limits::default()).unwrap();
+        assert!(!out.consistent);
+        assert_full_parity(&sat, &[c("Missing")], true);
+    }
+
+    #[test]
+    fn differential_parity_alias_heavy_canon_map() {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+        let axioms = [
+            Axiom::sub_class_of(c("Sub"), c("Super")),
+            Axiom::sub_class_of(c("Other"), c("Super")),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("Sub").into(),
+                Individual::Named(ind("rep1")),
+            )),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("Other").into(),
+                Individual::Named(ind("rep2")),
+            )),
+            Axiom::new(AxiomKind::SameIndividual(
+                [
+                    Individual::Named(ind("rep1")),
+                    Individual::Named(ind("same_a")),
+                    Individual::Named(ind("same_b")),
+                ]
+                .into(),
+            )),
+        ];
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        sat.classify(&kinds, None, &Limits::default()).unwrap();
+
+        // Install a CanonMap exercising:
+        // - multiple uninterned aliases mapping to rep1 and rep2 (IndRef::Alias)
+        // - a generated hub individual (must be excluded)
+        // - an alias equal to an already-met individual under a different representative
+        //   (exercises duplicate compaction in `inst_data`!)
+        let reps = vec![ind("rep1"), ind("rep2")];
+        let mut map = FxHashMap::default();
+        map.insert(ind("alias_uninterned_1"), 0);
+        map.insert(ind("alias_uninterned_2"), 0);
+        map.insert(ind("alias_uninterned_3"), 1);
+        map.insert(ind("rep2"), 0); // rep2 also aliases rep1 -> both Sub & Other & Super!
+        map.insert(ind("hub_generated"), 0);
+        let canon = super::super::index::CanonMap::new_from_parts(
+            reps,
+            map,
+            Some(ind("hub_generated")),
+            0,
+            0,
+        );
+        sat.interner.canon = Some(std::sync::Arc::new(canon));
+        sat.clear_query_cache();
+
+        assert_full_parity(&sat, &[c("Missing")], true);
+        // Verify non-hub aliases appear and hub is excluded.
+        let sup_desc = sat.describe(&c("Super")).unwrap();
+        assert!(sup_desc.instances.contains(&ind("alias_uninterned_1")));
+        assert!(sup_desc.instances.contains(&ind("alias_uninterned_3")));
+        assert!(sup_desc.instances.contains(&ind("rep2")));
+        assert!(!sup_desc.instances.contains(&ind("hub_generated")));
+    }
+
+    #[test]
+    fn differential_parity_local_classification_worlds() {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+        let r = ObjectProperty::new("http://ex.org/r");
+        // Ontology where class A reaches nominal `o` through a conditional context (triggers
+        // local classification worlds in EL++), plus explicit synthetic worlds covering
+        // duplicate subsumers in a world row, an unsatisfiable class world, and a bottom
+        // nominal world (exercising `bottom_individuals` merge).
+        let axioms = [
+            Axiom::sub_class_of(
+                c("A"),
+                ClassExpression::some(
+                    r.clone(),
+                    ClassExpression::ObjectOneOf([Individual::Named(ind("o"))].into()),
+                ),
+            ),
+            Axiom::sub_class_of(
+                ClassExpression::ObjectOneOf([Individual::Named(ind("o"))].into()),
+                c("OType"),
+            ),
+            Axiom::sub_class_of(c("WChild"), c("WParent")),
+            Axiom::sub_class_of(c("WParent"), c("WRoot")),
+            Axiom::sub_class_of(c("WUnsat"), c("WRoot")),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("WParent").into(),
+                Individual::Named(ind("i_world")),
+            )),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("WRoot").into(),
+                Individual::Named(ind("i_bot")),
+            )),
+        ];
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        sat.classify(&kinds, None, &Limits::default()).unwrap();
+
+        let ex_wchild = sat.interner.class_ex(&c("WChild")).unwrap();
+        let ex_wparent = sat.interner.class_ex(&c("WParent")).unwrap();
+        let ex_wroot = sat.interner.class_ex(&c("WRoot")).unwrap();
+        let ex_wunsat = sat.interner.class_ex(&c("WUnsat")).unwrap();
+        let ex_iw = sat
+            .interner
+            .get(&Node::Nominal(
+                sat.interner.individuals.get(&ind("i_world")).unwrap(),
+            ))
+            .unwrap();
+        let ex_ibot = sat
+            .interner
+            .get(&Node::Nominal(
+                sat.interner.individuals.get(&ind("i_bot")).unwrap(),
+            ))
+            .unwrap();
+
+        // Duplicate entries in world row + extra world-only subsumer.
+        sat.worlds.insert(
+            ex_wchild,
+            (
+                false,
+                vec![ex_wchild, ex_wparent, ex_wparent, ex_wroot, TOP],
+            ),
+        );
+        sat.worlds.insert(ex_wunsat, (true, vec![ex_wunsat, TOP]));
+        sat.worlds.insert(
+            ex_iw,
+            (false, vec![ex_wchild, ex_wchild, ex_wparent, ex_wroot, TOP]),
+        );
+        sat.worlds.insert(ex_ibot, (true, vec![TOP]));
+        sat.clear_query_cache();
+
+        assert_full_parity(&sat, &[c("Missing")], true);
+        // Bottom nominal world makes `i_bot` an instance of every satisfiable class.
+        assert!(
+            sat.describe(&c("WChild"))
+                .unwrap()
+                .instances
+                .contains(&ind("i_bot"))
+        );
+        assert!(
+            sat.describe(&c("WChild"))
+                .unwrap()
+                .instances
+                .contains(&ind("i_world"))
+        );
+        assert!(!sat.describe(&c("WUnsat")).unwrap().satisfiable);
+    }
+
+    #[test]
+    fn differential_parity_reduced_ontology_hidden_nodes() {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+        let p = ObjectProperty::new("http://ex.org/p");
+        let axioms = [
+            // DisjointUnion + HasKey + ObjectOneOf trigger item-805 reductions (`sat.reduced`)
+            Axiom::new(AxiomKind::DisjointUnion(
+                c("Animal"),
+                [c("Cat").into(), c("Dog").into()].into(),
+            )),
+            Axiom::sub_class_of(c("Kitten"), c("Cat")),
+            Axiom::new(AxiomKind::HasKey(
+                c("Cat").into(),
+                [p.clone().into()].into(),
+                [].into(),
+            )),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("Kitten").into(),
+                Individual::Named(ind("milo")),
+            )),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("Cat").into(),
+                Individual::Named(ind("luna")),
+            )),
+            Axiom::new(AxiomKind::ObjectPropertyAssertion(
+                p.clone().into(),
+                Individual::Named(ind("milo")),
+                Individual::Named(ind("tag1")),
+            )),
+            Axiom::new(AxiomKind::ObjectPropertyAssertion(
+                p.into(),
+                Individual::Named(ind("luna")),
+                Individual::Named(ind("tag1")),
+            )),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("Dog").into(),
+                Individual::Anonymous(AnonymousIndividual::new("anon_dog")),
+            )),
+        ];
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        let out = sat.classify(&kinds, None, &Limits::default()).unwrap();
+        assert!(out.consistent);
+        // Ensure hidden reduction classes exist and `sat.reduced` is exercised.
+        let hidden_classes: Vec<Class> = sat
+            .interner
+            .classes
+            .iter()
+            .filter(|k| k.as_str().starts_with(dl_reduce::PREFIX))
+            .cloned()
+            .collect();
+        assert!(
+            sat.reduced || !hidden_classes.is_empty(),
+            "test fixture should exercise reduction path"
+        );
+        assert_full_parity(&sat, &hidden_classes, true);
+        // Hidden reduction classes must not leak into any visible description.
+        for cls in [c("Animal"), c("Cat"), c("Dog"), c("Kitten"), Class::thing()] {
+            let d = sat.describe(&cls).unwrap();
+            for list in [
+                &d.equivalents,
+                &d.superclasses,
+                &d.direct_superclasses,
+                &d.subclasses,
+                &d.direct_subclasses,
+            ] {
+                assert!(
+                    list.iter()
+                        .all(|k| !k.as_str().starts_with(dl_reduce::PREFIX)),
+                    "hidden reduction class leaked into {cls:?}: {list:?}"
+                );
+            }
+            assert!(
+                d.instances
+                    .iter()
+                    .all(|i| !i.as_str().starts_with(dl_reduce::PREFIX) && !index::is_anonymous(i)),
+                "hidden or anonymous individual leaked into {cls:?}: {:?}",
+                d.instances
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_index_invalidates_on_dirty_reclassify_and_error() {
+        let axioms = vec![
+            Axiom::sub_class_of(c("A"), c("B")),
+            Axiom::sub_class_of(c("B"), c("C")),
+        ];
+        let mut clf = Classifier::of(&axioms);
+        clf.classify(&Limits::default()).unwrap();
+
+        // Build reverse index via 2 descriptions.
+        let _ = clf.describe(&c("C")).unwrap();
+        assert_eq!(reverse_state(&clf.sat), ReverseState::Unbuilt);
+        let d_b = clf.describe(&c("B")).unwrap();
+        assert_eq!(reverse_state(&clf.sat), ReverseState::Built);
+        assert_eq!(d_b.subclasses, vec![c("A")]);
+
+        // Unapplied edit hides describe() without leaving stale answers visible.
+        let extra = Axiom::sub_class_of(c("D"), c("B"));
+        clf.add(std::iter::once(&extra));
+        assert!(clf.describe(&c("B")).is_none());
+
+        // Incremental re-classification clears the old reverse index; 1st call stays unindexed,
+        // 2nd builds the fresh index with D included.
+        clf.classify(&Limits::default()).unwrap();
+        assert_eq!(reverse_state(&clf.sat), ReverseState::Unbuilt);
+        let d_b_new = clf.describe(&c("B")).unwrap();
+        assert_eq!(d_b_new.subclasses, vec![c("A"), c("D")]);
+        assert_eq!(reverse_state(&clf.sat), ReverseState::Unbuilt);
+        let d_c_new = clf.describe(&c("C")).unwrap();
+        assert_eq!(d_c_new.subclasses, vec![c("A"), c("B"), c("D")]);
+        assert_eq!(reverse_state(&clf.sat), ReverseState::Built);
+        assert_full_parity(&clf.sat, &[], true);
+
+        // Failed re-classification (cancelled) invalidates state & clears cached bytes.
+        let extra2 = Axiom::sub_class_of(c("E"), c("D"));
+        clf.add(std::iter::once(&extra2));
+        let cancel_limits = Limits {
+            cancelled: Some(std::sync::Arc::new(|| true)),
+            ..Limits::default()
+        };
+        assert!(clf.classify(&cancel_limits).is_err());
+        assert!(clf.sat.dirty);
+        assert_eq!(reverse_state(&clf.sat), ReverseState::Unbuilt);
+        assert_eq!(clf.sat.cached_description_bytes(), 0);
+        assert!(clf.describe(&c("B")).is_none());
+        assert!(clf.sat.describe(&c("B")).is_none());
+
+        // Recovery classification rebuilds cleanly.
+        clf.classify(&Limits::default()).unwrap();
+        assert_full_parity(&clf.sat, &[], true);
+    }
+
+    #[test]
+    fn reverse_index_memory_budget_charging_and_fallback() {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+        let mut axioms = Vec::new();
+        for i in 0..40usize {
+            axioms.push(Axiom::sub_class_of(
+                c(&format!("C{i:02}")),
+                c(&format!("C{:02}", i + 1)),
+            ));
+            axioms.push(Axiom::new(AxiomKind::ClassAssertion(
+                c(&format!("C{i:02}")).into(),
+                Individual::Named(ind(&format!("i{i:02}"))),
+            )));
+        }
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let sample_classes = [
+            Class::thing(),
+            Class::nothing(),
+            c("C00"),
+            c("C10"),
+            c("C20"),
+            c("C30"),
+            c("C40"),
+            c("Missing"),
+        ];
+        let assert_sample_parity = |sat: &Saturation| {
+            for cls in &sample_classes {
+                assert_eq!(
+                    sat.describe_all(cls),
+                    describe_all_naive_oracle(sat, cls),
+                    "describe_all mismatch for {cls:?}"
+                );
+                assert_eq!(
+                    sat.describe(cls),
+                    describe_naive_oracle(sat, cls),
+                    "describe mismatch for {cls:?}"
+                );
+            }
+        };
+
+        // Measure baseline saturation + closure + reverse index memory on an unbounded run.
+        let mut baseline = Saturation::new();
+        let base_sat = baseline
+            .saturate(
+                &kinds,
+                None,
+                &Limits {
+                    threads: 1,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+        let _ = baseline.describe(&c("C40")).unwrap();
+        let closure_bytes = baseline.cached_description_bytes();
+        let (_, rev_sample) = measure_allocations(|| {
+            let _ = baseline.describe(&c("C20")).unwrap();
+        });
+        assert_eq!(reverse_state(&baseline), ReverseState::Built);
+        let total_cached = baseline.cached_description_bytes();
+        let rev_retained = total_cached - closure_bytes;
+        assert!(
+            rev_retained >= rev_sample.live,
+            "ReverseIndex retained_bytes ({rev_retained}) undercounted measured live ({})",
+            rev_sample.live
+        );
+
+        // Subcase A: Hard `max_memory` tight enough to admit saturation + closure, but too
+        // tight for ReverseIndex (both mid-build peak and 1 byte below retained) -> must
+        // refuse ReverseIndex cleanly and fall back to unindexed scan with exact parity.
+        let sat_cap = base_sat.stats.peak_memory.saturating_add(4096);
+        for extra in [16usize, rev_retained.saturating_sub(1)] {
+            let mut tight = Saturation::new();
+            let tight_limits = Limits {
+                threads: 1,
+                max_memory: Some(sat_cap),
+                ..Limits::default()
+            };
+            tight.saturate(&kinds, None, &tight_limits).unwrap();
+            let _ = tight.describe(&c("C40")).unwrap();
+            assert_eq!(reverse_state(&tight), ReverseState::Unbuilt);
+            let tight_closure = tight.cached_description_bytes();
+            tight.query_budget.max_memory = Some(
+                tight
+                    .query_budget
+                    .base_memory
+                    .saturating_add(tight_closure)
+                    .saturating_add(extra),
+            );
+            let _ = tight.describe(&c("C20")).unwrap();
+            assert_eq!(
+                reverse_state(&tight),
+                ReverseState::Refused,
+                "tight max_memory (+{extra} B) must refuse ReverseIndex construction"
+            );
+            assert_eq!(tight.query_cache.reverse_bytes(), 0);
+            assert_sample_parity(&tight);
+        }
+
+        // Subcase B: End-to-end untouched `Limits::max_memory` from `saturate` refusing an
+        // alias-heavy ReverseIndex whose CSR exceeds saturation's peak slack.
+        {
+            let mut sat = Saturation::new();
+            let lim = Limits {
+                threads: 1,
+                max_memory: Some(sat_cap),
+                ..Limits::default()
+            };
+            sat.saturate(&kinds, None, &lim).unwrap();
+            // Add 1500 canonical aliases onto `i00` (which belongs to all 41 classes C00..C40),
+            // requiring ~240 KB of reverse instance CSR without modifying `query_budget`.
+            let reps = vec![ind("i00")];
+            let mut map = FxHashMap::default();
+            for k in 0..1500usize {
+                map.insert(ind(&format!("canon_alias_{k:04}")), 0);
+            }
+            sat.interner.canon = Some(std::sync::Arc::new(
+                super::super::index::CanonMap::new_from_parts(reps, map, None, 0, 0),
+            ));
+            let _ = sat.describe(&c("C40")).unwrap();
+            assert_eq!(reverse_state(&sat), ReverseState::Unbuilt);
+            let _ = sat.describe(&c("C20")).unwrap();
+            assert_eq!(
+                reverse_state(&sat),
+                ReverseState::Refused,
+                "untouched Limits::max_memory must refuse oversized alias ReverseIndex"
+            );
+            assert_eq!(sat.query_cache.reverse_bytes(), 0);
+            assert_eq!(
+                sat.describe(&c("C20")),
+                describe_naive_oracle(&sat, &c("C20"))
+            );
+        }
+
+        // Subcase C: Live `Limits::charge` callback charges growth above `paid`, and
+        // refuses cleanly when the pool denies additional bytes.
+        {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, AtomicUsize};
+            let charged = Arc::new(AtomicUsize::new(0));
+            let allow = Arc::new(AtomicBool::new(true));
+            let c_cb = charged.clone();
+            let a_cb = allow.clone();
+            let limits = Limits {
+                threads: 1,
+                charge: Some(Arc::new(move |bytes| {
+                    if !a_cb.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    c_cb.fetch_add(bytes, Ordering::Relaxed);
+                    true
+                })),
+                ..Limits::default()
+            };
+            let mut sat = Saturation::new();
+            sat.saturate(&kinds, None, &limits).unwrap();
+            // Simulate a caller whose grant shrank to retained `base_memory` after saturation
+            // so ReverseIndex growth genuinely exceeds `paid` and must charge the pool.
+            sat.query_budget
+                .update_retained(sat.query_budget.base_memory, sat.query_budget.base_memory);
+            let before_rev_charge = charged.load(Ordering::Relaxed);
+            allow.store(false, Ordering::Release);
+            let _ = sat.describe(&c("C40")).unwrap();
+            let _ = sat.describe(&c("C20")).unwrap();
+            assert_eq!(
+                reverse_state(&sat),
+                ReverseState::Refused,
+                "refusing pool callback must refuse ReverseIndex"
+            );
+            assert_eq!(
+                charged.load(Ordering::Relaxed),
+                before_rev_charge,
+                "refused build must not record accepted pool charge"
+            );
+            assert_eq!(sat.query_cache.reverse_bytes(), 0);
+            assert_sample_parity(&sat);
+
+            // Now clear query cache and allow pool charges: ReverseIndex must charge & build.
+            sat.clear_query_cache();
+            allow.store(true, Ordering::Release);
+            let _ = sat.describe(&c("C40")).unwrap();
+            let _ = sat.describe(&c("C20")).unwrap();
+            assert_eq!(reverse_state(&sat), ReverseState::Built);
+            let delta = charged.load(Ordering::Relaxed) - before_rev_charge;
+            assert!(
+                delta >= rev_retained,
+                "pool charge delta ({delta}) must cover ReverseIndex peak/retained ({rev_retained})"
+            );
+            assert_sample_parity(&sat);
+        }
+
+        // Subcase D: Dropped `Limits::charge` callback (Weak upgrade returns None) must
+        // refuse ReverseIndex rather than allocating uncharged memory, and fall back cleanly.
+        {
+            let mut sat = Saturation::new();
+            sat.saturate(
+                &kinds,
+                None,
+                &Limits {
+                    threads: 1,
+                    charge: Some(std::sync::Arc::new(|_| true)),
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+            let _ = sat.describe(&c("C40")).unwrap();
+            let _ = sat.describe(&c("C20")).unwrap();
+            assert_eq!(
+                reverse_state(&sat),
+                ReverseState::Refused,
+                "dropped charge callback must prevent uncharged ReverseIndex build"
+            );
+            assert_eq!(sat.query_cache.reverse_bytes(), 0);
+            assert_sample_parity(&sat);
+        }
+    }
+
+    #[test]
+    fn concurrent_describe_calls_are_race_and_deadlock_free() {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+        let mut axioms = Vec::new();
+        for i in 0..24usize {
+            axioms.push(Axiom::sub_class_of(
+                c(&format!("N{i:02}")),
+                c(&format!("N{:02}", i + 1)),
+            ));
+            if i % 3 == 0 {
+                axioms.push(Axiom::equivalent_classes([
+                    c(&format!("N{i:02}")).into(),
+                    c(&format!("Eq{i:02}")).into(),
+                ]));
+            }
+            axioms.push(Axiom::new(AxiomKind::ClassAssertion(
+                c(&format!("N{i:02}")).into(),
+                Individual::Named(ind(&format!("u{i:02}"))),
+            )));
+        }
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        sat.classify(&kinds, None, &Limits::default()).unwrap();
+
+        let targets: Vec<Class> = sat
+            .interner
+            .met_classes()
+            .filter_map(|e| sat.class_of(e))
+            .chain([Class::thing(), Class::nothing()])
+            .collect();
+        let expected: Vec<Option<Description>> = targets
+            .iter()
+            .map(|cls| describe_naive_oracle(&sat, cls))
+            .collect();
+
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                let sat = &sat;
+                let targets = &targets;
+                let expected = &expected;
+                s.spawn(move || {
+                    for round in 0..3 {
+                        for idx in 0..targets.len() {
+                            let i = (idx + t * 7 + round) % targets.len();
+                            assert_eq!(sat.describe(&targets[i]), expected[i]);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(reverse_state(&sat), ReverseState::Built);
     }
 }
