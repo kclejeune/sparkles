@@ -48,11 +48,63 @@ const POSTINGS_BLOCK_SIZE: usize = 128;
 /// Maximum cached union-DF entries across per-segment maps before eviction.
 const MAX_UNION_DF_ENTRIES: usize = 16_384;
 
-/// Maximum total cached block-max entries across all segments (~4 MiB).
-const MAX_BLOCK_MAX_BLOCKS: usize = 262_144;
+/// Default byte budget for cached per-segment Block-Max summaries (retained + in-flight).
+const DEFAULT_MAX_BLOCK_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default byte budget for cached union-DF signatures (per-tier: searcher and segment maps).
+const DEFAULT_MAX_UNION_DF_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum tracked terms waiting to be promoted into `block_max`.
 const MAX_BLOCK_MAX_SEEN: usize = 16_384;
+
+/// Default byte budget for `block_max_seen` admission keys.
+const DEFAULT_MAX_BLOCK_MAX_SEEN_BYTES: usize = 1024 * 1024;
+
+/// Evaluates an inner-to-outer stack of `Ast::Boost` factors in exact Tantivy
+/// `BoostWeight::scorer` outside-in `f32` multiplication order:
+/// `(((initial_boost * b_outer) * ...) * b_inner)`.
+#[inline]
+pub(crate) fn apply_boost_stack(mut boost: Score, boosts_inner_to_outer: &[Score]) -> Score {
+    for &b in boosts_inner_to_outer.iter().rev() {
+        boost *= b;
+    }
+    boost
+}
+
+#[inline]
+fn blocks_for_df(df: u32) -> usize {
+    (df as usize).div_ceil(POSTINGS_BLOCK_SIZE)
+}
+
+#[inline]
+fn block_max_entry_bytes(key: &BlockMaxKey, num_blocks: usize) -> usize {
+    std::mem::size_of::<BlockMaxKey>()
+        .saturating_add(key.term_bytes.len())
+        .saturating_add(std::mem::size_of::<TermBlockMax>())
+        .saturating_add(num_blocks.saturating_mul(std::mem::size_of::<BlockMaxEntry>()))
+        .saturating_add(64)
+}
+
+#[inline]
+fn block_max_seen_key_bytes(key: &BlockMaxKey) -> usize {
+    std::mem::size_of::<BlockMaxKey>()
+        .saturating_add(key.term_bytes.len())
+        .saturating_add(32)
+}
+
+fn union_df_key_bytes(key: &UnionDfKey) -> usize {
+    let mut bytes = std::mem::size_of::<UnionDfKey>()
+        .saturating_add(key.terms.len().saturating_mul(std::mem::size_of::<(
+            u32,
+            Option<Analyzer>,
+            Vec<u8>,
+        )>()))
+        .saturating_add(64);
+    for (_, _, term_bytes) in &key.terms {
+        bytes = bytes.saturating_add(term_bytes.len());
+    }
+    bytes
+}
 
 // -------------------------------------------------- directed FP upper-bound math --
 
@@ -189,14 +241,17 @@ struct TermBlockMax {
     global_max_contrib: f64,
 }
 
-/// Snapshot of cache hit/miss and Block-Max WAND pruning counters.
+/// Snapshot of cache hit/miss, admission refusal, and Block-Max WAND pruning counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bm25fCacheStats {
     pub union_df_searcher_hits: u64,
     pub union_df_segment_hits: u64,
     pub union_df_misses: u64,
+    pub union_df_refusals: u64,
     pub block_max_hits: u64,
     pub block_max_builds: u64,
+    pub block_max_scans: u64,
+    pub block_max_refusals: u64,
     pub pruned_blocks: u64,
 }
 
@@ -205,11 +260,79 @@ struct Bm25fStatsCacheState {
     searcher_gen: SearcherGenKey,
     collection_counts: FxHashMap<(u32, Vec<u8>), (u64, u64)>,
     searcher_union_df: FxHashMap<UnionDfKey, u64>,
+    searcher_union_df_bytes: usize,
     segment_union_df: FxHashMap<SegmentLiveKey, FxHashMap<UnionDfKey, u64>>,
     segment_union_df_entries: usize,
-    block_max: FxHashMap<BlockMaxKey, Arc<TermBlockMax>>,
-    block_max_total_blocks: usize,
+    segment_union_df_bytes: usize,
+    block_max: FxHashMap<BlockMaxKey, (Arc<TermBlockMax>, usize)>,
+    block_max_retained_bytes: usize,
+    block_max_reserved_bytes: usize,
     block_max_seen: FxHashSet<BlockMaxKey>,
+    block_max_seen_bytes: usize,
+}
+
+/// RAII capacity reservation ensuring scratch + retained memory for a `TermBlockMax`
+/// summary stays strictly within `Bm25fStatsCache::max_block_max_bytes`.
+struct BlockMaxReservation {
+    cache: Arc<Bm25fStatsCache>,
+    reserved_bytes: usize,
+    committed: bool,
+}
+
+impl BlockMaxReservation {
+    fn commit(mut self, key: BlockMaxKey, summary: Arc<TermBlockMax>) {
+        let actual_bytes = block_max_entry_bytes(&key, summary.blocks.len());
+        let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.block_max_reserved_bytes = state
+            .block_max_reserved_bytes
+            .saturating_sub(self.reserved_bytes);
+        self.committed = true;
+
+        if actual_bytes > self.cache.max_block_max_bytes {
+            self.cache.record_block_max_refusal();
+            return;
+        }
+        if state.block_max.contains_key(&key) {
+            return;
+        }
+        if state
+            .block_max_retained_bytes
+            .saturating_add(state.block_max_reserved_bytes)
+            .saturating_add(actual_bytes)
+            > self.cache.max_block_max_bytes
+        {
+            state.block_max.clear();
+            state.block_max_retained_bytes = 0;
+        }
+        if state.block_max_reserved_bytes.saturating_add(actual_bytes)
+            > self.cache.max_block_max_bytes
+        {
+            self.cache.record_block_max_refusal();
+            return;
+        }
+        if state.block_max_seen.remove(&key) {
+            state.block_max_seen_bytes = state
+                .block_max_seen_bytes
+                .saturating_sub(block_max_seen_key_bytes(&key));
+        }
+        state.block_max_retained_bytes =
+            state.block_max_retained_bytes.saturating_add(actual_bytes);
+        state.block_max.insert(key, (summary, actual_bytes));
+        self.cache
+            .block_max_builds
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
+
+impl Drop for BlockMaxReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.block_max_reserved_bytes = state
+                .block_max_reserved_bytes
+                .saturating_sub(self.reserved_bytes);
+        }
+    }
 }
 
 /// Generation-scoped, exact-signature cache for BM25F live union document frequencies and
@@ -218,20 +341,52 @@ struct Bm25fStatsCacheState {
 /// Entries are strictly keyed by live segment generation `(SegmentId, delete_opstamp,
 /// num_docs, max_doc)` and exact `(Field, Option<Analyzer>, term_bytes)` signatures so
 /// different field subsets, analyzers, deletions, and segment merges never alias.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct Bm25fStatsCache {
     state: Mutex<Bm25fStatsCacheState>,
+    max_block_max_bytes: usize,
+    max_union_df_bytes: usize,
+    max_block_max_seen_bytes: usize,
     union_df_searcher_hits: AtomicU64,
     union_df_segment_hits: AtomicU64,
     union_df_misses: AtomicU64,
+    union_df_refusals: AtomicU64,
     block_max_hits: AtomicU64,
     block_max_builds: AtomicU64,
+    block_max_scans: AtomicU64,
+    block_max_refusals: AtomicU64,
     pruned_blocks: AtomicU64,
+}
+
+impl Default for Bm25fStatsCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Bm25fStatsCache {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_budgets(DEFAULT_MAX_BLOCK_MAX_BYTES, DEFAULT_MAX_UNION_DF_BYTES)
+    }
+
+    /// Creates a cache with explicit byte caps for Block-Max summaries (retained + in-flight)
+    /// and union-DF signatures.
+    pub fn with_budgets(max_block_max_bytes: usize, max_union_df_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(Bm25fStatsCacheState::default()),
+            max_block_max_bytes,
+            max_union_df_bytes,
+            max_block_max_seen_bytes: DEFAULT_MAX_BLOCK_MAX_SEEN_BYTES.min(max_block_max_bytes),
+            union_df_searcher_hits: AtomicU64::new(0),
+            union_df_segment_hits: AtomicU64::new(0),
+            union_df_misses: AtomicU64::new(0),
+            union_df_refusals: AtomicU64::new(0),
+            block_max_hits: AtomicU64::new(0),
+            block_max_builds: AtomicU64::new(0),
+            block_max_scans: AtomicU64::new(0),
+            block_max_refusals: AtomicU64::new(0),
+            pruned_blocks: AtomicU64::new(0),
+        }
     }
 
     pub fn stats(&self) -> Bm25fCacheStats {
@@ -239,14 +394,35 @@ impl Bm25fStatsCache {
             union_df_searcher_hits: self.union_df_searcher_hits.load(AtomicOrdering::Relaxed),
             union_df_segment_hits: self.union_df_segment_hits.load(AtomicOrdering::Relaxed),
             union_df_misses: self.union_df_misses.load(AtomicOrdering::Relaxed),
+            union_df_refusals: self.union_df_refusals.load(AtomicOrdering::Relaxed),
             block_max_hits: self.block_max_hits.load(AtomicOrdering::Relaxed),
             block_max_builds: self.block_max_builds.load(AtomicOrdering::Relaxed),
+            block_max_scans: self.block_max_scans.load(AtomicOrdering::Relaxed),
+            block_max_refusals: self.block_max_refusals.load(AtomicOrdering::Relaxed),
             pruned_blocks: self.pruned_blocks.load(AtomicOrdering::Relaxed),
         }
     }
 
+    #[inline]
+    fn max_block_max_bytes(&self) -> usize {
+        self.max_block_max_bytes
+    }
+
     fn record_pruned_block(&self) {
         self.pruned_blocks.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    fn record_block_max_scan(&self) {
+        self.block_max_scans.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    fn record_block_max_refusal(&self) {
+        self.block_max_refusals
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    fn record_union_df_refusal(&self) {
+        self.union_df_refusals.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     fn sync_generation(state: &mut Bm25fStatsCacheState, current_gen: &SearcherGenKey) {
@@ -256,6 +432,7 @@ impl Bm25fStatsCache {
         state.searcher_gen = current_gen.clone();
         state.collection_counts.clear();
         state.searcher_union_df.clear();
+        state.searcher_union_df_bytes = 0;
 
         let live_keys: FxHashSet<SegmentLiveKey> = current_gen.iter().copied().collect();
         let live_seg_ids: FxHashSet<SegmentId> =
@@ -265,20 +442,31 @@ impl Bm25fStatsCache {
             .segment_union_df
             .retain(|seg_key, _| live_keys.contains(seg_key));
         state.segment_union_df_entries = state.segment_union_df.values().map(FxHashMap::len).sum();
+        state.segment_union_df_bytes = state
+            .segment_union_df
+            .values()
+            .flat_map(|m| m.keys())
+            .map(union_df_key_bytes)
+            .sum();
 
         state
             .block_max
             .retain(|k, _| live_seg_ids.contains(&k.segment_id));
-        state.block_max_total_blocks = state.block_max.values().map(|v| v.blocks.len()).sum();
+        state.block_max_retained_bytes = state.block_max.values().map(|(_, bytes)| *bytes).sum();
 
         state
             .block_max_seen
             .retain(|k| live_seg_ids.contains(&k.segment_id));
+        state.block_max_seen_bytes = state
+            .block_max_seen
+            .iter()
+            .map(block_max_seen_key_bytes)
+            .sum();
     }
 
     fn get_block_max(&self, key: &BlockMaxKey) -> Option<Arc<TermBlockMax>> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let found = state.block_max.get(key).cloned();
+        let found = state.block_max.get(key).map(|(tbm, _)| Arc::clone(tbm));
         if found.is_some() {
             self.block_max_hits.fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -288,34 +476,54 @@ impl Bm25fStatsCache {
     /// Marks `key` as seen once; returns `true` if it was already seen before (caller may
     /// promote it into `block_max` on this second access).
     fn note_block_max_access(&self, key: &BlockMaxKey) -> bool {
+        let key_bytes = block_max_seen_key_bytes(key);
+        if key_bytes > self.max_block_max_seen_bytes {
+            return false;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.block_max_seen.contains(key) {
             return true;
         }
-        if state.block_max_seen.len() >= MAX_BLOCK_MAX_SEEN {
+        if state.block_max_seen.len() >= MAX_BLOCK_MAX_SEEN
+            || state.block_max_seen_bytes.saturating_add(key_bytes) > self.max_block_max_seen_bytes
+        {
             state.block_max_seen.clear();
+            state.block_max_seen_bytes = 0;
         }
-        state.block_max_seen.insert(key.clone());
+        if state.block_max_seen.insert(key.clone()) {
+            state.block_max_seen_bytes = state.block_max_seen_bytes.saturating_add(key_bytes);
+        }
         false
     }
 
-    fn insert_block_max(&self, key: BlockMaxKey, summary: Arc<TermBlockMax>) {
+    /// Admits scratch + retained capacity for a `TermBlockMax` of `needed_bytes` *before*
+    /// allocating the summary vector or scanning postings.
+    fn try_reserve_block_max(self: &Arc<Self>, needed_bytes: usize) -> Option<BlockMaxReservation> {
+        if needed_bytes == 0 || needed_bytes > self.max_block_max_bytes {
+            self.record_block_max_refusal();
+            return None;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let blocks_len = summary.blocks.len();
-        if blocks_len > MAX_BLOCK_MAX_BLOCKS {
-            return;
+        if state.block_max_reserved_bytes.saturating_add(needed_bytes) > self.max_block_max_bytes {
+            self.record_block_max_refusal();
+            return None;
         }
-        if state.block_max.contains_key(&key) {
-            return;
-        }
-        if state.block_max_total_blocks.saturating_add(blocks_len) > MAX_BLOCK_MAX_BLOCKS {
+        if state
+            .block_max_retained_bytes
+            .saturating_add(state.block_max_reserved_bytes)
+            .saturating_add(needed_bytes)
+            > self.max_block_max_bytes
+        {
             state.block_max.clear();
-            state.block_max_total_blocks = 0;
+            state.block_max_retained_bytes = 0;
         }
-        state.block_max_total_blocks += blocks_len;
-        state.block_max_seen.remove(&key);
-        state.block_max.insert(key, summary);
-        self.block_max_builds.fetch_add(1, AtomicOrdering::Relaxed);
+        state.block_max_reserved_bytes =
+            state.block_max_reserved_bytes.saturating_add(needed_bytes);
+        Some(BlockMaxReservation {
+            cache: Arc::clone(self),
+            reserved_bytes: needed_bytes,
+            committed: false,
+        })
     }
 }
 
@@ -371,8 +579,9 @@ pub struct Bm25fTermQuery {
     /// Optional marker term whose live document frequency gives the entity collection size
     /// `N` (e.g. `_doc_kind = "entity"`). When `None`, `searcher.num_docs()` is used.
     doc_count_term: Option<Term>,
-    /// Query-level boost folded from `Ast::Boost` (default `1.0`).
-    query_boost: f32,
+    /// Inner-to-outer stack of `Ast::Boost` factors applied outside-in in `f32` to match
+    /// Tantivy's `BoostWeight::scorer` order bit-for-bit.
+    boosts: Vec<Score>,
     /// Exact `(Field, Option<Analyzer>)` signature for cache keying.
     field_analyzers: Vec<(Field, Option<Analyzer>)>,
     /// Optional generation-scoped cache shared across queries on an `EntityIndex`.
@@ -386,7 +595,7 @@ impl Bm25fTermQuery {
             fields,
             k1: k1.max(0.0),
             doc_count_term,
-            query_boost: 1.0,
+            boosts: Vec::new(),
             field_analyzers: Vec::new(),
             cache: None,
         }
@@ -402,8 +611,8 @@ impl Bm25fTermQuery {
         self
     }
 
-    pub(crate) fn multiply_boost(&mut self, factor: f32) {
-        self.query_boost *= factor;
+    pub(crate) fn push_boost(&mut self, factor: Score) {
+        self.boosts.push(factor);
     }
 
     /// Returns the configured per-field specifications.
@@ -447,7 +656,7 @@ fn build_norm_lut(weight: f32, b: f32, avgdl: f64) -> Arc<[f64; 256]> {
 /// `Infinity` for finite non-negative parameters.
 #[inline]
 fn bm25f_score(idf: f64, boost: f64, k1: f64, pseudo_tf: f64) -> Score {
-    if pseudo_tf <= 0.0 || pseudo_tf.is_nan() || idf <= 0.0 || boost <= 0.0 {
+    if pseudo_tf <= 0.0 || pseudo_tf.is_nan() || idf <= 0.0 || boost <= 0.0 || boost.is_nan() {
         return 0.0;
     }
     let tf_sat = if k1 == 0.0 {
@@ -654,22 +863,51 @@ impl PostingsUnion {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static UNION_DF_DEDUP_COMPARISONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Result<u64> {
     if terms.is_empty() {
         return Ok(0);
     }
     let alive = seg.alive_bitset();
     let mut active: Vec<(u32, &Term)> = Vec::with_capacity(terms.len());
-    for &term in terms {
-        if active.iter().any(|(_, prev)| {
-            prev.field() == term.field()
-                && prev.serialized_value_bytes() == term.serialized_value_bytes()
-        }) {
-            continue;
+    if terms.len() <= 8 {
+        for &term in terms {
+            let mut dup = false;
+            for (_, prev) in &active {
+                #[cfg(test)]
+                UNION_DF_DEDUP_COMPARISONS.with(|c| c.set(c.get() + 1));
+                if prev.field() == term.field()
+                    && prev.serialized_value_bytes() == term.serialized_value_bytes()
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if dup {
+                continue;
+            }
+            let df = seg.inverted_index(term.field())?.doc_freq(term)?;
+            if df > 0 {
+                active.push((df, term));
+            }
         }
-        let df = seg.inverted_index(term.field())?.doc_freq(term)?;
-        if df > 0 {
-            active.push((df, term));
+    } else {
+        let mut seen: FxHashSet<(u32, &[u8])> =
+            FxHashSet::with_capacity_and_hasher(terms.len(), Default::default());
+        for &term in terms {
+            #[cfg(test)]
+            UNION_DF_DEDUP_COMPARISONS.with(|c| c.set(c.get() + 1));
+            if !seen.insert((term.field().field_id(), term.serialized_value_bytes())) {
+                continue;
+            }
+            let df = seg.inverted_index(term.field())?.doc_freq(term)?;
+            if df > 0 {
+                active.push((df, term));
+            }
         }
     }
     if active.is_empty() {
@@ -862,7 +1100,11 @@ fn exact_live_union_doc_freq(
         && let Some(live_gen) = searcher_live_gen(searcher)
     {
         let key = UnionDfKey::from_terms(terms, field_analyzers);
-        {
+        let key_bytes = union_df_key_bytes(&key);
+        let cacheable_key = key_bytes <= cache.max_union_df_bytes;
+        if !cacheable_key {
+            cache.record_union_df_refusal();
+        } else {
             let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
             Bm25fStatsCache::sync_generation(&mut state, &live_gen);
             if let Some(&cached) = state.searcher_union_df.get(&key) {
@@ -878,13 +1120,15 @@ fn exact_live_union_doc_freq(
             let seg_key = segment_live_key(seg);
             // Check per-segment cache so unchanged segments avoid re-scanning after
             // incremental commits or deletes in other segments.
-            let seg_cached = {
+            let seg_cached = if cacheable_key {
                 let state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
                 state
                     .segment_union_df
                     .get(&seg_key)
                     .and_then(|m| m.get(&key))
                     .copied()
+            } else {
+                None
             };
             let seg_df = if let Some(df) = seg_cached {
                 cache
@@ -894,15 +1138,23 @@ fn exact_live_union_doc_freq(
             } else {
                 cache.union_df_misses.fetch_add(1, AtomicOrdering::Relaxed);
                 let df = segment_live_union_df(seg, terms)?;
-                let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
-                Bm25fStatsCache::sync_generation(&mut state, &live_gen);
-                if state.segment_union_df_entries >= MAX_UNION_DF_ENTRIES {
-                    state.segment_union_df.clear();
-                    state.segment_union_df_entries = 0;
-                }
-                let entry = state.segment_union_df.entry(seg_key).or_default();
-                if entry.insert(key.clone(), df).is_none() {
-                    state.segment_union_df_entries += 1;
+                if cacheable_key {
+                    let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+                    Bm25fStatsCache::sync_generation(&mut state, &live_gen);
+                    if state.segment_union_df_entries >= MAX_UNION_DF_ENTRIES
+                        || state.segment_union_df_bytes.saturating_add(key_bytes)
+                            > cache.max_union_df_bytes
+                    {
+                        state.segment_union_df.clear();
+                        state.segment_union_df_entries = 0;
+                        state.segment_union_df_bytes = 0;
+                    }
+                    let entry = state.segment_union_df.entry(seg_key).or_default();
+                    if entry.insert(key.clone(), df).is_none() {
+                        state.segment_union_df_entries += 1;
+                        state.segment_union_df_bytes =
+                            state.segment_union_df_bytes.saturating_add(key_bytes);
+                    }
                 }
                 df
             };
@@ -910,12 +1162,21 @@ fn exact_live_union_doc_freq(
         }
 
         let total = total.min(live_total_docs);
-        let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
-        Bm25fStatsCache::sync_generation(&mut state, &live_gen);
-        if state.searcher_union_df.len() >= MAX_UNION_DF_ENTRIES {
-            state.searcher_union_df.clear();
+        if cacheable_key {
+            let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            Bm25fStatsCache::sync_generation(&mut state, &live_gen);
+            if state.searcher_union_df.len() >= MAX_UNION_DF_ENTRIES
+                || state.searcher_union_df_bytes.saturating_add(key_bytes)
+                    > cache.max_union_df_bytes
+            {
+                state.searcher_union_df.clear();
+                state.searcher_union_df_bytes = 0;
+            }
+            if state.searcher_union_df.insert(key, total).is_none() {
+                state.searcher_union_df_bytes =
+                    state.searcher_union_df_bytes.saturating_add(key_bytes);
+            }
         }
-        state.searcher_union_df.insert(key, total);
         return Ok(total);
     }
 
@@ -997,7 +1258,7 @@ struct Bm25fScoring {
 pub(crate) struct Bm25fTermWeight {
     fields: Vec<PreparedField>,
     scoring: Option<Bm25fScoring>,
-    query_boost: f64,
+    boosts: Vec<Score>,
     cache: Option<Arc<Bm25fStatsCache>>,
 }
 
@@ -1031,7 +1292,7 @@ impl Query for Bm25fTermQuery {
                 Ok(Box::new(Bm25fTermWeight {
                     fields,
                     scoring: None,
-                    query_boost: f64::from(self.query_boost),
+                    boosts: self.boosts.clone(),
                     cache: self.cache.clone(),
                 }))
             }
@@ -1063,7 +1324,7 @@ impl Bm25fTermQuery {
             return Ok(Bm25fTermWeight {
                 fields: Vec::new(),
                 scoring: None,
-                query_boost: f64::from(self.query_boost),
+                boosts: self.boosts.clone(),
                 cache: self.cache.clone(),
             });
         }
@@ -1102,7 +1363,7 @@ impl Bm25fTermQuery {
             return Ok(Bm25fTermWeight {
                 fields: Vec::new(),
                 scoring: None,
-                query_boost: f64::from(self.query_boost),
+                boosts: self.boosts.clone(),
                 cache: self.cache.clone(),
             });
         }
@@ -1119,7 +1380,7 @@ impl Bm25fTermQuery {
             return Ok(Bm25fTermWeight {
                 fields: Vec::new(),
                 scoring: None,
-                query_boost: f64::from(self.query_boost),
+                boosts: self.boosts.clone(),
                 cache: self.cache.clone(),
             });
         }
@@ -1133,7 +1394,7 @@ impl Bm25fTermQuery {
                 total_docs: live_docs,
                 doc_freq,
             }),
-            query_boost: f64::from(self.query_boost),
+            boosts: self.boosts.clone(),
             cache: self.cache.clone(),
         })
     }
@@ -1178,13 +1439,15 @@ enum ShallowSeek {
     },
 }
 
-/// Scans a `BlockSegmentPostings` once to compute exact per-block normalized-TF maxima.
+/// Scans a `BlockSegmentPostings` once to compute exact per-block normalized-TF maxima,
+/// pre-sizing the summary vector to `expected_blocks` (admitted before this call).
 fn build_term_block_max(
     mut bsp: BlockSegmentPostings,
     fieldnorms: &FieldNormReader,
     norm_lut: &[f64; 256],
+    expected_blocks: usize,
 ) -> TermBlockMax {
-    let mut blocks = Vec::new();
+    let mut blocks = Vec::with_capacity(expected_blocks);
     let mut global_max_contrib = 0.0f64;
     loop {
         let len = bsp.block_len();
@@ -1222,6 +1485,18 @@ fn build_term_block_max(
     }
 }
 
+/// Admitted sequential block-max recorder holding a byte reservation in `Bm25fStatsCache`.
+/// Dropped immediately if WAND skips blocks so both the scratch vector and cache reservation
+/// are released right away.
+struct BlockMaxRecorder {
+    key: BlockMaxKey,
+    reservation: BlockMaxReservation,
+    recorded: Vec<BlockMaxEntry>,
+    recorded_max: f64,
+    last_block_end: Option<DocId>,
+    expected_blocks: usize,
+}
+
 /// Block-aware postings cursor for one `(field, term)` inside a segment.
 struct Bm25fFieldCursor {
     orig_idx: usize,
@@ -1237,13 +1512,9 @@ struct Bm25fFieldCursor {
     cached_blocks: Option<Arc<TermBlockMax>>,
     block_idx: usize,
     global_max_contrib: f64,
-    /// Sequential block-max recorder populated for free when an uncached posting walks
+    /// Admitted sequential recorder populated for free when an uncached posting walks
     /// every block in order from block 0 to EOF.
-    record_key: Option<(Arc<Bm25fStatsCache>, BlockMaxKey)>,
-    recorded: Vec<BlockMaxEntry>,
-    recorded_max: f64,
-    recording_complete: bool,
-    recorded_last_block_end: Option<DocId>,
+    recorder: Option<BlockMaxRecorder>,
 }
 
 impl Bm25fFieldCursor {
@@ -1276,7 +1547,7 @@ impl Bm25fFieldCursor {
         let loaded_block_last_doc = bsp.docs()[block_len - 1];
 
         let mut cached_blocks: Option<Arc<TermBlockMax>> = None;
-        let mut record_key: Option<(Arc<Bm25fStatsCache>, BlockMaxKey)> = None;
+        let mut recorder: Option<BlockMaxRecorder> = None;
         if term_info.doc_freq as usize > POSTINGS_BLOCK_SIZE
             && let Some(cache_arc) = cache
         {
@@ -1290,17 +1561,44 @@ impl Bm25fFieldCursor {
             };
             if let Some(found) = cache_arc.get_block_max(&bm_key) {
                 cached_blocks = Some(found);
-            } else if cache_arc.note_block_max_access(&bm_key) {
-                // Second access to a multi-block term on this segment: build exact
-                // per-block upper bounds once so this and all future queries skip blocks
-                // without decompressing them.
-                let scan_bsp = inv
-                    .read_block_postings_from_terminfo(&term_info, IndexRecordOption::WithFreqs)?;
-                let built = Arc::new(build_term_block_max(scan_bsp, &fieldnorms, &pf.norm_lut));
-                cache_arc.insert_block_max(bm_key, Arc::clone(&built));
-                cached_blocks = Some(built);
             } else {
-                record_key = Some((Arc::clone(cache_arc), bm_key));
+                // Derive exact block count and memory footprint from DF *before* admitting,
+                // allocating, or scanning postings.
+                let expected_blocks = blocks_for_df(term_info.doc_freq);
+                let needed_bytes = block_max_entry_bytes(&bm_key, expected_blocks);
+                if needed_bytes > cache_arc.max_block_max_bytes() {
+                    // Oversized summary: refuse immediately without touching `block_max_seen`,
+                    // allocating a summary vector, or scanning postings, and fall back to
+                    // on-demand loaded-block bounds.
+                    cache_arc.record_block_max_refusal();
+                } else if cache_arc.note_block_max_access(&bm_key) {
+                    // Second access to an admitted multi-block term: reserve capacity before
+                    // scanning and allocating the summary vector.
+                    if let Some(reservation) = cache_arc.try_reserve_block_max(needed_bytes) {
+                        cache_arc.record_block_max_scan();
+                        let scan_bsp = inv.read_block_postings_from_terminfo(
+                            &term_info,
+                            IndexRecordOption::WithFreqs,
+                        )?;
+                        let built = Arc::new(build_term_block_max(
+                            scan_bsp,
+                            &fieldnorms,
+                            &pf.norm_lut,
+                            expected_blocks,
+                        ));
+                        reservation.commit(bm_key, Arc::clone(&built));
+                        cached_blocks = Some(built);
+                    }
+                } else if let Some(reservation) = cache_arc.try_reserve_block_max(needed_bytes) {
+                    recorder = Some(BlockMaxRecorder {
+                        key: bm_key,
+                        reservation,
+                        recorded: Vec::with_capacity(expected_blocks),
+                        recorded_max: 0.0,
+                        last_block_end: None,
+                        expected_blocks,
+                    });
+                }
             }
         }
 
@@ -1322,11 +1620,7 @@ impl Bm25fFieldCursor {
             cached_blocks,
             block_idx: 0,
             global_max_contrib,
-            record_key,
-            recorded: Vec::new(),
-            recorded_max: 0.0,
-            recording_complete: true,
-            recorded_last_block_end: None,
+            recorder,
         }))
     }
 
@@ -1400,13 +1694,14 @@ impl Bm25fFieldCursor {
             }
         }
         let prev_last = self.loaded_block_last_doc;
-        if target > prev_last && self.record_key.is_some() && self.recording_complete {
+        if target > prev_last && self.recorder.is_some() {
             // Only preserve sequential recording if this seek advances to the immediately
-            // adjacent next block (no skipped blocks).
+            // adjacent next block (no skipped blocks); otherwise drop the recorder immediately
+            // to release scratch memory and cache reservation.
             if self.block_len == POSTINGS_BLOCK_SIZE && target == prev_last.saturating_add(1) {
                 self.maybe_record_loaded_block();
             } else {
-                self.recording_complete = false;
+                self.recorder = None;
             }
         }
         self.idx = self.bsp.seek(target);
@@ -1448,34 +1743,48 @@ impl Bm25fFieldCursor {
     }
 
     fn maybe_record_loaded_block(&mut self) {
-        if self.record_key.is_none() || !self.recording_complete || self.block_len == 0 {
+        if self.recorder.is_none() || self.block_len == 0 {
             return;
         }
         let last_doc = self.loaded_block_last_doc;
-        if self.recorded_last_block_end == Some(last_doc) {
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(|r| r.last_block_end == Some(last_doc))
+        {
             return;
         }
         let max_contrib = self.loaded_block_exact_max();
-        if max_contrib > self.recorded_max {
-            self.recorded_max = max_contrib;
+        if let Some(rec) = self.recorder.as_mut() {
+            if rec.recorded.len() >= rec.expected_blocks {
+                // Defensive cap: never grow past admitted capacity.
+                self.recorder = None;
+                return;
+            }
+            if max_contrib > rec.recorded_max {
+                rec.recorded_max = max_contrib;
+            }
+            rec.recorded.push(BlockMaxEntry {
+                last_doc,
+                max_contrib,
+            });
+            rec.last_block_end = Some(last_doc);
         }
-        self.recorded.push(BlockMaxEntry {
-            last_doc,
-            max_contrib,
-        });
-        self.recorded_last_block_end = Some(last_doc);
     }
 
     fn finish_recording(&mut self) {
-        if self.doc != TERMINATED || !self.recording_complete || self.recorded.is_empty() {
+        if self.doc != TERMINATED {
+            self.recorder = None;
             return;
         }
-        if let Some((cache, key)) = self.record_key.take() {
+        if let Some(rec) = self.recorder.take()
+            && !rec.recorded.is_empty()
+        {
             let summary = Arc::new(TermBlockMax {
-                blocks: std::mem::take(&mut self.recorded),
-                global_max_contrib: self.recorded_max,
+                blocks: rec.recorded,
+                global_max_contrib: rec.recorded_max,
             });
-            cache.insert_block_max(key, summary);
+            rec.reservation.commit(rec.key, summary);
         }
     }
 
@@ -1504,7 +1813,7 @@ impl Bm25fFieldCursor {
                 // posting has no docs >= target, so terminate the cursor cleanly.
                 self.doc = TERMINATED;
                 self.loaded_block_last_doc = TERMINATED;
-                self.recording_complete = false;
+                self.recorder = None;
                 return ShallowSeek::MovedPastPivot;
             }
             let entry = tbm.blocks[self.block_idx];
@@ -1594,14 +1903,40 @@ impl Bm25fTermWeight {
             Some(s) => (s.idf, s.k1),
             None => (1.0, 0.0),
         };
+        let effective_boost = apply_boost_stack(boost, &self.boosts);
         Ok(Some(Bm25fTermScorer {
             postings,
             doc,
             idf,
-            boost: f64::from(boost) * self.query_boost,
+            boost: f64::from(effective_boost),
             k1,
             scoring_enabled,
         }))
+    }
+
+    /// Returns `true` only when scoring is enabled and every BM25F parameter is finite and
+    /// within its monotonic domain so Block-Max WAND upper bounds are strictly sound.
+    fn can_use_block_max_wand(&self, effective_boost: Score) -> bool {
+        let Some(s) = &self.scoring else {
+            return false;
+        };
+        if !effective_boost.is_finite()
+            || effective_boost < 0.0
+            || !s.idf.is_finite()
+            || s.idf < 0.0
+            || !s.k1.is_finite()
+            || s.k1 < 0.0
+        {
+            return false;
+        }
+        self.fields.iter().all(|pf| {
+            pf.weight.is_finite()
+                && pf.weight >= 0.0
+                && pf.b.is_finite()
+                && (0.0..=1.0).contains(&pf.b)
+                && pf.avgdl.is_finite()
+                && pf.avgdl > 0.0
+        })
     }
 
     fn open_cursors(&self, reader: &SegmentReader) -> tantivy::Result<Vec<Bm25fFieldCursor>> {
@@ -1642,26 +1977,46 @@ impl Bm25fTermWeight {
 
     /// Executes tie-preserving Block-Max WAND over a single segment, invoking `callback`
     /// for every live filtered document whose exact score is `>= threshold` (never pruning
-    /// at equality). Returns the final updated threshold.
+    /// at equality). Falls back to exhaustive scoring for disabled weights or non-finite /
+    /// out-of-domain custom parameters. Returns the final updated threshold.
     pub(crate) fn for_each_pruning_ge<E>(
         &self,
-        mut threshold: Score,
+        threshold: Score,
         reader: &SegmentReader,
         alive: Option<&AliveBitSet>,
-        mut filter: Option<&mut Box<dyn Scorer>>,
+        filter: Option<&mut Box<dyn Scorer>>,
         callback: &mut dyn FnMut(DocId, Score) -> std::result::Result<Score, E>,
     ) -> std::result::Result<Score, PruneError<E>> {
-        let Some(scoring) = &self.scoring else {
+        if self.fields.is_empty() {
             return Ok(threshold);
-        };
+        }
         if let Some(f) = filter.as_ref()
             && f.doc() == TERMINATED
         {
             return Ok(threshold);
         }
+        let effective_boost = apply_boost_stack(1.0, &self.boosts);
+        if !self.can_use_block_max_wand(effective_boost) {
+            if self.scoring.is_none() && 1.0_f32.total_cmp(&threshold) == Ordering::Less {
+                return Ok(threshold);
+            }
+            let Some(mut scorer) = self.open_scorer(reader, 1.0)? else {
+                return Ok(threshold);
+            };
+            return for_each_scorer_ge(
+                &mut scorer,
+                threshold,
+                self.scoring.is_none(),
+                alive,
+                filter,
+                callback,
+            );
+        }
+
+        let scoring = self.scoring.as_ref().expect("verified enabled scoring");
         let idf = scoring.idf;
         let k1 = scoring.k1;
-        let boost = self.query_boost;
+        let boost = f64::from(effective_boost);
         let global_max_score = bm25f_score(idf, boost, k1, f64::INFINITY);
         if global_max_score.total_cmp(&threshold) == Ordering::Less {
             if let Some(cache) = &self.cache {
@@ -1670,8 +2025,32 @@ impl Bm25fTermWeight {
             return Ok(threshold);
         }
 
-        let mut cursors = self.open_cursors(reader)?;
+        let cursors = self.open_cursors(reader)?;
+        self.for_each_pruning_ge_with_cursors(
+            cursors, idf, boost, k1, threshold, alive, filter, callback,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_each_pruning_ge_with_cursors<E>(
+        &self,
+        mut cursors: Vec<Bm25fFieldCursor>,
+        idf: f64,
+        boost: f64,
+        k1: f64,
+        mut threshold: Score,
+        alive: Option<&AliveBitSet>,
+        mut filter: Option<&mut Box<dyn Scorer>>,
+        callback: &mut dyn FnMut(DocId, Score) -> std::result::Result<Score, E>,
+    ) -> std::result::Result<Score, PruneError<E>> {
         if cursors.is_empty() {
+            return Ok(threshold);
+        }
+        let global_max_score = bm25f_score(idf, boost, k1, f64::INFINITY);
+        if global_max_score.total_cmp(&threshold) == Ordering::Less {
+            if let Some(cache) = &self.cache {
+                cache.record_pruned_block();
+            }
             return Ok(threshold);
         }
 
@@ -2051,6 +2430,63 @@ impl Bm25fTermWeight {
     }
 }
 
+/// Exhaustive fallback for `for_each_pruning_ge` used by disabled weights and non-finite /
+/// out-of-domain custom parameters.
+fn for_each_scorer_ge<S: Scorer, E>(
+    scorer: &mut S,
+    mut threshold: Score,
+    constant_one: bool,
+    alive: Option<&AliveBitSet>,
+    mut filter: Option<&mut Box<dyn Scorer>>,
+    callback: &mut dyn FnMut(DocId, Score) -> std::result::Result<Score, E>,
+) -> std::result::Result<Score, PruneError<E>> {
+    let mut doc = scorer.doc();
+    while doc != TERMINATED {
+        if let Some(f) = filter.as_mut() {
+            let fd = if f.doc() < doc { f.seek(doc) } else { f.doc() };
+            if fd == TERMINATED {
+                break;
+            }
+            if fd > doc {
+                doc = scorer.seek(fd);
+                continue;
+            }
+        }
+        if alive.is_none_or(|a| a.is_alive(doc)) {
+            let score = scorer.score();
+            if score.total_cmp(&threshold) != Ordering::Less {
+                threshold = callback(doc, score).map_err(PruneError::Callback)?;
+                if constant_one && 1.0_f32.total_cmp(&threshold) == Ordering::Less {
+                    break;
+                }
+            }
+        }
+        doc = scorer.advance();
+    }
+    Ok(threshold)
+}
+
+/// Exhaustive strict-greater fallback matching Tantivy's `Weight::for_each_pruning`
+/// contract (`score > cur_threshold`).
+fn for_each_scorer_gt<S: Scorer>(
+    scorer: &mut S,
+    mut cur_threshold: Score,
+    constant_one: bool,
+    callback: &mut dyn FnMut(DocId, Score) -> Score,
+) {
+    let mut doc = scorer.doc();
+    while doc != TERMINATED {
+        let score = scorer.score();
+        if score > cur_threshold {
+            cur_threshold = callback(doc, score);
+            if constant_one && 1.0_f32.partial_cmp(&cur_threshold) != Some(Ordering::Greater) {
+                break;
+            }
+        }
+        doc = scorer.advance();
+    }
+}
+
 fn retain_and_sort_cursors(cursors: &mut Vec<Bm25fFieldCursor>) {
     let mut i = 0;
     while i < cursors.len() {
@@ -2117,6 +2553,20 @@ impl Weight for Bm25fTermWeight {
         reader: &SegmentReader,
         callback: &mut dyn FnMut(DocId, Score) -> Score,
     ) -> tantivy::Result<()> {
+        if self.fields.is_empty() {
+            return Ok(());
+        }
+        let effective_boost = apply_boost_stack(1.0, &self.boosts);
+        if !self.can_use_block_max_wand(effective_boost) {
+            if self.scoring.is_none() && 1.0_f32.partial_cmp(&threshold) != Some(Ordering::Greater)
+            {
+                return Ok(());
+            }
+            if let Some(mut scorer) = self.open_scorer(reader, 1.0)? {
+                for_each_scorer_gt(&mut scorer, threshold, self.scoring.is_none(), callback);
+            }
+            return Ok(());
+        }
         let mut cur_threshold = threshold;
         match self.for_each_pruning_ge::<std::convert::Infallible>(
             threshold,
@@ -2215,19 +2665,21 @@ impl Scorer for Bm25fTermScorer {
 #[derive(Clone, Debug)]
 pub struct Bm25fDisjunctionQuery {
     clauses: Vec<Bm25fTermQuery>,
-    query_boost: f32,
+    /// Inner-to-outer stack of `Ast::Boost` factors applied outside-in in `f32` to match
+    /// Tantivy's `BoostWeight::scorer` order bit-for-bit.
+    boosts: Vec<Score>,
 }
 
 impl Bm25fDisjunctionQuery {
     pub fn new(clauses: Vec<Bm25fTermQuery>) -> Self {
         Self {
             clauses,
-            query_boost: 1.0,
+            boosts: Vec::new(),
         }
     }
 
-    pub(crate) fn multiply_boost(&mut self, factor: f32) {
-        self.query_boost *= factor;
+    pub(crate) fn push_boost(&mut self, factor: Score) {
+        self.boosts.push(factor);
     }
 
     pub(crate) fn build_typed_weight(
@@ -2248,7 +2700,7 @@ impl Bm25fDisjunctionQuery {
         }
         Ok(Bm25fDisjunctionWeight {
             clauses: weights,
-            query_boost: f64::from(self.query_boost),
+            boosts: self.boosts.clone(),
             scoring_enabled: true,
             cache,
         })
@@ -2257,7 +2709,7 @@ impl Bm25fDisjunctionQuery {
 
 pub(crate) struct Bm25fDisjunctionWeight {
     clauses: Vec<Bm25fTermWeight>,
-    query_boost: f64,
+    boosts: Vec<Score>,
     scoring_enabled: bool,
     cache: Option<Arc<Bm25fStatsCache>>,
 }
@@ -2294,13 +2746,13 @@ impl Query for Bm25fDisjunctionQuery {
                     weights.push(Bm25fTermWeight {
                         fields,
                         scoring: None,
-                        query_boost: f64::from(clause.query_boost),
+                        boosts: clause.boosts.clone(),
                         cache: clause.cache.clone(),
                     });
                 }
                 Ok(Box::new(Bm25fDisjunctionWeight {
                     clauses: weights,
-                    query_boost: f64::from(self.query_boost),
+                    boosts: self.boosts.clone(),
                     scoring_enabled: false,
                     cache: None,
                 }))
@@ -2410,7 +2862,7 @@ impl ClauseWand {
         clause_ord: usize,
         weight: &Bm25fTermWeight,
         reader: &SegmentReader,
-        outer_boost: f64,
+        outer_boost: Score,
     ) -> tantivy::Result<Option<Self>> {
         let Some(scoring) = &weight.scoring else {
             return Ok(None);
@@ -2427,7 +2879,8 @@ impl ClauseWand {
         if doc == TERMINATED {
             return Ok(None);
         }
-        let boost = weight.query_boost * outer_boost;
+        let effective_boost = apply_boost_stack(outer_boost, &weight.boosts);
+        let boost = f64::from(effective_boost);
         let mut global_pseudo_sum = 0.0f64;
         for c in &cursors {
             global_pseudo_sum = add_f64_up(global_pseudo_sum, c.global_max_contrib);
@@ -2594,10 +3047,10 @@ impl Bm25fDisjunctionWeight {
         reader: &SegmentReader,
         boost: Score,
     ) -> tantivy::Result<Option<Bm25fDisjunctionScorer>> {
-        let effective_boost = (f64::from(boost) * self.query_boost) as Score;
+        let outer_boost = apply_boost_stack(boost, &self.boosts);
         let mut scorers = Vec::with_capacity(self.clauses.len());
         for clause in &self.clauses {
-            if let Some(s) = clause.open_scorer(reader, effective_boost)? {
+            if let Some(s) = clause.open_scorer(reader, outer_boost)? {
                 scorers.push(s);
             }
         }
@@ -2610,6 +3063,15 @@ impl Bm25fDisjunctionWeight {
             doc,
             scoring_enabled: self.scoring_enabled,
         }))
+    }
+
+    fn can_use_block_max_wand(&self, outer_boost: Score) -> bool {
+        if !self.scoring_enabled || !outer_boost.is_finite() || outer_boost < 0.0 {
+            return false;
+        }
+        self.clauses
+            .iter()
+            .all(|w| w.can_use_block_max_wand(apply_boost_stack(outer_boost, &w.boosts)))
     }
 
     /// Executes tie-preserving Block-Max WAND across all BM25F clauses on a single segment.
@@ -2625,7 +3087,7 @@ impl Bm25fDisjunctionWeight {
         mut filter: Option<&mut Box<dyn Scorer>>,
         callback: &mut dyn FnMut(DocId, Score) -> std::result::Result<Score, E>,
     ) -> std::result::Result<Score, PruneError<E>> {
-        if !self.scoring_enabled || self.clauses.is_empty() {
+        if self.clauses.is_empty() {
             return Ok(threshold);
         }
         if let Some(f) = filter.as_ref()
@@ -2633,10 +3095,27 @@ impl Bm25fDisjunctionWeight {
         {
             return Ok(threshold);
         }
+        let outer_boost = apply_boost_stack(1.0, &self.boosts);
+        if !self.can_use_block_max_wand(outer_boost) {
+            if !self.scoring_enabled && 1.0_f32.total_cmp(&threshold) == Ordering::Less {
+                return Ok(threshold);
+            }
+            let Some(mut scorer) = self.open_scorer(reader, 1.0)? else {
+                return Ok(threshold);
+            };
+            return for_each_scorer_ge(
+                &mut scorer,
+                threshold,
+                !self.scoring_enabled,
+                alive,
+                filter,
+                callback,
+            );
+        }
 
         let mut clauses = Vec::with_capacity(self.clauses.len());
         for (ord, w) in self.clauses.iter().enumerate() {
-            if let Some(cw) = ClauseWand::open(ord, w, reader, self.query_boost)? {
+            if let Some(cw) = ClauseWand::open(ord, w, reader, outer_boost)? {
                 clauses.push(cw);
             }
         }
@@ -2644,13 +3123,13 @@ impl Bm25fDisjunctionWeight {
             return Ok(threshold);
         }
 
-        // Single active clause in this segment: delegate to single-clause pruning!
+        // Single active clause in this segment: reuse the already-open cursors directly
+        // without dropping/reopening postings or repeating `note_block_max_access`!
         if clauses.len() == 1 {
-            let ord = clauses[0].clause_ord;
-            let mut single = self.clauses[ord].clone_with_boost(self.query_boost);
-            drop(clauses);
-            single.cache = self.cache.clone();
-            return single.for_each_pruning_ge(threshold, reader, alive, filter, callback);
+            let cw = clauses.pop().unwrap();
+            return self.clauses[cw.clause_ord].for_each_pruning_ge_with_cursors(
+                cw.cursors, cw.idf, cw.boost, cw.k1, threshold, alive, filter, callback,
+            );
         }
 
         // Segment-level quick skip if even all clauses together cannot reach `threshold`.
@@ -2852,11 +3331,13 @@ impl Bm25fDisjunctionWeight {
 }
 
 impl Bm25fTermWeight {
-    fn clone_with_boost(&self, outer_boost: f64) -> Self {
+    fn clone_with_outer_boosts(&self, outer_boosts: &[Score]) -> Self {
+        let mut boosts = self.boosts.clone();
+        boosts.extend_from_slice(outer_boosts);
         Self {
             fields: self.fields.clone(),
             scoring: self.scoring.clone(),
-            query_boost: self.query_boost * outer_boost,
+            boosts,
             cache: self.cache.clone(),
         }
     }
@@ -2885,7 +3366,7 @@ impl Weight for Bm25fDisjunctionWeight {
         }
         let mut explanation = Explanation::new("BM25F disjunction sum of ...", score);
         for clause in &self.clauses {
-            let boosted = clause.clone_with_boost(self.query_boost);
+            let boosted = clause.clone_with_outer_boosts(&self.boosts);
             if let Ok(detail) = boosted.explain(reader, doc) {
                 explanation.add_detail(detail);
             }
@@ -2899,6 +3380,19 @@ impl Weight for Bm25fDisjunctionWeight {
         reader: &SegmentReader,
         callback: &mut dyn FnMut(DocId, Score) -> Score,
     ) -> tantivy::Result<()> {
+        if self.clauses.is_empty() {
+            return Ok(());
+        }
+        let outer_boost = apply_boost_stack(1.0, &self.boosts);
+        if !self.can_use_block_max_wand(outer_boost) {
+            if !self.scoring_enabled && 1.0_f32.partial_cmp(&threshold) != Some(Ordering::Greater) {
+                return Ok(());
+            }
+            if let Some(mut scorer) = self.open_scorer(reader, 1.0)? {
+                for_each_scorer_gt(&mut scorer, threshold, !self.scoring_enabled, callback);
+            }
+            return Ok(());
+        }
         let mut cur_threshold = threshold;
         match self.for_each_pruning_ge::<std::convert::Infallible>(
             threshold,
@@ -3921,5 +4415,201 @@ mod tests {
         writer.commit().unwrap();
         reader.reload().unwrap();
         check_all(&reader.searcher(), &set_a, &set_b, &set_c);
+    }
+
+    /// P2 #3 regression: Broad prefix union DF deduplication must stay O(T), never O(T^2).
+    #[test]
+    fn broad_prefix_union_df_dedup_is_linear() {
+        let mut sb = Schema::builder();
+        let f_a = sb.add_text_field("a", TEXT);
+        let f_b = sb.add_text_field("b", TEXT);
+        let schema = sb.build();
+        let index = Index::create_in_ram(schema);
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+
+        // 1,200 docs with 2,400 distinct `p*` terms across two fields (plus duplicates).
+        for i in 0..1_200usize {
+            let mut doc = TantivyDocument::default();
+            doc.add_text(f_a, format!("pa{i:04}"));
+            doc.add_text(f_b, format!("pb{i:04}"));
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let seg = &searcher.segment_readers()[0];
+        let mut terms = expand_segment_prefix_terms(seg, f_a, "p", None).unwrap();
+        terms.extend(expand_segment_prefix_terms(seg, f_b, "p", None).unwrap());
+        // Add intentional duplicates to exercise dedup correctness.
+        let dup_sample: Vec<Term> = terms.iter().take(100).cloned().collect();
+        terms.extend(dup_sample);
+        assert!(terms.len() >= 2_500);
+
+        let refs: Vec<&Term> = terms.iter().collect();
+        UNION_DF_DEDUP_COMPARISONS.with(|c| c.set(0));
+        let df = segment_live_union_df(seg, &refs).unwrap();
+        let comps = UNION_DF_DEDUP_COMPARISONS.with(|c| c.get());
+        assert_eq!(df, 1_200);
+        assert_eq!(
+            comps,
+            refs.len() as u64,
+            "dedup must be O(T) (got {comps} for {} terms)",
+            refs.len()
+        );
+    }
+
+    /// P2 #5 regression: Disabled BM25F term & disjunction weights must honor Tantivy's
+    /// `Weight::for_each_pruning` contract (scoring 1.0, visiting all matching docs for
+    /// `threshold < 1.0` and zero docs for `threshold >= 1.0`), and out-of-domain /
+    /// non-finite custom parameters must fall back safely to exhaustive scoring.
+    #[test]
+    fn disabled_weights_and_out_of_domain_params_honor_for_each_pruning_contract() {
+        let mut sb = Schema::builder();
+        let f_a = sb.add_text_field("a", TEXT);
+        let f_b = sb.add_text_field("b", TEXT);
+        let schema = sb.build();
+        let index = Index::create_in_ram(schema.clone());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+
+        for i in 0..10u32 {
+            let mut doc = TantivyDocument::default();
+            if i % 2 == 0 {
+                doc.add_text(f_a, "alpha");
+            }
+            if i % 3 == 0 {
+                doc.add_text(f_b, "beta");
+            }
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let seg = &searcher.segment_readers()[0];
+
+        let q_alpha = Bm25fTermQuery::new(
+            vec![Bm25fFieldSpec {
+                field: f_a,
+                terms: vec![Term::from_field_text(f_a, "alpha")],
+                weight: 1.0,
+                b: 0.75,
+            }],
+            1.2,
+            None,
+        );
+        let q_beta = Bm25fTermQuery::new(
+            vec![Bm25fFieldSpec {
+                field: f_b,
+                terms: vec![Term::from_field_text(f_b, "beta")],
+                weight: 1.0,
+                b: 0.75,
+            }],
+            1.2,
+            None,
+        );
+        let q_disj = Bm25fDisjunctionQuery::new(vec![q_alpha.clone(), q_beta.clone()]);
+
+        for (name, query) in [
+            ("term", &q_alpha as &dyn Query),
+            ("disjunction", &q_disj as &dyn Query),
+        ] {
+            let w = query
+                .weight(EnableScoring::disabled_from_schema(&schema))
+                .unwrap();
+
+            // Collect reference docs from `scorer`.
+            let mut s = w.scorer(seg, 1.0).unwrap();
+            let mut expected_docs = Vec::new();
+            while s.doc() != TERMINATED {
+                assert_eq!(s.score(), 1.0);
+                expected_docs.push(s.doc());
+                s.advance();
+            }
+            assert!(!expected_docs.is_empty());
+
+            // Thresholds strictly `< 1.0` must visit every matching doc with score 1.0.
+            for thr in [f32::NEG_INFINITY, 0.0f32, 0.5f32] {
+                let mut seen = Vec::new();
+                w.for_each_pruning(thr, seg, &mut |doc, score| {
+                    assert_eq!(score, 1.0);
+                    seen.push(doc);
+                    thr
+                })
+                .unwrap();
+                assert_eq!(seen, expected_docs, "{name} disabled thr={thr}");
+            }
+
+            // Callback raising threshold to `1.0` must stop immediately after first doc.
+            let mut early = Vec::new();
+            w.for_each_pruning(0.0, seg, &mut |doc, score| {
+                assert_eq!(score, 1.0);
+                early.push(doc);
+                1.0
+            })
+            .unwrap();
+            assert_eq!(early, vec![expected_docs[0]], "{name} early stop at 1.0");
+
+            // Thresholds `>= 1.0` must visit zero docs.
+            for thr in [1.0f32, 1.5f32, f32::INFINITY] {
+                let mut seen = Vec::new();
+                w.for_each_pruning(thr, seg, &mut |doc, score| {
+                    seen.push((doc, score));
+                    thr
+                })
+                .unwrap();
+                assert!(
+                    seen.is_empty(),
+                    "{name} disabled thr={thr} visited {seen:?}"
+                );
+            }
+        }
+
+        // Low-level custom out-of-domain / non-finite parameters must fall back safely
+        // to exhaustive scoring and match `Weight::scorer()` exactly.
+        let weird_cases = [
+            (f32::INFINITY, 1.0, 0.75, vec![1.0]),
+            (1.2, -2.0, 0.75, vec![1.0]),
+            (1.2, 1.0, -0.5, vec![1.0]),
+            (1.2, 1.0, 1.5, vec![1.0]),
+            (1.2, f32::NAN, 0.75, vec![1.0]),
+            (1.2, 1.0, 0.75, vec![f32::INFINITY]),
+            (1.2, 1.0, 0.75, vec![f32::NAN]),
+            (1.2, 1.0, 0.75, vec![-1.0]),
+        ];
+        for (k1, weight, b, boosts) in weird_cases {
+            let mut q = Bm25fTermQuery::new(
+                vec![Bm25fFieldSpec {
+                    field: f_a,
+                    terms: vec![Term::from_field_text(f_a, "alpha")],
+                    weight,
+                    b,
+                }],
+                k1,
+                None,
+            );
+            for boost in boosts {
+                q.push_boost(boost);
+            }
+            let w = q
+                .weight(EnableScoring::enabled_from_searcher(&searcher))
+                .unwrap();
+            let mut s = w.scorer(seg, 1.0).unwrap();
+            let mut expected = Vec::new();
+            while s.doc() != TERMINATED {
+                let sc = s.score();
+                if sc > -1.0 {
+                    expected.push((s.doc(), sc.to_bits()));
+                }
+                s.advance();
+            }
+            let mut got = Vec::new();
+            w.for_each_pruning(-1.0, seg, &mut |doc, sc| {
+                got.push((doc, sc.to_bits()));
+                -1.0
+            })
+            .unwrap();
+            assert_eq!(got, expected, "weird params k1={k1} w={weight} b={b}");
+        }
     }
 }

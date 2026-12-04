@@ -241,6 +241,27 @@ pub(crate) fn parse_multi_field_with_cache(
     check: Option<&dyn Fn() -> Res<()>>,
     cache: Option<std::sync::Arc<super::bm25f::Bm25fStatsCache>>,
 ) -> Res<MultiFieldParsed> {
+    parse_multi_field_inner(src, searcher, cfg, overlay, check, cache, false)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_multi_field_legacy(
+    src: &str,
+    searcher: &Searcher,
+    cfg: &MultiFieldQueryConfig<'_>,
+) -> Res<MultiFieldParsed> {
+    parse_multi_field_inner(src, searcher, cfg, None, None, None, true)
+}
+
+fn parse_multi_field_inner(
+    src: &str,
+    searcher: &Searcher,
+    cfg: &MultiFieldQueryConfig<'_>,
+    overlay: Option<&Searcher>,
+    check: Option<&dyn Fn() -> Res<()>>,
+    cache: Option<std::sync::Arc<super::bm25f::Bm25fStatsCache>>,
+    legacy_ast: bool,
+) -> Res<MultiFieldParsed> {
     if cfg.fields.is_empty() {
         return Err("no searchable fields configured".into());
     }
@@ -289,6 +310,7 @@ pub(crate) fn parse_multi_field_with_cache(
         fields: resolved,
         field_analyzers,
         cache,
+        legacy_ast,
         k1: cfg.k1,
         doc_count_term: cfg.doc_count_term.clone(),
         present_field: cfg.present_field,
@@ -1190,6 +1212,7 @@ struct MultiFieldBuilder<'a> {
     fields: Vec<ResolvedField>,
     field_analyzers: Vec<(Field, Option<super::Analyzer>)>,
     cache: Option<std::sync::Arc<super::bm25f::Bm25fStatsCache>>,
+    legacy_ast: bool,
     k1: f32,
     doc_count_term: Option<Term>,
     present_field: Option<Field>,
@@ -1256,7 +1279,14 @@ impl MultiFieldBuilder<'_> {
         let must = out.iter().any(|(o, _)| *o == Occur::Must);
         let should = out.iter().any(|(o, _)| *o == Occur::Should);
         let min = usize::from(!must && should);
-        if min == 1
+        // Only rewrite 2-clause Should disjunctions to `Bm25fDisjunctionQuery`: IEEE-754 f32
+        // addition of 2 non-negative scores is strictly commutative (`a + b == b + a`),
+        // matching Tantivy's `BufferedUnionScorer` bit-for-bit. For 3+ clauses, keep
+        // `BooleanQuery` so `BufferedUnionScorer`'s `swap_remove` refill addition order is
+        // preserved bit-for-bit (while inner `Bm25fTermQuery` clauses still use the cache).
+        if !self.legacy_ast
+            && min == 1
+            && out.len() == 2
             && out
                 .iter()
                 .all(|(o, q)| *o == Occur::Should && q.is::<super::bm25f::Bm25fTermQuery>())
@@ -1296,19 +1326,19 @@ impl MultiFieldBuilder<'_> {
                 res?
             }
             Ast::Boost(q, b) => self.build(q)?.map(|q| {
-                if b.is_finite() && *b >= 0.0 {
+                if !self.legacy_ast && b.is_finite() && *b >= 0.0 {
                     if q.is::<super::bm25f::Bm25fTermQuery>() {
                         let mut tq = *q
                             .downcast::<super::bm25f::Bm25fTermQuery>()
                             .expect("verified Bm25fTermQuery");
-                        tq.multiply_boost(*b);
+                        tq.push_boost(*b);
                         return Box::new(tq) as Box<dyn Query>;
                     }
                     if q.is::<super::bm25f::Bm25fDisjunctionQuery>() {
                         let mut dq = *q
                             .downcast::<super::bm25f::Bm25fDisjunctionQuery>()
                             .expect("verified Bm25fDisjunctionQuery");
-                        dq.multiply_boost(*b);
+                        dq.push_boost(*b);
                         return Box::new(dq) as Box<dyn Query>;
                     }
                 }

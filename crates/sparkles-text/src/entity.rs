@@ -3570,6 +3570,11 @@ mod index_impl {
         }
 
         #[cfg(test)]
+        pub(crate) fn set_bm25f_cache(&mut self, cache: Arc<Bm25fStatsCache>) {
+            self.bm25f_cache = cache;
+        }
+
+        #[cfg(test)]
         pub(crate) fn search_exhaustive_uncached(
             &self,
             query: &str,
@@ -3577,7 +3582,7 @@ mod index_impl {
         ) -> Result<Vec<EntityHit>> {
             let searcher = self.reader.searcher();
             let (parsed_query, filter_clauses) =
-                self.build_search_plan(&searcher, query, opts, false)?;
+                self.build_search_plan_legacy(&searcher, query, opts)?;
 
             if opts.limit == Some(0) {
                 return Ok(Vec::new());
@@ -4026,6 +4031,26 @@ mod index_impl {
             }
         }
 
+        #[cfg(test)]
+        fn build_search_plan_legacy(
+            &self,
+            searcher: &Searcher,
+            query: &str,
+            opts: &EntitySearchOptions,
+        ) -> Result<(Box<dyn Query>, FilterClauses)> {
+            let active_fields = self.resolve_query_fields(opts.fields.as_deref())?;
+            let mf_cfg = MultiFieldQueryConfig {
+                fields: &active_fields,
+                k1: self.config.bm25f.k1,
+                doc_count_term: self.fields.doc_count_term(),
+                present_field: self.fields.present,
+            };
+            let parsed = crate::lucene::parse_multi_field_legacy(query, searcher, &mf_cfg)
+                .map_err(EntityError::QueryParse)?;
+            let filters = self.build_filter_clauses(opts)?;
+            Ok((parsed.query, filters))
+        }
+
         fn build_search_plan(
             &self,
             searcher: &Searcher,
@@ -4043,7 +4068,11 @@ mod index_impl {
             let cache = use_cache.then(|| Arc::clone(&self.bm25f_cache));
             let parsed = parse_multi_field_with_cache(query, searcher, &mf_cfg, None, None, cache)
                 .map_err(EntityError::QueryParse)?;
+            let filters = self.build_filter_clauses(opts)?;
+            Ok((parsed.query, filters))
+        }
 
+        fn build_filter_clauses(&self, opts: &EntitySearchOptions) -> Result<FilterClauses> {
             let mut filters: Vec<(Occur, Box<dyn Query>)> = Vec::new();
             if let Some(marker) = self.fields.doc_count_term() {
                 filters.push((
@@ -4097,7 +4126,7 @@ mod index_impl {
                 }
             }
 
-            Ok((parsed.query, filters))
+            Ok(filters)
         }
 
         fn combine_query_and_filters(
@@ -5592,5 +5621,218 @@ mod tests {
                 assert_eq!(got, expected, "q={q:?} pass={pass}");
             }
         }
+    }
+
+    /// P1 #1 regression: Multi-clause OR disjunctions must preserve Tantivy 0.26.2's exact
+    /// `BufferedUnionScorer` f32 addition order bit-for-bit (including `swap_remove` during
+    /// refill when an early clause exhausts).
+    #[cfg(feature = "text")]
+    #[test]
+    fn bm25f_disjunction_preserves_tantivy_buffered_union_addition_order() {
+        let budget = EntityMemoryBudget {
+            writer_heap_bytes: MIN_WRITER_HEAP_BYTES,
+            ..EntityMemoryBudget::default()
+        };
+        let cfg = EntityConfig::new(vec![
+            EntityFieldConfig::new("body", ["ex:body"]).with_boost(1.0),
+        ])
+        .with_bm25f(Bm25fParams { k1: 0.0, b: 0.75 });
+        let mut idx = EntityIndex::in_ram_with_budget(cfg, budget).unwrap();
+
+        idx.index_entities_streaming([
+            EntityDocument::new(EntityId::new("ex:doc0")).with_field("body", "anchor"),
+            EntityDocument::new(EntityId::new("ex:doc1"))
+                .with_field("body", "quokka wombat badger"),
+        ])
+        .unwrap();
+        idx.commit().unwrap();
+
+        let queries = [
+            "anchor OR quokka OR wombat OR badger^16777216",
+            "quokka OR badger^16777216",
+            "anchor OR quokka OR badger^16777216",
+            "(anchor OR quokka OR wombat OR badger^16777216)^1.0",
+        ];
+        for q in queries {
+            for limit in [None, Some(1), Some(2)] {
+                let mut opts = EntitySearchOptions::new();
+                opts.limit = limit;
+                let got = idx.search(q, &opts).unwrap();
+                let expected = idx.search_exhaustive_uncached(q, &opts).unwrap();
+                assert_eq!(got.len(), expected.len(), "q={q:?} limit={limit:?}");
+                for (g, e) in got.iter().zip(&expected) {
+                    assert_eq!(g.id, e.id, "q={q:?} limit={limit:?}");
+                    assert_eq!(
+                        g.score.to_bits(),
+                        e.score.to_bits(),
+                        "q={q:?} limit={limit:?}: {} vs {}",
+                        g.score,
+                        e.score
+                    );
+                    assert_eq!(g.rank, e.rank, "q={q:?} limit={limit:?}");
+                }
+            }
+        }
+    }
+
+    /// P1 #2 regression: Nested and grouped boosts must multiply outside-in in `f32`,
+    /// matching Tantivy's `BoostQuery` / `BoostWeight::scorer` bit-for-bit across repeated
+    /// fractional, extreme overflowing, zero+overflowing, and grouped boosts.
+    #[cfg(feature = "text")]
+    #[test]
+    fn bm25f_nested_and_group_boosts_match_legacy_boost_query_outside_in_order() {
+        let budget = EntityMemoryBudget {
+            writer_heap_bytes: MIN_WRITER_HEAP_BYTES,
+            ..EntityMemoryBudget::default()
+        };
+        let cfg = EntityConfig::new(vec![
+            EntityFieldConfig::new("title", ["ex:title"]).with_boost(2.0),
+            EntityFieldConfig::new("body", ["ex:body"]).with_boost(1.0),
+        ]);
+        let mut idx = EntityIndex::in_ram_with_budget(cfg, budget).unwrap();
+
+        let docs = (0..180usize).map(|i| {
+            let mut doc = EntityDocument::new(EntityId::new(format!("ex:b_{i:04}")));
+            if i % 3 == 0 {
+                doc = doc.with_field("title", "quokka");
+            } else {
+                doc = doc.with_field("title", "wombat");
+            }
+            doc.with_field(
+                "body",
+                if i % 5 == 0 {
+                    "quokka wombat badger"
+                } else {
+                    "quokka filler filler"
+                },
+            )
+        });
+        idx.index_entities_streaming(docs).unwrap();
+        idx.commit().unwrap();
+
+        let boost_queries = [
+            "((quokka^0.0000000001)^100000000000000000000)^100000000000000000000",
+            "(((quokka^0.1)^0.2)^0.3)^0.7",
+            "(quokka^1000000000000000000000000000000)^1000000000000000000000000000000",
+            "((quokka^0.0)^100000000000000000000)^100000000000000000000",
+            "((quokka^100000000000000000000)^100000000000000000000)^0.0",
+            "((quokka^0.3 OR wombat^0.7)^0.3)^2.5",
+            "((quokka^0.0000000001 OR wombat^0.0000000001)^100000000000000000000)^100000000000000000000",
+            "((quokka^0.0 OR wombat^0.0)^100000000000000000000)^100000000000000000000",
+            "((quokka^0.3 OR wombat^0.7 OR badger^1.1)^0.3)^2.5",
+            "((quokka^0.0000000001 OR wombat^0.0000000001 OR badger^0.0000000001)^100000000000000000000)^100000000000000000000",
+        ];
+
+        for q in boost_queries {
+            for limit in [None, Some(5), Some(20)] {
+                let mut opts = EntitySearchOptions::new();
+                opts.limit = limit;
+                for pass in 0..2 {
+                    let got = idx.search(q, &opts).unwrap();
+                    let expected = idx.search_exhaustive_uncached(q, &opts).unwrap();
+                    assert_eq!(
+                        got.len(),
+                        expected.len(),
+                        "q={q:?} limit={limit:?} pass={pass}"
+                    );
+                    for (g, e) in got.iter().zip(&expected) {
+                        assert_eq!(g.id, e.id, "q={q:?} limit={limit:?} pass={pass}");
+                        assert_eq!(
+                            g.score.to_bits(),
+                            e.score.to_bits(),
+                            "q={q:?} limit={limit:?} pass={pass}: {} vs {}",
+                            g.score,
+                            e.score
+                        );
+                        assert_eq!(g.rank, e.rank, "q={q:?} limit={limit:?} pass={pass}");
+                    }
+                }
+            }
+        }
+
+        // Explicitly confirm Sol's outside-in overflow saturation case produces `f32::MAX`.
+        let sat = idx
+            .search(
+                "((quokka^0.0000000001)^100000000000000000000)^100000000000000000000",
+                &EntitySearchOptions::new().with_limit(1),
+            )
+            .unwrap();
+        assert_eq!(sat.len(), 1);
+        assert_eq!(sat[0].score, f32::MAX);
+    }
+
+    /// P2 #4 regression: Small cache budgets must refuse oversized Block-Max summaries and
+    /// union-DF signatures *before* allocation without repeated full scans, and a 2-clause
+    /// disjunction with 1 active clause must reuse its already-open cursor without a double scan.
+    #[cfg(feature = "text")]
+    #[test]
+    fn bm25f_small_budget_refuses_before_allocation_without_repeated_scans() {
+        let budget = EntityMemoryBudget {
+            writer_heap_bytes: MIN_WRITER_HEAP_BYTES,
+            ..EntityMemoryBudget::default()
+        };
+        let cfg = EntityConfig::new(vec![
+            EntityFieldConfig::new("title", ["ex:title"]).with_boost(2.0),
+            EntityFieldConfig::new("body", ["ex:body"]).with_boost(1.0),
+        ]);
+        let mut idx = EntityIndex::in_ram_with_budget(cfg, budget).unwrap();
+
+        let docs = (0..400usize).map(|i| {
+            EntityDocument::new(EntityId::new(format!("ex:cap_{i:04}")))
+                .with_field("title", if i % 2 == 0 { "common" } else { "filler" })
+                .with_field(
+                    "body",
+                    if i >= 350 {
+                        "common common common"
+                    } else {
+                        "common filler one two three"
+                    },
+                )
+        });
+        idx.index_entities_streaming(docs).unwrap();
+        idx.commit().unwrap();
+
+        // Tiny budget (64 bytes): too small for any multi-block summary or multi-field union DF key.
+        idx.set_bm25f_cache(std::sync::Arc::new(
+            crate::bm25f::Bm25fStatsCache::with_budgets(64, 64),
+        ));
+        let opts = EntitySearchOptions::new().with_limit(5);
+        for pass in 0..4 {
+            let got = idx.search("common", &opts).unwrap();
+            let expected = idx.search_exhaustive_uncached("common", &opts).unwrap();
+            assert_eq!(got, expected, "small-budget pass={pass}");
+        }
+        let stats = idx.bm25f_cache_stats();
+        assert_eq!(
+            stats.block_max_builds, 0,
+            "oversized summary must never be built: {stats:?}"
+        );
+        assert_eq!(
+            stats.block_max_scans, 0,
+            "oversized summary must never trigger full scans: {stats:?}"
+        );
+        assert!(
+            stats.block_max_refusals >= 4,
+            "every query must refuse upfront before allocation: {stats:?}"
+        );
+        assert!(
+            stats.union_df_refusals >= 4,
+            "oversized union DF signature must be refused before caching: {stats:?}"
+        );
+
+        // Fresh generous cache: a 2-clause disjunction where only 1 clause exists in the
+        // index must NOT drop & reopen cursors on pass 0 (which would otherwise trigger an
+        // immediate promotion scan on pass 0!).
+        idx.set_bm25f_cache(std::sync::Arc::new(crate::bm25f::Bm25fStatsCache::new()));
+        let got = idx.search("common nonexistent_xyz", &opts).unwrap();
+        let expected = idx
+            .search_exhaustive_uncached("common nonexistent_xyz", &opts)
+            .unwrap();
+        assert_eq!(got, expected);
+        let single_clause_stats = idx.bm25f_cache_stats();
+        assert_eq!(
+            single_clause_stats.block_max_scans, 0,
+            "single-active-clause disjunction must reuse already-open cursors on pass 0: {single_clause_stats:?}"
+        );
     }
 }
