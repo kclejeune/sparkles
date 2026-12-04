@@ -3,7 +3,10 @@ package io.github.kclejeune.sparkles.jena
 import io.github.kclejeune.sparkles.jena.internal.NativeLoader
 import io.github.kclejeune.sparkles.jena.internal.PatternBatch
 import io.github.kclejeune.sparkles.jena.internal.encodePattern
+import io.github.kclejeune.sparkles.jena.internal.ffi.BlankNodeMode
+import io.github.kclejeune.sparkles.jena.internal.ffi.DatasetOptions
 import io.github.kclejeune.sparkles.jena.internal.ffi.ErrorKind
+import io.github.kclejeune.sparkles.jena.internal.ffi.FfiDataset
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiException
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiOperation
 import io.github.kclejeune.sparkles.jena.internal.ffi.InternalException
@@ -24,7 +27,9 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import org.junit.jupiter.api.io.TempDir
 import java.lang.ref.WeakReference
+import java.nio.file.Path
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -454,10 +459,12 @@ class JniCallsTest {
     /**
      * Lowering an already-closed secondary handle argument (`FfiReadTxn`, `FfiOperation`)
      * goes through `uniffiCloneHandle` -> `uniffiBorrowHandle` and must throw
-     * `IllegalStateException` instead of cloning a freed handle.
+     * `IllegalStateException` without leaking the cloned receiver handle or any already-
+     * lowered `RustBuffer` arguments. Reopening a persistent disk dataset after such a
+     * failure proves the receiver `Arc<FfiDataset>` was not leaked and its lock was released.
      */
     @Test
-    fun closed_secondary_handle_argument_is_refused_cleanly() {
+    fun closed_secondary_handle_argument_is_refused_cleanly_without_leaking_receiver(@TempDir dir: Path) {
         val dsg = filled(3)
         val opts = defaultQueryOpts()
         val plan = dsg.handle.ffi.preparePlan("ASK { <${ex}s1> <${ex}p1> \"v1\" }", opts)
@@ -477,23 +484,64 @@ class JniCallsTest {
             plan.close()
         }
         assertTrue(dsg.contains(Quad.defaultGraphIRI, iri("s1"), iri("p1"), NodeFactory.createLiteralString("v1")))
+
+        // Persistent disk dataset: failed secondary-argument lowering must not leak the
+        // receiver FfiDataset Arc, so closing and reopening the same directory succeeds.
+        val dbDir = dir.resolve("reopen-db")
+        val disk = SparklesDatasets.open(dbDir)
+        try {
+            Txn.executeWrite(disk) {
+                disk.add(Quad.defaultGraphIRI, iri("s0"), iri("p0"), NodeFactory.createLiteralString("persisted"))
+            }
+            val closedOp = SparklesOperation()
+            closedOp.close()
+            assertThrows(IllegalStateException::class.java) {
+                disk.explain("ASK { ?s ?p ?o }", closedOp)
+            }
+            assertThrows(IllegalStateException::class.java) {
+                disk.handle.ffi.explain("ASK { ?s ?p ?o }", closedOp.native)
+            }
+        } finally {
+            disk.close()
+        }
+        SparklesDatasets.open(dbDir).use { reopened ->
+            assertTrue(
+                reopened.contains(
+                    Quad.defaultGraphIRI,
+                    iri("s0"),
+                    iri("p0"),
+                    NodeFactory.createLiteralString("persisted"),
+                ),
+            )
+        }
     }
 
     /**
      * `Reference.reachabilityFence` only keeps wrappers alive for the duration of each native
-     * call; abandoned wrappers are still reclaimed by GC and cleaned up afterwards, including
-     * when a native call throws an exception.
+     * call; abandoned wrappers (including one whose JNI call threw an exception) are still
+     * collected by GC and their `Cleaner` frees the underlying native handle and directory lock.
      */
     @Test
     @Timeout(30)
-    fun cleaner_still_reclaims_abandoned_wrappers_after_fenced_calls() {
-        val dsg = filled(100)
+    fun cleaner_reclaims_abandoned_wrappers_and_releases_native_lock_after_fenced_calls(@TempDir dir: Path) {
+        NativeLoader.load()
+        val dbPath = dir.resolve("cleaner-db").toAbsolutePath().toString()
+        val nativeOpts = DatasetOptions(BlankNodeMode.DATASET, false, 1024u)
         val anyDefault = encodePattern(Quad.defaultGraphIRI, null, null, null)
         val hitPattern = encodePattern(Quad.defaultGraphIRI, iri("s1"), iri("p1"), NodeFactory.createLiteralString("v1"))
         val opts = defaultQueryOpts()
 
         fun createAndUseEphemeralRefs(): List<WeakReference<Any>> {
-            val txn = SparklesJni.beginRead(dsg.handle.ffi)
+            val diskDs = FfiDataset.open(dbPath, nativeOpts)
+            // Populate enough quads so `find` allocates a cursor.
+            val ttl = (0 until 100).joinToString("\n") { "<${ex}s${it % 10}> <${ex}p$it> \"v$it\" ." }
+            diskDs.loadBytes(ttl.encodeToByteArray(), "text/turtle", null, null)
+            // Verify the exclusive native lock is held while `diskDs` is live.
+            assertThrows(FfiException.Engine::class.java) {
+                FfiDataset.open(dbPath, nativeOpts).close()
+            }
+
+            val txn = SparklesJni.beginRead(diskDs)
             assertTrue(SparklesJni.contains(txn, hitPattern))
             val cursor = SparklesJni.find(txn, anyDefault, 8).cursor!!
             assertFalse(SparklesJni.nextBatch(cursor, 8).done)
@@ -505,21 +553,36 @@ class JniCallsTest {
             assertThrows(FfiException.Engine::class.java) {
                 SparklesJni.execute(badQuery, 1, false)
             }
-            return listOf(WeakReference(txn), WeakReference(cursor), WeakReference(query), WeakReference(badQuery))
+            return listOf(
+                WeakReference(diskDs),
+                WeakReference(txn),
+                WeakReference(cursor),
+                WeakReference(query),
+                WeakReference(badQuery),
+            )
         }
 
         val refs = createAndUseEphemeralRefs()
-        var reclaimed = false
-        for (attempt in 0 until 40) {
-            System.gc()
-            if (refs.all { it.get() == null }) {
-                reclaimed = true
-                break
+        var reopened: FfiDataset? = null
+        try {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+            while (System.nanoTime() < deadline) {
+                System.gc()
+                if (refs.all { it.get() == null }) {
+                    reopened = try {
+                        FfiDataset.open(dbPath, nativeOpts)
+                    } catch (_: FfiException.Engine) {
+                        null
+                    }
+                    if (reopened != null) break
+                }
+                Thread.sleep(50)
             }
-            Thread.sleep(25)
+            refs.forEach { assertNull(it.get(), "abandoned FFI wrapper was not collected after GC") }
+            assertTrue(reopened != null, "Cleaner did not release the native dataset lock after GC")
+            assertTrue(SparklesJni.contains(reopened!!, hitPattern))
+        } finally {
+            reopened?.close()
         }
-        assertTrue(reclaimed, "abandoned FFI wrappers were not reclaimed after GC")
-        refs.forEach { assertNull(it.get()) }
-        assertEquals(100, countFind(dsg, Quad.defaultGraphIRI, null, null, null))
     }
 }

@@ -155,6 +155,14 @@ val ffiBindings = tasks.register<Sync>("ffiBindings") {
             ).joinToString("\n")
         }
 
+        // Make each generated object class's `UniffiCleanAction` internal so leak-safe
+        // pre-call argument lowering cleanup can free cloned handles on failure before
+        // Rust receives them.
+        val cleanActionDecl = "    private class UniffiCleanAction(private val handle: Long) : Runnable {"
+        val cleanActions = text.split(cleanActionDecl).size - 1
+        check(cleanActions == objects) { "expected $objects UniffiCleanAction classes in generated bindings, found $cleanActions" }
+        text = text.replace(cleanActionDecl, "    internal class UniffiCleanAction(private val handle: Long) : Runnable {")
+
         // The objects that the JNI calls make are freed through JNI too, unless they are off.
         for ((ffiName, hook) in listOf("ffireadtxn" to "freeReadTxn", "ffiquery" to "freeQuery", "fficursor" to "freeCursor")) {
             val free = listOf(
@@ -164,6 +172,143 @@ val ffiBindings = tasks.register<Sync>("ffiBindings") {
             ).joinToString("\n")
             check(text.split(free).size == 2) { "expected one clean action for $ffiName in the generated bindings" }
             text = text.replace(free, "            if (!SparklesJni.$hook(handle)) " + free.trimStart())
+        }
+
+        // Guard every generated UniFFI call site so that if lowering any argument (for
+        // example, a closed secondary `FfiOperation` / `FfiReadTxn` / `FfiBackupRepository`
+        // throwing `IllegalStateException` in `uniffiCloneHandle()`) or acquiring the call
+        // status fails before invoking `UniffiLib.*`, every already-cloned handle (including
+        // the receiver handle from `callWithHandle`) and every already-lowered `RustBuffer`
+        // or callback handle is freed instead of leaked. Once `_uniffiConsumed = true`
+        // immediately before the native call, Rust owns all lowered arguments and frees them
+        // even when returning an error or panic.
+        val objectConverters: Map<String, String> = Regex(
+            """public object (FfiConverterType([A-Za-z0-9_]+))\s*:\s*FfiConverter<\2,\s*Long>""",
+        ).findAll(text).associate { it.groupValues[1] to it.groupValues[2] }
+        check(objectConverters.size == objects) {
+            "expected $objects object FfiConverters in generated bindings, found ${objectConverters.size}"
+        }
+        val rustBufferConverters: Set<String> = buildSet {
+            add("FfiConverterString")
+            Regex("""public object (FfiConverter[A-Za-z0-9_]+)\s*:\s*FfiConverterRustBuffer<""")
+                .findAll(text).forEach { add(it.groupValues[1]) }
+        }
+        val callbackConverters: Set<String> = Regex(
+            """public object (FfiConverter[A-Za-z0-9_]+)\s*:\s*FfiConverterCallbackInterface<""",
+        ).findAll(text).map { it.groupValues[1] }.toSet()
+        val primitiveConverters: Set<String> = Regex(
+            """public object (FfiConverter[A-Za-z0-9_]+)\s*:\s*FfiConverter<[^,>]+,\s*(?:Byte|Short|Int|Long|Float|Double)>""",
+        ).findAll(text).map { it.groupValues[1] }.filterTo(mutableSetOf()) { it !in objectConverters }
+
+        fun rewriteCall(
+            hasReceiver: Boolean,
+            rustCallExpr: String,
+            nativeFn: String,
+            rawArgs: String,
+        ): String {
+            val parts = rawArgs.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            val argExprs = if (hasReceiver) {
+                check(parts.firstOrNull() == "it") { "expected receiver `it` as first argument of $nativeFn, got $parts" }
+                parts.drop(1)
+            } else {
+                parts
+            }
+            val decls = mutableListOf<String>()
+            val lowers = mutableListOf<String>()
+            val passArgs = mutableListOf<String>()
+            val cleanups = mutableListOf<String>()
+            if (hasReceiver) {
+                passArgs.add("it")
+                cleanups.add("try { UniffiCleanAction(it).run() } catch (_sup: Throwable) { _t.addSuppressed(_sup) }")
+            }
+            argExprs.forEachIndexed { idx, expr ->
+                val convMatch = Regex("""^(FfiConverter[A-Za-z0-9_]+)\.lower\((.+)\)$""").matchEntire(expr)
+                    ?: error("unexpected generated argument expression in $nativeFn: $expr")
+                val conv = convMatch.groupValues[1]
+                val vName = "_uniffiV$idx"
+                val slotName = "_uniffiArg$idx"
+                passArgs.add(vName)
+                when {
+                    conv in objectConverters -> {
+                        val cls = objectConverters.getValue(conv)
+                        decls.add("var $slotName: Long = 0L")
+                        lowers.add("val $vName = $expr")
+                        lowers.add("$slotName = $vName")
+                        cleanups.add("try { if ($slotName != 0L) $cls.UniffiCleanAction($slotName).run() } catch (_sup: Throwable) { _t.addSuppressed(_sup) }")
+                    }
+                    conv in rustBufferConverters -> {
+                        decls.add("var $slotName: RustBuffer.ByValue? = null")
+                        lowers.add("val $vName = $expr")
+                        lowers.add("$slotName = $vName")
+                        cleanups.add("try { $slotName?.let { RustBuffer.free(it) } } catch (_sup: Throwable) { _t.addSuppressed(_sup) }")
+                    }
+                    conv in callbackConverters -> {
+                        decls.add("var $slotName: Long = 0L")
+                        lowers.add("val $vName = $expr")
+                        lowers.add("$slotName = $vName")
+                        cleanups.add("try { if ($slotName != 0L) $conv.handleMap.remove($slotName) } catch (_sup: Throwable) { _t.addSuppressed(_sup) }")
+                    }
+                    conv in primitiveConverters -> {
+                        lowers.add("val $vName = $expr")
+                    }
+                    else -> error("unrecognized FfiConverter in generated call $nativeFn: $conv")
+                }
+            }
+            // Nothing owns a native resource before the call; keep the original call untouched.
+            if (cleanups.isEmpty()) {
+                val argList = if (argExprs.isEmpty()) "_status" else argExprs.joinToString(", ") + ", _status"
+                return "    $rustCallExpr { _status ->\n    UniffiLib.$nativeFn($argList)\n}"
+            }
+            val nativeCallArgs = (passArgs + "_status").joinToString(", ")
+            val sb = StringBuilder()
+            if (hasReceiver) {
+                sb.append("    callWithHandle {\n")
+            } else {
+                sb.append("    run {\n")
+            }
+            sb.append("        var _uniffiConsumed = false\n")
+            for (d in decls) sb.append("        ").append(d).append('\n')
+            sb.append("        try {\n")
+            for (l in lowers) sb.append("            ").append(l).append('\n')
+            sb.append("            ").append(rustCallExpr).append(" { _status ->\n")
+            sb.append("                _uniffiConsumed = true\n")
+            sb.append("                UniffiLib.").append(nativeFn).append('(').append(nativeCallArgs).append(")\n")
+            sb.append("            }\n")
+            sb.append("        } catch (_t: Throwable) {\n")
+            sb.append("            if (!_uniffiConsumed) {\n")
+            for (c in cleanups.asReversed()) sb.append("                ").append(c).append('\n')
+            sb.append("            }\n")
+            sb.append("            throw _t\n")
+            sb.append("        }\n")
+            sb.append("    }")
+            return sb.toString()
+        }
+
+        val methodCallRegex = Regex(
+            """    callWithHandle \{\n    (uniffiRustCall(?:WithError\(FfiException\)|\(\))) \{ _status ->\n    UniffiLib\.(uniffi_sparkles_ffi_fn_method_[a-z0-9_]+)\((.*?),\s*_status\)\n\}\n    \}""",
+            setOf(RegexOption.DOT_MATCHES_ALL),
+        )
+        val totalMethodCalls = text.split("    callWithHandle {").size - 1
+        var matchedMethodCalls = 0
+        text = methodCallRegex.replace(text) { m ->
+            matchedMethodCalls++
+            rewriteCall(true, m.groupValues[1], m.groupValues[2], m.groupValues[3])
+        }
+        check(matchedMethodCalls == totalMethodCalls) {
+            "expected all $totalMethodCalls callWithHandle method calls to match lowering guard pattern, matched $matchedMethodCalls"
+        }
+
+        val nonMethodCallRegex = Regex(
+            """    (uniffiRustCall(?:WithError\(FfiException\)|\(\))) \{ _status ->\n    UniffiLib\.(uniffi_sparkles_ffi_fn_(?:func|constructor)_[a-z0-9_]+)\((.*?)\s*_status\)\n\}""",
+            setOf(RegexOption.DOT_MATCHES_ALL),
+        )
+        var matchedNonMethodCalls = 0
+        text = nonMethodCallRegex.replace(text) { m ->
+            matchedNonMethodCalls++
+            rewriteCall(false, m.groupValues[1], m.groupValues[2], m.groupValues[3])
+        }
+        check(matchedNonMethodCalls >= 10) {
+            "expected top-level/constructor UniFFI calls to match lowering guard pattern, matched $matchedNonMethodCalls"
         }
         file.writeText(text)
     }
