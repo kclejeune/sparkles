@@ -618,6 +618,44 @@ def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
             assert eof_seen.is_set()
             assert await ds.count() == 0
 
+            # 4c. CSV template query honours the original absolute deadline across read + template eval
+            slow_tmpl_path = tmp_path / "slow_tmpl.rq"
+            slow_tmpl_path.write_text(
+                """
+                CONSTRUCT { ?s <http://ex.org/v> ?out } WHERE {
+                    VALUES ?a { 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 }
+                    VALUES ?b { 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 }
+                    VALUES ?c { 1 2 3 4 5 6 7 8 9 10 }
+                    BIND(IRI(CONCAT("http://ex.org/", ?id)) AS ?s)
+                    BIND(CONCAT(?name, "-", STR(?a), "-", STR(?b), "-", STR(?c)) AS ?out)
+                }
+                """,
+                encoding="utf-8",
+            )
+            slow_csv_bytes = (
+                "id,name\n" + "".join(f"{i},row{i}\n" for i in range(400))
+            ).encode("utf-8")
+
+            class DelayedCsvStream:
+                def __init__(self) -> None:
+                    self._sent = False
+
+                def read(self, _n: int = -1) -> bytes:
+                    if self._sent:
+                        return b""
+                    time.sleep(0.03)
+                    self._sent = True
+                    return slow_csv_bytes
+
+            with pytest.raises(sparkles.QueryTimeoutError):
+                await ds.load(
+                    DelayedCsvStream(),
+                    "csv",
+                    template=slow_tmpl_path,
+                    timeout=0.06,
+                )
+            assert await ds.count() == 0
+
             # 5. Failed aio.Transaction.extend after >64 items caught inside transaction
             #    stages ZERO partial rows while retaining prior unrelated writes.
             prior = Quad(ex("prior"), ex("p"), Literal("keep"))

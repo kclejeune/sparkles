@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use sparkles::sparql::{CursorStatus, QueryBatch, QueryCursor};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 struct State {
@@ -39,6 +39,7 @@ pub struct FfiSelectCursor {
     labels: Labels,
     cancel: Arc<AtomicBool>,
     closed: AtomicBool,
+    native_nanos: AtomicU64,
 }
 
 impl FfiSelectCursor {
@@ -57,6 +58,7 @@ impl FfiSelectCursor {
             labels,
             cancel,
             closed: AtomicBool::new(false),
+            native_nanos: AtomicU64::new(0),
         }
     }
 }
@@ -70,7 +72,13 @@ impl FfiSelectCursor {
     /// Encoding dictionaries restart every batch, bounding both native and JVM
     /// decoder state. The returned bytes use the existing row-batch encoding.
     pub fn next_batch(&self, max_rows: u32) -> FfiResult<Batch> {
+        let _timer = crate::query::NanosGuard::new(&self.native_nanos);
         self.fill(max_rows, None)
+    }
+
+    /// Return and reset the native execution time accumulated by this cursor, in nanoseconds.
+    pub fn take_native_nanos(&self) -> u64 {
+        self.native_nanos.swap(0, Ordering::Relaxed)
     }
 }
 

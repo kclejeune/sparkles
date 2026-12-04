@@ -1183,3 +1183,63 @@ fn operation_check_reports_cancel_and_timeout() {
     std::thread::sleep(std::time::Duration::from_millis(10));
     assert_eq!(timed.check().unwrap_err().kind(), ErrorKind::Timeout);
 }
+
+#[test]
+fn native_nanos_measures_query_and_cursor_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = FfiDataset::open(
+        dir.path().to_str().unwrap().into(),
+        opts(BlankNodeMode::Dataset),
+    )
+    .unwrap();
+    let mut nt = String::new();
+    for i in 0..32 {
+        nt.push_str(&format!(
+            "<http://ex.org/s{i}> <http://ex.org/p> \"{i}\" .\n"
+        ));
+    }
+    ds.load_bytes(nt.into_bytes(), "ntriples".into(), None, None)
+        .unwrap();
+
+    // Eager/auto execution returns native_nanos on Execution and clears the accumulator
+    let q = ds
+        .prepare_query(
+            "SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }".into(),
+            qopts(),
+        )
+        .unwrap();
+    let e = q.execute_with(4, true).unwrap();
+    assert!(e.native_nanos > 0);
+    assert_eq!(q.take_native_nanos(), 0);
+    assert!(!e.done);
+    let b = q.next_batch(4).unwrap();
+    assert!(!b.batch.is_empty());
+    assert!(q.take_native_nanos() > 0);
+    assert_eq!(q.take_native_nanos(), 0);
+
+    // Failed execution (already executed / cancelled) still accumulates native_nanos on FfiQuery
+    let cancelled = ds
+        .prepare_query(
+            "SELECT ?s WHERE { ?s <http://ex.org/p> ?o }".into(),
+            qopts(),
+        )
+        .unwrap();
+    cancelled.cancel();
+    assert!(cancelled.execute(10).is_err());
+    assert!(cancelled.take_native_nanos() > 0);
+    assert_eq!(cancelled.take_native_nanos(), 0);
+
+    // Explicit cursor records open_cursor on FfiQuery and next_batch on FfiSelectCursor
+    let cq = ds
+        .prepare_query(
+            "SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }".into(),
+            qopts(),
+        )
+        .unwrap();
+    let cursor = cq.open_cursor(8, 1 << 20, true).unwrap();
+    assert!(cq.take_native_nanos() > 0);
+    assert_eq!(cq.take_native_nanos(), 0);
+    let _ = cursor.next_batch(4).unwrap();
+    assert!(cursor.take_native_nanos() > 0);
+    assert_eq!(cursor.take_native_nanos(), 0);
+}

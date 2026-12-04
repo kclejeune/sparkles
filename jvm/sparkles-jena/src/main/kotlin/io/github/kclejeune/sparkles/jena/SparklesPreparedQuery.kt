@@ -4,6 +4,8 @@ import io.github.kclejeune.sparkles.jena.engine.BindingSparkles
 import io.github.kclejeune.sparkles.jena.internal.RowDecoder
 import io.github.kclejeune.sparkles.jena.internal.encodeTerms
 import io.github.kclejeune.sparkles.jena.internal.ffi
+import io.github.kclejeune.sparkles.jena.internal.ffi.Batch
+import io.github.kclejeune.sparkles.jena.internal.ffi.Execution
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiPlan
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiQuery
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiQueryKind
@@ -134,16 +136,28 @@ public class SparklesPreparedQuery internal constructor(
         return runSelect(names, values, timeoutMillis, maxRows)
     }
 
-    private inline fun <T> timedNative(block: () -> T): T {
-        val startedNs = System.nanoTime()
-        try {
-            return block()
-        } catch (t: Throwable) {
-            owner.handle.queryFailures.incrementAndGet()
-            throw t
-        } finally {
-            owner.handle.queryTimeNanos.addAndGet(System.nanoTime() - startedNs)
+    private fun drainQueryNanos(query: FfiQuery) {
+        owner.handle.queryTimeNanos.addAndGet(query.takeNativeNanos().toLong())
+    }
+
+    private fun executeInitial(query: FfiQuery, firstRows: UInt): Execution = try {
+        ffi { query.execute(firstRows) }.also {
+            owner.handle.queryTimeNanos.addAndGet(it.nativeNanos.toLong())
         }
+    } catch (t: Throwable) {
+        drainQueryNanos(query)
+        owner.handle.queryFailures.incrementAndGet()
+        throw t
+    }
+
+    private fun fetchNext(query: FfiQuery, maxRows: UInt): Batch = try {
+        ffi { query.nextBatch(maxRows) }.also {
+            drainQueryNanos(query)
+        }
+    } catch (t: Throwable) {
+        drainQueryNanos(query)
+        owner.handle.queryFailures.incrementAndGet()
+        throw t
     }
 
     private fun runSelect(
@@ -158,7 +172,7 @@ public class SparklesPreparedQuery internal constructor(
         val query = bindNative(names, values, timeoutMillis, maxRows)
         owner.handle.preparedQueries.incrementAndGet()
         try {
-            val exec = timedNative { ffi { query.execute(FIRST_ROWS.toUInt()) } }
+            val exec = executeInitial(query, FIRST_ROWS.toUInt())
             val vars = exec.variables.map { Var.alloc(it) }.toTypedArray()
             val decoder = RowDecoder()
             val out = ArrayList<Binding>()
@@ -176,7 +190,7 @@ public class SparklesPreparedQuery internal constructor(
             append(exec.batch)
             var done = exec.done
             while (!done) {
-                val next = timedNative { ffi { query.nextBatch(LATER_ROWS.toUInt()) } }
+                val next = fetchNext(query, LATER_ROWS.toUInt())
                 append(next.batch)
                 done = next.done
             }
@@ -218,7 +232,7 @@ public class SparklesPreparedQuery internal constructor(
         val query = bindNative(names, values, timeoutMillis, null)
         owner.handle.preparedQueries.incrementAndGet()
         try {
-            return timedNative { ffi { query.execute(1u) } }.boolean
+            return executeInitial(query, 1u).boolean
         } finally {
             query.release()
             query.close()
@@ -259,7 +273,7 @@ public class SparklesPreparedQuery internal constructor(
         val query = bindNative(names, values, timeoutMillis, maxRows)
         owner.handle.preparedQueries.incrementAndGet()
         try {
-            val exec = timedNative { ffi { query.execute(FIRST_ROWS.toUInt()) } }
+            val exec = executeInitial(query, FIRST_ROWS.toUInt())
             val decoder = RowDecoder()
             val out = ArrayList<Quad>()
             fun append(raw: ByteArray) {
@@ -276,7 +290,7 @@ public class SparklesPreparedQuery internal constructor(
             append(exec.batch)
             var done = exec.done
             while (!done) {
-                val next = timedNative { ffi { query.nextBatch(LATER_ROWS.toUInt()) } }
+                val next = fetchNext(query, LATER_ROWS.toUInt())
                 append(next.batch)
                 done = next.done
             }

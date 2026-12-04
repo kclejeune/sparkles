@@ -2657,7 +2657,54 @@ mod post_eof_control_tests {
     }
 
     #[test]
-    fn post_eof_self_referencing_fk_finish_observes_check_cancellation() {
+    fn post_eof_template_query_honours_absolute_deadline() {
+        // Two-statement template with an expensive cross-join over VALUES so evaluation
+        // crosses the original absolute deadline even after reading finishes before it.
+        let mut csv = String::from("id,name\n");
+        for i in 0..400 {
+            csv.push_str(&format!("{i},row{i}\n"));
+        }
+        let tmpl = Arc::new(
+            Template::parse(
+                "CONSTRUCT { ?s <http://ex.org/v> ?out } WHERE {
+                    VALUES ?a { 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 }
+                    VALUES ?b { 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 }
+                    VALUES ?c { 1 2 3 4 5 6 7 8 9 10 }
+                    BIND(IRI(CONCAT(\"http://ex.org/\", ?id)) AS ?s)
+                    BIND(CONCAT(?name, \"-\", STR(?a), \"-\", STR(?b), \"-\", STR(?c)) AS ?out)
+                }",
+                None,
+            )
+            .unwrap(),
+        );
+        let mut opts = Options::new(
+            Mapping::Template {
+                template: tmpl,
+                metadata: None,
+            },
+            "slow.csv",
+        );
+        // Set an absolute deadline 15ms from now (NOT a per-query relative timeout) so
+        // reading succeeds, pre-batch passes, and the template query itself times out.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(15);
+        opts.query.deadline = Some(deadline);
+        opts.check = Some(Arc::new(move || {
+            if std::time::Instant::now() >= deadline {
+                Err(Error::Timeout)
+            } else {
+                Ok(())
+            }
+        }));
+        let err =
+            to_ntriples_file(std::io::Cursor::new(csv.into_bytes()), &opts, None).unwrap_err();
+        assert!(
+            matches!(err, Error::Timeout),
+            "expected Timeout from absolute deadline during template evaluation, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn post_eof_self_referencing_fk_finish_cancels_inside_pending_loop() {
         let meta_json = r#"{
             "@context": "http://www.w3.org/ns/csvw",
             "tables": [{
@@ -2677,31 +2724,67 @@ mod post_eof_control_tests {
         }"#;
         let meta =
             Arc::new(csvw::parse(meta_json, Some("file:///nodes.csv-metadata.json")).unwrap());
-        let mut csv = String::from("id,parent\n");
-        for i in 0..1500 {
+        let reg = Arc::new(KeyRegistry::default());
+        let desc = &meta.tables[0];
+        let mut warnings = Vec::new();
+        let cols = columns(
+            desc,
+            &[vec!["id".into()], vec!["parent".into()]],
+            2,
+            true,
+            false,
+            false,
+            &mut warnings,
+        )
+        .unwrap();
+        let table = Table {
+            lenient: false,
+            columns: cols,
+            url: None,
+            index: 0,
+            skip_columns: 0,
+        };
+        let mut kc = KeyCheck::new(reg.clone(), &meta, 0, desc, &table.columns).unwrap();
+        // Stage 2,500 self-referencing rows (pending entries: 2,500).
+        // Inside KeyCheck::finish:
+        //   call 0 = pre-loop check
+        //   call 1 = pending entry 1,024
+        //   call 2 = pending entry 2,048  <-- cancel here!
+        //   call 3 = post-loop check
+        // Without the pending-loop checkpoint, only 2 checks (pre-loop & post-loop) ever
+        // run, so cancelling on call 2 would never trigger and finish would return Ok.
+        for i in 0..2500u64 {
             let parent = if i == 0 { 0 } else { i - 1 };
-            csv.push_str(&format!("n{i},n{parent}\n"));
+            let cells = vec![Cell::One(format!("n{i}")), Cell::One(format!("n{parent}"))];
+            let r = RowCtx {
+                cells: &cells,
+                row: i + 1,
+                source_row: i + 1,
+                line: i + 2,
+            };
+            let mut violations = Vec::new();
+            kc.row(&table, &r, &mut violations).unwrap();
+            assert!(violations.is_empty());
         }
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = calls.clone();
-        let mut opts = Options::new(Mapping::Csvw(meta), "nodes.csv");
-        opts.keys = Some(Arc::new(KeyRegistry::default()));
-        // Allow the row loop (1500 rows -> 1 check at row 1024) and the pre-finish check,
-        // then cancel inside KeyCheck::finish's pending FK loop at entry 1024!
-        opts.check = Some(Arc::new(move || {
+        let check = move || -> Result<()> {
             let n = calls_ref.fetch_add(1, Ordering::SeqCst);
-            if n >= 3 {
+            if n == 2 {
                 Err(Error::Cancelled)
             } else {
                 Ok(())
             }
-        }));
-        let err =
-            to_ntriples_file(std::io::Cursor::new(csv.into_bytes()), &opts, None).unwrap_err();
+        };
+        let err = kc.finish(1, Some(&check)).unwrap_err();
         assert!(
             matches!(err, Error::Cancelled),
-            "expected Cancelled, got {err:?}"
+            "expected Cancelled inside pending FK loop, got {err:?}"
         );
-        assert!(calls.load(Ordering::SeqCst) >= 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(
+            reg.sets.lock().is_empty(),
+            "cancelled KeyCheck::finish must not publish key sets to KeyRegistry"
+        );
     }
 }

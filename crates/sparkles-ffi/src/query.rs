@@ -9,9 +9,30 @@ use parking_lot::Mutex;
 use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
 use sparkles::store::Snapshot;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub(crate) struct NanosGuard<'a> {
+    target: &'a AtomicU64,
+    started: Instant,
+}
+
+impl<'a> NanosGuard<'a> {
+    pub(crate) fn new(target: &'a AtomicU64) -> Self {
+        Self {
+            target,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for NanosGuard<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed().as_nanos().min(i64::MAX as u128) as u64;
+        self.target.fetch_add(elapsed, Ordering::Relaxed);
+    }
+}
 
 type ParsedExecutor =
     Arc<dyn Fn(Arc<Snapshot>, &QueryOptions) -> sparkles::Result<QueryResult> + Send + Sync>;
@@ -452,6 +473,8 @@ pub struct Execution {
     pub batch: Vec<u8>,
     pub done: bool,
     pub timing: Timing,
+    /// Native execution and batch-encoding time in nanoseconds, excluding FFI/JVM lifting.
+    pub native_nanos: u64,
 }
 
 enum Rows {
@@ -482,6 +505,7 @@ pub struct FfiQuery {
     cursor_allowed: bool,
     executor: Option<ParsedExecutor>,
     parsed_kind: Option<FfiQueryKind>,
+    native_nanos: AtomicU64,
 }
 
 impl FfiQuery {
@@ -513,6 +537,7 @@ impl FfiQuery {
             cursor_allowed: true,
             executor: None,
             parsed_kind: None,
+            native_nanos: AtomicU64::new(0),
         })
     }
 
@@ -540,6 +565,7 @@ impl FfiQuery {
             cursor_allowed,
             executor: Some(executor),
             parsed_kind: Some(parsed_kind),
+            native_nanos: AtomicU64::new(0),
         }
     }
 
@@ -582,6 +608,7 @@ impl FfiQuery {
                     batch: encode::empty_batch(0),
                     done: true,
                     timing,
+                    native_nanos: 0,
                 });
             }
             QueryKind::Select => Rows::Select(Box::new(r), TermTable::new(self.term_cache)),
@@ -617,6 +644,7 @@ impl FfiQuery {
             batch,
             done,
             timing,
+            native_nanos: 0,
         })
     }
 
@@ -703,6 +731,7 @@ impl FfiQuery {
         batch_bytes: u64,
         allow_materialization: bool,
     ) -> FfiResult<Arc<crate::FfiSelectCursor>> {
+        let _timer = NanosGuard::new(&self.native_nanos);
         if !self.cursor_allowed {
             return Err(FfiError::new(
                 ErrorKind::Invalid,
@@ -737,34 +766,39 @@ impl FfiQuery {
     /// Run the query and return the first `first_rows` rows. The result table is freed
     /// in the same call when no rows remain.
     pub fn execute(&self, first_rows: u32) -> FfiResult<Execution> {
-        if self.executed.swap(true, Ordering::SeqCst) {
-            return Err(FfiError::new(
-                ErrorKind::Invalid,
-                "the query has been executed already",
-            ));
-        }
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(sparkles::Error::Cancelled.into());
-        }
-        let r = if let Some(executor) = &self.executor {
-            if matches!(
-                self.parsed_kind,
-                Some(FfiQueryKind::Construct | FfiQueryKind::Describe)
-            ) && !self.opts.initial_bindings.is_empty()
-            {
-                let promoted = promote_graph_bindings(&self.opts);
-                sparkles::sparql::query(self.snap.clone(), &self.text, &promoted)?
-            } else {
-                let mut res = executor(self.snap.clone(), &self.opts)?;
-                if res.kind == QueryKind::Select {
-                    sparkles::sparql::select_star_order(&self.text, &mut res)?;
-                }
-                res
+        let mut exec = {
+            let _timer = NanosGuard::new(&self.native_nanos);
+            if self.executed.swap(true, Ordering::SeqCst) {
+                return Err(FfiError::new(
+                    ErrorKind::Invalid,
+                    "the query has been executed already",
+                ));
             }
-        } else {
-            sparkles::sparql::query(self.snap.clone(), &self.text, &self.opts)?
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(sparkles::Error::Cancelled.into());
+            }
+            let r = if let Some(executor) = &self.executor {
+                if matches!(
+                    self.parsed_kind,
+                    Some(FfiQueryKind::Construct | FfiQueryKind::Describe)
+                ) && !self.opts.initial_bindings.is_empty()
+                {
+                    let promoted = promote_graph_bindings(&self.opts);
+                    sparkles::sparql::query(self.snap.clone(), &self.text, &promoted)?
+                } else {
+                    let mut res = executor(self.snap.clone(), &self.opts)?;
+                    if res.kind == QueryKind::Select {
+                        sparkles::sparql::select_star_order(&self.text, &mut res)?;
+                    }
+                    res
+                }
+            } else {
+                sparkles::sparql::query(self.snap.clone(), &self.text, &self.opts)?
+            };
+            self.finish(r, first_rows)?
         };
-        self.finish(r, first_rows)
+        exec.native_nanos = self.native_nanos.swap(0, Ordering::Relaxed);
+        Ok(exec)
     }
 
     /// Run the query as `execute` does, or in [`ExecutionMode::Auto`] when `auto` is set
@@ -790,66 +824,78 @@ impl FfiQuery {
         if mode == ExecutionMode::Eager {
             return self.execute(first_rows);
         }
-        if self.executed.swap(true, Ordering::SeqCst) {
-            return Err(FfiError::new(
-                ErrorKind::Invalid,
-                "the query has been executed already",
-            ));
-        }
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(sparkles::Error::Cancelled.into());
-        }
-        let options = sparkles::sparql::CursorOptions {
-            batch_rows: CURSOR_ROWS,
-            batch_bytes: MAX_BATCH_BYTES,
-            fallback: sparkles::sparql::FallbackPolicy::AllowMaterialization,
-        };
-        let execution = sparkles::sparql::query_execution(
-            self.snap.clone(),
-            &self.text,
-            &self.opts,
-            &options,
-            mode,
-        )?;
-        match execution {
-            sparkles::sparql::QueryExecution::Select(cursor) => {
-                let cursor =
-                    crate::FfiSelectCursor::new(*cursor, self.labels.clone(), self.cancel.clone());
-                let variables = cursor.variables();
-                // the batches share one dictionary, as an eager result's do
-                let mut table = TermTable::new(self.term_cache);
-                let first = cursor.fill(first_rows, Some(&mut table))?;
-                if !first.done {
-                    *self.state.lock() = Some(State {
-                        rows: Rows::Cursor(Box::new(cursor), table),
-                        pos: 0,
-                    });
+        let mut exec = {
+            let _timer = NanosGuard::new(&self.native_nanos);
+            if self.executed.swap(true, Ordering::SeqCst) {
+                return Err(FfiError::new(
+                    ErrorKind::Invalid,
+                    "the query has been executed already",
+                ));
+            }
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(sparkles::Error::Cancelled.into());
+            }
+            let options = sparkles::sparql::CursorOptions {
+                batch_rows: CURSOR_ROWS,
+                batch_bytes: MAX_BATCH_BYTES,
+                fallback: sparkles::sparql::FallbackPolicy::AllowMaterialization,
+            };
+            let execution = sparkles::sparql::query_execution(
+                self.snap.clone(),
+                &self.text,
+                &self.opts,
+                &options,
+                mode,
+            )?;
+            match execution {
+                sparkles::sparql::QueryExecution::Select(cursor) => {
+                    let cursor = crate::FfiSelectCursor::new(
+                        *cursor,
+                        self.labels.clone(),
+                        self.cancel.clone(),
+                    );
+                    let variables = cursor.variables();
+                    // the batches share one dictionary, as an eager result's do
+                    let mut table = TermTable::new(self.term_cache);
+                    let first = cursor.fill(first_rows, Some(&mut table))?;
+                    if !first.done {
+                        *self.state.lock() = Some(State {
+                            rows: Rows::Cursor(Box::new(cursor), table),
+                            pos: 0,
+                        });
+                    }
+                    Execution {
+                        kind: FfiQueryKind::Select,
+                        variables,
+                        boolean: false,
+                        batch: first.batch,
+                        done: first.done,
+                        timing: Timing::default(),
+                        native_nanos: 0,
+                    }
                 }
-                Ok(Execution {
-                    kind: FfiQueryKind::Select,
-                    variables,
-                    boolean: false,
-                    batch: first.batch,
-                    done: first.done,
-                    timing: Timing::default(),
-                })
+                sparkles::sparql::QueryExecution::Eager(result) => {
+                    self.finish(result.into_result(), first_rows)?
+                }
+                sparkles::sparql::QueryExecution::Ask(result) => {
+                    self.finish(result.into_result(), first_rows)?
+                }
+                sparkles::sparql::QueryExecution::Graph(_) => {
+                    return Err(FfiError::new(
+                        ErrorKind::Invalid,
+                        "automatic execution returned a graph cursor",
+                    ));
+                }
             }
-            sparkles::sparql::QueryExecution::Eager(result) => {
-                self.finish(result.into_result(), first_rows)
-            }
-            sparkles::sparql::QueryExecution::Ask(result) => {
-                self.finish(result.into_result(), first_rows)
-            }
-            sparkles::sparql::QueryExecution::Graph(_) => Err(FfiError::new(
-                ErrorKind::Invalid,
-                "automatic execution returned a graph cursor",
-            )),
-        }
+        };
+        exec.native_nanos = self.native_nanos.swap(0, Ordering::Relaxed);
+        Ok(exec)
     }
 
     /// The next batch of up to `max_rows` rows (fewer when the batch reaches 1 MiB). Only
     /// a query that `execute_with` streams can fail here, and its rows then end.
     pub fn next_batch(&self, max_rows: u32) -> FfiResult<Batch> {
+        let _timer = NanosGuard::new(&self.native_nanos);
         let mut guard = self.state.lock();
         let Some(st) = guard.as_mut() else {
             return Ok(Batch {
@@ -876,6 +922,11 @@ impl FfiQuery {
             *guard = None;
         }
         Ok(Batch { batch, done })
+    }
+
+    /// Return and reset the native execution time accumulated by this query, in nanoseconds.
+    pub fn take_native_nanos(&self) -> u64 {
+        self.native_nanos.swap(0, Ordering::Relaxed)
     }
 
     /// Ask a running `execute` to stop; it fails with `Cancelled`.

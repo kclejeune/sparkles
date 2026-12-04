@@ -960,9 +960,7 @@ pub fn load_table(
             }));
             opts.query.cancel = Some(ctl.cancel.flag());
             opts.query.cancellation = read_extra.clone();
-            opts.query.timeout = ctl
-                .deadline
-                .map(|d| d.saturating_duration_since(std::time::Instant::now()));
+            opts.query.deadline = ctl.deadline;
             let reader: Box<dyn Read + Send> = match table_input {
                 TableInput::Reader(inner) => Box::new(ControlledReader {
                     inner,
