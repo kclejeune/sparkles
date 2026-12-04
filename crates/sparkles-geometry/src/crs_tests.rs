@@ -683,8 +683,7 @@ fn projected_us_survey_feet_measures_and_distance_scale_to_si() {
         crate::WKT_LITERAL,
     )
     .unwrap();
-    let dist =
-        crate::ops::distance::distance_m(&p1, &p2, crate::DistanceModel::Geodesic).unwrap();
+    let dist = crate::ops::distance::distance_m(&p1, &p2, crate::DistanceModel::Geodesic).unwrap();
     assert!((dist - ft).abs() < 1e-9, "distance {dist} vs {ft}");
 }
 

@@ -779,13 +779,12 @@ fn operation_controls_reach_engine_and_sparql_context() {
             let primary = Arc::new(AtomicBool::new(false));
             let opts = ValidateOptions {
                 cancel: Some(primary.clone()),
-                cancellation: Some(sparkles_core::task::Cancellation::from_flags([
-                    flag.clone()
-                ])),
+                cancellation: Some(sparkles_core::task::Cancellation::from_flags(
+                    [flag.clone()],
+                )),
                 ..Default::default()
             };
-            let (mut data, ids) =
-                DataGraph::new(snap.clone(), None, &[], &[], &shapes).unwrap();
+            let (mut data, ids) = DataGraph::new(snap.clone(), None, &[], &[], &shapes).unwrap();
             let focus = data.resolve(
                 &Term::NamedNode(NamedNode::new_unchecked("urn:focus")),
                 false,

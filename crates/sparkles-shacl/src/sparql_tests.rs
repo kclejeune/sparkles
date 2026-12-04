@@ -253,8 +253,7 @@ fn authoring_consult_engine_context_always_disables_service() {
         crate::validate::Engine::new(&shapes, &data, ids, &crate::ValidateOptions::default())
             .unwrap();
     let query =
-        sparkles_core::sparql::parse_query("SELECT ?x WHERE { BIND(1 AS ?x) }", None, &[])
-            .unwrap();
+        sparkles_core::sparql::parse_query("SELECT ?x WHERE { BIND(1 AS ?x) }", None, &[]).unwrap();
     let (_, ctx) = engine.run_query(&query, &[]).unwrap();
     assert!(!ctx.allow_service);
     assert!(ctx.forbid_service);
@@ -601,8 +600,7 @@ fn batched_sparql_select_and_ask_compile_once_and_match_per_focus() {
     // Verify every focus node by running validate_node across all 120 items.
     let mut per_focus_results = Vec::new();
     for i in 0..120 {
-        let node =
-            oxrdf::Term::NamedNode(NamedNode::new_unchecked(format!("http://ex.org/n{i}")));
+        let node = oxrdf::Term::NamedNode(NamedNode::new_unchecked(format!("http://ex.org/n{i}")));
         let r = crate::validate_node(
             &snap,
             &shapes,

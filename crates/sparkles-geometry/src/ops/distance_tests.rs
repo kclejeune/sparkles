@@ -156,9 +156,7 @@ fn geometries() {
         "POINT(-179 5)",
         DistanceModel::Haversine,
     );
-    assert!(
-        (h - haversine(Coord { x: 179.0, y: 5.0 }, Coord { x: -179.0, y: 5.0 })).abs() < 1e-6
-    );
+    assert!((h - haversine(Coord { x: 179.0, y: 5.0 }, Coord { x: -179.0, y: 5.0 })).abs() < 1e-6);
 }
 
 #[test]

@@ -29,8 +29,7 @@ fn admitted_containers_charge_exact_singleton_capacity_before_insert_and_release
 
     // Singleton AdmittedVec allocates exact capacity 1 and charges its exact bytes.
     {
-        let mut vec: AdmittedVec<ProposedStructured<'_>> =
-            AdmittedVec::new(&prep, &admit).unwrap();
+        let mut vec: AdmittedVec<ProposedStructured<'_>> = AdmittedVec::new(&prep, &admit).unwrap();
         vec.push(
             &prep,
             ProposedStructured {
@@ -63,8 +62,7 @@ fn admitted_containers_charge_exact_singleton_capacity_before_insert_and_release
     // refuse when the new 2-slot buffer fits inside the allowance by itself (3*slot - 1)
     // but old + new exceeds it, and succeed with 1 extra byte (3*slot).
     {
-        let tight_peak =
-            Preparation::new(Control::none(), context_bytes + slot * 3 - 1).unwrap();
+        let tight_peak = Preparation::new(Control::none(), context_bytes + slot * 3 - 1).unwrap();
         let mut vec: AdmittedVec<ProposedStructured<'_>> =
             AdmittedVec::new(&tight_peak, &admit).unwrap();
         vec.push(
@@ -213,8 +211,7 @@ fn singleton_structured_groups_and_long_input_errors_respect_preparation_budget(
         + btree_total_charge::<&NamedNode, SelectionRequirements>(N)
         + btree_total_charge::<&NamedNode, usize>(N)
         + (N as u64) * (std::mem::size_of::<StructuredGroup<'_>>() as u64);
-    let inner_singleton_bytes =
-        (N as u64) * (std::mem::size_of::<ProposedStructured<'_>>() as u64);
+    let inner_singleton_bytes = (N as u64) * (std::mem::size_of::<ProposedStructured<'_>>() as u64);
     let exact_classified_bytes = index_and_outer_bytes + inner_singleton_bytes;
 
     let reads = AtomicUsize::new(0);
@@ -416,8 +413,7 @@ fn proposal_single_read_for_incompatible_kind_fallback_and_mixed_passages() {
     let ds = Dataset::open(dir.path()).unwrap();
     let (settings, nonce) = configure_test_evidence(&ds);
     let sg = oxrdf::GraphName::NamedNode(iri("urn:ev:sources"));
-    let q =
-        |s: &NamedNode, p: &str, o: Term| oxrdf::Quad::new(s.clone(), iri(p), o, sg.clone());
+    let q = |s: &NamedNode, p: &str, o: Term| oxrdf::Quad::new(s.clone(), iri(p), o, sg.clone());
     let lit = |v: &str| Term::Literal(Literal::new_simple_literal(v));
     let int_lit =
         |n: u64| Term::Literal(Literal::new_typed_literal(n.to_string(), iri(XSD_INTEGER)));
@@ -755,8 +751,7 @@ fn proposal_single_read_for_incompatible_kind_fallback_and_mixed_passages() {
         ..Default::default()
     };
     reset_literal_read_counts();
-    let err =
-        run_verify(&ds, &settings, &valid_then_bad_then_incompat, MEMORY_BYTES).unwrap_err();
+    let err = run_verify(&ds, &settings, &valid_then_bad_then_incompat, MEMORY_BYTES).unwrap_err();
     assert_eq!(err.code(), "evidence-unavailable");
     assert!(err.to_string().contains(rend_bad_shape.as_str()));
     assert_eq!(literal_read_counts(), (2, 0));
@@ -856,8 +851,7 @@ fn proposal_phase2_budget_and_mixed_batch_wrong_shape_fallback_parity() {
     let ds = Dataset::open(dir.path()).unwrap();
     let (settings, nonce) = configure_test_evidence(&ds);
     let sg = oxrdf::GraphName::NamedNode(iri("urn:ev:sources"));
-    let q =
-        |s: &NamedNode, p: &str, o: Term| oxrdf::Quad::new(s.clone(), iri(p), o, sg.clone());
+    let q = |s: &NamedNode, p: &str, o: Term| oxrdf::Quad::new(s.clone(), iri(p), o, sg.clone());
     let lit = |v: &str| Term::Literal(Literal::new_simple_literal(v));
     let int_lit =
         |n: u64| Term::Literal(Literal::new_typed_literal(n.to_string(), iri(XSD_INTEGER)));
@@ -1085,8 +1079,7 @@ fn proposal_phase2_budget_and_mixed_batch_wrong_shape_fallback_parity() {
     // 1. Under `decode_budget`, Phase 2 decode refusal on A must still check B's
     //    deferred literal shape and match absent B byte for byte.
     let absent_err = run_verify(&ds, &settings, &absent_pair, decode_budget).unwrap_err();
-    let bad_shape_err =
-        run_verify(&ds, &settings, &wrong_shape_pair, decode_budget).unwrap_err();
+    let bad_shape_err = run_verify(&ds, &settings, &wrong_shape_pair, decode_budget).unwrap_err();
     assert_eq!(absent_err.code(), "evidence-unavailable");
     assert_eq!(
         scrub(&bad_shape_err, &rev_bad),
