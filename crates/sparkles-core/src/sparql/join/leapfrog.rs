@@ -391,10 +391,9 @@ impl KeyCursor {
 
     #[inline]
     fn segment_bytes(idx: &crate::index::PermIndex, b: usize, seg: usize, mask: ColMask) -> u64 {
-        let rows = (idx.blocks[b].rows as usize)
-            .saturating_sub(seg.saturating_mul(crate::index::SEG_ROWS))
-            .min(crate::index::SEG_ROWS) as u64;
-        rows.saturating_mul(mask.count_ones() as u64)
+        let (r0, r1) = idx.segment_rows(b, seg);
+        (r1.saturating_sub(r0) as u64)
+            .saturating_mul(mask.count_ones() as u64)
             .saturating_mul(8)
     }
 
@@ -1819,10 +1818,20 @@ pub(crate) enum AtomSlot {
     Var(VarId),
 }
 
-/// Extract `(slots: [S, P, O, G], effective_graph)` from any `ScanSpec`.
+/// Owned heap bytes allocated when cloning `gf` (nonzero only for `GraphFilter::Set`).
+#[inline]
+pub(crate) fn graph_filter_clone_bytes(gf: &GraphFilter) -> usize {
+    match gf {
+        GraphFilter::Set(ids) => ids.len().saturating_mul(std::mem::size_of::<u64>()),
+        _ => 0,
+    }
+}
+
+/// Extract `(slots: [S, P, O, G], effective_graph)` from any `ScanSpec` without cloning
+/// owned graph-ID sets during slot inspection.
 pub(crate) fn extract_atom_slots(
     spec: &crate::sparql::plan::ScanSpec,
-) -> ([Option<AtomSlot>; 4], GraphFilter) {
+) -> ([Option<AtomSlot>; 4], std::borrow::Cow<'_, GraphFilter>) {
     use crate::index::G;
     let order = spec.perm.order();
     let mut slots: [Option<AtomSlot>; 4] = [None; 4];
@@ -1838,9 +1847,9 @@ pub(crate) fn extract_atom_slots(
         }
     }
     let graph = if let Some(AtomSlot::Const(gid)) = slots[G] {
-        GraphFilter::One(gid)
+        std::borrow::Cow::Owned(GraphFilter::One(gid))
     } else {
-        spec.graph.clone()
+        std::borrow::Cow::Borrowed(&spec.graph)
     };
     (slots, graph)
 }
@@ -3081,12 +3090,13 @@ mod tests {
         );
     }
 
-    /// Regression for P1 #2: DPccp admits pair buckets and plan-state growth against
-    /// planner reservations and releases all credit cleanly on refusal.
+    /// Regression for P1 #2 & P3: DPccp admits CSG lists, complement-pair buckets, and
+    /// joined plan-state growth against planner reservations, targeting each phase
+    /// explicitly and returning all credit to baseline on refusal.
     #[test]
     fn dpccp_budget_refusals_at_pair_and_state_growth() {
         use crate::access::{GraphAccess, Preparation};
-        use crate::sparql::joinorder::{DPCCP_PAIRS_PHASE, DPCCP_STATE_PHASE};
+        use crate::sparql::joinorder::{DPCCP_CSG_PHASE, DPCCP_PAIRS_PHASE, DPCCP_STATE_PHASE};
         use crate::task::Control;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -3113,7 +3123,11 @@ mod tests {
         }
         query.push_str("BIND(?x0 AS ?first) } }");
 
-        for phase in [DPCCP_PAIRS_PHASE, DPCCP_STATE_PHASE] {
+        // Exercise refusal on CSG growth (`DPCCP_CSG_PHASE`), complement-pair bucket growth
+        // (`DPCCP_PAIRS_PHASE`), and bottom-up joined-state growth (`DPCCP_STATE_PHASE`),
+        // exhausting remaining room on the 3rd event (strictly inside bucket/state growth,
+        // past initial header allocation).
+        for phase in [DPCCP_CSG_PHASE, DPCCP_PAIRS_PHASE, DPCCP_STATE_PHASE] {
             let cancelled = Arc::new(AtomicBool::new(false));
             let hits = Arc::new(AtomicUsize::new(0));
             let account = Arc::new(parking_lot::Mutex::new(
@@ -3123,8 +3137,7 @@ mod tests {
             control.progress = crate::task::Progress::new({
                 let (hits, account) = (hits.clone(), account.clone());
                 move |_, name| {
-                    // Exhaust the remaining preparation room on the 2nd growth event of `phase`.
-                    if name == phase && hits.fetch_add(1, Ordering::Relaxed) == 1 {
+                    if name == phase && hits.fetch_add(1, Ordering::Relaxed) == 2 {
                         let mut guard = account.lock();
                         if let Some((prep, filler)) = guard.as_mut() {
                             *filler = Some(prep.reserve(prep.room()).unwrap());
@@ -3148,8 +3161,8 @@ mod tests {
             );
             drop(account.lock().take());
             assert!(
-                hits.load(Ordering::Relaxed) >= 2,
-                "{phase}: expected multiple growth admissions, got {}",
+                hits.load(Ordering::Relaxed) >= 3,
+                "{phase}: expected growth admissions past initial header, got {}",
                 hits.load(Ordering::Relaxed)
             );
             assert!(
@@ -3171,10 +3184,10 @@ mod tests {
         }
     }
 
-    /// Regression for P1 #3: MultiwayJoin admits reader state and pinned decoded blocks
-    /// against the runtime query memory budget, failing specifically at operator/decode
-    /// admission (after planning succeeds) and returning all credit on streaming completion
-    /// or early release.
+    /// Regression for P1 #3 & P3: MultiwayJoin admits reader state and pinned decoded blocks
+    /// against the runtime query memory budget, cursor open succeeds before pull-time decode
+    /// refusal, direct reader refusal sits strictly above output-only cost, and streaming
+    /// early release returns reader + decode credit while the cursor still exists.
     #[test]
     fn multiway_join_budget_refuses_at_reader_and_decode_admission() {
         let dir = tempfile::tempdir().unwrap();
@@ -3196,8 +3209,8 @@ mod tests {
         let query = "PREFIX ex: <http://ex/> SELECT ?a ?b ?c WHERE { \
             ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a } LIMIT 2";
 
-        // Confirm planning succeeds cleanly with a moderate budget (e.g. 96 KiB) while
-        // pinning 3 decoded base blocks (~3 * 96 KiB+) exceeds that budget inside execution.
+        // Confirm planning succeeds cleanly with a moderate budget (96 KiB) while pinning
+        // decoded base blocks exceeds that budget inside execution.
         let opts_decode_tight = crate::sparql::QueryOptions {
             max_memory_bytes: Some(96 * 1024),
             no_cache: true,
@@ -3227,36 +3240,34 @@ mod tests {
             eager_err.err()
         );
 
-        // Strict streaming cursor: open (planning + small reader state) succeeds at 96 KiB,
-        // then pulling the first batch must refuse when MultiwayJoin admits decoded blocks.
+        // Strict streaming cursor: assert cursor OPEN succeeds at 96 KiB (planning + small
+        // reader state), and PULL specifically refuses when MultiwayJoin admits decoded blocks.
         let copts = crate::sparql::CursorOptions {
             batch_rows: 2,
             fallback: crate::sparql::FallbackPolicy::RejectMaterialization,
             ..Default::default()
         };
-        let cursor_outcome =
-            crate::sparql::query_cursor(snap.clone(), query, &opts_decode_tight, &copts).and_then(
-                |exec| match exec {
-                    crate::sparql::QueryExecution::Select(mut cur) => {
-                        while cur.next_batch()?.is_some() {}
-                        Ok(())
-                    }
-                    _ => panic!("expected Select cursor"),
-                },
-            );
+        let exec = crate::sparql::query_cursor(snap.clone(), query, &opts_decode_tight, &copts)
+            .unwrap_or_else(|e| panic!("cursor open must succeed before decode pull, got {e}"));
+        let crate::sparql::QueryExecution::Select(mut cur_tight) = exec else {
+            panic!("expected Select cursor");
+        };
+        let pull_err = cur_tight.next_batch();
         assert!(
             matches!(
-                cursor_outcome,
+                pull_err,
                 Err(crate::error::Error::BudgetExceeded(crate::error::Budget {
                     kind: crate::error::BudgetKind::Memory,
                     ..
                 }))
             ),
-            "expected streaming MultiwayJoin Memory BudgetExceeded, got {cursor_outcome:?}"
+            "expected streaming pull-time decode Memory BudgetExceeded, got {:?}",
+            pull_err.err()
         );
+        drop(cur_tight);
 
-        // Also test direct reader-state admission refusal with an exact credit smaller than
-        // `estimated_state_bytes` (even before any block decode).
+        // Direct reader-state admission refusal sized strictly ABOVE the output-only cost
+        // (`Materialized::empty_fast`) so output creation succeeds and reader admission refuses.
         let p1 = snap
             .lookup_term(&Term::NamedNode(iri("http://ex/p1")))
             .unwrap()
@@ -3281,8 +3292,22 @@ mod tests {
         };
         let base_est = LeapfrogJoin::estimated_state_bytes(&snap, &spec, false);
         assert!(base_est > 0);
+        let probe_ctx = Ctx::new(snap.clone());
+        let output_only =
+            crate::sparql::table::Materialized::empty_fast(&probe_ctx, &vars, &vars).unwrap();
+        let output_bytes = probe_ctx.live_bytes();
+        drop(output_only);
+        assert_eq!(probe_ctx.live_bytes(), 0);
+
         let mut tight_ctx = Ctx::new(snap.clone());
-        tight_ctx.mem_limit = base_est.saturating_sub(1);
+        tight_ctx.mem_limit = output_bytes.saturating_add(base_est.saturating_sub(1));
+        {
+            let check_out =
+                crate::sparql::table::Materialized::empty_fast(&tight_ctx, &vars, &vars)
+                    .expect("budget must allow output-only allocation");
+            drop(check_out);
+        }
+        assert_eq!(tight_ctx.live_bytes(), 0);
         let res =
             crate::sparql::exec::multiway_join_limited(&tight_ctx, &spec, &vars, &vars, Some(10));
         assert!(
@@ -3293,7 +3318,7 @@ mod tests {
                     ..
                 }))
             ),
-            "reader admission must refuse when budget < estimated_state_bytes"
+            "reader admission must refuse when budget fits output but is < output + reader"
         );
         assert_eq!(
             tight_ctx.live_bytes(),
@@ -3301,17 +3326,422 @@ mod tests {
             "failed reader admission must leak 0 bytes"
         );
 
-        // Verify generous streaming run + early LIMIT release returns all live bytes to 0.
+        // Verify live credit on a budgeted streaming cursor BEFORE and AFTER early LIMIT
+        // release WHILE the `QueryCursor` still exists.
         let opts_ok = crate::sparql::QueryOptions {
             max_memory_bytes: Some(8 << 20),
             no_cache: true,
             ..Default::default()
         };
-        let (rows, _) = run_streaming_strict(&snap, query, crate::sparql::Optimizations::ALL, 2);
-        assert_eq!(rows.len(), 2);
+        let copts_one = crate::sparql::CursorOptions {
+            batch_rows: 1,
+            fallback: crate::sparql::FallbackPolicy::RejectMaterialization,
+            ..Default::default()
+        };
+        let exec_ok = crate::sparql::query_cursor(snap.clone(), query, &opts_ok, &copts_one)
+            .unwrap_or_else(|e| panic!("budgeted cursor open failed: {e}"));
+        let crate::sparql::QueryExecution::Select(mut cur_ok) = exec_ok else {
+            panic!("expected Select cursor");
+        };
+        let b1 = cur_ok
+            .next_batch()
+            .unwrap()
+            .expect("first batch of LIMIT 2");
+        assert_eq!(b1.len(), 1);
+        drop(b1);
+        let live_mid = cur_ok.memory_meter().live_bytes();
+        let b2 = cur_ok
+            .next_batch()
+            .unwrap()
+            .expect("second batch of LIMIT 2");
+        assert_eq!(b2.len(), 1);
+        drop(b2);
+        assert!(cur_ok.next_batch().unwrap().is_none());
+        let live_after = cur_ok.memory_meter().live_bytes();
+        assert!(
+            live_mid > live_after && live_mid - live_after >= base_est,
+            "streaming early release must drop reader + decoded block credit while cursor stays alive (mid={live_mid}, after={live_after}, base_est={base_est})"
+        );
+        drop(cur_ok);
+
         let res_ok = crate::sparql::query(snap, query, &opts_ok).unwrap();
         assert_eq!(res_ok.test_application_rows().len(), 2);
         crate::sparql::joinorder::FORCE_MULTIWAY_JOIN.with(|f| f.set(false));
+    }
+
+    /// Regression for r2 P1 #1: cyclic planning borrows `ScanSpec.graph` during inspection
+    /// and admits large owned `FROM` `GraphFilter::Set` clones BEFORE building candidates.
+    #[test]
+    fn collapse_pass_admits_large_owned_from_graph_set_before_cloning() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut quads = Vec::with_capacity(1600);
+        // Put one triangle in g0000 and populate 1,500 named graphs so `FROM` clauses build
+        // a real owned `GraphFilter::Set` of 1,500 IDs (~12 KiB per scan).
+        let g0 = "http://ex/g0000";
+        quads.push(q("http://ex/a", "http://ex/p1", "http://ex/b", Some(g0)));
+        quads.push(q("http://ex/b", "http://ex/p2", "http://ex/c", Some(g0)));
+        quads.push(q("http://ex/c", "http://ex/p3", "http://ex/a", Some(g0)));
+        for i in 1..1500 {
+            quads.push(q(
+                "http://ex/d",
+                "http://ex/pd",
+                "http://ex/e",
+                Some(&format!("http://ex/g{i:04}")),
+            ));
+        }
+        insert_strs(&store, &quads);
+        let snap = store.snapshot();
+
+        let mut query = String::from("PREFIX ex: <http://ex/> SELECT ?a ?b ?c ");
+        for i in 0..1500 {
+            query.push_str(&format!("FROM <http://ex/g{i:04}> "));
+        }
+        query.push_str("WHERE { ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a }");
+
+        // Binary plan (multiway_join disabled) succeeds cleanly under a budget that covers
+        // the base ScanSpecs + binary DP, but has no spare room for cloning 3 * 12 KiB graph
+        // sets + candidate MultiwayJoin spec inside `collapse_cyclic_multiway`.
+        let no_mw = crate::sparql::Optimizations::ALL
+            .disable("multiway_join")
+            .unwrap();
+
+        // Find the smallest 4 KiB-aligned budget where planning without multiway_join
+        // succeeds, proving the refusal below happens inside `collapse_cyclic_multiway`
+        // (and not during query parsing or initial scan planning).
+        let mut bin_limit = 4 * 1024u64;
+        loop {
+            let opts = crate::sparql::QueryOptions {
+                optimizations: Some(no_mw),
+                max_memory_bytes: Some(bin_limit),
+                no_cache: true,
+                ..Default::default()
+            };
+            if crate::sparql::explain(snap.clone(), &query, &opts).is_ok() {
+                break;
+            }
+            bin_limit += 4 * 1024;
+            assert!(bin_limit <= 8 << 20, "binary explain never succeeded");
+        }
+
+        // With `max_memory_bytes = bin_limit`, enabling multiway_join must refuse cleanly
+        // inside cyclic collapse admission before cloning the 3 * 12 KiB owned graph sets.
+        crate::sparql::joinorder::FORCE_MULTIWAY_JOIN.with(|f| f.set(true));
+        let tight_mw_opts = crate::sparql::QueryOptions {
+            optimizations: Some(crate::sparql::Optimizations::ALL),
+            max_memory_bytes: Some(bin_limit),
+            no_cache: true,
+            ..Default::default()
+        };
+        let mw_refused = crate::sparql::explain(snap.clone(), &query, &tight_mw_opts);
+        assert!(
+            matches!(
+                mw_refused,
+                Err(crate::error::Error::BudgetExceeded(crate::error::Budget {
+                    kind: crate::error::BudgetKind::Memory,
+                    ..
+                }))
+            ),
+            "expected Memory BudgetExceeded when cloning large FROM graph sets in cyclic collapse (bin_limit={bin_limit}), got {:?}",
+            mw_refused.err()
+        );
+
+        // With generous budget, the same large-FROM cyclic query plans MultiwayJoin and
+        // produces the exact triangle match.
+        let generous_opts = crate::sparql::QueryOptions {
+            optimizations: Some(crate::sparql::Optimizations::ALL),
+            max_memory_bytes: Some(bin_limit + (2 << 20)),
+            no_cache: true,
+            ..Default::default()
+        };
+        let res = crate::sparql::query(snap, &query, &generous_opts).unwrap();
+        crate::sparql::joinorder::FORCE_MULTIWAY_JOIN.with(|f| f.set(false));
+        assert!(has_op(res.plan(), "MultiwayJoin"));
+        assert_eq!(res.test_application_rows().len(), 1);
+    }
+
+    /// Rewrite one compacted permutation on disk with a custom supported `seg_rows` width
+    /// (512..=4096) so tests exercise `idx.segment_rows(b, s)` on non-default widths.
+    fn rewrite_perm_seg_rows(root: &std::path::Path, perm: Perm, seg_rows: usize) {
+        use std::io::Write;
+        fn find_perm_dir(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+            for entry in std::fs::read_dir(dir).ok()? {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(found) = find_perm_dir(&path, name) {
+                        return Some(found);
+                    }
+                } else if entry.file_name().to_str() == Some(name) {
+                    return Some(dir.to_path_buf());
+                }
+            }
+            None
+        }
+        let seg_name = format!("{}.seg", perm.name());
+        let gen_dir = find_perm_dir(root, &seg_name)
+            .unwrap_or_else(|| panic!("could not locate {seg_name} under {root:?}"));
+        let idx = crate::index::PermIndex::open(&gen_dir, perm).unwrap();
+        let cache = crate::index::BlockCache::new(64 << 20);
+
+        let mut dat = Vec::new();
+        let mut meta = Vec::new();
+        let mut seg = Vec::new();
+        seg.extend_from_slice(b"SPKSEG01");
+        seg.extend_from_slice(&(seg_rows as u32).to_le_bytes());
+        seg.extend_from_slice(&[0u8; 4]);
+
+        let mut scratch = Vec::new();
+        let mut row_start = 0u64;
+        for b in 0..idx.blocks.len() {
+            let blk = cache.get_cols(&idx, b, ALL_COLS).unwrap();
+            let n = blk.len();
+            let first = blk.key(0);
+            let last = blk.key(n - 1);
+            let offset = dat.len() as u64;
+            let mut col_len = [0u32; 4];
+            let mut lens: [Vec<u32>; 4] = Default::default();
+            for c in 0..4 {
+                let mut enc = Vec::new();
+                crate::index::encode_segmented(
+                    &blk.cols[c],
+                    seg_rows,
+                    &mut scratch,
+                    &mut enc,
+                    &mut lens[c],
+                );
+                dat.write_all(&enc).unwrap();
+                col_len[c] = enc.len() as u32;
+            }
+            for (s, _) in (0..n.div_ceil(seg_rows)).enumerate() {
+                let mut entry = [0u8; 48];
+                for c in 0..4 {
+                    entry[c * 8..c * 8 + 8]
+                        .copy_from_slice(&blk.cols[c][s * seg_rows].to_le_bytes());
+                    entry[32 + c * 4..36 + c * 4].copy_from_slice(&lens[c][s].to_le_bytes());
+                }
+                seg.write_all(&entry).unwrap();
+            }
+            // Write BlockMeta (100 bytes: first[4], last[4], offset, col_len[4], rows, row_start).
+            for v in first.iter().chain(last.iter()) {
+                meta.extend_from_slice(&v.to_le_bytes());
+            }
+            meta.extend_from_slice(&offset.to_le_bytes());
+            for l in col_len {
+                meta.extend_from_slice(&l.to_le_bytes());
+            }
+            meta.extend_from_slice(&(n as u32).to_le_bytes());
+            meta.extend_from_slice(&row_start.to_le_bytes());
+            row_start += n as u64;
+        }
+        drop(idx);
+        std::fs::write(gen_dir.join(format!("{}.dat", perm.name())), &dat).unwrap();
+        std::fs::write(gen_dir.join(format!("{}.meta", perm.name())), &meta).unwrap();
+        std::fs::write(gen_dir.join(format!("{}.seg", perm.name())), &seg).unwrap();
+    }
+
+    /// Regression for r2 P1 #2: segment decode admission uses `idx.segment_rows(b, s)`
+    /// (not the writer's constant `SEG_ROWS = 2048`), refusing strictly BEFORE decoding on
+    /// both wider (4096-row) and narrower (1024-row) on-disk segment widths.
+    #[test]
+    fn segment_admission_uses_on_disk_segment_width_before_decode() {
+        // Build a 12,000-row single-block compacted store under predicate `http://ex/p`.
+        let make_store = |seg_rows: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+                let mut quads = Vec::with_capacity(12_000);
+                for i in 0..12_000 {
+                    quads.push(q(
+                        &format!("http://ex/s{i:05}"),
+                        "http://ex/p",
+                        &format!("http://ex/o{i:05}"),
+                        None,
+                    ));
+                }
+                insert_strs(&store, &quads);
+                store.compact().unwrap();
+            }
+            rewrite_perm_seg_rows(dir.path(), Perm::Spo, seg_rows);
+            let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            (dir, store)
+        };
+
+        // Case 1: seg_rows = 4096 -> full 4-col segment is 131,072 bytes (old bug admitted 65,536).
+        // A budget allowing `base + 96 KiB` must refuse BEFORE decoding (0 cache misses, 0 decoded bytes).
+        {
+            let (_dir, store) = make_store(4096);
+            let snap = store.snapshot();
+            let idx = snap.perm(Perm::Spo);
+            assert_eq!(idx.segs.as_ref().unwrap().seg_rows, 4096);
+            assert_eq!(idx.segment_rows(0, 0), (0, 4096));
+            let p_id = snap
+                .lookup_term(&Term::NamedNode(iri("http://ex/p")))
+                .unwrap()
+                .0;
+            let s_mid = snap
+                .lookup_term(&Term::NamedNode(iri("http://ex/s05000")))
+                .unwrap()
+                .0;
+            let atom = build_atom(
+                [
+                    Some(AtomSlot::Const(s_mid)),
+                    Some(AtomSlot::Const(p_id)),
+                    Some(AtomSlot::Var(0)),
+                    None,
+                ],
+                GraphFilter::Default,
+                &[0],
+                None,
+            )
+            .unwrap();
+            assert_eq!(atom.perm, Perm::Spo);
+            let spec = MultiwayJoinSpec {
+                vars: vec![0],
+                atoms: vec![atom],
+            };
+            let base = LeapfrogJoin::estimated_state_bytes(&snap, &spec, false);
+            let ctx = Ctx::new(snap.clone());
+            let mut join = LeapfrogJoin::new(&snap, &spec, base);
+            let mut t = Table::new(vec![0]);
+            let misses_before = snap.cache.misses();
+            let decoded_before = ctx.io_stats().decoded_bytes;
+
+            let limit = base + 96 * 1024;
+            let res = join.fill_batch(&ctx, &mut t, 10, &mut |bytes| {
+                if bytes > limit {
+                    Err(crate::error::Error::BudgetExceeded(crate::error::Budget {
+                        kind: crate::error::BudgetKind::Memory,
+                        limit,
+                        requested: bytes,
+                    }))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(
+                matches!(
+                    res,
+                    Err(crate::error::Error::BudgetExceeded(crate::error::Budget {
+                        kind: crate::error::BudgetKind::Memory,
+                        requested,
+                        ..
+                    })) if requested >= base + 131_072
+                ),
+                "4096-row segment must request >= base + 131072 bytes before decode, got {res:?}"
+            );
+            assert_eq!(
+                snap.cache.misses(),
+                misses_before,
+                "4096-row refusal must happen before BlockCache::get_segment runs"
+            );
+            assert_eq!(
+                ctx.io_stats().decoded_bytes,
+                decoded_before,
+                "4096-row refusal must decode 0 bytes"
+            );
+
+            // With room for the true 131,072-byte segment, the same lookup succeeds.
+            let mut join_ok = LeapfrogJoin::new(&snap, &spec, base);
+            let mut t_ok = Table::new(vec![0]);
+            assert!(
+                join_ok
+                    .fill_batch(&ctx, &mut t_ok, 10, &mut |bytes| {
+                        assert!(bytes <= base + 131_072);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            assert_eq!(t_ok.len, 1);
+        }
+
+        // Case 2: seg_rows = 1024 in a 12,000-row block, seeking into segment 6 (rows 6144..7168).
+        // True 4-col segment is 32,768 bytes (old bug computed `12000 - 6*2048 = 0` bytes).
+        // A budget allowing `base + 16 KiB` must refuse BEFORE decoding.
+        {
+            let (_dir, store) = make_store(1024);
+            let snap = store.snapshot();
+            let idx = snap.perm(Perm::Spo);
+            assert_eq!(idx.segs.as_ref().unwrap().seg_rows, 1024);
+            assert_eq!(idx.segment_rows(0, 6), (6144, 7168));
+            let p_id = snap
+                .lookup_term(&Term::NamedNode(iri("http://ex/p")))
+                .unwrap()
+                .0;
+            let s_seg6 = snap
+                .lookup_term(&Term::NamedNode(iri("http://ex/s06500")))
+                .unwrap()
+                .0;
+            let atom = build_atom(
+                [
+                    Some(AtomSlot::Const(s_seg6)),
+                    Some(AtomSlot::Const(p_id)),
+                    Some(AtomSlot::Var(0)),
+                    None,
+                ],
+                GraphFilter::Default,
+                &[0],
+                None,
+            )
+            .unwrap();
+            assert_eq!(atom.perm, Perm::Spo);
+            let spec = MultiwayJoinSpec {
+                vars: vec![0],
+                atoms: vec![atom],
+            };
+            let base = LeapfrogJoin::estimated_state_bytes(&snap, &spec, false);
+            let ctx = Ctx::new(snap.clone());
+            let mut join = LeapfrogJoin::new(&snap, &spec, base);
+            let mut t = Table::new(vec![0]);
+            let misses_before = snap.cache.misses();
+            let decoded_before = ctx.io_stats().decoded_bytes;
+
+            let limit = base + 16 * 1024;
+            let res = join.fill_batch(&ctx, &mut t, 10, &mut |bytes| {
+                if bytes > limit {
+                    Err(crate::error::Error::BudgetExceeded(crate::error::Budget {
+                        kind: crate::error::BudgetKind::Memory,
+                        limit,
+                        requested: bytes,
+                    }))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(
+                matches!(
+                    res,
+                    Err(crate::error::Error::BudgetExceeded(crate::error::Budget {
+                        kind: crate::error::BudgetKind::Memory,
+                        requested,
+                        ..
+                    })) if requested >= base + 32_768
+                ),
+                "1024-row segment 6 must request >= base + 32768 bytes before decode, got {res:?}"
+            );
+            assert_eq!(
+                snap.cache.misses(),
+                misses_before,
+                "1024-row segment 6 refusal must happen before BlockCache::get_segment runs"
+            );
+            assert_eq!(
+                ctx.io_stats().decoded_bytes,
+                decoded_before,
+                "1024-row segment 6 refusal must decode 0 bytes"
+            );
+
+            // With room for 32,768 bytes, the lookup succeeds and emits the exact row.
+            let mut join_ok = LeapfrogJoin::new(&snap, &spec, base);
+            let mut t_ok = Table::new(vec![0]);
+            assert!(
+                join_ok
+                    .fill_batch(&ctx, &mut t_ok, 10, &mut |bytes| {
+                        assert!(bytes <= base + 32_768);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            assert_eq!(t_ok.len, 1);
+        }
     }
 
     /// Regression for P2 #4: cancellation tripping AFTER entering inner graph-seek and
