@@ -173,15 +173,153 @@ impl Prepared {
         }
     }
 
+    /// Total line-segment count across a geometry's linear and polygonal boundaries.
+    fn total_segments(g: &Geometry<f64>) -> usize {
+        match g {
+            Geometry::Point(_) | Geometry::MultiPoint(_) => 0,
+            Geometry::Line(_) => 1,
+            Geometry::Rect(_) => 4,
+            Geometry::Triangle(_) => 3,
+            Geometry::LineString(ls) => ls.0.len().saturating_sub(1),
+            Geometry::MultiLineString(mls) => mls
+                .0
+                .iter()
+                .map(|ls| ls.0.len().saturating_sub(1))
+                .fold(0usize, usize::saturating_add),
+            Geometry::Polygon(p) => {
+                let ext = p.exterior().0.len().saturating_sub(1);
+                let holes: usize = p
+                    .interiors()
+                    .iter()
+                    .map(|r| r.0.len().saturating_sub(1))
+                    .fold(0usize, usize::saturating_add);
+                ext.saturating_add(holes)
+            }
+            Geometry::MultiPolygon(mp) => {
+                mp.0.iter()
+                    .map(|p| {
+                        let ext = p.exterior().0.len().saturating_sub(1);
+                        let holes: usize = p
+                            .interiors()
+                            .iter()
+                            .map(|r| r.0.len().saturating_sub(1))
+                            .fold(0usize, usize::saturating_add);
+                        ext.saturating_add(holes)
+                    })
+                    .fold(0usize, usize::saturating_add)
+            }
+            Geometry::GeometryCollection(gc) => {
+                gc.0.iter()
+                    .map(Self::total_segments)
+                    .fold(0usize, usize::saturating_add)
+            }
+        }
+    }
+
+    /// Sum of `s_i * s_j` across distinct rings `(i < j)` whose bounding boxes intersect
+    /// (falling back to the O(N) closed-form upper bound when there are more than 256 rings).
+    fn cross_ring_pairs(rings: &[&georust::LineString<f64>]) -> usize {
+        if rings.len() <= 1 {
+            return 0;
+        }
+        if rings.len() > 256 {
+            let mut sum = 0usize;
+            let mut sum_sq = 0usize;
+            for r in rings {
+                let s = r.0.len().saturating_sub(1);
+                sum = sum.saturating_add(s);
+                sum_sq = sum_sq.saturating_add(s.saturating_mul(s));
+            }
+            return sum.saturating_mul(sum).saturating_sub(sum_sq) / 2;
+        }
+        let mut rects = Vec::with_capacity(rings.len());
+        for r in rings {
+            let s = r.0.len().saturating_sub(1);
+            if s > 0
+                && let Some(rect) = r.bounding_rect()
+            {
+                rects.push((rect, s));
+            }
+        }
+        let mut pairs = 0usize;
+        for i in 0..rects.len() {
+            let (ra, sa) = rects[i];
+            for &(rb, sb) in &rects[i + 1..] {
+                if ra.intersects(&rb) {
+                    pairs = pairs.saturating_add(sa.saturating_mul(sb));
+                }
+            }
+        }
+        pairs
+    }
+
+    /// Upper bound on self-intersection pairs that `geo` 0.33.1's `GeometryGraph::compute_self_nodes`
+    /// (`RStarEdgeSetIntersector::compute_intersections_within_set`) can record while preparing `g`.
+    ///
+    /// Single-ring polygons, closed single linestrings, and disjoint multipolygons have 0 pairs.
+    /// Open linestrings, open multilinestrings, geometry collections, and overlapping multi-ring
+    /// geometries can produce quadratically many edge intersections and `NodeMap` entries.
+    fn max_self_crossings(g: &Geometry<f64>) -> usize {
+        match g {
+            Geometry::Point(_)
+            | Geometry::MultiPoint(_)
+            | Geometry::Line(_)
+            | Geometry::Rect(_)
+            | Geometry::Triangle(_) => 0,
+            Geometry::LineString(ls) => {
+                if ls.is_closed() {
+                    0
+                } else {
+                    let s = ls.0.len().saturating_sub(1);
+                    s.saturating_mul(s.saturating_sub(1)) / 2
+                }
+            }
+            Geometry::Polygon(p) => {
+                if p.interiors().is_empty() {
+                    0
+                } else {
+                    let mut rings = Vec::with_capacity(1 + p.interiors().len());
+                    rings.push(p.exterior());
+                    rings.extend(p.interiors().iter());
+                    Self::cross_ring_pairs(&rings)
+                }
+            }
+            Geometry::MultiPolygon(mp) => {
+                let mut rings = Vec::new();
+                for p in &mp.0 {
+                    rings.push(p.exterior());
+                    rings.extend(p.interiors().iter());
+                }
+                Self::cross_ring_pairs(&rings)
+            }
+            Geometry::MultiLineString(mls) => {
+                if mls.is_closed() {
+                    let rings: Vec<&georust::LineString<f64>> = mls.0.iter().collect();
+                    Self::cross_ring_pairs(&rings)
+                } else {
+                    let s = Self::total_segments(g);
+                    s.saturating_mul(s.saturating_sub(1)) / 2
+                }
+            }
+            Geometry::GeometryCollection(_) => {
+                let s = Self::total_segments(g);
+                s.saturating_mul(s.saturating_sub(1)) / 2
+            }
+        }
+    }
+
     /// Upper bound on physical heap bytes retained by `PreparedGeometry::from(g.g.clone())`:
     /// two cloned `Geometry<f64>` coordinate arrays (`2 * 16 B/v`), `GeometryGraph` edge
     /// coordinates (`16 B/v`), `rstar::RTree<Segment<f64>>` leaf + parent nodes (`~90-112 B/v`),
-    /// plus per-part `Edge`/`NodeMap` overhead.
+    /// per-part `Edge`/`NodeMap` overhead, plus worst-case self-intersection `BTreeSet`/`NodeMap`
+    /// records for open linework and overlapping multi-ring geometries (`320 B/crossing`).
     fn retained_prep_bytes(g: &Geom) -> usize {
         let v = g.vertices as usize;
         let (parts, rings) = Self::part_and_ring_counts(&g.g);
+        let crossings = Self::max_self_crossings(&g.g);
         v.saturating_mul(160)
             .saturating_add(parts.saturating_add(rings).saturating_mul(512))
+            .saturating_add(crossings.saturating_mul(320))
             .saturating_add(2048)
     }
 
@@ -203,18 +341,21 @@ impl Prepared {
 
     /// Guaranteed upper bound on peak heap allocation during [`Prepared::new`] (and on
     /// [`Prepared::mem_size`]) for pre-construction memory admission. Covers both
-    /// `PreparedGeometry` construction scratch (`segments` doubling + `rstar::bulk_load`)
-    /// and any on-demand [`RegionApprox::build`] peak scratch.
+    /// `PreparedGeometry` construction scratch (`segments` doubling, `rstar::bulk_load`,
+    /// and self-intersection `BTreeSet`/`BTreeMap` growth) and any on-demand
+    /// [`RegionApprox::build`] peak scratch.
     pub fn estimate_mem_size(g: &Geom) -> usize {
         if g.empty {
             return std::mem::size_of::<Prepared>();
         }
         let v = g.vertices as usize;
         let (parts, rings) = Self::part_and_ring_counts(&g.g);
+        let crossings = Self::max_self_crossings(&g.g);
         let retained_prep = Self::retained_prep_bytes(g);
         let prep_scratch = v
             .saturating_mul(144)
             .saturating_add(parts.saturating_add(rings).saturating_mul(256))
+            .saturating_add(crossings.saturating_mul(64))
             .saturating_add(4096);
         let approx_peak = if g.approx.is_none() {
             RegionApprox::estimate_peak_mem_size(&g.g, g.vertices)

@@ -4081,6 +4081,12 @@ struct PosOuterGroup {
     overflow: bool,
 }
 
+struct ResolvedOuterGeom {
+    entry: Arc<super::column::ColumnEntry>,
+    geom: GeomRef,
+    bbox84: [f64; 4],
+}
+
 /// Streams complete outer literal groups in strictly sorted `o` order (`Perm::Pos` for
 /// unbound subject, `Perm::Pso` for bound subject) so every distinct outer literal is
 /// probed once with O(1) cross-batch state, preventing cross-batch candidate overcounting.
@@ -4234,6 +4240,9 @@ impl PendingPosMatch {
 /// Active inner spatial-index probe for one complete outer literal group `o`.
 struct ActivePosProbe {
     o: Id,
+    /// Keeps the `ColumnEntry` (and any controlled-parse `QueryMemoryLease` attached to
+    /// `Source::Parsed`) alive for the entire lifetime of this active probe.
+    _entry: Arc<super::column::ColumnEntry>,
     geom: GeomRef,
     outer_rows: Vec<(Id, Id)>,
     outer_overflow: bool,
@@ -5301,43 +5310,70 @@ impl SpatialJoinEngine {
         outer_ix: &OwnedIndexSide,
         o: Id,
         st: &mut SearchStats,
-    ) -> Result<Option<(GeomRef, [f64; 4])>> {
-        if let Some((_, base)) = search::indexed(&ctx.snap, &[outer_ix.pred]) {
+    ) -> Result<Option<ResolvedOuterGeom>> {
+        let entry = if let Some((view, base)) = search::indexed(&ctx.snap, &[outer_ix.pred]) {
             match base.column.get(o.0) {
-                Some(super::column::Slot::Geom(e)) => {
-                    let b = e.bbox().map(f64::from);
-                    if !placed(&b) {
-                        return Ok(None);
-                    }
-                    let Ok(g) = noted(ctx, e.geom(&ctx.snap)) else {
-                        ctx.check()?;
-                        return Ok(None);
-                    };
-                    return Ok(Some((g, b)));
-                }
+                Some(super::column::Slot::Geom(e)) => Some(e),
                 Some(s) if s.rechecked() => {
                     st.rechecked += 1;
+                    search::recheck_controlled(ctx, o, &view.config)?
                 }
-                Some(_) => return Ok(None),
-                None => {}
+                Some(_) => None,
+                None => {
+                    let parse_charge = ctx.charge(0)?;
+                    let slot = super::column::classify_controlled(
+                        ctx,
+                        o,
+                        &view.config,
+                        false,
+                        &parse_charge,
+                    )?;
+                    drop(parse_charge);
+                    match slot {
+                        super::column::Slot::Geom(e) => Some(e),
+                        s if s.rechecked() => {
+                            st.rechecked += 1;
+                            search::recheck_controlled(ctx, o, &view.config)?
+                        }
+                        _ => None,
+                    }
+                }
             }
-        }
-        let Some(v) = ctx.value(o) else {
+        } else {
+            let cfg = ctx
+                .snap
+                .geo
+                .as_deref()
+                .map(|v| v.config.clone())
+                .unwrap_or_default();
+            let parse_charge = ctx.charge(0)?;
+            let slot = super::column::classify_controlled(ctx, o, &cfg, false, &parse_charge)?;
+            drop(parse_charge);
+            match slot {
+                super::column::Slot::Geom(e) => Some(e),
+                s if s.rechecked() => {
+                    st.rechecked += 1;
+                    search::recheck_controlled(ctx, o, &cfg)?
+                }
+                _ => None,
+            }
+        };
+        let Some(e) = entry else {
             return Ok(None);
         };
-        let Some(g) = parse_value(&v, max_vertices(ctx)) else {
-            return Ok(None);
-        };
-        if g.empty {
-            return Ok(None);
-        }
-        let Some(b) = g.bbox84() else {
-            return Ok(None);
-        };
+        let b = e.bbox().map(f64::from);
         if !placed(&b) {
             return Ok(None);
         }
-        Ok(Some((g, b)))
+        let Ok(g) = noted(ctx, e.geom(&ctx.snap)) else {
+            ctx.check()?;
+            return Ok(None);
+        };
+        Ok(Some(ResolvedOuterGeom {
+            entry: e,
+            geom: g,
+            bbox84: b,
+        }))
     }
 
     fn step_active_pos_probe(
@@ -6054,8 +6090,24 @@ impl SpatialJoinEngine {
                             *outer_stream = None;
                             break;
                         };
-                        let Some((geom, bbox84)) =
-                            Self::resolve_pos_outer_geom(ctx, outer_ix, o, &mut self.st)?
+                        let resolved =
+                            match Self::resolve_pos_outer_geom(ctx, outer_ix, o, &mut self.st) {
+                                Ok(r) => r,
+                                Err(Error::BudgetExceeded(b))
+                                    if b.kind == BudgetKind::Memory && prep_charged > 0 =>
+                                {
+                                    prep_cache.clear();
+                                    prep_charge = None;
+                                    prep_charged = 0;
+                                    Self::resolve_pos_outer_geom(ctx, outer_ix, o, &mut self.st)?
+                                }
+                                Err(e) => return Err(e),
+                            };
+                        let Some(ResolvedOuterGeom {
+                            entry,
+                            geom,
+                            bbox84,
+                        }) = resolved
                         else {
                             continue;
                         };
@@ -6084,6 +6136,7 @@ impl SpatialJoinEngine {
                         )?;
                         *active = Some(Box::new(ActivePosProbe {
                             o,
+                            _entry: entry,
                             geom,
                             outer_rows,
                             outer_overflow,
@@ -7539,5 +7592,97 @@ mod tests {
             total += batch.len();
         }
         assert_eq!(total, 80 * 80);
+    }
+
+    /// Review r4 P1.2: Skipped outer GeoJSON literal (compact point with a 16,001-element
+    /// foreign array exceeding `max_geometry_bytes = 64`) goes through `recheck_controlled`
+    /// in `IndexIndexProbe`, refusing at 320 KiB and succeeding with leased geometry at 2 MiB.
+    #[test]
+    fn pos_outer_recheck_controls_skipped_geojson_and_leases_geometry() {
+        use crate::io::{RdfFormat, Source};
+        use crate::sparql::{CursorOptions, FallbackPolicy, QueryOptions, select_cursor};
+
+        let store = Store::in_memory(StoreOptions::default());
+        let lex = format!(
+            r#"{{"type":"Point","coordinates":[0,0],"foreign":[{}0]}}"#,
+            "0,".repeat(16_000)
+        )
+        .replace('"', r#"\""#);
+        let mut nq = format!(
+            "<urn:outer> <urn:l> \"{lex}\"^^<{}> .\n",
+            vocab::GEOJSON_LITERAL
+        );
+        for i in 0..40usize {
+            nq.push_str(&format!(
+                "<urn:r:{i}> <urn:r> \"POINT(0 0)\"^^<{}> .\n",
+                vocab::WKT_LITERAL
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store
+            .enable_geo(super::super::GeoConfig {
+                predicates: vec!["urn:l".into(), "urn:r".into()],
+                max_geometry_bytes: 64,
+                ..Default::default()
+            })
+            .unwrap();
+        store.wait_geo();
+
+        let query = "SELECT ?a ?b WHERE { \
+            ?a <urn:l> ?x . ?b <urn:r> ?y . \
+            FILTER(<http://www.opengis.net/def/function/geosparql/sfIntersects>(?x, ?y)) \
+        }";
+
+        // 1. Tight 320 KiB cap: `recheck_controlled` admits GeoJSON structure bytes before
+        //    parsing and refuses cleanly with `BudgetKind::Memory`.
+        let mut cur_tight = select_cursor(
+            store.snapshot(),
+            query,
+            &QueryOptions {
+                max_memory_bytes: Some(320 * 1024),
+                no_cache: true,
+                ..Default::default()
+            },
+            &CursorOptions {
+                fallback: FallbackPolicy::RejectMaterialization,
+                batch_rows: 7,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err = (|| {
+            while cur_tight.next_batch()?.is_some() {}
+            Ok::<_, Error>(())
+        })()
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory),
+            "expected Memory budget refusal at 320 KiB, got {err:?}"
+        );
+
+        // 2. Generous 8 MiB cap (above the ~3.3 MiB GeoJSON structure estimate): succeeds,
+        //    emits all 40 rows, and holds a live geometry lease while `ActivePosProbe` is active.
+        let mut cur_ok = select_cursor(
+            store.snapshot(),
+            query,
+            &QueryOptions {
+                max_memory_bytes: Some(8 * 1024 * 1024),
+                no_cache: true,
+                ..Default::default()
+            },
+            &CursorOptions {
+                fallback: FallbackPolicy::RejectMaterialization,
+                batch_rows: 7,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut total = 0usize;
+        while let Some(batch) = cur_ok.next_batch().unwrap() {
+            total += batch.len();
+        }
+        assert_eq!(total, 40);
     }
 }

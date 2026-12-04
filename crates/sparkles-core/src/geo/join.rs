@@ -107,8 +107,10 @@ struct PrepSlot {
 /// Memory admission is optional: if a new prepared structure cannot fit within the
 /// query's remaining memory budget, caching is skipped and the caller falls back cleanly
 /// to unprepared evaluation without failing the query.
+type PrepHashMap<K, V> = hashbrown::HashMap<K, V, rustc_hash::FxBuildHasher>;
+
 pub(crate) struct PreparedCache {
-    map: FxHashMap<PrepKey, usize>,
+    map: PrepHashMap<PrepKey, usize>,
     slots: Vec<PrepSlot>,
     free: Vec<usize>,
     head: usize,
@@ -117,7 +119,7 @@ pub(crate) struct PreparedCache {
     budget: usize,
     /// Sightings of small geometries (`4..16` vertices) so single-hit tiny polygons are
     /// not prepared needlessly; bounded and admitted alongside cached `Prepared` entries.
-    seen: FxHashMap<PrepKey, u8>,
+    seen: PrepHashMap<PrepKey, u8>,
     max_seen: usize,
 }
 
@@ -137,14 +139,14 @@ impl PreparedCache {
             (budget / 128).min(4096)
         };
         Self {
-            map: FxHashMap::default(),
+            map: PrepHashMap::default(),
             slots: Vec::new(),
             free: Vec::new(),
             head: PREP_NIL,
             tail: PREP_NIL,
             bytes: 0,
             budget,
-            seen: FxHashMap::default(),
+            seen: PrepHashMap::default(),
             max_seen,
         }
     }
@@ -161,10 +163,10 @@ impl PreparedCache {
     /// Drop all cached prepared geometries and deallocate backing buffers so zero spare
     /// capacity outlives released query memory credit.
     pub(crate) fn clear(&mut self) {
-        self.map = FxHashMap::default();
+        self.map = PrepHashMap::default();
         self.slots = Vec::new();
         self.free = Vec::new();
-        self.seen = FxHashMap::default();
+        self.seen = PrepHashMap::default();
         self.head = PREP_NIL;
         self.tail = PREP_NIL;
         self.bytes = 0;
@@ -173,16 +175,17 @@ impl PreparedCache {
     #[cfg(test)]
     pub(crate) fn backing_capacity(&self) -> (usize, usize, usize, usize) {
         (
-            self.map.capacity(),
+            self.map.allocation_size(),
             self.slots.capacity(),
             self.free.capacity(),
-            self.seen.capacity(),
+            self.seen.allocation_size(),
         )
     }
 
+    /// Exact physical heap allocation of `self.map` (immune to tombstone capacity shrinkage).
     #[inline]
     fn map_bytes(&self) -> usize {
-        table_bytes_for::<(PrepKey, usize)>(self.map.capacity())
+        self.map.allocation_size()
     }
 
     #[inline]
@@ -195,9 +198,10 @@ impl PreparedCache {
         self.free.capacity().saturating_mul(size_of::<usize>())
     }
 
+    /// Exact physical heap allocation of `self.seen`.
     #[inline]
     fn seen_bytes(&self) -> usize {
-        table_bytes_for::<(PrepKey, u8)>(self.seen.capacity())
+        self.seen.allocation_size()
     }
 
     #[inline]
@@ -214,8 +218,8 @@ impl PreparedCache {
     }
 
     /// Peak extra bytes transiently allocated when inserting one new slot + key into
-    /// `slots` (when `free` is empty) and `map` (covering both doubling growth and
-    /// tombstone-triggered in-place rehashes where old and new bucket tables coexist).
+    /// `slots` (when `free` is empty) and `map` (covering both bucket-doubling growth and
+    /// tombstone-triggered rehashes where old and replacement bucket tables coexist).
     #[inline]
     fn insert_container_peak_add(&self) -> usize {
         let slots_grow = if self.free.is_empty() && self.slots.len() == self.slots.capacity() {
@@ -229,21 +233,22 @@ impl PreparedCache {
         } else {
             0
         };
-        let next_mc = table_grown(self.map.capacity(), self.map.len(), 1);
-        let map_grow = if next_mc > self.map.capacity() {
-            table_bytes_for::<(PrepKey, usize)>(next_mc)
-        } else if !self.free.is_empty() && self.map.capacity() > 0 {
-            // Evictions leave tombstones in `hashbrown`; inserting into a map that had
-            // removals can rehash into a fresh same-sized table before freeing the old one.
-            table_bytes_for::<(PrepKey, usize)>(self.map.capacity())
+        let map_grow = if self.map.len() == self.map.capacity() {
+            let cur_alloc = self.map.allocation_size();
+            if cur_alloc == 0 {
+                table_bytes_for::<(PrepKey, usize)>(table_grown(0, 0, 1))
+            } else {
+                // Doubling the physical bucket table allocates at most `2 * cur_alloc`,
+                // while in-place tombstone rehash allocates `cur_alloc`.
+                cur_alloc.saturating_mul(2)
+            }
         } else {
             0
         };
         slots_grow.saturating_add(map_grow)
     }
 
-    /// Retained byte increase of `slots` + `map` after inserting one new entry (assuming
-    /// no spare slot in `free` or map capacity expansion).
+    /// Retained byte increase of `slots` + `map` after inserting one new entry.
     #[inline]
     fn insert_container_retained_delta(&self) -> usize {
         let slots_delta = if self.free.is_empty() && self.slots.len() == self.slots.capacity() {
@@ -258,9 +263,13 @@ impl PreparedCache {
         } else {
             0
         };
-        let next_mc = table_grown(self.map.capacity(), self.map.len(), 1);
-        let map_delta = if next_mc > self.map.capacity() {
-            table_bytes_for::<(PrepKey, usize)>(next_mc).saturating_sub(self.map_bytes())
+        let map_delta = if self.map.len() == self.map.capacity() {
+            let cur_alloc = self.map.allocation_size();
+            if cur_alloc == 0 {
+                table_bytes_for::<(PrepKey, usize)>(table_grown(0, 0, 1))
+            } else {
+                cur_alloc
+            }
         } else {
             0
         };
@@ -337,15 +346,18 @@ impl PreparedCache {
         if self.seen.len() >= self.max_seen {
             self.seen.clear();
         }
-        let prev_cap = self.seen.capacity();
-        let next_cap = table_grown(prev_cap, self.seen.len(), 1);
-        let growing = next_cap > prev_cap;
+        let growing = self.seen.len() == self.seen.capacity();
         if growing {
-            let next_seen_b = table_bytes_for::<(PrepKey, u8)>(next_cap);
+            let cur_alloc = self.seen.allocation_size();
+            let next_seen_b = if cur_alloc == 0 {
+                table_bytes_for::<(PrepKey, u8)>(table_grown(0, 0, 1))
+            } else {
+                cur_alloc.saturating_mul(2)
+            };
             let retained_after = self
                 .bytes
                 .saturating_add(self.container_bytes())
-                .saturating_sub(self.seen_bytes())
+                .saturating_sub(cur_alloc)
                 .saturating_add(next_seen_b);
             let peak_target = self.live_total_bytes().saturating_add(next_seen_b as u64);
             if retained_after > self.budget || !admit(peak_target) {
@@ -585,7 +597,7 @@ pub fn audit_prepared_cache_ops(
     ctx: &Ctx,
     budget: usize,
     ops: &[(Id, GeomRef, bool)],
-    mut on_step: impl FnMut(usize, u64, u64),
+    mut on_step: impl FnMut(usize, u64, u64, (usize, usize, usize)),
 ) {
     let mut cache = PreparedCache::new_budget(budget);
     let charge = ctx.charge(0).expect("initial zero charge");
@@ -595,29 +607,48 @@ pub fn audit_prepared_cache_ops(
         let key = PrepKey::of(id, g);
         let mut step_peak = charged;
         let mut admit = |target: u64| {
-            step_peak = step_peak.max(target);
-            peak_admitted = peak_admitted.max(target);
             if target == charged {
+                step_peak = step_peak.max(target);
+                peak_admitted = peak_admitted.max(target);
                 return true;
             }
             if charge.resize(target).is_ok() {
                 charged = target;
+                step_peak = step_peak.max(target);
+                peak_admitted = peak_admitted.max(target);
                 true
             } else {
                 false
             }
         };
         let _ = cache.ensure(key, g, None, force, &mut admit);
-        (step_peak, charged)
+        (
+            step_peak,
+            charged,
+            (
+                cache.map.len(),
+                cache.map.capacity(),
+                cache.map.allocation_size(),
+            ),
+        )
     };
     for (idx, (id, g, force)) in ops.iter().enumerate() {
-        let (step_peak, settled) = run_admit(&mut cache, *id, g, *force);
-        on_step(idx, step_peak, settled);
+        let (step_peak, settled, map_stats) = run_admit(&mut cache, *id, g, *force);
+        on_step(idx, step_peak, settled, map_stats);
     }
     cache.clear();
     let _ = charge.resize(0);
     charged = 0;
-    on_step(usize::MAX, peak_admitted, charged);
+    on_step(
+        usize::MAX,
+        peak_admitted,
+        charged,
+        (
+            cache.map.len(),
+            cache.map.capacity(),
+            cache.map.allocation_size(),
+        ),
+    );
     drop(cache);
     drop(charge);
 }
