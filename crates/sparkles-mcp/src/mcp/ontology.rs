@@ -673,6 +673,15 @@ fn text(s: &str) -> AnnotationValue {
     AnnotationValue::Literal(Literal::simple(s))
 }
 
+struct ListAxiomsContext<'a> {
+    ds: &'a crate::state::Dataset,
+    req: &'a OntologyRequest,
+    renderer: &'a Renderer,
+    deadline: Instant,
+    prefix_map: &'a std::collections::BTreeMap<String, String>,
+    ctx: &'a super::errors::ErrorContext<'a>,
+}
+
 impl Tools<'_> {
     /// Result byte budget available to the structured body before `branches::name_branch`
     /// injects `"branch":"<name>",` on non-main branches.
@@ -720,7 +729,17 @@ impl Tools<'_> {
                     "the edit arguments need axioms to add or remove",
                 ));
             }
-            return self.list_axioms(&a, &ds, &req, &renderer, deadline, &prefix_map, &ctx);
+            return self.list_axioms(
+                &a,
+                ListAxiomsContext {
+                    ds: &ds,
+                    req: &req,
+                    renderer: &renderer,
+                    deadline,
+                    prefix_map: &prefix_map,
+                    ctx: &ctx,
+                },
+            );
         }
         // an edit
         if a.types.is_some()
@@ -959,17 +978,15 @@ impl Tools<'_> {
         Ok(Outcome::Structured(out))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn list_axioms(
-        &self,
-        a: &Args,
-        ds: &crate::state::Dataset,
-        req: &OntologyRequest,
-        renderer: &Renderer,
-        deadline: Instant,
-        prefix_map: &std::collections::BTreeMap<String, String>,
-        ctx: &super::errors::ErrorContext,
-    ) -> Result<Outcome, ToolError> {
+    fn list_axioms(&self, a: &Args, list_ctx: ListAxiomsContext<'_>) -> Result<Outcome, ToolError> {
+        let ListAxiomsContext {
+            ds,
+            req,
+            renderer,
+            deadline,
+            prefix_map,
+            ctx,
+        } = list_ctx;
         let opts = self
             .query_options(&ds.name, Endpoint::Query, false, deadline, prefix_map)
             .map_err(|e| ctx.engine(e))?;

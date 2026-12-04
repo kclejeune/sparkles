@@ -813,7 +813,7 @@ impl Tools<'_> {
                 {
                     subjects.push(n.clone());
                 }
-                cands.push(self.cand(s, p, o, g, 1.0, terms, graph_iris));
+                cands.push(build_cand(CandQuad { s, p, o, g }, 1.0, terms, graph_iris));
                 if cands.len() >= MAX_CANDIDATES {
                     break;
                 }
@@ -842,7 +842,7 @@ impl Tools<'_> {
                 if matches!(o, Term::Triple(_)) || super::is_vector(o) {
                     continue;
                 }
-                cands.push(self.cand(s, p, o, g, 1.0, terms, graph_iris));
+                cands.push(build_cand(CandQuad { s, p, o, g }, 1.0, terms, graph_iris));
             }
         }
         // the headers: labels and types of the subjects
@@ -872,37 +872,6 @@ impl Tools<'_> {
         }
         self.times(r, &mut cands, graph_iris)?;
         Ok(cands)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn cand(
-        &self,
-        s: &Term,
-        p: &NamedNode,
-        o: &Term,
-        g: &NamedNode,
-        base: f64,
-        terms: &mut Terms,
-        graph_iris: &mut HashMap<String, String>,
-    ) -> Cand {
-        let graph = if g.as_str() == DEFAULT_GRAPH {
-            "default".to_string()
-        } else {
-            terms.iri(g.as_str())
-        };
-        graph_iris.insert(graph.clone(), g.as_str().to_string());
-        Cand {
-            s: terms.term(s),
-            p: terms.iri(p.as_str()),
-            o: terms.term(o),
-            graph,
-            at: None,
-            by: None,
-            base,
-            conflict: false,
-            raw: Some((s.clone(), p.clone(), o.clone())),
-            reviewed: None,
-        }
     }
 
     /// The time and author of each fact from its live reifiers in its graph.
@@ -1240,4 +1209,38 @@ fn render(header: &str, shown: &[Merged], heads: &HashMap<String, Head>, cites: 
         body.push_str(&line);
     }
     format!("{header}{body}")
+}
+
+struct CandQuad<'a> {
+    s: &'a Term,
+    p: &'a NamedNode,
+    o: &'a Term,
+    g: &'a NamedNode,
+}
+
+fn build_cand(
+    quad: CandQuad<'_>,
+    base: f64,
+    terms: &mut Terms,
+    graph_iris: &mut HashMap<String, String>,
+) -> Cand {
+    let CandQuad { s, p, o, g } = quad;
+    let graph = if g.as_str() == DEFAULT_GRAPH {
+        "default".to_string()
+    } else {
+        terms.iri(g.as_str())
+    };
+    graph_iris.insert(graph.clone(), g.as_str().to_string());
+    Cand {
+        s: terms.term(s),
+        p: terms.iri(p.as_str()),
+        o: terms.term(o),
+        graph,
+        at: None,
+        by: None,
+        base,
+        conflict: false,
+        raw: Some((s.clone(), p.clone(), o.clone())),
+        reviewed: None,
+    }
 }

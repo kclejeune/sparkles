@@ -497,7 +497,6 @@ impl Tools<'_> {
     /// `query` endpoint, and the deadline. Internal queries set the union default graph
     /// off, so that [`Reader::quads`] reads each quad once, and leave out the inferred
     /// default graph, which [`Reader::quads`] reads by its name.
-    #[allow(clippy::too_many_arguments)]
     pub fn reader(
         &self,
         ds: &Arc<Dataset>,
@@ -583,11 +582,13 @@ impl Tools<'_> {
         self.schema_report(
             ds,
             r.snap(),
-            sparkles::schema::GraphSelection::Union,
-            r.reasoning,
-            false,
-            timeout,
-            ctx,
+            super::tools::SchemaReportRequest {
+                graph: sparkles::schema::GraphSelection::Union,
+                reasoning: r.reasoning,
+                subject_classes: false,
+                timeout,
+                ctx,
+            },
         )
         .map(Some)
     }

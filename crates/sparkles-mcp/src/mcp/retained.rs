@@ -1056,18 +1056,29 @@ pub(super) struct RetainedResourceResult {
     inner: Arc<RetainedResourceInner>,
 }
 
+pub(super) struct RetainedResourceParams {
+    pub(super) uri: String,
+    pub(super) mime_type: &'static str,
+    pub(super) text: OwnedText,
+    pub(super) modern: bool,
+    pub(super) ttl_ms: u64,
+    pub(super) cache_scope: CacheScope,
+    pub(super) budget: NativeBudget,
+    pub(super) preparation: Preparation,
+}
+
 impl RetainedResourceResult {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        uri: String,
-        mime_type: &'static str,
-        text: OwnedText,
-        modern: bool,
-        ttl_ms: u64,
-        cache_scope: CacheScope,
-        budget: NativeBudget,
-        preparation: Preparation,
-    ) -> Result<Self> {
+    pub(super) fn new(params: RetainedResourceParams) -> Result<Self> {
+        let RetainedResourceParams {
+            uri,
+            mime_type,
+            text,
+            modern,
+            ttl_ms,
+            cache_scope,
+            budget,
+            preparation,
+        } = params;
         let uri_bytes = u64::try_from(uri.capacity()).map_err(|_| overflow())?;
         let total = arc_bytes::<RetainedResourceInner>()?
             .checked_add(uri_bytes)

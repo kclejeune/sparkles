@@ -944,10 +944,12 @@ impl Tools<'_> {
         self.check_derivations(
             &ds,
             &r,
-            &graph,
-            &resolved,
-            &mut plan_facts,
-            &prefix_map,
+            DerivationCheck {
+                graph: &graph,
+                resolved: &resolved,
+                plan_facts: &mut plan_facts,
+                prefix_map: &prefix_map,
+            },
             &ctx,
             &mut errors,
         )?;
@@ -994,30 +996,46 @@ impl Tools<'_> {
         // checks that read the view, once the arguments parse
         let mut retracted: Vec<(Quad, Vec<NamedNode>)> = Vec::new();
         if errors.is_empty() {
-            self.check_terms(&ds, &r, &resolved, &types, &ctx, &mut terms, &mut errors)?;
+            self.check_terms(
+                &ds,
+                &r,
+                TermCheckInput {
+                    facts: &resolved,
+                    types: &types,
+                },
+                &ctx,
+                &mut terms,
+                &mut errors,
+            )?;
             if !a.allow_unknown_iris.unwrap_or(false) {
                 self.check_iris(&ds, &r, &resolved, &ctx, &mut terms, &mut errors)?;
             }
             self.check_duplicates(
                 &ds,
                 &r,
-                &entities,
-                &labels,
-                &types,
-                &distinct,
+                DuplicateCheckInput {
+                    entities: &entities,
+                    labels: &labels,
+                    types: &types,
+                    distinct: &distinct,
+                },
                 &ctx,
                 &mut terms,
-                &mut errors,
-                &mut warnings,
+                DuplicateCheckOutput {
+                    errors: &mut errors,
+                    warnings: &mut warnings,
+                },
             )?;
             self.check_literals(&ds, &r, &plan_facts, &ctx, &mut terms, &mut warnings)?;
             retracted = self
                 .resolve_retractions(
                     &r,
-                    &retract,
-                    &prefix_map,
-                    &pv,
-                    &writable,
+                    RetractionInput {
+                        retract: &retract,
+                        prefix_map: &prefix_map,
+                        pv: &pv,
+                        writable: &writable,
+                    },
                     &mut terms,
                     &mut errors,
                 )
@@ -1026,10 +1044,12 @@ impl Tools<'_> {
             if let Some(rs) = &a.retract_stale {
                 self.stale_retractions(
                     &r,
-                    &graph,
-                    rs,
-                    &plan_facts,
-                    &prefix_map,
+                    StaleRetractionInput {
+                        graph: &graph,
+                        rendition: rs,
+                        facts: &plan_facts,
+                        prefix_map: &prefix_map,
+                    },
                     &mut retracted,
                     &mut errors,
                 )
@@ -1082,14 +1102,16 @@ impl Tools<'_> {
         let text = build_update(
             &plan,
             &asserted,
-            &minter,
-            now,
-            &principal_iri(&principal),
-            source.as_ref(),
-            a.source.as_ref().and_then(|s| s.title.as_deref()),
-            agent.as_ref(),
-            message.as_deref(),
-            a.idempotency_key.as_deref(),
+            UpdateMetadata {
+                minter: &minter,
+                now,
+                principal: &principal_iri(&principal),
+                source: source.as_ref(),
+                title: a.source.as_ref().and_then(|s| s.title.as_deref()),
+                agent: agent.as_ref(),
+                message: message.as_deref(),
+                key: a.idempotency_key.as_deref(),
+            },
         );
         // the write, as sparql_update makes it
         let key = a.idempotency_key.is_some();
@@ -1193,18 +1215,20 @@ impl Tools<'_> {
 
     /// The span check of C18 §7.6 for each fact with a `span`, the ingest profile of its
     /// source, and the reifiers named in `derivedFrom`, which must exist in the view.
-    #[allow(clippy::too_many_arguments)]
     fn check_derivations(
         &self,
         ds: &crate::state::Dataset,
         r: &Reader,
-        graph: &NamedNode,
-        resolved: &[(Node, NamedNode, Node, &FactArg)],
-        plan_facts: &mut [Fact],
-        prefix_map: &BTreeMap<String, String>,
+        input: DerivationCheck<'_>,
         ctx: &ErrorContext,
         errors: &mut Vec<Problem>,
     ) -> Result<(), ToolError> {
+        let DerivationCheck {
+            graph,
+            resolved,
+            plan_facts,
+            prefix_map,
+        } = input;
         use super::ingest::{Renditions, SpanCheck, check_span, ingest_settings, outside_profile};
         let mut rends = Renditions::default();
         let settings = resolved
@@ -1303,17 +1327,19 @@ impl Tools<'_> {
     /// The facts of `graph` whose live reifiers cite spans of earlier renditions of the
     /// source of `rendition` and none of `rendition` itself, and that this call does
     /// not assert again (C18 §7.9), added to the retractions.
-    #[allow(clippy::too_many_arguments)]
     fn stale_retractions(
         &self,
         r: &Reader,
-        graph: &NamedNode,
-        rendition: &str,
-        facts: &[Fact],
-        prefix_map: &BTreeMap<String, String>,
+        input: StaleRetractionInput<'_>,
         retracted: &mut Vec<(Quad, Vec<NamedNode>)>,
         errors: &mut Vec<Problem>,
     ) -> Result<(), Error> {
+        let StaleRetractionInput {
+            graph,
+            rendition,
+            facts,
+            prefix_map,
+        } = input;
         let rend = match iri_arg(rendition, prefix_map, "retractStale") {
             Ok(n) => n,
             Err(e) => {
@@ -1415,17 +1441,16 @@ impl Tools<'_> {
     }
 
     /// Check 2 of §5.6: each predicate and each type is known to the view.
-    #[allow(clippy::too_many_arguments)]
     fn check_terms(
         &self,
         ds: &crate::state::Dataset,
         r: &Reader,
-        facts: &[(Node, NamedNode, Node, &FactArg)],
-        types: &[Vec<NamedNode>],
+        input: TermCheckInput<'_>,
         ctx: &ErrorContext,
         terms: &mut Terms,
         errors: &mut Vec<Problem>,
     ) -> Result<(), ToolError> {
+        let TermCheckInput { facts, types } = input;
         let report = self.view_report(ds, r, ctx)?;
         let mut lookups = 0usize;
         let mut seen: HashSet<String> = HashSet::new();
@@ -1579,20 +1604,22 @@ impl Tools<'_> {
 
     /// Check 4: each new entity runs the steps of `link_entities` with its labels and
     /// types; a label match of a matching type is a likely duplicate.
-    #[allow(clippy::too_many_arguments)]
     fn check_duplicates(
         &self,
         ds: &crate::state::Dataset,
         r: &Reader,
-        entities: &[EntityArg],
-        labels: &[(Literal, Vec<Literal>)],
-        types: &[Vec<NamedNode>],
-        distinct: &[HashSet<String>],
+        input: DuplicateCheckInput<'_>,
         ctx: &ErrorContext,
         terms: &mut Terms,
-        errors: &mut Vec<Problem>,
-        warnings: &mut Vec<Problem>,
+        out: DuplicateCheckOutput<'_>,
     ) -> Result<(), ToolError> {
+        let DuplicateCheckInput {
+            entities,
+            labels,
+            types,
+            distinct,
+        } = input;
+        let DuplicateCheckOutput { errors, warnings } = out;
         if entities.is_empty() {
             return Ok(());
         }
@@ -1701,17 +1728,19 @@ impl Tools<'_> {
     }
 
     /// The retractions: what each names, asserted in a graph the caller may write.
-    #[allow(clippy::too_many_arguments)]
     fn resolve_retractions(
         &self,
         r: &Reader,
-        retract: &[RetractArg],
-        prefix_map: &BTreeMap<String, String>,
-        pv: &[(String, String)],
-        writable: &dyn Fn(&NamedNode) -> bool,
+        input: RetractionInput<'_>,
         terms: &mut Terms,
         errors: &mut Vec<Problem>,
     ) -> Result<Vec<(Quad, Vec<NamedNode>)>, Error> {
+        let RetractionInput {
+            retract,
+            prefix_map,
+            pv,
+            writable,
+        } = input;
         let mut out: Vec<(Quad, Vec<NamedNode>)> = Vec::new();
         let mut seen: HashSet<Quad> = HashSet::new();
         for (i, x) in retract.iter().enumerate() {
@@ -2092,22 +2121,69 @@ fn result_json(dataset: &str, plan: &Plan, terms: &mut Terms, warnings: &[Proble
     })
 }
 
+struct DerivationCheck<'a> {
+    graph: &'a NamedNode,
+    resolved: &'a [(Node, NamedNode, Node, &'a FactArg)],
+    plan_facts: &'a mut [Fact],
+    prefix_map: &'a BTreeMap<String, String>,
+}
+
+struct StaleRetractionInput<'a> {
+    graph: &'a NamedNode,
+    rendition: &'a str,
+    facts: &'a [Fact],
+    prefix_map: &'a BTreeMap<String, String>,
+}
+
+struct TermCheckInput<'a> {
+    facts: &'a [(Node, NamedNode, Node, &'a FactArg)],
+    types: &'a [Vec<NamedNode>],
+}
+
+struct DuplicateCheckInput<'a> {
+    entities: &'a [EntityArg],
+    labels: &'a [(Literal, Vec<Literal>)],
+    types: &'a [Vec<NamedNode>],
+    distinct: &'a [HashSet<String>],
+}
+
+struct DuplicateCheckOutput<'a> {
+    errors: &'a mut Vec<Problem>,
+    warnings: &'a mut Vec<Problem>,
+}
+
+struct RetractionInput<'a> {
+    retract: &'a [RetractArg],
+    prefix_map: &'a BTreeMap<String, String>,
+    pv: &'a [(String, String)],
+    writable: &'a dyn Fn(&NamedNode) -> bool,
+}
+
+struct UpdateMetadata<'a> {
+    minter: &'a Minter,
+    now: i64,
+    principal: &'a NamedNode,
+    source: Option<&'a NamedNode>,
+    title: Option<&'a str>,
+    agent: Option<&'a AgentArg>,
+    message: Option<&'a str>,
+    key: Option<&'a str>,
+}
+
 /// The SPARQL Update of a plan: the removed triples, then the facts with their
 /// reifiers, the activity, the source's title, the software agent and the
 /// invalidations.
-#[allow(clippy::too_many_arguments)]
-fn build_update(
-    plan: &Plan,
-    asserted: &HashSet<usize>,
-    minter: &Minter,
-    now: i64,
-    principal: &NamedNode,
-    source: Option<&NamedNode>,
-    title: Option<&str>,
-    agent: Option<&AgentArg>,
-    message: Option<&str>,
-    key: Option<&str>,
-) -> String {
+fn build_update(plan: &Plan, asserted: &HashSet<usize>, meta: UpdateMetadata<'_>) -> String {
+    let UpdateMetadata {
+        minter,
+        now,
+        principal,
+        source,
+        title,
+        agent,
+        message,
+        key,
+    } = meta;
     let at = literal(&date_time(now), XSD_DATETIME);
     let act = &plan.activity;
     // graph → statements

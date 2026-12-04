@@ -249,6 +249,14 @@ pub(super) struct Tools<'a> {
     pub(super) call: &'a Call,
 }
 
+pub(super) struct SchemaReportRequest<'a> {
+    pub(super) graph: GraphSelection,
+    pub(super) reasoning: bool,
+    pub(super) subject_classes: bool,
+    pub(super) timeout: Duration,
+    pub(super) ctx: &'a ErrorContext<'a>,
+}
+
 /// Arguments as a typed struct; schema violations are `bad-argument`.
 pub(super) fn parse<T: DeserializeOwned>(args: Map<String, Value>) -> Result<T, ToolError> {
     serde_json::from_value(Value::Object(args))
@@ -1084,11 +1092,13 @@ impl Tools<'_> {
         let report = self.schema_report(
             &ds,
             &snap,
-            graph.clone(),
-            reasoning,
-            subject_classes,
-            timeout,
-            &ctx,
+            SchemaReportRequest {
+                graph: graph.clone(),
+                reasoning,
+                subject_classes,
+                timeout,
+                ctx: &ctx,
+            },
         )?;
         let include_builtin = a.include_builtin.unwrap_or(false);
         let mut terms = Terms::new(&prefixes, 500);
@@ -1268,17 +1278,19 @@ impl Tools<'_> {
 
     /// The schema report of `snap`: the dataset's cached one when it matches, else a
     /// fresh one (which replaces the cache, as `/$/schema` does).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn schema_report(
         &self,
         ds: &Dataset,
         snap: &Arc<Snapshot>,
-        graph: GraphSelection,
-        reasoning: bool,
-        subject_classes: bool,
-        timeout: Duration,
-        ctx: &ErrorContext,
+        req: SchemaReportRequest<'_>,
     ) -> Result<Arc<SchemaReport>, ToolError> {
+        let SchemaReportRequest {
+            graph,
+            reasoning,
+            subject_classes,
+            timeout,
+            ctx,
+        } = req;
         self.info_endpoint(&ds.name)?;
         // a caller limited to some graphs gets a report of those, outside the cache
         let graphs = self
