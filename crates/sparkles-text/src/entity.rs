@@ -1506,8 +1506,9 @@ mod index_impl {
     }
 
     /// Verifies that the locked open file descriptor still refers to the current directory
-    /// entry at `lock_path` (preventing recovery from acting on an unlinked lock inode
-    /// after another creator already recovered and replaced `.entity.init.lock`).
+    /// entry at `lock_path` without reading locked bytes through a second handle
+    /// (preventing recovery from acting on an unlinked lock inode after another creator
+    /// already recovered and replaced `.entity.init.lock`).
     #[cfg(unix)]
     fn same_lock_file(locked: &std::fs::File, lock_path: &Path) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
@@ -1520,18 +1521,32 @@ mod index_impl {
         Ok(fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino())
     }
 
-    #[cfg(not(unix))]
-    fn same_lock_file(locked: &mut std::fs::File, lock_path: &Path) -> Result<bool> {
-        use std::io::{Read, Seek, SeekFrom};
-        locked.seek(SeekFrom::Start(0))?;
-        let mut fd_bytes = Vec::new();
-        locked.read_to_end(&mut fd_bytes)?;
-        let path_bytes = match std::fs::read(lock_path) {
-            Ok(b) => b,
+    #[cfg(windows)]
+    fn same_lock_file(locked: &std::fs::File, lock_path: &Path) -> Result<bool> {
+        use std::os::windows::fs::MetadataExt;
+        // On Windows `recover_abandoned_init` opens `lock_path` with `share_mode(0)`,
+        // preventing any other handle from unlinking or replacing `lock_path` while
+        // `locked` is open; compare handle and path metadata without reading locked bytes.
+        let fd_meta = locked.metadata()?;
+        let path_meta = match std::fs::symlink_metadata(lock_path) {
+            Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(EntityError::Io(e)),
         };
-        Ok(fd_bytes == path_bytes)
+        Ok(fd_meta.file_size() == path_meta.file_size()
+            && fd_meta.creation_time() == path_meta.creation_time()
+            && fd_meta.last_write_time() == path_meta.last_write_time())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn same_lock_file(locked: &std::fs::File, lock_path: &Path) -> Result<bool> {
+        let fd_meta = locked.metadata()?;
+        let path_meta = match std::fs::symlink_metadata(lock_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(EntityError::Io(e)),
+        };
+        Ok(fd_meta.len() == path_meta.len())
     }
 
     /// Cleans up an abandoned `create` directory left behind by an abrupt process exit
@@ -1567,8 +1582,31 @@ mod index_impl {
             return Ok(false);
         }
 
-        #[cfg_attr(unix, allow(unused_mut))]
-        let mut lock_file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        #[cfg(windows)]
+        let lock_file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Disallow read/write/delete sharing so a live creator rejects this open with
+            // ERROR_SHARING_VIOLATION and nobody can unlink or replace `lock_path` while
+            // recovery holds the handle.
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&lock_path)
+            {
+                Ok(f) => f,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(32) =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(EntityError::Io(e)),
+            }
+        };
+        #[cfg(not(windows))]
+        let lock_file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(EntityError::Io(e)),
@@ -1588,11 +1626,10 @@ mod index_impl {
         // Re-verify lock identity and directory invariants while holding the exclusive lock
         // to rule out races with a creator that completed or replaced `.entity.init.lock`
         // between `open` and `try_lock`.
-        #[cfg(unix)]
-        let lock_matches = same_lock_file(&lock_file, &lock_path)?;
-        #[cfg(not(unix))]
-        let lock_matches = same_lock_file(&mut lock_file, &lock_path)?;
-        if !lock_matches || dir.join(META_FILE_NAME).exists() || !all_entries_owned(dir)? {
+        if !same_lock_file(&lock_file, &lock_path)?
+            || dir.join(META_FILE_NAME).exists()
+            || !all_entries_owned(dir)?
+        {
             return Ok(false);
         }
         for &name in INIT_OWNED_FILES {
@@ -1600,8 +1637,16 @@ mod index_impl {
                 let _ = std::fs::remove_file(dir.join(name));
             }
         }
-        let _ = std::fs::remove_file(&lock_path);
-        drop(lock_file);
+        #[cfg(windows)]
+        {
+            drop(lock_file);
+            let _ = std::fs::remove_file(&lock_path);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&lock_path);
+            drop(lock_file);
+        }
         Ok(true)
     }
 
@@ -2195,10 +2240,12 @@ mod index_impl {
         /// Creates a new persistent multi-field entity index at `dir` (format version 3).
         ///
         /// Initializes inside an isolated sibling staging directory and atomically publishes
-        /// it into `dir` (which must not exist or must be empty). Never deletes unrelated
-        /// entries inside `dir`. An abrupt exit between publication and the final
-        /// `entity.meta` rename may leave init-owned files including `.entity.init.lock`,
-        /// which a subsequent `create` safely recovers once the OS releases the lock.
+        /// it into `dir` (which must not exist or must be empty) via directory rename, or
+        /// via no-clobber hard links when `dir` resolves to the current working directory so
+        /// the working directory inode is preserved. Never deletes unrelated entries inside
+        /// `dir`. An abrupt exit between publication and the final `entity.meta` rename may
+        /// leave init-owned files including `.entity.init.lock`, which a subsequent `create`
+        /// safely recovers once the OS releases the lock.
         pub fn create(dir: impl AsRef<Path>, config: EntityConfig) -> Result<Self> {
             Self::create_with_budget(dir, config, EntityMemoryBudget::default())
         }
