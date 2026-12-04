@@ -2094,7 +2094,7 @@ impl Catalog {
             #[cfg(test)]
             if let Some(path) = &self.path {
                 let len = f.metadata().map_or(0, |m| m.len());
-                CATALOG_SYNCS.with(|s| s.borrow_mut().push((path.clone(), len)));
+                let _ = CATALOG_SYNCS.try_with(|s| s.borrow_mut().push((path.clone(), len)));
             }
         }
         Ok(())

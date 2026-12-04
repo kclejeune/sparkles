@@ -94,8 +94,8 @@ sparkles-fmt = { workspace = true, features = ["fault-injection"] }
 
 [features]
 default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "backup", "backup-encryption", "fmt", "tls", "graphql", "embed-local", "mapping-sqlite", "mapping-parquet"]
-# Marker feature forwarded when `sparkles-mcp` is compiled in (keeps `auth` OAuth discovery
-# and `assistant` feature gates identical under `--no-default-features`).
+# Marker feature forwarded when `sparkles-mcp` is compiled in (enables `sparkles-memory-import`
+# and runtime `assistant`, `state`, and `evidence` hooks under `--no-default-features`).
 mcp = ["dep:sparkles-memory-import"]
 # Non-auth concurrency failpoints and mock model server used by downstream crate tests.
 failpoints = []

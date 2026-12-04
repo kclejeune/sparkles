@@ -60,6 +60,7 @@ pub(super) struct Recovery {
     index: Weak<IndexSlot>,
     slot: Weak<RecoverySlot>,
     quota: Weak<quota::Quota>,
+    cleanup: super::WriterCleanupContext,
     reserve: Option<u64>,
 }
 
@@ -85,6 +86,7 @@ impl Recovery {
             index: Arc::downgrade(&store.text),
             slot: Arc::downgrade(&store.text_recovery),
             quota: Arc::downgrade(&store.quota),
+            cleanup: store.writer_cleanup_context(),
             reserve: store.opts.min_free_disk_bytes,
         })
     }
@@ -206,13 +208,11 @@ impl Recovery {
         }
     }
 
-    fn lock<'a>(
-        &self,
-        writer: &'a Mutex<WriterState>,
-    ) -> Result<parking_lot::MutexGuard<'a, WriterState>> {
+    fn lock<'a>(&'a self, writer: &'a Mutex<WriterState>) -> Result<super::OwnedWriterGuard<'a>> {
         loop {
             self.check()?;
             if let Some(w) = writer.try_lock_for(Duration::from_millis(10)) {
+                let w = self.cleanup.wrap(writer, w);
                 if w.closed {
                     return Err(Error::Cancelled);
                 }
@@ -370,6 +370,7 @@ impl Recovery {
                 return;
             }
             if let Some(w) = writer.try_lock_for(Duration::from_millis(10)) {
+                let w = self.cleanup.wrap(&writer, w);
                 if w.closed {
                     return;
                 }

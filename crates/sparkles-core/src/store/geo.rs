@@ -575,6 +575,7 @@ impl Store {
             && snap.generation._base.is_none();
         let current = Arc::downgrade(&self.current);
         let writer = Arc::downgrade(&self.writer);
+        let cleanup = self.writer_cleanup_context();
         let group = self.group.as_ref().map(Arc::downgrade);
         let uid = snap.generation.uid;
         let failed = idx.clone();
@@ -620,7 +621,7 @@ impl Store {
                 // and a commit queued before now carries a view derived from the old one
                 // (X09 section 17.3). The writer lock keeps new commits out meanwhile.
                 let mut w = loop {
-                    let w = writer.lock();
+                    let w = cleanup.wrap(&writer, writer.lock());
                     if w.closed || superseded() {
                         drop(w);
                         idx.finish(epoch, None, None);

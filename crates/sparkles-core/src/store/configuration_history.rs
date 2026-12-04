@@ -132,7 +132,7 @@ impl Store {
         }
         preparation.check()?;
         let _admission = self.family.gate.try_admit()?;
-        let writer = preparation.lock(&self.writer)?;
+        let writer = self.wrap_writer_guard(preparation.lock(&self.writer)?);
         if writer.poisoned {
             return Err(Error::Poisoned);
         }

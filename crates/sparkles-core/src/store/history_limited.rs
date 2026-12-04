@@ -85,7 +85,7 @@ impl Store {
         let head = if committed_only {
             self.snapshot().commit
         } else {
-            limit.lock(&self.writer)?.head.seq
+            self.wrap_writer_guard(limit.lock(&self.writer)?).head.seq
         };
         let current = commit::generation_number(&self.snapshot().generation.name);
         let reconstructable = if let Some(history) = &self.history {
@@ -182,7 +182,7 @@ impl Store {
     /// reads never resolve against an unfenced pending head.
     fn head_under<C: crate::budgeted::Control>(&self, limit: &C) -> Result<CommitInfo> {
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
-        let mut w = limit.lock(&self.writer)?;
+        let mut w = self.wrap_writer_guard(limit.lock(&self.writer)?);
         if let Err(e) = self.finish_group(&mut w, |group| group.await_led_under(self, limit)) {
             limit.check(0)?;
             if limit.no_wait() && matches!(e, Error::WriterBusy) {

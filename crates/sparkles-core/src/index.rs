@@ -148,7 +148,7 @@ impl HintTrace {
 #[cfg(test)]
 impl Drop for HintTrace {
     fn drop(&mut self) {
-        HINT_TRACE.with(|trace| {
+        let _ = HINT_TRACE.try_with(|trace| {
             *trace.borrow_mut() = self.previous.take();
         });
     }
@@ -233,7 +233,7 @@ pub(crate) fn will_need(file: IoFile, m: &Mmap, off: usize, len: usize) -> bool 
     #[cfg(unix)]
     if len > 0 && off <= m.len() && len <= m.len() - off && io_hints() {
         #[cfg(test)]
-        HINT_TRACE.with(|trace| {
+        let _ = HINT_TRACE.try_with(|trace| {
             if let Some((mapping, spans)) = &*trace.borrow()
                 && *mapping == m.as_ptr() as usize
             {

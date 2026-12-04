@@ -416,7 +416,7 @@ async fn a_first_run_in_place_still_stops_at_its_timeout() {
     let s = server();
     let ds = s.state.attach("slow", DbType::Mem, None).unwrap();
     let mut data = String::new();
-    for i in 0..3000 {
+    for i in 0..600 {
         data.push_str(&format!("<urn:s{i}> <urn:p> {i} .\n"));
     }
     ds.store
@@ -426,8 +426,8 @@ async fn a_first_run_in_place_still_stops_at_its_timeout() {
             None,
         )])
         .unwrap();
-    // nine million pairs, each tested by an expression that no pair passes
-    let q = "SELECT ?a ?b WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y FILTER(?x + ?y < 0) }";
+    // 216 million triples, each tested by an expression that no triple passes
+    let q = "SELECT ?a ?b ?c WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y . ?c <urn:p> ?z FILTER(?x + ?y + ?z < 0) }";
     let key = crate::http::inline::QuickQueries::key("slow", q);
     let request = || {
         Request::post("/slow/sparql?timeout=0.2")

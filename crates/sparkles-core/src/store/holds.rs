@@ -52,7 +52,21 @@ pub struct HoldPublication(
 /// Keeps a store's published head free of uncertain durable writes during hold release.
 #[doc(hidden)]
 pub struct PublishedWriter {
-    _writer: parking_lot::ArcMutexGuard<parking_lot::RawMutex, super::WriterState>,
+    writer: Option<parking_lot::ArcMutexGuard<parking_lot::RawMutex, super::WriterState>>,
+    mutex: Arc<parking_lot::Mutex<super::WriterState>>,
+    cleanup: super::WriterCleanupContext,
+}
+
+impl Drop for PublishedWriter {
+    fn drop(&mut self) {
+        if let Some(mut w) = self.writer.take() {
+            if self.cleanup.take_pending() {
+                self.cleanup.apply(&mut w);
+            }
+            drop(w);
+        }
+        self.cleanup.drain_if_free(&self.mutex);
+    }
 }
 
 /// Puts the protection back to what `holds.json` records when an acquisition fails.
@@ -364,10 +378,16 @@ impl Store {
     #[doc(hidden)]
     pub fn try_pin_published_writer(&self) -> Option<PublishedWriter> {
         let writer = self.writer.try_lock_arc()?;
-        (!writer.poisoned
+        let ok = !self.branching.deleted.load(Ordering::Acquire)
+            && !writer.poisoned
             && writer.head.seq == self.snapshot().commit
-            && self.group.as_ref().is_none_or(|g| g.try_idle()))
-        .then_some(PublishedWriter { _writer: writer })
+            && self.group.as_ref().is_none_or(|g| g.try_idle());
+        let pinned = PublishedWriter {
+            writer: Some(writer),
+            mutex: self.writer.clone(),
+            cleanup: self.writer_cleanup_context(),
+        };
+        ok.then_some(pinned)
     }
 
     /// Release local holds of `owner` last acquired at least `grace_ms` milliseconds ago

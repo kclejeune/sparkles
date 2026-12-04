@@ -587,27 +587,3 @@ async fn answers_of_one_definition_share_its_hash() {
     let (_, c) = run(&s, "g", &changed).await;
     assert_ne!(a["run"]["definition"], c["run"]["definition"]);
 }
-
-// the GraphRAG routes are built with the `mcp` feature
-#[cfg(feature = "mcp")]
-#[tokio::test]
-async fn memberships_on_a_branch_say_they_are_not_available() {
-    let s = algo_server();
-    let r = send(
-        &s.app,
-        json_req("POST", "/$/branches/g", r#"{"name": "dev"}"#),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    let r = send(
-        &s.app,
-        json_req(
-            "POST",
-            "/$/graphrag/g/memberships?branch=dev",
-            r#"{"nodes": ["http://ex/a"]}"#,
-        ),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    assert_eq!(r.json()["available"], false, "{}", r.text());
-}

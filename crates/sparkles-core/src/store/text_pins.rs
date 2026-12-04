@@ -78,7 +78,7 @@ impl Store {
     pub(super) fn text_pin_writer(
         &self,
         controls: &crate::history::HistoryOptions,
-    ) -> Result<MutexGuard<'_, WriterState>> {
+    ) -> Result<WriterLockGuard<'_>> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         let options = crate::guard::WriteOptions {
             cancel: controls.cancel.clone(),
@@ -90,7 +90,7 @@ impl Store {
             memory: None,
             held: 0,
         };
-        let mut writer = limit.lock(&self.writer)?;
+        let mut writer = self.wrap_writer_guard(limit.lock(&self.writer)?);
         self.drain_group(&mut writer, Some(&options))?;
         if writer.closed {
             return Err(Error::Cancelled);
