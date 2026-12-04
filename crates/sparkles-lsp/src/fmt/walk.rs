@@ -102,7 +102,7 @@ pub fn collect(paths: &[PathBuf], cwd: &Path, ignores: &Arc<Ignores>) -> (Vec<In
     )
 }
 
-/// [`collect`] for another command: a walk visits the files `takes` accepts, and an
+/// Walks `paths` for a command, visiting the files `takes` accepts; an
 /// empty directory is an error that says there is nothing to do (`verb`, `verb.0` the
 /// verb and `verb.1` its participle) and lists `extensions`.
 pub fn collect_with(
