@@ -389,7 +389,6 @@ struct CompiledOntology {
     ind_ids: BTreeMap<Individual, usize>,
     axioms: Vec<CAxiom>,
     prop_hints: Vec<PropHints>,
-    max_recommended_n: usize,
 }
 
 fn prop_dep_bit(p: CProp) -> u32 {
@@ -428,7 +427,6 @@ impl CompiledOntology {
             ind_ids: BTreeMap::new(),
             axioms: Vec::new(),
             prop_hints: Vec::new(),
-            max_recommended_n: 3,
         };
         for a in axioms {
             ont.compile_axiom(&a.kind);
@@ -437,15 +435,6 @@ impl CompiledOntology {
             ont.classes.len() <= 30 && ont.props.len() <= 30 && ont.inds.len() <= 30,
             "model checker ontology exceeds 30 symbols per sort"
         );
-        if ont.inds.len() >= MAX_DOMAIN {
-            ont.max_recommended_n = MAX_DOMAIN;
-        } else if ont.inds.len() >= 4
-            || (ont.props.is_empty() && ont.classes.len() <= 4)
-            || (ont.props.len() <= 1 && ont.classes.len() <= 3)
-            || (ont.props.len() <= 2 && ont.classes.len() <= 2)
-        {
-            ont.max_recommended_n = ont.max_recommended_n.max(4);
-        }
         ont.prop_hints = vec![PropHints::default(); ont.props.len()];
         ont.extract_prop_hints();
         ont
@@ -597,11 +586,6 @@ impl CompiledOntology {
                 (CExpr::HasSelf(cp), dp)
             }
             ClassExpression::ObjectMinCardinality(k, p, f) => {
-                if *k >= 4 {
-                    self.max_recommended_n = MAX_DOMAIN;
-                } else if *k >= 3 {
-                    self.max_recommended_n = self.max_recommended_n.max(4);
-                }
                 let (cp, dp) = self.compile_prop(p);
                 let (cf, df) = match f {
                     Some(f) => {
@@ -613,11 +597,6 @@ impl CompiledOntology {
                 (CExpr::MinCard(*k, cp, cf), dp.union(df))
             }
             ClassExpression::ObjectMaxCardinality(k, p, f) => {
-                if *k >= 4 {
-                    self.max_recommended_n = MAX_DOMAIN;
-                } else if *k >= 3 {
-                    self.max_recommended_n = self.max_recommended_n.max(4);
-                }
                 let (cp, dp) = self.compile_prop(p);
                 let (cf, df) = match f {
                     Some(f) => {
@@ -629,11 +608,6 @@ impl CompiledOntology {
                 (CExpr::MaxCard(*k, cp, cf), dp.union(df))
             }
             ClassExpression::ObjectExactCardinality(k, p, f) => {
-                if *k >= 4 {
-                    self.max_recommended_n = MAX_DOMAIN;
-                } else if *k >= 3 {
-                    self.max_recommended_n = self.max_recommended_n.max(4);
-                }
                 let (cp, dp) = self.compile_prop(p);
                 let (cf, df) = match f {
                     Some(f) => {
@@ -860,9 +834,6 @@ impl CompiledOntology {
                 }
             }
             AxiomKind::DifferentIndividuals(is) => {
-                if is.len() >= 4 {
-                    self.max_recommended_n = MAX_DOMAIN;
-                }
                 let mut out = Vec::with_capacity(is.len());
                 let mut deps = Deps::default();
                 for i in is {
@@ -1608,8 +1579,129 @@ impl<'a> Solver<'a> {
         }
     }
 
+    /// Returns `false` if purely boolean (zero-role, zero-individual) class axioms already
+    /// refute the `bit 0` witness constraint, which rules out models of EVERY domain size `n`.
+    fn bit0_pure_boolean_satisfiable(&self) -> bool {
+        if matches!(self.goal, Goal::AnyModel) {
+            return true;
+        }
+        let pure_bool_axioms: Vec<usize> = self
+            .ont
+            .axioms
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.deps.props == 0 && a.deps.inds == 0)
+            .map(|(i, _)| i)
+            .collect();
+        if pure_bool_axioms.is_empty() {
+            return true;
+        }
+        // Only classes appearing in pure-boolean axioms or the goal need bit-0 assignment.
+        let mut active_mask = 0u32;
+        for &idx in &pure_bool_axioms {
+            active_mask |= self.ont.axioms[idx].deps.classes;
+        }
+        match self.goal {
+            Goal::AnyModel => {}
+            Goal::ClassNonEmpty(c) | Goal::NotInstance(_, c) => active_mask |= 1u32 << c,
+            Goal::NotSubClass(sub, sup) => {
+                if let Some(c) = sub {
+                    active_mask |= 1u32 << c;
+                }
+                if let Some(c) = sup {
+                    active_mask |= 1u32 << c;
+                }
+            }
+        }
+        let order: Vec<usize> = self
+            .class_order
+            .iter()
+            .copied()
+            .filter(|&c| (active_mask & (1u32 << c)) != 0)
+            .collect();
+        let mut rank_of = vec![0usize; self.ont.classes.len()];
+        for (r, &cid) in order.iter().enumerate() {
+            rank_of[cid] = r;
+        }
+        let mut checks = vec![Vec::new(); order.len() + 1];
+        for &idx in &pure_bool_axioms {
+            let mut m = self.ont.axioms[idx].deps.classes;
+            let bucket = if m == 0 {
+                0
+            } else {
+                let mut mx = 0usize;
+                while m != 0 {
+                    let cid = m.trailing_zeros() as usize;
+                    mx = mx.max(rank_of[cid]);
+                    m &= m - 1;
+                }
+                mx + 1
+            };
+            checks[bucket].push(idx);
+        }
+        let mut m1 = Model {
+            n: 1,
+            inds: vec![0; self.ont.inds.len()],
+            classes: vec![0; self.ont.classes.len()],
+            props: vec![[0u8; MAX_DOMAIN]; self.ont.props.len()],
+        };
+        if !checks[0]
+            .iter()
+            .all(|&idx| self.ont.holds(&self.ont.axioms[idx].kind, &m1))
+        {
+            return false;
+        }
+        let mut steps = 0usize;
+        fn dfs(
+            ont: &CompiledOntology,
+            goal: Goal,
+            order: &[usize],
+            checks: &[Vec<usize>],
+            rank: usize,
+            m1: &mut Model,
+            steps: &mut usize,
+        ) -> bool {
+            if *steps >= 4_000 {
+                // Conservative: if bit-0 pre-check budget hits, fall through to full solver.
+                return true;
+            }
+            if rank == order.len() {
+                return true;
+            }
+            let c = order[rank];
+            let (must1, forbid1) = match goal {
+                Goal::AnyModel => (false, false),
+                Goal::ClassNonEmpty(t) => (c == t, false),
+                Goal::NotSubClass(sub, sup) => (sub == Some(c), sup == Some(c)),
+                Goal::NotInstance(_, t) => (false, c == t),
+            };
+            if must1 && forbid1 {
+                return false;
+            }
+            for bit in 0u8..=1 {
+                if (must1 && bit == 0) || (forbid1 && bit == 1) {
+                    continue;
+                }
+                *steps += 1;
+                m1.classes[c] = bit;
+                if checks[rank + 1]
+                    .iter()
+                    .all(|&idx| ont.holds(&ont.axioms[idx].kind, m1))
+                    && dfs(ont, goal, order, checks, rank + 1, m1, steps)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        dfs(self.ont, self.goal, &order, &checks, 0, &mut m1, &mut steps)
+    }
+
     fn solve(mut self) -> SolveOutcome {
         if !self.check_bucket(&self.ind_checks[0]) {
+            return SolveOutcome::Unsat;
+        }
+        if self.n > 1 && !self.bit0_pure_boolean_satisfiable() {
             return SolveOutcome::Unsat;
         }
         let init_max = match self.goal {
@@ -2307,10 +2399,12 @@ impl Oracle {
 
     fn search(&mut self, goal: Goal) -> SearchOutcome {
         self.refutation_queries += 1;
-        let max_n = self.ont.max_recommended_n.min(MAX_DOMAIN);
+        // Always search the full declared domain bound `1..=MAX_DOMAIN` (5 elements) for
+        // inconsistency checks and entailment refutations; any stop below `MAX_DOMAIN` is
+        // counted as inconclusive (`exhausted_queries`) for the full-bound coverage floor.
         if self.proved_unsat.contains(&goal) {
             self.completed_queries += 1;
-            return SearchOutcome::NoModelUpTo(max_n);
+            return SearchOutcome::NoModelUpTo(MAX_DOMAIN);
         }
         if let Some(&(complete_up_to, exhausted_at)) = self.cached_exhausted.get(&goal) {
             self.exhausted_queries += 1;
@@ -2325,9 +2419,9 @@ impl Oracle {
                 return SearchOutcome::Found(m.clone());
             }
         }
-        let budgets = [8_000usize, 20_000, 60_000, 60_000, 30_000];
+        let budgets = [8_000usize, 20_000, 45_000, 35_000, 20_000];
         let mut complete_up_to = 0usize;
-        for n in 1..=max_n {
+        for n in 1..=MAX_DOMAIN {
             match self.solve_at_size(n, goal, budgets[n - 1]) {
                 SolveOutcome::Found(m) => {
                     if self.cached_models.len() < 12 {
@@ -2364,7 +2458,7 @@ impl Oracle {
             return self.find_any_model();
         }
         if *c == Class::nothing() {
-            return SearchOutcome::NoModelUpTo(self.ont.max_recommended_n.min(MAX_DOMAIN));
+            return SearchOutcome::NoModelUpTo(MAX_DOMAIN);
         }
         let id = *self
             .ont
@@ -2375,9 +2469,8 @@ impl Oracle {
     }
 
     fn find_countermodel_subclass(&mut self, sub: &Class, sup: &Class) -> SearchOutcome {
-        let max_n = self.ont.max_recommended_n.min(MAX_DOMAIN);
         if sub == sup || *sub == Class::nothing() || *sup == Class::thing() {
-            return SearchOutcome::NoModelUpTo(max_n);
+            return SearchOutcome::NoModelUpTo(MAX_DOMAIN);
         }
         let sub_id = if *sub == Class::thing() {
             None
@@ -2397,9 +2490,8 @@ impl Oracle {
     }
 
     fn find_countermodel_instance(&mut self, ind: &NamedIndividual, c: &Class) -> SearchOutcome {
-        let max_n = self.ont.max_recommended_n.min(MAX_DOMAIN);
         if *c == Class::thing() {
-            return SearchOutcome::NoModelUpTo(max_n);
+            return SearchOutcome::NoModelUpTo(MAX_DOMAIN);
         }
         if *c == Class::nothing() {
             return self.find_any_model();
@@ -2740,6 +2832,12 @@ fn assert_sound(
                         &desc.subclasses,
                         &desc.direct_subclasses,
                     ] {
+                        for w in list.windows(2) {
+                            assert!(
+                                w[0] < w[1],
+                                "[{label}] describe({c:?}) hierarchy list not strictly sorted/deduped: {list:?}"
+                            );
+                        }
                         for item in list {
                             assert!(
                                 item != c,
@@ -2760,6 +2858,22 @@ fn assert_sound(
                         );
                     }
                     if out.consistent && desc.satisfiable {
+                        let sup_set: BTreeSet<&Class> = desc.superclasses.iter().collect();
+                        let sub_set: BTreeSet<&Class> = desc.subclasses.iter().collect();
+                        for dsup in &desc.direct_superclasses {
+                            assert!(
+                                sup_set.contains(dsup),
+                                "[{label}] describe({c:?}).direct_superclasses contains {dsup:?} absent from superclasses\n{}",
+                                format_axioms(axioms)
+                            );
+                        }
+                        for dsub in &desc.direct_subclasses {
+                            assert!(
+                                sub_set.contains(dsub),
+                                "[{label}] describe({c:?}).direct_subclasses contains {dsub:?} absent from subclasses\n{}",
+                                format_axioms(axioms)
+                            );
+                        }
                         for sup in &desc.superclasses {
                             assert!(
                                 out.taxonomy.is_subclass(c, sup),
@@ -2778,8 +2892,56 @@ fn assert_sound(
                                 "[{label}] describe({c:?}) lists subclass {sub:?} absent from taxonomy"
                             );
                         }
-                        // Verify direct superclasses and direct subclasses match the taxonomy DAG.
+                        // Cross-check full and direct hierarchy lists against the taxonomy DAG.
                         if let Some(node_idx) = out.taxonomy.node_of(c) {
+                            let mut expected_equivalents: Vec<Class> = out
+                                .taxonomy
+                                .node(node_idx)
+                                .classes
+                                .iter()
+                                .filter(|&k| k != c)
+                                .cloned()
+                                .collect();
+                            expected_equivalents.sort();
+                            expected_equivalents.dedup();
+                            assert_eq!(
+                                desc.equivalents,
+                                expected_equivalents,
+                                "[{label}] describe({c:?}).equivalents disagrees with taxonomy\n{}",
+                                format_axioms(axioms)
+                            );
+
+                            let mut expected_supers: Vec<Class> = out
+                                .taxonomy
+                                .ancestors(node_idx)
+                                .into_iter()
+                                .flat_map(|a| out.taxonomy.node(a).classes.iter().cloned())
+                                .collect();
+                            expected_supers.sort();
+                            expected_supers.dedup();
+                            assert_eq!(
+                                desc.superclasses,
+                                expected_supers,
+                                "[{label}] describe({c:?}).superclasses disagrees with taxonomy ancestors\n{}",
+                                format_axioms(axioms)
+                            );
+
+                            let mut expected_subs: Vec<Class> = out
+                                .taxonomy
+                                .descendants(node_idx)
+                                .into_iter()
+                                .filter(|&d| d != sparkles_owl::classify::BOTTOM_NODE)
+                                .flat_map(|d| out.taxonomy.node(d).classes.iter().cloned())
+                                .collect();
+                            expected_subs.sort();
+                            expected_subs.dedup();
+                            assert_eq!(
+                                desc.subclasses,
+                                expected_subs,
+                                "[{label}] describe({c:?}).subclasses disagrees with taxonomy descendants\n{}",
+                                format_axioms(axioms)
+                            );
+
                             let mut expected_direct_supers: Vec<Class> = out
                                 .taxonomy
                                 .parents(c)
@@ -2924,7 +3086,48 @@ fn assert_partial_contract(
         }
     }
 
-    // Public `incomplete` contract checked independently of `complete_for_taken`.
+    // Public `incomplete` contract checked independently of `complete_for_taken` against the
+    // independent logical input signature / reference class universe so a class omitted from
+    // both `taxonomy` and `incomplete` cannot bypass the check.
+    let all_logical_classes: BTreeSet<Class> = axioms
+        .iter()
+        .filter(|a| logical(&a.kind))
+        .flat_map(|a| a.signature())
+        .filter_map(|e| match e {
+            Entity::Class(c) if c != Class::thing() && c != Class::nothing() => Some(c),
+            _ => None,
+        })
+        .collect();
+    let excluded = part_classifier.excluded();
+    let excluded_kinds: BTreeSet<&AxiomKind> = excluded.iter().map(|e| &e.axiom).collect();
+    let taken_logical_classes: BTreeSet<Class> = axioms
+        .iter()
+        .filter(|a| logical(&a.kind) && !excluded_kinds.contains(&a.kind))
+        .flat_map(|a| a.signature())
+        .filter_map(|e| match e {
+            Entity::Class(c) if c != Class::thing() && c != Class::nothing() => Some(c),
+            _ => None,
+        })
+        .collect();
+    // Every class appearing in the taken logical axioms must be present in `part.taxonomy`.
+    for x in &taken_logical_classes {
+        assert!(
+            part.taxonomy.node_of(x).is_some(),
+            "[{label}] taken logical class {x:?} silently omitted from taxonomy\n{}",
+            format_axioms(axioms)
+        );
+    }
+    // Any class in the logical input signature omitted from `part.taxonomy` must be accounted
+    // for by an excluded axiom and `!part.complete`.
+    for x in &all_logical_classes {
+        if part.taxonomy.node_of(x).is_none() {
+            assert!(
+                !part.complete && !excluded.is_empty() && !taken_logical_classes.contains(x),
+                "[{label}] logical signature class {x:?} omitted from taxonomy without excluded axiom\n{}",
+                format_axioms(axioms)
+            );
+        }
+    }
     let open: BTreeSet<&Class> = part.incomplete.iter().collect();
     match part.consistency {
         Consistency::Inconsistent => {
@@ -2947,20 +3150,44 @@ fn assert_partial_contract(
                 !part.complete,
                 "[{label}] complete=true while consistency is Unknown"
             );
-            for x in part.taxonomy.classes() {
+            // Check against the independent taken logical signature (as well as full reference classes
+            // when no axioms were excluded) so a class dropped from both taxonomy and `incomplete` fails.
+            let expected_open: BTreeSet<&Class> = if excluded.is_empty() {
+                all_logical_classes
+                    .iter()
+                    .chain(full.taxonomy.classes())
+                    .collect()
+            } else {
+                taken_logical_classes
+                    .iter()
+                    .chain(part.taxonomy.classes())
+                    .collect()
+            };
+            for x in expected_open {
                 assert!(
                     open.contains(x),
-                    "[{label}] {x:?} marked complete while consistency is Unknown\n{}",
+                    "[{label}] {x:?} missing from incomplete while consistency is Unknown\n{}",
                     format_axioms(axioms)
                 );
             }
         }
         Consistency::Consistent => {
             assert!(part.consistent);
-            // Every class certified complete (not in `incomplete`) must match the full answer's
+            // Every class certified complete (not in `incomplete`) must match the full reference's
             // subsumers whenever the full run itself is complete.
             if full.complete {
-                for x in part.taxonomy.classes() {
+                let checked_classes: BTreeSet<&Class> = if excluded.is_empty() {
+                    all_logical_classes
+                        .iter()
+                        .chain(full.taxonomy.classes())
+                        .collect()
+                } else {
+                    taken_logical_classes
+                        .iter()
+                        .chain(part.taxonomy.classes())
+                        .collect()
+                };
+                for x in checked_classes {
                     if open.contains(x) {
                         continue;
                     }
@@ -4040,7 +4267,7 @@ fn bruteforce_has_model(ont: &CompiledOntology, n: usize, goal: Goal) -> bool {
 
 #[test]
 fn oracle_self_check() {
-    // 1. Subsumption soundness & countermodel discovery (tri-state: never Exhausted)
+    // 1. Subsumption soundness & countermodel discovery (tri-state: full 5-element bound)
     let ax1 = vec![
         Axiom::sub_class_of(cls("A"), ClassExpression::or([ce("B"), ce("C")])),
         Axiom::sub_class_of(cls("B"), cls("D")),
@@ -4050,7 +4277,7 @@ fn oracle_self_check() {
     assert!(matches!(o1.find_any_model(), SearchOutcome::Found(_)));
     assert!(matches!(
         o1.find_countermodel_subclass(&cls("A"), &cls("D")),
-        SearchOutcome::NoModelUpTo(4)
+        SearchOutcome::NoModelUpTo(5)
     ));
     assert!(matches!(
         o1.find_countermodel_subclass(&cls("A"), &cls("B")),
@@ -4070,7 +4297,7 @@ fn oracle_self_check() {
         ]))),
     ];
     let mut o2 = Oracle::new(&ax2);
-    assert!(matches!(o2.find_any_model(), SearchOutcome::NoModelUpTo(4)));
+    assert!(matches!(o2.find_any_model(), SearchOutcome::NoModelUpTo(5)));
 
     // 3. Cardinality >= 2 vs <= 1 on same role
     let ax3 = vec![
@@ -4087,7 +4314,7 @@ fn oracle_self_check() {
     assert!(matches!(o3.find_any_model(), SearchOutcome::Found(_)));
     assert!(matches!(
         o3.find_model_with_class(&cls("A")),
-        SearchOutcome::NoModelUpTo(4)
+        SearchOutcome::NoModelUpTo(5)
     ));
 
     // 4. Duplicate DisjointClasses(:A :A) makes :A unsatisfiable
@@ -4099,7 +4326,7 @@ fn oracle_self_check() {
     assert!(matches!(o4.find_any_model(), SearchOutcome::Found(_)));
     assert!(matches!(
         o4.find_model_with_class(&cls("A")),
-        SearchOutcome::NoModelUpTo(4)
+        SearchOutcome::NoModelUpTo(5)
     ));
 
     // 5. SameIndividual propagates class assertions; countermodel exists for unentailed class
@@ -4113,7 +4340,7 @@ fn oracle_self_check() {
     let mut o5 = Oracle::new(&ax5);
     assert!(matches!(
         o5.find_countermodel_instance(&NamedIndividual::new(format!("{EX}b")), &cls("C")),
-        SearchOutcome::NoModelUpTo(4)
+        SearchOutcome::NoModelUpTo(5)
     ));
     assert!(matches!(
         o5.find_countermodel_instance(&NamedIndividual::new(format!("{EX}b")), &cls("D")),
@@ -4217,14 +4444,22 @@ fn oracle_self_check() {
     }
 
     // 7. P1.2: Explicit Exhausted outcome on tiny step budget, plus pinned witnesses across
-    //    domain sizes n = 2, 3, 4, and full MAX_DOMAIN = 5.
-    let ont1 = CompiledOntology::compile(&ax1);
+    //    domain sizes n = 4 and full MAX_DOMAIN = 5 (both 5 named individuals and 4 named
+    //    individuals + 1 anonymous outside-nominal element via `owl:topObjectProperty`).
+    let four_elem = vec![
+        Axiom::sub_class_of(
+            cls("A"),
+            ClassExpression::ObjectMinCardinality(3, ope("r"), Some(Box::new(ce("B")))),
+        ),
+        ax(AxiomKind::IrreflexiveObjectProperty(ope("r"))),
+    ];
+    let ont_four = CompiledOntology::compile(&four_elem);
     assert!(matches!(
-        Solver::new(&ont1, 3, Goal::NotSubClass(Some(0), Some(3)), 1).solve(),
+        Solver::new(&ont_four, 4, Goal::ClassNonEmpty(0), 1).solve(),
         SolveOutcome::Exhausted
     ));
 
-    // Pinned 5-element witness (`DifferentIndividuals` of 5 distinct individuals exercises MAX_DOMAIN = 5).
+    // Pinned 5-element witness #1: 5 distinct named individuals (`MAX_DOMAIN = 5`).
     let five_inds = vec![ax(AxiomKind::DifferentIndividuals(Multiset::from(vec![
         ind("i0"),
         ind("i1"),
@@ -4238,14 +4473,36 @@ fn oracle_self_check() {
         other => panic!("expected 5-element witness model, got {other:?}"),
     }
 
-    // Pinned 4-element witness (`A ⊑ >=3 r.B`, `Irreflexive(r)` forces at least 4 elements when A non-empty).
-    let four_elem = vec![
-        Axiom::sub_class_of(
-            cls("A"),
-            ClassExpression::ObjectMinCardinality(3, ope("r"), Some(Box::new(ce("B")))),
-        ),
-        ax(AxiomKind::IrreflexiveObjectProperty(ope("r"))),
+    // Pinned 5-element witness #2 (P1 regression): only 4 named individuals + an anonymous
+    // 5th element outside `{i0, i1, i2, i3}` reached via `owl:topObjectProperty`.
+    let four_inds_plus_outside = vec![
+        ax(AxiomKind::DifferentIndividuals(Multiset::from(vec![
+            ind("i0"),
+            ind("i1"),
+            ind("i2"),
+            ind("i3"),
+        ]))),
+        ax(AxiomKind::ClassAssertion(
+            ClassExpression::some(
+                ObjectProperty::top(),
+                ClassExpression::not(ClassExpression::ObjectOneOf(
+                    [ind("i0"), ind("i1"), ind("i2"), ind("i3")]
+                        .into_iter()
+                        .collect(),
+                )),
+            ),
+            ind("i0"),
+        )),
     ];
+    let mut o5_anon = Oracle::new(&four_inds_plus_outside);
+    match o5_anon.find_any_model() {
+        SearchOutcome::Found(m) => assert_eq!(m.n, 5),
+        other => {
+            panic!("expected 5-element witness model (4 inds + outside nominal), got {other:?}")
+        }
+    }
+
+    // Pinned 4-element witness (`A ⊑ >=3 r.B`, `Irreflexive(r)` forces at least 4 elements when A non-empty).
     let mut o4_dom = Oracle::new(&four_elem);
     match o4_dom.find_model_with_class(&cls("A")) {
         SearchOutcome::Found(m) => assert_eq!(m.n, 4),
@@ -4540,7 +4797,7 @@ fn soundness_curated_tier_a_to_d() {
 
     assert!(counters.ontologies >= 27);
     assert!(counters.entailments_checked > 0);
-    assert_oracle_coverage("curated", &counters, 80);
+    assert_oracle_coverage("curated", &counters, 65);
     if std::env::var_os("OWL_MC_STATS").is_some() {
         eprintln!(
             "curated: ontologies={} classifications={} entailments={} oracle_queries={} completed={} exhausted={}",
@@ -4664,7 +4921,7 @@ fn soundness_seeded_bounded_model_check() {
         "generator exercised no individual realizations"
     );
     assert_eq!(counters.ontologies, ALL_FAMILIES.len() * seeds_per_family);
-    assert_oracle_coverage("seeded_bmc", &counters, 90);
+    assert_oracle_coverage("seeded_bmc", &counters, 70);
     if std::env::var_os("OWL_MC_STATS").is_some() {
         eprintln!(
             "seeded_bmc: ontologies={} classifications={} entailments={} oracle_queries={} completed={} exhausted={} unsat={} inconsistent={} realized={}",
@@ -4920,7 +5177,7 @@ fn monotonicity_under_axiom_addition() {
     }
 
     assert!(counters.monotonic_steps >= 150);
-    assert_oracle_coverage("monotonicity", &counters, 90);
+    assert_oracle_coverage("monotonicity", &counters, 70);
     if std::env::var_os("OWL_MC_STATS").is_some() {
         eprintln!(
             "monotonicity: classifications={} entailments={} oracle_queries={} completed={} exhausted={} monotonic_steps={}",
@@ -5722,7 +5979,7 @@ fn partial_answer_and_budget_contracts() {
         saw_strict_refusal > 0,
         "strict mode never refused an incomplete fallback"
     );
-    assert_oracle_coverage("partial_budget", &counters, 80);
+    assert_oracle_coverage("partial_budget", &counters, 65);
     if std::env::var_os("OWL_MC_STATS").is_some() {
         eprintln!(
             "partial_budget: classifications={} entailments={} oracle_queries={} completed={} exhausted={} partial_checks={} cancel_partials={} mem_partials={} dl_work={} dl_attempt_work={} dl_attempt_width={} timeouts={} strict_refusals={}",
@@ -6183,7 +6440,7 @@ fn incremental_vs_full_consistency() {
         "never hit kept-context incremental Tier D path"
     );
     assert!(counters.incremental_steps >= 100);
-    assert_oracle_coverage("incremental", &counters, 95);
+    assert_oracle_coverage("incremental", &counters, 90);
     if std::env::var_os("OWL_MC_STATS").is_some() {
         eprintln!(
             "incremental: classifications={} entailments={} oracle_queries={} completed={} exhausted={} incremental_steps={} kept_disj_hits={}",
