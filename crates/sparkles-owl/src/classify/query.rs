@@ -6,8 +6,8 @@ use super::Saturation;
 use super::index::{BOTTOM, Ex, Node, TOP};
 use crate::model::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// Cached top and inferred-bottom closures for [`Saturation::describe`], matching the
 /// taxonomy's equivalence-inferred bottom propagation and upward top lifting.
@@ -137,11 +137,10 @@ impl ReverseIndex {
     }
 }
 
-#[derive(Debug)]
-enum ReverseIndexState {
-    Built(Box<ReverseIndex>),
-    Refused,
-}
+const REV_UNBUILT: u8 = 0;
+const REV_BUILDING: u8 = 1;
+const REV_BUILT: u8 = 2;
+const REV_REFUSED: u8 = 3;
 
 /// Per-saturation query caches and lazy reverse index state, cleared whenever a new
 /// saturation run begins, finishes, or invalidates.
@@ -149,7 +148,10 @@ enum ReverseIndexState {
 pub(super) struct QueryCache {
     closure: OnceLock<QueryClosure>,
     seen_describe: AtomicBool,
-    reverse: OnceLock<ReverseIndexState>,
+    rev_state: AtomicU8,
+    reverse: OnceLock<Box<ReverseIndex>>,
+    #[cfg(test)]
+    admitted_peak: AtomicUsize,
 }
 
 impl QueryCache {
@@ -158,75 +160,260 @@ impl QueryCache {
     }
 
     fn reverse_bytes(&self) -> usize {
-        match self.reverse.get() {
-            Some(ReverseIndexState::Built(rev)) => rev.retained_bytes,
-            Some(ReverseIndexState::Refused) | None => 0,
+        if self.rev_state.load(Ordering::Acquire) == REV_BUILT {
+            self.reverse.get().map_or(0, |rev| rev.retained_bytes)
+        } else {
+            0
         }
     }
 }
 
-/// Memory budget and pool charge state captured from the last completed run on a
-/// [`Saturation`], used to pre-admit and charge lazy reverse index construction.
-#[derive(Default)]
-pub(super) struct QueryBudget {
-    base_memory: usize,
-    max_memory: Option<usize>,
-    charge: Option<Weak<dyn Fn(usize) -> bool + Send + Sync>>,
-    paid: parking_lot::Mutex<usize>,
+/// Shared live-memory ledger linking a completed run's [`QueryBudget`] on [`Saturation`]
+/// with its [`AdmittedClassification`](super::AdmittedClassification) so deferred
+/// coverage/unmapped passes and lazy reverse-index construction account for each other's
+/// simultaneous live bytes against `Limits::max_memory` without holding any lock across
+/// caller charge callbacks.
+#[derive(Debug, Default)]
+pub(crate) struct SharedQueryLedger {
+    state: parking_lot::Mutex<LedgerState>,
 }
 
-impl QueryBudget {
-    pub(super) fn new(
+#[derive(Debug, Default)]
+struct LedgerState {
+    cache_live: usize,
+    admitted_extra: usize,
+}
+
+impl SharedQueryLedger {
+    pub(crate) fn cache_live(&self) -> usize {
+        self.state.lock().cache_live
+    }
+
+    pub(crate) fn admitted_extra(&self) -> usize {
+        self.state.lock().admitted_extra
+    }
+
+    pub(crate) fn set_cache_live(&self, bytes: usize) {
+        self.state.lock().cache_live = bytes;
+    }
+
+    pub(crate) fn set_admitted_extra(&self, bytes: usize) {
+        self.state.lock().admitted_extra = bytes;
+    }
+
+    /// Atomically checks `base_memory + st.admitted_extra + next_cache_live <= max_memory`
+    /// and reserves `st.cache_live = next_cache_live`, returning the previous `cache_live`.
+    fn try_reserve_cache(
+        &self,
+        base_memory: usize,
+        next_cache_live: usize,
+        max_memory: Option<usize>,
+    ) -> Option<usize> {
+        let mut st = self.state.lock();
+        let total = base_memory
+            .checked_add(st.admitted_extra)?
+            .checked_add(next_cache_live)?;
+        if max_memory.is_some_and(|max| total > max) {
+            return None;
+        }
+        let prev = st.cache_live;
+        st.cache_live = next_cache_live;
+        Some(prev)
+    }
+
+    /// Atomically checks `admitted_peak + st.cache_live <= max_memory` and reserves
+    /// `st.admitted_extra = next_admitted_extra`, returning the combined live peak.
+    pub(crate) fn try_reserve_admitted(
+        &self,
+        admitted_peak: usize,
+        next_admitted_extra: usize,
+        max_memory: Option<usize>,
+    ) -> Option<usize> {
+        let mut st = self.state.lock();
+        let combined = admitted_peak.checked_add(st.cache_live)?;
+        if max_memory.is_some_and(|max| combined > max) {
+            return None;
+        }
+        st.admitted_extra = next_admitted_extra;
+        Some(combined)
+    }
+}
+
+/// Memory budget and pool charge state for lazy reverse-index construction.
+///
+/// [`QueryBudget::Disabled`] is distinct from an unbounded [`QueryBudget::Active`] run so
+/// an uninitialized, in-flight, or errored saturation (even one that retained a clean
+/// saturation before a late poll or coverage error) never silently falls back to unlimited
+/// reverse-index allocation.
+#[derive(Default)]
+pub(super) enum QueryBudget {
+    #[default]
+    Disabled,
+    Active {
         base_memory: usize,
         max_memory: Option<usize>,
         charge: Option<Weak<dyn Fn(usize) -> bool + Send + Sync>>,
-        paid: usize,
-    ) -> Self {
-        Self {
+        /// Freshly charged peak bytes owned by this cache budget (always starts at `0`;
+        /// never borrows stale saturation peak slack that the caller may have shrunk or
+        /// spent on deferred coverage).
+        cache_paid: AtomicUsize,
+        ledger: Arc<SharedQueryLedger>,
+    },
+}
+
+impl Drop for QueryBudget {
+    fn drop(&mut self) {
+        if let QueryBudget::Active { ledger, .. } = self {
+            ledger.set_cache_live(0);
+        }
+    }
+}
+
+impl QueryBudget {
+    pub(super) fn disabled() -> Self {
+        Self::Disabled
+    }
+
+    pub(super) fn active(
+        base_memory: usize,
+        max_memory: Option<usize>,
+        charge: Option<Weak<dyn Fn(usize) -> bool + Send + Sync>>,
+    ) -> (Self, Arc<SharedQueryLedger>) {
+        let ledger = Arc::new(SharedQueryLedger::default());
+        (
+            Self::Active {
+                base_memory,
+                max_memory,
+                charge,
+                cache_paid: AtomicUsize::new(0),
+                ledger: ledger.clone(),
+            },
+            ledger,
+        )
+    }
+
+    pub(super) fn update_base_memory(&mut self, new_base: usize) {
+        if let Self::Active { base_memory, .. } = self {
+            *base_memory = new_base;
+        }
+    }
+
+    pub(super) fn reset_cache_live(&self) {
+        if let Self::Active {
+            cache_paid, ledger, ..
+        } = self
+        {
+            ledger.set_cache_live(0);
+            cache_paid.store(0, Ordering::Release);
+        }
+    }
+
+    pub(super) fn ledger(&self) -> Option<Arc<SharedQueryLedger>> {
+        match self {
+            Self::Active { ledger, .. } => Some(ledger.clone()),
+            Self::Disabled => None,
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    fn set_cache_live(&self, bytes: usize) {
+        if let Self::Active { ledger, .. } = self {
+            ledger.set_cache_live(bytes);
+        }
+    }
+
+    /// Pre-admits `next_cache_live` simultaneous cache bytes (`closure_bytes + rev_live`)
+    /// against both `max_memory` (including any live `AdmittedClassification` bytes in
+    /// `ledger`) and the originating run's `charge` callback without holding any lock
+    /// while invoking the callback.
+    fn admit_cache(&self, next_cache_live: usize) -> bool {
+        let Self::Active {
             base_memory,
             max_memory,
             charge,
-            paid: parking_lot::Mutex::new(paid),
-        }
-    }
-
-    pub(super) fn update_retained(&mut self, base_memory: usize, paid: usize) {
-        self.base_memory = base_memory;
-        *self.paid.get_mut() = paid;
-    }
-
-    fn admit(&self, total_used: usize) -> bool {
-        if self.max_memory.is_some_and(|max| total_used > max) {
+            cache_paid,
+            ledger,
+        } = self
+        else {
             return false;
-        }
-        let Some(weak) = &self.charge else {
+        };
+        let Some(prev) = ledger.try_reserve_cache(*base_memory, next_cache_live, *max_memory)
+        else {
+            return false;
+        };
+        let Some(weak) = charge else {
             return true;
         };
         let Some(cb) = weak.upgrade() else {
             // The originating run's pool charge callback is no longer live; refuse rather
             // than allocating uncharged memory against a bounded pool.
+            ledger.set_cache_live(prev);
             return false;
         };
-        let mut paid = self.paid.lock();
-        super::cover_memory(total_used, self.max_memory, Some(&*cb), &mut paid)
+        let paid = cache_paid.load(Ordering::Acquire);
+        if next_cache_live <= paid {
+            return true;
+        }
+        let delta = next_cache_live - paid;
+        struct Rollback<'a> {
+            ledger: &'a SharedQueryLedger,
+            prev: usize,
+            active: bool,
+        }
+        impl Drop for Rollback<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.ledger.set_cache_live(self.prev);
+                }
+            }
+        }
+        let mut rollback = Rollback {
+            ledger,
+            prev,
+            active: true,
+        };
+        if !cb(delta) {
+            return false;
+        }
+        rollback.active = false;
+        cache_paid.store(next_cache_live, Ordering::Release);
+        true
     }
 }
 
 /// Tracks simultaneous live and peak bytes during [`ReverseIndex`] construction,
-/// pre-admitting every allocation against [`QueryBudget`] before reserving memory.
+/// pre-admitting every allocation against [`QueryBudget`] before reserving memory and
+/// rolling back `ledger.cache_live` on refusal or unwind.
 struct RevMeter<'a> {
     budget: &'a QueryBudget,
-    floor: usize,
+    closure_bytes: usize,
     live: usize,
+    peak: usize,
+    committed: bool,
+}
+
+impl Drop for RevMeter<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.budget.set_cache_live(0);
+        }
+    }
 }
 
 impl<'a> RevMeter<'a> {
     fn new(budget: &'a QueryBudget, closure_bytes: usize) -> Option<Self> {
-        let floor = budget.base_memory.checked_add(closure_bytes)?;
+        if !budget.is_enabled() {
+            return None;
+        }
         Some(Self {
             budget,
-            floor,
+            closure_bytes,
             live: 0,
+            peak: 0,
+            committed: false,
         })
     }
 
@@ -234,18 +421,21 @@ impl<'a> RevMeter<'a> {
         let Some(next) = self.live.checked_add(bytes) else {
             return false;
         };
-        let Some(total) = self.floor.checked_add(next) else {
+        let Some(cache_live) = self.closure_bytes.checked_add(next) else {
             return false;
         };
-        if !self.budget.admit(total) {
+        if !self.budget.admit_cache(cache_live) {
             return false;
         }
         self.live = next;
+        self.peak = self.peak.max(next);
         true
     }
 
     fn release(&mut self, bytes: usize) {
         self.live = self.live.saturating_sub(bytes);
+        self.budget
+            .set_cache_live(self.closure_bytes.saturating_add(self.live));
     }
 
     fn try_vec_exact<T>(&mut self, len: usize) -> Option<Vec<T>> {
@@ -274,6 +464,18 @@ impl<'a> RevMeter<'a> {
         let mut v = self.try_vec_exact::<T>(len)?;
         v.resize(len, value);
         Some(v)
+    }
+
+    fn commit(mut self, final_rev_retained: usize) -> Option<usize> {
+        let final_cache_live = self.closure_bytes.checked_add(final_rev_retained)?;
+        let current_cache_live = self.closure_bytes.saturating_add(self.live);
+        if final_cache_live > current_cache_live && !self.budget.admit_cache(final_cache_live) {
+            return None;
+        }
+        self.peak = self.peak.max(final_rev_retained);
+        self.budget.set_cache_live(final_cache_live);
+        self.committed = true;
+        Some(self.peak)
     }
 }
 
@@ -471,6 +673,16 @@ impl Saturation {
         self.worlds.contains_key(&e) || self.ctx.get(e as usize).and_then(|c| c.get()).is_some()
     }
 
+    fn is_reduction_class(&self, e: Ex) -> bool {
+        matches!(
+            self.interner.nodes[e as usize],
+            Node::Class(id)
+                if self.interner.classes[id as usize]
+                    .as_str()
+                    .starts_with(super::dl_reduce::PREFIX)
+        )
+    }
+
     fn class_of(&self, e: Ex) -> Option<Class> {
         match self.interner.nodes[e as usize] {
             Node::Class(id) => Some(self.interner.classes[id as usize].clone()),
@@ -613,10 +825,7 @@ impl Saturation {
         if self.reduced {
             // the made-up classes of item 805's reductions take no part in the answer,
             // whose direct superclasses are those among the visible ones
-            subsumers.retain(|&e| {
-                self.class_of(e)
-                    .is_none_or(|k| !k.as_str().starts_with(super::dl_reduce::PREFIX))
-            });
+            subsumers.retain(|&e| !self.is_reduction_class(e));
         }
         subsumers.sort_unstable();
         subsumers.dedup();
@@ -859,19 +1068,65 @@ impl Saturation {
         }
     }
 
-    /// Lazily constructs and caches the reverse taxonomy & instance index, returning `None`
-    /// when the OWL memory budget refuses its construction peak or retained bytes.
+    /// Lazily constructs and caches the reverse taxonomy & instance index without blocking
+    /// concurrent or reentrant descriptions (including calls made from inside a caller's
+    /// `Limits::charge` callback). Returns `None` while another caller is building or when
+    /// the OWL memory budget refuses construction.
     fn reverse_index(&self) -> Option<&ReverseIndex> {
-        let state = self
+        match self.query_cache.rev_state.load(Ordering::Acquire) {
+            REV_BUILT => return self.query_cache.reverse.get().map(Box::as_ref),
+            REV_BUILDING | REV_REFUSED => return None,
+            REV_UNBUILT => {}
+            _ => unreachable!(),
+        }
+        if self
             .query_cache
-            .reverse
-            .get_or_init(|| match self.build_reverse_index() {
-                Some(rev) => ReverseIndexState::Built(rev),
-                None => ReverseIndexState::Refused,
-            });
-        match state {
-            ReverseIndexState::Built(rev) => Some(rev),
-            ReverseIndexState::Refused => None,
+            .rev_state
+            .compare_exchange(
+                REV_UNBUILT,
+                REV_BUILDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return if self.query_cache.rev_state.load(Ordering::Acquire) == REV_BUILT {
+                self.query_cache.reverse.get().map(Box::as_ref)
+            } else {
+                None
+            };
+        }
+        struct BuildGuard<'a> {
+            state: &'a AtomicU8,
+            finished: bool,
+        }
+        impl Drop for BuildGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished {
+                    self.state.store(REV_REFUSED, Ordering::Release);
+                }
+            }
+        }
+        let mut guard = BuildGuard {
+            state: &self.query_cache.rev_state,
+            finished: false,
+        };
+        match self.build_reverse_index() {
+            Some(rev) => {
+                let _ = self.query_cache.reverse.set(rev);
+                guard.finished = true;
+                self.query_cache
+                    .rev_state
+                    .store(REV_BUILT, Ordering::Release);
+                self.query_cache.reverse.get().map(Box::as_ref)
+            }
+            None => {
+                guard.finished = true;
+                self.query_cache
+                    .rev_state
+                    .store(REV_REFUSED, Ordering::Release);
+                None
+            }
         }
     }
 
@@ -896,20 +1151,12 @@ impl Saturation {
                 .count();
             let old_cap = world_scratch.capacity();
             if needed > old_cap {
-                let extra = (needed - old_cap).checked_mul(size_of::<Ex>())?;
-                if !meter.admit_add(extra) {
-                    return None;
-                }
-                if world_scratch.try_reserve_exact(needed).is_err() {
-                    return None;
-                }
-                let actual_cap = world_scratch.capacity();
-                if actual_cap > needed {
-                    let over = (actual_cap - needed).checked_mul(size_of::<Ex>())?;
-                    if !meter.admit_add(over) {
-                        return None;
-                    }
-                }
+                // Drop the empty old buffer before reserving the larger replacement so both
+                // allocations never coexist above the admitted peak.
+                let old_bytes = old_cap.saturating_mul(size_of::<Ex>());
+                *world_scratch = Vec::new();
+                meter.release(old_bytes);
+                *world_scratch = meter.try_vec_exact(needed)?;
             }
             for &s in subs {
                 if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
@@ -1025,7 +1272,7 @@ impl Saturation {
         for &(_, r) in &raw_pairs {
             all_individuals.push(r);
         }
-        all_individuals.sort_by(|&a, &b| {
+        all_individuals.sort_unstable_by(|&a, &b| {
             self.ind_ref_str(a, &alias_names)
                 .cmp(self.ind_ref_str(b, &alias_names))
         });
@@ -1058,10 +1305,12 @@ impl Saturation {
                 retained_bytes: 0,
             };
             rev.retained_bytes = rev.compute_retained_bytes();
-            let final_total = meter.floor.checked_add(rev.retained_bytes)?;
-            if !self.query_budget.admit(final_total) {
-                return None;
-            }
+            let peak = meter.commit(rev.retained_bytes)?;
+            #[cfg(test)]
+            self.query_cache
+                .admitted_peak
+                .store(peak, Ordering::Release);
+            let _ = peak;
             return Some(Box::new(rev));
         }
 
@@ -1070,19 +1319,20 @@ impl Saturation {
         let bottom = &closure.bottom;
         let unsatisfiable = |e: Ex| e == BOTTOM || bottom.contains(&e) || self.is_bottom(e);
 
-        // 3. Visible, satisfiable, non-reduction-prefix top classes.
+        // 3. Visible, satisfiable, non-reduction-prefix top classes (inspect IRI by reference).
         let is_visible_top = |&e: &Ex| -> bool {
-            let visible = match self.interner.nodes[e as usize] {
+            let allowed = match self.interner.nodes[e as usize] {
                 Node::Top => true,
-                Node::Class(id) => self.interner.met.get(id as usize).copied().unwrap_or(false),
+                Node::Class(id) => {
+                    self.interner.met.get(id as usize).copied().unwrap_or(false)
+                        && (!self.reduced
+                            || !self.interner.classes[id as usize]
+                                .as_str()
+                                .starts_with(super::dl_reduce::PREFIX))
+                }
                 _ => false,
             };
-            visible
-                && !unsatisfiable(e)
-                && (!self.reduced
-                    || self
-                        .class_of(e)
-                        .is_none_or(|k| !k.as_str().starts_with(super::dl_reduce::PREFIX)))
+            allowed && !unsatisfiable(e)
         };
         let vtop_count = top.iter().filter(|e| is_visible_top(e)).count();
         let mut visible_top: Vec<Ex> = meter.try_vec_exact(vtop_count)?;
@@ -1358,10 +1608,12 @@ impl Saturation {
             retained_bytes: 0,
         };
         rev.retained_bytes = rev.compute_retained_bytes();
-        let final_total = meter.floor.checked_add(rev.retained_bytes)?;
-        if !self.query_budget.admit(final_total) {
-            return None;
-        }
+        let peak = meter.commit(rev.retained_bytes)?;
+        #[cfg(test)]
+        self.query_cache
+            .admitted_peak
+            .store(peak, Ordering::Release);
+        let _ = peak;
         Some(Box::new(rev))
     }
 
@@ -1489,7 +1741,7 @@ fn take_top_closure_row_visits() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classify::{Classifier, Limits, dl_reduce, index, measure_allocations};
+    use crate::classify::{Classifier, Error, Limits, dl_reduce, index, measure_allocations};
 
     fn c(s: &str) -> Class {
         Class::new(format!("http://ex.org/{s}"))
@@ -1658,15 +1910,18 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ReverseState {
         Unbuilt,
+        Building,
         Built,
         Refused,
     }
 
     fn reverse_state(sat: &Saturation) -> ReverseState {
-        match sat.query_cache.reverse.get() {
-            None => ReverseState::Unbuilt,
-            Some(ReverseIndexState::Built(_)) => ReverseState::Built,
-            Some(ReverseIndexState::Refused) => ReverseState::Refused,
+        match sat.query_cache.rev_state.load(Ordering::Acquire) {
+            REV_UNBUILT => ReverseState::Unbuilt,
+            REV_BUILDING => ReverseState::Building,
+            REV_BUILT => ReverseState::Built,
+            REV_REFUSED => ReverseState::Refused,
+            other => panic!("unexpected rev_state {other}"),
         }
     }
 
@@ -1979,17 +2234,23 @@ mod tests {
             with_rev_bytes > closure_only_bytes,
             "cached_description_bytes ({with_rev_bytes}) must include reverse index above closure ({closure_only_bytes})"
         );
-        let rev_ptr = match sat.query_cache.reverse.get() {
-            Some(ReverseIndexState::Built(r)) => std::ptr::from_ref(r.as_ref()),
-            other => panic!("expected built reverse index, got {other:?}"),
-        };
+        let rev_ptr = std::ptr::from_ref(
+            sat.query_cache
+                .reverse
+                .get()
+                .expect("expected built reverse index")
+                .as_ref(),
+        );
 
         // Subsequent calls reuse the exact same cached ReverseIndex instance.
         assert_eq!(sat.describe(&c("Top")).unwrap(), first);
-        let rev_ptr_after = match sat.query_cache.reverse.get() {
-            Some(ReverseIndexState::Built(r)) => std::ptr::from_ref(r.as_ref()),
-            other => panic!("expected built reverse index, got {other:?}"),
-        };
+        let rev_ptr_after = std::ptr::from_ref(
+            sat.query_cache
+                .reverse
+                .get()
+                .expect("expected built reverse index")
+                .as_ref(),
+        );
         assert_eq!(rev_ptr, rev_ptr_after);
         assert_full_parity(&sat, &[c("NotInOntology")], true);
     }
@@ -2434,13 +2695,20 @@ mod tests {
             let _ = tight.describe(&c("C40")).unwrap();
             assert_eq!(reverse_state(&tight), ReverseState::Unbuilt);
             let tight_closure = tight.cached_description_bytes();
-            tight.query_budget.max_memory = Some(
-                tight
-                    .query_budget
-                    .base_memory
-                    .saturating_add(tight_closure)
-                    .saturating_add(extra),
-            );
+            if let QueryBudget::Active {
+                base_memory,
+                max_memory,
+                ..
+            } = &mut tight.query_budget
+            {
+                *max_memory = Some(
+                    base_memory
+                        .saturating_add(tight_closure)
+                        .saturating_add(extra),
+                );
+            } else {
+                panic!("expected active query budget after successful saturate");
+            }
             let _ = tight.describe(&c("C20")).unwrap();
             assert_eq!(
                 reverse_state(&tight),
@@ -2486,11 +2754,10 @@ mod tests {
             );
         }
 
-        // Subcase C: Live `Limits::charge` callback charges growth above `paid`, and
-        // refuses cleanly when the pool denies additional bytes.
+        // Subcase C: Live `Limits::charge` callback NEVER borrows stale saturation peak
+        // credit: even without mutating `query_budget`, a shrunk grant that refuses new
+        // charges refuses ReverseIndex, and allowing charges bills the full cache peak.
         {
-            use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, AtomicUsize};
             let charged = Arc::new(AtomicUsize::new(0));
             let allow = Arc::new(AtomicBool::new(true));
             let c_cb = charged.clone();
@@ -2508,18 +2775,15 @@ mod tests {
             };
             let mut sat = Saturation::new();
             sat.saturate(&kinds, None, &limits).unwrap();
-            // Simulate a caller whose grant shrank to retained `base_memory` after saturation
-            // so ReverseIndex growth genuinely exceeds `paid` and must charge the pool.
-            sat.query_budget
-                .update_retained(sat.query_budget.base_memory, sat.query_budget.base_memory);
             let before_rev_charge = charged.load(Ordering::Relaxed);
+            // Caller shrinks grant after `saturate` returns and denies new growth.
             allow.store(false, Ordering::Release);
             let _ = sat.describe(&c("C40")).unwrap();
             let _ = sat.describe(&c("C20")).unwrap();
             assert_eq!(
                 reverse_state(&sat),
                 ReverseState::Refused,
-                "refusing pool callback must refuse ReverseIndex"
+                "refusing pool callback must refuse ReverseIndex without reusing saturation slack"
             );
             assert_eq!(
                 charged.load(Ordering::Relaxed),
@@ -2537,8 +2801,9 @@ mod tests {
             assert_eq!(reverse_state(&sat), ReverseState::Built);
             let delta = charged.load(Ordering::Relaxed) - before_rev_charge;
             assert!(
-                delta >= rev_retained,
-                "pool charge delta ({delta}) must cover ReverseIndex peak/retained ({rev_retained})"
+                delta >= closure_bytes + rev_retained,
+                "pool charge delta ({delta}) must cover closure + ReverseIndex peak/retained ({})",
+                closure_bytes + rev_retained
             );
             assert_sample_parity(&sat);
         }
@@ -2620,5 +2885,585 @@ mod tests {
             }
         });
         assert_eq!(reverse_state(&sat), ReverseState::Built);
+    }
+
+    #[test]
+    fn reverse_index_construction_peak_matches_admitted_peak_for_large_aliases_and_growing_worlds()
+    {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+
+        // 1. Large canonical alias table (2048 uninterned aliases): `sort_unstable_by`
+        // must avoid stable-sort scratch heap allocation while `raw_pairs` and `alias_names`
+        // are live, keeping actual allocator peak within the admitted peak.
+        {
+            let axioms = [
+                Axiom::sub_class_of(c("Sub"), c("Super")),
+                Axiom::new(AxiomKind::ClassAssertion(
+                    c("Sub").into(),
+                    Individual::Named(ind("rep")),
+                )),
+            ];
+            let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+            let mut sat = Saturation::new();
+            sat.saturate(
+                &kinds,
+                None,
+                &Limits {
+                    threads: 1,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+            let reps = vec![ind("rep")];
+            let mut map = FxHashMap::default();
+            for k in 0..2048usize {
+                map.insert(ind(&format!("alias_peak_{k:04}")), 0);
+            }
+            sat.interner.canon = Some(Arc::new(super::super::index::CanonMap::new_from_parts(
+                reps, map, None, 0, 0,
+            )));
+            let _ = sat.query_closure();
+            let closure_bytes = sat.query_cache.closure_bytes();
+
+            let (rev_opt, sample) = measure_allocations(|| sat.build_reverse_index());
+            let rev = rev_opt.expect("unbounded alias build must succeed");
+            let admitted_peak = sat.query_cache.admitted_peak.load(Ordering::Acquire);
+            assert!(
+                admitted_peak >= sample.peak,
+                "large-alias ReverseIndex admitted_peak ({admitted_peak}) undercounted measured construction peak ({})",
+                sample.peak
+            );
+            assert!(
+                rev.retained_bytes >= sample.live,
+                "large-alias ReverseIndex retained_bytes ({}) undercounted measured live ({})",
+                rev.retained_bytes,
+                sample.live
+            );
+            drop(rev);
+
+            // Under a tight cap half of the required peak, construction must refuse without
+            // ever allocating above the cap.
+            let tight_budget_extra = sample.peak / 2;
+            sat.clear_query_cache();
+            let _ = sat.query_closure();
+            if let QueryBudget::Active {
+                base_memory,
+                max_memory,
+                ..
+            } = &mut sat.query_budget
+            {
+                *max_memory = Some(
+                    base_memory
+                        .saturating_add(closure_bytes)
+                        .saturating_add(tight_budget_extra),
+                );
+            }
+            let (refused_opt, refused_sample) = measure_allocations(|| sat.build_reverse_index());
+            assert!(
+                refused_opt.is_none(),
+                "tight cap ({tight_budget_extra} B) must refuse large-alias build"
+            );
+            assert!(
+                refused_sample.peak <= tight_budget_extra,
+                "refused large-alias build peak ({}) exceeded tight cap ({tight_budget_extra})",
+                refused_sample.peak
+            );
+            assert_eq!(refused_sample.live, 0);
+        }
+
+        // 2. Successively larger world rows (8 -> 64 -> 512 -> 1024): dropping the empty old
+        // `world_scratch` before reserving the larger replacement must prevent moving-realloc
+        // overlap from pushing measured peak above admitted peak.
+        {
+            let mut axioms = Vec::new();
+            for i in 0..1030usize {
+                axioms.push(Axiom::new(AxiomKind::Declaration(Entity::Class(c(
+                    &format!("W{i:04}"),
+                )))));
+            }
+            let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+            let mut sat = Saturation::new();
+            sat.saturate(
+                &kinds,
+                None,
+                &Limits {
+                    threads: 1,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+            let all_ex: Vec<Ex> = (0..1030usize)
+                .map(|i| sat.interner.class_ex(&c(&format!("W{i:04}"))).unwrap())
+                .collect();
+            for (slot, row_len) in [(0usize, 8usize), (1, 64), (2, 512), (3, 1024)] {
+                let mut row = Vec::with_capacity(row_len + 1);
+                row.push(TOP);
+                row.extend_from_slice(&all_ex[4..4 + row_len]);
+                sat.worlds.insert(all_ex[slot], (false, row));
+            }
+            let _ = sat.query_closure();
+            let (rev_opt, sample) = measure_allocations(|| sat.build_reverse_index());
+            let rev = rev_opt.expect("growing-worlds build must succeed");
+            let admitted_peak = sat.query_cache.admitted_peak.load(Ordering::Acquire);
+            assert!(
+                admitted_peak >= sample.peak,
+                "growing-worlds ReverseIndex admitted_peak ({admitted_peak}) undercounted measured peak ({})",
+                sample.peak
+            );
+            assert!(
+                rev.retained_bytes >= sample.live,
+                "growing-worlds ReverseIndex retained_bytes ({}) undercounted measured live ({})",
+                rev.retained_bytes,
+                sample.live
+            );
+        }
+
+        // 3. Reduced run with top-equivalent visible + reduction-prefix classes: inspecting
+        // IRIs by reference avoids unmetered `String` clones during `is_visible_top`.
+        {
+            let axioms = [
+                Axiom::sub_class_of(Class::thing(), c("VisTop")),
+                Axiom::sub_class_of(
+                    Class::thing(),
+                    Class::new(format!("{}HiddenTop", dl_reduce::PREFIX)),
+                ),
+            ];
+            let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+            let mut sat = Saturation::new();
+            sat.saturate(
+                &kinds,
+                None,
+                &Limits {
+                    threads: 1,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+            sat.reduced = true;
+            let _ = sat.query_closure();
+            let (rev_opt, sample) = measure_allocations(|| sat.build_reverse_index());
+            let rev = rev_opt.expect("reduced top build must succeed");
+            let admitted_peak = sat.query_cache.admitted_peak.load(Ordering::Acquire);
+            assert!(
+                admitted_peak >= sample.peak,
+                "reduced-top ReverseIndex admitted_peak ({admitted_peak}) undercounted measured peak ({})",
+                sample.peak
+            );
+            drop(rev);
+        }
+    }
+
+    #[test]
+    fn shrunk_grant_with_live_callback_and_deferred_coverage_coordinate_budget() {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+        let r = ObjectProperty::new("http://ex.org/r");
+
+        // Part A: A caller that shrinks its grant to retained `stats.memory` after `saturate`
+        // while keeping `charge` alive must still have `charge` consulted for ReverseIndex
+        // construction even when `stats.memory + rev_peak < saturation peak_memory`.
+        {
+            let mut axioms = Vec::new();
+            for i in 0..30usize {
+                axioms.push(Axiom::sub_class_of(
+                    c(&format!("S{i:02}")),
+                    c(&format!("S{:02}", i + 1)),
+                ));
+                axioms.push(Axiom::new(AxiomKind::ClassAssertion(
+                    c(&format!("S{i:02}")).into(),
+                    Individual::Named(ind(&format!("s{i:02}"))),
+                )));
+            }
+            let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+            // Simulate a real pool grant: tracks live bytes, supports shrink_to after return.
+            let grant_live = Arc::new(AtomicUsize::new(0));
+            let grant_limit = Arc::new(AtomicUsize::new(usize::MAX));
+            let charge_calls = Arc::new(AtomicUsize::new(0));
+            let gl = grant_live.clone();
+            let glim = grant_limit.clone();
+            let cc = charge_calls.clone();
+            let limits = Limits {
+                threads: 1,
+                charge: Some(Arc::new(move |bytes| {
+                    cc.fetch_add(1, Ordering::Relaxed);
+                    let cur = gl.load(Ordering::Acquire);
+                    let next = cur.saturating_add(bytes);
+                    if next > glim.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    gl.store(next, Ordering::Release);
+                    true
+                })),
+                ..Limits::default()
+            };
+            let mut sat = Saturation::new();
+            let out = sat.saturate(&kinds, None, &limits).unwrap();
+            let peak_after_sat = grant_live.load(Ordering::Acquire);
+            assert!(peak_after_sat > out.stats.memory);
+
+            // Shrink grant back down to retained saturation size and tighten pool cap to
+            // allow only 32 bytes more (well below `peak_after_sat`, and too small for cache).
+            grant_live.store(out.stats.memory, Ordering::Release);
+            grant_limit.store(out.stats.memory + 32, Ordering::Release);
+            let calls_before = charge_calls.load(Ordering::Relaxed);
+
+            let _ = sat.describe(&c("S30")).unwrap();
+            let _ = sat.describe(&c("S15")).unwrap();
+            assert!(
+                charge_calls.load(Ordering::Relaxed) > calls_before,
+                "ReverseIndex must consult the live pool callback rather than reusing stale saturation peak credit"
+            );
+            assert_eq!(reverse_state(&sat), ReverseState::Refused);
+            assert_eq!(sat.query_cache.reverse_bytes(), 0);
+            assert_eq!(
+                sat.describe(&c("S15")),
+                describe_naive_oracle(&sat, &c("S15"))
+            );
+
+            // Raise the shrunk grant limit enough for ReverseIndex and retry: must charge & build.
+            sat.clear_query_cache();
+            grant_live.store(out.stats.memory, Ordering::Release);
+            grant_limit.store(out.stats.memory + 256 * 1024, Ordering::Release);
+            let _ = sat.describe(&c("S30")).unwrap();
+            let _ = sat.describe(&c("S15")).unwrap();
+            assert_eq!(reverse_state(&sat), ReverseState::Built);
+            assert!(
+                grant_live.load(Ordering::Acquire) > out.stats.memory,
+                "built ReverseIndex must charge its live peak against the shrunk grant"
+            );
+        }
+
+        // Part B: Deferred `AdmittedClassification::cover` shares live-byte accounting with
+        // `Saturation`'s query cache so the two cannot independently spend the same
+        // `max_memory` slack above the cap.
+        {
+            let mut axioms = Vec::new();
+            for i in 0..40usize {
+                axioms.push(Axiom::sub_class_of(
+                    c(&format!("D{i:02}")),
+                    c(&format!("D{:02}", i + 1)),
+                ));
+                axioms.push(Axiom::new(AxiomKind::ClassAssertion(
+                    c(&format!("D{i:02}")).into(),
+                    Individual::Named(ind(&format!("d{i:02}"))),
+                )));
+            }
+            // Non-EL axiom excluded under `el_only: true` so deferred `cover` performs real work.
+            axioms.push(Axiom::sub_class_of(
+                c("D00"),
+                ClassExpression::all(r, c("D40")),
+            ));
+            let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+            // Measure baseline deferred coverage peak and ReverseIndex retained bytes.
+            let mut probe_sat = Saturation::new();
+            let mut probe_admitted = probe_sat
+                .classify_admitted(
+                    &kinds,
+                    None,
+                    &Limits {
+                        threads: 1,
+                        el_only: true,
+                        cover_later: true,
+                        ..Limits::default()
+                    },
+                )
+                .unwrap();
+            let base_mem = probe_admitted.classification().stats.memory;
+            let excluded = probe_sat.excluded().to_vec();
+            assert!(!excluded.is_empty());
+            probe_admitted.cover(&kinds, &excluded, None).unwrap();
+            let cov_peak = probe_admitted.classification().stats.coverage_memory;
+            assert!(cov_peak > 0);
+            let _ = probe_sat.describe(&c("D40")).unwrap();
+            let _ = probe_sat.describe(&c("D20")).unwrap();
+            assert_eq!(reverse_state(&probe_sat), ReverseState::Built);
+            let cache_bytes = probe_sat.cached_description_bytes();
+            assert!(cache_bytes > 0);
+
+            // Pick a cap that accommodates classification, and accommodates EITHER cache OR
+            // deferred coverage alone, but NOT both live simultaneously (`base + cache + cov_peak`).
+            let combined = base_mem
+                .saturating_add(cache_bytes)
+                .saturating_add(cov_peak);
+            let cap = combined.saturating_sub(cache_bytes.min(cov_peak) / 2 + 1);
+            assert!(cap >= base_mem.saturating_add(cache_bytes));
+            assert!(cap >= base_mem.saturating_add(cov_peak));
+
+            let mut sat = Saturation::new();
+            let mut admitted = sat
+                .classify_admitted(
+                    &kinds,
+                    None,
+                    &Limits {
+                        threads: 1,
+                        el_only: true,
+                        cover_later: true,
+                        max_memory: Some(
+                            cap.max(probe_admitted.classification().stats.peak_memory),
+                        ),
+                        ..Limits::default()
+                    },
+                )
+                .unwrap();
+            // Tighten both handles' hard cap to `cap` (modeling the exact slack boundary where
+            // `base + cache <= cap` and `base + cov_peak <= cap`, but `base + cache + cov_peak > cap`).
+            admitted.limits.max_memory = Some(cap);
+            if let QueryBudget::Active { max_memory, .. } = &mut sat.query_budget {
+                *max_memory = Some(cap);
+            }
+            let _ = sat.describe(&c("D40")).unwrap();
+            let _ = sat.describe(&c("D20")).unwrap();
+            assert_eq!(reverse_state(&sat), ReverseState::Built);
+
+            // With the reverse index live, deferred `cover` must see `cache_live` and refuse
+            // rather than exceeding `cap`.
+            let cov_err = admitted.cover(&kinds, &excluded, None);
+            assert!(
+                matches!(cov_err, Err(Error::Memory { .. })),
+                "deferred cover must account for live ReverseIndex bytes and refuse above cap ({cap}), got {cov_err:?}"
+            );
+
+            // Dropping `sat` (releasing its cached reverse index) frees `cache_live` in the
+            // shared ledger so deferred `cover` now succeeds within `cap`.
+            drop(sat);
+            admitted
+                .cover(&kinds, &excluded, None)
+                .expect("deferred cover must succeed once live query cache is dropped");
+        }
+    }
+
+    #[test]
+    fn outer_run_entry_clears_query_cache_and_retires_budget_before_preparation() {
+        let axioms = [
+            Axiom::sub_class_of(c("A"), c("B")),
+            Axiom::sub_class_of(c("B"), c("C")),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("A").into(),
+                Individual::Anonymous(AnonymousIndividual::new("a1")),
+            )),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("A").into(),
+                Individual::Anonymous(AnonymousIndividual::new("a2")),
+            )),
+        ];
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        sat.saturate(
+            &kinds,
+            None,
+            &Limits {
+                threads: 1,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+
+        // Populate ReverseIndex.
+        let _ = sat.describe(&c("C")).unwrap();
+        let _ = sat.describe(&c("B")).unwrap();
+        assert_eq!(reverse_state(&sat), ReverseState::Built);
+        assert!(sat.cached_description_bytes() > 0);
+        let ledger = sat.query_budget.ledger().expect("active ledger");
+        assert!(ledger.cache_live() > 0);
+
+        // Cancel during `interchangeable` (the very first poll in outer `run_with` preparation):
+        // the old query cache must ALREADY be cleared and its ledger cache_live zeroed before
+        // `interchangeable` runs its first poll!
+        let saw_zero_cache_live = Arc::new(AtomicBool::new(false));
+        let seen = saw_zero_cache_live.clone();
+        let ledger_check = ledger.clone();
+        let res = sat.saturate(
+            &kinds,
+            None,
+            &Limits {
+                threads: 1,
+                cancelled: Some(Arc::new(move || {
+                    seen.store(ledger_check.cache_live() == 0, Ordering::Release);
+                    true
+                })),
+                ..Limits::default()
+            },
+        );
+        assert!(matches!(res, Err(Error::Cancelled)));
+        assert!(
+            saw_zero_cache_live.load(Ordering::Acquire),
+            "old query cache must be cleared before outer preparation polls"
+        );
+        assert_eq!(sat.cached_description_bytes(), 0);
+        assert!(!sat.query_budget.is_enabled());
+    }
+
+    #[test]
+    fn late_poll_error_disables_reverse_index_until_next_success() {
+        let axioms = [
+            Axiom::sub_class_of(c("A"), c("B")),
+            Axiom::sub_class_of(c("B"), c("C")),
+        ];
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+        // Measure the exact number of `cancelled` polls in a single-threaded `saturate` run.
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let pc = poll_count.clone();
+        let mut probe = Saturation::new();
+        probe
+            .saturate(
+                &kinds,
+                None,
+                &Limits {
+                    threads: 1,
+                    cancelled: Some(Arc::new(move || {
+                        pc.fetch_add(1, Ordering::Relaxed);
+                        false
+                    })),
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+        let total_polls = poll_count.load(Ordering::Relaxed);
+        assert!(total_polls >= 2);
+
+        // Cancel on the exact final poll (after `self.dirty = false` has already published
+        // the complete saturated state).
+        let seen_polls = Arc::new(AtomicUsize::new(0));
+        let sp = seen_polls.clone();
+        let mut sat = Saturation::new();
+        let err = sat.saturate(
+            &kinds,
+            None,
+            &Limits {
+                threads: 1,
+                cancelled: Some(Arc::new(move || {
+                    sp.fetch_add(1, Ordering::Relaxed) + 1 == total_polls
+                })),
+                ..Limits::default()
+            },
+        );
+        assert!(matches!(err, Err(Error::Cancelled)));
+        assert!(
+            !sat.dirty,
+            "final-poll cancellation leaves the completed saturation clean"
+        );
+        assert!(
+            !sat.query_budget.is_enabled(),
+            "errored run must install QueryBudget::Disabled, not an unbounded budget"
+        );
+
+        // Descriptions remain available via the unindexed scan, and repeated calls must NOT
+        // silently build an unbounded ReverseIndex.
+        assert_eq!(sat.describe(&c("C")), describe_naive_oracle(&sat, &c("C")));
+        assert_eq!(sat.describe(&c("B")), describe_naive_oracle(&sat, &c("B")));
+        assert_eq!(reverse_state(&sat), ReverseState::Refused);
+        assert_eq!(sat.query_cache.reverse_bytes(), 0);
+        assert_full_parity(&sat, &[c("Missing")], false);
+
+        // A subsequent successful run restores QueryBudget::Active and reverse-index eligibility.
+        sat.saturate(
+            &kinds,
+            None,
+            &Limits {
+                threads: 1,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        assert!(sat.query_budget.is_enabled());
+        assert_full_parity(&sat, &[c("Missing")], true);
+    }
+
+    #[test]
+    fn reentrant_charge_callback_describe_does_not_deadlock() {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+        let axioms = [
+            Axiom::sub_class_of(c("Leaf"), c("Mid")),
+            Axiom::sub_class_of(c("Mid"), c("Root")),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("Leaf").into(),
+                Individual::Named(ind("x")),
+            )),
+        ];
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+        // 1. Same-thread reentrant `describe` AND cross-thread synchronous `describe` from
+        // inside `Limits::charge` during reverse-index construction must never deadlock.
+        {
+            let sat_slot: Arc<OnceLock<Arc<Saturation>>> = Arc::new(OnceLock::new());
+            let nested_checked = Arc::new(AtomicBool::new(false));
+            let slot_cb = sat_slot.clone();
+            let nc_cb = nested_checked.clone();
+            let limits = Limits {
+                threads: 1,
+                charge: Some(Arc::new(move |_bytes| {
+                    if let Some(sat) = slot_cb.get()
+                        && !nc_cb.swap(true, Ordering::AcqRel)
+                    {
+                        // Same-thread reentrant description while `REV_BUILDING`:
+                        assert_eq!(reverse_state(sat), ReverseState::Building);
+                        let d_root = sat.describe(&c("Root")).expect("reentrant describe");
+                        assert_eq!(d_root.subclasses, vec![c("Leaf"), c("Mid")]);
+                        assert_eq!(d_root.instances, vec![ind("x")]);
+
+                        // Cross-thread synchronous description while `REV_BUILDING`:
+                        let sat_bg = sat.clone();
+                        let d_mid = std::thread::spawn(move || {
+                            sat_bg.describe(&c("Mid")).expect("cross-thread describe")
+                        })
+                        .join()
+                        .expect("cross-thread join");
+                        assert_eq!(d_mid.subclasses, vec![c("Leaf")]);
+                    }
+                    true
+                })),
+                ..Limits::default()
+            };
+            let mut sat = Saturation::new();
+            sat.saturate(&kinds, None, &limits).unwrap();
+            let sat = Arc::new(sat);
+            let _ = sat_slot.set(sat.clone());
+
+            let _ = sat.describe(&c("Root")).unwrap();
+            assert_eq!(reverse_state(&sat), ReverseState::Unbuilt);
+            let d_mid = sat.describe(&c("Mid")).unwrap();
+            assert!(
+                nested_checked.load(Ordering::Acquire),
+                "reentrant charge callback must have executed"
+            );
+            assert_eq!(reverse_state(&sat), ReverseState::Built);
+            assert_eq!(Some(d_mid), describe_naive_oracle(&sat, &c("Mid")));
+            assert_full_parity(&sat, &[c("Missing")], true);
+        }
+
+        // 2. A panicking charge callback must not leave `rev_state` stuck in `REV_BUILDING`
+        // or leak `ledger.cache_live`: subsequent `describe` calls recover via scan.
+        {
+            let armed = Arc::new(AtomicBool::new(false));
+            let armed_cb = armed.clone();
+            let limits = Limits {
+                threads: 1,
+                charge: Some(Arc::new(move |_bytes| {
+                    if armed_cb.load(Ordering::Acquire) {
+                        panic!("simulated charge callback panic");
+                    }
+                    true
+                })),
+                ..Limits::default()
+            };
+            let mut sat = Saturation::new();
+            sat.saturate(&kinds, None, &limits).unwrap();
+            let ledger = sat.query_budget.ledger().expect("active ledger");
+            let _ = sat.describe(&c("Root")).unwrap();
+            armed.store(true, Ordering::Release);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = sat.describe(&c("Mid"));
+            }));
+            assert!(res.is_err());
+            assert_eq!(reverse_state(&sat), ReverseState::Refused);
+            assert_eq!(ledger.cache_live(), 0);
+            assert_eq!(sat.query_cache.reverse_bytes(), 0);
+            assert_eq!(
+                sat.describe(&c("Mid")),
+                describe_naive_oracle(&sat, &c("Mid"))
+            );
+        }
     }
 }
