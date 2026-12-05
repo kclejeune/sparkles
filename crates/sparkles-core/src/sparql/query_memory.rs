@@ -2660,7 +2660,20 @@ mod tests {
             eprintln!("{ops} ledger operations for {q}");
             assert_eq!(ops, 0, "{ops} ledger operations for {q}");
         }
+        // Inline VALUES updates execute without cursor streaming and take zero ledger ops.
         let before = LEDGER_OPS.with(|n| n.get());
+        crate::sparql::update::update(
+            &store,
+            "INSERT { ?p ex:tagged \"ok\" } WHERE { VALUES ?p { ex:p1 ex:p2 } }",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            LEDGER_OPS.with(|n| n.get()),
+            before,
+            "ledger operations for an inline VALUES update"
+        );
+        // Larger WHERE updates stream in bounded cursor batches and release every pool grant.
         crate::sparql::update::update(
             &store,
             "INSERT { ?p ex:colleague ?q } WHERE { ?p ex:worksFor ?o . ?q ex:worksFor ?o . \
@@ -2668,11 +2681,6 @@ mod tests {
             &opts,
         )
         .unwrap();
-        assert_eq!(
-            LEDGER_OPS.with(|n| n.get()),
-            before,
-            "ledger operations for an update"
-        );
         assert_eq!(pool.granted(), 0);
     }
 

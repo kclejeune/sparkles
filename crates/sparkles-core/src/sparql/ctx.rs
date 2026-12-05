@@ -1393,6 +1393,10 @@ pub struct Ctx {
     /// A budget refusal in infallible code, which fails the next check (see
     /// [`Ctx::fail_memory`]).
     memory_failure: MemoryFailure,
+    /// Set once a direct memory or parent-pool reservation fails on this context so
+    /// unwind-only prepared diagnostics do not issue fresh parent reservations before
+    /// the failed query drops its live charges.
+    mem_refused: AtomicBool,
     /// the envelope of transient dictionary decoding
     decode: DecodeEnvelope,
     /// the charge of the query-local terms and memos
@@ -1967,6 +1971,7 @@ impl Ctx {
             callback_bnodes: Default::default(),
             callback_terms: Default::default(),
             memory_failure: Default::default(),
+            mem_refused: AtomicBool::new(false),
             decode: Default::default(),
             retained: Default::default(),
             owner: Default::default(),
@@ -2676,6 +2681,16 @@ impl Ctx {
         let failure = &self.memory_failure;
         failure.failed.load(Ordering::Relaxed)
             || (failure.refused_scopes.load(Ordering::Relaxed) != 0 && self.optional_refused())
+    }
+
+    pub(super) fn has_mem_refusal(&self) -> bool {
+        self.mem_refused.load(Ordering::Acquire)
+    }
+
+    pub(super) fn note_mem_refusal(&self, error: &Error) {
+        if is_memory_refusal(error) || matches!(error, Error::Component(_)) {
+            self.mem_refused.store(true, Ordering::Release);
+        }
     }
 
     /// Whether the optional evaluation of this context that this thread runs, if any,
@@ -6222,7 +6237,10 @@ impl Charge<'_> {
         if self.owner.get().is_none_or(|id| id == PRIMARY)
             && let Some(admitted) = self.ctx.fast_admit(bytes, true)
         {
-            admitted?;
+            if let Err(err) = admitted {
+                self.ctx.note_mem_refusal(&err);
+                return Err(err);
+            }
             self.owner.set(Some(PRIMARY));
             self.bytes.set(owned);
             return Ok(());
@@ -6230,9 +6248,18 @@ impl Charge<'_> {
         let ledger = self.ctx.memory();
         let owner = match self.owner.get() {
             Some(id) => ledger.owner_by_id(id),
-            None => ledger.owner(self.ctx.grant())?,
+            None => match ledger.owner(self.ctx.grant()) {
+                Ok(owner) => owner,
+                Err(err) => {
+                    self.ctx.note_mem_refusal(&err);
+                    return Err(err);
+                }
+            },
         };
-        ledger.reserve(&owner, self.ctx.mem_limit, bytes, false)?;
+        if let Err(err) = ledger.reserve(&owner, self.ctx.mem_limit, bytes, false) {
+            self.ctx.note_mem_refusal(&err);
+            return Err(err);
+        }
         self.owner.set(Some(owner.id));
         self.bytes.set(owned);
         Ok(())

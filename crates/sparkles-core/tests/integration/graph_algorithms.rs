@@ -1034,31 +1034,36 @@ fn projection_cache_masked_readthrough_pending_view_stays_uncached() {
         assert!(masked.has_mask());
         masked
     };
+    let masked_components = |snap: Arc<sparkles_core::store::Snapshot>| -> usize {
+        let result = query(snap, &format!("{PREFIXES}{PROJECTION_WCC}"), &QueryOptions::default()).unwrap();
+        let rows = result.rows().unwrap();
+        assert_eq!(rows.len(), 4);
+        let leaf = find(result.plan(), "AlgoCall").expect("algorithm executed");
+        assert!(
+            leaf.counters.is_none(),
+            "masked snapshot plans must redact AlgoCall counters"
+        );
+        rows.iter()
+            .map(|r| short(&r.values()[1]))
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    assert_eq!(masked_components(derived(&s.snapshot())), 2);
+    // An empty-mask committed readthrough stays compatible with the committed projection cache.
     assert_eq!(
-        projection_cache_read(
-            derived(&s.snapshot()),
-            PROJECTION_WCC,
-            &QueryOptions::default()
-        )
-        .0,
-        2
-    );
-    assert_eq!(
-        projection_cache_read(
-            derived(&s.snapshot()),
-            PROJECTION_WCC,
-            &QueryOptions::default()
-        ),
+        projection_cache_read(s.snapshot(), PROJECTION_WCC, &QueryOptions::default()),
         (2, 1)
     );
     let mut t = projection_cache_txn(&s);
     let bridge = projection_cache_bridge(&mut t);
     t.insert(bridge).unwrap();
-    assert_eq!(
-        projection_cache_read(derived(&t.view()), PROJECTION_WCC, &QueryOptions::default()),
-        (1, 0)
-    );
+    assert_eq!(masked_components(derived(&t.view())), 1);
     drop(t);
+    // The pending masked view must not overwrite or poison the committed projection cache.
+    assert_eq!(
+        projection_cache_read(s.snapshot(), PROJECTION_WCC, &QueryOptions::default()),
+        (2, 1)
+    );
 }
 
 #[test]

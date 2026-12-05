@@ -1326,10 +1326,16 @@ fn fail(ctx: &Ctx, n: &Node, start: Instant, infos: Vec<PlanInfo>) {
 #[cold]
 fn fail_at(ctx: &Ctx, n: &Node, start: Instant, mut known: Vec<(usize, PlanInfo)>) {
     if let Some(preparation) = &ctx.source_preparation {
-        // Under a prepared source, admit the shallow failure header through
-        // Preparation instead of calling unchecked `describe_node` or `PlanInfo::skip`.
-        // If Preparation refuses (for example after a diagnostic budget refusal or
-        // cancellation), omit the failed plan with zero uncharged allocations.
+        // Under a prepared source, omit the failed plan immediately when unwinding a
+        // memory/parent refusal so unwind never issues fresh parent reservations while
+        // the failed query's own reservations are still live.
+        if ctx.has_memory_failure() || ctx.has_mem_refusal() {
+            return;
+        }
+        // Otherwise admit the shallow failure header through Preparation instead of
+        // calling unchecked `describe_node` or `PlanInfo::skip`. If Preparation refuses
+        // (for example after a diagnostic budget refusal or cancellation), omit the
+        // failed plan with zero uncharged allocations.
         let Ok(mut held) = graph_diagnostics::owner(preparation) else {
             return;
         };

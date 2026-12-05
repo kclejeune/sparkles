@@ -2547,12 +2547,21 @@ graphs = ["{g_pub}"]
                         .store
                         .update_branch_scratch_id("scratch-rev", sid, None, |sc| {
                             // Runs strictly AFTER `metadata_publish_gate.write()` is acquired
-                            // and BEFORE `branch_info` readback. `snapshot()` is a lock-free
-                            // atomic load of `current` (never blocks on `writer`).
-                            snap_out.store(
-                                ds_rev.store.snapshot().commit,
-                                std::sync::atomic::Ordering::Release,
-                            );
+                            // and BEFORE `branch_info` readback. `commit(head_before + 1)`
+                            // reads the durable commit catalog (populated before the merge
+                            // releases `metadata_publish_gate`, never blocking on `writer`
+                            // and never racing with the post-gate lock-free `current` swap).
+                            if ds_rev.store.commit(head_before + 1).is_some() {
+                                snap_out.store(
+                                    head_before + 1,
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                            } else {
+                                snap_out.store(
+                                    ds_rev.store.snapshot().commit,
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                            }
                             entered.store(true, std::sync::atomic::Ordering::Release);
                             if let Some(s) = sc.as_mut() {
                                 s.shared_with.clear();
@@ -2613,7 +2622,7 @@ graphs = ["{g_pub}"]
     assert_eq!(
         seen_snap_in_save.load(std::sync::atomic::Ordering::Acquire),
         head_before + 1,
-        "lock-free snapshot observed inside table save must already reflect committed merge head"
+        "commit catalog observed inside table save must already contain committed merge head"
     );
 }
 

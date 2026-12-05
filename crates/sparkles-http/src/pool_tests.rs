@@ -206,7 +206,9 @@ async fn an_update_outgrowing_its_admission_grant_answers_503() {
             None,
         )])
         .unwrap();
-    const U: &str = "DELETE { ?a <urn:none> ?b } WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y }";
+    // ORDER BY forces the 1M-row WHERE clause to materialize and sort past its 16 MiB grant
+    // even with streaming UPDATE execution, while deleting 0 triples once retried.
+    const U: &str = "DELETE { ?a <urn:none> ?b } WHERE { SELECT ?a ?b WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y } ORDER BY ?a ?b }";
     // other requests hold 40 of the 64 MiB, so the update cannot grow past its 16 MiB
     let held = pool(&s).try_grant(40 * MB).unwrap();
     let (status, headers, body) = post_update(&s.app, U).await;
