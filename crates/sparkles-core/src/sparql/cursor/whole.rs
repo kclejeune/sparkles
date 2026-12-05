@@ -38,6 +38,9 @@ pub(super) fn eligible(node: &Node) -> bool {
         // Per-row k-NN join reads left and right inputs whole, packs the right tree once,
         // and runs bounded k-NN searches per distinct left geometry.
         Kind::SpatialKnnJoin(_) => cfg!(feature = "geo") && node.children.len() == 2,
+        // Federated bound join collects left input under the memory budget, deduplicates
+        // keys, sends chunked VALUES queries, and serves the joined rows batch by batch.
+        Kind::BoundService(_) => node.children.len() == 1,
         _ => false,
     }
 }
@@ -205,6 +208,12 @@ impl Whole {
                 let (l, r) = (take(0), take(1));
                 let (t, c) = crate::geo::knn::spatial_knn_join(ctx, spec, &l, &r, vars)?;
                 (t, c, None)
+            }
+            Kind::BoundService(spec) => {
+                let l = take(0);
+                let (t, st) = crate::sparql::bound_service::execute(ctx, spec, &l, vars)?;
+                self.note = Some(st.note());
+                (t, st.counters(), None)
             }
             _ => unreachable!("{} is not a whole-input operator", self.node.operator()),
         };

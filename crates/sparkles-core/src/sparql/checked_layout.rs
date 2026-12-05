@@ -645,11 +645,33 @@ impl<'a> Layout<'a> {
                 self.optional_vector(spec.preds.as_ref())?;
                 self.graph(&spec.graph)
             }
-            Kind::Service { query, key, .. } => {
+            Kind::Service {
+                query, key, bound, ..
+            } => {
                 self.string(query)?;
                 if let Some(key) = key {
                     self.slots::<super::svccache::ServiceKey>(1)?;
                     self.string(&key.text)?;
+                }
+                if let Some(tpl) = bound {
+                    self.slots::<super::bound_service::BoundTemplate>(1)?;
+                    self.add(tpl.endpoint.as_str().len())?;
+                    self.syntax(Algebra::Pattern(&tpl.inner))?;
+                    self.vector(&tpl.service_vars)?;
+                    self.vector(&tpl.certain_vars)?;
+                    self.vector(&tpl.risky_vars)?;
+                }
+                Ok(())
+            }
+            Kind::BoundService(spec) => {
+                self.slots::<super::bound_service::BoundServiceSpec>(1)?;
+                self.add(spec.endpoint.as_str().len())?;
+                self.syntax(Algebra::Pattern(&spec.inner))?;
+                self.string(&spec.fallback_query)?;
+                self.vector(&spec.service_vars)?;
+                self.vector(&spec.join_keys)?;
+                if let Some(expr) = &spec.optional_expr {
+                    self.expr(expr)?;
                 }
                 Ok(())
             }

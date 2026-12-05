@@ -6,6 +6,7 @@ pub mod algorun;
 pub mod algosvc;
 pub mod arqpf;
 pub mod bignum;
+pub(crate) mod bound_service;
 pub mod cache;
 mod case_ignorable;
 pub mod catalog;

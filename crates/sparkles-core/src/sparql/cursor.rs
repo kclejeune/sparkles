@@ -2063,8 +2063,10 @@ fn streams_natively_with_admission(
 /// Whether nothing in `node` has effects that running it twice would repeat or
 /// expose, so that a query that failed eagerly can run again as a cursor.
 fn retryable(node: &Node) -> bool {
-    !matches!(node.kind, Kind::Service { .. } | Kind::AlgoCall(_))
-        && node.children.iter().all(retryable)
+    !matches!(
+        node.kind,
+        Kind::Service { .. } | Kind::BoundService(_) | Kind::AlgoCall(_)
+    ) && node.children.iter().all(retryable)
 }
 
 /// Whether `pattern` holds a SERVICE anywhere, in an EXISTS, an OPTIONAL condition, a
@@ -3822,6 +3824,7 @@ pub(super) fn own_exprs(kind: &Kind) -> Vec<&Expr> {
         | Kind::CountFilterScan { filter: exprs, .. } => exprs.iter().collect(),
         Kind::Extend(_, expr) | Kind::Assign(_, expr) | Kind::Unfold { expr, .. } => vec![expr],
         Kind::LeftJoin { expr } => expr.iter().collect(),
+        Kind::BoundService(spec) => spec.optional_expr.iter().collect(),
         Kind::KeyedLeftJoin { expr, .. } | Kind::KeyedJoin { expr, .. } => vec![expr],
         Kind::OrderBy { keys, .. } => keys.iter().map(|(key, _)| key).collect(),
         Kind::Group { aggs, .. } => aggs
@@ -3961,7 +3964,8 @@ pub(super) fn value_ordered(node: &Node) -> bool {
         | Kind::LeftJoin { .. }
         | Kind::KeyedLeftJoin { .. }
         | Kind::KeyedJoin { .. }
-        | Kind::Lateral(_) => first(),
+        | Kind::Lateral(_)
+        | Kind::BoundService(_) => first(),
         Kind::Union => node.children.len() == 1 && first(),
         // A merge join keeps its left input's order, and a hash join its probe side's,
         // which may be either input.

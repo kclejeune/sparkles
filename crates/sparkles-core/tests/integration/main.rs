@@ -13,6 +13,7 @@ mod ask_candidate_budget;
 mod bigint_decimal;
 mod borrowed_vocab_serialization;
 mod bound_read_source_adapter;
+mod bound_service;
 mod charged_parity;
 mod charged_state;
 mod check;

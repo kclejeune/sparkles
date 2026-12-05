@@ -908,10 +908,13 @@ pub struct Optimizations {
     /// cyclic BGP subgraphs run through a worst-case optimal Leapfrog Triejoin over
     /// the sorted permutations instead of binary join trees
     pub multiway_join: bool,
+    /// selective joins and OPTIONALs against constant-endpoint `SERVICE` leaves push
+    /// deduplicated runtime join keys via chunked `VALUES` blocks
+    pub bound_service: bool,
 }
 
 impl Optimizations {
-    pub const NAMES: [&str; 40] = [
+    pub const NAMES: [&str; 41] = [
         "range_pushdown",
         "incremental_group",
         "count_join_runs",
@@ -952,6 +955,7 @@ impl Optimizations {
         "grow_input",
         "predicate_patterns",
         "multiway_join",
+        "bound_service",
     ];
 
     /// Everything on.
@@ -1006,6 +1010,7 @@ impl Optimizations {
         grow_input: true,
         predicate_patterns: true,
         multiway_join: true,
+        bound_service: true,
     };
 
     /// All named optimizations off, using the generic operators.
@@ -1060,6 +1065,7 @@ impl Optimizations {
         grow_input: false,
         predicate_patterns: false,
         multiway_join: false,
+        bound_service: false,
     };
 
     fn flag(&mut self, name: &str) -> Option<&mut bool> {
@@ -1104,6 +1110,7 @@ impl Optimizations {
             "grow_input" => &mut self.grow_input,
             "predicate_patterns" => &mut self.predicate_patterns,
             "multiway_join" => &mut self.multiway_join,
+            "bound_service" => &mut self.bound_service,
             _ => return None,
         })
     }

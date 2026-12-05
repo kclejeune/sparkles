@@ -281,6 +281,7 @@ impl Service {
             silent,
             cache,
             key,
+            ..
         } = &node.kind
         else {
             unreachable!("a SERVICE node")
@@ -1261,6 +1262,7 @@ mod tests {
                 silent: false,
                 cache: CacheMode::Default,
                 key: None,
+                bound: None,
             },
             Vec::new(),
             1.0,
