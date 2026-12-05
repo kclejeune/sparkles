@@ -7,6 +7,10 @@
 
 import type { APIRequestContext, Page } from '@playwright/test';
 import { anonymous, expect, open, server } from './fixtures';
+import { cyEdgeMidpoint, drawnGraph as drawn, openExplore, whyPanel } from '../helpers/explore';
+
+const edgeOn = (page: Page, from: string, to: string) =>
+  cyEdgeMidpoint(page, from, to, { matchPrefixed: true });
 
 const EX = 'http://example.org/';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
@@ -90,51 +94,11 @@ anonymous(
   },
 );
 
-type Drawn = { nodes: [string, string, object?][]; edges: [string, string, string?][] };
-const drawn = async (page: Page): Promise<Drawn> => {
-  const raw = await page.locator('.wrap[data-graph]').getAttribute('data-graph');
-  return raw ? JSON.parse(raw) : { nodes: [], edges: [] };
-};
-
-async function edgeOn(page: Page, from: string, to: string) {
-  return await page
-    .locator('.wrap canvas')
-    .first()
-    .evaluate(
-      (canvas, [from, to]) => {
-        type Node = { data(k: string): unknown };
-        type Edge = {
-          source(): Node;
-          target(): Node;
-          renderedMidpoint(): { x: number; y: number };
-        };
-        let el: HTMLElement | null = canvas.parentElement;
-        while (el && !('_cyreg' in el)) el = el.parentElement;
-        const cy = (el as unknown as { _cyreg: { cy: { edges(): Edge[] } } })._cyreg.cy;
-        const e = [...cy.edges()].find(
-          // a label is a local name or a prefixed name, as the server's prefixes give it
-          (x) => {
-            const l = (n: Node, want: string) => {
-              const v = String(n.data('label'));
-              return v === want || v.endsWith(`:${want}`);
-            };
-            return l(x.source(), from) && l(x.target(), to);
-          },
-        )!;
-        const p = e.renderedMidpoint();
-        const box = el!.getBoundingClientRect();
-        return { x: box.left + p.x, y: box.top + p.y };
-      },
-      [from, to],
-    );
-}
-
 open(
   'A10: the dashed edge opens its tree, and Show on graph draws the premises',
   async ({ page, request }) => {
     await setUp(request, 'why-open', {});
-    await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), 'why-open');
-    await page.goto(`/ui/explore?ds=why-open&iri=${encodeURIComponent(`${EX}alice`)}`);
+    await openExplore(page, 'why-open', `${EX}alice`);
     await expect
       .poll(async () => (await drawn(page)).nodes.some(([l]) => /(^|:)Employee$/.test(l)))
       .toBe(true);
@@ -143,7 +107,7 @@ open(
       .toBe(true);
     const at = await edgeOn(page, 'alice', 'Employee');
     await page.mouse.click(at.x, at.y);
-    const panel = page.getByTestId('why-panel');
+    const panel = whyPanel(page);
     const tree = panel.getByRole('tree', { name: 'Derivation' });
     await expect(tree.locator('> li')).toHaveAttribute('data-rule', 'rdfs9');
     await expect(tree.locator('li[data-rule="rdfs2"]')).toHaveCount(1);

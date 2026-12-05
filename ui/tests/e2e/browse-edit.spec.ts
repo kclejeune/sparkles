@@ -10,28 +10,22 @@ import type { Page } from '@playwright/test';
 import { anonymous, expect, open, test } from './fixtures';
 import { BROWSE_TURTLE, CELLO } from '../browse-fixture';
 import { BROWSE_EDIT_AUTH, PASSWORD, READER } from './data';
+import {
+  browseTermUrl,
+  commitPreview as commit,
+  editModeBar as bar,
+  openBrowseTerm,
+  previewDialog as preview,
+} from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 open.use({ actionTimeout: 20_000 });
 
 const DS = 'browse-edit-e2e';
 const OIO = 'http://www.geneontology.org/formats/oboInOwl#';
-const termUrl = (ds: string, n: number, extra = '') =>
-  `/ui/browse?ds=${ds}&iri=${encodeURIComponent(CELLO(n))}${extra}`;
-const bar = (page: Page) => page.getByRole('toolbar', { name: 'Edit mode' });
-const preview = (page: Page) => page.getByRole('dialog');
-
-async function commit(page: Page) {
-  const d = preview(page);
-  await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
-  await d.getByRole('button', { name: 'Commit' }).click();
-  await expect(d).toBeHidden();
-}
-
-async function openEdit(page: Page, ds: string, n: number) {
-  await page.goto(termUrl(ds, n, '&edit=1'));
-  await expect(page.locator('h1.term-title')).toBeVisible();
-}
+const termUrl = (ds: string, n: number, extra = '') => browseTermUrl(ds, CELLO(n), extra);
+const openEdit = (page: Page, ds: string, n: number) =>
+  openBrowseTerm(page, ds, CELLO(n), '&edit=1');
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });

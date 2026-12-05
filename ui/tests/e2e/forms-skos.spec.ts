@@ -5,6 +5,7 @@
 
 import type { APIRequestContext, Page } from '@playwright/test';
 import { expect, open } from './fixtures';
+import { openEntityFormReady } from '../helpers/datasets';
 
 const EX = 'http://example.org/thesaurus/';
 const SKOS = 'http://www.w3.org/2004/02/skos/core#';
@@ -53,12 +54,8 @@ async function thesaurus(request: APIRequestContext, name: string) {
   expect(g.ok(), await g.text()).toBe(true);
 }
 
-async function openForm(page: Page, ds: string, local: string) {
-  await page.goto(`/ui/datasets/${ds}/edit?${new URLSearchParams({ iri: EX + local })}`);
-  const form = page.getByRole('region', { name: /^Edit / });
-  await expect(form.locator('.ff').first()).toBeVisible({ timeout: 30_000 });
-  return form;
-}
+const openForm = (page: Page, ds: string, local: string) =>
+  openEntityFormReady(page, ds, EX + local);
 
 const ask = async (request: APIRequestContext, ds: string, pattern: string) => {
   const q = `${PREFIXES} ASK { ${pattern} }`;

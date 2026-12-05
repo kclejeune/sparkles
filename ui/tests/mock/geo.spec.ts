@@ -3,6 +3,9 @@
 // Spatial index panel.
 
 import { expect, test, type Page } from '@playwright/test';
+import { spatialIndexPanel } from '../helpers/datasets';
+import { exploreUrl } from '../helpers/explore';
+import { openAndRunQuery, resultsRegion } from '../helpers/query';
 
 const PLACES = 'http://example.org/places/';
 
@@ -13,19 +16,11 @@ SELECT ?f ?label ?w WHERE {
   ?g geo:asWKT|geo:asGeoJSON ?w .
 } ORDER BY ?label`;
 
-async function run(page: Page, query: string) {
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'places'));
-  await page.goto('/ui/query');
-  const editor = page.locator('.cm-content');
-  await editor.click();
-  await page.keyboard.press('ControlOrMeta+a');
-  await page.keyboard.insertText(query);
-  await page.getByRole('button', { name: /^Run\b/ }).click();
-}
+const run = (page: Page, query: string) => openAndRunQuery(page, 'places', query);
 
 test('the Map tab draws the geometry column; a row click highlights it', async ({ page }) => {
   await run(page, QUERY);
-  const results = page.getByRole('region', { name: 'Results' });
+  const results = resultsRegion(page);
   await expect(results.getByRole('grid')).toContainText('Eiffel Tower');
   await results.getByRole('tab', { name: 'Map' }).click();
 
@@ -59,7 +54,7 @@ SELECT ?label ?w WHERE {
   ?g geo:asGML|geo:asKML ?w .
 } ORDER BY ?label`,
   );
-  const results = page.getByRole('region', { name: 'Results' });
+  const results = resultsRegion(page);
   await expect(results.getByRole('grid')).toContainText('Notre-Dame');
   const converted = page.waitForRequest((r) => r.url().endsWith('/$/geo/convert'));
   await results.getByRole('tab', { name: 'Map' }).click();
@@ -77,7 +72,7 @@ SELECT ?label ?w WHERE {
 });
 
 test('an explored feature shows its map card and lists nearby features', async ({ page }) => {
-  await page.goto(`/ui/explore?ds=places&iri=${encodeURIComponent(`${PLACES}paris`)}`);
+  await page.goto(exploreUrl('places', `${PLACES}paris`));
   await expect(page.getByRole('heading', { name: 'Location' })).toBeVisible();
   const map = page.getByRole('region', { name: 'Location map' });
   await expect(map).toHaveAttribute('data-features', '1');
@@ -97,9 +92,7 @@ test('an explored feature shows its map card and lists nearby features', async (
 
 test('the Spatial index panel shows the index and starts its tasks', async ({ page }) => {
   await page.goto('/ui/datasets/places');
-  const panel = page
-    .locator('section.panel')
-    .filter({ has: page.getByRole('heading', { name: 'Spatial index' }) });
+  const panel = spatialIndexPanel(page);
   await expect(panel.locator('.panel-head .badge')).toContainText('ready');
   await expect(panel).toContainText('EPSG:32631');
   await expect(panel).toContainText('1 malformed');

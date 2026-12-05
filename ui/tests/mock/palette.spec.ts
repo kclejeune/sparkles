@@ -1,43 +1,26 @@
 // The command palette (ROADMAP item 631): the top bar's search with nothing typed, its
 // modes, each source and command, the recent picks, the keyboard and the phone.
 
-import { expect, test, type Locator, type Page } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import { selectDataset as onDataset } from '../helpers/query';
+import {
+  openPalette,
+  paletteChip as chip,
+  paletteGroup as group,
+  paletteList as list,
+  paletteOption as option,
+  paletteSearch as search,
+  paletteTitles as titles,
+  VIEWPORTS,
+  visitPage,
+} from '../helpers/shell';
 
-const LARGE = { width: 1440, height: 900 };
-const MEDIUM = { width: 900, height: 900 };
-const PHONE = { width: 390, height: 844 };
+const { LARGE, MEDIUM, PHONE } = VIEWPORTS;
 
-const search = (page: Page) => page.locator('.scope-search input[role="combobox"]');
-const list = (page: Page) => page.getByRole('listbox', { name: 'Search results' });
-/** The titles of the rows, without their shortcuts and tags. */
-const titles = (page: Page, within?: Locator) =>
-  (within ?? list(page)).getByRole('option').locator('.title');
-/** A mode chip above the results. */
-const chip = (page: Page, name: string) =>
-  page.getByRole('toolbar', { name: 'Show' }).getByRole('button', { name: new RegExp(`^${name}`) });
-const group = (page: Page, name: string | RegExp) => list(page).getByRole('group', { name });
-const option = (page: Page, name: string | RegExp) =>
-  list(page).getByRole('option', {
-    name: typeof name === 'string' ? new RegExp(`^${name}`) : name,
-  });
-
-async function onDataset(page: Page, ds: string) {
-  await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), ds);
-}
-
-async function visit(page: Page, url: string) {
-  await page.goto(url);
-  // the first visit of a page compiles it in the dev server
-  await expect(page.locator('main h1')).toBeAttached({ timeout: 15_000 });
-}
-
-/** Opens the palette with Ctrl+K and types `text`. */
-async function palette(page: Page, text = '') {
-  await page.keyboard.press('Control+k');
-  await expect(search(page)).toBeFocused();
-  if (text) await page.keyboard.type(text);
-}
+// the first visit of a page compiles it in the dev server
+const visit = (page: Page, url: string) => visitPage(page, url, { timeout: 15_000 });
+const palette = (page: Page, text = '') => openPalette(page, text, 'Control+k');
 
 test.describe('at 1440 pixels', () => {
   test.use({ viewport: LARGE });

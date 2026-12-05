@@ -6,7 +6,14 @@
 // forks and merges, collapses long runs and shows a commit's changes.
 // The tests work on datasets of their own, `orchard` and `forest`.
 
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { expect, test, type APIRequestContext } from '@playwright/test';
+import {
+  historyPanel,
+  mergeChangesRegion as changes,
+  mergeConflictsRegion as conflicts,
+  mergeSummaryRegion,
+} from '../helpers/datasets';
+import { selectDataset } from '../helpers/query';
 
 test.describe.configure({ timeout: 90_000 });
 
@@ -41,9 +48,6 @@ async function dataset(request: APIRequestContext, name: string) {
 const mainHead = async (request: APIRequestContext, ds: string) =>
   (await (await request.get(`/$/branches/${ds}/main`)).json()).head as number;
 
-const conflicts = (page: Page) => page.getByRole('region', { name: 'Conflicts' });
-const changes = (page: Page) => page.getByRole('region', { name: 'Changes' });
-
 test('the merge page resolves conflicts per row and per subject, then merges', async ({
   page,
   request,
@@ -57,14 +61,14 @@ test('the merge page resolves conflicts per row and per subject, then merges', a
   await update(request, 'orchard', swap('b', 'height', 1, 2));
 
   // another dataset is the shell's, and the change set must name its terms from orchard's
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'foaf'));
+  await selectDataset(page, 'foaf');
   const asked: string[] = [];
   page.on('request', (r) => {
     const u = new URL(r.url());
     if (/^\/(foaf|orchard)(@[^/]*)?\/sparql$/.test(u.pathname)) asked.push(u.pathname);
   });
   await page.goto('/ui/datasets/orchard/merge?source=dev&target=main');
-  const summary = page.getByRole('region', { name: 'Summary' });
+  const summary = mergeSummaryRegion(page);
   await expect(summary).toContainText('dev@', { timeout: 30_000 });
   await expect(summary).toContainText('main@');
   await expect(summary).toContainText('Merge base');
@@ -176,9 +180,7 @@ test('the History graph draws every branch with its forks and merges', async ({
   expect(m.ok()).toBe(true);
 
   await page.goto('/ui/datasets/forest');
-  const panel = page.locator('section.panel', {
-    has: page.getByRole('heading', { name: 'History', exact: true }),
-  });
+  const panel = historyPanel(page);
   const toggle = panel.getByRole('button', { name: 'Graph', exact: true });
   await expect(toggle).toHaveAttribute('aria-pressed', 'false', { timeout: 30_000 });
   await toggle.click();

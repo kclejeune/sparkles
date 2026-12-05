@@ -7,6 +7,8 @@
 
 import { devices, expect as baseExpect, test, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import { openEmbeddingMap as openMap } from '../helpers/explore';
+import { editorLineText as editorText } from '../helpers/query';
 
 test.describe.configure({ timeout: 90_000 });
 test.use({ actionTimeout: 15_000 });
@@ -14,14 +16,6 @@ test.use({ actionTimeout: 15_000 });
 const expect = baseExpect.configure({ timeout: 15_000 });
 
 type Pt = { entity: string; x: number; y: number };
-
-async function openMap(page: Page, ds: string, index: string) {
-  await page.goto(`/ui/similar/map?ds=${ds}&index=${index}`);
-  const map = page.locator('.emap[data-ready="true"]');
-  await expect(map).toBeVisible();
-  await expect(page.getByTestId('facts')).toBeVisible();
-  return map;
-}
 
 /** viewport = a × point + b, as the map reports it once drawn. */
 async function transform(page: Page) {
@@ -39,12 +33,6 @@ async function projectionPoints(page: Page, ds: string, index: string): Promise<
   const r = await page.request.get(`/$/vector/${ds}/${index}/projection`);
   expect(r.ok()).toBe(true);
   return (await r.json()).points;
-}
-
-async function editorText(page: Page) {
-  return page.evaluate(() =>
-    [...document.querySelectorAll('.cm-content .cm-line')].map((l) => l.textContent).join('\n'),
-  );
 }
 
 test('A7. A lasso selects the points it holds, and Use in query writes them as a VALUES block', async ({

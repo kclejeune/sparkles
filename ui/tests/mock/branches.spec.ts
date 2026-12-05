@@ -5,7 +5,13 @@
 // The tests work on a dataset of their own, `ledger`, which has a branch `dev` one commit
 // ahead of main.
 
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { expect, test, type APIRequestContext } from '@playwright/test';
+import {
+  branchesPanel as panel,
+  branchRow as row,
+  historyPanel as history,
+} from '../helpers/datasets';
+import { resultsRegion, runQuery, selectDataset, setEditorText } from '../helpers/query';
 
 test.describe.configure({ timeout: 90_000 });
 
@@ -16,16 +22,6 @@ const update = (request: APIRequestContext, target: string, sparql: string) =>
       data: sparql,
     })
     .then((r) => expect(r.ok(), `update on ${target}`).toBe(true));
-
-const panel = (page: Page) => page.getByRole('region', { name: 'Branches' });
-const row = (page: Page, name: string) =>
-  panel(page)
-    .getByRole('row')
-    .filter({ has: page.getByRole('cell').first().getByText(name, { exact: true }) });
-const history = (page: Page) =>
-  page.locator('section.panel', {
-    has: page.getByRole('heading', { name: 'History', exact: true }),
-  });
 
 test.beforeAll(async ({ request }) => {
   const r = await request.post('/$/datasets', { data: { dbName: 'ledger', dbType: 'persistent' } });
@@ -140,23 +136,17 @@ test('an update on a branch through the query page, merged with the Merge button
   request,
 }) => {
   await request.post('/$/branches/ledger', { data: { name: 'feature' } });
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'ledger'));
+  await selectDataset(page, 'ledger');
   await page.goto('/ui/query');
   await page.getByRole('button', { name: /^Options/ }).click();
   const branch = page.getByRole('combobox', { name: 'Branch', exact: true });
   await branch.selectOption({ label: 'feature · commit 1' });
-  const editor = page.locator('.cm-content');
-  await editor.click();
-  await page.keyboard.press('ControlOrMeta+a');
-  await page.keyboard.insertText('INSERT DATA { <urn:acct:9> <urn:balance> 42 }');
+  await setEditorText(page, 'INSERT DATA { <urn:acct:9> <urn:balance> 42 }');
   await page.getByRole('button', { name: 'Run update' }).click();
-  const results = page.getByRole('region', { name: 'Results' });
+  const results = resultsRegion(page);
   await expect(results).toContainText('on the branch feature');
 
-  await editor.click();
-  await page.keyboard.press('ControlOrMeta+a');
-  await page.keyboard.insertText('SELECT ?b WHERE { <urn:acct:9> <urn:balance> ?b }');
-  await page.getByRole('button', { name: /^Run\b/ }).click();
+  await runQuery(page, 'SELECT ?b WHERE { <urn:acct:9> <urn:balance> ?b }');
   await expect(results.getByRole('grid')).toContainText('42');
   await expect(results.locator('.badge.commit')).toHaveText('feature · at commit 2');
 
@@ -268,7 +258,7 @@ test('memory branches are selectable and isolate writes from main', async ({ pag
   await page.goto('/ui/datasets/memory-branches?branch=dev');
   await expect(page.getByRole('combobox', { name: 'Branch', exact: true })).toHaveValue('dev');
   await expect(row(page, 'dev')).toBeVisible();
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'memory-branches'));
+  await selectDataset(page, 'memory-branches');
   await page.goto('/ui/query');
   await page.getByRole('button', { name: /^Options/ }).click();
   await expect(

@@ -7,6 +7,16 @@
 
 import type { APIRequestContext, Page } from '@playwright/test';
 import { expect, open } from './fixtures';
+import { drawnGraph as drawn, exploreUrl } from '../helpers/explore';
+import {
+  atField,
+  historySlider as slider,
+  openHistorySlider,
+  resultsGrid as grid,
+  seedQueryTab,
+  sliderLeft as left,
+  sliderRight as right,
+} from '../helpers/query';
 
 open.describe.configure({ mode: 'serial' });
 
@@ -53,31 +63,10 @@ open.beforeAll(async ({ request }) => {
 });
 
 open.beforeEach(async ({ page }) => {
-  await page.addInitScript(
-    ([query]) => {
-      localStorage.setItem('sparkles.dataset', 'chronology');
-      localStorage.setItem(
-        'sparkles.queryTabs',
-        JSON.stringify({ tabs: [{ id: 't1', title: 'Query 1', query }], active: 't1' }),
-      );
-    },
-    [QUERY],
-  );
+  await seedQueryTab(page, 'chronology', QUERY);
 });
 
-const slider = (page: Page) => page.getByRole('region', { name: 'History time slider' });
-const right = (page: Page) => slider(page).getByRole('slider', { name: /^(Commit|Compared to)$/ });
-const left = (page: Page) => slider(page).getByRole('slider', { name: 'Compared from' });
-const grid = (page: Page) => page.getByRole('grid');
-const atField = (page: Page) => page.locator('input[list="at-options"]');
-
-async function openSlider(page: Page) {
-  await page.goto('/ui/query');
-  await page.getByRole('button', { name: /^Run/ }).click();
-  await expect(grid(page)).toContainText('/carol');
-  await page.getByRole('button', { name: 'History', exact: true }).click();
-  await expect(right(page)).toHaveAttribute('aria-valuenow', String(third));
-}
+const openSlider = (page: Page) => openHistorySlider(page, '/carol', third);
 
 open('A1: stepping back reads the earlier commits of the query', async ({ page }) => {
   await openSlider(page);
@@ -167,24 +156,16 @@ open('the History panel scrubs a query to an earlier commit', async ({ page }) =
 
 // --- the Explore graph and the schema tab (Phase 2) --------------------------------------------
 
-type Drawn = { nodes: [string, string][]; edges: [string, string][] };
-
-/** What the graph draws, from the text the view keeps for the tests. */
-const drawn = async (page: Page): Promise<Drawn> => {
-  const raw = await page.locator('.wrap[data-graph]').getAttribute('data-graph');
-  return raw ? JSON.parse(raw) : { nodes: [], edges: [] };
-};
 const labels = async (page: Page) => (await drawn(page)).nodes.map(([l]) => l).join(' ');
 const changeOf = async (page: Page, re: RegExp) =>
   (await drawn(page)).nodes.find(([l]) => re.test(l))?.[1];
-const graphBar = (page: Page) => page.getByRole('region', { name: 'Graph history time slider' });
-const graphHandle = (page: Page) =>
-  graphBar(page).getByRole('slider', { name: /^(Commit|Compared to)$/ });
+const graphBar = (page: Page) => slider(page, 'Graph history time slider');
+const graphHandle = (page: Page) => right(page, graphBar(page));
 
 open(
   'A7: the graph is read at a commit, and compare marks added and removed edges',
   async ({ page }) => {
-    await page.goto(`/ui/explore?ds=chronology&iri=${encodeURIComponent(`${EX}alice`)}`);
+    await page.goto(exploreUrl('chronology', `${EX}alice`));
     await expect.poll(() => labels(page)).toMatch(/carol/);
     await page.getByRole('button', { name: 'Graph history' }).click();
     await expect(graphHandle(page)).toHaveAttribute('aria-valuenow', String(third));

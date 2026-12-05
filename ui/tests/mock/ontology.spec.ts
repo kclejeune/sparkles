@@ -7,6 +7,12 @@
 import { expect, test, type Page } from '@playwright/test';
 import { pageAction } from '../page-actions';
 import { expectNoSidewaysScroll } from '../phone';
+import {
+  classesTree,
+  commitPreview,
+  expandTreeItem,
+  previewDialog as preview,
+} from '../helpers/workbench';
 
 test.describe.configure({ timeout: 90_000 });
 
@@ -19,24 +25,12 @@ const node = (page: Page, name: string) =>
     .filter({ has: page.getByRole('button', { name, exact: true }) })
     .first();
 const pick = async (page: Page, tree: string, name: string) =>
-  page.getByRole('tree', { name: tree }).getByRole('button', { name, exact: true }).first().click();
-const expand = async (page: Page, name: string) =>
-  page
-    .getByRole('button', { name: `Expand ${name}` })
-    .first()
-    .click();
-const preview = (page: Page) => page.getByRole('dialog');
-
-async function commitPreview(page: Page) {
-  const d = preview(page);
-  await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
-  await d.getByRole('button', { name: 'Commit' }).click();
-  await expect(d).toBeHidden();
-}
+  classesTree(page, tree).getByRole('button', { name, exact: true }).first().click();
+const expand = (page: Page, name: string) => expandTreeItem(page, name, { first: true });
 
 test('the trees, the frame, the usage and the header', async ({ page }) => {
   await page.goto('/ui/workbench/ontology?ds=uni');
-  const classes = page.getByRole('tree', { name: 'Classes (asserted)' });
+  const classes = classesTree(page);
   await expect(classes.getByRole('button', { name: 'Agent', exact: true })).toBeVisible({
     timeout: 30_000,
   });

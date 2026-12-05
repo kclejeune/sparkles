@@ -5,8 +5,16 @@
 // that main keeps none of the edits, that undo takes a commit back, that the notes form
 // reads the built-in shapes and that the unrelated triples stay as they were.
 
-import type { APIRequestContext, Page } from '@playwright/test';
+import type { APIRequestContext } from '@playwright/test';
 import { expect, open } from './fixtures';
+import {
+  commitPreview,
+  conceptNode as node,
+  conceptsTree as tree,
+  expandTreeItem,
+  previewDialog as preview,
+  thesaurusLabels as labels,
+} from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -43,19 +51,6 @@ async function count(request: APIRequestContext, target: string, pattern: string
   return Number((await r.json()).results.bindings[0].n.value);
 }
 
-const tree = (page: Page) => page.getByRole('tree', { name: 'Concepts' });
-const node = (page: Page, name: string) =>
-  tree(page).getByRole('button', { name, exact: true }).first();
-const preview = (page: Page) => page.getByRole('dialog');
-const labels = (page: Page) => page.getByRole('region', { name: 'Labels' });
-
-async function commitPreview(page: Page) {
-  const d = preview(page);
-  await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
-  await d.getByRole('button', { name: 'Commit' }).click();
-  await expect(d).toBeHidden();
-}
-
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
@@ -76,8 +71,8 @@ open('the tree, the search and the checks read the thesaurus', async ({ page, re
   await expect(tree(page).getByRole('treeitem', { name: 'Flying animals' })).toContainText(
     'not a top concept',
   );
-  await tree(page).getByRole('button', { name: 'Expand Vertebrates' }).click();
-  await tree(page).getByRole('button', { name: 'Expand Mammals' }).click();
+  await expandTreeItem(tree(page), 'Vertebrates');
+  await expandTreeItem(tree(page), 'Mammals');
   await expect(node(page, 'Bats')).toBeVisible();
 
   await page.getByRole('searchbox', { name: 'Search labels' }).fill('mammif');

@@ -5,6 +5,7 @@
 // them read, and removing the watch.
 
 import { expect, open } from './fixtures';
+import { matchedCommitsList, ontologyUrl, openWatchDialog } from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -42,11 +43,8 @@ open.afterAll(async ({ request }) => {
 open(
   'a subtree watch made in the entity frame lists the commits below it',
   async ({ page, request }) => {
-    await page.goto(
-      `/ui/workbench/ontology?${new URLSearchParams({ ds: DS, branch: BRANCH, iri: `${UNI}Professor` })}`,
-    );
-    await page.getByRole('button', { name: 'Watch', exact: true }).click({ timeout: 30_000 });
-    const dialog = page.getByRole('dialog', { name: 'Watch this entity' });
+    await page.goto(ontologyUrl({ ds: DS, branch: BRANCH, iri: `${UNI}Professor` }));
+    const dialog = await openWatchDialog(page);
     await dialog.getByLabel('Entity and subtree').check();
     await dialog.getByRole('button', { name: 'Watch', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Watching', exact: true })).toHaveAttribute(
@@ -95,7 +93,7 @@ open(
     const row = page.getByRole('row').filter({ hasText: `${UNI}Professor` });
     await expect(row).toContainText('Subtree');
     await row.getByRole('button', { name: `${UNI}Professor` }).click();
-    const commits = page.getByRole('list', { name: 'Matched commits' });
+    const commits = matchedCommitsList(page);
     await expect(commits.getByRole('listitem')).toHaveCount(2);
     await expect(commits).not.toContainText(`${UNI}Course`);
     const member = commits.getByRole('link', { name: `${UNI}Emeritus` }).first();

@@ -7,6 +7,7 @@
 
 import type { APIRequestContext } from '@playwright/test';
 import { anonymous, expect, open, server } from './fixtures';
+import { exploreUrl, openEmbeddingMap } from '../helpers/explore';
 
 const EX = 'http://example.org/embedding/';
 const DIM = 16;
@@ -104,8 +105,7 @@ open(
     const wrong = (p.points as P[]).filter((q) => nearest(q) !== q.class);
     expect(wrong).toHaveLength(0);
 
-    await page.goto(`/ui/similar/map?ds=${NAME}&index=vec`);
-    const map = page.locator('.emap[data-ready="true"]');
+    const map = await openEmbeddingMap(page, NAME, 'vec', { waitForReady: false });
     await expect(map).toHaveAttribute('data-points', '10000', { timeout: 30_000 });
     await expect(page.getByTestId('facts')).toContainText('10,000 entities');
     const legend = page.getByRole('complementary', { name: 'Legend' });
@@ -138,7 +138,7 @@ anonymous(
       expect(f.ok(), await f.text()).toBe(true);
       expect((await f.json()).size).toBe(100);
       // Explore offers no map, and the page says why
-      await page.goto(`/ui/explore?ds=${NAME}&iri=${encodeURIComponent(`${EX}e0`)}`);
+      await page.goto(exploreUrl(NAME, `${EX}e0`));
       await expect(page.getByText(/\d+ nodes, \d+ edges/)).toBeVisible({ timeout: 20_000 });
       await expect(page.getByRole('link', { name: 'Embedding map' })).toHaveCount(0);
       await page.goto(`/ui/similar/map?ds=${NAME}&index=vec`);

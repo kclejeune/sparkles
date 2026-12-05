@@ -1,4 +1,6 @@
 import { expect, open } from './fixtures';
+import { validationResultsTable, writeValidationPanel } from '../helpers/datasets';
+import { selectDataset, setEditorText } from '../helpers/query';
 
 for (const dbType of ['mem', 'persistent'] as const) {
   for (const language of ['shacl', 'shex'] as const) {
@@ -15,9 +17,7 @@ for (const dbType of ['mem', 'persistent'] as const) {
         });
         expect(initial.ok()).toBe(true);
         await page.goto(`/ui/datasets/${name}`);
-        const panel = page.locator('section.panel', {
-          has: page.getByRole('heading', { name: 'Write-time validation', exact: true }),
-        });
+        const panel = writeValidationPanel(page);
         await panel.getByRole('button', { name: 'Configure validation', exact: true }).click();
         if (language === 'shex') {
           await panel.getByRole('combobox', { name: 'Language', exact: true }).selectOption('shex');
@@ -69,18 +69,11 @@ for (const dbType of ['mem', 'persistent'] as const) {
         const config = await (await request.get(`/$/validation/${name}`)).json();
         expect(config.config.reportLimit).toBe(7);
         expect(config.config.mode).toBe('reject');
-        await page.addInitScript(
-          (dataset) => localStorage.setItem('sparkles.dataset', dataset),
-          name,
-        );
+        await selectDataset(page, name);
         await page.goto('/ui/query');
-        await page.locator('.cm-content').click();
-        await page.keyboard.press('ControlOrMeta+a');
-        await page.keyboard.insertText('INSERT DATA { <urn:invalid> a <urn:Person> }');
+        await setEditorText(page, 'INSERT DATA { <urn:invalid> a <urn:Person> }');
         await page.getByRole('button', { name: 'Run update' }).click();
-        await expect(page.getByRole('table', { name: 'Validation results' })).toContainText(
-          'urn:invalid',
-        );
+        await expect(validationResultsTable(page)).toContainText('urn:invalid');
         const ask = await request.get(`/${name}/sparql`, {
           params: { query: 'ASK { <urn:invalid> a <urn:Person> }' },
           headers: { Accept: 'application/sparql-results+json' },

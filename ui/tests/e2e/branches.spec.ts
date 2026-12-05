@@ -4,8 +4,14 @@
 // History. A merge with conflicts opens the merge page, where a choice resolves the
 // conflict and the merge goes through.
 
-import type { APIRequestContext, Page } from '@playwright/test';
+import type { APIRequestContext } from '@playwright/test';
 import { expect, open } from './fixtures';
+import {
+  branchesPanel as panel,
+  branchRow as row,
+  historyPanel as history,
+} from '../helpers/datasets';
+import { resultsRegion, runQuery, selectDataset, setEditorText } from '../helpers/query';
 
 open.describe.configure({ mode: 'serial' });
 
@@ -23,16 +29,6 @@ async function update(request: APIRequestContext, target: string, sparql: string
   expect(r.ok(), `update on ${target}: ${await r.text()}`).toBe(true);
 }
 
-const panel = (page: Page) => page.getByRole('region', { name: 'Branches' });
-const row = (page: Page, name: string) =>
-  panel(page)
-    .getByRole('row')
-    .filter({ has: page.getByRole('cell').first().getByText(name, { exact: true }) });
-const history = (page: Page) =>
-  page.locator('section.panel', {
-    has: page.getByRole('heading', { name: 'History', exact: true }),
-  });
-
 open(
   'a branch made in the panel, changed in the query page and merged',
   async ({ page, request }) => {
@@ -49,21 +45,15 @@ open(
     await expect(row(page, 'feature')).toContainText('main@');
 
     // the query page writes to and reads from the branch
-    await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'branchy'));
+    await selectDataset(page, 'branchy');
     await page.goto('/ui/query');
     await page.getByRole('button', { name: /^Options/ }).click();
     await page.getByRole('combobox', { name: 'Branch', exact: true }).selectOption('feature');
-    const editor = page.locator('.cm-content');
-    await editor.click();
-    await page.keyboard.press('ControlOrMeta+a');
-    await page.keyboard.insertText('INSERT DATA { <urn:acct:2> <urn:balance> 42 }');
+    await setEditorText(page, 'INSERT DATA { <urn:acct:2> <urn:balance> 42 }');
     await page.getByRole('button', { name: 'Run update' }).click();
-    const results = page.getByRole('region', { name: 'Results' });
+    const results = resultsRegion(page);
     await expect(results).toContainText('on the branch feature');
-    await editor.click();
-    await page.keyboard.press('ControlOrMeta+a');
-    await page.keyboard.insertText('SELECT ?b WHERE { <urn:acct:2> <urn:balance> ?b }');
-    await page.getByRole('button', { name: /^Run\b/ }).click();
+    await runQuery(page, 'SELECT ?b WHERE { <urn:acct:2> <urn:balance> ?b }');
     await expect(results.getByRole('grid')).toContainText('42');
     await expect(results.locator('.badge.commit')).toHaveText(/^feature · at commit \d+$/);
     // main does not have it
@@ -180,14 +170,11 @@ open(
       headers: { Accept: 'application/sparql-results+json' },
     });
     expect((await ask.json()).boolean).toBe(false);
-    await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'branchy-memory'));
+    await selectDataset(page, 'branchy-memory');
     await page.goto('/ui/query');
     await page.getByRole('button', { name: /^Options/ }).click();
     await page.getByRole('combobox', { name: 'Branch', exact: true }).selectOption('renamed');
-    await page.locator('.cm-content').click();
-    await page.keyboard.press('ControlOrMeta+a');
-    await page.keyboard.insertText('ASK { <urn:memory-branch> <urn:p> 1 }');
-    await page.getByRole('button', { name: /^Run\b/ }).click();
-    await expect(page.getByRole('region', { name: 'Results' })).toContainText('true');
+    await runQuery(page, 'ASK { <urn:memory-branch> <urn:p> 1 }');
+    await expect(resultsRegion(page)).toContainText('true');
   },
 );

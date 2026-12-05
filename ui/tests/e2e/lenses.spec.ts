@@ -4,8 +4,9 @@
 // RDFS on read. In both, Explore draws `ex:alice rdf:type ex:Employee` dashed and
 // `ex:alice ex:manages ex:team7` solid.
 
-import type { APIRequestContext, Page } from '@playwright/test';
+import type { APIRequestContext } from '@playwright/test';
 import { expect, open } from './fixtures';
+import { drawnGraph as drawn, openExplore } from '../helpers/explore';
 
 open.describe.configure({ mode: 'serial' });
 
@@ -43,19 +44,12 @@ open.beforeAll(async ({ request }) => {
   expect(r.ok(), await r.text()).toBe(true);
 });
 
-type Drawn = { nodes: [string, string, object?][]; edges: [string, string, string?][] };
-const drawn = async (page: Page): Promise<Drawn> => {
-  const raw = await page.locator('.wrap[data-graph]').getAttribute('data-graph');
-  return raw ? JSON.parse(raw) : { nodes: [], edges: [] };
-};
-
 for (const [name, title] of [
   ['lenses-materialized', 'A1: materialized RDFS'],
   ['lenses-on-read', 'A2: RDFS on read'],
 ] as const) {
   open(`${title} draws the inferred type dashed and the asserted edge solid`, async ({ page }) => {
-    await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), name);
-    await page.goto(`/ui/explore?ds=${name}&iri=${encodeURIComponent(`${EX}alice`)}`);
+    await openExplore(page, name, `${EX}alice`);
     // no dataset prefix covers ex:, so the unlabelled class is drawn under its full IRI
     await expect
       .poll(async () => (await drawn(page)).nodes.map(([l]) => l))

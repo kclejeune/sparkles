@@ -10,6 +10,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import {
+  importMapTable as mapTable,
+  importsClosure as closure,
+  openImportsTab,
+  unresolvedImports as unresolved,
+} from '../helpers/workbench';
 
 test.describe.configure({ timeout: 90_000 });
 
@@ -41,16 +47,8 @@ async function seed(request: APIRequestContext, branch: string, tag: string) {
   );
 }
 
-async function openImports(page: Page, branch: string, extra: Record<string, string> = {}) {
-  await page.goto(
-    `/ui/workbench/ontology?${new URLSearchParams({ ds: 'uni', branch, tab: 'imports', ...extra })}`,
-  );
-  await expect(page.getByRole('region', { name: 'Imports' })).toBeVisible({ timeout: 30_000 });
-}
-
-const closure = (page: Page) => page.getByLabel('Imports closure');
-const unresolved = (page: Page) => page.getByRole('list', { name: 'Unresolved imports' });
-const mapTable = (page: Page) => page.getByRole('table', { name: 'Import map' });
+const openImports = (page: Page, branch: string, extra: Record<string, string> = {}) =>
+  openImportsTab(page, { ds: 'uni', branch, tab: 'imports', ...extra });
 
 const whoami = (name: string, level: string) => ({
   authEnabled: true,

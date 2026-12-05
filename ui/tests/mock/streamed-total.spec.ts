@@ -7,6 +7,7 @@
 // execution on both reads, since it compares whole results or exact counts.
 
 import { expect, test, type Page, type Route } from '@playwright/test';
+import { resultsGrid as grid, runQuery, seedQueryTab, tableTab } from '../helpers/query';
 
 test.describe.configure({ mode: 'serial', timeout: 90_000 });
 
@@ -33,18 +34,8 @@ test.beforeAll(async ({ request }) => {
   }
 });
 
-async function prepare(page: Page, query: string, limit = 1_000) {
-  await page.addInitScript(
-    ([ds, query, limit]) => {
-      localStorage.setItem('sparkles.dataset', ds as string);
-      localStorage.setItem(
-        'sparkles.queryTabs',
-        JSON.stringify({ tabs: [{ id: 't1', title: 'Query 1', query }], active: 't1', limit }),
-      );
-    },
-    [DS, query, limit] as const,
-  );
-}
+const prepare = (page: Page, query: string, limit = 1_000) =>
+  seedQueryTab(page, DS, query, { limit });
 
 type Body = {
   triples?: unknown[][];
@@ -88,9 +79,7 @@ test.afterEach(async ({ page }) => {
   await page.unrouteAll({ behavior: 'wait' });
 });
 
-const grid = (page: Page) => page.getByRole('grid');
-const tableTab = (page: Page) => page.getByRole('tab', { name: /Table/ });
-const run = (page: Page) => page.getByRole('button', { name: /^Run/ }).click();
+const run = (page: Page) => runQuery(page, undefined, { button: /^Run/ });
 
 test('a streamed answer cut at the row limit has an unknown total', async ({ page }) => {
   const query = `${PREFIXES}\nSELECT ?s ?v WHERE { ?s ex:v ?v }`;

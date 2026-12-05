@@ -1,4 +1,6 @@
 import { expect, test } from '@playwright/test';
+import { validationResultsTable, writeValidationPanel } from '../helpers/datasets';
+import { resultsRegion, selectDataset, setEditorText } from '../helpers/query';
 
 const shapes =
   '@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:S> a sh:NodeShape; sh:targetClass <urn:Person>; sh:property [ sh:path <urn:name>; sh:minCount 1 ] .';
@@ -9,9 +11,7 @@ test('configure, edit and disable a write guard', async ({ page, request }) => {
     ).ok(),
   ).toBe(true);
   await page.goto('/ui/datasets/validation-form');
-  const panel = page.locator('section.panel', {
-    has: page.getByRole('heading', { name: 'Write-time validation', exact: true }),
-  });
+  const panel = writeValidationPanel(page);
   await panel.getByRole('button', { name: 'Configure validation', exact: true }).click();
   await panel.getByRole('textbox', { name: 'Shapes', exact: true }).fill(shapes);
   await panel.getByRole('spinbutton', { name: 'Report limit' }).fill('12');
@@ -31,7 +31,7 @@ test('configure, edit and disable a write guard', async ({ page, request }) => {
 
 for (const language of ['shacl', 'shex'] as const) {
   test(`query updates display structured ${language} rejection results`, async ({ page }) => {
-    await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'validation-form'));
+    await selectDataset(page, 'validation-form');
     const results =
       language === 'shacl'
         ? [
@@ -60,16 +60,14 @@ for (const language of ['shacl', 'shex'] as const) {
       }),
     );
     await page.goto('/ui/query');
-    await page.locator('.cm-content').click();
-    await page.keyboard.press('ControlOrMeta+a');
-    await page.keyboard.insertText('INSERT DATA { <urn:focus> a <urn:Person> }');
+    await setEditorText(page, 'INSERT DATA { <urn:focus> a <urn:Person> }');
     await page.getByRole('button', { name: 'Run update' }).click();
-    const table = page.getByRole('table', { name: 'Validation results' });
+    const table = validationResultsTable(page);
     await expect(table).toContainText('Missing required name');
     await expect(table).toContainText('urn:focus');
     if (language === 'shex') await expect(table).toContainText('START');
-    await expect(page.getByRole('region', { name: 'Results' })).toContainText('3 blocking results');
-    await expect(page.getByRole('region', { name: 'Results' })).toContainText('first 1 results');
+    await expect(resultsRegion(page)).toContainText('3 blocking results');
+    await expect(resultsRegion(page)).toContainText('first 1 results');
   });
 }
 
@@ -91,9 +89,7 @@ test('branch changes hide the prior validation configuration until the selected 
   expect((await request.post(`/$/branches/${name}`, { data: { name: 'other' } })).ok()).toBe(true);
   expect((await request.delete(`/$/validation/${name}?branch=other`)).ok()).toBe(true);
   await page.goto(`/ui/datasets/${name}`);
-  const panel = page.locator('section.panel', {
-    has: page.getByRole('heading', { name: 'Write-time validation', exact: true }),
-  });
+  const panel = writeValidationPanel(page);
   await panel.getByRole('button', { name: 'Configure', exact: true }).click();
   await expect(panel.getByRole('form', { name: 'Write validation configuration' })).toBeVisible();
   let release!: () => void;

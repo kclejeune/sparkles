@@ -8,6 +8,8 @@
 
 import { devices, expect as baseExpect, test, type Locator, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import { facetPanel, facetSection } from '../helpers/explore';
+import { editor, editorLineText, openAndRunQuery, resultsRegion, runQuery } from '../helpers/query';
 
 test.describe.configure({ timeout: 90_000 });
 test.use({ actionTimeout: 15_000 });
@@ -26,15 +28,14 @@ async function openFacets(page: Page, iri = AMIRA) {
     'Person',
   );
   await page.keyboard.press('Shift+F');
-  const panel = page.getByTestId('facet-panel');
+  const panel = facetPanel(page);
   await expect(panel).toBeVisible();
   await expect(panel.getByTestId('facet')).toHaveCount(3);
   await expect(panel.getByRole('heading', { name: /Facets · 41 instances of/ })).toBeVisible();
   return panel;
 }
 
-const facet = (panel: Locator, local: string) =>
-  panel.locator(`[data-testid="facet"][data-property="${WORLD}${local}"]`);
+const facet = (panel: Locator, local: string) => facetSection(panel, `${WORLD}${local}`);
 
 /** The counts of a bar list, by label. */
 async function bars(f: Locator): Promise<Record<string, number>> {
@@ -142,18 +143,12 @@ test('a bar list brushes by values, the table lists the bins, and Apply to query
 test('A5 on the query page: the facets of a variable, Apply to query, and the count of the applied query', async ({
   page,
 }) => {
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'world'));
-  await page.goto('/ui/query');
-  const editor = page.locator('.cm-content');
-  await editor.click();
-  await page.keyboard.press('ControlOrMeta+a');
   const text = `${PREFIXES}SELECT ?person ?city WHERE {\n  ?person a ex:Person ;\n    ex:livesIn ?city .\n}\nORDER BY ?person\n`;
-  await page.keyboard.insertText(text);
-  await page.getByRole('button', { name: /^Run\b/ }).click();
-  const results = page.getByRole('region', { name: 'Results' });
+  await openAndRunQuery(page, 'world', text);
+  const results = resultsRegion(page);
   await expect(results.getByRole('grid')).toBeVisible();
   await results.getByRole('tab', { name: 'Facets' }).click();
-  const panel = page.getByTestId('facet-panel');
+  const panel = facetPanel(page);
   await expect(panel.getByRole('combobox', { name: /variable whose values/ })).toHaveValue(
     'person',
   );
@@ -175,14 +170,14 @@ test('A5 on the query page: the facets of a variable, Apply to query, and the co
   const bar = page.getByRole('region', { name: 'Selection' });
   await expect(bar).toContainText('selected by the facets');
   await panel.getByRole('button', { name: 'Apply to query' }).click();
-  await expect(editor).toContainText('?person ex:worksFor ?worksFor .');
-  await expect(editor).toContainText('?person ex:age ?age .');
-  await expect(editor).toContainText('FILTER(?age >= ');
-  await expect(editor).toContainText('FILTER(?worksFor IN (<http://example.org/world/meridian>))');
-  // the rest of the text is as it was
-  const now = await page.evaluate(() =>
-    [...document.querySelectorAll('.cm-content .cm-line')].map((l) => l.textContent).join('\n'),
+  await expect(editor(page)).toContainText('?person ex:worksFor ?worksFor .');
+  await expect(editor(page)).toContainText('?person ex:age ?age .');
+  await expect(editor(page)).toContainText('FILTER(?age >= ');
+  await expect(editor(page)).toContainText(
+    'FILTER(?worksFor IN (<http://example.org/world/meridian>))',
   );
+  // the rest of the text is as it was
+  const now = await editorLineText(page);
   expect(now.startsWith(`${PREFIXES}SELECT ?person ?city WHERE {`)).toBe(true);
   expect(now.trimEnd().endsWith('ORDER BY ?person')).toBe(true);
   // the selection stays when the Graph tab opens, and the graph dims what it does not hold
@@ -190,7 +185,7 @@ test('A5 on the query page: the facets of a variable, Apply to query, and the co
   await expect(bar).toContainText('selected by the facets');
   await expect(page.locator('.wrap[data-muted]')).not.toHaveAttribute('data-muted', '0');
   // the applied query counts what the panel said
-  await page.getByRole('button', { name: /^Run\b/ }).click();
+  await runQuery(page);
   await expect(results.getByRole('tab', { name: /Table/ })).toContainText(String(matching));
 });
 
@@ -199,19 +194,15 @@ test('the selection the brushes make never moves the facets to another column', 
 }) => {
   // every row's ?q is Amira, so once a brush keeps her the ?q column holds the most
   // selected entities, yet the facets stay on ?p and keep their brush
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'world'));
-  await page.goto('/ui/query');
-  const editor = page.locator('.cm-content');
-  await editor.click();
-  await page.keyboard.press('ControlOrMeta+a');
-  await page.keyboard.insertText(
+  await openAndRunQuery(
+    page,
+    'world',
     `${PREFIXES}SELECT ?p ?q WHERE { ?p a ex:Person . BIND(ex:amira-haddad AS ?q) }`,
   );
-  await page.getByRole('button', { name: /^Run\b/ }).click();
-  const results = page.getByRole('region', { name: 'Results' });
+  const results = resultsRegion(page);
   await expect(results.getByRole('grid')).toBeVisible();
   await results.getByRole('tab', { name: 'Facets' }).click();
-  const panel = page.getByTestId('facet-panel');
+  const panel = facetPanel(page);
   await expect(panel.getByRole('heading', { name: /41 values of \?p/ })).toBeVisible();
   const works = facet(panel, 'worksFor');
   await works.getByRole('button', { name: /Meridian Logistics/ }).click();
@@ -226,16 +217,12 @@ test('the selection the brushes make never moves the facets to another column', 
 test('a selection on a result map reaches its graph and becomes a VALUES block with Use in query', async ({
   page,
 }) => {
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'world'));
-  await page.goto('/ui/query');
-  const editor = page.locator('.cm-content');
-  await editor.click();
-  await page.keyboard.press('ControlOrMeta+a');
-  await page.keyboard.insertText(
+  await openAndRunQuery(
+    page,
+    'world',
     `${PREFIXES}SELECT ?person ?city WHERE { ?person a ex:Person ; ex:livesIn ?city }`,
   );
-  await page.getByRole('button', { name: /^Run\b/ }).click();
-  const results = page.getByRole('region', { name: 'Results' });
+  const results = resultsRegion(page);
   await expect(results.getByRole('grid')).toBeVisible();
   await results.getByRole('tab', { name: 'Map' }).click();
   const arcmap = page.locator('.arcmap');
@@ -265,23 +252,17 @@ test('a selection on a result map reaches its graph and becomes a VALUES block w
   await results.getByRole('tab', { name: 'Graph' }).click();
   await as.selectOption('person');
   await bar.getByRole('button', { name: 'Use in query' }).click();
-  await expect(editor).toContainText('VALUES ?person {');
+  await expect(editor(page)).toContainText('VALUES ?person {');
   await expect(page.getByText(/Added VALUES \?person with/)).toBeVisible();
   // a new run starts without a selection
-  await page.getByRole('button', { name: /^Run\b/ }).click();
+  await runQuery(page);
   await expect(results.getByRole('grid').or(results.locator('.gcanvas'))).toBeVisible();
   await expect(bar).toHaveCount(0);
 });
 
 async function runWorld(page: Page, query: string) {
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'world'));
-  await page.goto('/ui/query');
-  const editor = page.locator('.cm-content');
-  await editor.click();
-  await page.keyboard.press('ControlOrMeta+a');
-  await page.keyboard.insertText(`${PREFIXES}${query}`);
-  await page.getByRole('button', { name: /^Run\b/ }).click();
-  const results = page.getByRole('region', { name: 'Results' });
+  await openAndRunQuery(page, 'world', `${PREFIXES}${query}`);
+  const results = resultsRegion(page);
   await expect(results.getByRole('grid').or(results.locator('.gcanvas'))).toBeVisible();
   return results;
 }
@@ -293,7 +274,7 @@ test('a selection of entities the WebGL view does not draw dims all of it', asyn
     'SELECT ?c1 ?c2 ?k ?person WHERE { ?person a ex:Person ; ex:livesIn ?c1 . BIND(?c1 AS ?c2) BIND(1 AS ?k) }',
   );
   await results.getByRole('tab', { name: 'Facets' }).click();
-  const panel = page.getByTestId('facet-panel');
+  const panel = facetPanel(page);
   await panel.getByRole('combobox', { name: /variable whose values/ }).selectOption('person');
   await expect(panel.getByRole('heading', { name: /41 values of \?person/ })).toBeVisible();
   await facet(panel, 'worksFor')

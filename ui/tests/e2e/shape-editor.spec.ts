@@ -1,5 +1,6 @@
 import type { APIRequestContext, Page } from '@playwright/test';
 import { expect, open } from './fixtures';
+import { commitPreview, expandTreeItem, openShapeEditor, shapesTree } from '../helpers/workbench';
 
 open.describe.configure({ timeout: 120_000 });
 const SH = 'http://www.w3.org/ns/shacl#';
@@ -54,26 +55,16 @@ async function rows(request: APIRequestContext, target: string, pattern: string)
   return (await r.json()).results.bindings as Record<string, { type: string; value: string }>[];
 }
 const exact = (r: unknown[]) => r.map((row) => JSON.stringify(row)).sort();
-async function show(page: Page, ds: string) {
-  await page.goto(
-    `/ui/workbench/shapes?${new URLSearchParams({ ds, branch: 'shape-edits', graph: GRAPH })}`,
-  );
-  await expect(page.getByRole('tree', { name: 'SHACL shapes' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'New node shape', exact: true })).toBeEnabled();
-}
+const show = (page: Page, ds: string) =>
+  openShapeEditor(page, { ds, branch: 'shape-edits', graph: GRAPH });
+const commit = (page: Page) => commitPreview(page, { exact: true });
 async function chooseName(page: Page) {
-  const tree = page.getByRole('tree', { name: 'SHACL shapes' });
-  await tree.getByRole('button', { name: 'Expand Person', exact: true }).click();
+  const tree = shapesTree(page);
+  await expandTreeItem(tree, 'Person', { exact: true });
   await tree.getByRole('button', { name: 'Name', exact: true }).first().click();
   await expect(page.getByRole('textbox', { name: 'minCount value 1', exact: true })).toHaveValue(
     '1',
   );
-}
-async function commit(page: Page) {
-  const dialog = page.getByRole('dialog');
-  await expect(dialog.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
-  await dialog.getByRole('button', { name: 'Commit', exact: true }).click();
-  await expect(dialog).toBeHidden();
 }
 
 open(

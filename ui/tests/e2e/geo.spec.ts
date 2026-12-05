@@ -4,8 +4,11 @@
 // (`spatial:nearbyGeom`), and the Spatial index panel (tasks, `GET /{ds}/geo`). Each test
 // loads the places into a dataset of its own.
 
-import type { APIRequestContext, Page } from '@playwright/test';
+import type { APIRequestContext } from '@playwright/test';
 import { expect, open } from './fixtures';
+import { spatialIndexPanel } from '../helpers/datasets';
+import { exploreUrl } from '../helpers/explore';
+import { openAndRunQuery as run, resultsRegion } from '../helpers/query';
 
 const EX = 'http://example.org/places/';
 const PLACES = `@prefix ex: <${EX}> .
@@ -43,15 +46,6 @@ async function dataset(request: APIRequestContext, name: string, index = false) 
     .toBe('ready');
 }
 
-async function run(page: Page, ds: string, query: string) {
-  await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), ds);
-  await page.goto('/ui/query');
-  await page.locator('.cm-content').click();
-  await page.keyboard.press('ControlOrMeta+a');
-  await page.keyboard.insertText(query);
-  await page.getByRole('button', { name: /^Run\b/ }).click();
-}
-
 open(
   'the Map tab draws geometry literals of every CRS; a row opens its popup',
   async ({ page, request }) => {
@@ -66,7 +60,7 @@ SELECT ?f ?label ?w WHERE {
   ?g geo:asWKT|geo:asGeoJSON ?w .
 } ORDER BY ?label`,
     );
-    const results = page.getByRole('region', { name: 'Results' });
+    const results = resultsRegion(page);
     await results.getByRole('tab', { name: 'Map' }).click();
     const map = page.getByRole('region', { name: 'Result map' });
     await expect(map).toHaveAttribute('data-state', 'ready');
@@ -85,7 +79,7 @@ open(
   'the explorer shows a feature on a map and lists what is nearby',
   async ({ page, request }) => {
     await dataset(request, 'geo-near', true);
-    await page.goto(`/ui/explore?ds=geo-near&iri=${encodeURIComponent(`${EX}paris`)}`);
+    await page.goto(exploreUrl('geo-near', `${EX}paris`));
     const map = page.getByRole('region', { name: 'Location map' });
     await expect(map).toHaveAttribute('data-state', 'ready');
     await expect(map).toHaveAttribute('data-features', '1');
@@ -107,9 +101,7 @@ open(
 open('the Spatial index panel enables, shows and rebuilds the index', async ({ page, request }) => {
   await dataset(request, 'geo-panel');
   await page.goto('/ui/datasets/geo-panel');
-  const panel = page
-    .locator('section.panel')
-    .filter({ has: page.getByRole('heading', { name: 'Spatial index' }) });
+  const panel = spatialIndexPanel(page);
   await expect(panel.locator('.panel-head .badge')).toHaveText('off');
   await panel.getByRole('button', { name: 'Enable…' }).click();
   await page

@@ -4,18 +4,18 @@
 
 import { anonymous, expect, test } from './fixtures';
 import { DATASET, EX } from './data';
-import { expectNoSidewaysScroll, phone, selectAll } from '../phone';
+import { expectNoSidewaysScroll, phone } from '../phone';
+import { exploreUrl } from '../helpers/explore';
+import { resultsRegion, runQuery } from '../helpers/query';
+import { waitForSettled } from '../helpers/shell';
 
 test.use(phone);
 test.describe.configure({ timeout: 90_000 });
 
 test('the query page and its result views', async ({ page }) => {
   await page.goto('/ui/query');
-  await page.locator('.cm-content').click();
-  await selectAll(page);
-  await page.keyboard.insertText(`SELECT * WHERE { ?s ?p ?o }`);
-  await page.getByRole('button', { name: /^Run\b/ }).click();
-  const results = page.getByRole('region', { name: 'Results' });
+  await runQuery(page, `SELECT * WHERE { ?s ?p ?o }`, { select: 'phone' });
+  const results = resultsRegion(page);
   await expect(results.getByRole('grid')).toBeVisible();
   await expectNoSidewaysScroll(page, 'the query page');
   for (const view of [/Graph/, /Plan/, /Raw/]) {
@@ -26,7 +26,7 @@ test('the query page and its result views', async ({ page }) => {
 
 test('the explorer, the datasets, the server and the tokens', async ({ page }) => {
   for (const url of [
-    `/ui/explore?ds=${DATASET}&iri=${encodeURIComponent(`${EX}ada`)}`,
+    exploreUrl(DATASET, `${EX}ada`),
     `/ui/explore?ds=${DATASET}&tab=schema`,
     '/ui/datasets',
     `/ui/datasets/${DATASET}`,
@@ -35,8 +35,7 @@ test('the explorer, the datasets, the server and the tokens', async ({ page }) =
     '/ui/admin/tokens',
   ]) {
     await page.goto(url);
-    await page.waitForLoadState('networkidle');
-    await expect(page.locator('main .spinner')).toHaveCount(0, { timeout: 15_000 });
+    await waitForSettled(page);
     await expectNoSidewaysScroll(page, url);
   }
   await page.goto(`/ui/datasets/${DATASET}`);

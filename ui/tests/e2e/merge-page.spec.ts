@@ -3,8 +3,14 @@
 // guard's report, a choice per subject resolves conflicts, and the graph draws every
 // branch with its forks and merges and shows a commit's changes.
 
-import type { APIRequestContext, Page } from '@playwright/test';
+import type { APIRequestContext } from '@playwright/test';
 import { expect, open } from './fixtures';
+import {
+  historyPanel,
+  mergeChangesRegion as changes,
+  mergeConflictsRegion as conflicts,
+  mergeSummaryRegion as summary,
+} from '../helpers/datasets';
 
 open.describe.configure({ mode: 'serial' });
 
@@ -44,8 +50,6 @@ const ask = async (request: APIRequestContext, ds: string, q: string) =>
     ).json()
   ).boolean as boolean;
 
-const conflicts = (page: Page) => page.getByRole('region', { name: 'Conflicts' });
-
 open(
   'a choice per subject resolves the conflicts, and the merge goes through',
   async ({ page, request }) => {
@@ -56,15 +60,12 @@ open(
     await update(request, 'hedges', swap('a', 'age', 1, 2));
     await page.goto('/ui/datasets/hedges/merge?source=dev&target=main');
     await expect(conflicts(page)).toContainText('Default graph · 2 conflicts');
-    await expect(page.getByRole('region', { name: 'Summary' })).toContainText('main@1');
+    await expect(summary(page)).toContainText('main@1');
     await page.getByRole('combobox', { name: 'Take for <urn:a>' }).selectOption('theirs');
     await expect(conflicts(page)).toContainText('Every conflict has a choice');
     // the changes as N-Quads lines rather than the change set
-    await page
-      .getByRole('region', { name: 'Changes' })
-      .getByRole('button', { name: 'N-Quads' })
-      .click();
-    const lines = page.getByRole('region', { name: 'Changes' }).getByLabel('Changes of the merge');
+    await changes(page).getByRole('button', { name: 'N-Quads' }).click();
+    const lines = changes(page).getByLabel('Changes of the merge');
     await expect(lines).toContainText('+ <urn:a> <urn:age> "3"^^');
     const before = await mainHead(request, 'hedges');
     await page.getByRole('button', { name: 'Merge into main' }).click();
@@ -89,7 +90,7 @@ open(
     expect(g.ok(), await g.text()).toBe(true);
     const before = await mainHead(request, 'thicket');
     await page.goto('/ui/datasets/thicket/merge?source=dev&target=main');
-    await expect(page.getByRole('region', { name: 'Changes' }).getByRole('alert')).toContainText(
+    await expect(changes(page).getByRole('alert')).toContainText(
       "main's validation would refuse this result",
     );
     await page.getByRole('button', { name: 'Merge into main' }).click();
@@ -115,9 +116,7 @@ open('the History graph draws the branches, their forks and merges', async ({ pa
   expect(m.ok(), await m.text()).toBe(true);
 
   await page.goto('/ui/datasets/woods');
-  const panel = page.locator('section.panel', {
-    has: page.getByRole('heading', { name: 'History', exact: true }),
-  });
+  const panel = historyPanel(page);
   await panel.getByRole('button', { name: 'Graph', exact: true }).click();
   await expect(panel).toContainText('commits of 3 branches');
   await expect(panel.locator('svg.lines path.edge.merge')).toHaveCount(1);

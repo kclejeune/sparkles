@@ -6,22 +6,12 @@
 import type { Page } from '@playwright/test';
 import { anonymous, expect, test } from './fixtures';
 import { PASSWORD, PATTERN_DATASET, READER } from './data';
-
-const editor = (page: Page) => page.locator('.cm-content');
-const pane = (page: Page) => page.getByRole('region', { name: 'Pattern', exact: true });
-const canvas = (page: Page) => pane(page).locator('.pcanvas');
-
-async function setText(page: Page, text: string) {
-  await editor(page).click();
-  await page.keyboard.press('ControlOrMeta+a');
-  await page.keyboard.press('Delete');
-  await page.keyboard.insertText(text);
-}
-
-const textOf = async (page: Page) =>
-  (await editor(page).locator('.cm-line').allInnerTexts())
-    .map((l) => l.replace(/\n$/, ''))
-    .join('\n');
+import {
+  editorText as textOf,
+  openPatternPane,
+  patternCanvas as canvas,
+  patternPane as pane,
+} from '../helpers/query';
 
 const A1 = `PREFIX ex: <http://example.org/>
 SELECT ?person ?org WHERE {
@@ -29,14 +19,8 @@ SELECT ?person ?org WHERE {
   ?org a ex:Org ; ex:locatedIn ex:lyon .
 }`;
 
-async function openPane(page: Page, text: string) {
-  // `at` makes the page take its dataset from the address
-  await page.goto(`/ui/query?ds=${PATTERN_DATASET}&at=`);
-  await expect(page.getByRole('button', { name: new RegExp(PATTERN_DATASET) })).toBeVisible();
-  await setText(page, text);
-  await page.getByRole('button', { name: 'Pattern', exact: true }).click();
-  await expect(pane(page)).toHaveAttribute('data-state', 'ok');
-}
+const openPane = (page: Page, text: string) =>
+  openPatternPane(page, text, { dataset: PATTERN_DATASET });
 
 /** The predicate picker's options for an edge from `from`, as their text. */
 async function predicateOptions(page: Page, from: string) {

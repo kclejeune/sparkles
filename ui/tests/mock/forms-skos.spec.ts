@@ -5,6 +5,8 @@
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import { openEntityFormReady } from '../helpers/datasets';
+import { selectDataset } from '../helpers/query';
 
 test.describe.configure({ mode: 'serial', timeout: 60_000 });
 
@@ -50,15 +52,11 @@ test.beforeAll(async ({ request }) => {
 });
 
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript((ds) => localStorage.setItem('sparkles.dataset', ds), DS);
+  await selectDataset(page, DS);
 });
 
-const openEdit = async (page: Page, local: string, heading: RegExp) => {
-  await page.goto(`/ui/datasets/${DS}/edit?iri=${encodeURIComponent(EX + local)}`);
-  const form = page.getByRole('region', { name: heading });
-  await expect(form.locator('.ff').first()).toBeVisible({ timeout: 30_000 });
-  return form;
-};
+const openEdit = (page: Page, local: string, heading: RegExp) =>
+  openEntityFormReady(page, DS, EX + local, { heading, encode: 'component' });
 
 test('a SKOS-XL label is a nested form, edited and added in one save', async ({
   page,

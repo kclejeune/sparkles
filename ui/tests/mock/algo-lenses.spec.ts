@@ -7,6 +7,7 @@
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll, phone } from '../phone';
+import { drawnNodeLook as look, lensesMenu as menu, openExplore } from '../helpers/explore';
 
 test.describe.configure({ mode: 'serial', timeout: 90_000 });
 
@@ -39,23 +40,8 @@ test.beforeAll(async ({ request }) => {
   await create(request, 'algo2');
 });
 
-type Look = { size?: number; colour?: number; badge?: number };
-type Drawn = { nodes: [string, string, Look?][]; edges: [string, string, string?][] };
-
-const drawn = async (page: Page): Promise<Drawn> => {
-  const raw = await page.locator('.wrap[data-graph]').getAttribute('data-graph');
-  return raw ? JSON.parse(raw) : { nodes: [], edges: [] };
-};
-const look = async (page: Page, label: RegExp) =>
-  (await drawn(page)).nodes.find(([l]) => label.test(l))?.[2];
-
-async function open(page: Page, ds: string, iri: string, nodes = 10) {
-  await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), ds);
-  await page.goto(`/ui/explore?ds=${ds}&iri=${encodeURIComponent(iri)}`);
-  await expect.poll(async () => (await drawn(page)).nodes.length).toBeGreaterThan(nodes);
-}
-
-const menu = (page: Page) => page.getByRole('dialog', { name: 'Lenses' });
+const open = (page: Page, ds: string, iri: string, nodes = 10) =>
+  openExplore(page, ds, iri, { minNodes: nodes });
 
 test('A3: PageRank over the drawn graph makes the hub the largest node', async ({ page }) => {
   await open(page, 'algo2', `${EX}hub`);

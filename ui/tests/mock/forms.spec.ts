@@ -6,6 +6,9 @@
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import { openEntityForm } from '../helpers/datasets';
+import { exploreUrl } from '../helpers/explore';
+import { selectDataset } from '../helpers/query';
 
 test.describe.configure({ mode: 'serial', timeout: 60_000 });
 
@@ -45,18 +48,17 @@ test.beforeAll(async ({ request }) => {
 });
 
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript((ds) => localStorage.setItem('sparkles.dataset', ds), DS);
+  await selectDataset(page, DS);
 });
 
 const openEdit = async (page: Page, who: string) => {
-  await page.goto(`/ui/datasets/${DS}/edit?iri=${encodeURIComponent(W + who)}`);
-  const form = page.getByRole('region', { name: /^Edit / });
+  const form = await openEntityForm(page, DS, W + who, { encode: 'component' });
   await expect(form.getByRole('group', { name: 'Identity' })).toBeVisible({ timeout: 30_000 });
   return form;
 };
 
 test('A1 and A7: Explore offers Edit, and the form follows the shapes', async ({ page }) => {
-  await page.goto(`/ui/explore?ds=${DS}&iri=${encodeURIComponent(`${W}amira`)}`);
+  await page.goto(exploreUrl(DS, `${W}amira`));
   const edit = page.getByRole('button', { name: 'Edit', exact: true });
   await expect(edit).toBeVisible({ timeout: 30_000 });
   await edit.click();

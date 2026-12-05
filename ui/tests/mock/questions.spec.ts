@@ -7,19 +7,19 @@
 // principal, who reads every dataset and administers none.
 
 import { expect, test, type Page } from '@playwright/test';
-import { encodeHandoff, type Handoff } from '../../src/lib/handoff';
+import type { Handoff } from '../../src/lib/handoff';
 import { selectAll } from '../phone';
+import { editor, handoffUrl, questionHeader, selectDataset } from '../helpers/query';
 
 const PREFIXES = `PREFIX ex: <http://example.org/ontology#>
 PREFIX res: <http://example.org/resource/>
 `;
 const TEAM_QUERY = `${PREFIXES}SELECT ?person WHERE { ?person ex:memberOf res:payments }`;
 
-const link = (h: Omit<Handoff, 'dataset'>, ds = 'org') =>
-  `/ui/query?ds=${ds}#ask=${encodeHandoff({ dataset: ds, ...h })}`;
+const link = (h: Omit<Handoff, 'dataset'>, ds = 'org') => handoffUrl(ds, h);
 
 async function openLink(page: Page, h: Omit<Handoff, 'dataset'>) {
-  await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'org'));
+  await selectDataset(page, 'org');
   await page.goto(link(h));
 }
 
@@ -43,7 +43,7 @@ test('a handoff link opens a tab with the question and does not run it (A1)', as
     explanation: 'Finds the members of the payments team.',
     assumptions: ['"payments team" = res:payments'],
   });
-  const header = page.getByRole('region', { name: 'Question' });
+  const header = questionHeader(page);
   await expect(header).toContainText('Who is on the payments team?');
   await expect(header).toContainText('Finds the members of the payments team.');
   await expect(header).toContainText('"payments team" = res:payments');
@@ -58,22 +58,21 @@ test('a handoff link opens a tab with the question and does not run it (A1)', as
   // the fragment is read once and dropped
   expect(page.url()).not.toContain('#ask=');
   await expect(page.getByRole('tab', { name: 'Who is on the payments team?' })).toBeVisible();
-  await expect(page.locator('.cm-content')).toContainText('ex:memberOf res:payments');
+  await expect(editor(page)).toContainText('ex:memberOf res:payments');
   await expect(page.getByText('Run a query to see results here.')).toBeVisible();
   expect(runs).toEqual([]);
 
   // an edit marks the query as edited
-  await page.locator('.cm-content').click();
+  await editor(page).click();
   await page.keyboard.press('Control+End');
   await page.keyboard.insertText('\n# narrowed');
   await expect(header.getByText('edited', { exact: true })).toBeVisible();
 
   // the question stays with the tab after a reload, and is in the Asked list
   await page.reload();
-  await expect(page.getByRole('region', { name: 'Question' })).toContainText(
-    'Who is on the payments team?',
-    { timeout: 20_000 },
-  );
+  await expect(questionHeader(page)).toContainText('Who is on the payments team?', {
+    timeout: 20_000,
+  });
   await page.getByRole('button', { name: 'Saved' }).click();
   const asked = page.getByRole('group', { name: 'Asked' });
   await expect(

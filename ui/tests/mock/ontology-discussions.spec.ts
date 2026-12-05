@@ -6,6 +6,7 @@
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import { entityThreads as threadsOf, openDiscussionView } from '../helpers/workbench';
 
 test.describe.configure({ timeout: 90_000 });
 
@@ -39,18 +40,8 @@ async function newBranch(request: APIRequestContext, name: string) {
   expect(made.status()).toBe(201);
 }
 
-async function openDiscussion(page: Page, branch: string, iri = `${UNI}Professor`) {
-  await page.goto(
-    `/ui/workbench/ontology?${new URLSearchParams({ ds: 'uni', branch, iri, view: 'discussion' })}`,
-  );
-  await expect(page.getByRole('button', { name: 'Discussion', exact: true })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-    { timeout: 30_000 },
-  );
-}
-
-const threadsOf = (page: Page) => page.getByRole('list', { name: 'Threads on the entity' });
+const openDiscussion = (page: Page, branch: string, iri = `${UNI}Professor`) =>
+  openDiscussionView(page, { ds: 'uni', branch, iri, view: 'discussion' });
 
 /** The commit messages of the branch, newest first. */
 async function messages(request: APIRequestContext, branch: string): Promise<string[]> {

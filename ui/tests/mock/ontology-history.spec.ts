@@ -6,6 +6,12 @@
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
+import {
+  commitPreview,
+  entityHistoryList as historyOf,
+  openEntityHistory,
+  previewDialog,
+} from '../helpers/workbench';
 
 test.describe.configure({ timeout: 90_000 });
 
@@ -34,19 +40,8 @@ async function branchWithEdits(request: APIRequestContext, name: string) {
   );
 }
 
-const historyOf = (page: Page) =>
-  page.getByRole('list', { name: 'Commits that changed the entity' });
-
-async function openHistory(page: Page, branch: string, iri: string) {
-  await page.goto(
-    `/ui/workbench/ontology?${new URLSearchParams({ ds: 'uni', branch, iri, view: 'history' })}`,
-  );
-  await expect(page.getByRole('button', { name: 'History', exact: true })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-    { timeout: 30_000 },
-  );
-}
+const openHistory = (page: Page, branch: string, iri: string) =>
+  openEntityHistory(page, { ds: 'uni', branch, iri });
 
 test('lists the commits that changed the entity, opens their axioms and reverts one', async ({
   page,
@@ -70,11 +65,8 @@ test('lists the commits that changed the entity, opens their axioms and reverts 
 
     // the revert is previewed and committed, and the new commit tops the list
     await page.getByRole('button', { name: /^Revert commit \d+$/ }).click();
-    const d = page.getByRole('dialog');
-    await expect(d).toContainText('Revert commit');
-    await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
-    await d.getByRole('button', { name: 'Commit' }).click();
-    await expect(d).toBeHidden();
+    await expect(previewDialog(page)).toContainText('Revert commit');
+    await commitPreview(page);
     await expect(commits.getByRole('listitem').first()).toContainText(/revert/i, {
       timeout: 10_000,
     });

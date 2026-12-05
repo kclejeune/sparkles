@@ -6,6 +6,7 @@
 
 import type { Page } from '@playwright/test';
 import { expect, open } from './fixtures';
+import { seedQueryTab, tableTab } from '../helpers/query';
 
 open.describe.configure({ mode: 'serial' });
 
@@ -42,20 +43,8 @@ open.beforeAll(async ({ request }) => {
     .toBe(0);
 });
 
-function seed(page: Page, query: string, limit: number) {
-  return page.addInitScript(
-    ([ds, query, limit]) => {
-      if (sessionStorage.getItem('seeded')) return;
-      sessionStorage.setItem('seeded', '1');
-      localStorage.setItem('sparkles.dataset', ds as string);
-      localStorage.setItem(
-        'sparkles.queryTabs',
-        JSON.stringify({ tabs: [{ id: 't1', title: 'Query 1', query }], active: 't1', limit }),
-      );
-    },
-    [DS, query, limit] as const,
-  );
-}
+const seed = (page: Page, query: string, limit: number) =>
+  seedQueryTab(page, DS, query, { limit, once: true });
 
 type Meta = { totalRows: number | null; sentRows: number; status?: string; plan: object };
 
@@ -70,8 +59,6 @@ async function run(page: Page, query: string) {
   const body = (await res.json()) as { meta: Meta };
   return { url: new URL(res.url()), meta: body.meta };
 }
-
-const tableTab = (page: Page) => page.getByRole('tab', { name: /Table/ });
 
 open('a streamed answer cut at the row limit shows an unknown total', async ({ page }) => {
   await seed(page, QUERY, 1_000);

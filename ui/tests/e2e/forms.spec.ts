@@ -6,6 +6,8 @@
 
 import type { APIRequestContext, Page } from '@playwright/test';
 import { expect, open } from './fixtures';
+import { openEntityForm } from '../helpers/datasets';
+import { openExplore } from '../helpers/explore';
 
 const EX = 'http://example.org/';
 
@@ -42,10 +44,7 @@ async function people(request: APIRequestContext, name: string) {
 }
 
 async function openForm(page: Page, ds: string, who = 'alice', branch?: string) {
-  const q = new URLSearchParams({ iri: EX + who });
-  if (branch) q.set('branch', branch);
-  await page.goto(`/ui/datasets/${ds}/edit?${q}`);
-  const form = page.getByRole('region', { name: /^Edit / });
+  const form = await openEntityForm(page, ds, EX + who, { branch });
   await expect(form.getByText('Name', { exact: true })).toBeVisible({ timeout: 30_000 });
   return form;
 }
@@ -63,8 +62,7 @@ open(
   async ({ page, request }) => {
     const ds = 'forms-a1';
     await people(request, ds);
-    await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), ds);
-    await page.goto(`/ui/explore?ds=${ds}&iri=${encodeURIComponent(`${EX}alice`)}`);
+    await openExplore(page, ds, `${EX}alice`);
     const edit = page.getByRole('button', { name: 'Edit', exact: true });
     await expect(edit).toBeVisible({ timeout: 30_000 });
     await edit.click();
