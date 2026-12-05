@@ -2183,7 +2183,7 @@ fn compare_states_streaming(
             };
             if !already_probing {
                 let stage_limit = stage_cap.saturating_sub(other_staged_len);
-                let spill = if a_to_b_delta.len() >= stage_limit {
+                let mut spill = if a_to_b_delta.len() >= stage_limit {
                     true
                 } else {
                     match push_admitted_key(a_to_b_delta, a_to_b_delta_cap, k_b, stage_limit, net) {
@@ -2194,14 +2194,38 @@ fn compare_states_streaming(
                             false
                         }
                         Err(ref e) if is_memory_budget_err(e) => {
-                            // Prepass delta-to-delta rows (`allow_exact_tail == false`) probe
-                            // overlays directly without spending stage credit (and already
-                            // admitted `delta_key_buf`). Main-scan rows (`next_regular_a`,
-                            // `allow_exact_tail == true`) try the one-time 1-key exact tail
-                            // when `!already_probing` so a single base-ID overlay row with a
-                            // >32-byte target delta key still fits in 32 bytes when no
-                            // prepass scratch buffer was admitted.
-                            if allow_exact_tail && !*u2_exact_tail_used {
+                            // If the stage currently holds ONLY overlay rows and a physical-base
+                            // row cannot grow it, evict those overlay rows into overlay-only
+                            // probe mode and reuse the already-admitted stage capacity for the
+                            // physical-base row so it avoids an unaffordable SPO `Preparation`.
+                            if from_physical_base
+                                && !*u2_stage_has_base
+                                && !a_to_b_delta.is_empty()
+                                && stage_limit >= 1
+                            {
+                                *u2_delta_probe_mode = true;
+                                opts.check()?;
+                                for (idx, staged) in a_to_b_delta.drain(..).enumerate() {
+                                    if idx & 0xFF == 0 {
+                                        opts.check()?;
+                                    }
+                                    if !b_delta_contains(&staged) {
+                                        let q = Perm::Gspo.to_quad(&staged);
+                                        net.toggle(keys_b.quad(&q)?, false)?;
+                                    }
+                                }
+                                debug_assert!(*a_to_b_delta_cap >= 1);
+                                a_to_b_delta.push(k_b);
+                                *u2_stage_has_base = true;
+                                false
+                            } else if allow_exact_tail && !*u2_exact_tail_used {
+                                // Prepass delta-to-delta rows (`allow_exact_tail == false`) probe
+                                // overlays directly without spending stage credit (and already
+                                // admitted `delta_key_buf`). Main-scan rows (`next_regular_a`,
+                                // `allow_exact_tail == true`) try the one-time 1-key exact tail
+                                // when `!already_probing` so a single base-ID overlay row with a
+                                // >32-byte target delta key still fits in 32 bytes when no
+                                // prepass scratch buffer was admitted.
                                 *u2_exact_tail_used = true;
                                 if try_push_one_exact_key(a_to_b_delta, a_to_b_delta_cap, k_b, net)?
                                 {
@@ -2219,6 +2243,28 @@ fn compare_states_streaming(
                         Err(e) => return Err(e),
                     }
                 };
+                if spill
+                    && from_physical_base
+                    && !*u2_stage_has_base
+                    && !a_to_b_delta.is_empty()
+                    && stage_limit >= 1
+                {
+                    *u2_delta_probe_mode = true;
+                    opts.check()?;
+                    for (idx, staged) in a_to_b_delta.drain(..).enumerate() {
+                        if idx & 0xFF == 0 {
+                            opts.check()?;
+                        }
+                        if !b_delta_contains(&staged) {
+                            let q = Perm::Gspo.to_quad(&staged);
+                            net.toggle(keys_b.quad(&q)?, false)?;
+                        }
+                    }
+                    debug_assert!(*a_to_b_delta_cap >= 1);
+                    a_to_b_delta.push(k_b);
+                    *u2_stage_has_base = true;
+                    spill = false;
+                }
                 if spill {
                     // Scope overlay-only spills to `u2_delta_probe_mode` so later
                     // base-reachable target additions never trigger an unnecessary physical
@@ -8955,5 +9001,129 @@ mod tests {
         assert!(r7_refused_64.get());
         assert_eq!(r7_one_key_attempts.get(), 1);
         assert!(net_r7.map.is_empty());
+
+        // (2k) Round 8 P2: mixed-order base-ID overlay match first, then physical-base match
+        //      second under a 128-byte cap remaining at the first U2 stage request (< 256-byte
+        //      SPO `Preparation`). When row 2 (physical base) fails 64-key growth, row 1 (the
+        //      overlay-only staged key) is evicted into `u2_delta_probe_mode` and the already-
+        //      admitted 32-byte stage slot is reused for row 2 so the empty diff succeeds with
+        //      zero SPO `Preparation` and only 1 exact-tail attempt.
+        let r8_dir = tempfile::tempdir().unwrap();
+        let r8_store = open_diff_store(&r8_dir.path().join("db"));
+        let mut r8_init = String::with_capacity(4_100 * 64);
+        for i in 0..4_095usize {
+            r8_init.push_str(&format!(
+                "<urn:r8:a{i:04}> <urn:r8:ap> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+            ));
+        }
+        r8_init.push_str(
+            "<urn:r8:b> <urn:r8:p1> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n\
+             <urn:r8:c> <urn:r8:p2> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        );
+        r8_store
+            .load(&[crate::io::Source::from_bytes(
+                r8_init.into_bytes(),
+                oxrdfio::RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        // Make `<urn:r8:b> <urn:r8:p1> 2` a base-ID overlay row ordering BEFORE physical-base
+        // `<urn:r8:c> <urn:r8:p2> 1` in GSPO order (`dvocab_len == 0`).
+        crate::sparql::update::update(
+            &r8_store,
+            "DELETE DATA { <urn:r8:b> <urn:r8:p1> 1 . }; \
+             INSERT DATA { <urn:r8:b> <urn:r8:p1> 2 . }",
+            &Default::default(),
+        )
+        .unwrap();
+        let mut sa_r8 = (*r8_store.snapshot()).clone();
+        sa_r8.cache = Arc::new(crate::index::BlockCache::new(64 << 20));
+        assert_eq!(sa_r8.dvocab_len, 0);
+        assert_eq!(sa_r8.delta.inserts(), 1);
+        assert_eq!(sa_r8.lookup_iri("urn:r8:p1").unwrap().tag(), Tag::Vocab);
+        assert_eq!(sa_r8.lookup_iri("urn:r8:p2").unwrap().tag(), Tag::Vocab);
+
+        // Compact without `<urn:r8:p1>` and `<urn:r8:p2>`, then reinsert both matches into
+        // Gen 2's target overlay so both predicates become target `Tag::Delta` IDs.
+        crate::sparql::update::update(
+            &r8_store,
+            "DELETE DATA { \
+               <urn:r8:b> <urn:r8:p1> 2 . \
+               <urn:r8:c> <urn:r8:p2> 1 . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        r8_store.compact().unwrap();
+        crate::sparql::update::update(
+            &r8_store,
+            "INSERT DATA { \
+               <urn:r8:b> <urn:r8:p1> 2 . \
+               <urn:r8:c> <urn:r8:p2> 1 . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sb_r8 = r8_store.snapshot();
+        assert_eq!(sb_r8.lookup_iri("urn:r8:p1").unwrap().tag(), Tag::Delta);
+        assert_eq!(sb_r8.lookup_iri("urn:r8:p2").unwrap().tag(), Tag::Delta);
+        assert!(should_use_streaming_diff(&sa_r8, &sb_r8, &[], &[], false).unwrap());
+
+        let r8_cap = std::cell::Cell::new(None::<u64>);
+        let r8_used = std::cell::Cell::new(0u64);
+        let r8_refused_64 = std::cell::Cell::new(0usize);
+        let r8_one_key_attempts = std::cell::Cell::new(0usize);
+        let r8_admit = |bytes: u64| {
+            if r8_cap.get().is_none() && bytes == 64 * size_of::<Key>() as u64 {
+                // Freeze opaque cap with 128 bytes remaining (< 256-byte SPO Preparation).
+                r8_cap.set(Some(r8_used.get() + 128));
+            }
+            if r8_cap.get().is_some() && bytes == size_of::<Key>() as u64 {
+                r8_one_key_attempts.set(r8_one_key_attempts.get() + 1);
+            }
+            let next = r8_used.get().saturating_add(bytes);
+            if r8_cap.get().is_some_and(|cap| next > cap) {
+                if bytes >= 63 * size_of::<Key>() as u64 {
+                    r8_refused_64.set(r8_refused_64.get() + 1);
+                }
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 0,
+                    requested: 0,
+                }));
+            }
+            r8_used.set(next);
+            Ok(())
+        };
+        let mut net_r8 = Net {
+            admission: Some(&r8_admit),
+            map: FxHashMap::default(),
+            opts: &base_opts,
+            readable: FxHashMap::default(),
+        };
+        compare_states_streaming(&sa_r8, &sb_r8, &[], &[], &mut net_r8).expect(
+            "overlay-then-physical U2 rows must evict overlay row and reuse 32-byte slot under 128-byte cap",
+        );
+        assert!(r8_refused_64.get() >= 2);
+        assert_eq!(r8_one_key_attempts.get(), 1);
+        assert!(net_r8.map.is_empty());
+        // Verify `sa_r8.perm(Perm::Spo)` was NEVER decoded (0 cache hits on probe 1).
+        let r8_probe_q = [
+            sa_r8.lookup_iri("urn:r8:c").unwrap(),
+            sa_r8.lookup_iri("urn:r8:p2").unwrap(),
+            crate::id::inline_id(&oxrdf::Term::Literal(oxrdf::Literal::from(1i64))).unwrap(),
+            Id::DEFAULT_GRAPH,
+        ];
+        let r8_hits_before = sa_r8.cache.hits();
+        assert!(
+            sa_r8
+                .contains_prepared(&r8_probe_q, &unbounded_prep)
+                .unwrap()
+        );
+        assert_eq!(
+            sa_r8.cache.hits(),
+            r8_hits_before,
+            "overlay-then-physical slot reuse must never decode physical source Perm::Spo"
+        );
     }
 }
