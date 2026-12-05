@@ -696,7 +696,17 @@ fn the_fixtures_with_minimums_keep_their_answers_with_the_order() {
             let fell = out.stats.dl_over_budget || !out.complete_for_taken;
             (got, k.excluded().is_empty(), fell)
         };
-        let (_, _, fell_off) = answer(false, 1, Expansion::Cautious);
+        let (got_off, whole_off, fell_off) = answer(false, 1, Expansion::Cautious);
+        let extra_off: Vec<_> = got_off.difference(&want).collect();
+        if !extra_off.is_empty() {
+            failures.push(format!("{stem} without order: not entailed {extra_off:?}"));
+        }
+        if whole_off && !fell_off {
+            let missing_off: Vec<_> = want.difference(&got_off).collect();
+            if !missing_off.is_empty() {
+                failures.push(format!("{stem} without order: missing {missing_off:?}"));
+            }
+        }
         within_off += !fell_off as usize;
         for (threads, expansion) in [(1, Expansion::Cautious), (4, Expansion::Eager)] {
             let (got, whole, fell) = answer(true, threads, expansion);

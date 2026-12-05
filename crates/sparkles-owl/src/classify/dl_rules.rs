@@ -10524,8 +10524,9 @@ impl<S: Sink> super::dl_card::SolveHooks for GuardHooks<'_, '_, S> {
 }
 
 /// Flushes partial unbilled algebraic solver reads into the per-activation `Sink::card_reads`
-/// remainder (falling back to `DlRun::card_reads` for synthetic sinks) and bills any completed
-/// `WORK_READS` conclusions to the attempt meter.
+/// remainder for stepped runs (whose final activation remainders fold deterministically at
+/// the step boundary in `saturate::Run::steps`) or directly into the shared `DlRun::card_reads`
+/// accumulator for non-stepped and synthetic runs, billing completed `WORK_READS` conclusions.
 fn finish_card_meter<S: Sink>(meter: Meter, guard: &mut Guard<'_, S>) -> bool {
     let carry = meter.unbilled.replace(0);
     if carry > 0 {
@@ -20150,5 +20151,123 @@ mod nom_ix_tests {
             "clause_already_covered must poll meter and stop promptly on large clause store"
         );
         assert!(sink.stopped.get());
+    }
+
+    #[test]
+    fn algebraic_card_fractional_remainders_fold_across_activations_and_threads() {
+        use super::super::{Classifier, Limits};
+        use crate::ofn_read;
+
+        // `:Seed` enables Tier D counting with `:r` in `card.tracked_roles`. Each independent
+        // `:K{i}` carries only `∃r.Q`, so its activation triggers `algebraic_card` and meters
+        // exactly 1 read (`< WORK_READS = 16`) with 0 other Tier D work. Crossing a work bound
+        // above `w0` therefore happens ONLY by combining fractional remainders across separate
+        // activations.
+        let build_ontology = |count: usize| {
+            let mut body = String::from(
+                "Prefix(:=<http://ex.org/>)\n\
+                 Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n\
+                 Ontology(\n\
+                 SubClassOf(:Seed ObjectUnionOf(:U :V))\n\
+                 SubClassOf(:Seed ObjectMaxCardinality(1 :r :Q))\n",
+            );
+            for i in 0..count {
+                body.push_str(&format!("SubClassOf(:K{i} ObjectSomeValuesFrom(:r :Q))\n"));
+            }
+            body.push_str(")\n");
+            ofn_read::parse(&body).unwrap().axioms
+        };
+
+        let run_stats = |axioms: &[crate::model::Axiom],
+                         threads: usize,
+                         dl_steps: bool,
+                         dl_work: Option<usize>| {
+            let mut k = Classifier::of(axioms);
+            k.classify(&Limits {
+                threads,
+                counting: true,
+                dl_steps,
+                dl_work,
+                ..Limits::default()
+            })
+            .unwrap()
+            .stats
+        };
+
+        let ax1 = build_ontology(1);
+        let ax2 = build_ontology(2);
+        let ax3 = build_ontology(3);
+        let ax32 = build_ontology(32);
+
+        let w1 = run_stats(&ax1, 1, true, None).dl_work;
+        let w2 = run_stats(&ax2, 1, true, None).dl_work;
+        let w3 = run_stats(&ax3, 1, true, None).dl_work;
+        let s32_full = run_stats(&ax32, 1, true, None);
+        let w32 = s32_full.dl_work;
+        // At most one of `w2 - w1` or `w3 - w2` can cross a `WORK_READS = 16` boundary; the
+        // minimum is the exact per-context work without folded fractional card remainders.
+        let per_ctx = w2.saturating_sub(w1).min(w3.saturating_sub(w2));
+        let without_folded = w1.saturating_add(31 * per_ctx);
+        assert!(
+            w32 > without_folded,
+            "combining 1-read fractional remainders across 32 separate activations must fold \
+             into extra dl_work units (w1={w1}, w2={w2}, w3={w3}, without_folded={without_folded}, \
+             w32={w32})"
+        );
+
+        // Threshold equal to the non-folded total (`< w32`): crossed ONLY because fractional
+        // remainders from separate activations were combined.
+        let threshold = without_folded;
+        let stepped_1_at_w32 = run_stats(&ax32, 1, true, Some(w32));
+        assert!(
+            !stepped_1_at_w32.dl_counting_over && !stepped_1_at_w32.dl_over_budget,
+            "single-thread stepped run must finish within full folded bound {w32}: \
+             {stepped_1_at_w32:?}"
+        );
+        assert_eq!(stepped_1_at_w32.dl_work, w32);
+
+        let stepped_1_over = run_stats(&ax32, 1, true, Some(threshold));
+        assert!(
+            stepped_1_over.dl_counting_over && stepped_1_over.dl_over_budget,
+            "stepped run must cross dl_work={threshold} after folding remainders: {stepped_1_over:?}"
+        );
+        for threads in [2, 4, 8] {
+            let full_t = run_stats(&ax32, threads, true, Some(w32));
+            assert!(
+                !full_t.dl_counting_over && !full_t.dl_over_budget,
+                "threads={threads} must finish within full folded bound {w32}: {full_t:?}"
+            );
+            assert_eq!(full_t.dl_work, w32, "threads={threads} dl_work");
+            assert_eq!(
+                full_t.dl_stored, s32_full.dl_stored,
+                "threads={threads} dl_stored"
+            );
+            assert_eq!(
+                full_t.conclusions, s32_full.conclusions,
+                "threads={threads} conclusions"
+            );
+
+            let over_t = run_stats(&ax32, threads, true, Some(threshold));
+            assert!(
+                over_t.dl_counting_over && over_t.dl_over_budget,
+                "threads={threads} must also trip bound {threshold}: {over_t:?}"
+            );
+        }
+
+        let unstepped_full = run_stats(&ax32, 1, false, None);
+        assert!(
+            !unstepped_full.dl_counting_over && !unstepped_full.dl_over_budget,
+            "non-stepped unbounded run must finish: {unstepped_full:?}"
+        );
+        assert_eq!(
+            unstepped_full.dl_work, w32,
+            "non-stepped run must fold the same fractional solver work as stepped run"
+        );
+        let unstepped_over = run_stats(&ax32, 1, false, Some(threshold));
+        assert!(
+            unstepped_over.dl_counting_over && unstepped_over.dl_over_budget,
+            "non-stepped run must retain fractional solver work and trip dl_work={threshold}: \
+             {unstepped_over:?}"
+        );
     }
 }

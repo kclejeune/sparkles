@@ -2449,6 +2449,9 @@ struct StepOut {
     /// where the lists of the context of the activation stood at its last flush of its
     /// link products, with the buffers of the flush
     marks: Marks,
+    /// final per-activation algebraic cardinality read remainders (`< WORK_READS`) collected
+    /// during a `steps` activation phase for deterministic folding at the step boundary
+    card_reads: usize,
 }
 
 /// What a worker counted since it last added to the totals.
@@ -3592,7 +3595,7 @@ impl Sink for Out<'_, '_> {
         Some(&self.meter.sub_reads)
     }
     fn card_reads(&self) -> Option<&std::cell::Cell<usize>> {
-        Some(&self.meter.card_reads)
+        self.run.steps.then_some(&self.meter.card_reads)
     }
 
     #[inline]
@@ -5132,12 +5135,27 @@ impl<'a> Run<'a> {
                     break;
                 }
                 let mut woke: Vec<Ex> = Vec::new();
+                let mut step_card_reads = 0usize;
                 for (o, w) in sh.outs.iter().zip(&sh.woke) {
                     let mut o = o.write();
                     later.extend(o.again.drain(..));
                     o.outbox.steps.clear();
                     o.segs.clear();
+                    step_card_reads =
+                        step_card_reads.saturating_add(std::mem::take(&mut o.card_reads));
                     woke.append(&mut w.lock());
+                }
+                if step_card_reads > 0
+                    && let Some(d) = self.bounds.dl
+                {
+                    let carry = d.card_reads.load(Ordering::Relaxed);
+                    let total = carry.saturating_add(step_card_reads);
+                    d.card_reads
+                        .store(total % super::dl_rules::WORK_READS, Ordering::Relaxed);
+                    let billed = total / super::dl_rules::WORK_READS;
+                    if billed > 0 {
+                        d.count(billed);
+                    }
                 }
                 // a context that gave way and has messages goes on with the others
                 later.retain(|&e| {
@@ -5179,7 +5197,7 @@ impl<'a> Run<'a> {
             if at >= frontier.len() {
                 break;
             }
-            self.process::<R>(
+            let rem = self.process::<R>(
                 frontier[at],
                 &mut o.again,
                 &mut o.tally,
@@ -5187,6 +5205,7 @@ impl<'a> Run<'a> {
                 &mut o.outbox,
                 &mut o.marks,
             );
+            o.card_reads = o.card_reads.saturating_add(rem);
             o.segs.push((at as u32, o.outbox.steps.len()));
         }
         self.flush(&mut o.tally);
@@ -5676,7 +5695,7 @@ impl<'a> Run<'a> {
         local: &mut Vec<Concl>,
         outbox: &mut Outbox,
         marks: &mut Marks,
-    ) {
+    ) -> usize {
         let ctx = self.get(me);
         let mut st = ctx.st.lock();
         local.clear();
@@ -5951,6 +5970,11 @@ impl<'a> Run<'a> {
         {
             word.fetch_or(1u64 << (me & 63), Ordering::Relaxed);
         }
+        let card_reads = if self.steps {
+            out.meter.card_reads.replace(0)
+        } else {
+            0
+        };
         // the activation charges what it kept as it ends
         #[cfg(test)]
         let wake_split = out.wake_split;
@@ -5964,6 +5988,7 @@ impl<'a> Run<'a> {
         if !self.stopped() && (gave_way || !ctx.todo.lock().is_empty()) && self.mark(ctx) {
             mine.push_back(me);
         }
+        card_reads
     }
 }
 
