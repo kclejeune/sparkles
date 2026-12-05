@@ -16,6 +16,7 @@ use crate::id::Id;
 use crate::sparql::ctx::{Ctx, RetainedCharge};
 use crate::sparql::expr::Expr;
 use crate::sparql::join::hash::{Join, Probe, composite_key};
+use crate::sparql::join::inequality::{RangeIndex, RangeSpec};
 use crate::sparql::plan::{JoinAlgo, Kind, Node};
 use crate::sparql::table::{Table, VarId};
 use std::sync::Arc;
@@ -34,6 +35,8 @@ pub(super) fn eligible(node: &Node) -> bool {
                 | Kind::LeftJoin { .. }
                 | Kind::KeyedLeftJoin { .. }
                 | Kind::KeyedJoin { .. }
+                | Kind::RangeLeftJoin { .. }
+                | Kind::RangeJoin { .. }
         )
 }
 
@@ -111,6 +114,10 @@ pub(crate) struct Binary {
     /// the probe side and on the build side, and once the build input is read, its index.
     pub(super) equality: Option<(usize, usize)>,
     pub(super) equality_index: Option<EqualityIndex>,
+    /// A range/band join's specification ([`Kind::RangeJoin`] / [`Kind::RangeLeftJoin`])
+    /// and its built sorted integer index once the build input is read.
+    pub(super) range: Option<RangeSpec>,
+    pub(super) range_index: Option<RangeIndex>,
     pub(super) build: Option<Buffer>,
     pub(super) probe: Option<Buffer>,
     /// The probe row being joined.
@@ -145,7 +152,9 @@ impl Binary {
     /// a spilled join then restores.
     pub(crate) fn new(ctx: &Ctx, node: &Node, ordered: bool) -> Result<Self> {
         let mode = match &node.kind {
-            Kind::LeftJoin { .. } | Kind::KeyedLeftJoin { .. } => Mode::Optional,
+            Kind::LeftJoin { .. } | Kind::KeyedLeftJoin { .. } | Kind::RangeLeftJoin { .. } => {
+                Mode::Optional
+            }
             Kind::HalfJoin { anti: false } => Mode::Semi,
             Kind::HalfJoin { anti: true } => Mode::Anti,
             Kind::Minus { .. } => Mode::Minus,
@@ -191,7 +200,10 @@ impl Binary {
         });
         let expression = match &node.kind {
             Kind::LeftJoin { expr } => expr.clone(),
-            Kind::KeyedLeftJoin { expr, .. } | Kind::KeyedJoin { expr, .. } => Some(expr.clone()),
+            Kind::KeyedLeftJoin { expr, .. }
+            | Kind::KeyedJoin { expr, .. }
+            | Kind::RangeLeftJoin { expr, .. }
+            | Kind::RangeJoin { expr, .. } => Some(expr.clone()),
             _ => None,
         };
         let equality = match &node.kind {
@@ -200,6 +212,10 @@ impl Binary {
                 .iter()
                 .position(|v| v == left)
                 .zip(build.vars.iter().position(|v| v == right)),
+            _ => None,
+        };
+        let range = match &node.kind {
+            Kind::RangeLeftJoin { spec, .. } | Kind::RangeJoin { spec, .. } => Some(spec.clone()),
             _ => None,
         };
         Ok(Self {
@@ -214,6 +230,8 @@ impl Binary {
             index_key: None,
             equality,
             equality_index: None,
+            range,
+            range_index: None,
             build: None,
             probe: None,
             row: 0,
@@ -355,6 +373,11 @@ impl Binary {
         }
         if let Some((p, b)) = self.equality {
             self.equality_index = Some(EqualityIndex::new(ctx, &build.table, b, p)?);
+            self.build = Some(build);
+            return Ok(());
+        }
+        if let Some(spec) = &self.range {
+            self.range_index = RangeIndex::new(ctx, &build.table, &self.probe_vars, spec)?;
             self.build = Some(build);
             return Ok(());
         }
@@ -512,6 +535,7 @@ impl Binary {
                 .map(|(p, _)| p)
                 .zip(self.equality_index.as_ref()),
             minus_skip: self.minus_skip,
+            range: self.range_index.as_ref(),
         }
     }
 
@@ -581,6 +605,7 @@ impl Binary {
     pub(super) fn release_working_sets(&mut self) {
         self.clear_index();
         self.equality_index = None;
+        self.range_index = None;
         self.build = None;
         self.set_probe(None);
         self.spill = None;

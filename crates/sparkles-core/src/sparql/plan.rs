@@ -512,6 +512,18 @@ pub enum Kind {
         right: VarId,
         ripple: bool,
     },
+    /// An OPTIONAL whose sides share no variable and whose condition has inequality
+    /// conjuncts over certainly-bound variables of each side.
+    RangeLeftJoin {
+        expr: Expr,
+        spec: super::join::inequality::RangeSpec,
+    },
+    /// The inner join of two parts of a group that share no variable, linked by one or
+    /// more inequality FILTER conjuncts over certainly-bound variables of each side.
+    RangeJoin {
+        expr: Expr,
+        spec: super::join::inequality::RangeSpec,
+    },
     /// `MINUS`: removes left rows compatible with a right row sharing a bound user
     /// variable. When `scope` is `Some(gv)`, `gv` is an implicit active-graph partition
     /// column that must match on both sides but does not count toward SPARQL's shared
@@ -837,8 +849,11 @@ impl Node {
                 algo: JoinAlgo::Cross,
                 ..
             } => "CartesianProduct",
-            Kind::LeftJoin { .. } | Kind::KeyedLeftJoin { .. } => "OptionalJoin",
+            Kind::LeftJoin { .. } | Kind::KeyedLeftJoin { .. } | Kind::RangeLeftJoin { .. } => {
+                "OptionalJoin"
+            }
             Kind::KeyedJoin { .. } => "KeyedJoin",
+            Kind::RangeJoin { .. } => "RangeJoin",
             Kind::Minus { .. } => "Minus",
             Kind::HalfJoin { anti: false } => "SemiJoin",
             Kind::HalfJoin { anti: true } => "AntiJoin",
@@ -1855,7 +1870,7 @@ impl<'a> Planner<'a> {
                     .as_ref()
                     .map(|e| self.compile_in_branch(e, g))
                     .transpose()?;
-                let n = left_join(l, r, expr, self.ctx);
+                let n = self.plan_left_join(l, r, expr)?;
                 self.apply_filters(n, top)
             }
             GP::Union { .. } => {
@@ -5527,11 +5542,26 @@ impl<'a> Planner<'a> {
         }
         let bound =
             |f: &Expr| filter_binds(f, false, |v| a.vars.contains(&v) || b.vars.contains(&v));
-        let Some((x, y)) = filters
+        enum ComponentKey {
+            Equality(VarId, VarId),
+            Range(super::join::inequality::RangePlanChoice),
+        }
+        let key = if let Some((x, y)) = filters
             .iter()
             .filter(|f| bound(f))
             .find_map(|f| equality_key(f, &a, &b))
-        else {
+        {
+            ComponentKey::Equality(x, y)
+        } else if self.ctx.source_preparation.is_none()
+            && !filters
+                .iter()
+                .any(|f| super::exprcache::observable(self.ctx, f).is_some())
+            && !super::join::inequality::node_observable(self.ctx, &a)
+            && !super::join::inequality::node_observable(self.ctx, &b)
+            && let Some(choice) = super::join::inequality::plan_inner_range(filters, &a, &b, bound)
+        {
+            ComponentKey::Range(choice)
+        } else {
             return self.place_filters(super::joinorder::join_admitted(a, b, self)?, filters);
         };
         let expr = if self.branch_payload.borrow().is_none() {
@@ -5575,12 +5605,24 @@ impl<'a> Planner<'a> {
             self.retain_planning(boxes);
             expr
         };
-        // The larger input is streamed and the smaller one indexed.
-        Ok(if a.est >= b.est {
-            keyed_inner_join(a, b, expr, (x, y), self.ctx)
-        } else {
-            keyed_inner_join(b, a, expr, (y, x), self.ctx)
-        })
+        match key {
+            ComponentKey::Equality(x, y) => {
+                // The larger input is streamed and the smaller one indexed.
+                Ok(if a.est >= b.est {
+                    keyed_inner_join(a, b, expr, (x, y), self.ctx)
+                } else {
+                    keyed_inner_join(b, a, expr, (y, x), self.ctx)
+                })
+            }
+            ComponentKey::Range(choice) => {
+                let (probe, build) = if choice.swap { (b, a) } else { (a, b) };
+                let spec =
+                    super::join::inequality::build_inner_range_spec(&expr, &probe, &build, choice);
+                Ok(super::join::inequality::range_inner_join(
+                    probe, build, expr, spec, self.ctx,
+                ))
+            }
+        }
     }
 
     /// Apply (and remove) filters whose variables are all bound by `n`. On the checked
@@ -6082,6 +6124,29 @@ impl<'a> Planner<'a> {
             return Ok(n);
         }
         Ok(join(left, n, self.ctx))
+    }
+    fn plan_left_join(&self, l: Node, r: Node, expr: Option<Expr>) -> Result<Node> {
+        if !l.is_empty()
+            && self.ctx.source_preparation.is_none()
+            && self.ctx.opt.keyed_left_join
+            && !self.ctx.calls_extensions
+            && !l.vars.iter().any(|v| r.vars.contains(v))
+            && let Some(e) = &expr
+            && equality_key(e, &l, &r).is_none()
+            && super::exprcache::observable(self.ctx, e).is_none()
+            && !super::join::inequality::node_observable(self.ctx, &r)
+            && let Some(choice) = super::join::inequality::plan_expr_range(e, &l, &r)
+        {
+            let spec = super::join::inequality::build_expr_range_spec(e, &l, &r, choice);
+            return Ok(super::join::inequality::range_left_join(
+                l,
+                r,
+                expr.unwrap(),
+                spec,
+                self.ctx,
+            ));
+        }
+        Ok(left_join(l, r, expr, self.ctx))
     }
 }
 

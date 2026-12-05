@@ -66,6 +66,7 @@ mod history_linked_preparation;
 mod history_log;
 #[cfg(feature = "text")]
 mod hybrid;
+mod inequality_join;
 mod jena_load;
 mod keyed_join;
 mod keyed_optional;

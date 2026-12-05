@@ -622,6 +622,10 @@ impl<'a> Layout<'a> {
             | Kind::Extend(_, expr)
             | Kind::Assign(_, expr)
             | Kind::Unfold { expr, .. } => self.expr(expr),
+            Kind::RangeJoin { expr, spec } | Kind::RangeLeftJoin { expr, spec } => {
+                self.expr(expr)?;
+                self.vector(&spec.bounds)
+            }
             Kind::Filter(exprs) => self.expressions(exprs),
             Kind::OrderBy { keys, .. } => self.order(keys),
             Kind::Group { keys, aggs } => {

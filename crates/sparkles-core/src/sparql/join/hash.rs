@@ -339,14 +339,14 @@ impl EqualityIndex {
 /// The build rows a probe row may match: every build row, or the rows of its key and
 /// then the rows that leave the key unbound.
 #[derive(Clone, Copy)]
-enum Candidates<'a> {
+pub(super) enum Candidates<'a> {
     All(usize),
     Keyed(&'a [u32], &'a [u32]),
 }
 
 impl Candidates<'_> {
     #[inline]
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             Candidates::All(n) => *n,
             Candidates::Keyed(keyed, unbound) => keyed.len() + unbound.len(),
@@ -354,7 +354,7 @@ impl Candidates<'_> {
     }
 
     #[inline]
-    fn get(&self, k: usize) -> u32 {
+    pub(super) fn get(&self, k: usize) -> u32 {
         match self {
             Candidates::All(_) => k as u32,
             Candidates::Keyed(keyed, unbound) => match keyed.get(k) {
@@ -415,6 +415,8 @@ pub(crate) struct Join<'a> {
     /// That column must still agree on both sides, but does not count as a shared user
     /// variable in SPARQL's `MINUS` domain-intersection check.
     pub minus_skip: Option<usize>,
+    /// A range/band join's sorted integer index of the build values.
+    pub range: Option<&'a super::inequality::RangeIndex>,
 }
 
 impl Join<'_> {
@@ -447,6 +449,9 @@ impl Join<'_> {
     fn candidates(&self, ctx: &Ctx, row: usize) -> Result<Candidates<'_>> {
         if let Some((p, equality)) = self.equality {
             return equality.candidates(ctx, self.probe.cols[p][row]);
+        }
+        if let Some(range) = self.range {
+            return Ok(range.candidates(self.probe, row));
         }
         Ok(match self.index {
             Some(index) => {
@@ -606,13 +611,40 @@ impl Join<'_> {
         lp: &mut Vec<u32>,
         rp: &mut Vec<u32>,
     ) -> Result<usize> {
+        u32::try_from(self.probe.len)
+            .ok()
+            .filter(|&n| n < NO_ROW)
+            .ok_or_else(|| Error::invalid("a join probe batch has too many rows"))?;
         let checks = self.checks();
-        // The candidate pairs, the rows of the chunk and the merged candidate rows.
-        let _scratch = ctx.charge(room as u64 * (vars.len() as u64 * 8 + 24) + 256)?;
+        let max_rows = (at.end - at.row).min(room);
+        let max_pairs = (at.end - at.row).saturating_mul(self.build.len).min(room);
+        let width = vars.len();
+        let rows_bytes =
+            (max_rows as u64).saturating_mul(std::mem::size_of::<(u32, u32, bool)>() as u64);
+        let pair_bytes = (max_pairs as u64).saturating_mul(8);
+        let merged_meta_bytes = (width as u64)
+            .saturating_mul((std::mem::size_of::<VarId>() + std::mem::size_of::<Vec<Id>>()) as u64);
+        let merged_data_bytes = (max_pairs as u64)
+            .saturating_mul(width as u64)
+            .saturating_mul(std::mem::size_of::<Id>() as u64);
+        let mask_bytes = max_pairs as u64;
+        let scratch_bytes = rows_bytes
+            .saturating_add(pair_bytes)
+            .saturating_add(merged_meta_bytes)
+            .saturating_add(merged_data_bytes)
+            .saturating_add(mask_bytes);
+        // The candidate pairs, chunk row metadata, merged candidate table, and condition mask.
+        let _scratch = ctx.charge(scratch_bytes)?;
         // The rows of the chunk: the row, its first pair, and whether all its candidates
         // were visited.
         let mut rows: Vec<(u32, u32, bool)> = Vec::new();
+        rows.try_reserve_exact(max_rows)
+            .map_err(|_| ctx.memory_exceeded(scratch_bytes))?;
         let (mut cl, mut cr): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        cl.try_reserve_exact(max_pairs)
+            .map_err(|_| ctx.memory_exceeded(scratch_bytes))?;
+        cr.try_reserve_exact(max_pairs)
+            .map_err(|_| ctx.memory_exceeded(scratch_bytes))?;
         let carried = at.matched;
         let first_row = at.row;
         let mut used = 0usize;
@@ -655,6 +687,10 @@ impl Join<'_> {
         }
         // The merged candidate rows, and which of them pass the condition.
         let mut merged = Table::new(vars.to_vec());
+        for col in &mut merged.cols {
+            col.try_reserve_exact(cl.len())
+                .map_err(|_| ctx.memory_exceeded(scratch_bytes))?;
+        }
         gather(&mut merged, columns, self.probe, self.build, &cl, &cr);
         let pass = exec::condition_mask(ctx, &merged, expression)?;
         drop(merged);
