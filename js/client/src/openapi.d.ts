@@ -3,14 +3,15 @@
  * Do not make direct changes to the file.
  */
 
+type EmptyParameters = {
+    query?: never;
+    header?: never;
+    path?: never;
+    cookie?: never;
+};
 export interface paths {
     "/$/aggregate-errors/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get the reading of errors in aggregates */
         get: operations["getAggregateErrors"];
         /** Set the reading of errors in aggregates */
@@ -24,12 +25,7 @@ export interface paths {
         trace?: never;
     };
     "/$/algo/{ds}/projections": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List the named projections */
         get: operations["listAlgorithmProjections"];
         put?: never;
@@ -41,12 +37,7 @@ export interface paths {
         trace?: never;
     };
     "/$/algo/{ds}/projections/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a named projection */
         get: operations["getAlgorithmProjection"];
         /**
@@ -63,12 +54,7 @@ export interface paths {
         trace?: never;
     };
     "/$/algo/{ds}/run": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -83,12 +69,7 @@ export interface paths {
         trace?: never;
     };
     "/$/asks/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List your asked questions
          * @description The caller's own asks on the dataset, newest first, kept for `historyDays`. An entry holds the question, the final query, the commit, the feedback, the routing record with its steps, its thread and, from format 2 of the history, the answer's text, citations and explanation, never its rows. The answer is listed only while the caller's view covers every graph the ask read under the same protections, and otherwise the entry has `answerWithheld`. With `thread` the route lists that thread's entries oldest first. A history file of a newer format, or one this server cannot parse, is refused with `409` and left as it is.
@@ -107,12 +88,7 @@ export interface paths {
         trace?: never;
     };
     "/$/asks/{ds}/{id}/feedback": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -127,12 +103,7 @@ export interface paths {
         trace?: never;
     };
     "/$/assistant/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get the assistant settings
          * @description The dataset's effective assistant settings with a `status` that says whether asking works, and why not when it does not.
@@ -151,12 +122,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/cli/authorize": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -171,12 +137,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/config": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * How to sign in
          * @description The sign-in methods of the UI and the CLI, or `{enabled: false}`.
@@ -191,12 +152,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/device": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -211,12 +167,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/device/{user_code}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Look up a device login */
         get: operations["getDeviceLogin"];
         put?: never;
@@ -228,12 +179,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/device/{user_code}/approve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -248,12 +194,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/device/{user_code}/deny": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Deny a device login */
@@ -265,12 +206,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/login": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -285,12 +221,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/logout": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -305,12 +236,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/oidc/backchannel-logout": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -325,12 +251,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/oidc/callback": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * The OIDC redirect URI
          * @description Redeems the code, checks the ID token and admission, and redirects to `return_to` with a session cookie.
@@ -345,12 +266,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/oidc/login": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Start an OIDC sign-in
          * @description Redirects to the identity provider (authorization code flow with PKCE).
@@ -365,12 +281,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/token": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -385,12 +296,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/tokens": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List API tokens
          * @description The caller's own tokens. `all=true` (server-admin) adds everyone's and the static ones.
@@ -410,12 +316,7 @@ export interface paths {
         trace?: never;
     };
     "/$/auth/tokens/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         post?: never;
@@ -430,12 +331,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backup-policies": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List backup policies */
         get: operations["listPolicies"];
         put?: never;
@@ -448,12 +344,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backup-policies/preview": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Preview a schedule */
@@ -465,12 +356,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backup-policies/{policy}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a backup policy */
         get: operations["getPolicy"];
         /** Change a backup policy */
@@ -484,12 +370,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backup-policies/{policy}/retention": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Apply a policy's retention now */
@@ -501,12 +382,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backup-policies/{policy}/run": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Run a backup policy now */
@@ -518,12 +394,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backup-policies/{policy}/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List a policy's runs */
         get: operations["listPolicyRuns"];
         put?: never;
@@ -535,12 +406,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backup/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -555,12 +421,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backups-list": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List N-Quads backup files
          * @description The files in `<data>/backups`. A caller without `server-admin` sees those of the datasets it administers.
@@ -579,12 +440,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backups/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List a dataset's backups
          * @description In every repository, or in `repository` only, newest first.
@@ -603,12 +459,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backups/{ds}/{repo}/{backup}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a backup */
         get: operations["getBackup"];
         put?: never;
@@ -624,12 +475,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backups/{ds}/{repo}/{backup}/restore": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -644,12 +490,7 @@ export interface paths {
         trace?: never;
     };
     "/$/backups/{ds}/{repo}/{backup}/verify": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Verify a backup */
@@ -661,12 +502,7 @@ export interface paths {
         trace?: never;
     };
     "/$/branches/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List branches
          * @description The branches the caller may read, `main` first, then by name.
@@ -689,12 +525,7 @@ export interface paths {
         trace?: never;
     };
     "/$/branches/{ds}/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a branch */
         get: operations["getBranch"];
         put?: never;
@@ -714,12 +545,7 @@ export interface paths {
         trace?: never;
     };
     "/$/branches/{ds}/{name}/relink": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -734,12 +560,7 @@ export interface paths {
         trace?: never;
     };
     "/$/cache/clear/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Clear the query result cache and the cache of remote SERVICE results */
@@ -751,12 +572,7 @@ export interface paths {
         trace?: never;
     };
     "/$/change-requests/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List change requests
          * @description The change requests of the dataset whose source and release branches the caller can read, newest first and without their events. A page stops early at its time or scan budget with `partial` and a `next` that continues after the last request it scanned. A request whose branch cannot be read is listed with `unreadable` and its stored status.
@@ -775,12 +591,7 @@ export interface paths {
         trace?: never;
     };
     "/$/change-requests/{ds}/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get a change request
          * @description A change request with its history and its approvals at the source's current head.
@@ -799,12 +610,7 @@ export interface paths {
         trace?: never;
     };
     "/$/change-requests/{ds}/{id}/merge": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -819,12 +625,7 @@ export interface paths {
         trace?: never;
     };
     "/$/change-requests/{ds}/{id}/reviews": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -839,12 +640,7 @@ export interface paths {
         trace?: never;
     };
     "/$/cherry-pick/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Preview a cherry-pick
          * @description What applying commit `commit` of branch `source`'s history to branch `branch` would do: the changes and the conflicts. Nothing is written, and conflicts do not fail the request.
@@ -863,12 +659,7 @@ export interface paths {
         trace?: never;
     };
     "/$/commit-graph/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get the commit graph
          * @description The own commits of several branches, newest first by time, each with the branch that made it and its parents: the previous commit, or the starting commit for a branch's first commit, and a merge commit's merged commit. The answer also lists each branch's head, upstream and starting commit. Only the branches the caller may read are drawn.
@@ -883,12 +674,7 @@ export interface paths {
         trace?: never;
     };
     "/$/commits/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List commits
          * @description Newest first, or oldest first after `after`. On a branch other than `main`, its own commits come first, then those it shares with its upstream; each commit names the branch that made it.
@@ -903,12 +689,7 @@ export interface paths {
         trace?: never;
     };
     "/$/commits/{ds}/timeline": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Commit timeline
          * @description The commits of the branch in buckets of consecutive numbers, with the commits' times, kinds and quad counts, and the ranges whose state can still be read. For a time slider over a long history.
@@ -923,12 +704,7 @@ export interface paths {
         trace?: never;
     };
     "/$/commits/{ds}/{reference}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a commit */
         get: operations["getCommit"];
         put?: never;
@@ -940,12 +716,7 @@ export interface paths {
         trace?: never;
     };
     "/$/compact/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -960,12 +731,7 @@ export interface paths {
         trace?: never;
     };
     "/$/compaction/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get the automatic compaction settings */
         get: operations["getCompaction"];
         /** Set the automatic compaction settings */
@@ -979,12 +745,7 @@ export interface paths {
         trace?: never;
     };
     "/$/datasets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List datasets
          * @description The datasets the caller may read.
@@ -1003,12 +764,7 @@ export interface paths {
         trace?: never;
     };
     "/$/datasets/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a dataset */
         get: operations["getDataset"];
         put?: never;
@@ -1028,12 +784,7 @@ export interface paths {
         trace?: never;
     };
     "/$/datasets/{ds}/clone": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1048,12 +799,7 @@ export interface paths {
         trace?: never;
     };
     "/$/datasets/{ds}/rename": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1068,12 +814,7 @@ export interface paths {
         trace?: never;
     };
     "/$/describe/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get the DESCRIBE setting */
         get: operations["getDescribe"];
         /** Set the DESCRIBE setting */
@@ -1087,12 +828,7 @@ export interface paths {
         trace?: never;
     };
     "/$/evidence/{ds}/detach": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1107,12 +843,7 @@ export interface paths {
         trace?: never;
     };
     "/$/evidence/{ds}/holds": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List the evidence holds
          * @description Needs `admin` on the dataset. Lists the durable source holds of the evidence profile by id, a page at a time.
@@ -1131,12 +862,7 @@ export interface paths {
         trace?: never;
     };
     "/$/evidence/{ds}/holds/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         post?: never;
@@ -1151,12 +877,7 @@ export interface paths {
         trace?: never;
     };
     "/$/evidence/{ds}/identities/rebuild": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1171,12 +892,7 @@ export interface paths {
         trace?: never;
     };
     "/$/evidence/{ds}/projections/reconcile": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1191,12 +907,7 @@ export interface paths {
         trace?: never;
     };
     "/$/evidence/{ds}/reauthenticate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1211,12 +922,7 @@ export interface paths {
         trace?: never;
     };
     "/$/evidence/{ds}/settings": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get the evidence settings
          * @description Needs `admin` on the dataset. Answers the disabled defaults before the first configuration.
@@ -1235,12 +941,7 @@ export interface paths {
         trace?: never;
     };
     "/$/format": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1255,12 +956,7 @@ export interface paths {
         trace?: never;
     };
     "/$/forms/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * The form of a resource
          * @description The fields that the property shapes of the node shapes targeting `focus` describe, laid out by `sh:group` and `sh:order` and labelled by `sh:name`, with the resource's values read under the caller's view, the widget of each field, the constraints the browser checks and the triples no property shape covers. Fields the caller's protections hide from reads are absent, and fields it cannot write are read-only with a `reason`. Reads follow the caller's query endpoint grants and writeability its update endpoint grants on the branch saves go to. A focus no shape targets answers `200` with no fields. With `class` instead of `focus`, the form is that of a new instance of the class, with the fields of the node shapes whose class targets select it and no values, and `focus` is `null`. `save` says where a save goes, and `guard` gives the write guard's mode.
@@ -1275,12 +971,7 @@ export interface paths {
         trace?: never;
     };
     "/$/forms/{ds}/check": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1295,12 +986,7 @@ export interface paths {
         trace?: never;
     };
     "/$/forms/{ds}/save": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1315,12 +1001,7 @@ export interface paths {
         trace?: never;
     };
     "/$/gate/{ds}/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get a branch's required gate suites
          * @description The gate suites that merges into the branch must pass, each with the revision the branch pins and its `state` on the branch now: `current`, `changed` when the suite graph holds another revision or a pinned shapes graph another digest, `missing` or `invalid`. Needs read on the branch and grants without graph restrictions.
@@ -1339,12 +1020,7 @@ export interface paths {
         trace?: never;
     };
     "/$/gate/{ds}/{name}/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List a branch's gate run records
          * @description A page of the run records of the gated merges into the branch, oldest first, one per suite of each merge, which the merge commit wrote to the graph `urn:x-sparkles:checks:runs`. A page holds whole merges, at least `limit` records when that many remain, and `next` is the `after` of the next page. A record is `stale` when an input it read, the suite, a shapes graph or a pinned stored query, is different on the branch now, and `staleInputs` names those inputs, a stored query by its check's IRI. Needs read on the branch and grants without graph restrictions.
@@ -1359,12 +1035,7 @@ export interface paths {
         trace?: never;
     };
     "/$/geo/convert": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1379,12 +1050,7 @@ export interface paths {
         trace?: never;
     };
     "/$/geo/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Spatial index status */
         get: operations["getGeoIndex"];
         /** Enable or reconfigure the spatial index */
@@ -1398,12 +1064,7 @@ export interface paths {
         trace?: never;
     };
     "/$/geo/{ds}/rebuild": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Rebuild the spatial index */
@@ -1415,12 +1076,7 @@ export interface paths {
         trace?: never;
     };
     "/$/git-sync/{ds}/config": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get git sync configuration
          * @description Needs `admin` on the dataset. Returns `git-sync.json`, which holds secret references only.
@@ -1439,12 +1095,7 @@ export interface paths {
         trace?: never;
     };
     "/$/git-sync/{ds}/remotes/{remote}/runs/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Inspect a manual git sync run
          * @description Needs `read` on the dataset. Shows a manual sync's run to the caller who asked for it, recognized by the run's payload digest, and to admins of every branch and graph. Other callers and webhook runs answer `404`.
@@ -1459,12 +1110,7 @@ export interface paths {
         trace?: never;
     };
     "/$/git-sync/{ds}/remotes/{remote}/sync": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1479,12 +1125,7 @@ export interface paths {
         trace?: never;
     };
     "/$/git-sync/{ds}/webhook/{remote}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1499,12 +1140,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graph/{ds}/facets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1519,12 +1155,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graph/{ds}/groups": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1539,12 +1170,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graphql/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get the GraphQL configuration */
         get: operations["getGraphqlConfig"];
         /**
@@ -1561,12 +1187,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graphql/{ds}/draft": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Draft a mapping schema
          * @description Drafts a mapping schema for review, from SHACL shapes (`source=shapes`: the write-time guard's, or the graph `shapesGraph`) or from the data (`source=observed`, with the selection of `/$/schema/{ds}/shapes`). Nothing is installed.
@@ -1581,12 +1202,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graphql/{ds}/versions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List the versions of the GraphQL configuration */
         get: operations["listGraphqlVersions"];
         put?: never;
@@ -1598,12 +1214,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graphrag/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read the state of the community reports
          * @description The settings in force, the reports by status, the communities by level and the last build. A caller for whom the reports graph is not proven gets `available: false` and nothing derived from the reports. A dataset admin also gets the budget and the accounting anomalies.
@@ -1618,12 +1229,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graphrag/{ds}/build": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1638,12 +1244,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graphrag/{ds}/communities": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List the communities
          * @description The communities of the reports graph with their reports' titles, statuses and ratings, read through the caller's view.
@@ -1658,12 +1259,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graphrag/{ds}/community": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read a community and its report
          * @description A community with its members, its children and its report with findings and citations, read through the caller's view. A community the caller may not read is a `404`.
@@ -1678,12 +1274,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graphrag/{ds}/confirm": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1698,12 +1289,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graphrag/{ds}/memberships": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1718,12 +1304,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graphrag/{ds}/refresh": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1738,12 +1319,7 @@ export interface paths {
         trace?: never;
     };
     "/$/graphrag/{ds}/review": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1758,12 +1334,7 @@ export interface paths {
         trace?: never;
     };
     "/$/health/primary": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Role-aware readiness for primary datasets
          * @description Answers `200` when at least one open dataset has role `primary`, else `503`.
@@ -1778,12 +1349,7 @@ export interface paths {
         trace?: never;
     };
     "/$/health/read": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Role-aware readiness for readable datasets
          * @description Answers `200` when at least one primary or ready replica dataset can serve reads, else `503`.
@@ -1798,12 +1364,7 @@ export interface paths {
         trace?: never;
     };
     "/$/health/replica": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Role-aware readiness for ready replica datasets
          * @description Answers `200` when at least one replica dataset is ready within its lag and contact bounds, else `503`.
@@ -1818,12 +1379,7 @@ export interface paths {
         trace?: never;
     };
     "/$/history/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** History retention status */
         get: operations["getHistory"];
         /** Set the retention window */
@@ -1836,12 +1392,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ingest/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List ingestion tasks
          * @description The caller's tasks, or every task for an admin of the dataset, without their usage. Finished tasks are kept for 7 days.
@@ -1860,12 +1411,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ingest/{ds}/profiles": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List the ingest profiles */
         get: operations["listIngestProfiles"];
         put?: never;
@@ -1877,12 +1423,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ingest/{ds}/profiles/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get an ingest profile
          * @description The profile `default` answers `{}` when it is not stored, which means the whole schema.
@@ -1905,12 +1446,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ingest/{ds}/settings": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         /**
          * Set the ingest settings
@@ -1925,12 +1461,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ingest/{ds}/{task}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read an ingestion task
          * @description Visible to the principal that started it and to admins of the dataset.
@@ -1949,12 +1480,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ingest/{ds}/{task}/approve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1969,12 +1495,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ingest/{ds}/{task}/confirm": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -1989,12 +1510,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List the visible runs
          * @description Needs `read` on the dataset through the query endpoint. An administrator sees every run, and another caller the runs it submitted or currently works on. Newest first, at most `limit`.
@@ -2013,12 +1529,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/claim": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2033,12 +1544,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/deliveries": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List redacted outbox deliveries
          * @description Needs dataset admin. Returns up to 256 entries in UUID order. Event payloads and lease credentials are excluded.
@@ -2053,12 +1559,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/deliveries/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2073,12 +1574,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/recover": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2093,12 +1589,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/recurring": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List recurring jobs
          * @description Needs dataset admin. A schedule restored from a backup reports as paused.
@@ -2113,12 +1604,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/recurring/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         /**
          * Create or update a recurring job
@@ -2141,12 +1627,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/settings": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get the jobs settings
          * @description Needs `admin` on the dataset. Answers the disabled defaults before the first configuration.
@@ -2165,12 +1646,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Inspect a run
          * @description Needs `read` on the dataset through the query endpoint. An unknown run and a run the caller may not see share the same `404`. The response never carries a lease token or its verifier.
@@ -2185,12 +1661,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/{id}/cancel": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2205,12 +1676,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/{id}/fail": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2225,12 +1691,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/{id}/publish": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2245,12 +1706,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/{id}/renew": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2265,12 +1721,7 @@ export interface paths {
         trace?: never;
     };
     "/$/jobs/{ds}/{id}/retry": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2285,12 +1736,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ld": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Resolve a hosted IRI with content negotiation
          * @description Resolves an IRI under a hosted vocabulary namespace or configured version IRI. Slash IRIs answer `303 See Other` with `Vary: Accept` to `/$/ld/doc`; hash IRIs answer `200 OK` directly. Shows only data the caller is permitted to read.
@@ -2305,12 +1751,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ld/doc": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get the document representation of a hosted IRI
          * @description Returns the negotiated HTML or bounded `DESCRIBE` RDF representation of a hosted IRI directly with `200 OK` and `Vary: Accept`. Shows only data the caller is permitted to read.
@@ -2325,12 +1766,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ld/ns/{prefix}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Resolve a hosted namespace root by prefix
          * @description Resolves the namespace IRI owned by `prefix`. Hash namespaces answer `200 OK` directly; slash namespaces answer `303 See Other` with `Vary: Accept`.
@@ -2345,12 +1781,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ld/ns/{prefix}/": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Resolve a hosted namespace root by prefix with a trailing slash
          * @description Resolves the namespace IRI owned by `prefix`, matching PURL partial redirects with an empty suffix. Hash namespaces answer `200 OK` directly; slash namespaces answer `303 See Other` with `Vary: Accept`.
@@ -2365,12 +1796,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ld/ns/{prefix}/{local}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Resolve a term under a hosted namespace prefix
          * @description Resolves `<namespace_iri><local>` for the hosted namespace owned by `prefix`. Slash IRIs answer `303 See Other` with `Vary: Accept`; hash IRIs answer `200 OK` directly.
@@ -2385,12 +1811,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ld/resources/{id}/doc": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get catalog resource documentation
          * @description Generates self-contained HTML from the asserted RDF the caller can query. The licence policy can refuse publication with `403 license-policy-refused`.
@@ -2405,12 +1826,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ld/search": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Search published terms
          * @description Searches the caller's readable catalog terms. Facets count every match in each ontology before paging.
@@ -2425,12 +1841,7 @@ export interface paths {
         trace?: never;
     };
     "/$/lint": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2445,12 +1856,7 @@ export interface paths {
         trace?: never;
     };
     "/$/mappings/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List stored mappings */
         get: operations["listStoredMappings"];
         put?: never;
@@ -2462,12 +1868,7 @@ export interface paths {
         trace?: never;
     };
     "/$/mappings/{ds}/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get a stored mapping
          * @description The mapping with its text and metadata, or the text alone when `Accept` names the kind's media type.
@@ -2487,12 +1888,7 @@ export interface paths {
         trace?: never;
     };
     "/$/mappings/{ds}/{name}/versions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List the versions of a stored mapping */
         get: operations["listStoredMappingVersions"];
         put?: never;
@@ -2504,12 +1900,7 @@ export interface paths {
         trace?: never;
     };
     "/$/mcp": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Open a session's event stream
          * @description The server-to-client stream of a legacy session.
@@ -2532,12 +1923,7 @@ export interface paths {
         trace?: never;
     };
     "/$/memory/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get the memory settings */
         get: operations["getMemorySettings"];
         /**
@@ -2553,12 +1939,7 @@ export interface paths {
         trace?: never;
     };
     "/$/memory/{ds}/consolidate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2573,12 +1954,7 @@ export interface paths {
         trace?: never;
     };
     "/$/memory/{ds}/edit": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2593,12 +1969,7 @@ export interface paths {
         trace?: never;
     };
     "/$/memory/{ds}/inbox": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List what waits for review
          * @description Needs `read` on the dataset and covers the caller's view. Unreviewed session facts come with their span, link, guard and corroboration signals.
@@ -2613,12 +1984,7 @@ export interface paths {
         trace?: never;
     };
     "/$/memory/{ds}/maintenance": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Read the maintenance schedules */
         get: operations["getMaintenance"];
         put?: never;
@@ -2630,12 +1996,7 @@ export interface paths {
         trace?: never;
     };
     "/$/memory/{ds}/promote": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2650,12 +2011,7 @@ export interface paths {
         trace?: never;
     };
     "/$/memory/{ds}/reject": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2670,12 +2026,7 @@ export interface paths {
         trace?: never;
     };
     "/$/memory/{ds}/relink": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2690,12 +2041,7 @@ export interface paths {
         trace?: never;
     };
     "/$/memory/{ds}/retention": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2710,12 +2056,7 @@ export interface paths {
         trace?: never;
     };
     "/$/memory/{ds}/review/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Review a branch
          * @description What the branch proposes and retracts relative to main, with signals, new entities and their possible duplicates, and the text of the sources the facts cite.
@@ -2730,12 +2071,7 @@ export interface paths {
         trace?: never;
     };
     "/$/merge/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Preview a merge
          * @description What merging `source` into `target` would do: the merge base, the changes and the conflicts. Nothing is written, and conflicts do not fail the request.
@@ -2754,12 +2090,7 @@ export interface paths {
         trace?: never;
     };
     "/$/metrics": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Metrics
          * @description Prometheus text format 0.0.4, or a JSON snapshot with `format=json`. `404` with `--no-metrics`.
@@ -2774,12 +2105,7 @@ export interface paths {
         trace?: never;
     };
     "/$/models": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List model providers
          * @description The providers of the effective model configuration, their models with the detected structured-output level and last status, and the role lists. Keys are never returned, only the names of their secrets and where each comes from. `configured` is `false` when neither `serve --model-config` nor the runtime layer configures models.
@@ -2794,12 +2120,7 @@ export interface paths {
         trace?: never;
     };
     "/$/models/usage": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Model usage by dataset
          * @description The routing counters of the last `days` days by dataset: asks, answers by role, pair and feedback, escalations by role and signal, feedback by complexity bucket, and tokens with the estimated cost by pair. The counters live in memory and start again when the server restarts.
@@ -2814,12 +2135,7 @@ export interface paths {
         trace?: never;
     };
     "/$/models/{name}/test": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2834,12 +2150,7 @@ export interface paths {
         trace?: never;
     };
     "/$/notifications": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get the status of notifications
          * @description Whether outbound notifications are on, each channel with its target, its last success and its last failure, the routes, the length of the queue, the conditions that were notified and the last 50 deliveries. The counters start empty at each start. Needs server `admin`.
@@ -2854,12 +2165,7 @@ export interface paths {
         trace?: never;
     };
     "/$/notifications/test/{channel}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2874,12 +2180,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Ontology summary
          * @description The ontology header, the counts of declared entities by kind and of axioms by type in the terminology, the graphs read with the imports that resolved, the triples read, the unmapped triples and the diagnostics of the read. The entity tag names the commit read, and an edit's `If-Match` can name it.
@@ -2894,12 +2195,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/auto": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * The automatic classification
          * @description The dataset's automatic classification and the checkpoint of the latest successful run of its definition. A caller who does not read every graph sees neither the payload nor the checkpoint.
@@ -2919,12 +2215,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/axioms": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Ontology axioms
          * @description The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. In an asserted listing, `about` an IRI that the ontology neither declares nor uses is `404`. A `classification=kept` listing instead answers `200` with `entity.present: false` and no axioms for a class the kept result does not hold. A kept listing is admitted to the server's query memory pool and counts the rows it builds against the request's memory limit and the pool. A page past the request's limit or the whole pool is `507`, and one that the busy pool cannot take is `503`.
@@ -2943,12 +2234,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/check": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -2963,12 +2249,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/classification": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read an existing immutable classification
          * @description Reads kept state only. A miss never maps or classifies an ontology, reserves classifier workers or writes. Status is available, running, mismatch or unavailable. Restricted graph/triple views and synthetic snapshots return unavailable without observing the shared slot. A kept result names its exact store/branch, source commit, input/content/source fingerprints and original producer options. Named-class roots, direct children/parents, equivalents and unsatisfiability are available; property/individual entailments and justifications are not. Outcome distinguishes partial, exclusions and consistency. Nonzero offsets require resultId and at=commit:N. Replacement or eviction refuses a pin instead of switching results. Sources pages include every typed requested graph, resolved graph, import and warning row in digest order. Page output and name buffers are bounded; counts and ordering can scan retained vectors. Historical names use the pinned authorized snapshot and full IRI fallback. Every response is Cache-Control: no-store and bypasses commit-only conditional 304. Unknown selectors, duplicate singleton selectors, inferences (even false), computing options and invalid pins are refused.
@@ -2983,12 +2264,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/classify": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3003,12 +2279,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/coedit/presence": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List active co-editors on an entity
          * @description Lists active co-editing sessions for one entity in a dataset, branch and graph. Requires read access to the dataset, branch and graph.
@@ -3031,12 +2302,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/coedit/stream": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Stream live co-editing presence and entity deltas
          * @description Opens a Server-Sent Events stream (`text/event-stream`) delivering `presence`, `delta`, `resync` and `error` events for one entity in a dataset, branch and graph. Enforces read grants, masked delta recomputation under graph, triple and evidence restrictions, global and per-principal capacity limits, access revocation and clean shutdown drain.
@@ -3051,12 +2317,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/diff": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Diff the axioms of two commits
          * @description The axioms that differ between the commits `from` and `to` (the head by default), with the graph of each. The terminology of each state is read as the summary reads it, and the two sets of axioms are compared. With `assertions=true`, the assertions that the triples changed between the two commits carry are added and removed too. When no triple of the graphs read changed, the diff is empty. `format=text` answers `+ axiom` and `- axiom` lines in functional-style syntax. With `entity`, only the axioms that mention that IRI are kept, which is how the entity frame's history reads one commit. A caller whose grants limit endpoints needs the `diff` endpoint.
@@ -3071,12 +2332,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/dl-query": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3091,12 +2347,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/doc": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get dataset ontology documentation
          * @description Generates self-contained HTML from the asserted RDF the caller can query. The licence policy can refuse publication with `403 license-policy-refused`.
@@ -3111,12 +2362,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/entities": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Ontology entities
          * @description The entities the ontology declares or, in a lenient read, types by their use, with their kinds, in IRI order and one page at a time.
@@ -3131,12 +2377,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/entity": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Ontology entity
          * @description What the ontology says about one entity: its kinds, labels and annotations, and for each kind the superclasses, subclasses, equivalent and disjoint classes, keys and instances of a class, the domains, ranges, hierarchy, inverses and characteristics of a property, the definitions of a datatype, and the types, equalities and property assertions of an individual. Each expression comes in functional-style syntax and in its JSON form. With `assertions=true`, the instances of a class and the types and property assertions of an individual also come from the assertions the store holds, at most `limit` of each. An IRI that the ontology neither declares nor uses as an entity, or as the `kind` asked for, is `404`.
@@ -3155,12 +2396,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/hierarchy": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List one level of an entity hierarchy
          * @description One level of the class, object property, data property, annotation property or SKOS concept hierarchy, read from the store's indexes without reading the whole ontology: the direct children of `iri`, or the roots, a page at a time in label order with deprecated entities last, each with the numbers of its own children and parents. Classes follow `rdfs:subClassOf` between named classes, properties `rdfs:subPropertyOf`, and concepts `skos:broader` and `skos:narrower` in either direction. The roots of the class hierarchy are the ontology header's `IAO_0000700` root terms when it names some, and otherwise the classes without a parent; the roots of a scheme are its top concepts with its concepts that have no broader one. `ancestors=true` adds the ancestors of `iri` up to the roots, with the edges between them, at most 2,000. The caller sees only the graphs and triples their grants allow. Materialized reads collapse equivalence groups and reduce transitive edges, use lexical after pages and never classify or materialize.
@@ -3175,12 +2411,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/imports": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * The import map
          * @description The dataset's import map, which sends an import IRI to a graph of the dataset before a read looks for the graph the IRI names. Every branch shares it. A caller with `admin` sees every entry, and another caller sees the entries whose graph holds triples it can read. The entity tag is the map's revision.
@@ -3199,12 +2430,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/imports/catalog": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3219,12 +2445,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/imports/fetch": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3239,12 +2460,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/individuals": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Page named individuals by asserted type
          * @description Without a selector, list asserted named-type buckets and an Untyped bucket whose type is null. With type=IRI, page named members of that asserted class; with untyped=true, page named individuals without an asserted named class. With iri=IRI, locate one named individual and its memberships. These selectors are mutually exclusive. Anonymous individuals are excluded. Multiple types place a named individual once in each bucket, with duplicate memberships across graphs removed. Pages use lexical IRI order and an exclusive after/next cursor. Reuse the response commit as at for every continuation. Labels follow lang or Accept-Language. No classification or materialization runs. With inferences=true, buckets and memberships include all named types in the fresh recorded materialization, including indirect types, and continuation also requires sourceId. The authorized scope and F21 terminology are read on the server; root discovery and Untyped pages scan the scope and typed pages scan that type's membership. A bounded response does not imply bounded server work. Root discovery refuses more than 100,000 type buckets. A typed page refuses more than 1,000 named types on a returned individual. Candidates before the cursor or outside that page do not trigger this type-list cap. Root discovery and Untyped reads apply the cap to every individual examined, and direct lookup applies it to its individual. No type list is truncated.
@@ -3259,12 +2475,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/parse": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3279,12 +2490,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/patterns/apply": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3299,12 +2505,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/patterns/preview": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3319,12 +2520,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/search": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Search the entities of an ontology
          * @description The entities whose labels, synonyms, short forms, IRIs or definitions match `q`, in any language and with typo tolerance, ranked for a typeahead: a label equal to the query first, then labels that start with it, synonyms, short forms and IRIs equal to it or starting with it, labels and then synonyms that contain its words, matches within a few edits, and definitions that contain its words. Within each tier the order is the edits, the field, entities that are not deprecated first, the caller's language, the length of the matched text, the text and the IRI. The search reads the head of the branch from an entity index that each commit's changes keep current, and the caller sees only the graphs their grants allow. A query of 1 to 3 characters takes no edits as typed, 4 to 7 characters take one and longer queries two. `at` and `inferences` are refused.
@@ -3339,12 +2535,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ontology/{ds}/term": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Describe one entity
          * @description What the graphs read say about one entity, read from the store's indexes without reading the whole ontology: its triples with a named or literal object and the annotations their reifications give (`statements`), the axioms the triples about it map to by the OWL 2 reverse mapping (`axioms`), the axioms of other entities that hold it inside a class expression (`mentions`), the statements of named subjects that point at it by predicate (`incoming`), the statements that use it as their predicate (`usage`), and the label, short form and kinds of every IRI the answer uses (`names`). `format` downloads the triples about the entity, its blank nodes and the reifications of its annotated triples in Turtle, N-Triples, RDF/XML or JSON-LD, or its axioms in functional-style syntax, as an attachment. The caller sees only the graphs and triples their grants allow. With inferences=true only JSON is supported, the answer carries a strict materialization source and every statement/axiom retains its graph provenance.
@@ -3359,12 +2550,7 @@ export interface paths {
         trace?: never;
     };
     "/$/openapi.json": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** This description as JSON */
         get: operations["openapiJson"];
         put?: never;
@@ -3376,12 +2562,7 @@ export interface paths {
         trace?: never;
     };
     "/$/openapi.yaml": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** This description as YAML */
         get: operations["openapiYaml"];
         put?: never;
@@ -3393,12 +2574,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ping": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Liveness check
          * @description Answers `200` with a timestamp whenever the process serves HTTP.
@@ -3414,12 +2590,7 @@ export interface paths {
         trace?: never;
     };
     "/$/prefixes/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Prefixes of a dataset
          * @description The dataset's effective prefixes: the well-known ones, the prefixes the settings file declares and the dataset's own, as the `prefixes` settings kind computes them.
@@ -3434,12 +2605,7 @@ export interface paths {
         trace?: never;
     };
     "/$/queries/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List stored queries */
         get: operations["listStoredQueries"];
         put?: never;
@@ -3451,12 +2617,7 @@ export interface paths {
         trace?: never;
     };
     "/$/queries/{ds}/suggestions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List suggested examples
          * @description Needs `admin` on the dataset.
@@ -3479,12 +2640,7 @@ export interface paths {
         trace?: never;
     };
     "/$/queries/{ds}/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a stored query */
         get: operations["getStoredQuery"];
         /**
@@ -3504,12 +2660,7 @@ export interface paths {
         trace?: never;
     };
     "/$/queries/{ds}/{name}/versions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List the versions of a stored query */
         get: operations["listStoredQueryVersions"];
         put?: never;
@@ -3521,12 +2672,7 @@ export interface paths {
         trace?: never;
     };
     "/$/quota/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get the storage quota */
         get: operations["getQuota"];
         /** Set the storage quota */
@@ -3540,12 +2686,7 @@ export interface paths {
         trace?: never;
     };
     "/$/rdfs/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get the RDFS-on-read setting */
         get: operations["getRdfs"];
         /** Set the RDFS-on-read setting */
@@ -3559,12 +2700,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ready": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Readiness check
          * @description `200` when the server is ready and `503` otherwise, both with `ReadyInfo`. The server is `starting` while datasets open and `degraded` when one failed to open, which is not ready unless `--ready-ignore-failed` is set. Without `metrics`, only readable datasets are listed.
@@ -3579,12 +2715,7 @@ export interface paths {
         trace?: never;
     };
     "/$/ready/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Readiness of one dataset */
         get: operations["readyDataset"];
         put?: never;
@@ -3596,12 +2727,7 @@ export interface paths {
         trace?: never;
     };
     "/$/reason/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Reasoning status
          * @description The materialized inferences and whether they are current, or `{reasoning: null, head}`.
@@ -3618,12 +2744,7 @@ export interface paths {
         trace?: never;
     };
     "/$/reason/{ds}/auto": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         /** Set automatic re-runs */
         put: operations["setAutoReasoning"];
@@ -3636,12 +2757,7 @@ export interface paths {
         trace?: never;
     };
     "/$/reason/{ds}/diagnostics": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Inconsistency diagnostics
          * @description OWL 2 RL inconsistency checks. With justify=true, attach the first subset-minimal support to each finding under one deadline and check budget.
@@ -3656,12 +2772,7 @@ export interface paths {
         trace?: never;
     };
     "/$/reason/{ds}/diff": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Compare entailments between retained states
          * @description Reads both states under their branch-specific query graph grants. Uses the same program on both states and does not write or change materialization records. JSON counts cover the complete delta with bounded samples. TriG and RDF Patch require retaining every changed triple and refuse a truncated delta.
@@ -3676,12 +2787,7 @@ export interface paths {
         trace?: never;
     };
     "/$/reason/{ds}/explain": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3696,12 +2802,7 @@ export interface paths {
         trace?: never;
     };
     "/$/reason/{ds}/justify": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3716,12 +2817,7 @@ export interface paths {
         trace?: never;
     };
     "/$/reason/{ds}/query": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** The dataset's query-time reasoning setting */
         get: operations["getQueryReasoning"];
         /** Set the dataset's query-time reasoning */
@@ -3735,12 +2831,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get replication status for a dataset
          * @description Returns replication role, lineage, known followers or lag state for the dataset.
@@ -3755,12 +2846,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}/captures": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3775,12 +2861,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}/captures/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Inspect an open replication capture */
         get: operations["getReplicationCapture"];
         put?: never;
@@ -3793,12 +2874,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}/captures/{id}/files/{path}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Download one piece of a captured file
          * @description Downloads one piece of a file listed in the capture manifest, accompanied by an RFC 9530 `Content-Digest` SHA-256 header.
@@ -3813,12 +2889,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}/commits": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Long-poll replication commit stream
          * @description Streams RDF Patch replication envelopes after `after`. Long-polls up to `wait` seconds when caught up. Answers `409` on lineage mismatch or cursor ahead of head, and `410` when history is no longer retained.
@@ -3833,12 +2904,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}/demote": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3853,12 +2919,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}/follow": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3873,12 +2934,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}/pause": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Pause a replica follower */
@@ -3890,12 +2946,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}/promote": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3910,12 +2961,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}/reseed": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -3930,12 +2976,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}/resume": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Resume a paused replica follower */
@@ -3947,12 +2988,7 @@ export interface paths {
         trace?: never;
     };
     "/$/replication/{ds}/settings": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get followed dataset settings snapshot
          * @description Returns the primary's followed settings on `main` and their SHA-256 tag.
@@ -3967,12 +3003,7 @@ export interface paths {
         trace?: never;
     };
     "/$/repositories": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List backup repositories
          * @description A `server-admin` sees every repository, a caller with `admin` on a dataset sees names and types, others get an empty list.
@@ -3988,12 +3019,7 @@ export interface paths {
         trace?: never;
     };
     "/$/repositories/{repo}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a backup repository */
         get: operations["getRepository"];
         /** Change a backup repository */
@@ -4010,12 +3036,7 @@ export interface paths {
         trace?: never;
     };
     "/$/repositories/{repo}/backups": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List a repository's backups
          * @description Newest first.
@@ -4030,12 +3051,7 @@ export interface paths {
         trace?: never;
     };
     "/$/repositories/{repo}/gc": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Delete unreferenced blobs */
@@ -4047,12 +3063,7 @@ export interface paths {
         trace?: never;
     };
     "/$/repositories/{repo}/locks": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List a repository's locks */
         get: operations["listRepositoryLocks"];
         put?: never;
@@ -4064,12 +3075,7 @@ export interface paths {
         trace?: never;
     };
     "/$/repositories/{repo}/locks/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         post?: never;
@@ -4081,12 +3087,7 @@ export interface paths {
         trace?: never;
     };
     "/$/repositories/{repo}/test": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Test a repository's connection */
@@ -4098,12 +3099,7 @@ export interface paths {
         trace?: never;
     };
     "/$/repositories/{repo}/verify": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Verify every backup of a repository */
@@ -4115,12 +3111,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List the resource catalog
          * @description Every source, vocabulary and dataset resource of the server with its versions, as JSON, or the catalog in DCAT 3 with PROV-O, SPDX, VANN and VoID on `Accept` or `format=`. Needs server `admin`.
@@ -4139,12 +3130,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get a resource
          * @description The resource with its `ETag`, or its description in DCAT on `Accept` or `format=`. Needs server `admin`.
@@ -4167,12 +3153,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/acceptance": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -4191,12 +3172,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/header": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read a vocabulary's header
          * @description Reads the `owl:Ontology` or `skos:ConceptScheme` header of each graph that holds the vocabulary, under the caller's grants and the server's query timeout and budgets, and lists where it disagrees with the current version's record. Changes nothing. Needs server `admin`.
@@ -4211,12 +3187,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/install/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -4231,12 +3202,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/license": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get a version's licence obligations
          * @description The licences that apply to a version, propagated through its imports and its graphs' sources, the class of each graph, whether the data may be redistributed and the verdict of the licence gate under `serve --license-policy`. Needs server `admin`.
@@ -4251,12 +3217,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/mint/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -4271,12 +3232,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/notice": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get a version's NOTICE
          * @description The NOTICE of a version as plain text, with each licence, its attribution, its page and the graphs it covers. Needs server `admin`.
@@ -4291,12 +3247,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/recipes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Export PURL or w3id redirection recipes
          * @description Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs server `admin`.
@@ -4311,12 +3262,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/versions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -4331,12 +3277,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/versions/{version}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         post?: never;
@@ -4351,12 +3292,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/versions/{version}/bundle/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -4371,12 +3307,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/versions/{version}/lock": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Export a pinned import lock
          * @description Returns transitive imports in stable order with version record digests. Needs server admin.
@@ -4395,12 +3326,7 @@ export interface paths {
         trace?: never;
     };
     "/$/resources/{id}/versions/{version}/recipe": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get a dataset version's recipe
          * @description Builds a recipe from the version's graph sources. Needs server admin.
@@ -4415,12 +3341,7 @@ export interface paths {
         trace?: never;
     };
     "/$/revert/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Preview a revert
          * @description What reverting commit `commit` of branch `branch` would do: the changes and the conflicts. Nothing is written, and conflicts do not fail the request.
@@ -4439,12 +3360,7 @@ export interface paths {
         trace?: never;
     };
     "/$/schema/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Schema summary
          * @description Classes and predicates with exact counts and their declarations, and the constraints layer. An RDF `Accept` or `format` gets a VoID description.
@@ -4459,12 +3375,7 @@ export interface paths {
         trace?: never;
     };
     "/$/schema/{ds}/classes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List classes */
         get: operations["listSchemaClasses"];
         put?: never;
@@ -4476,12 +3387,7 @@ export interface paths {
         trace?: never;
     };
     "/$/schema/{ds}/constraints": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * The constraints layer
          * @description What the dataset's SHACL shapes require of the instances of each class.
@@ -4496,12 +3402,7 @@ export interface paths {
         trace?: never;
     };
     "/$/schema/{ds}/diff": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Schema diff
          * @description Compares the schema reports of two states of the dataset, field by field.
@@ -4516,12 +3417,7 @@ export interface paths {
         trace?: never;
     };
     "/$/schema/{ds}/predicates": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List predicates */
         get: operations["listSchemaPredicates"];
         put?: never;
@@ -4533,12 +3429,7 @@ export interface paths {
         trace?: never;
     };
     "/$/schema/{ds}/profiles": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Class profiles
          * @description For each class with instances, the predicates its instances use, with counts, cardinalities and object kinds, and the predicates that point to them.
@@ -4553,12 +3444,7 @@ export interface paths {
         trace?: never;
     };
     "/$/schema/{ds}/shapes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Draft shapes from the data
          * @description SHACL shapes and a ShEx schema drafted from the data, as a starting point for write-time validation.
@@ -4573,12 +3459,7 @@ export interface paths {
         trace?: never;
     };
     "/$/server": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Server information
          * @description The version, uptime, datasets and limits. Anonymous callers get no `version` or `limits` when auth is on.
@@ -4597,12 +3478,7 @@ export interface paths {
         trace?: never;
     };
     "/$/server/memory": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Server memory
          * @description The query memory pool (capacity, bytes granted, requests waiting) and the block, result, SERVICE and history caches, with the bytes each dataset holds in the shared ones.
@@ -4617,12 +3493,7 @@ export interface paths {
         trace?: never;
     };
     "/$/server/secrets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List model secrets
          * @description Each secret that `--model-secret`, a stored value, a provider or a lock names, with its source, whether it is locked, when a runtime value was stored and the providers that use it, and whether stored values are sealed and with which key. Values are never returned. Needs server `admin`.
@@ -4637,12 +3508,7 @@ export interface paths {
         trace?: never;
     };
     "/$/server/secrets/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         /**
          * Store a model secret
@@ -4661,12 +3527,7 @@ export interface paths {
         trace?: never;
     };
     "/$/server/settings/{kind}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get a server settings kind
          * @description The model configuration (`models`) or the notifications (`notifications`): the effective object, the declared layer (`--model-config`, or the settings file's `server.notifications`), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.
@@ -4693,12 +3554,7 @@ export interface paths {
         trace?: never;
     };
     "/$/settings": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read the settings file's status
          * @description The path of `serve --settings`, when it and the model configuration were last read, the last reload error, and the declared dataset names that match no dataset. Needs server `admin`.
@@ -4713,12 +3569,7 @@ export interface paths {
         trace?: never;
     };
     "/$/settings/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get every settings kind
          * @description Each kind's effective object with its layers, sources and locks. The `evidence` kind is included only for callers with `admin` on the dataset.
@@ -4733,12 +3584,7 @@ export interface paths {
         trace?: never;
     };
     "/$/settings/{ds}/{kind}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get a settings kind
          * @description The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.
@@ -4765,12 +3611,7 @@ export interface paths {
         trace?: never;
     };
     "/$/skos/shapes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * The built-in SKOS shapes
          * @description The SHACL shapes that lay out the forms of concept schemes, concepts, collections, ordered collections and SKOS-XL labels and check the integrity conditions of the SKOS Reference: S9, S13, S14, S27, S37 and S46, with S51, S52 and S58 of SKOS-XL and the literal forms of SKOS-XL labels counted for S13 and S14. Each result's message names its condition. Forms read them with `shapes=skos`, and `POST /{ds}/shacl` and `PUT /$/validation/{ds}` take the text as shapes.
@@ -4785,12 +3626,7 @@ export interface paths {
         trace?: never;
     };
     "/$/snapshots/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List named snapshots */
         get: operations["listSnapshots"];
         put?: never;
@@ -4806,12 +3642,7 @@ export interface paths {
         trace?: never;
     };
     "/$/snapshots/{ds}/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a named snapshot */
         get: operations["getSnapshot"];
         put?: never;
@@ -4824,12 +3655,7 @@ export interface paths {
         trace?: never;
     };
     "/$/snapshots/{ds}/{name}/text": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         /** Rebuild a named snapshot's full-text index */
         put: operations["rebuildSnapshotText"];
@@ -4842,12 +3668,7 @@ export interface paths {
         trace?: never;
     };
     "/$/sources": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List catalog sources
          * @description Lists source resources and their versions. Needs server admin.
@@ -4862,12 +3683,7 @@ export interface paths {
         trace?: never;
     };
     "/$/sources/harvest": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -4882,12 +3698,7 @@ export interface paths {
         trace?: never;
     };
     "/$/sources/plan": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -4902,12 +3713,7 @@ export interface paths {
         trace?: never;
     };
     "/$/sources/{ds}/load": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -4922,12 +3728,7 @@ export interface paths {
         trace?: never;
     };
     "/$/sources/{ds}/manifests/{commit}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read a source load manifest
          * @description Checks the manifest against its commit annotation. Needs server admin and full Query access on main.
@@ -4942,12 +3743,7 @@ export interface paths {
         trace?: never;
     };
     "/$/sources/{ds}/manifests/{commit}/reload": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -4962,12 +3758,7 @@ export interface paths {
         trace?: never;
     };
     "/$/stats": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Fuseki's statistics
          * @description The request counters of every dataset the caller may read.
@@ -4986,12 +3777,7 @@ export interface paths {
         trace?: never;
     };
     "/$/stats/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Dataset statistics
          * @description Sizes, graphs, top predicates and classes, caches, reasoning, quota and Fuseki's request counters.
@@ -5010,12 +3796,7 @@ export interface paths {
         trace?: never;
     };
     "/$/tasks": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List tasks
          * @description Tasks of the datasets the caller may read. Server-wide tasks are listed for `server-admin` only.
@@ -5030,12 +3811,7 @@ export interface paths {
         trace?: never;
     };
     "/$/tasks/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a task */
         get: operations["getTask"];
         put?: never;
@@ -5051,12 +3827,7 @@ export interface paths {
         trace?: never;
     };
     "/$/text/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Full-text index status */
         get: operations["getTextIndex"];
         /** Enable or reconfigure the full-text index */
@@ -5070,12 +3841,7 @@ export interface paths {
         trace?: never;
     };
     "/$/text/{ds}/rebuild": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Rebuild the full-text index */
@@ -5087,12 +3853,7 @@ export interface paths {
         trace?: never;
     };
     "/$/validate/data": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Validate RDF data
          * @description Answers in JSON when `Accept` prefers `application/json` to `text/html`, else as an HTML page.
@@ -5111,12 +3872,7 @@ export interface paths {
         trace?: never;
     };
     "/$/validate/iri": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Validate IRIs
          * @description Answers in JSON when `Accept` prefers `application/json` to `text/html`, else as an HTML page.
@@ -5135,12 +3891,7 @@ export interface paths {
         trace?: never;
     };
     "/$/validate/langtag": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Validate language tags
          * @description Answers in JSON when `Accept` prefers `application/json` to `text/html`, else as an HTML page.
@@ -5159,12 +3910,7 @@ export interface paths {
         trace?: never;
     };
     "/$/validate/query": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Validate a SPARQL query
          * @description Answers in JSON when `Accept` prefers `application/json` to `text/html`, else as an HTML page.
@@ -5183,12 +3929,7 @@ export interface paths {
         trace?: never;
     };
     "/$/validate/update": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Validate a SPARQL update
          * @description Answers in JSON when `Accept` prefers `application/json` to `text/html`, else as an HTML page.
@@ -5207,12 +3948,7 @@ export interface paths {
         trace?: never;
     };
     "/$/validation/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get the write-time validation */
         get: operations["getWriteValidation"];
         /** Set the write-time validation */
@@ -5226,12 +3962,7 @@ export interface paths {
         trace?: never;
     };
     "/$/vector/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Vector indexes of a dataset */
         get: operations["getVectorIndexes"];
         put?: never;
@@ -5243,12 +3974,7 @@ export interface paths {
         trace?: never;
     };
     "/$/vector/{ds}/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a vector index */
         get: operations["getVectorIndex"];
         /** Create or replace a vector index */
@@ -5262,12 +3988,7 @@ export interface paths {
         trace?: never;
     };
     "/$/vector/{ds}/{name}/projection": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read a kept projection of a vector index
          * @description Returns the kept projection's method, commit, bounds, a density grid of 256 by 256 cells, its classes, and up to 50,000 points as `{entity, x, y, class?, colour?}`. `bbox` returns the points inside a region and its density, at most `limit`, those of lowest sampling priority when there are more, so zooming in keeps the points already shown. `colour` names a predicate whose first value per point is returned as an index into `colour.values`. `Accept: application/x-sparkles-points` returns the binary points format of the embedding map guide. A projection read at an older commit than the head has `stale: true`.
@@ -5286,12 +4007,7 @@ export interface paths {
         trace?: never;
     };
     "/$/vector/{ds}/{name}/rebuild": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Rebuild a vector index */
@@ -5303,12 +4019,7 @@ export interface paths {
         trace?: never;
     };
     "/$/vector/{ds}/{name}/recall": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Measure a vector index's recall */
@@ -5320,12 +4031,7 @@ export interface paths {
         trace?: never;
     };
     "/$/vector/{ds}/{name}/reembed": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -5340,12 +4046,7 @@ export interface paths {
         trace?: never;
     };
     "/$/views/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List views
          * @description The dataset's incremental views with their state: `building`, `current`, `behind` with the commits it lags, `suspended` with a reason, or `failed`.
@@ -5360,12 +4061,7 @@ export interface paths {
         trace?: never;
     };
     "/$/views/{ds}/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get a view */
         get: operations["getView"];
         /**
@@ -5385,12 +4081,7 @@ export interface paths {
         trace?: never;
     };
     "/$/views/{ds}/{name}/rebuild": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -5405,12 +4096,7 @@ export interface paths {
         trace?: never;
     };
     "/$/vocabularies/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List governed vocabularies
          * @description The governed vocabularies of the dataset whose release branch the caller can read, each with the roles the caller holds. A governance file that this server cannot read answers `503` with `governance-unavailable` and is left as it is.
@@ -5425,12 +4111,7 @@ export interface paths {
         trace?: never;
     };
     "/$/vocabularies/{ds}/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get a governed vocabulary
          * @description A governed vocabulary whose release branch the caller can read.
@@ -5453,12 +4134,7 @@ export interface paths {
         trace?: never;
     };
     "/$/watches": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List your watches
          * @description The caller's watches on entities, with their unread counts, limited to the graphs the caller can read now on each watch's branch. Watches belong to a user, an OIDC or proxy account, or a minted token's owner. A watches file that this server cannot read answers `503` with `watches-unavailable` and is left as it is.
@@ -5477,12 +4153,7 @@ export interface paths {
         trace?: never;
     };
     "/$/watches/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         post?: never;
@@ -5497,12 +4168,7 @@ export interface paths {
         trace?: never;
     };
     "/$/watches/{id}/matches": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List the commits a watch matched
          * @description The commits that changed the watched entity or its subtree, newest first. A watch keeps its 200 newest matches. The caller must still read the watched graph, or the answer is `403` with `watch-access-lost`.
@@ -5517,12 +4183,7 @@ export interface paths {
         trace?: never;
     };
     "/$/watches/{id}/seen": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -5537,12 +4198,7 @@ export interface paths {
         trace?: never;
     };
     "/$/whoami": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * The caller and its permissions
          * @description Answers `401` only for invalid credentials.
@@ -5557,12 +4213,7 @@ export interface paths {
         trace?: never;
     };
     "/.well-known/oauth-protected-resource": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Protected-resource metadata of the MCP endpoint
          * @description RFC 9728 metadata that tells MCP clients which authorization server issues tokens for `/$/mcp` and which scopes it takes. Both paths answer the same document. `404` unless the server runs with `--mcp`, an auth configuration and an `[oidc]` provider.
@@ -5577,12 +4228,7 @@ export interface paths {
         trace?: never;
     };
     "/.well-known/oauth-protected-resource/$/mcp": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Protected-resource metadata of the MCP endpoint (path-suffixed)
          * @description RFC 9728 metadata that tells MCP clients which authorization server issues tokens for `/$/mcp` and which scopes it takes. Both paths answer the same document. `404` unless the server runs with `--mcp`, an auth configuration and an `[oidc]` provider.
@@ -5597,12 +4243,7 @@ export interface paths {
         trace?: never;
     };
     "/ols4/api": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Discover OLS resources */
         get: operations["getOlsIndex"];
         put?: never;
@@ -5614,12 +4255,7 @@ export interface paths {
         trace?: never;
     };
     "/ols4/api/ontologies": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List OLS ontologies */
         get: operations["listOlsOntologies"];
         put?: never;
@@ -5631,12 +4267,7 @@ export interface paths {
         trace?: never;
     };
     "/ols4/api/ontologies/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get an OLS ontology */
         get: operations["getOlsOntology"];
         put?: never;
@@ -5648,12 +4279,7 @@ export interface paths {
         trace?: never;
     };
     "/ols4/api/ontologies/{id}/terms": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** List OLS terms */
         get: operations["listOlsTerms"];
         put?: never;
@@ -5665,12 +4291,7 @@ export interface paths {
         trace?: never;
     };
     "/ols4/api/ontologies/{id}/terms/{iri}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Get an OLS term */
         get: operations["getOlsTerm"];
         put?: never;
@@ -5682,12 +4303,7 @@ export interface paths {
         trace?: never;
     };
     "/ols4/api/ontologies/{id}/terms/{iri}/{relation}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Browse the asserted OLS hierarchy */
         get: operations["getOlsTermRelations"];
         put?: never;
@@ -5699,12 +4315,7 @@ export interface paths {
         trace?: never;
     };
     "/ols4/api/search": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Search OLS terms */
         get: operations["searchOlsTerms"];
         put?: never;
@@ -5716,12 +4327,7 @@ export interface paths {
         trace?: never;
     };
     "/ols4/api/select": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Select OLS terms */
         get: operations["selectOlsTerms"];
         put?: never;
@@ -5733,12 +4339,7 @@ export interface paths {
         trace?: never;
     };
     "/ols4/api/suggest": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Autocomplete OLS labels and synonyms */
         get: operations["suggestOlsTerms"];
         put?: never;
@@ -5750,12 +4351,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Run a SPARQL query (GET)
          * @description A query with `query=`, an update with `update=` is refused (`405`), and any other GET reads the whole dataset or a graph with the Graph Store Protocol (`graph`, `default`). The Graph Store response can carry `Sparkles-License-Warning` or refuse under the licence policy.
@@ -5783,12 +4379,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/ask": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -5803,12 +4394,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/changes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Change feed
          * @description The commits after `after`, oldest first, with their changes. `wait` long-polls, and `Accept: text/event-stream` streams the commits as server-sent events.
@@ -5823,12 +4409,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/check": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -5843,12 +4424,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/claims": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -5863,12 +4439,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/claims/dependents": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -5883,12 +4454,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/claims/identities": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -5903,12 +4469,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/claims/resolve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -5923,12 +4484,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/claims/review": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -5943,12 +4499,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/claims/withdraw": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -5963,12 +4514,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/data": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read a graph
          * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
@@ -5993,12 +4539,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/diff": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Diff two states
          * @description The net change between two readable states, as JSON, diff lines or RDF Patch.
@@ -6013,12 +4554,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/explain": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Explain a query
          * @description The algebra and the plan, without running the query.
@@ -6037,12 +4573,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/facts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6057,12 +4588,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/geo": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Geometries in a box
          * @description The indexed geometries that meet a CRS84 box, as GeoJSON.
@@ -6077,12 +4603,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/get": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read a graph
          * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
@@ -6101,12 +4622,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/graphql": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Run a GraphQL query
          * @description Runs a GraphQL document against the dataset's installed schema, as the GraphQL over HTTP draft defines it. `GET` takes `query`, `operationName` and `variables` (JSON) in the query string and runs queries only. The parameters `at`, `timeout`, `reasoning`, `nocache`, `explain` and the budget overrides of `/{ds}/sparql` apply. The response is `application/graphql-response+json` when the client accepts it, else `application/json`; a document that does not validate answers `422` under the first and `200` under the second.
@@ -6125,12 +4641,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/graphql/schema": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Get the API schema
          * @description The schema clients see, as SDL, without the mapping directives.
@@ -6145,12 +4656,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/history": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * History query
          * @description The recorded changes of a range of commits, read from the change log, which outlives compactions. Each change is an addition or a removal of a quad with its commit's number, time, kind, author and message. `subject`, `predicate` and `object` take N-Triples terms or bare IRIs and may repeat.
@@ -6165,12 +4671,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/live": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Live query
          * @description A SELECT, ASK or CONSTRUCT query that a view could be, as server-sent events: `snapshot` pages of the result, then a `diff` after each commit that changes it, `reset` when the server evaluated the query again, and `error` when the stream ends. Each event's id is a commit.
@@ -6185,12 +4686,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/mappings/{name}/run": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6205,12 +4701,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/memory/brief": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6225,12 +4716,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/patch": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6249,12 +4735,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/prefixes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read prefixes
          * @description Fuseki's prefixes service on the stored prefixes, the runtime layer of the `prefixes` settings kind: `prefix=p` returns one binding (`404` if unbound), `uri=u` the prefixes of an IRI, and neither all of them. Declared and well-known prefixes are at `/$/prefixes/{ds}`.
@@ -6281,12 +4762,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/queries/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Run a stored query
          * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
@@ -6305,12 +4781,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/query": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Run a SPARQL query (GET)
          * @description The SPARQL 1.1 Query protocol with `query=`. Without `query`, a request that accepts RDF gets the dataset's SPARQL 1.1 Service Description. HEAD works the same way.
@@ -6329,12 +4800,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/recall": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6349,12 +4815,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/shacl": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6369,12 +4830,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/shex": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6389,12 +4845,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/sources": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * List registered sources
          * @description The MCP tool `list_sources` as the caller: the sources in the graphs the caller can read, with their current rendition, chunk and fact counts, and whether the rendition still needs extraction. Needs `read` and counts as a query.
@@ -6413,12 +4864,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/sparql": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Run a SPARQL query (GET)
          * @description The SPARQL 1.1 Query protocol with `query=`. Without `query`, a request that accepts RDF gets the dataset's SPARQL 1.1 Service Description. HEAD works the same way.
@@ -6437,12 +4883,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/sparql/diagnose": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6457,12 +4898,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/sparql/diff": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6477,12 +4913,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/sparql/explain": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6497,12 +4928,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/text": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** Full-text search */
         get: operations["textSearch"];
         put?: never;
@@ -6515,12 +4941,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/update": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6535,12 +4956,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/upload": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         get?: never;
         put?: never;
         /**
@@ -6555,12 +4971,7 @@ export interface paths {
         trace?: never;
     };
     "/{ds}/{graph}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /**
          * Read a graph
          * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
@@ -17643,12 +16054,7 @@ export interface operations {
         };
     };
     authorizeCli: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** @description The CLI's listener and PKCE challenge. */
         requestBody: {
             content: {
@@ -17681,12 +16087,7 @@ export interface operations {
         };
     };
     authConfig: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The configuration. */
@@ -17702,12 +16103,7 @@ export interface operations {
         };
     };
     deviceAuthorization: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The codes. */
@@ -17818,12 +16214,7 @@ export interface operations {
         };
     };
     login: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["LoginRequest"];
@@ -17848,12 +16239,7 @@ export interface operations {
         };
     };
     logout: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description Signed out. */
@@ -17871,12 +16257,7 @@ export interface operations {
         };
     };
     oidcBackchannelLogout: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** @description The logout token. */
         requestBody: {
             content: {
@@ -17952,12 +16333,7 @@ export interface operations {
         };
     };
     tokenGrant: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** @description The grant. */
         requestBody: {
             content: {
@@ -18015,12 +16391,7 @@ export interface operations {
         };
     };
     createToken: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: {
             content: {
                 "application/json": components["schemas"]["TokenRequest"];
@@ -18095,12 +16466,7 @@ export interface operations {
         };
     };
     listPolicies: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The policies. */
@@ -18118,12 +16484,7 @@ export interface operations {
         };
     };
     createPolicy: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["PolicyConfig"];
@@ -18147,12 +16508,7 @@ export interface operations {
         };
     };
     previewSchedule: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["SchedulePreviewRequest"];
@@ -18371,12 +16727,7 @@ export interface operations {
         };
     };
     listBackupFiles: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The file names, sorted. */
@@ -18394,12 +16745,7 @@ export interface operations {
         };
     };
     listBackupFilesPost: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The file names, sorted. */
@@ -19451,12 +17797,7 @@ export interface operations {
         };
     };
     listDatasets: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The datasets. */
@@ -20522,12 +18863,7 @@ export interface operations {
         };
     };
     convertGeometries: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["GeoConvertRequest"];
@@ -21437,12 +19773,7 @@ export interface operations {
         };
     };
     healthPrimary: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description At least one primary dataset is open. */
@@ -21467,12 +19798,7 @@ export interface operations {
         };
     };
     healthRead: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description At least one readable dataset is ready. */
@@ -21497,12 +19823,7 @@ export interface operations {
         };
     };
     healthReplica: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description At least one replica dataset is ready. */
@@ -23124,12 +21445,7 @@ export interface operations {
         };
     };
     lint: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** @description A `LintRequest`: the text, its language, the rule levels and whether to apply the safe fixes. */
         requestBody: {
             content: {
@@ -23964,12 +22280,7 @@ export interface operations {
         };
     };
     listModelProviders: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The providers and role lists. */
@@ -24047,12 +22358,7 @@ export interface operations {
         };
     };
     getNotifications: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The status. */
@@ -26664,12 +24970,7 @@ export interface operations {
         };
     };
     ping: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The server's time. */
@@ -26685,12 +24986,7 @@ export interface operations {
         };
     };
     pingPost: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The server's time. */
@@ -27179,12 +25475,7 @@ export interface operations {
         };
     };
     ready: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description Ready. */
@@ -28056,12 +26347,7 @@ export interface operations {
         };
     };
     listRepositories: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The repositories. */
@@ -28394,12 +26680,7 @@ export interface operations {
         };
     };
     createResource: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["ResourceCreate"];
@@ -29442,12 +27723,7 @@ export interface operations {
         };
     };
     getServer: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The server. */
@@ -29465,12 +27741,7 @@ export interface operations {
         };
     };
     getServerPost: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The server. */
@@ -29488,12 +27759,7 @@ export interface operations {
         };
     };
     serverMemory: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The memory state. */
@@ -29511,12 +27777,7 @@ export interface operations {
         };
     };
     listSecrets: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The secrets. */
@@ -29728,12 +27989,7 @@ export interface operations {
         };
     };
     getSettingsStatus: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The status. */
@@ -29947,12 +28203,7 @@ export interface operations {
         };
     };
     getSkosShapes: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The shapes. */
@@ -30164,12 +28415,7 @@ export interface operations {
         };
     };
     listCatalogSources: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description Catalog sources. */
@@ -30188,12 +28434,7 @@ export interface operations {
         };
     };
     harvestCatalogSources: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["SourceHarvestRequest"];
@@ -30217,12 +28458,7 @@ export interface operations {
         };
     };
     planCatalogLoad: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["SourceRecipe"];
@@ -30360,12 +28596,7 @@ export interface operations {
         };
     };
     fusekiStats: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The counters. */
@@ -30383,12 +28614,7 @@ export interface operations {
         };
     };
     fusekiStatsPost: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The counters. */
@@ -30466,12 +28692,7 @@ export interface operations {
         };
     };
     listTasks: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The tasks. */
@@ -30670,12 +28891,7 @@ export interface operations {
         };
     };
     validateDataPost: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** @description The input. */
         requestBody: {
             content: {
@@ -30733,12 +28949,7 @@ export interface operations {
         };
     };
     validateIriPost: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** @description The input. */
         requestBody: {
             content: {
@@ -30794,12 +29005,7 @@ export interface operations {
         };
     };
     validateLangtagPost: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** @description The input. */
         requestBody: {
             content: {
@@ -30857,12 +29063,7 @@ export interface operations {
         };
     };
     validateQueryPost: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** @description The input. */
         requestBody: {
             content: {
@@ -30922,12 +29123,7 @@ export interface operations {
         };
     };
     validateUpdatePost: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         /** @description The input. */
         requestBody: {
             content: {
@@ -31705,12 +29901,7 @@ export interface operations {
         };
     };
     createWatch: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody: {
             content: {
                 "application/json": components["schemas"]["WatchCreate"];
@@ -31840,12 +30031,7 @@ export interface operations {
         };
     };
     whoami: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The caller. */
@@ -31861,12 +30047,7 @@ export interface operations {
         };
     };
     oauthProtectedResource: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The metadata. */
@@ -31894,12 +30075,7 @@ export interface operations {
         };
     };
     oauthProtectedResourceMcp: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description The metadata. */
@@ -31927,12 +30103,7 @@ export interface operations {
         };
     };
     getOlsIndex: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
+        parameters: EmptyParameters;
         requestBody?: never;
         responses: {
             /** @description Links to the OLS4-compatible endpoints. */

@@ -11,6 +11,9 @@
 //! so that the split between the terminology and the streamed assertions is the one the
 //! commands use.
 
+#[path = "../../sparkles-owl/tests/support/oracle_store.rs"]
+mod oracle_store;
+
 use sparkles::Dataset;
 use sparkles::handles::ontology::OntologyRequest;
 use sparkles::handles::ontology::classify::ClassifyRequest;
@@ -359,7 +362,7 @@ fn check_terminology_shard(shard: usize) {
                 .collect();
             classes.insert(THING.to_string());
             classes.insert(NOTHING.to_string());
-            let reference = std::fs::read_to_string(case.with_extension("hermit.ofn")).unwrap();
+            let reference = oracle_store::require_oracle_string(&case, "hermit").unwrap();
             let want = hermit(&reference, &classes);
             let inconsistent = want.contains(&(THING.to_string(), NOTHING.to_string()));
             let stem = case

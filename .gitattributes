@@ -10,3 +10,7 @@
 
 # The vendored CSVW test suite keeps its line endings, which some tests check.
 /testsuite/csvw/** -text
+
+# Content-addressed OWL reference oracle manifests and blobs have pinned SHA-256 digests.
+/crates/sparkles-owl/tests/fixtures/*/oracles.sha256 -text
+/crates/sparkles-owl/tests/fixtures/*/oracles/*.ofn -text

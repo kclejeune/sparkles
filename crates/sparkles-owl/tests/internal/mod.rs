@@ -1,3 +1,6 @@
+#[path = "../support/oracle_store.rs"]
+pub(super) mod oracle_store;
+
 mod anonymous_individuals;
 mod coverage;
 mod disjoint_duplicates;

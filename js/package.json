@@ -5,7 +5,7 @@
   "scripts": {
     "build": "pnpm --filter @sparkles-rdf/common build && pnpm --filter @sparkles-rdf/client build && pnpm --filter @sparkles-rdf/engine build",
     "test": "node --test common/test/*.test.mjs client/test/*.test.mjs engine/test/*.test.mjs",
-    "client:gen": "openapi-typescript ../docs/openapi.json -o client/src/openapi.d.ts",
+    "client:gen": "node scripts/generate-openapi.mjs",
     "client:check": "node scripts/check-openapi.mjs",
     "format": "oxfmt",
     "format:check": "oxfmt --check",

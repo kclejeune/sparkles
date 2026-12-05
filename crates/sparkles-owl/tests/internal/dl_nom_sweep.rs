@@ -32,7 +32,7 @@ struct Run {
 }
 
 fn run(case: &Path, limits: &Limits) -> Run {
-    let want = std::fs::read_to_string(case.with_extension("hermit.ofn")).unwrap();
+    let want = super::oracle_store::require_oracle_string(case, "hermit").unwrap();
     let doc = ofn_read::parse(&std::fs::read_to_string(case).unwrap()).unwrap();
     let mut classes: BTreeSet<String> = doc
         .axioms
@@ -246,7 +246,9 @@ fn sweep() {
     let mut lines =
         vec!["case\tdeclined\tover\twhole\tcomplete\textra\tmissing\tconsistency".to_string()];
     for d in dirs {
-        let mut cases: Vec<PathBuf> = std::fs::read_dir(root().join(d))
+        let corpus_dir = root().join(d);
+        let packed = super::oracle_store::is_packed_corpus(&corpus_dir);
+        let mut cases: Vec<PathBuf> = std::fs::read_dir(&corpus_dir)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
@@ -254,7 +256,7 @@ fn sweep() {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.ends_with(".ofn") && n.matches('.').count() == 1)
             })
-            .filter(|p| p.with_extension("hermit.ofn").exists())
+            .filter(|p| packed || super::oracle_store::has_oracle(p, "hermit").unwrap())
             .collect();
         cases.sort();
         for case in cases {

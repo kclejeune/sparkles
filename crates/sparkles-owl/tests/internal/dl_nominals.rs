@@ -4335,7 +4335,8 @@ fn q3b_c4_finishes_with_the_hermit_taxonomy() {
 fn a_rooted_run_that_merges_equal_individuals_finishes_shoi_022() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl603");
     let doc = ofn_read::parse(&std::fs::read_to_string(dir.join("shoi-022.ofn")).unwrap()).unwrap();
-    let hermit_text = std::fs::read_to_string(dir.join("shoi-022.hermit.ofn")).unwrap();
+    let hermit_text =
+        super::oracle_store::require_oracle_file(&dir.join("shoi-022.hermit.ofn")).unwrap();
     let mut classes: std::collections::BTreeSet<String> = doc
         .axioms
         .iter()
@@ -5635,7 +5636,8 @@ fn post_merge_reduction_decline_with_a_generated_hub_never_leaks_it() {
 fn a_rooted_run_that_splits_disjunctive_equalities_finishes_shoi_042() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl603");
     let doc = ofn_read::parse(&std::fs::read_to_string(dir.join("shoi-042.ofn")).unwrap()).unwrap();
-    let hermit_text = std::fs::read_to_string(dir.join("shoi-042.hermit.ofn")).unwrap();
+    let hermit_text =
+        super::oracle_store::require_oracle_file(&dir.join("shoi-042.hermit.ofn")).unwrap();
     let mut classes: std::collections::BTreeSet<String> = doc
         .axioms
         .iter()
@@ -5799,7 +5801,9 @@ fn all_50_shoi_fixtures_complete_within_bound_and_match_hermit_with_rooted_eq_sp
         let doc =
             ofn_read::parse(&std::fs::read_to_string(dir.join(format!("{name}.ofn"))).unwrap())
                 .unwrap();
-        let hermit_text = std::fs::read_to_string(dir.join(format!("{name}.hermit.ofn"))).unwrap();
+        let hermit_text =
+            super::oracle_store::require_oracle_file(&dir.join(format!("{name}.hermit.ofn")))
+                .unwrap();
         let mut classes: std::collections::BTreeSet<String> = doc
             .axioms
             .iter()
