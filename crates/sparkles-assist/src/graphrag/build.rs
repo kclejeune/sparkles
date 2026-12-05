@@ -835,6 +835,17 @@ impl SubjectFactCache {
         self.used_bytes
     }
 
+    /// Trim idle pool granules on an owned grant that is NOT shared with fact queries
+    /// (`BuildView::Source`), returning unused capacity to the pool before separate
+    /// source-query grants allocate.
+    fn trim_owned_grant(&self) {
+        if self.owns_grant
+            && let Some(grant) = &self.grant
+        {
+            grant.trim_to_used();
+        }
+    }
+
     fn poll_reclaim_cancel(
         &mut self,
         evicted: bool,
@@ -2081,6 +2092,10 @@ impl Run<'_> {
             subject_cache_base_limit(&self.limits, opts, fact_grant.as_ref(), cache_cap_override);
         // Share the fact grant with snapshot fact queries so cached entries and
         // fact-reading queries reuse the same pool granules instead of double-reserving.
+        // On `BuildView::Source`, fact queries run on their own grant, so the cache owns
+        // a separate grant whose idle granules must be trimmed before source reads and
+        // after retirements to avoid starving the source query's grant.
+        let separate_cache_grant = owns_grant && matches!(view, BuildView::Source { .. });
         let fact_opts = match (view, &fact_grant) {
             (BuildView::Snapshot(_), Some(g)) => QueryOptions {
                 grant: Some(g.clone()),
@@ -2134,6 +2149,9 @@ impl Run<'_> {
             // Direct single-vector uncached path when cross-level caching is inactive
             // (zero cap, single-level / no-reuse hierarchy, or disabled after pressure).
             if !cache.is_active() {
+                if separate_cache_grant {
+                    cache.trim_owned_grant();
+                }
                 let read = if graphs.is_empty() || nodes[i].members.is_empty() {
                     Vec::new()
                 } else {
@@ -2202,6 +2220,9 @@ impl Run<'_> {
             let read = if miss_chunks.is_empty() {
                 Vec::new()
             } else {
+                if separate_cache_grant {
+                    cache.trim_owned_grant();
+                }
                 match self.facts_of_chunks_raw(
                     view,
                     &fact_opts,
@@ -2294,6 +2315,9 @@ impl Run<'_> {
                     &check_cancel,
                 )?;
                 if !evicted_chunks.is_empty() {
+                    if separate_cache_grant {
+                        cache.trim_owned_grant();
+                    }
                     let evicted_count: usize = evicted_chunks.iter().map(MemberChunk::len).sum();
                     miss_count += evicted_count;
                     all_misses = miss_count == nodes[i].members.len();
@@ -2436,6 +2460,9 @@ impl Run<'_> {
                                 )?;
                             }
                         }
+                    }
+                    if separate_cache_grant {
+                        cache.trim_owned_grant();
                     }
                     #[cfg(test)]
                     if let Some(e) = ev.as_ref() {
@@ -2594,6 +2621,9 @@ impl Run<'_> {
                         let fs = fetched.remove(m).unwrap_or_default();
                         cache.admit_id(id, fs, next, effective_limit, &check_cancel)?;
                     }
+                }
+                if separate_cache_grant {
+                    cache.trim_owned_grant();
                 }
                 #[cfg(test)]
                 if let Some(e) = ev.as_ref() {

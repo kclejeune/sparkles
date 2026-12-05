@@ -3599,12 +3599,13 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
     // 6. Real fact-query `ServerMemory` retry while the cache holds a live charge:
     //    an 8 MiB (2-granule) pool with a 4-component 2-level forest where Leaves D, C, B
     //    each hold ~750 KiB of facts (staying strictly inside granule 1 without any
-    //    post-query trim; ~2.25 MiB cached) and Leaf A holds ~1.5 MiB. After Leaf B
-    //    finishes, a build hook hogs granule 2 so 0 free granules remain. Leaf A's ~1.5 MiB
-    //    fact query pushes the shared grant past 4 MiB -> `BudgetExceeded(ServerMemory)` ->
-    //    `populate_community_facts` clears and disables the cache (`pool_refusals >= 1`,
-    //    `evictions >= 6`), retries Leaf A cleanly inside granule 1, finishes all roots
-    //    uncached, matches uncached output exactly, and leaks 0 pool bytes.
+    //    post-query trim; ~2.25 MiB cached) and Leaf A holds 2,250 KiB (~2.2 MiB). After
+    //    Leaf B finishes, a build hook hogs granule 2 so 0 free granules remain. Leaf A's
+    //    2,250 KiB (~2.2 MiB) fact query pushes the shared grant past 4 MiB ->
+    //    `BudgetExceeded(ServerMemory)` -> `populate_community_facts` clears and disables
+    //    the cache (`pool_refusals >= 1`, `evictions >= 6`), retries Leaf A cleanly inside
+    //    granule 1, finishes all roots uncached, matches uncached output exactly, and
+    //    leaks 0 pool bytes.
     {
         use sparkles::sparql::pool::GRANULE;
         use std::sync::Mutex;
@@ -3622,10 +3623,11 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
         let retry_pool = retry_st.catalog.pool().expect("8 MiB query pool").clone();
         let retry_ds = retry_st.attach("retry", DbType::Mem, None).unwrap();
 
-        // Components b, c, d: 2 subjects x 3 facts x 125 KiB (~750 KiB each, ~2.25 MiB total).
-        // Component a: 2 subjects x 9 facts x 125 KiB (~2.25 MiB), so querying Leaf A while
-        // Leaves D+C+B hold ~2.25 MiB pushes the shared 4 MiB granule past capacity, whereas
-        // retrying Leaf A alone after `clear_and_disable` fits cleanly inside granule 1.
+        // Components b, c, d: 2 subjects x 3 facts x 125 KiB (~750 KiB each, ~2.2 MiB total).
+        // Component a: 2 subjects x 9 facts x 125 KiB (2,250 KiB, ~2.2 MiB), so querying
+        // Leaf A while Leaves D+C+B hold ~2.2 MiB pushes the shared 4 MiB granule past
+        // capacity, whereas retrying Leaf A alone after `clear_and_disable` fits cleanly
+        // inside granule 1.
         let big = "x".repeat(125 * 1024);
         let mut trig = format!("<{ORG}> {{\n");
         for (comp, per_subj) in [("a", 9usize), ("b", 3), ("c", 3), ("d", 3)] {
@@ -3752,9 +3754,10 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
             .unwrap();
         assert_eq!(retry_pool.granted(), 0);
 
-        // After Leaves D, C, B cache ~2.25 MiB inside granule 1 (without trimming), hog
-        // granule 2 so Leaf A's ~1.5 MiB fact query fails with `BudgetExceeded(ServerMemory)`
-        // and triggers `cache.clear_and_disable()` + uncached retry.
+        // After Leaves D, C, B cache ~2.2 MiB inside granule 1 (without trimming), hog
+        // granule 2 so Leaf A's 2,250 KiB (~2.2 MiB) fact query fails with
+        // `BudgetExceeded(ServerMemory)` and triggers `cache.clear_and_disable()` +
+        // uncached retry.
         let step_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let held_hog = Arc::new(Mutex::new(None));
         let step_cb = step_counter.clone();
@@ -5202,23 +5205,31 @@ fn prepare_preserves_400_member_chunk_boundaries_under_row_budget() {
     let ds = st.attach("org", DbType::Mem, None).unwrap();
 
     // 800 members (`m000..m799`, two exact 400-member chunks):
-    //   - original chunk 0 (`m000..m399`): 200 cached leaf members (`m000..m199`, 0 facts)
-    //     + 200 folded misses (`m200..m399`, 3 facts each = 600 facts)
-    //   - original chunk 1 (`m400..m799`): 200 cached leaf members (`m400..m599`, 0 facts)
-    //     + 200 folded misses (`m600..m799`, 3 facts each = 600 facts)
-    // Warm the snapshot's index block cache once so `keyprobe` uses the same index-lookup
-    // plan for both single-chunk and compacted queries (`400 + 5 * matched_facts`: 3,400
-    // for a single chunk vs 6,400 for the compacted 400-miss query).
+    //   - original chunk 0 (`m000..m399`): 200 cached leaf members (`m000..m199`, 1 fact
+    //     each = 200 facts) + 200 folded misses (`m200..m399`, 4 facts each = 800 facts)
+    //     -> 1,000 facts matched per original chunk.
+    //   - original chunk 1 (`m400..m799`): 200 cached leaf members (`m400..m599`, 1 fact
+    //     each = 200 facts) + 200 folded misses (`m600..m799`, 4 facts each = 800 facts)
+    //     -> 1,000 facts matched per original chunk.
+    // Every member resolves in `ORG` (no UNDEF `VALUES ?s` terms) and `no_cache: true`
+    // disables query-result caching so single-chunk (`400 + 5 * 1,000 = 5,400`) and
+    // compacted 400-miss (`400 + 5 * 1,600 = 8,400`) queries deterministically execute
+    // the same index-lookup plan.
     let mut trig = format!("<{ORG}> {{\n");
+    for i in (0..200).chain(400..600) {
+        trig.push_str(&format!(
+            "<http://ex/m{i:03}> <http://ex/leaf> \"l-{i:03}\" .\n"
+        ));
+    }
     for i in 200..400 {
-        for j in 0..3 {
+        for j in 0..4 {
             trig.push_str(&format!(
                 "<http://ex/m{i:03}> <http://ex/note> \"c0-{i:03}-{j}\" .\n"
             ));
         }
     }
     for i in 600..800 {
-        for j in 0..3 {
+        for j in 0..4 {
             trig.push_str(&format!(
                 "<http://ex/m{i:03}> <http://ex/note> \"c1-{i:03}-{j}\" .\n"
             ));
@@ -5294,6 +5305,7 @@ fn prepare_preserves_400_member_chunk_boundaries_under_row_budget() {
         let work = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let probe_opts = QueryOptions {
             work: Some(work.clone()),
+            no_cache: true,
             ..Default::default()
         };
         run_ctx
@@ -5301,8 +5313,9 @@ fn prepare_preserves_400_member_chunk_boundaries_under_row_budget() {
             .unwrap();
         work.load(std::sync::atomic::Ordering::Relaxed)
     };
-    // Warm snapshot block cache so single-chunk and compacted queries use the same plan.
-    let _ = measure_work(&all_members[..CHUNK]);
+    // Warm all snapshot index blocks once so every probe and run executes fresh on warm
+    // blocks without query-result caching (`no_cache: true`).
+    let _ = measure_work(&all_members);
     let chunk0_work = measure_work(&all_members[..CHUNK]);
     let chunk1_work = measure_work(&all_members[CHUNK..]);
     let single_chunk_max = chunk0_work.max(chunk1_work);
@@ -5314,6 +5327,7 @@ fn prepare_preserves_400_member_chunk_boundaries_under_row_budget() {
     let row_budget = single_chunk_max + (compacted_work - single_chunk_max) / 2;
     let opts = QueryOptions {
         max_rows_produced: Some(row_budget),
+        no_cache: true,
         ..Default::default()
     };
 
@@ -5711,4 +5725,277 @@ fn subject_fact_cache_cancels_during_schedule_sort_scan_and_eviction() {
         0,
         "dropping cache after sub-stride cancellation must repay 100% of pool grants"
     );
+}
+
+/// R4-1 `BuildView::Source` separate-grant trim regression: under a review policy in a
+/// 10 MiB pool, `BuildView::Source` fact queries run on their own bound-source grant while
+/// `SubjectFactCache` owns a separate grant. After `Leaf A` caches ~1 MiB of live data
+/// (initially reserving a 4 MiB granule), trimming the separate cache grant returns ~3 MiB
+/// of idle headroom (`pool.granted()` drops from ~8 MiB to ~5 MiB) so `Leaf B`'s source
+/// read can grow the bound-source grant from 4 MiB to 8 MiB (`8 + 1 <= 10 MiB`) without
+/// hitting `ServerMemory` or disabling cross-level reuse for `Parent A`.
+#[test]
+fn prepare_source_view_trims_separate_cache_grant_to_avoid_false_retry() {
+    use sparkles::evidence::{self, ConflictMode, Policy, Settings};
+    use sparkles::sparql::pool::GRANULE;
+    use sparkles::task::Control;
+
+    const SOURCES: &str = "urn:ev:sources";
+    const CLAIMS: &str = "urn:ev:claims";
+    const DECISIONS: &str = "urn:ev:decisions";
+    const SUPPORTS: &str = "urn:ev:supports";
+    const ACCEPTED: &str = "urn:ev:accepted";
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = Arc::new(
+        crate::state::AppState::with_memory(
+            dir.path(),
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+            Some(10 << 20),
+        )
+        .unwrap(),
+    );
+    let pool = st.catalog.pool().expect("10 MiB query pool").clone();
+    let ds = st.attach("src-trim", DbType::Mem, None).unwrap();
+    let prep = sparkles::access::Preparation::new(Control::none(), 64 << 20).unwrap();
+    ds.dataset
+        .store()
+        .activate_memory_configuration_history(&prep)
+        .unwrap();
+    drop(prep);
+
+    let ev_settings = Settings {
+        enabled: true,
+        source_records: vec![SOURCES.into()],
+        proposals: vec![CLAIMS.into()],
+        decisions: vec![DECISIONS.into()],
+        supports: vec![SUPPORTS.into()],
+        projections: vec![ACCEPTED.into()],
+        policies: [(
+            "main".into(),
+            Policy {
+                version: 1,
+                admitted_kinds: vec![sparkles::evidence::ClaimKind::Reported],
+                required_scope: vec![],
+                conflicts: ConflictMode::AdmitLabelled,
+                boundary: vec![SOURCES.into(), CLAIMS.into()],
+                decisions: DECISIONS.into(),
+                supports: SUPPORTS.into(),
+                output: ACCEPTED.into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    evidence::configure(&ds.dataset, &ev_settings, &Control::none()).unwrap();
+
+    // In a 10 MiB pool:
+    // - Component a (Leaf A + Parent A): 2 subjects x 4 facts x 125 KiB (~1.0 MiB).
+    //   Fits in 1 granule on the bound-source grant (4 MiB) and ~1.0 MiB on the separate
+    //   cache grant (which trims from 4 MiB -> ~1.0 MiB, leaving ~5.0 MiB free).
+    // - One-shot Leaf B: 2 subjects x 18 facts x 125 KiB (~4.4 MiB). Querying Leaf B on
+    //   `BuildView::Source` grows the bound-source grant from 4 MiB -> 8 MiB (+4 MiB),
+    //   which succeeds (8 + 1 <= 10 MiB) ONLY because the separate cache grant trimmed its
+    //   idle 3 MiB headroom, preserving Leaf A's cached entries for Parent A.
+    let big = "x".repeat(125 * 1024);
+    let mut trig = format!("<{ORG}> {{\n");
+    for (comp, per_subj) in [("a", 4usize), ("b", 18)] {
+        for s in 0..2 {
+            for j in 0..per_subj {
+                trig.push_str(&format!(
+                    "<http://ex/{comp}{s}> <http://ex/blob{j}> \"{comp}{s}-{j}-{big}\" .\n"
+                ));
+            }
+        }
+    }
+    trig.push_str("}\n");
+    ds.store
+        .load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+
+    let mk_node =
+        |iri: &str, depth: u32, parent: Option<usize>, children: Vec<usize>, members: Vec<&str>| {
+            Node {
+                iri: iri.into(),
+                depth,
+                parent,
+                children,
+                members: members.into_iter().map(String::from).collect(),
+                inherited: None,
+                fact_count: 0,
+                facts: Vec::new(),
+                digests: Vec::new(),
+            }
+        };
+    // Reversed traversal order: 2 (Leaf A) -> 1 (one-shot Leaf B) -> 0 (Parent A).
+    let template = vec![
+        mk_node(
+            "urn:c:root-a",
+            0,
+            None,
+            vec![2],
+            vec!["<http://ex/a0>", "<http://ex/a1>"],
+        ),
+        mk_node(
+            "urn:c:leaf-b",
+            0,
+            None,
+            vec![],
+            vec!["<http://ex/b0>", "<http://ex/b1>"],
+        ),
+        mk_node(
+            "urn:c:leaf-a",
+            1,
+            Some(0),
+            vec![],
+            vec!["<http://ex/a0>", "<http://ex/a1>"],
+        ),
+    ];
+
+    let s = settings(json!({
+        "projection": { "graphs": [ORG] },
+        "reviewPolicy": "main",
+        "maxFactsPerCommunity": 20
+    }));
+    let opts = ds.dataset.query_options();
+    let graphs = vec![format!("<{ORG}>"), format!("<{ACCEPTED}>")];
+    let run_ctx = Run {
+        st: &st,
+        ds: ds.clone(),
+        settings: s,
+        mode: Mode::Build,
+        confirmed: true,
+        task: None,
+        task_id: "src-trim".into(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        limits: Limits::default(),
+    };
+
+    let mut uncached_nodes = template.clone();
+    {
+        let mut ev_ref = Evidence::admit(
+            &ds,
+            Some("main"),
+            None,
+            Default::default(),
+            Limits::default(),
+            &opts,
+        )
+        .unwrap();
+        let view_ref = BuildView::Source {
+            source: ev_ref.as_ref().unwrap().read_source(),
+            commit: ev_ref.as_ref().unwrap().commit(),
+        };
+        run_ctx
+            .populate_community_facts_uncached_reference(
+                &view_ref,
+                &opts,
+                &graphs,
+                Some(ACCEPTED),
+                &mut ev_ref,
+                &mut uncached_nodes,
+                None,
+            )
+            .unwrap();
+    }
+    assert_eq!(pool.granted(), 0);
+
+    let step_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let granted_after_leaf_a = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let granted_after_leaf_b = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let step_cb = step_counter.clone();
+    let leaf_a_cb = granted_after_leaf_a.clone();
+    let leaf_b_cb = granted_after_leaf_b.clone();
+    let pool_cb = pool.clone();
+    let _hook = set_build_hook(move |point, name| {
+        if point == BuildHookPoint::PrepareAfterCommunity && name == "src-trim" {
+            let done = step_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let cur = pool_cb.granted();
+            if done == 1 {
+                leaf_a_cb.store(cur, std::sync::atomic::Ordering::SeqCst);
+            } else if done == 2 {
+                leaf_b_cb.store(cur, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+
+    let mut reused_nodes = template;
+    let mut stats = SubjectFactStats::default();
+    let granted_after_admit;
+    {
+        // Bind `Evidence` to its own `ev_grant` and trim the admission-time
+        // `reserve_available()` spike back down to retained usage, while passing
+        // `opts` (with `grant: None, pool: Some(pool)`) to `populate_community_facts`
+        // so `SubjectFactCache` creates a separate owned grant on the same 10 MiB pool.
+        let ev_grant = Arc::new(pool.empty_grant());
+        let ev_opts = QueryOptions {
+            grant: Some(ev_grant.clone()),
+            ..opts.clone()
+        };
+        let mut ev_cached = Evidence::admit(
+            &ds,
+            Some("main"),
+            None,
+            Default::default(),
+            Limits::default(),
+            &ev_opts,
+        )
+        .unwrap();
+        ev_grant.trim_to_used();
+        granted_after_admit = pool.granted();
+        let view_cached = BuildView::Source {
+            source: ev_cached.as_ref().unwrap().read_source(),
+            commit: ev_cached.as_ref().unwrap().commit(),
+        };
+        run_ctx
+            .populate_community_facts(
+                &view_cached,
+                &opts,
+                &graphs,
+                Some(ACCEPTED),
+                &mut ev_cached,
+                &mut reused_nodes,
+                None,
+                Some(&mut stats),
+            )
+            .unwrap();
+    }
+
+    let snap = |nodes: &[Node]| -> Vec<NodeSnapshot> {
+        nodes
+            .iter()
+            .map(|n| NodeSnapshot {
+                depth: n.depth,
+                parent: n.parent,
+                children: n.children.clone(),
+                members: n.members.clone(),
+                fact_count: n.fact_count,
+                facts: n.facts.clone(),
+                digests: n.digests.clone(),
+            })
+            .collect()
+    };
+    assert_eq!(snap(&reused_nodes), snap(&uncached_nodes));
+    let after_a = granted_after_leaf_a.load(std::sync::atomic::Ordering::SeqCst);
+    let after_b = granted_after_leaf_b.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        after_a > GRANULE && after_a < (6 << 20),
+        "separate BuildView::Source cache grant must trim idle 4 MiB granule down to ~1 MiB after Leaf A (admit={granted_after_admit}, after_a={after_a}, after_b={after_b}, stats={stats:?})"
+    );
+    assert!(
+        after_b > 2 * GRANULE,
+        "Leaf B must grow the bound-source grant to 8 MiB alongside the trimmed ~1 MiB cache (admit={granted_after_admit}, after_a={after_a}, after_b={after_b}, stats={stats:?})"
+    );
+    assert_eq!(
+        stats.pool_refusals, 0,
+        "Leaf B's 8 MiB source read must succeed without false retry or disabling reuse: {stats:?}"
+    );
+    assert_eq!(
+        stats.cache_hits, 2,
+        "Parent A must still reuse Leaf A's cached subjects: {stats:?}"
+    );
+    assert_eq!(stats.subject_reads, 4, "{stats:?}");
+    assert_eq!(pool.granted(), 0);
 }
