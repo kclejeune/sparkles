@@ -31,6 +31,11 @@ const CHUNK_LEN: usize = 1024;
 const PAR_CHUNK_LEN: usize = 4096;
 /// Maximum expression nesting depth accepted by the columnar compiler.
 const MAX_DEPTH: usize = 32;
+/// Maximum compiled leaf atoms accepted by the columnar compiler so compilation and
+/// range fusion stay strictly O(1) bounded in time and memory.
+const MAX_ATOMS: usize = 64;
+/// Maximum AST nodes visited while compiling a filter expression.
+const MAX_NODES: usize = 128;
 /// Maximum `IN` / `NOT IN` list length expanded into homogeneous disjunction/conjunction.
 const MAX_IN_LIST: usize = 8;
 
@@ -396,6 +401,8 @@ struct Compiler<'a> {
     table: &'a Table,
     col_reqs: Vec<(usize, ColReq)>,
     pair_reqs: Vec<PairCalendarReq>,
+    atoms: usize,
+    nodes: usize,
 }
 
 impl<'a> Compiler<'a> {
@@ -405,7 +412,22 @@ impl<'a> Compiler<'a> {
             table,
             col_reqs: Vec::new(),
             pair_reqs: Vec::new(),
+            atoms: 0,
+            nodes: 0,
         }
+    }
+
+    fn tick_node(&mut self) -> Result<bool> {
+        self.nodes += 1;
+        if self.nodes.is_multiple_of(16) {
+            self.ctx.check()?;
+        }
+        Ok(self.nodes <= MAX_NODES)
+    }
+
+    fn count_atom(&mut self) -> Option<()> {
+        self.atoms += 1;
+        (self.atoms <= MAX_ATOMS).then_some(())
     }
 
     fn require_col(&mut self, col: usize, req: ColReq) -> Option<()> {
@@ -532,83 +554,120 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn compile_expr(&mut self, e: &Expr, negated: bool, depth: usize) -> Option<Plan> {
-        if depth > MAX_DEPTH {
-            return None;
+    fn compile_expr(&mut self, e: &Expr, negated: bool, depth: usize) -> Result<Option<Plan>> {
+        if depth > MAX_DEPTH || !self.tick_node()? {
+            return Ok(None);
         }
         match e {
             Expr::Not(inner) => self.compile_expr(inner, !negated, depth + 1),
             Expr::And(a, b) => {
                 if negated {
-                    let left = self.compile_expr(a, true, depth + 1)?;
-                    let right = self.compile_expr(b, true, depth + 1)?;
-                    Some(merge_or(left, right))
+                    let Some(left) = self.compile_expr(a, true, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    let Some(right) = self.compile_expr(b, true, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(merge_or(left, right)))
                 } else {
-                    let left = self.compile_expr(a, false, depth + 1)?;
-                    let right = self.compile_expr(b, false, depth + 1)?;
-                    Some(merge_and(left, right))
+                    let Some(left) = self.compile_expr(a, false, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    let Some(right) = self.compile_expr(b, false, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(merge_and(left, right)))
                 }
             }
             Expr::Or(a, b) => {
                 if negated {
-                    let left = self.compile_expr(a, true, depth + 1)?;
-                    let right = self.compile_expr(b, true, depth + 1)?;
-                    Some(merge_and(left, right))
+                    let Some(left) = self.compile_expr(a, true, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    let Some(right) = self.compile_expr(b, true, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(merge_and(left, right)))
                 } else {
-                    let left = self.compile_expr(a, false, depth + 1)?;
-                    let right = self.compile_expr(b, false, depth + 1)?;
-                    Some(merge_or(left, right))
+                    let Some(left) = self.compile_expr(a, false, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    let Some(right) = self.compile_expr(b, false, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(merge_or(left, right)))
                 }
             }
-            Expr::Bound(v) => match self.col_of(*v) {
-                Some(col) => Some(Plan::Atom(Atom::Bound { col, negated })),
-                None => Some(Plan::Atom(Atom::BoolConst(negated))),
-            },
-            Expr::Var(v) => {
-                let col = self.col_of(*v)?;
-                match self.sample_inline_tag(col)? {
-                    Tag::Bool => {
-                        self.require_col(col, ColReq::Bool)?;
-                        Some(Plan::Atom(Atom::BoolEbv { col, negated }))
-                    }
-                    Tag::Int => {
-                        self.require_col(col, ColReq::Int)?;
-                        Some(Plan::Atom(Atom::IntEbv { col, negated }))
-                    }
-                    Tag::Double => {
-                        self.require_col(col, ColReq::CleanDouble)?;
-                        Some(Plan::Atom(Atom::DoubleEbv { col, negated }))
-                    }
-                    _ => None,
+            Expr::Bound(v) => {
+                if self.count_atom().is_none() {
+                    return Ok(None);
                 }
+                Ok(Some(match self.col_of(*v) {
+                    Some(col) => Plan::Atom(Atom::Bound { col, negated }),
+                    None => Plan::Atom(Atom::BoolConst(negated)),
+                }))
+            }
+            Expr::Var(v) => {
+                if self.count_atom().is_none() {
+                    return Ok(None);
+                }
+                let Some(col) = self.col_of(*v) else {
+                    return Ok(None);
+                };
+                let Some(tag) = self.sample_inline_tag(col) else {
+                    return Ok(None);
+                };
+                Ok(match tag {
+                    Tag::Bool => self
+                        .require_col(col, ColReq::Bool)
+                        .map(|()| Plan::Atom(Atom::BoolEbv { col, negated })),
+                    Tag::Int => self
+                        .require_col(col, ColReq::Int)
+                        .map(|()| Plan::Atom(Atom::IntEbv { col, negated })),
+                    Tag::Double => self
+                        .require_col(col, ColReq::CleanDouble)
+                        .map(|()| Plan::Atom(Atom::DoubleEbv { col, negated })),
+                    _ => None,
+                })
             }
             Expr::Const(_) | Expr::Lit(..) => {
-                let b = match self.extract_const(e, depth)? {
+                if self.count_atom().is_none() {
+                    return Ok(None);
+                }
+                let Some(c) = self.extract_const(e, depth) else {
+                    return Ok(None);
+                };
+                let b = match c {
                     ConstVal::Bool(b) => b,
                     ConstVal::Int(i) => i != 0,
                     ConstVal::Double(d) => d != 0.0,
-                    _ => return None,
+                    _ => return Ok(None),
                 };
-                Some(Plan::Atom(Atom::BoolConst(if negated { !b } else { b })))
+                Ok(Some(Plan::Atom(Atom::BoolConst(if negated {
+                    !b
+                } else {
+                    b
+                }))))
             }
             Expr::Eq(a, b) => {
                 let op = if negated { RelOp::Ne } else { RelOp::Eq };
-                self.compile_rel(a, b, op, depth + 1)
+                Ok(self.compile_rel(a, b, op, depth + 1))
             }
             Expr::Cmp(a, b, cmp) => {
                 let mut op = RelOp::from_cmp(*cmp);
                 if negated {
                     op = op.negate();
                 }
-                self.compile_rel(a, b, op, depth + 1)
+                Ok(self.compile_rel(a, b, op, depth + 1))
             }
-            Expr::SameTerm(a, b) => self.compile_same_term(a, b, negated),
-            Expr::In(lhs, list, _) => self.compile_in(lhs, list, negated, depth + 1),
-            _ => None,
+            Expr::SameTerm(a, b) => Ok(self.compile_same_term(a, b, negated)),
+            Expr::In(lhs, list, _) => Ok(self.compile_in(lhs, list, negated, depth + 1)),
+            _ => Ok(None),
         }
     }
 
     fn compile_same_term(&mut self, a: &Expr, b: &Expr, negated: bool) -> Option<Plan> {
+        self.count_atom()?;
         match (a, b) {
             (Expr::Var(v), other) | (other, Expr::Var(v)) if !matches!(other, Expr::Var(_)) => {
                 let col = self.col_of(*v)?;
@@ -646,13 +705,18 @@ impl<'a> Compiler<'a> {
             return None;
         }
         if list.is_empty() {
+            self.count_atom()?;
             // `x IN ()` evaluates `x` first (errors on UNDEF), then returns false.
             self.require_col(col, ColReq::NonUndef)?;
             return Some(Plan::Atom(Atom::BoolConst(negated)));
         }
+        if self.atoms.saturating_add(list.len()) > MAX_ATOMS {
+            return None;
+        }
         let op = if negated { RelOp::Ne } else { RelOp::Eq };
         let mut terms = Vec::with_capacity(list.len());
         for item in list {
+            self.count_atom()?;
             let atom = self.compile_var_const_rel(col, item, op, depth)?;
             terms.push(Plan::Atom(atom));
         }
@@ -667,6 +731,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_rel(&mut self, a: &Expr, b: &Expr, op: RelOp, depth: usize) -> Option<Plan> {
+        self.count_atom()?;
         match (a, b) {
             (Expr::Var(va), Expr::Var(vb)) => {
                 let left = self.col_of(*va)?;
@@ -982,25 +1047,32 @@ fn try_fuse_pair(a: &Atom, b: &Atom) -> Option<Atom> {
     }
 }
 
-fn compile(ctx: &Ctx, table: &Table, exprs: &[Expr]) -> Option<CompiledFilter> {
-    if exprs.is_empty() {
-        return None;
+fn compile(ctx: &Ctx, table: &Table, exprs: &[Expr]) -> Result<Option<CompiledFilter>> {
+    ctx.check()?;
+    if exprs.is_empty() || exprs.len() > MAX_ATOMS {
+        return Ok(None);
     }
     let mut compiler = Compiler::new(ctx, table);
     let mut root: Option<Plan> = None;
     for e in exprs {
-        let p = compiler.compile_expr(e, false, 0)?;
+        let Some(p) = compiler.compile_expr(e, false, 0)? else {
+            return Ok(None);
+        };
         root = Some(match root {
             None => p,
             Some(prev) => merge_and(prev, p),
         });
     }
-    let plan = optimize_plan(root?);
-    Some(CompiledFilter {
+    ctx.check()?;
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    let plan = optimize_plan(root);
+    Ok(Some(CompiledFilter {
         plan,
         col_reqs: compiler.col_reqs,
         pair_reqs: compiler.pair_reqs,
-    })
+    }))
 }
 
 impl CompiledFilter {
@@ -1524,11 +1596,14 @@ fn try_filter_mask_counted(
     exprs: &[Expr],
     counters: &ChunkCounters,
 ) -> Result<Option<Vec<bool>>> {
+    if !ctx.opt.expr_cache {
+        return Ok(None);
+    }
+    ctx.check()?;
     if t.is_empty() {
-        ctx.check()?;
         return Ok(Some(Vec::new()));
     }
-    let Some(compiled) = compile(ctx, t, exprs) else {
+    let Some(compiled) = compile(ctx, t, exprs)? else {
         return Ok(None);
     };
     if !compiled.probe_matches(t) {
@@ -1538,24 +1613,42 @@ fn try_filter_mask_counted(
     let n = t.len();
     let mut keep = vec![false; n];
     let fallback = FallbackMap::new();
-    let _par_charge = if n > PAR_THRESHOLD && rayon::current_num_threads() > 1 {
+    let par_charge = if n > PAR_THRESHOLD && rayon::current_num_threads() > 1 {
         ctx.charge((rayon::current_num_threads() as u64).saturating_mul(1024))
             .ok()
     } else {
         None
     };
-    if _par_charge.is_some() {
-        keep.par_chunks_mut(PAR_CHUNK_LEN)
-            .enumerate()
-            .try_for_each(|(piece_idx, piece)| {
-                let piece_start = piece_idx * PAR_CHUNK_LEN;
-                for (sub_idx, chunk) in piece.chunks_mut(CHUNK_LEN).enumerate() {
-                    let start = piece_start + sub_idx * CHUNK_LEN;
-                    eval_chunk(&compiled, ctx, t, exprs, &fallback, counters, start, chunk)?;
-                }
-                Ok::<(), crate::Error>(())
-            })?;
-    } else {
+    let mut need_serial = true;
+    if let Some(par_charge) = par_charge {
+        let par_res =
+            keep.par_chunks_mut(PAR_CHUNK_LEN)
+                .enumerate()
+                .try_for_each(|(piece_idx, piece)| {
+                    let piece_start = piece_idx * PAR_CHUNK_LEN;
+                    for (sub_idx, chunk) in piece.chunks_mut(CHUNK_LEN).enumerate() {
+                        let start = piece_start + sub_idx * CHUNK_LEN;
+                        eval_chunk(&compiled, ctx, t, exprs, &fallback, counters, start, chunk)?;
+                    }
+                    Ok::<(), crate::Error>(())
+                });
+        drop(par_charge);
+        match par_res {
+            Ok(()) => need_serial = false,
+            Err(crate::Error::BudgetExceeded(b))
+                if matches!(
+                    b.kind,
+                    crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                ) && !ctx.has_memory_failure() =>
+            {
+                // Optional parallel worker scratch starved a fallback chunk's `var_map`
+                // reservation; retry serially now that `par_charge` has been released.
+                need_serial = true;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if need_serial {
         for (chunk_idx, chunk) in keep.chunks_mut(CHUNK_LEN).enumerate() {
             let start = chunk_idx * CHUNK_LEN;
             eval_chunk(&compiled, ctx, t, exprs, &fallback, counters, start, chunk)?;
@@ -2160,5 +2253,142 @@ mod tests {
             };
             assert_eq!(run(Optimizations::ALL), run(Optimizations::NONE), "{q}");
         }
+    }
+
+    #[test]
+    fn parallel_scratch_starvation_retries_serially_under_tight_budget() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let vx = ctx.var("x");
+        // Register enough variables so `var_map` needs a meaningful charge.
+        for i in 0..64 {
+            ctx.var(&format!("pad_{i}"));
+        }
+        let n = PAR_THRESHOLD + 4096;
+        let mut col_x: Vec<Id> = (0..n as i64).map(|i| Id::from_i64(i).unwrap()).collect();
+        // Force one fallback chunk so `FallbackMap::get` must charge `var_map`.
+        col_x[CHUNK_LEN * 2 + 7] = Id::UNDEF;
+        let t = table_from_cols(vec![vx], vec![col_x]);
+        let exprs = parse_filter(&ctx, "?x >= 100 && ?x < 5000");
+
+        let expected = super::super::exec::evaluate_mask_scalar(&ctx, &t, &exprs).unwrap();
+
+        let par_bytes = (rayon::current_num_threads() as u64).saturating_mul(1024);
+
+        // Tight budget: enough for `par_charge` alone AND enough for `var_map` alone,
+        // but NOT enough for both at the same time. Releasing `par_charge` and retrying
+        // serially must succeed instead of failing with BudgetExceeded.
+        let mut tight = Ctx::new(store.snapshot());
+        let tvx = tight.var("x");
+        assert_eq!(tvx, vx);
+        for i in 0..64 {
+            tight.var(&format!("pad_{i}"));
+        }
+        let var_map_bytes =
+            (tight.nvars() as u64).saturating_mul(std::mem::size_of::<Option<usize>>() as u64);
+        let tight_limit = par_bytes.max(var_map_bytes) + var_map_bytes / 2;
+        assert!(tight_limit >= var_map_bytes);
+        assert!(tight_limit < par_bytes + var_map_bytes);
+        tight.mem_limit = tight_limit;
+        let tight = std::sync::Arc::new(tight);
+        tight.attach_owner();
+
+        let actual = try_filter_mask(&tight, &t, &exprs)
+            .expect("releasing optional parallel scratch should let serial fallback succeed")
+            .expect("columnar kernel should handle homogeneous table with single UNDEF chunk");
+        assert_eq!(actual, expected);
+
+        // Truly insufficient budget (smaller than `var_map` itself) must still report BudgetExceeded.
+        let mut too_small = Ctx::new(store.snapshot());
+        too_small.var("x");
+        for i in 0..64 {
+            too_small.var(&format!("pad_{i}"));
+        }
+        too_small.mem_limit = var_map_bytes / 2;
+        let too_small = std::sync::Arc::new(too_small);
+        too_small.attach_owner();
+        let err = try_filter_mask(&too_small, &t, &exprs).unwrap_err();
+        assert!(matches!(err, crate::Error::BudgetExceeded(_)));
+    }
+
+    #[test]
+    fn wide_filter_caps_atoms_and_honors_cancellation_in_compile() {
+        let (_s, ctx) = make_ctx();
+        let vx = ctx.var("x");
+        let col_x: Vec<Id> = (0..128i64).map(|i| Id::from_i64(i).unwrap()).collect();
+        let t = table_from_cols(vec![vx], vec![col_x]);
+
+        // Wide top-level conjunct slice exceeding MAX_ATOMS must bail out cleanly.
+        let wide_slice: Vec<Expr> = (0..=MAX_ATOMS as i64)
+            .map(|k| {
+                Expr::Cmp(
+                    Box::new(Expr::Var(vx)),
+                    Box::new(Expr::Const(Id::from_i64(k - 100).unwrap())),
+                    CmpOp::Ge,
+                )
+            })
+            .collect();
+        assert!(
+            try_filter_mask(&ctx, &t, &wide_slice).unwrap().is_none(),
+            "wide conjunct slice above MAX_ATOMS must fall back to scalar"
+        );
+        assert_eq!(
+            super::super::exec::filter_mask(&ctx, &t, &wide_slice).unwrap(),
+            super::super::exec::evaluate_mask_scalar(&ctx, &t, &wide_slice).unwrap()
+        );
+
+        // Balanced binary AND tree with MAX_ATOMS + 1 leaves (shallow depth < MAX_DEPTH)
+        // must also bail out cleanly via the atom cap.
+        fn balanced_and(items: &[Expr]) -> Expr {
+            if items.len() == 1 {
+                return items[0].clone();
+            }
+            let mid = items.len() / 2;
+            Expr::And(
+                Box::new(balanced_and(&items[..mid])),
+                Box::new(balanced_and(&items[mid..])),
+            )
+        }
+        let wide_tree = vec![balanced_and(&wide_slice)];
+        assert!(
+            try_filter_mask(&ctx, &t, &wide_tree).unwrap().is_none(),
+            "balanced wide AND tree above MAX_ATOMS must fall back to scalar"
+        );
+        assert_eq!(
+            super::super::exec::filter_mask(&ctx, &t, &wide_tree).unwrap(),
+            super::super::exec::evaluate_mask_scalar(&ctx, &t, &wide_tree).unwrap()
+        );
+
+        // Cancelled context must fail during compilation even on wide expressions.
+        ctx.cancel.store(true, AtomicOrdering::Relaxed);
+        let err = try_filter_mask(&ctx, &t, &wide_tree).unwrap_err();
+        assert!(matches!(err, crate::Error::Cancelled));
+    }
+
+    #[test]
+    fn opt_gate_disables_columnar_kernel_for_scalar_control() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        let vx = ctx.var("x");
+        let col_x: Vec<Id> = (0..256i64).map(|i| Id::from_i64(i).unwrap()).collect();
+        let t = table_from_cols(vec![vx], vec![col_x]);
+        let exprs = parse_filter(&ctx, "?x >= 10 && ?x < 100");
+
+        ctx.opt = Optimizations::NONE;
+        assert!(
+            try_filter_mask(&ctx, &t, &exprs).unwrap().is_none(),
+            "Optimizations::NONE must bypass columnar kernel so control arms run scalar"
+        );
+
+        ctx.opt = Optimizations::ALL;
+        let counters = ChunkCounters::default();
+        let fast = try_filter_mask_counted(&ctx, &t, &exprs, &counters)
+            .unwrap()
+            .expect("Optimizations::ALL should run columnar kernel");
+        assert_eq!(counters.fast.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(
+            fast,
+            super::super::exec::evaluate_mask_scalar(&ctx, &t, &exprs).unwrap()
+        );
     }
 }
