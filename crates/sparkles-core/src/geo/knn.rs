@@ -454,6 +454,7 @@ fn rows_without_distance_inner(
         q: &spec.q,
         q_wgs84,
         q_in_bounds,
+        q_as_wgs84: None,
         w_first: spec.w_first,
         op_vertices: ctx.geo.op_vertices(),
         model: cfg.distance,
@@ -650,22 +651,56 @@ fn rows_without_distance_inner(
 struct Measurable<'a> {
     q: &'a GeomRef,
     q_wgs84: bool,
-    /// Precomputed once per scan via [`wgs84_all_coords_in_bounds`].
+    /// Precomputed once per scan via [`wgs84_all_coords_in_bounds`] when `q_wgs84`.
     q_in_bounds: bool,
+    /// Lazily cached `in_crs(q, CRS84)` transform and its [`wgs84_all_coords_in_bounds`]
+    /// result when `!q_wgs84`, computed at most once per scan.
+    q_as_wgs84: Option<Option<(Geom, bool)>>,
     w_first: bool,
     op_vertices: u64,
     model: DistanceModel,
     metres_per_unit: f64,
-    /// CRS IRI → whether the constant has a transform into it
+    /// Projected CRS IRI → whether the constant has a transform into it
     crs: FxHashMap<String, bool>,
 }
 
 impl Measurable<'_> {
-    fn exact_distance_finite(&self, g: &Geom) -> bool {
-        let res = if self.w_first {
-            distance::distance_m(g, self.q, self.model)
+    /// Check measurability for geographic pairs that `distance_m` shifts to WGS 84 via
+    /// `pair_wgs84`: caches the transformed query constant once per scan, transforms `g`
+    /// at most once, and skips exact distance evaluation whenever both transformed WGS 84
+    /// geometries have all coordinates within `[-180, 180]` lon and `[-90, 90]` lat.
+    fn measurable_pair_wgs84(&mut self, g: &Geom, g_wgs84: bool) -> bool {
+        let wgs84 = super::crs::CrsRef::Known(super::crs::CRS84);
+        let (q84, q84_in_bounds): (&Geom, bool) = if self.q_wgs84 {
+            (self.q, self.q_in_bounds)
         } else {
-            distance::distance_m(self.q, g, self.model)
+            let cached = self.q_as_wgs84.get_or_insert_with(|| {
+                in_crs(self.q, &wgs84).ok().map(|cow| {
+                    let owned = cow.into_owned();
+                    let in_bounds = wgs84_all_coords_in_bounds(&owned);
+                    (owned, in_bounds)
+                })
+            });
+            let Some((q_geom, in_bounds)) = cached.as_ref() else {
+                return false;
+            };
+            (q_geom, *in_bounds)
+        };
+        let g84 = if g_wgs84 {
+            std::borrow::Cow::Borrowed(g)
+        } else {
+            match in_crs(g, &wgs84) {
+                Ok(cow) => cow,
+                Err(_) => return false,
+            }
+        };
+        if q84_in_bounds && wgs84_all_coords_in_bounds(&g84) {
+            return true;
+        }
+        let res = if self.w_first {
+            distance::distance_m(&g84, q84, self.model)
+        } else {
+            distance::distance_m(q84, &g84, self.model)
         };
         res.is_ok_and(|m| (m / self.metres_per_unit).is_finite())
     }
@@ -678,27 +713,11 @@ impl Measurable<'_> {
         {
             return false;
         }
-        let q_wgs84 = self.q_wgs84;
         let g_wgs84 = g.crs.known().is_some_and(|c| c.is_wgs84());
-        // Full-coordinate WGS 84 bounds check (covers polygon interior rings and
-        // geometry collections; `self.q_in_bounds` is precomputed once per scan).
-        let both_in_bounds = self.q_in_bounds && g_wgs84 && wgs84_all_coords_in_bounds(g);
-        if q_wgs84 && g_wgs84 {
-            return both_in_bounds || self.exact_distance_finite(g);
-        }
-        let wgs84 = super::crs::CrsRef::Known(super::crs::CRS84);
         if self.w_first {
             if g.crs.known().is_some_and(|c| c.is_geographic()) {
                 // `distance_m` shifts both geographic arguments to WGS 84 (`pair_wgs84`).
-                let q_ok = q_wgs84
-                    || *self
-                        .crs
-                        .entry(wgs84.iri().to_string())
-                        .or_insert_with(|| in_crs(self.q, &wgs84).is_ok());
-                if !(q_ok && (g_wgs84 || in_crs(g, &wgs84).is_ok())) {
-                    return false;
-                }
-                both_in_bounds || self.exact_distance_finite(g)
+                self.measurable_pair_wgs84(g, g_wgs84)
             } else {
                 // `distance_m` transforms the constant into the row's projected CRS (`pair`).
                 let q = self.q;
@@ -709,15 +728,7 @@ impl Measurable<'_> {
             }
         } else if self.q.crs.known().is_some_and(|c| c.is_geographic()) {
             // `q` is geographic, so `distance_m` shifts both arguments to WGS 84 (`pair_wgs84`).
-            let q_ok = q_wgs84
-                || *self
-                    .crs
-                    .entry(wgs84.iri().to_string())
-                    .or_insert_with(|| in_crs(self.q, &wgs84).is_ok());
-            if !(q_ok && (g_wgs84 || in_crs(g, &wgs84).is_ok())) {
-                return false;
-            }
-            both_in_bounds || self.exact_distance_finite(g)
+            self.measurable_pair_wgs84(g, g_wgs84)
         } else {
             in_crs(g, &self.q.crs).is_ok()
         }
@@ -2897,6 +2908,64 @@ mod fastpath_tests {
                 );
                 assert_eq!(rows[0][1], None, "{label} delta: {q}");
             }
+        }
+    }
+
+    #[cfg(feature = "geo-epsg")]
+    #[test]
+    fn mixed_crs_measurable_caches_transformed_query_and_avoids_retransform() {
+        let q = Arc::new(
+            super::super::parse(
+                "<http://www.opengis.net/def/crs/EPSG/0/4269> POINT(40 -105)",
+                super::super::WKT_LITERAL,
+            )
+            .unwrap(),
+        );
+        let mut m = Measurable {
+            q: &q,
+            q_wgs84: false,
+            q_in_bounds: false,
+            q_as_wgs84: None,
+            w_first: false,
+            op_vertices: 1000,
+            model: DistanceModel::Geodesic,
+            metres_per_unit: 1.0,
+            crs: FxHashMap::default(),
+        };
+        let merc = super::super::parse(
+            "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(1000 2000)",
+            super::super::WKT_LITERAL,
+        )
+        .unwrap();
+        let nad83 = super::super::parse(
+            "<http://www.opengis.net/def/crs/EPSG/0/4269> POINT(41 -104)",
+            super::super::WKT_LITERAL,
+        )
+        .unwrap();
+        let crs84 = super::super::parse("POINT(-105 40)", super::super::WKT_LITERAL).unwrap();
+        assert!(m.q_as_wgs84.is_none());
+        assert!(m.measurable(&merc));
+        assert!(matches!(m.q_as_wgs84, Some(Some((_, true)))));
+        assert!(m.measurable(&nad83));
+        assert!(m.measurable(&crs84));
+
+        // End-to-end mixed-CRS query parity in both argument directions.
+        let mut ttl = make_wgs84_grid(30);
+        ttl.push_str(
+            "ex:merc geo:asWKT \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(1000 2000)\"^^geo:wktLiteral .\n\
+             ex:nad83 geo:asWKT \"<http://www.opengis.net/def/crs/EPSG/0/4269> POINT(40 -105)\"^^geo:wktLiteral .\n",
+        );
+        let store = Store::in_memory(StoreOptions::default());
+        load_trig(&store, &ttl);
+        store.enable_geo(GeoConfig::default()).unwrap();
+        let snap = store.snapshot();
+        for q_str in [
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"<http://www.opengis.net/def/crs/EPSG/0/4269> POINT(40 -105)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"<http://www.opengis.net/def/crs/EPSG/0/4269> POINT(40 -105)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+        ] {
+            let rows = assert_knn_parity(&snap, q_str);
+            assert_eq!(rows.len(), 3, "{q_str}");
+            assert!(rows.iter().all(|r| r[1].is_some()), "{q_str}: {rows:?}");
         }
     }
 }
