@@ -7,13 +7,14 @@ use memmap2::Mmap;
 use oxrdf::{GraphName, NamedNode, Quad};
 pub use oxrdfio::RdfFormat;
 use oxrdfio::RdfParser;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod rdfxml_split;
 
@@ -857,15 +858,17 @@ pub fn parse_source_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         return Ok(prefixes);
     }
     let reader = matches!(src.data, SourceData::Reader(_));
-    // a stream of line-based syntax is cut into blocks as it arrives, whatever its codec
+    // a stream of line-based syntax is cut into bounded newline-delimited chunks as it
+    // arrives and parsed in parallel under a shared in-flight byte cap, whatever its codec
     if src.parse_mode == ParseMode::Auto && line_based && (codec != Codec::None || reader) {
-        let block = STREAM_BLOCK.max(parallelism.max(1) * PARALLEL_MIN_CHUNK);
+        let workers = parallelism.max(1);
+        let max_in_flight = stream_in_flight_limit(workers, STREAM_CHUNK_BYTES);
         parse_stream(
             src,
             parser,
-            parallelism,
-            block,
-            PARALLEL_MIN_CHUNK,
+            workers,
+            STREAM_CHUNK_BYTES,
+            max_in_flight,
             make_sink,
         )?;
         return Ok(BTreeMap::new());
@@ -1584,180 +1587,623 @@ fn parse_whole_slice<E: FromIoError>(
         .collect())
 }
 
-/// Decompressed bytes per block of a streamed source: blocks end at a line break and
-/// are split for parallel parsing like a whole document. One block is parsed while the
-/// next one is decompressed.
-const STREAM_BLOCK: usize = 256 << 20;
+/// Target decompressed bytes per newline-delimited chunk on a streamed N-Triples or
+/// N-Quads source. Smaller chunks let worker threads start parsing as soon as the first
+/// chunk is decompressed and overlap decompression with parallel parsing without
+/// per-block barriers.
+const STREAM_CHUNK_BYTES: usize = 2 << 20;
 
-/// Parse compressed N-Triples / N-Quads block by block: a thread decompresses the next
-/// block while the current one is parsed in parallel. Each of `parallelism` sinks takes
-/// one chunk of every block, so sinks (and the batches they write) span blocks.
-fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
-    src: &SourceRef<'_>,
-    parser: RdfParser,
-    parallelism: usize,
-    block: usize,
-    min_chunk: usize,
-    make_sink: F,
-) -> std::result::Result<(), E> {
-    let codec = src.codec::<E>()?;
-    let format = src.rdf_format()?;
-    let parallelism = parallelism.max(1);
-    let mut sinks: Vec<S> = Vec::new();
-    std::thread::scope(|scope| -> std::result::Result<(), E> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<std::result::Result<(u64, Vec<u8>), E>>(1);
-        // parsed blocks go back to the reader, which fills them again
-        let (spare_tx, spare_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-        scope.spawn(move || {
-            if let Err(e) = read_blocks(src, codec, block, &tx, &spare_rx) {
-                let _ = tx.send(Err(e));
-            }
-        });
-        for msg in rx {
-            let (start, bytes) = msg?;
-            let n = (bytes.len() / min_chunk).clamp(1, parallelism);
-            // a block ends at a line break, and no triple term spans lines: its lines
-            // are checked in parallel pieces
-            line_pieces(&bytes, n)
-                .into_par_iter()
-                .try_for_each(|p| crate::nesting::check(format, p, src.name))?;
-            let parsers = parser.clone().split_slice_for_parallel_parsing(&bytes, n);
-            while sinks.len() < parsers.len() {
-                sinks.push(make_sink());
-            }
-            let err = |e: &dyn std::fmt::Display| {
-                E::from(Error::RdfParse(format!(
-                    "{} (in the decompressed bytes from offset {start}): {e}",
-                    src.name
-                )))
-            };
-            sinks.par_iter_mut().zip(parsers).try_for_each(
-                |(sink, p)| -> std::result::Result<(), E> {
-                    for q in p {
-                        sink.quad(q.map_err(|e| err(&e))?)?;
-                    }
-                    Ok(())
-                },
-            )?;
-            // the buffer goes back to the reader, which waits for it once both exist; a
-            // finished reader frees it
-            let _ = spare_tx.send(bytes);
-        }
-        Ok(())
-    })?;
-    sinks.into_par_iter().try_for_each(QuadSink::finish)
-}
+/// Maximum shared in-flight bytes across the reader buffer, queued chunks and chunks
+/// actively parsed by workers on a streamed N-Triples or N-Quads source.
+const STREAM_MAX_IN_FLIGHT_BYTES: usize = 64 << 20;
 
-/// `bytes` cut into about `n` pieces that end at a line break (the last at the end).
-fn line_pieces(bytes: &[u8], n: usize) -> Vec<&[u8]> {
-    let step = bytes.len().div_ceil(n.max(1)).max(1);
-    let mut out = Vec::with_capacity(n);
-    let mut start = 0;
-    while start < bytes.len() {
-        let end = match memchr::memchr(b'\n', &bytes[(start + step).min(bytes.len())..]) {
-            Some(i) => (start + step).min(bytes.len()) + i + 1,
-            None => bytes.len(),
-        };
-        out.push(&bytes[start..end]);
-        start = end;
+/// Compute the shared in-flight byte cap for `workers` parser threads and `chunk_bytes`
+/// chunks: two chunks for a single worker (one parsed while one fills), scaling with
+/// `workers + 2` up to [`STREAM_MAX_IN_FLIGHT_BYTES`].
+fn stream_in_flight_limit(workers: usize, chunk_bytes: usize) -> usize {
+    let workers = workers.max(1);
+    let chunk_bytes = chunk_bytes.max(1);
+    let min_two = chunk_bytes.saturating_mul(2);
+    if workers == 1 {
+        return min_two;
     }
-    out
+    workers
+        .saturating_add(2)
+        .saturating_mul(chunk_bytes)
+        .min(STREAM_MAX_IN_FLIGHT_BYTES.max(min_two))
+        .max(min_two)
 }
 
-/// The first room a block buffer gets. A buffer grows by doubling up to the block size
-/// as the input fills it, so a small input never allocates or zeroes a whole block.
+/// The first room a chunk buffer gets. A buffer grows by doubling up to the chunk size
+/// as the input fills it, so a small input never allocates or zeroes a whole chunk.
 const BLOCK_START: usize = 64 << 10;
 
-/// Buffers of [`read_blocks`] alive at once: one being filled while the parser works on
-/// the other.
-const BLOCK_BUFFERS: usize = 2;
+struct StreamChunk {
+    offset: u64,
+    bytes: Vec<u8>,
+    /// Bytes reserved against the shared in-flight budget for this chunk.
+    reserved: usize,
+}
 
-/// Send `src` decompressed in blocks of at least `block` bytes that end at a line break
-/// (the last one at the end of the data), with their offsets. Stops when the receiver
-/// is gone.
+struct StreamQueueState<E> {
+    queue: VecDeque<StreamChunk>,
+    spare: Vec<Vec<u8>>,
+    /// Bytes reserved by queued chunks and chunks actively held by workers.
+    worker_bytes: usize,
+    /// Bytes reserved by the reader's active buffer(s).
+    reader_bytes: usize,
+    /// Set once the reader has finished emitting chunks (EOF, error, or abort).
+    reader_done: bool,
+    /// First error observed from the reader, parser, or sink.
+    error: Option<E>,
+}
+
+/// Bounded-memory coordinator shared between the single decompressing reader thread and
+/// bounded line-chunk parser workers.
 ///
-/// At most [`BLOCK_BUFFERS`] buffers exist. Once both are allocated, the next block waits
-/// for the parser to return a buffer through `spare`, so the blocks in memory are the one
-/// being parsed and the one being filled, whichever of the channel or the reader holds it.
-/// A buffer grows as it fills, from [`BLOCK_START`] bytes.
-fn read_blocks<E: FromIoError>(
+/// Enforces a shared in-flight byte cap (`reader_bytes + worker_bytes <= max_in_flight`)
+/// whenever any chunk is in flight in workers, while allowing a single oversized line to
+/// expand once `worker_bytes == 0` so no input can deadlock. Oversized buffers are
+/// dropped upon release instead of recycled into `spare`.
+struct StreamCoordinator<E> {
+    chunk_bytes: usize,
+    max_in_flight: usize,
+    max_spare: usize,
+    cancelled: AtomicBool,
+    state: Mutex<StreamQueueState<E>>,
+    reader_cv: Condvar,
+    worker_cv: Condvar,
+}
+
+impl<E> StreamCoordinator<E> {
+    fn new(
+        chunk_bytes: usize,
+        max_in_flight: usize,
+        initial_chunk: Option<StreamChunk>,
+        initial_reader_bytes: usize,
+        reader_done: bool,
+    ) -> Self {
+        let chunk_bytes = chunk_bytes.max(1);
+        let max_in_flight = max_in_flight.max(chunk_bytes.saturating_mul(2));
+        let mut queue = VecDeque::new();
+        let mut worker_bytes = 0;
+        if let Some(chunk) = initial_chunk {
+            worker_bytes = chunk.reserved;
+            queue.push_back(chunk);
+        }
+        let max_spare = (max_in_flight / chunk_bytes).clamp(2, 32);
+        StreamCoordinator {
+            chunk_bytes,
+            max_in_flight,
+            max_spare,
+            cancelled: AtomicBool::new(false),
+            state: Mutex::new(StreamQueueState {
+                queue,
+                spare: Vec::new(),
+                worker_bytes,
+                reader_bytes: initial_reader_bytes,
+                reader_done,
+                error: None,
+            }),
+            reader_cv: Condvar::new(),
+            worker_cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn fail(&self, err: E) {
+        let mut dropped = Vec::new();
+        {
+            let mut state = self.state.lock();
+            state.error.get_or_insert(err);
+            self.cancelled.store(true, Ordering::Release);
+            while let Some(chunk) = state.queue.pop_front() {
+                state.worker_bytes = state.worker_bytes.saturating_sub(chunk.reserved);
+                dropped.push(chunk.bytes);
+            }
+            self.reader_cv.notify_all();
+            self.worker_cv.notify_all();
+        }
+        drop(dropped);
+    }
+
+    fn cancel_on_panic(&self) {
+        let mut dropped = Vec::new();
+        {
+            let mut state = self.state.lock();
+            self.cancelled.store(true, Ordering::Release);
+            state.reader_done = true;
+            state.reader_bytes = 0;
+            while let Some(chunk) = state.queue.pop_front() {
+                state.worker_bytes = state.worker_bytes.saturating_sub(chunk.reserved);
+                dropped.push(chunk.bytes);
+            }
+            self.reader_cv.notify_all();
+            self.worker_cv.notify_all();
+        }
+        drop(dropped);
+    }
+
+    fn acquire_extra(&self, extra: usize) -> bool {
+        let mut state = self.state.lock();
+        while !self.is_cancelled()
+            && state.worker_bytes > 0
+            && state
+                .reader_bytes
+                .saturating_add(state.worker_bytes)
+                .saturating_add(extra)
+                > self.max_in_flight
+        {
+            self.reader_cv.wait(&mut state);
+        }
+        if self.is_cancelled() {
+            return false;
+        }
+        state.reader_bytes = state.reader_bytes.saturating_add(extra);
+        true
+    }
+
+    fn acquire_buffer(&self, need: usize) -> Option<Vec<u8>> {
+        let mut state = self.state.lock();
+        while !self.is_cancelled()
+            && state.worker_bytes > 0
+            && state
+                .reader_bytes
+                .saturating_add(state.worker_bytes)
+                .saturating_add(need)
+                > self.max_in_flight
+        {
+            self.reader_cv.wait(&mut state);
+        }
+        if self.is_cancelled() {
+            return None;
+        }
+        state.reader_bytes = state.reader_bytes.saturating_add(need);
+        Some(state.spare.pop().unwrap_or_default())
+    }
+
+    fn push_chunk(&self, chunk: StreamChunk) -> bool {
+        let mut drop_buf = None;
+        let ok = {
+            let mut state = self.state.lock();
+            state.reader_bytes = state.reader_bytes.saturating_sub(chunk.reserved);
+            if self.is_cancelled() {
+                drop_buf = Some(chunk.bytes);
+                false
+            } else {
+                state.worker_bytes = state.worker_bytes.saturating_add(chunk.reserved);
+                state.queue.push_back(chunk);
+                self.worker_cv.notify_one();
+                true
+            }
+        };
+        drop(drop_buf);
+        ok
+    }
+
+    fn finish_reader(&self, final_chunk: Option<StreamChunk>) {
+        let mut drop_buf = None;
+        {
+            let mut state = self.state.lock();
+            state.reader_bytes = 0;
+            if let Some(chunk) = final_chunk {
+                if self.is_cancelled() {
+                    drop_buf = Some(chunk.bytes);
+                } else {
+                    state.worker_bytes = state.worker_bytes.saturating_add(chunk.reserved);
+                    state.queue.push_back(chunk);
+                }
+            }
+            state.reader_done = true;
+            self.worker_cv.notify_all();
+        }
+        drop(drop_buf);
+    }
+
+    fn pop_chunk(&self) -> Option<StreamChunk> {
+        let mut state = self.state.lock();
+        loop {
+            if self.is_cancelled() {
+                return None;
+            }
+            if let Some(chunk) = state.queue.pop_front() {
+                return Some(chunk);
+            }
+            if state.reader_done {
+                return None;
+            }
+            self.worker_cv.wait(&mut state);
+        }
+    }
+
+    fn release_chunk(&self, mut bytes: Vec<u8>, reserved: usize) {
+        let mut drop_buf = None;
+        {
+            let mut state = self.state.lock();
+            state.worker_bytes = state.worker_bytes.saturating_sub(reserved);
+            if !self.is_cancelled()
+                && bytes.capacity() <= self.chunk_bytes
+                && state.spare.len() < self.max_spare
+            {
+                bytes.clear();
+                state.spare.push(bytes);
+            } else {
+                drop_buf = Some(bytes);
+            }
+            self.reader_cv.notify_all();
+        }
+        drop(drop_buf);
+    }
+
+    fn take_error(&self) -> Option<E> {
+        self.state.lock().error.take()
+    }
+}
+
+struct ReaderGuard<'a, E> {
+    coord: &'a StreamCoordinator<E>,
+    finished: bool,
+}
+
+impl<E> Drop for ReaderGuard<'_, E> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.coord.cancel_on_panic();
+        }
+    }
+}
+
+struct ChunkLease<'a, E> {
+    coord: &'a StreamCoordinator<E>,
+    chunk: Option<StreamChunk>,
+}
+
+impl<E> Drop for ChunkLease<'_, E> {
+    fn drop(&mut self) {
+        if let Some(chunk) = self.chunk.take() {
+            self.coord.release_chunk(chunk.bytes, chunk.reserved);
+            self.coord.cancel_on_panic();
+        }
+    }
+}
+
+fn parse_line_chunk<E: FromIoError, S: QuadSink<E>>(
     src: &SourceRef<'_>,
-    codec: Codec,
-    block: usize,
-    tx: &std::sync::mpsc::SyncSender<std::result::Result<(u64, Vec<u8>), E>>,
-    spare: &std::sync::mpsc::Receiver<Vec<u8>>,
+    format: RdfFormat,
+    parser: &RdfParser,
+    start: u64,
+    bytes: &[u8],
+    sink: &mut S,
+    cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<(), E> {
-    let raw: Box<dyn Read + '_> = match src.data {
+    crate::nesting::check(format, bytes, src.name)?;
+    let err = |e: &dyn std::fmt::Display| {
+        E::from(Error::RdfParse(format!(
+            "{} (in the decompressed bytes from offset {start}): {e}",
+            src.name
+        )))
+    };
+    for (seen, q) in parser.clone().for_slice(bytes).enumerate() {
+        if let Some(cancel) = cancelled
+            && (seen & 1023) == 0
+            && cancel.load(Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        sink.quad(q.map_err(|e| err(&e))?)?;
+    }
+    Ok(())
+}
+
+fn open_stream_reader<'a, E: FromIoError>(
+    src: &'a SourceRef<'a>,
+    codec: Codec,
+) -> std::result::Result<Box<dyn Read + Send + 'a>, E> {
+    let raw: Box<dyn Read + Send + 'a> = match src.data {
         SourceData::File(p) => Box::new(File::open(p).map_err(Error::from)?),
         SourceData::Bytes(b) => Box::new(&b[..]),
         SourceData::Reader(r) => r.take()?,
     };
-    let mut r = codec.reader(raw, src.max_decompressed)?;
-    let mut offset = 0u64;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut allocated = 1;
-    // bytes of `buf` read; the rest of its length is zeroed room for the next reads
-    let mut filled = 0;
-    let mut target = block;
+    Ok(codec.reader_send(raw, src.max_decompressed)?)
+}
+
+/// Parse compressed or streamed N-Triples / N-Quads in bounded newline-delimited chunks.
+///
+/// The first chunk is read synchronously so small documents parse directly on the calling
+/// thread with one sink and no thread spawn overhead. Larger streams overlap continuous
+/// decompression on one reader thread with up to `parallelism` bounded worker threads
+/// under a shared `max_in_flight_bytes` cap. Each worker reuses one sink across all
+/// chunks it parses, and N-Triples / N-Quads blank node labels remain exact across chunk
+/// boundaries so the sink's document-scoped label mapping preserves blank node identity.
+fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
+    src: &SourceRef<'_>,
+    parser: RdfParser,
+    parallelism: usize,
+    chunk_bytes: usize,
+    max_in_flight_bytes: usize,
+    make_sink: F,
+) -> std::result::Result<(), E> {
+    let codec = src.codec::<E>()?;
+    let format = src.rdf_format()?;
+    let workers = parallelism.max(1);
+    let chunk_bytes = chunk_bytes.max(1);
+    let mut r = open_stream_reader::<E>(src, codec)?;
+
+    // Read the first newline-delimited chunk before spawning threads so small inputs
+    // finish with zero thread-spawn overhead and a single sink.
+    let mut buf = Vec::new();
+    let mut filled = 0usize;
+    let mut target = chunk_bytes;
     let mut eof = false;
-    loop {
+    let cut = loop {
         while filled < target && !eof {
             if filled == buf.len() {
-                let grown = buf.len().saturating_mul(2).max(BLOCK_START).min(target);
-                buf.reserve_exact(grown - buf.len());
+                let grown = buf
+                    .len()
+                    .saturating_mul(2)
+                    .max(BLOCK_START)
+                    .max(buf.capacity())
+                    .min(target);
+                if grown > buf.capacity() {
+                    buf.reserve_exact(grown - buf.len());
+                }
                 buf.resize(grown, 0);
             }
-            match r.read(&mut buf[filled..]) {
+            let end = filled.saturating_add(INPUT_BUFFER_BYTES).min(buf.len());
+            match r.read(&mut buf[filled..end]) {
                 Ok(0) => eof = true,
                 Ok(k) => filled += k,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(E::from_io_error(e)),
             }
         }
-        let cut = match memchr::memrchr(b'\n', &buf[..filled]) {
+        match memchr::memrchr(b'\n', &buf[..filled]) {
+            _ if eof => break filled,
+            Some(i) => break i + 1,
+            None => {
+                target = filled.saturating_add(chunk_bytes);
+            }
+        }
+    };
+
+    if eof {
+        buf.truncate(filled);
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut sink = make_sink();
+        parse_line_chunk(src, format, &parser, 0, &buf, &mut sink, None)?;
+        return sink.finish();
+    }
+
+    let first_reserved = target;
+    let carried = filled - cut;
+    let (next_buf, next_filled, next_reserved) = if carried > 0 {
+        let mut next = Vec::new();
+        next.reserve_exact(carried.max(BLOCK_START.min(chunk_bytes)));
+        next.extend_from_slice(&buf[cut..filled]);
+        (Some(next), carried, carried.max(chunk_bytes))
+    } else {
+        (None, 0, 0)
+    };
+    buf.truncate(cut);
+    let next_offset = buf.len() as u64;
+    let chunk0 = StreamChunk {
+        offset: 0,
+        bytes: buf,
+        reserved: first_reserved,
+    };
+
+    let coord = StreamCoordinator::new(
+        chunk_bytes,
+        max_in_flight_bytes,
+        Some(chunk0),
+        next_reserved,
+        false,
+    );
+    let finished_sinks: Mutex<Vec<S>> = Mutex::new(Vec::with_capacity(workers));
+
+    let run_worker = || {
+        let mut sink: Option<S> = None;
+        while let Some(chunk) = coord.pop_chunk() {
+            let mut lease = ChunkLease {
+                coord: &coord,
+                chunk: Some(chunk),
+            };
+            let s = sink.get_or_insert_with(&make_sink);
+            let res = {
+                let c = lease.chunk.as_ref().unwrap();
+                parse_line_chunk(
+                    src,
+                    format,
+                    &parser,
+                    c.offset,
+                    &c.bytes,
+                    s,
+                    Some(&coord.cancelled),
+                )
+            };
+            let c = lease.chunk.take().unwrap();
+            coord.release_chunk(c.bytes, c.reserved);
+            if let Err(e) = res {
+                coord.fail(e);
+                return;
+            }
+        }
+        if !coord.is_cancelled()
+            && let Some(s) = sink
+        {
+            finished_sinks.lock().push(s);
+        }
+    };
+
+    std::thread::scope(|scope| {
+        let coord_ref = &coord;
+        scope.spawn(move || {
+            let mut guard = ReaderGuard {
+                coord: coord_ref,
+                finished: false,
+            };
+            match read_stream_chunks(
+                r,
+                coord_ref,
+                next_buf,
+                next_filled,
+                next_reserved,
+                next_offset,
+            ) {
+                Ok(()) => coord_ref.finish_reader(None),
+                Err(e) => {
+                    coord_ref.fail(e);
+                    coord_ref.finish_reader(None);
+                }
+            }
+            guard.finished = true;
+        });
+        for _ in 1..workers {
+            scope.spawn(run_worker);
+        }
+        run_worker();
+    });
+
+    if let Some(err) = coord.take_error() {
+        return Err(err);
+    }
+    finished_sinks
+        .into_inner()
+        .into_par_iter()
+        .try_for_each(QuadSink::finish)
+}
+
+/// Continuously read newline-delimited chunks from `r` into `coord`, respecting the
+/// shared in-flight byte cap and stopping immediately on cancellation or EOF.
+fn read_stream_chunks<E: FromIoError>(
+    mut r: Box<dyn Read + Send + '_>,
+    coord: &StreamCoordinator<E>,
+    mut buf: Option<Vec<u8>>,
+    mut filled: usize,
+    mut reserved: usize,
+    mut offset: u64,
+) -> std::result::Result<(), E> {
+    let chunk_bytes = coord.chunk_bytes;
+    let mut target = reserved.max(chunk_bytes);
+    let mut eof = false;
+    loop {
+        let active = match buf.as_mut() {
+            Some(b) => b,
+            None => {
+                let Some(mut b) = coord.acquire_buffer(chunk_bytes) else {
+                    return Ok(());
+                };
+                b.clear();
+                reserved = chunk_bytes;
+                target = chunk_bytes;
+                filled = 0;
+                buf = Some(b);
+                buf.as_mut().unwrap()
+            }
+        };
+        while filled < target && !eof {
+            if coord.is_cancelled() {
+                return Ok(());
+            }
+            if filled == active.len() {
+                let grown = active
+                    .len()
+                    .saturating_mul(2)
+                    .max(BLOCK_START)
+                    .max(active.capacity())
+                    .min(target);
+                if grown > active.capacity() {
+                    active.reserve_exact(grown - active.len());
+                }
+                active.resize(grown, 0);
+            }
+            let end = filled.saturating_add(INPUT_BUFFER_BYTES).min(active.len());
+            match r.read(&mut active[filled..end]) {
+                Ok(0) => eof = true,
+                Ok(k) => filled += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(E::from_io_error(e)),
+            }
+        }
+        if coord.is_cancelled() {
+            return Ok(());
+        }
+        let cut = match memchr::memrchr(b'\n', &active[..filled]) {
             _ if eof => filled,
             Some(i) => i + 1,
-            // a line longer than a block: read on
+            // a line longer than a chunk: reserve extra budget and read on
             None => {
-                target = filled + block;
+                let next_target = filled.saturating_add(chunk_bytes);
+                let extra = next_target.saturating_sub(reserved);
+                if extra > 0 {
+                    if !coord.acquire_extra(extra) {
+                        return Ok(());
+                    }
+                    reserved = reserved.saturating_add(extra);
+                }
+                target = next_target;
                 continue;
             }
         };
         if eof {
-            buf.truncate(filled);
-            if !buf.is_empty() {
-                let _ = tx.send(Ok((offset, buf)));
-            }
+            let mut last = buf.take().unwrap();
+            last.truncate(filled);
+            let final_chunk = (!last.is_empty()).then_some(StreamChunk {
+                offset,
+                bytes: last,
+                reserved,
+            });
+            coord.finish_reader(final_chunk);
             return Ok(());
         }
-        // The next buffer, from the two, takes the start of the next block's first line,
-        // so that no third allocation holds it. While both are out, it waits for the
-        // parser to return one.
-        let mut next = if allocated < BLOCK_BUFFERS {
-            allocated += 1;
-            Vec::new()
-        } else {
-            match spare.recv() {
-                Ok(b) => b,
-                // the parser stopped
-                Err(_) => return Ok(()),
-            }
-        };
-        next.clear();
         let carried = filled - cut;
-        next.reserve_exact(carried.max(BLOCK_START.min(block)));
-        next.extend_from_slice(&buf[cut..filled]);
-        buf.truncate(cut);
-        let len = buf.len() as u64;
-        if tx
-            .send(Ok((offset, std::mem::replace(&mut buf, next))))
-            .is_err()
-        {
-            return Ok(());
+        if carried == 0 {
+            let mut ready = buf.take().unwrap();
+            ready.truncate(cut);
+            let len = ready.len() as u64;
+            if !coord.push_chunk(StreamChunk {
+                offset,
+                bytes: ready,
+                reserved,
+            }) {
+                return Ok(());
+            }
+            offset += len;
+            filled = 0;
+            reserved = 0;
+            target = chunk_bytes;
+        } else {
+            let next_reserved = carried.max(chunk_bytes);
+            let Some(mut next) = coord.acquire_buffer(next_reserved) else {
+                return Ok(());
+            };
+            next.clear();
+            let init_cap = carried.max(BLOCK_START.min(chunk_bytes));
+            if init_cap > next.capacity() {
+                next.reserve_exact(init_cap);
+            }
+            next.extend_from_slice(&active[cut..filled]);
+            let mut ready = buf.replace(next).unwrap();
+            ready.truncate(cut);
+            let len = ready.len() as u64;
+            if !coord.push_chunk(StreamChunk {
+                offset,
+                bytes: ready,
+                reserved,
+            }) {
+                return Ok(());
+            }
+            offset += len;
+            filled = carried;
+            reserved = next_reserved;
+            target = next_reserved;
         }
-        offset += len;
-        filled = carried;
-        target = block;
     }
 }
 
@@ -1782,12 +2228,14 @@ pub fn parse_lines_in_blocks_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + 
     block: usize,
     make_sink: F,
 ) -> std::result::Result<(), E> {
+    let workers = parallelism.max(1);
+    let max_in_flight = workers.saturating_add(1).saturating_mul(block.max(1));
     parse_stream(
         src,
         source_parser(src)?,
-        parallelism,
+        workers,
         block,
-        block,
+        max_in_flight,
         make_sink,
     )
 }
@@ -2095,17 +2543,24 @@ mod tests {
         want.sort();
         assert_eq!(want.len(), 4002);
         let src = Source::from_bytes(gzip(nt.as_bytes()), RdfFormat::NTriples, None);
-        for (block, chunk, threads) in [(1000, 300, 3), (1 << 20, 1 << 20, 4), (64, 64, 1)] {
+        for (chunk_bytes, max_in_flight, threads) in
+            [(300, 1200, 3), (1 << 20, 2 << 20, 4), (64, 128, 1)]
+        {
             let (out, finished) = (Mutex::new(Vec::new()), Mutex::new(0));
             let parser = RdfParser::from_format(RdfFormat::NTriples);
-            parse_stream(&src.as_source_ref(), parser, threads, block, chunk, || {
-                Collect(&out, Vec::new(), &finished)
-            })
+            parse_stream(
+                &src.as_source_ref(),
+                parser,
+                threads,
+                chunk_bytes,
+                max_in_flight,
+                || Collect(&out, Vec::new(), &finished),
+            )
             .unwrap();
             let mut got = out.into_inner();
             got.sort();
-            assert_eq!(got, want, "block {block}");
-            // one sink per parallel slot, kept across blocks
+            assert_eq!(got, want, "chunk {chunk_bytes}");
+            // one sink per parallel slot, kept across chunks
             assert!(*finished.lock() <= threads);
         }
         // the public entry point takes the same path, and reports parse errors
@@ -2120,20 +2575,6 @@ mod tests {
         let (out, finished) = (Mutex::new(Vec::new()), Mutex::new(0));
         let e = parse_source(&bad, 4, || Collect(&out, Vec::new(), &finished)).unwrap_err();
         assert!(e.to_string().contains("offset 0"), "{e}");
-    }
-
-    #[test]
-    fn line_pieces_cover_the_block_at_line_breaks() {
-        let text = b"aa\nbbbb\n\nc\nddddddd\ne";
-        for n in 1..12 {
-            let pieces = line_pieces(text, n);
-            assert_eq!(pieces.concat(), text, "{n}");
-            for p in &pieces[..pieces.len() - 1] {
-                assert_eq!(p.last(), Some(&b'\n'), "{n}");
-            }
-            assert!(pieces.len() <= n, "{n}");
-        }
-        assert!(line_pieces(b"", 4).is_empty());
     }
 
     #[test]
@@ -2271,51 +2712,264 @@ mod tests {
     }
 
     #[test]
-    fn block_reading_starts_small_and_holds_two_buffers() {
-        use std::sync::mpsc::{TryRecvError, sync_channel};
+    fn block_reading_starts_small_and_obeys_shared_in_flight_cap() {
         use std::time::Duration;
-        // a tiny stream fills a small buffer, not a whole block
+        // a tiny stream fills a small buffer, not a whole chunk
         let src = Source::from_reader(
             trickle(b"<http://e/s> <http://e/p> <http://e/o> .\n".to_vec()),
             RdfFormat::NTriples,
             None,
         );
-        let (tx, rx) = sync_channel(1);
-        let (_spare_tx, spare_rx) = sync_channel(1);
-        read_blocks::<Error>(&src.as_source_ref(), Codec::None, 256 << 20, &tx, &spare_rx).unwrap();
-        let (_, first) = rx.recv().unwrap().unwrap();
-        assert!(first.capacity() <= BLOCK_START, "{}", first.capacity());
+        let coord = StreamCoordinator::<Error>::new(256 << 20, 512 << 20, None, 0, false);
+        let src_ref = src.as_source_ref();
+        let r = open_stream_reader::<Error>(&src_ref, Codec::None).unwrap();
+        read_stream_chunks(r, &coord, None, 0, 0, 0).unwrap();
+        let first = coord.pop_chunk().unwrap();
+        assert!(
+            first.bytes.capacity() <= BLOCK_START,
+            "{}",
+            first.bytes.capacity()
+        );
+        coord.release_chunk(first.bytes, first.reserved);
+        assert!(coord.pop_chunk().is_none());
 
-        // a parser that holds its block: the reader fills the other buffer and waits for
-        // the first one back before it sends
+        // a parser that holds chunks at the shared byte cap stalls the reader until
+        // bytes are released
         let line = b"<http://e/s> <http://e/p> \"some literal\" .\n";
-        let data = line.repeat(64 * 1024 / line.len() * 8);
+        let data = line.repeat(64 * 1024 / line.len() * 10);
         let src = Source::from_bytes(data, RdfFormat::NTriples, None);
-        let block = 64 << 10;
-        let (tx, rx) = sync_channel(1);
-        let (spare_tx, spare_rx) = sync_channel(1);
+        let chunk_bytes = 64 << 10;
+        let max_in_flight = 2 * chunk_bytes;
+        let coord = StreamCoordinator::<Error>::new(chunk_bytes, max_in_flight, None, 0, false);
+        let src_ref = src.as_source_ref();
+        let r = open_stream_reader::<Error>(&src_ref, Codec::None).unwrap();
         std::thread::scope(|scope| {
-            let src = &src;
+            let coord_ref = &coord;
             scope.spawn(move || {
-                read_blocks::<Error>(&src.as_source_ref(), Codec::None, block, &tx, &spare_rx)
-                    .unwrap()
+                read_stream_chunks(r, coord_ref, None, 0, 0, 0).unwrap();
+                coord_ref.finish_reader(None);
             });
-            let (_, held) = rx.recv().unwrap().unwrap();
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(
-                matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-                "the reader sent a second block while the first was held"
-            );
-            spare_tx.send(held).unwrap();
-            let mut blocks = 1;
-            for msg in rx.iter() {
-                let (_, b) = msg.unwrap();
-                blocks += 1;
-                let _ = spare_tx.send(b);
+            let held = coord.pop_chunk().unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            {
+                let state = coord.state.lock();
+                assert!(
+                    state.queue.is_empty(),
+                    "reader queued another chunk while in-flight budget was full"
+                );
+                assert!(
+                    state.reader_bytes + state.worker_bytes <= max_in_flight,
+                    "in-flight bytes {} exceeded cap {max_in_flight}",
+                    state.reader_bytes + state.worker_bytes
+                );
             }
-            assert!(blocks >= 4, "{blocks}");
-            drop(spare_tx);
+            coord.release_chunk(held.bytes, held.reserved);
+            let mut chunks = 1;
+            while let Some(c) = coord.pop_chunk() {
+                chunks += 1;
+                coord.release_chunk(c.bytes, c.reserved);
+            }
+            assert!(chunks >= 4, "{chunks}");
         });
+    }
+
+    #[test]
+    fn parallel_stream_matches_serial_with_crlf_comments_blank_lines_and_cross_chunk_bnodes() {
+        // Build mixed CRLF/LF N-Triples and N-Quads documents with comments, blank lines,
+        // escaped newlines, oversized lines, and shared blank node labels across many chunks.
+        let mut nt = String::new();
+        let mut nq = String::new();
+        nt.push_str("# leading comment\r\n\r\n   \t  \n");
+        nq.push_str("# leading nquads comment\r\n\n");
+        for i in 0..4000 {
+            let eol = if i % 2 == 0 { "\r\n" } else { "\n" };
+            let b = format!("_:shared{}", i % 11);
+            let b2 = format!("_:other{}", i % 5);
+            if i % 50 == 0 {
+                nt.push_str(&format!("# mid-stream comment {i}{eol}{eol}"));
+                nq.push_str(&format!("# mid-stream comment {i}{eol}  \t{eol}"));
+            }
+            nt.push_str(&format!(
+                "{b} <http://e/p{}> \"val {i}\\nline2\" .{eol}",
+                i % 3
+            ));
+            nt.push_str(&format!("<http://e/s{i}> <http://e/link> {b} .{eol}"));
+            let graph = match i % 3 {
+                0 => String::new(),
+                1 => format!(" <http://e/g{}>", i % 4),
+                _ => format!(" {b2}"),
+            };
+            nq.push_str(&format!(
+                "{b} <http://e/p{}> \"val {i}\\r\\n\" {graph} .{eol}",
+                i % 3
+            ));
+        }
+        // Oversized single line larger than chunk_bytes AND max_in_flight, followed by a
+        // final line with no trailing newline.
+        let huge_lit = "x".repeat(32_000);
+        nt.push_str(&format!("_:shared0 <http://e/huge> \"{huge_lit}\" .\r\n"));
+        nt.push_str("_:shared0 <http://e/end> <http://e/ok> .");
+        nq.push_str(&format!(
+            "_:shared0 <http://e/huge> \"{huge_lit}\" _:other0 .\r\n"
+        ));
+        nq.push_str("_:shared0 <http://e/end> <http://e/ok> <http://e/g0> .");
+
+        for (format, doc) in [(RdfFormat::NTriples, nt), (RdfFormat::NQuads, nq)] {
+            // Serial reference using ParseMode::Streaming.
+            let mut serial_src = Source::from_bytes(gzip(doc.as_bytes()), format, None);
+            serial_src.parse_mode = ParseMode::Streaming;
+            let (serial_out, serial_finished) = (Mutex::new(Vec::new()), Mutex::new(0));
+            parse_source(&serial_src, 1, || {
+                Collect(&serial_out, Vec::new(), &serial_finished)
+            })
+            .unwrap();
+            let mut want = serial_out.into_inner();
+            want.sort();
+
+            // Parallel chunked stream with small chunk size so dozens of chunks run
+            // across 4 workers and blank nodes span chunk boundaries, plus oversized line.
+            for compressed in [true, false] {
+                let bytes = if compressed {
+                    gzip(doc.as_bytes())
+                } else {
+                    doc.as_bytes().to_vec()
+                };
+                // Trickle with odd piece size (137 bytes) so read boundaries fall mid-CRLF.
+                let mut reader = trickle(bytes);
+                reader.piece = 137;
+                let src = Source::from_reader(reader, format, None);
+                let (out, finished) = (Mutex::new(Vec::new()), Mutex::new(0));
+                let parser = source_parser(&src.as_source_ref()).unwrap();
+                parse_stream(&src.as_source_ref(), parser, 4, 2048, 8192, || {
+                    Collect(&out, Vec::new(), &finished)
+                })
+                .unwrap();
+                let mut got = out.into_inner();
+                got.sort();
+                assert_eq!(got, want, "{format} compressed={compressed}");
+                assert!(
+                    *finished.lock() > 1 && *finished.lock() <= 4,
+                    "expected parallel sinks for {format}, got {}",
+                    *finished.lock()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_stream_shuts_down_cleanly_on_mid_stream_parse_error_and_sink_cancel() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Mid-stream syntax error stops workers cleanly, does not call finish(), and
+        //    stops reading before draining the huge tail of the stream.
+        let mut nt = String::new();
+        for i in 0..2000 {
+            nt.push_str(&format!("<http://e/s{i}> <http://e/p> \"{i}\" .\n"));
+        }
+        let bad_offset = nt.len();
+        nt.push_str("<http://e/bad> <http://e/missing_object> .\n");
+        for i in 2000..40_000 {
+            nt.push_str(&format!("<http://e/s{i}> <http://e/p> \"{i}\" .\n"));
+        }
+        struct CountingReader {
+            data: Vec<u8>,
+            pos: usize,
+            read_bytes: Arc<AtomicUsize>,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(4096).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                self.read_bytes.fetch_add(n, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        struct NoFinishOnError<'a>(&'a AtomicBool);
+        impl QuadSink for NoFinishOnError<'_> {
+            fn quad(&mut self, _: Quad) -> Result<()> {
+                Ok(())
+            }
+            fn finish(self) -> Result<()> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let read_bytes = Arc::new(AtomicUsize::new(0));
+        let finish_called = AtomicBool::new(false);
+        let src = Source::from_reader(
+            CountingReader {
+                data: nt.clone().into_bytes(),
+                pos: 0,
+                read_bytes: Arc::clone(&read_bytes),
+            },
+            RdfFormat::NTriples,
+            None,
+        );
+        let parser = source_parser(&src.as_source_ref()).unwrap();
+        let err = parse_stream(&src.as_source_ref(), parser, 4, 4096, 16_384, || {
+            NoFinishOnError(&finish_called)
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::RdfParse(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("offset "),
+            "expected decompressed offset in error: {err}"
+        );
+        assert!(
+            !finish_called.load(Ordering::SeqCst),
+            "sink.finish() must not run after a parse error"
+        );
+        assert!(
+            read_bytes.load(Ordering::Relaxed) < nt.len(),
+            "reader drained entire {} bytes despite parse error at {bad_offset}",
+            nt.len()
+        );
+
+        // 2. Sink error mid-stream cancels reader immediately without deadlock or finish().
+        let read_bytes2 = Arc::new(AtomicUsize::new(0));
+        let finish_called2 = AtomicBool::new(false);
+        let seen = AtomicUsize::new(0);
+        struct FailAfter<'a>(&'a AtomicUsize, &'a AtomicBool);
+        impl QuadSink for FailAfter<'_> {
+            fn quad(&mut self, _: Quad) -> Result<()> {
+                if self.0.fetch_add(1, Ordering::Relaxed) >= 50 {
+                    return Err(Error::Cancelled);
+                }
+                Ok(())
+            }
+            fn finish(self) -> Result<()> {
+                self.1.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let valid_nt = "<http://e/s> <http://e/p> \"payload\" .\n".repeat(40_000);
+        let src2 = Source::from_reader(
+            CountingReader {
+                data: valid_nt.clone().into_bytes(),
+                pos: 0,
+                read_bytes: Arc::clone(&read_bytes2),
+            },
+            RdfFormat::NTriples,
+            None,
+        );
+        let parser2 = source_parser(&src2.as_source_ref()).unwrap();
+        let err2 = parse_stream(&src2.as_source_ref(), parser2, 4, 4096, 16_384, || {
+            FailAfter(&seen, &finish_called2)
+        })
+        .unwrap_err();
+        assert!(matches!(err2, Error::Cancelled), "{err2:?}");
+        assert!(
+            !finish_called2.load(Ordering::SeqCst),
+            "sink.finish() must not run after sink cancellation"
+        );
+        assert!(
+            read_bytes2.load(Ordering::Relaxed) < valid_nt.len() / 2,
+            "reader kept reading ({} of {} bytes) after sink cancelled",
+            read_bytes2.load(Ordering::Relaxed),
+            valid_nt.len()
+        );
     }
 
     #[test]

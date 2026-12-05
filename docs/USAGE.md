@@ -6722,12 +6722,11 @@ cancellation and deadline. Each read asks the file object for at most 64 KiB, or
 characters of a text-mode file, whose text is encoded as UTF-8. The compression is
 detected from the first bytes of the stream.
 
-N-Triples and N-Quads streams are cut into blocks that are parsed in parallel, as
-compressed files are. A block holds at least 256 MiB, or 8 MiB for each loader thread
-when that is more, and a line longer than a block extends it. At most two blocks are in
-memory, one parsed while the next is filled, so such a load holds up to about 512 MiB of
-input where a load by path maps the file instead. The memory buys a parallel parse. A
-block buffer grows as it fills, so a small stream takes a small buffer. A stream in
+N-Triples and N-Quads streams are cut into newline-delimited chunks that are parsed in
+parallel, as compressed files are. Each chunk targets 2 MiB, a line longer than a chunk
+extends it, and a shared in-flight byte cap of at most 64 MiB bounds queued and active
+chunk buffers across the reader and parser workers. A chunk buffer grows from 64 KiB as
+it fills, so a small stream takes a small buffer. A stream in
 another syntax is read ahead up to `auto_buffer_bytes`, and parsed in memory when it ends
 within that allowance or from the stream otherwise. `parse_mode="buffered"` reads the
 whole decoded stream into memory up to `auto_buffer_bytes`, and continues into an
