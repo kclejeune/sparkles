@@ -707,6 +707,12 @@ impl PlanInfo {
             self.description
                 .replace_range(i..i + end + 1, " [from statistics]");
         }
+        const PROBED: &str = " [probed ";
+        if let Some(i) = self.description.find(PROBED)
+            && let Some(end) = self.description[i..].find(']')
+        {
+            self.description.replace_range(i..i + end + 1, "");
+        }
         for c in &mut self.children {
             c.redact();
         }
@@ -1769,10 +1775,16 @@ fn run_node<'ctx>(
         }
         Kind::ReifierScan(spec) => {
             let (t, _, probed) = reifier_scan_limited(ctx, spec, &n.vars, None)?;
-            note = Some(format!("[probed {probed} reifier candidates]"));
+            if ctx.snap.mask.is_none() && ctx.graphs.is_none() {
+                note = Some(format!("[probed {probed} reifier candidates]"));
+            }
             let (table, credit) = t.into_fast_parts()?;
             output_fast = Some(credit);
             table
+        }
+        Kind::Slice { limit: Some(0), .. } => {
+            infos.push(describe(ctx, &n.children[0]).skip("LIMIT 0"));
+            Table::empty(n.vars.clone())
         }
         Kind::Slice {
             offset,
@@ -3272,7 +3284,10 @@ pub(super) fn leaf_rows<'ctx>(
             let (t, complete, probed) = reifier_scan_limited(ctx, spec, &n.vars, Some(want))
                 .inspect_err(|_| fail(ctx, n, start, Vec::new()))?;
             let mut rows = finish(t, Vec::new(), complete)?;
-            if let Some((_, info, _)) = &mut rows {
+            if ctx.snap.mask.is_none()
+                && ctx.graphs.is_none()
+                && let Some((_, info, _)) = &mut rows
+            {
                 info.description =
                     format!("{} [probed {probed} reifier candidates]", info.description);
             }
@@ -5368,6 +5383,7 @@ pub(super) struct ReifierScanReader {
     base_done: bool,
     delta_next: Key,
     delta_done: bool,
+    steps: u64,
     pub(super) probed: u64,
 }
 
@@ -5378,6 +5394,7 @@ impl ReifierScanReader {
             base_done: false,
             delta_next: [spec.graph.0, spec.probe_hash, 0, 0],
             delta_done: false,
+            steps: 0,
             probed: 0,
         }
     }
@@ -5508,10 +5525,10 @@ impl ReifierScanReader {
         let mut emitted = 0usize;
 
         while let Some((s, tt, is_base)) = self.next_candidate(ctx, spec) {
-            if self.probed.is_multiple_of(256) {
+            if self.steps.is_multiple_of(256) {
                 ctx.check()?;
             }
-            self.probed += 1;
+            self.steps += 1;
             if let PathEnd::Const(expected_s) = spec.reifier
                 && s != expected_s
             {
@@ -5531,6 +5548,7 @@ impl ReifierScanReader {
             } else if !ctx.snap.delta.ins[spo].contains(&key) {
                 continue;
             }
+            self.probed += 1;
 
             let decode = ctx.charge(0)?;
             let Some(oxrdf::Term::Triple(tr)) = ctx.term_checked_into(tt, &decode)? else {

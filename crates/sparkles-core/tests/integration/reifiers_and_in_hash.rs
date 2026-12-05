@@ -604,17 +604,335 @@ fn ext05_eager_limit_stops_before_decoding_costly_trailing_candidates_and_limit_
         res.mem_peak_bytes
     );
 
-    // LIMIT 0 must return 0 rows without touching any candidate.
-    let q_lim0 = format!(
-        "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> }} }} LIMIT 0"
+    // LIMIT 0 (including positive OFFSET and ORDER BY) must return 0 rows without
+    // touching or decoding any candidate under the tight cap.
+    for q_lim0 in [
+        format!(
+            "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> }} }} LIMIT 0"
+        ),
+        format!(
+            "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> }} }} OFFSET 2 LIMIT 0"
+        ),
+        format!(
+            "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> }} }} ORDER BY ?o OFFSET 2 LIMIT 0"
+        ),
+    ] {
+        let res0 = query(snap.clone(), &q_lim0, &tight)
+            .unwrap_or_else(|e| panic!("LIMIT 0 query failed under tight cap: {q_lim0}: {e}"));
+        assert_eq!(res0.len(), 0);
+        let plan0 = format!("{:?}", res0.plan());
+        assert!(
+            !plan0.contains("probed "),
+            "LIMIT 0 must not decode any candidates: {plan0}"
+        );
+    }
+}
+
+#[test]
+fn ext05_filter_limit_does_not_read_ahead_past_qualifying_row_into_oversized_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+
+    // Candidate 0 is small and fails the filter; candidate 1 is small and passes;
+    // candidates 2..=5 carry 256 KiB literal objects that exceed the 256 KiB cap on decode.
+    let big = "W".repeat(256 << 10);
+    let mut ins = String::from("INSERT DATA { GRAPH <urn:g1> {\n");
+    ins.push_str(&format!(
+        "  <urn:c_00> <{RDF_REIFIES}> <<( <urn:rare> <urn:p> \"skip\" )>> .\n"
+    ));
+    ins.push_str(&format!(
+        "  <urn:c_01> <{RDF_REIFIES}> <<( <urn:rare> <urn:p> \"keep\" )>> .\n"
+    ));
+    for i in 2..=5 {
+        ins.push_str(&format!(
+            "  <urn:c_{i:02}> <{RDF_REIFIES}> <<( <urn:rare> <urn:p> \"{big}\" )>> .\n"
+        ));
+    }
+    ins.push_str("} }");
+    update(&store, &ins, &QueryOptions::default()).unwrap();
+    store.compact().unwrap();
+    drop(store);
+
+    let cold = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let snap = cold.snapshot();
+    assert!(snap.generation.reifiers.file.is_some());
+
+    let q = format!(
+        "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> FILTER(?o = \"keep\") }} }} LIMIT 1"
     );
-    let res0 = query(snap, &q_lim0, &tight).unwrap();
-    assert_eq!(res0.len(), 0);
-    let plan0 = format!("{:?}", res0.plan());
+    let tight = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(256 << 10),
+        ..Default::default()
+    };
+
+    // 1. Eager Slice (delegating through cursor::pull) must not read ahead into <urn:c_02>.
+    let res = query(snap.clone(), &q, &tight)
+        .expect("eager FILTER + LIMIT 1 must not read ahead past qualifying row");
+    let rows: Vec<_> = res.rows().unwrap().into_iter().collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].values()[0].as_ref().unwrap().to_string(),
+        "<urn:c_01>"
+    );
+    assert_eq!(
+        rows[0].values()[1].as_ref().unwrap().to_string(),
+        "\"keep\""
+    );
+    let eager_plan = format!("{:?}", res.plan());
+    assert!(plan_uses_reifier_scan(&eager_plan), "plan: {eager_plan}");
     assert!(
-        !plan0.contains("[probed 1 reifier candidates]"),
-        "LIMIT 0 must not process candidates: {plan0}"
+        eager_plan.contains("[probed 2 reifier candidates]"),
+        "expected exactly 2 candidates probed, got: {eager_plan}"
     );
+
+    // 2. Streaming cursors under both fallback policies and small/large batch sizes.
+    for fallback in [
+        FallbackPolicy::RejectMaterialization,
+        FallbackPolicy::AllowMaterialization,
+    ] {
+        for batch_rows in [1, 64] {
+            let mut cursor = select_cursor(
+                snap.clone(),
+                &q,
+                &tight,
+                &CursorOptions {
+                    batch_rows,
+                    fallback,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("cursor failed ({fallback:?}, batch={batch_rows}): {e}"));
+            let mut got = Vec::new();
+            while let Some(batch) = cursor.next_batch().unwrap() {
+                for i in 0..batch.len() {
+                    got.push(batch.row(i).unwrap().values().to_vec());
+                }
+            }
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0][0].as_ref().unwrap().to_string(), "<urn:c_01>");
+            assert_eq!(got[0][1].as_ref().unwrap().to_string(), "\"keep\"");
+            let cplan = format!("{:?}", cursor.plan());
+            assert!(plan_uses_reifier_scan(&cplan), "plan: {cplan}");
+            assert!(
+                cplan.contains("[probed 2 reifier candidates]"),
+                "cursor ({fallback:?}, batch={batch_rows}) probed past qualifying row: {cplan}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ext05_repeated_reifier_var_skips_oversized_sibling_in_cold_vocab_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+
+    // Place an oversized 256 KiB sibling IRI immediately before `<urn:r_1>` so both share
+    // a front-coded base vocabulary block.
+    let big_sibling = format!("urn:r_0_oversized_{}", "s".repeat(256 << 10));
+    let ins = format!(
+        "INSERT DATA {{\n\
+           <{big_sibling}> <urn:pad> \"x\" .\n\
+           GRAPH <urn:g1> {{\n\
+             <urn:r_1> <{RDF_REIFIES}> <<( <urn:rare> <urn:r_1> <urn:o1> )>> .\n\
+             <urn:r_2> <{RDF_REIFIES}> <<( <urn:rare> <urn:other_p> <urn:o2> )>> .\n\
+           }}\n\
+         }}"
+    );
+    update(&store, &ins, &QueryOptions::default()).unwrap();
+    store.compact().unwrap();
+    drop(store);
+
+    let cold = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let snap = cold.snapshot();
+    assert!(snap.generation.reifiers.file.is_some());
+
+    // 128 KiB cap is well below rebuilding the 256 KiB sibling (which would require ~512 KiB),
+    // while easily admitting the short `<urn:r_1>` match.
+    let tight = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(128 << 10),
+        ..Default::default()
+    };
+    let q = format!(
+        "SELECT ?r ?o WHERE {{ GRAPH <urn:g1> {{ ?r <{RDF_REIFIES}> <<( <urn:rare> ?r ?o )>> }} }}"
+    );
+
+    let res = query(snap.clone(), &q, &tight)
+        .expect("repeated reifier variable must not rebuild oversized sibling IRI");
+    let rows: Vec<_> = res.rows().unwrap().into_iter().collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].values()[0].as_ref().unwrap().to_string(),
+        "<urn:r_1>"
+    );
+    assert_eq!(
+        rows[0].values()[1].as_ref().unwrap().to_string(),
+        "<urn:o1>"
+    );
+    assert!(plan_uses_reifier_scan(&format!("{:?}", res.plan())));
+    assert!(
+        res.mem_peak_bytes <= (128 << 10),
+        "peak {} exceeded 128 KiB cap",
+        res.mem_peak_bytes
+    );
+
+    let mut cursor = select_cursor(
+        snap,
+        &q,
+        &tight,
+        &CursorOptions {
+            fallback: FallbackPolicy::RejectMaterialization,
+            ..Default::default()
+        },
+    )
+    .expect("cursor repeated reifier variable must not rebuild oversized sibling IRI");
+    let mut got = Vec::new();
+    while let Some(batch) = cursor.next_batch().unwrap() {
+        for i in 0..batch.len() {
+            got.push(batch.row(i).unwrap().values().to_vec());
+        }
+    }
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0][0].as_ref().unwrap().to_string(), "<urn:r_1>");
+    assert_eq!(got[0][1].as_ref().unwrap().to_string(), "<urn:o1>");
+}
+
+#[test]
+fn ext05_masked_reifier_scan_hides_probed_counts_in_eager_and_cursor_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+
+    // Keep one visible anchor triple in <urn:g1> so GRAPH <urn:g1> is not pruned to Empty
+    // when all rdf:reifies quads are masked, and also mark <urn:secret_*> with <urn:Secret>
+    // for a partial-mask case alongside one visible <urn:public_0> reifier.
+    let mut ins = String::from("INSERT DATA { GRAPH <urn:g1> {\n");
+    ins.push_str("  <urn:anchor> <urn:tag> \"visible\" .\n");
+    for i in 0..10 {
+        ins.push_str(&format!(
+            "  <urn:secret_{i}> a <urn:Secret> ; <{RDF_REIFIES}> <<( <urn:rare> <urn:p> <urn:v_{i}> )>> .\n"
+        ));
+    }
+    ins.push_str(&format!(
+        "  <urn:public_0> <{RDF_REIFIES}> <<( <urn:rare> <urn:p> <urn:v_public> )>> .\n"
+    ));
+    ins.push_str("} }");
+    update(&store, &ins, &QueryOptions::default()).unwrap();
+    store.compact().unwrap();
+    assert!(store.snapshot().generation.reifiers.file.is_some());
+
+    let hide_all_reifies = GraphAccess::with_triples(
+        Graphs::All,
+        Graphs::none(),
+        TripleRules {
+            rules: vec![Rule {
+                protection: Arc::new(Protection {
+                    name: "hide-reifies".into(),
+                    predicates: Some(vec![RDF_REIFIES.into()]),
+                    classes: None,
+                    subclasses: false,
+                    graphs: None,
+                    pattern: None,
+                    prefixes: Default::default(),
+                    hide_inferences: false,
+                }),
+                read: Graphs::none(),
+                write: Graphs::none(),
+            }],
+            caller: Caller::default(),
+            limits: Limits::default(),
+        },
+    );
+    let hide_secret_class = GraphAccess::with_triples(
+        Graphs::All,
+        Graphs::none(),
+        TripleRules {
+            rules: vec![Rule {
+                protection: Arc::new(Protection {
+                    name: "hide-secret-class".into(),
+                    predicates: None,
+                    classes: Some(vec!["urn:Secret".into()]),
+                    subclasses: false,
+                    graphs: None,
+                    pattern: None,
+                    prefixes: Default::default(),
+                    hide_inferences: false,
+                }),
+                read: Graphs::none(),
+                write: Graphs::none(),
+            }],
+            caller: Caller::default(),
+            limits: Limits::default(),
+        },
+    );
+    let snap = store.snapshot();
+
+    for (access, expected_rows, label) in [
+        (hide_all_reifies, 0usize, "all-hidden"),
+        (hide_secret_class, 1usize, "partial-hidden"),
+    ] {
+        let masked_opts = QueryOptions {
+            no_cache: true,
+            graphs: Some(Arc::new(access)),
+            ..Default::default()
+        };
+        for q in [
+            format!(
+                "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> }} }}"
+            ),
+            format!(
+                "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> }} }} LIMIT 1"
+            ),
+        ] {
+            // Eager execution (full and LIMIT) must not leak masked candidate counts.
+            let eager = query(snap.clone(), &q, &masked_opts).unwrap();
+            assert_eq!(eager.len(), expected_rows, "{label}: {q}");
+            let eager_plan = format!("{:?}", eager.plan());
+            assert!(
+                plan_uses_reifier_scan(&eager_plan),
+                "{label} eager plan: {eager_plan}"
+            );
+            assert!(
+                !eager_plan.contains("probed") && !eager_plan.contains("reifier candidates"),
+                "{label} masked eager plan leaked hidden candidate count: {eager_plan}"
+            );
+
+            // Cursor execution under both fallback policies must not leak masked candidate counts.
+            for fallback in [
+                FallbackPolicy::AllowMaterialization,
+                FallbackPolicy::RejectMaterialization,
+            ] {
+                let mut cursor = select_cursor(
+                    snap.clone(),
+                    &q,
+                    &masked_opts,
+                    &CursorOptions {
+                        fallback,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let mut count = 0usize;
+                while let Some(batch) = cursor.next_batch().unwrap() {
+                    count += batch.len();
+                }
+                assert_eq!(count, expected_rows, "{label} cursor {fallback:?}: {q}");
+                let plan_dbg = format!("{:?}", cursor.plan());
+                let plan_json = cursor.plan_json().unwrap();
+                assert!(
+                    plan_uses_reifier_scan(&plan_dbg),
+                    "{label} cursor plan: {plan_dbg}"
+                );
+                assert!(
+                    !plan_dbg.contains("probed")
+                        && !plan_dbg.contains("reifier candidates")
+                        && !plan_json.contains("probed")
+                        && !plan_json.contains("reifier candidates"),
+                    "{label} masked cursor plan ({fallback:?}) leaked hidden candidate count: {plan_json}"
+                );
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

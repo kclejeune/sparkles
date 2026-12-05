@@ -3727,30 +3727,17 @@ impl Ctx {
     }
 
     /// Look up an IRI's canonical `Id` in the snapshot or query-local vocabulary without
-    /// inserting a new local entry, charging both base vocabulary reconstruction scratch
-    /// and (for IRIs over 255 bytes) key buffer scratch against this query's memory budget.
+    /// inserting a new local entry or rebuilding sibling vocabulary entries, checking live
+    /// controls and charging key buffer scratch for IRIs over 255 bytes against this
+    /// query's memory budget.
     pub(super) fn lookup_existing_iri_checked(&self, iri: &str) -> Result<Option<Id>> {
         self.check()?;
         let lookup_key_charged = |key: &[u8]| -> Result<Option<Id>> {
-            let vocab_scratch = self.charge(0)?;
-            if let Ok(i) = self.snap.generation.vocab.find_with_checked(key, |need| {
-                let bytes = u64::try_from(need)
-                    .ok()
-                    .and_then(|n| n.checked_mul(2))
-                    .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
-                vocab_scratch.resize(bytes)
-            })? {
-                return Ok(Some(Id::vocab(i)));
-            }
-            drop(vocab_scratch);
-            if let Some(i) = self
-                .snap
-                .generation
-                .dvocab
-                .find(key)
-                .filter(|&i| i < self.snap.dvocab_len)
+            if let Some(id) =
+                self.snap
+                    .lookup_key_controlled(key, |_, _| Ok(()), |_| Ok(()), || self.check())?
             {
-                return Ok(Some(Id::delta(i)));
+                return Ok(Some(id));
             }
             Ok(self.local.read().find(key).map(Id::local))
         };

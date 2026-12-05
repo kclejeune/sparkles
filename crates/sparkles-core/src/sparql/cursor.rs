@@ -5564,8 +5564,10 @@ impl Operator {
                 } => {
                     let mut b = Buffer::new(ctx, &self.vars, cap)?;
                     self.done = reader.fill_batch(ctx, spec, &self.vars, &mut b.table, cap)?;
-                    self.info.description =
-                        format!("{base_desc} [probed {} reifier candidates]", reader.probed);
+                    if ctx.snap.mask.is_none() && ctx.graphs.is_none() {
+                        self.info.description =
+                            format!("{base_desc} [probed {} reifier candidates]", reader.probed);
+                    }
                     b.reconcile()?;
                     Some(b)
                 }

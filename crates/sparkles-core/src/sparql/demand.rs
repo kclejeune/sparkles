@@ -338,6 +338,19 @@ pub(super) fn reads_ahead(ctx: &Ctx, node: &Node) -> bool {
     matches!(node.kind, Kind::Filter(_))
         && !ctx.calls_extensions
         && plain(node, &mut MAX_NODES.clone())
+        && !contains_reifier_scan(node, &mut MAX_NODES.clone())
+}
+
+/// A `ReifierScan` decodes arbitrarily large triple terms per candidate row, so a FILTER
+/// above it must honor its consumer's exact demand rather than scaling read-ahead batches
+/// on row-count heuristics alone.
+fn contains_reifier_scan(node: &Node, left: &mut usize) -> bool {
+    if *left == 0 {
+        return true;
+    }
+    *left -= 1;
+    matches!(node.kind, Kind::ReifierScan(_))
+        || node.children.iter().any(|c| contains_reifier_scan(c, left))
 }
 
 /// Whether a branch holds only operators whose order of evaluation nothing observes:

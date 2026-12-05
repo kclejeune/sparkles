@@ -3962,21 +3962,28 @@ impl<'a> Planner<'a> {
                 }
             };
 
+            let count_prefix = |perm: Perm, prefix: &[u64]| -> Result<u64> {
+                if let Some(held) = self.branch_payload.borrow().as_ref() {
+                    let (n, _) = snap.count_prepared_with_work(perm, prefix, held.preparation())?;
+                    Ok(n)
+                } else {
+                    snap.count(perm, prefix)
+                }
+            };
             let selective = match t.t[0] {
                 PT::C(sid) => {
-                    let scan_est = snap.count(Perm::Gspo, &[graph.0, sid.0, reifies_id.0])?;
+                    let scan_est = count_prefix(Perm::Gspo, &[graph.0, sid.0, reifies_id.0])?;
                     (candidates == 0 && scan_est > 0) || candidates.saturating_mul(2) < scan_est
                 }
                 PT::V(_) => {
                     if candidates == 0 || candidates <= 64 {
                         true
                     } else {
-                        let g_count = snap.count(Perm::Gspo, &[graph.0])?;
-                        let p_count = snap
-                            .predicate_count(Perm::Pso, &[reifies_id.0])
-                            .unwrap_or_else(|| {
-                                snap.count(Perm::Pso, &[reifies_id.0]).unwrap_or(u64::MAX)
-                            });
+                        let g_count = count_prefix(Perm::Gspo, &[graph.0])?;
+                        let p_count = match snap.predicate_count(Perm::Pso, &[reifies_id.0]) {
+                            Some(n) => n,
+                            None => count_prefix(Perm::Pso, &[reifies_id.0])?,
+                        };
                         let scan_est = g_count.min(p_count);
                         candidates.saturating_mul(2) <= scan_est
                     }
@@ -9924,5 +9931,136 @@ mod reifier_checked_planning_tests {
             n.operator() == "ReifierScan" || n.children.iter().any(has_reifier_scan)
         }
         assert!(has_reifier_scan(&plan_full));
+    }
+
+    #[test]
+    fn checked_reifier_fusion_counts_cold_partial_base_range_under_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let long_iri = format!("urn:cold-long-endpoint:{}", "x".repeat(128 << 10));
+        let mut ins = String::from("INSERT DATA {\n");
+        // Insert noise triples before and after `<urn:c_0>` in the default graph so the
+        // GSPO lookup for `(default_graph, <urn:c_0>, rdf:reifies)` hits a partial base block.
+        for i in 0..300 {
+            ins.push_str(&format!("  <urn:a_{i:04}> <urn:noise> <urn:v_{i:04}> .\n"));
+        }
+        for i in 0..20 {
+            ins.push_str(&format!(
+                "  <urn:c_{i}> <{RDF_REIFIES}> <<( <{long_iri}> <urn:p> <urn:o_{i}> )>> .\n"
+            ));
+        }
+        for i in 0..300 {
+            ins.push_str(&format!("  <urn:z_{i:04}> <urn:noise> <urn:v_{i:04}> .\n"));
+        }
+        ins.push('}');
+        update(&store, &ins, &QueryOptions::default()).unwrap();
+        store.compact().unwrap();
+        drop(store);
+
+        let setup = |dir_path: &std::path::Path, cap: u64| {
+            let cold = Store::open(dir_path, StoreOptions::default()).unwrap();
+            let snap = cold.snapshot();
+            assert!(snap.generation.reifiers.file.is_some());
+            let prep = Preparation::new(Control::none(), cap).unwrap();
+            let mut ctx = Ctx::new(snap);
+            ctx.source_preparation = Some(prep.clone());
+            let reifies_id =
+                ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(RDF_REIFIES)));
+            let long_id =
+                ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(long_iri.clone())));
+            let c0_id = ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:c_0")));
+            let t_var = ctx.var(" tt");
+            let p_var = ctx.var("p");
+            let o_var = ctx.var("o");
+            (
+                cold, prep, ctx, reifies_id, long_id, c0_id, t_var, p_var, o_var,
+            )
+        };
+
+        // 1. Cold partial base range under a 64 KiB cap (smaller than 128 KiB `<long_iri>`):
+        //    prepared count succeeds within budget, selectivity declines without copying
+        //    `<long_iri>`, and transient count scratch is released.
+        {
+            let (_cold, prep, ctx, reifies_id, long_id, c0_id, t_var, p_var, o_var) =
+                setup(dir.path(), 64 << 10);
+            let planner = Planner::new(&ctx);
+            planner
+                .branch_payload
+                .replace(Some(prep.reserve(0).unwrap()));
+            let mut triples = planner.planning_vec::<Triple>().unwrap();
+            triples
+                .push(Triple {
+                    t: [PT::C(c0_id), PT::C(reifies_id), PT::V(t_var)],
+                    graph: ActiveGraph::Default,
+                    src: None,
+                })
+                .unwrap();
+            let mut unpacks = planner.planning_vec::<UnpackItem>().unwrap();
+            unpacks
+                .push(UnpackItem {
+                    t: t_var,
+                    parts: [PT::C(long_id), PT::V(p_var), PT::V(o_var)],
+                })
+                .unwrap();
+            let paths = planner.planning_vec::<PathItem>().unwrap();
+            let mut nodes = planner.planning_vec::<Node>().unwrap();
+            let used_before = prep.inner_used();
+            let (res, largest) = {
+                let mut out = None;
+                let max_alloc = crate::test_alloc::record_largest(|| {
+                    out = Some(planner.fuse_reifier_scans(
+                        &mut triples,
+                        &mut unpacks,
+                        &paths,
+                        &mut nodes,
+                        &[],
+                    ));
+                });
+                (out.unwrap(), max_alloc)
+            };
+            res.expect("cold partial base range decline should succeed within 64 KiB cap");
+            assert!(nodes.is_empty());
+            assert_eq!(prep.inner_used(), used_before);
+            assert!(
+                largest < (64 << 10),
+                "cold partial base decline allocated {largest} bytes"
+            );
+        }
+
+        // 2. Cold partial base range with only 32 bytes of Preparation headroom left:
+        //    must refuse with BudgetExceeded during the prepared count rather than doing
+        //    an unlimited cold edge-block decode.
+        {
+            let (_cold, prep, ctx, reifies_id, long_id, c0_id, t_var, p_var, o_var) =
+                setup(dir.path(), 64 << 10);
+            let planner = Planner::new(&ctx);
+            planner
+                .branch_payload
+                .replace(Some(prep.reserve(0).unwrap()));
+            let mut triples = planner.planning_vec::<Triple>().unwrap();
+            triples
+                .push(Triple {
+                    t: [PT::C(c0_id), PT::C(reifies_id), PT::V(t_var)],
+                    graph: ActiveGraph::Default,
+                    src: None,
+                })
+                .unwrap();
+            let mut unpacks = planner.planning_vec::<UnpackItem>().unwrap();
+            unpacks
+                .push(UnpackItem {
+                    t: t_var,
+                    parts: [PT::C(long_id), PT::V(p_var), PT::V(o_var)],
+                })
+                .unwrap();
+            let paths = planner.planning_vec::<PathItem>().unwrap();
+            let mut nodes = planner.planning_vec::<Node>().unwrap();
+            let _pin = prep.reserve(prep.room().saturating_sub(32)).unwrap();
+            let res =
+                planner.fuse_reifier_scans(&mut triples, &mut unpacks, &paths, &mut nodes, &[]);
+            assert!(
+                matches!(res, Err(Error::BudgetExceeded(_))),
+                "expected BudgetExceeded on cold partial base count with 32 B headroom, got {res:?}"
+            );
+        }
     }
 }
