@@ -1329,7 +1329,7 @@ pub(super) fn run_lateral(
                         for &rr in right_rows {
                             if pair_steps.is_multiple_of(4096) {
                                 #[cfg(test)]
-                                if pair_steps == 4096 {
+                                if pair_steps > 0 {
                                     PAIR_EXPAND_HOOK.with(|h| {
                                         if let Some(f) = h.borrow_mut().as_mut() {
                                             f();
@@ -1768,7 +1768,7 @@ fn eval_exists_batch<'a>(
         Err(err) => return Err(err),
     };
     let mut answers = vec![None; t.len()];
-    let mut fallback_rows: Vec<usize> = Vec::new();
+    let mut fallback_rows: Vec<usize> = Vec::with_capacity(t.len());
     let mut batched_any = false;
 
     for tag @ (mask, has_special) in bucket_order {

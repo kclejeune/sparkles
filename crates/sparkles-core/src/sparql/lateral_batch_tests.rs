@@ -978,8 +978,8 @@ fn lateral_high_fanout_group_honors_cancellation() {
 
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel_trigger = Arc::clone(&cancelled);
-    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let fired_trigger = Arc::clone(&fired);
+    let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_counter = Arc::clone(&hook_calls);
 
     struct ClearHook;
     impl Drop for ClearHook {
@@ -989,7 +989,7 @@ fn lateral_high_fanout_group_honors_cancellation() {
     }
     PAIR_EXPAND_HOOK.with(|h| {
         *h.borrow_mut() = Some(Box::new(move || {
-            fired_trigger.store(true, Ordering::Release);
+            hook_counter.fetch_add(1, Ordering::AcqRel);
             cancel_trigger.store(true, Ordering::Release);
         }));
     });
@@ -1008,9 +1008,10 @@ fn lateral_high_fanout_group_honors_cancellation() {
         Err(e) => e,
         Ok(r) => panic!("expected Cancelled mid-expansion, got {} rows", r.len()),
     };
-    assert!(
-        fired.load(Ordering::Acquire),
-        "cancellation hook must trigger mid-expansion inside the pair loop"
+    assert_eq!(
+        hook_calls.load(Ordering::Acquire),
+        1,
+        "pair-loop ctx.check()? must abort immediately after the first 4096-pair hook (fixture has 20,000 > 8,192 pairs)"
     );
     assert!(matches!(err, crate::error::Error::Cancelled), "{err:?}");
     assert_eq!(
