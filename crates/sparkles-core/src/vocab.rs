@@ -2783,6 +2783,8 @@ struct FsstWriter {
     batch_bytes: usize,
     /// the most bytes of suffixes held at once, for tests
     peak_bytes: usize,
+    /// number of completed [`VocabWriter::flush_fsst`] runs
+    flushes: u64,
 }
 
 impl VocabWriter {
@@ -2797,8 +2799,14 @@ impl VocabWriter {
             ents: Vec::with_capacity(FSST_BATCH),
             batch_bytes: FSST_BATCH_BYTES,
             peak_bytes: 0,
+            flushes: 0,
         }));
         Ok(w)
+    }
+
+    /// Number of completed FSST batch flushes executed by this writer so far.
+    pub(crate) fn fsst_flushes(&self) -> u64 {
+        self.fsst.as_ref().map_or(0, |f| f.flushes)
     }
 
     pub fn create(dir: &Path) -> Result<VocabWriter> {
@@ -2946,6 +2954,7 @@ impl VocabWriter {
         }
         f.bytes.clear();
         f.ents.clear();
+        f.flushes += 1;
         Ok(())
     }
 

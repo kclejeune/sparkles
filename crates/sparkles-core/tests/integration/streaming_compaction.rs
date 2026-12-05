@@ -1185,19 +1185,18 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
     let spo_done_tx = Mutex::new(Some(spo_done_tx));
     let spo_done_rx = Mutex::new(spo_done_rx);
     let spo_done = Arc::new(AtomicBool::new(false));
-    let (pacing_tx, pacing_rx) = std::sync::mpsc::channel::<()>();
-    let pacing_tx = Mutex::new(Some(pacing_tx));
-    let pacing_rx = Mutex::new(pacing_rx);
-    let pacing_entered = Arc::new(AtomicBool::new(false));
+    let spo_received = Arc::new(AtomicBool::new(false));
+    let pos_pacing_entered = Arc::new(AtomicBool::new(false));
     let fired = Arc::new(AtomicBool::new(false));
     let err_fired_at: Arc<Mutex<Option<Instant>>> = Default::default();
 
-    // Deterministic handshake across production peers in Batch 0 ([Spo, Pso, Pos, Osp]):
+    // Deterministic handshake across production peers in Batch 0 ([Spo, Pso, Pos, Osp]) using
+    // the normal production `compaction_interrupt_with_hooks` callback (no `peer_stop` bypass):
     // 1. `Spo` finishes `w.finish()` (flushing `spo.dat` >= 80 KiB) and signals `spo_done`.
     // 2. `Pos` waits for `spo_done`, then enters its block loop and hits `check_stop()?`,
-    //    entering the >= 8s production write-rate pacing wait and signaling `pacing_entered`.
-    // 3. `Pso` waits for `pacing_entered`, records `err_fired_at`, sets `peer_stop`, and
-    //    returns the injected I/O error; `Pos` must wake promptly rather than sleeping >= 8s.
+    //    entering the >= 8s production write-rate pacing wait (`remaining > 3s`), which wakes `Pso`.
+    // 3. `Pso` observes `streaming-full-pos-pacing-enter`, records `err_fired_at`, sets
+    //    `peer_stop`, and returns the injected I/O error; `Pos` must wake promptly (<3s).
     store.set_failpoint(
         "streaming-full-after-spo-finish",
         Some(Arc::new({
@@ -1212,19 +1211,23 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
     );
     store.set_failpoint(
         "streaming-full-before-pos-loop",
-        Some(Arc::new(move |_| {
-            let _ = spo_done_rx.lock().recv_timeout(Duration::from_secs(5));
+        Some(Arc::new({
+            let spo_received = spo_received.clone();
+            move |_| {
+                let got = spo_done_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .is_ok();
+                spo_received.store(got, Ordering::SeqCst);
+            }
         })),
     );
     store.set_failpoint(
-        "streaming-full-peer-pacing-enter",
+        "streaming-full-pos-pacing-enter",
         Some(Arc::new({
-            let pacing_entered = pacing_entered.clone();
+            let pos_pacing_entered = pos_pacing_entered.clone();
             move |_| {
-                pacing_entered.store(true, Ordering::SeqCst);
-                if let Some(tx) = pacing_tx.lock().take() {
-                    let _ = tx.send(());
-                }
+                pos_pacing_entered.store(true, Ordering::SeqCst);
             }
         })),
     );
@@ -1234,7 +1237,6 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
             let fired = fired.clone();
             let err_fired_at = err_fired_at.clone();
             move |_| {
-                let _ = pacing_rx.lock().recv_timeout(Duration::from_secs(5));
                 *err_fired_at.lock() = Some(Instant::now());
                 fired.store(true, Ordering::SeqCst);
             }
@@ -1254,7 +1256,7 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
         .elapsed();
     store.set_failpoint("streaming-full-after-spo-finish", None);
     store.set_failpoint("streaming-full-before-pos-loop", None);
-    store.set_failpoint("streaming-full-peer-pacing-enter", None);
+    store.set_failpoint("streaming-full-pos-pacing-enter", None);
     store.set_failpoint("streaming-full-mid-perm-io-error", None);
 
     assert!(
@@ -1262,8 +1264,12 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
         "expected Spo peer to flush spo.dat before Pos entered pacing"
     );
     assert!(
-        pacing_entered.load(Ordering::SeqCst),
-        "expected production peer to enter write-rate pacing before PSO error fired"
+        spo_received.load(Ordering::SeqCst),
+        "Pos timed out waiting for Spo peer to finish spo.dat"
+    );
+    assert!(
+        pos_pacing_entered.load(Ordering::SeqCst),
+        "timed out waiting for Pos peer to enter production write-rate pacing with >3s remaining"
     );
     assert!(fired.load(Ordering::SeqCst));
     assert!(
@@ -1488,14 +1494,15 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
     }
 
     // 3. Mid-stream FSST batch flush (>64 MiB of suffixes across >FC_BLOCK keys):
-    //    - Refusing arm (220 MiB, 1 thread): input-only peak across all 32 x 2.2 MB literals
-    //      stays <= ~110 MiB (so omitting encoded-output/encoder overlap would pass), whereas
-    //      full batch-flush overlap accounting passes preflight, training, and a full FC_BLOCK
-    //      (16 pushed keys) before refusing specifically at FSST batch-flush admission (~257 MiB),
-    //      leaving on-disk `CURRENT` intact.
-    //    - Adjacent passing arm (512 MiB, 1 thread) on the same store: pushes all 67 keys,
-    //      executes a mid-stream `flush_fsst()` once >64 MiB accumulates, completes via streaming,
-    //      and passes `sparkles check`.
+    //    - 31 x 2.1 MB literals + 1 x 8.0 MB literal on the 32nd key (the exact `FC_BLOCK * 2`
+    //      key crossing 64 MiB that triggers `VocabWriter::flush_fsst()`).
+    //    - Refusing arm (320 MiB, 1 thread): input-only peak stays <= ~204 MiB (so omitting
+    //      encoded-output/encoder overlap would pass), keys 0..30 fit (~272 MiB < 320 MiB), and
+    //      the 32nd flush-triggering key refuses specifically at flush-push admission (~450 MiB),
+    //      observing 0 actual `VocabWriter::flush_fsst()` runs and leaving `CURRENT` intact.
+    //    - Adjacent passing arm (640 MiB, 1 thread) on the same store: pushes all 67 keys,
+    //      observes the actual `VocabWriter::flush_fsst()` inside `push_fsst` (count == 1),
+    //      completes via streaming, and passes `sparkles check`.
     let flush_store = Store::open(
         &flush_root,
         StoreOptions {
@@ -1509,13 +1516,17 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         },
     )
     .unwrap();
-    let chunk_val = "z".repeat(2_200_000);
-    let mut big_nt = String::with_capacity(32 * 2_200_100);
-    for i in 0..32 {
+    let chunk_val = "z".repeat(2_100_000);
+    let flush_trigger_val = "z".repeat(8_000_000);
+    let mut big_nt = String::with_capacity(31 * 2_100_100 + 8_000_100);
+    for i in 0..31 {
         big_nt.push_str(&format!(
             "<urn:f{i:02}> <urn:p> \"f{i:02}_{chunk_val}\" .\n"
         ));
     }
+    big_nt.push_str(&format!(
+        "<urn:f31> <urn:p> \"f31_{flush_trigger_val}\" .\n"
+    ));
     flush_store
         .load(&[Source::from_bytes(
             big_nt.into_bytes(),
@@ -1528,7 +1539,7 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
     let before_current = std::fs::read_to_string(flush_root.join("CURRENT")).unwrap();
     let flush_trained = Arc::new(AtomicBool::new(false));
     let refused_keys = Arc::new(AtomicUsize::new(0));
-    let refused_at_batch = Arc::new(AtomicBool::new(false));
+    let refused_at_flush_push = Arc::new(AtomicBool::new(false));
     let refused_mid_flushes = Arc::new(AtomicUsize::new(0));
     flush_store.set_failpoint(
         "streaming-full-after-fsst-train",
@@ -1549,11 +1560,11 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         })),
     );
     flush_store.set_failpoint(
-        "streaming-full-fsst-batch-refused",
+        "streaming-full-fsst-flush-refused",
         Some(Arc::new({
-            let refused_at_batch = refused_at_batch.clone();
+            let refused_at_flush_push = refused_at_flush_push.clone();
             move |_| {
-                refused_at_batch.store(true, Ordering::SeqCst);
+                refused_at_flush_push.store(true, Ordering::SeqCst);
             }
         })),
     );
@@ -1571,7 +1582,7 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         .compact_with(&CompactOptions {
             partial: Some(PartialMode::Off),
             threads: Some(1),
-            max_memory_bytes: Some(220 << 20),
+            max_memory_bytes: Some(320 << 20),
             progress: Some(Arc::new({
                 let refuse_msgs = refuse_msgs.clone();
                 move |m: &str| refuse_msgs.lock().push(m.to_string())
@@ -1581,7 +1592,7 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         .unwrap_err();
     flush_store.set_failpoint("streaming-full-after-fsst-train", None);
     flush_store.set_failpoint("streaming-full-after-fsst-key", None);
-    flush_store.set_failpoint("streaming-full-fsst-batch-refused", None);
+    flush_store.set_failpoint("streaming-full-fsst-flush-refused", None);
     flush_store.set_failpoint("streaming-full-after-fsst-mid-flush", None);
     let refused_collected = refuse_msgs.lock().clone();
     let pushed_before_refusal = refused_keys.load(Ordering::SeqCst);
@@ -1590,24 +1601,24 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         "mid-stream FSST flush refusal must pass training first"
     );
     assert!(
-        refused_at_batch.load(Ordering::SeqCst),
-        "expected refusal specifically at FSST batch-flush admission"
+        refused_at_flush_push.load(Ordering::SeqCst),
+        "expected refusal specifically on the flush-triggering FSST push admission"
     );
     assert_eq!(
         refused_mid_flushes.load(Ordering::SeqCst),
         0,
-        "refusing arm must abort before executing an unadmitted mid-stream FSST flush"
+        "refusing arm must abort before executing an unadmitted VocabWriter::flush_fsst()"
     );
-    assert!(
-        (16..67).contains(&pushed_before_refusal),
-        "expected refusal inside FSST batch growth after >=1 FC_BLOCK (16 keys) and before all 67 keys, saw {pushed_before_refusal}"
+    assert_eq!(
+        pushed_before_refusal, 31,
+        "expected all 31 pre-flush keys to succeed before the 32nd flush-triggering key refused"
     );
     match err {
         sparkles_core::Error::BudgetExceeded(b) => {
-            assert_eq!(b.limit, 220 << 20);
+            assert_eq!(b.limit, 320 << 20);
             assert!(
-                b.requested > 220 << 20,
-                "expected mid-stream FSST batch refusal >220 MiB, got {b:?}"
+                b.requested > 320 << 20,
+                "expected mid-stream FSST flush-push refusal >320 MiB, got {b:?}"
             );
         }
         other => panic!("expected BudgetExceeded at mid-stream FSST batch flush, got {other}"),
@@ -1664,7 +1675,7 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         .compact_with(&CompactOptions {
             partial: Some(PartialMode::Off),
             threads: Some(1),
-            max_memory_bytes: Some(512 << 20),
+            max_memory_bytes: Some(640 << 20),
             progress: Some(Arc::new({
                 let flush_msgs = flush_msgs.clone();
                 move |m: &str| flush_msgs.lock().push(m.to_string())
@@ -1685,9 +1696,10 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         67,
         "expected passing arm to push all 67 FSST vocab keys across the mid-stream flush"
     );
-    assert!(
-        passed_mid_flushes.load(Ordering::SeqCst) >= 1,
-        "expected passing arm to execute at least one mid-stream FSST batch flush"
+    assert_eq!(
+        passed_mid_flushes.load(Ordering::SeqCst),
+        1,
+        "expected passing arm to observe exactly 1 actual mid-stream VocabWriter::flush_fsst()"
     );
     assert_eq!(rep.quads, 33);
     assert_eq!(

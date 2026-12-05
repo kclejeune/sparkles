@@ -544,6 +544,9 @@ impl PatternCollector {
         }
         if self.cur != Some(k[0]) {
             self.subject_done();
+            if self.skipped.is_some() {
+                return;
+            }
             self.cur = Some(k[0]);
         }
         let set = &mut self.sets[usize::from(!Scope::Default.accepts(k[3]))];
