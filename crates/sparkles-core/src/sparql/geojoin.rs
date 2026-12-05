@@ -682,7 +682,7 @@ mod on {
     fn connected_vars(n: &Node, geometry: VarId) -> FxHashSet<VarId> {
         fn inputs(n: &Node, out: &mut Vec<Vec<VarId>>) {
             match &n.kind {
-                Kind::Join { .. } => {
+                Kind::Join { .. } | Kind::RangeJoin { .. } => {
                     for child in &n.children {
                         inputs(child, out);
                     }
@@ -756,6 +756,15 @@ mod on {
                 .children
                 .iter()
                 .all(|c| flatten(c, ctx, connected, leaves, filters)),
+            Kind::RangeJoin { expr, .. } => {
+                if !liftable(std::slice::from_ref(expr), &n.certain) {
+                    return false;
+                }
+                filters.push(expr.clone());
+                n.children
+                    .iter()
+                    .all(|c| flatten(c, ctx, connected, leaves, filters))
+            }
             Kind::Sort(_) => flatten(&n.children[0], ctx, connected, leaves, filters),
             Kind::Filter(es) if liftable(es, &n.children[0].certain) => {
                 filters.extend(es.iter().cloned());

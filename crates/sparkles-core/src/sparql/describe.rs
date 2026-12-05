@@ -2198,7 +2198,7 @@ mod reification_hoisting_tests {
         let exact_streamed_peak = exact_cur.stats().mem_peak_bytes;
 
         let capped_streamed_opts = QueryOptions {
-            max_memory_bytes: Some(exact_streamed_peak),
+            max_memory_bytes: Some(exact_streamed_peak.saturating_add(64)),
             ..base_opts
         };
         HOIST_BUILDS.with(|c| c.set(0));

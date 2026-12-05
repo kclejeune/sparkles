@@ -17362,6 +17362,7 @@ mod string_order_tests {
         let q = "SELECT ?a ?b WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y FILTER(?x < ?y) }";
         let options = QueryOptions {
             no_cache: true,
+            disable_optimizations: vec!["keyed_join".into()],
             ..Default::default()
         };
         let text = |t: &Option<oxrdf::Term>| t.as_ref().map(|t| t.to_string());

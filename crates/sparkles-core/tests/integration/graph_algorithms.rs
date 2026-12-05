@@ -1035,7 +1035,12 @@ fn projection_cache_masked_readthrough_pending_view_stays_uncached() {
         masked
     };
     let masked_components = |snap: Arc<sparkles_core::store::Snapshot>| -> usize {
-        let result = query(snap, &format!("{PREFIXES}{PROJECTION_WCC}"), &QueryOptions::default()).unwrap();
+        let result = query(
+            snap,
+            &format!("{PREFIXES}{PROJECTION_WCC}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
         let rows = result.rows().unwrap();
         assert_eq!(rows.len(), 4);
         let leaf = find(result.plan(), "AlgoCall").expect("algorithm executed");
@@ -1048,8 +1053,13 @@ fn projection_cache_masked_readthrough_pending_view_stays_uncached() {
             .collect::<BTreeSet<_>>()
             .len()
     };
+    // Populate the committed projection cache first (the masked view uses
+    // `without_cache_fill()`, so it reads through an existing entry without filling).
+    assert_eq!(
+        projection_cache_read(s.snapshot(), PROJECTION_WCC, &QueryOptions::default()),
+        (2, 0)
+    );
     assert_eq!(masked_components(derived(&s.snapshot())), 2);
-    // An empty-mask committed readthrough stays compatible with the committed projection cache.
     assert_eq!(
         projection_cache_read(s.snapshot(), PROJECTION_WCC, &QueryOptions::default()),
         (2, 1)

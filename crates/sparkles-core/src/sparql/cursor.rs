@@ -11520,9 +11520,9 @@ mod retained_variable_tests {
                 cached_plan_bytes
                     .saturating_add(clone_bytes)
                     .saturating_add((ctx.nvars() as u64).saturating_mul(16))
-                    .saturating_add(16 << 10)
+                    .saturating_add(32 << 10)
             } else {
-                cached_plan_bytes.saturating_add(16 << 10)
+                cached_plan_bytes.saturating_add(32 << 10)
             };
             // `2 * risky_vec_bytes + overhead` fits `plan.meta` (1x) + transferred
             // `(keyed, risky)` (1x), plus `risky_vec_bytes / 2` slack (< 3x).

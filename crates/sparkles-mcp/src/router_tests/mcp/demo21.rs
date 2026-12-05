@@ -2552,10 +2552,8 @@ graphs = ["{g_pub}"]
                             // releases `metadata_publish_gate`, never blocking on `writer`
                             // and never racing with the post-gate lock-free `current` swap).
                             if ds_rev.store.commit(head_before + 1).is_some() {
-                                snap_out.store(
-                                    head_before + 1,
-                                    std::sync::atomic::Ordering::Release,
-                                );
+                                snap_out
+                                    .store(head_before + 1, std::sync::atomic::Ordering::Release);
                             } else {
                                 snap_out.store(
                                     ds_rev.store.snapshot().commit,

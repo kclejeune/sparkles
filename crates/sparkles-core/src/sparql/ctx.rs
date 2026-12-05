@@ -2519,8 +2519,12 @@ impl Ctx {
     pub(crate) fn memory_lease(&self, bytes: u64) -> Result<QueryMemoryLease> {
         self.check()?;
         let ledger = self.memory();
-        let owner = ledger.owner(self.grant())?;
-        ledger.reserve(&owner, self.mem_limit, bytes, false)?;
+        let owner = ledger
+            .owner(self.grant())
+            .inspect_err(|e| self.note_mem_refusal(e))?;
+        ledger
+            .reserve(&owner, self.mem_limit, bytes, false)
+            .inspect_err(|e| self.note_mem_refusal(e))?;
         Ok(QueryMemoryLease {
             ledger: ledger.clone(),
             owner,
@@ -3417,10 +3421,15 @@ impl Ctx {
     pub(super) fn check_output_bytes(&self, rows: usize, width: usize) -> Result<()> {
         let bytes = table_bytes(rows, width);
         if let Some(checked) = self.fast_admit(bytes, false) {
-            return checked;
+            return checked.inspect_err(|e| self.note_mem_refusal(e));
         }
-        let owner = self.memory().owner(self.grant())?;
-        self.memory().check_output(&owner, self.mem_limit, bytes)
+        let owner = self
+            .memory()
+            .owner(self.grant())
+            .inspect_err(|e| self.note_mem_refusal(e))?;
+        self.memory()
+            .check_output(&owner, self.mem_limit, bytes)
+            .inspect_err(|e| self.note_mem_refusal(e))
     }
 
     pub(crate) fn check_output_rows(&self, rows: usize) -> Result<()> {
@@ -3441,8 +3450,12 @@ impl Ctx {
     /// context also retains its admitted pool peak until the context drops.
     pub(super) fn output_lease(&self, bytes: u64) -> Result<QueryMemoryLease> {
         let ledger = self.memory();
-        let owner = ledger.owner(self.grant())?;
-        ledger.reserve(&owner, self.mem_limit, bytes, false)?;
+        let owner = ledger
+            .owner(self.grant())
+            .inspect_err(|e| self.note_mem_refusal(e))?;
+        ledger
+            .reserve(&owner, self.mem_limit, bytes, false)
+            .inspect_err(|e| self.note_mem_refusal(e))?;
         Ok(QueryMemoryLease {
             ledger: ledger.clone(),
             owner,
@@ -6848,8 +6861,12 @@ impl OwnedCharge {
     }
     pub(crate) fn new(ctx: &Arc<Ctx>, bytes: u64) -> Result<Self> {
         let ledger = ctx.memory();
-        let owner = ledger.owner(ctx.grant())?;
-        ledger.reserve(&owner, ctx.mem_limit, bytes, false)?;
+        let owner = ledger
+            .owner(ctx.grant())
+            .inspect_err(|e| ctx.note_mem_refusal(e))?;
+        ledger
+            .reserve(&owner, ctx.mem_limit, bytes, false)
+            .inspect_err(|e| ctx.note_mem_refusal(e))?;
         Ok(Self {
             ctx: ctx.clone(),
             lease: QueryMemoryLease {
@@ -6871,7 +6888,9 @@ impl OwnedCharge {
         })
     }
     pub(crate) fn resize(&mut self, bytes: u64) -> Result<()> {
-        self.lease.resize(self.ctx.mem_limit, bytes)
+        self.lease
+            .resize(self.ctx.mem_limit, bytes)
+            .inspect_err(|e| self.ctx.note_mem_refusal(e))
     }
 
     /// Resize this owned charge to `target`, atomically transferring already-admitted

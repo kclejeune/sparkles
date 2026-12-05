@@ -193,7 +193,7 @@ async fn post_update(app: &Router, body: &str) -> (StatusCode, axum::http::Heade
 async fn an_update_outgrowing_its_admission_grant_answers_503() {
     let s = server(64, Duration::from_millis(200));
     let mut data = String::new();
-    for i in 0..1_000 {
+    for i in 0..600 {
         data.push_str(&format!("<urn:s{i}> <urn:p> \"{i}\" .\n"));
     }
     s.state
