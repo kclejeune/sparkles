@@ -721,6 +721,11 @@ impl Vocab {
         self.fsst.is_some()
     }
 
+    /// The FSST symbol tables when the vocabulary is FSST-coded.
+    pub(crate) fn fsst_tables(&self) -> Option<&fsst::Tables> {
+        self.fsst.as_deref()
+    }
+
     /// Whether entry `id` stores an FSST-coded suffix (test helper).
     #[cfg(test)]
     pub(crate) fn is_entry_coded(&self, id: u64) -> bool {
@@ -1063,6 +1068,22 @@ impl Vocab {
         }
         let o = self.offsets.as_slice();
         u64::from_le_bytes(o[b * 8..b * 8 + 8].try_into().unwrap()) as usize
+    }
+
+    #[inline(always)]
+    fn block_raw_bytes_at<const P: bool>(&self, b: usize) -> &[u8] {
+        let data = self.data.as_slice();
+        let start = self.block_offset_at::<P>(b);
+        let end = if b + 1 < self.num_blocks() {
+            self.block_offset_at::<P>(b + 1)
+        } else {
+            data.len()
+        };
+        if P {
+            ioacct::vocab_blocks_scanned(1);
+            self.touch_block(b);
+        }
+        &data[start..end]
     }
 
     #[inline(always)]
@@ -1681,6 +1702,28 @@ impl Vocab {
         self.get_sorted_with(ids, &mut Vec::new(), &mut scratch, f, true)
     }
 
+    /// [`Vocab::get_sorted_checked`] with an optional raw-block prefilter. Before
+    /// decoding a front-coded block with at least 3 wanted keys, `block_may_match(block, raw)`
+    /// is called on the raw bytes of the block; returning `Ok(false)` skips decoding the
+    /// entire block.
+    pub(crate) fn get_sorted_checked_filtered<E>(
+        &self,
+        ids: &[u64],
+        mut block_may_match: impl FnMut(usize, &[u8]) -> std::result::Result<bool, E>,
+        reserve: impl FnMut(usize) -> std::result::Result<(), E>,
+        f: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let mut scratch = CheckedScratch::<_, false> { reserve };
+        self.get_sorted_with_filter::<true, _, E>(
+            ids,
+            &mut Vec::new(),
+            &mut scratch,
+            &mut block_may_match,
+            f,
+            true,
+        )
+    }
+
     /// The bulk output owner admits hint metadata and reconstruction independently
     /// of decoded payloads, retaining the same sorted/FSST/read-ahead policies.
     pub(crate) fn get_sorted_owned_with_ahead(
@@ -1702,6 +1745,20 @@ impl Vocab {
         ids: &[u64],
         key: &mut Vec<u8>,
         scratch: &mut S,
+        f: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
+        read_ahead: bool,
+    ) -> std::result::Result<(), E> {
+        let mut always = |_, _: &[u8]| Ok(true);
+        self.get_sorted_with_filter::<false, S, E>(ids, key, scratch, &mut always, f, read_ahead)
+    }
+
+    #[inline]
+    fn get_sorted_with_filter<const FILTER_BLOCKS: bool, S: BlockScratch<E>, E>(
+        &self,
+        ids: &[u64],
+        key: &mut Vec<u8>,
+        scratch: &mut S,
+        block_may_match: &mut impl FnMut(usize, &[u8]) -> std::result::Result<bool, E>,
         f: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
         read_ahead: bool,
     ) -> std::result::Result<(), E> {
@@ -1735,36 +1792,72 @@ impl Vocab {
         }
         let done = if ioacct::profiling() {
             let _t = ioacct::timer(Phase::VocabRead);
-            self.get_sorted_dispatch::<true, S, E>(ids, &mut buf, scratch, f, ahead)
+            self.get_sorted_dispatch::<true, FILTER_BLOCKS, S, E>(
+                ids,
+                &mut buf,
+                scratch,
+                block_may_match,
+                f,
+                ahead,
+            )
         } else {
-            self.get_sorted_dispatch::<false, S, E>(ids, &mut buf, scratch, f, ahead)
+            self.get_sorted_dispatch::<false, FILTER_BLOCKS, S, E>(
+                ids,
+                &mut buf,
+                scratch,
+                block_may_match,
+                f,
+                ahead,
+            )
         };
         *key = buf;
         done
     }
 
     #[inline]
-    fn get_sorted_dispatch<const P: bool, S: BlockScratch<E>, E>(
+    fn get_sorted_dispatch<const P: bool, const FILTER_BLOCKS: bool, S: BlockScratch<E>, E>(
         &self,
         ids: &[u64],
         key: &mut Vec<u8>,
         scratch: &mut S,
+        block_may_match: &mut impl FnMut(usize, &[u8]) -> std::result::Result<bool, E>,
         f: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
         ahead: Ahead,
     ) -> std::result::Result<(), E> {
         if self.fsst.is_some() {
-            self.get_sorted_as::<P, true, S, E>(ids, key, scratch, f, ahead)
+            self.get_sorted_as::<P, true, FILTER_BLOCKS, S, E>(
+                ids,
+                key,
+                scratch,
+                block_may_match,
+                f,
+                ahead,
+            )
         } else {
-            self.get_sorted_as::<P, false, S, E>(ids, key, scratch, f, ahead)
+            self.get_sorted_as::<P, false, FILTER_BLOCKS, S, E>(
+                ids,
+                key,
+                scratch,
+                block_may_match,
+                f,
+                ahead,
+            )
         }
     }
 
     #[inline(always)]
-    fn get_sorted_as<const P: bool, const F: bool, S: BlockScratch<E>, E>(
+    fn get_sorted_as<
+        const P: bool,
+        const F: bool,
+        const FILTER_BLOCKS: bool,
+        S: BlockScratch<E>,
+        E,
+    >(
         &self,
         ids: &[u64],
         key: &mut Vec<u8>,
         scratch: &mut S,
+        block_may_match: &mut impl FnMut(usize, &[u8]) -> std::result::Result<bool, E>,
         mut f: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
         mut ahead: Ahead,
     ) -> std::result::Result<(), E> {
@@ -1795,6 +1888,13 @@ impl Vocab {
                 mask |= 1 << (x as usize % FC_BLOCK);
             }
             mask &= (1u32 << n) - 1;
+            if FILTER_BLOCKS
+                && mask.count_ones() >= 3
+                && !block_may_match(b, self.block_raw_bytes_at::<P>(b))?
+            {
+                i = j;
+                continue;
+            }
             let mut emit = |at, _, k: &mut Vec<u8>, _: &mut S| {
                 f((b * FC_BLOCK + at) as u64, k)?;
                 Ok(true)

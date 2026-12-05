@@ -510,6 +510,32 @@ impl Table {
         true
     }
 
+    /// Return the 256-bit mask (and popcount) of raw block bytes that can produce any
+    /// byte in `targets` either directly (in a plain entry, uncoded suffix, or escaped
+    /// literal byte) or via a symbol in this FSST table.
+    pub(crate) fn raw_byte_mask_for(&self, targets: &[u8]) -> ([u64; 4], u16) {
+        let mut mask = [0u64; 4];
+        let mut count = 0u16;
+        let mut set = |b: u8| {
+            let word = (b >> 6) as usize;
+            let bit = 1u64 << (b & 63);
+            if mask[word] & bit == 0 {
+                mask[word] |= bit;
+                count += 1;
+            }
+        };
+        for &b in targets {
+            set(b);
+        }
+        for code in 0..self.n as usize {
+            let sym = &self.syms[code][..self.lens[code] as usize];
+            if targets.iter().any(|b| sym.contains(b)) {
+                set(code as u8);
+            }
+        }
+        (mask, count)
+    }
+
     fn from_parts(syms: &[u64], lens: &[u8]) -> Result<Table> {
         let bad = |m: &str| Error::Corrupt(format!("{FILE}: {m}"));
         if syms.len() != lens.len() || syms.len() > MAX_SYMBOLS {

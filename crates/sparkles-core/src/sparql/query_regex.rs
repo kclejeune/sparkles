@@ -311,6 +311,7 @@ struct Worker {
 pub(super) struct RegexHandle(Arc<RegexState>);
 
 impl RegexHandle {
+    #[cfg(test)]
     #[inline]
     pub(super) fn is_match(&self, text: &str) -> bool {
         self.0.is_match(text)
