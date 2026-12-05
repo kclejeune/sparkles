@@ -182,9 +182,11 @@ fn an_update_where_clause_is_bounded_by_the_pool() {
         pool: Some(pool.clone()),
         ..Default::default()
     };
+    // Streaming WHERE clauses run in bounded batch memory, so use a blocking ORDER BY
+    // subquery (matching `CROSS`) to verify pool exhaustion during update execution.
     match update(
         &s,
-        "DELETE { ?a <urn:none> ?b } WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y }",
+        "DELETE { ?a <urn:none> ?b } WHERE { { SELECT ?a ?b WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y } ORDER BY ?x ?y } }",
         &opts,
     ) {
         Err(Error::BudgetExceeded(b)) => assert_eq!(b.kind, BudgetKind::ServerMemory),

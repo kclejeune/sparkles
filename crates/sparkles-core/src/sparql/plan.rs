@@ -1041,6 +1041,9 @@ pub struct Planner<'a> {
     /// different variable. Initial bindings and EXISTS substitute everywhere.
     pub scoped: FxHashSet<VarId>,
     pub(super) property_inputs: FxHashSet<VarId>,
+    /// True only while planning the substituted pattern of a per-row `EXISTS` evaluation.
+    /// Scoped to this planner so nested queries run inside callbacks never inherit it.
+    pub(super) in_substituted_exists: bool,
     bnode_scope: u32,
     pub(super) view_patterns: Option<&'a super::viewsvc::ViewPatterns>,
     /// RDF 1.2 triple-term patterns created while translating triple patterns
@@ -1120,6 +1123,7 @@ impl<'a> Planner<'a> {
             input_table: None,
             scoped: FxHashSet::default(),
             property_inputs: FxHashSet::default(),
+            in_substituted_exists: false,
             bnode_scope: 0,
             view_patterns: None,
             unpacks: Default::default(),
@@ -2686,7 +2690,14 @@ impl<'a> Planner<'a> {
                     if !self.ctx.calls_extensions {
                         return Err(super::extensions::unconfigured());
                     }
-                    let (calls, rest) = super::propertyext::take_calls(self.ctx, patterns)?;
+                    let (calls, rest) = super::propertyext::take_calls(self.ctx, patterns)
+                        .inspect_err(|e| {
+                            if self.in_substituted_exists {
+                                self.ctx.fail_extension_local(
+                                    super::extensions::ScalarError::from_engine(e),
+                                );
+                            }
+                        })?;
                     self.collect(&GP::Bgp { patterns: rest }, g, items)?;
                     let input = self
                         .plan_group(std::mem::replace(items, self.planning_vec()?), Vec::new())?;
@@ -9442,6 +9453,7 @@ pub fn short(t: &Term) -> String {
 pub fn eval_exists(ctx: &Ctx, spec: &ExistsSpec, key: &[Id], schema: &[VarId]) -> Result<bool> {
     super::depth::guard_exists(|| {
         let mut p = Planner::for_exists(ctx, spec);
+        p.in_substituted_exists = true;
         if ctx.calls_extensions {
             p.property_inputs.extend(schema.iter().copied());
         }

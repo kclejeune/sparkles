@@ -10113,6 +10113,17 @@ pub(super) struct StagedCommitPrefixes<'a> {
     pub(super) next: BTreeMap<String, String>,
 }
 
+/// Observable mutation counters captured from a [`WriteTxn`] before an operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TxnMutationMark {
+    log_len: usize,
+    bulk_len: usize,
+    requested_len: usize,
+    dvocab_len: u64,
+    next_bnode: u64,
+    staged_prefixes_len: usize,
+}
+
 /// The single write transaction. Changes are invisible until [`commit`](Self::commit).
 pub struct WriteTxn<'s> {
     _callback_owner: crate::sparql::extensions::WriterOwner,
@@ -10470,6 +10481,32 @@ impl WriteTxn<'_> {
 
     pub fn base(&self) -> &Arc<Snapshot> {
         &self.base
+    }
+
+    /// Snapshot of this transaction's observable mutation counters so callers
+    /// can tell whether an operation actually changed any quads, vocabulary
+    /// entries, blank-node allocations, deferred write checks, or staged
+    /// prefixes.
+    pub(crate) fn mutation_mark(&self) -> TxnMutationMark {
+        TxnMutationMark {
+            log_len: self.log.len(),
+            bulk_len: self.bulk.len(),
+            requested_len: self.requested.as_ref().map_or(0, Vec::len),
+            dvocab_len: self.base.generation.dvocab.len(),
+            next_bnode: self.guard.next_bnode,
+            staged_prefixes_len: self.staged_prefixes.len(),
+        }
+    }
+
+    pub(crate) fn mutated_since(&self, mark: TxnMutationMark) -> bool {
+        self.mutation_mark() != mark
+    }
+
+    /// Latch a fatal failure on this transaction alone so a subsequent
+    /// [`commit`](Self::commit) rejects it without affecting other open
+    /// writers or sibling branches sharing the dataset UUID.
+    pub(crate) fn abort(&mut self, error: &Error) {
+        self._callback_owner.abort(error);
     }
 
     /// Remove the terms and blank node ids this transaction added, before the caller

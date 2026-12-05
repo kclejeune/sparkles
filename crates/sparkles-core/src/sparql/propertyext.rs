@@ -560,9 +560,11 @@ pub(super) fn attach(
             })
         });
         let Some(i) = ready else {
-            return Err(Error::invalid(
-                "property required input is unavailable or cyclic",
-            ));
+            let err = Error::invalid("property required input is unavailable or cyclic");
+            if p.in_substituted_exists {
+                p.ctx.fail_extension_local(ScalarError::from_engine(&err));
+            }
+            return Err(err);
         };
         let mut spec = pending.remove(i);
         let mut vars = input.vars.clone();
@@ -664,16 +666,14 @@ fn dispatch<T>(
     ctx: &Ctx,
     call: impl FnOnce() -> std::result::Result<T, ScalarError>,
 ) -> Result<Option<T>> {
-    ctx.check()
-        .inspect_err(|e| ctx.fail_extension(ScalarError::from_engine(e)))?;
+    ctx.check()?;
     let _owner = CallbackGuard::enter(ctx)?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
         .unwrap_or_else(|_| Err(ScalarError::Execution("property callback panicked".into())));
     if let Err(e) = &result {
         ctx.fail_extension(e.clone());
     }
-    ctx.check()
-        .inspect_err(|e| ctx.fail_extension(ScalarError::from_engine(e)))?;
+    ctx.check()?;
     match result {
         Ok(v) => Ok(Some(v)),
         Err(ScalarError::Expression) => Ok(None),
@@ -696,11 +696,10 @@ impl Drop for OwnedStream<'_> {
 }
 
 pub(super) fn run(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Table> {
-    let result = run_inner(ctx, spec, input, vars);
-    if let Err(e) = &result {
-        ctx.fail_extension(ScalarError::from_engine(e));
-    }
-    result
+    // Operator-side admission and resource refusals stay local to this query context;
+    // callback-originated errors latch `ctx.fail_extension` at `dispatch` and callback
+    // output validation below.
+    run_inner(ctx, spec, input, vars)
 }
 fn run_inner(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Table> {
     let held = ctx.charge(
@@ -749,21 +748,32 @@ fn run_inner(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Ta
                         return Ok(None);
                     }
                     let decode_charge = ctx.charge(0)?;
-                    let term = ctx
-                        .term_checked_into(*id, &decode_charge)?
-                        .ok_or_else(|| Error::invalid("invalid property input RDF term"))?;
+                    let term = ctx.term_checked_into(*id, &decode_charge)?.ok_or_else(|| {
+                        let err = Error::invalid("invalid property input RDF term");
+                        ctx.fail_extension_local(ScalarError::from_engine(&err));
+                        err
+                    })?;
                     // term_bytes includes this value's inline RDF slot; add only
                     // its remainder because even None slots were charged up front.
                     let cost = term_bytes(&term)
-                        .map_err(|e| e.engine())?
+                        .map_err(|e| {
+                            ctx.fail_extension_local(e.clone());
+                            e.engine()
+                        })?
                         .saturating_sub(slot_bytes);
                     bytes = bytes.saturating_add(cost);
                     if bytes > MAX_BATCH_BYTES {
-                        return Err(Error::invalid("property input exceeds batch byte ceiling"));
+                        let err = Error::invalid("property input exceeds batch byte ceiling");
+                        ctx.fail_extension_local(ScalarError::from_engine(&err));
+                        return Err(err);
                     }
                     args_charge.add(cost)?;
                     drop(decode_charge);
-                    context.remember(&term)?;
+                    context.remember(&term).inspect_err(|e| {
+                        if matches!(e, Error::Invalid(_)) {
+                            ctx.fail_extension_local(ScalarError::from_engine(e));
+                        }
+                    })?;
                     Ok(Some(term))
                 })
                 .collect()
@@ -773,7 +783,9 @@ fn run_inner(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Ta
             object: decode(&object)?,
         };
         if bytes > MAX_BATCH_BYTES {
-            return Err(Error::invalid("property input exceeds batch byte ceiling"));
+            let err = Error::invalid("property input exceeds batch byte ceiling");
+            ctx.fail_extension_local(ScalarError::from_engine(&err));
+            return Err(err);
         }
 
         let mut owned = OwnedStream { ctx, inner: None };
@@ -794,7 +806,9 @@ fn run_inner(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Ta
                 if extension.subject.len() != subject.len()
                     || extension.object.len() != object.len()
                 {
-                    return Err(Error::invalid("property output shape mismatch"));
+                    let err = Error::invalid("property output shape mismatch");
+                    ctx.fail_extension(ScalarError::from_engine(&err));
+                    return Err(err);
                 }
                 let bytes = extension
                     .subject
@@ -804,10 +818,15 @@ fn run_inner(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Ta
                     .try_fold((slots as u64).saturating_mul(slot_bytes), |n, t| {
                         term_bytes(t)
                             .map(|b| n.saturating_add(b.saturating_sub(slot_bytes)))
-                            .map_err(|e| e.engine())
+                            .map_err(|e| {
+                                ctx.fail_extension(e.clone());
+                                e.engine()
+                            })
                     })?;
                 if bytes > MAX_BATCH_BYTES {
-                    return Err(Error::invalid("property output exceeds batch byte ceiling"));
+                    let err = Error::invalid("property output exceeds batch byte ceiling");
+                    ctx.fail_extension(ScalarError::from_engine(&err));
+                    return Err(err);
                 }
                 let _output =
                     ctx.charge(bytes + 2 * std::mem::size_of::<Vec<Option<Term>>>() as u64)?;
@@ -825,7 +844,11 @@ fn run_inner(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Ta
                         patterns.iter().zip(bound).zip(returned).enumerate()
                     {
                         let Some(term) = term else { continue };
-                        let id = context.intern(term)?;
+                        let id = context.intern(term).inspect_err(|e| {
+                            if matches!(e, Error::Invalid(_)) {
+                                ctx.fail_extension(ScalarError::from_engine(e));
+                            }
+                        })?;
                         if !old.is_undef() {
                             if id != *old {
                                 matches = false;
@@ -838,9 +861,9 @@ fn run_inner(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Ta
                             PropertyPosition::Object(i)
                         };
                         if !spec.descriptor.produces.contains(&position) {
-                            return Err(Error::invalid(
-                                "property output binds undeclared position",
-                            ));
+                            let err = Error::invalid("property output binds undeclared position");
+                            ctx.fail_extension(ScalarError::from_engine(&err));
+                            return Err(err);
                         }
                         let PT::V(v) = pattern else { unreachable!() };
                         let c = vars.iter().position(|x| x == v).unwrap();

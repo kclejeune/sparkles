@@ -1568,6 +1568,7 @@ enum ResourceRefusal {
     },
     Cancelled,
     Timeout,
+    NotPermitted(String),
     /// The strict cursor policy's refusal of an eager fallback, met where the operator
     /// decides how to run at its first pull, such as an in-process SERVICE call inside
     /// an EXISTS. It fails the query, as the same refusal does outside an expression.
@@ -1594,6 +1595,7 @@ impl ResourceRefusal {
             Error::BudgetExceeded(budget) => Some(Self::Budget(*budget)),
             Error::Cancelled => Some(Self::Cancelled),
             Error::Timeout => Some(Self::Timeout),
+            Error::NotPermitted(message) => Some(Self::NotPermitted(message.clone())),
             Error::Unsupported(message) if message.starts_with(super::cursor::REFUSAL) => {
                 Some(Self::Refused(message.clone()))
             }
@@ -1618,6 +1620,7 @@ impl ResourceRefusal {
             Self::Budget(budget) => Error::BudgetExceeded(budget),
             Self::Cancelled => Error::Cancelled,
             Self::Timeout => Error::Timeout,
+            Self::NotPermitted(message) => Error::NotPermitted(message),
             Self::Refused(message) => Error::Unsupported(message),
             Self::ServiceRefused(message) => Error::Service(message),
             Self::UnconfiguredExtension => super::extensions::unconfigured(),
@@ -2071,6 +2074,27 @@ impl Ctx {
                 writer.lock().get_or_insert(error.clone());
             }
         }
+    }
+
+    /// Record an extension contract failure strictly on this query context (without
+    /// broadcasting to ancestor callbacks or sibling writers sharing the dataset UUID).
+    pub(crate) fn fail_extension_local(&self, error: super::extensions::ScalarError) {
+        let error = error.bounded();
+        if !matches!(error, super::extensions::ScalarError::Expression)
+            && let Some(failure) = &self.extension_failure
+        {
+            failure.lock().get_or_insert(error);
+        }
+    }
+
+    /// Whether a fatal extension failure has been latched on this query context.
+    #[inline]
+    pub(crate) fn has_extension_failure(&self) -> bool {
+        self.calls_extensions
+            && self
+                .extension_failure
+                .as_ref()
+                .is_some_and(|f| f.lock().is_some())
     }
 
     pub(crate) fn configure_extensions(&mut self, pattern: &spargebra::algebra::GraphPattern) {
@@ -3492,6 +3516,89 @@ impl Ctx {
         }
         w.push(name.to_string());
         (w.len() - 1) as VarId
+    }
+
+    /// Look up an already-interned variable id without allocating.
+    pub(crate) fn find_var(&self, name: &str) -> Option<VarId> {
+        self.var_names
+            .read()
+            .iter()
+            .position(|n| n == name)
+            .map(|i| i as VarId)
+    }
+
+    /// Create a [`VarCharge`] for admitting template-only variable names and
+    /// `var_names` vector growth over the lifetime of this context.
+    pub(crate) fn var_charge(&self) -> Result<VarCharge<'_>> {
+        Ok(VarCharge {
+            vector: self.charge(0)?,
+            vector_bytes: 0,
+            text: self.charge(0)?,
+            text_bytes: 0,
+        })
+    }
+
+    /// Intern a variable name, pre-admitting old + new backing peak on `var_names`
+    /// vector growth (including any existing unowned backing from ordinary WHERE
+    /// planning) and newly allocated string bytes before allocating.
+    pub(crate) fn var_admitted<'q>(
+        &'q self,
+        name: &str,
+        paid: &mut VarCharge<'q>,
+    ) -> Result<VarId> {
+        if let Some(i) = self.var_names.read().iter().position(|n| n == name) {
+            return Ok(i as VarId);
+        }
+        let mut w = self.var_names.write();
+        if let Some(i) = w.iter().position(|n| n == name) {
+            return Ok(i as VarId);
+        }
+        if w.len() == w.capacity() {
+            let old_cap_bytes = (w.capacity() as u64)
+                .checked_mul(size_of::<String>() as u64)
+                .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
+            // If the WHERE planner filled `var_names` via `Ctx::var` with no vector
+            // charge owner yet, admit that live old backing before admitting the
+            // replacement so the full old + new peak is charged simultaneously.
+            if old_cap_bytes > 0
+                && paid.vector_bytes == 0
+                && self.prepared_var_names.lock().vector.is_none()
+            {
+                paid.vector.resize(old_cap_bytes)?;
+                paid.vector_bytes = old_cap_bytes;
+            }
+            let next_cap = w
+                .capacity()
+                .checked_mul(2)
+                .map(|c| c.max(4))
+                .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
+            let vec_bytes = (next_cap as u64)
+                .checked_mul(size_of::<String>() as u64)
+                .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
+            // Admit full new capacity while old backing & old credit are still live.
+            let new_vector_credit = self.charge(vec_bytes)?;
+            let mut replacement = Vec::new();
+            replacement
+                .try_reserve_exact(next_cap)
+                .map_err(|_| self.memory_exceeded(vec_bytes))?;
+            replacement.append(&mut w);
+            let old = std::mem::replace(&mut *w, replacement);
+            // Drop old backing BEFORE releasing old vector credit.
+            drop(old);
+            self.prepared_var_names.lock().vector = None;
+            paid.vector = new_vector_credit;
+            paid.vector_bytes = vec_bytes;
+        }
+        let next_text = paid.text_bytes.saturating_add(name.len() as u64);
+        paid.text.resize(next_text)?;
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(name.len())
+            .map_err(|_| self.memory_exceeded(next_text))?;
+        owned.push_str(name);
+        w.push(owned);
+        paid.text_bytes = next_text;
+        Ok((w.len() - 1) as VarId)
     }
 
     /// Intern a checked planner variable with its query-owned vector and text.
@@ -5961,6 +6068,17 @@ impl Drop for StrictDecodeGuard<'_> {
 
 /// Estimated memory held by a running operator (its input tables), released when the
 /// guard drops, also while an error unwinds.
+/// Held memory credit for template-only variable names and `Ctx::var_names`
+/// vector backing growth. Separate vector and text charges allow admitting the
+/// full replacement vector while the old vector is still live and dropping old
+/// vector credit only after the old vector is freed.
+pub(crate) struct VarCharge<'a> {
+    vector: Charge<'a>,
+    vector_bytes: u64,
+    text: Charge<'a>,
+    text_bytes: u64,
+}
+
 pub struct Charge<'a> {
     ctx: &'a Ctx,
     bytes: std::cell::Cell<u64>,
