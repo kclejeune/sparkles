@@ -62,8 +62,10 @@ pub fn is_cdt(dt: &str) -> bool {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CdtPhase {
+    MarkerScan,
     Preflight,
     Parse,
+    KeyCmp,
     Walk,
     Emit,
 }
@@ -71,6 +73,7 @@ pub(crate) enum CdtPhase {
 #[cfg(test)]
 thread_local! {
     static LAST_CDT_PHASE: std::cell::Cell<CdtPhase> = const { std::cell::Cell::new(CdtPhase::Preflight) };
+    static TEST_EXTRA_SPARE_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -82,6 +85,11 @@ fn set_phase(phase: CdtPhase) {
 #[cfg(test)]
 pub(crate) fn last_phase_for_test() -> CdtPhase {
     LAST_CDT_PHASE.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_extra_spare_cap(extra: usize) {
+    TEST_EXTRA_SPARE_CAP.with(|c| c.set(extra));
 }
 
 /// The elements of a `cdt:List` lexical form, or `None` when it is ill-formed.
@@ -208,6 +216,16 @@ fn elem_ttl_checked<F: FnMut() -> crate::error::Result<()>>(
 /// literals as their bare lexical form.
 pub fn term_ttl(t: &Term, out: &mut String) {
     term_ttl_checked(t, out, &mut || Ok(())).expect("infallible poll");
+}
+
+fn copy_str_checked<F: FnMut() -> crate::error::Result<()>>(
+    s: &str,
+    poll: &mut F,
+) -> crate::error::Result<String> {
+    let mut out = String::new();
+    out.reserve_exact(s.len());
+    push_str_checked(&mut out, s, poll)?;
+    Ok(out)
 }
 
 fn push_str_checked<F: FnMut() -> crate::error::Result<()>>(
@@ -625,14 +643,22 @@ impl<'a> Parser<'a> {
                 if !self.skip_nested_container(false, poll)? {
                     return Ok(None);
                 }
-                Ok(Some(Elem::Term(literal(&self.s[start..self.i], LIST))))
+                Ok(Some(Elem::Term(literal_checked(
+                    &self.s[start..self.i],
+                    LIST,
+                    poll,
+                )?)))
             }
             '{' => {
                 let start = self.i;
                 if !self.skip_nested_container(true, poll)? {
                     return Ok(None);
                 }
-                Ok(Some(Elem::Term(literal(&self.s[start..self.i], MAP))))
+                Ok(Some(Elem::Term(literal_checked(
+                    &self.s[start..self.i],
+                    MAP,
+                    poll,
+                )?)))
             }
             _ if self.rest().starts_with("null") && !self.word_continues(4) => {
                 self.i += 4;
@@ -671,7 +697,7 @@ impl<'a> Parser<'a> {
                 if n == 0 {
                     return Ok(None);
                 }
-                let label = &rest[..n];
+                let label = copy_str_checked(&rest[..n], poll)?;
                 self.i += 2 + n;
                 let Ok(b) = BlankNode::new(label) else {
                     return Ok(None);
@@ -747,9 +773,9 @@ impl<'a> Parser<'a> {
         let Some(end) = end else {
             return Ok(None);
         };
-        let iri = &rest[..end];
+        let iri = copy_str_checked(&rest[..end], poll)?;
         self.i += end + 2;
-        Ok(Some(iri.to_string()))
+        Ok(Some(iri))
     }
 
     fn langtag_checked<F: FnMut() -> crate::error::Result<()>>(
@@ -778,8 +804,9 @@ impl<'a> Parser<'a> {
             }
             n = m;
         }
+        let tag = copy_str_checked(&rest[..n], poll)?;
         self.i += n;
-        Ok(Some(rest[..n].to_string()))
+        Ok(Some(tag))
     }
 
     fn string_checked<F: FnMut() -> crate::error::Result<()>>(
@@ -901,7 +928,7 @@ impl<'a> Parser<'a> {
                 n = m;
             }
         }
-        let lex = &self.rest()[..n];
+        let lex = copy_str_checked(&self.rest()[..n], poll)?;
         let dt = if exp {
             xsd::DOUBLE
         } else if dot {
@@ -940,11 +967,16 @@ fn pn_local_len_checked<F: FnMut() -> crate::error::Result<()>>(
     Ok(last_ok)
 }
 
-fn literal(lex: &str, dt: &str) -> Term {
-    Term::Literal(Literal::new_typed_literal(
-        lex,
+fn literal_checked<F: FnMut() -> crate::error::Result<()>>(
+    lex: &str,
+    dt: &str,
+    poll: &mut F,
+) -> crate::error::Result<Term> {
+    let owned = copy_str_checked(lex, poll)?;
+    Ok(Term::Literal(Literal::new_typed_literal(
+        owned,
         NamedNode::new_unchecked(dt),
-    ))
+    )))
 }
 
 // ------------------------------------------------------------ blank node labels ----
@@ -4107,6 +4139,44 @@ pub fn may_name_bnodes(l: &Literal) -> bool {
     is_cdt(l.datatype().as_str()) && l.value().contains("_:")
 }
 
+/// Chunked, cancellation-polled version of [`may_name_bnodes`] for checked UPDATE and
+/// CDT traversal paths so huge CDT literals without `_:` still poll cancellation.
+pub(crate) fn may_name_bnodes_checked<F: FnMut() -> crate::error::Result<()>>(
+    l: &Literal,
+    poll: &mut F,
+) -> crate::error::Result<bool> {
+    if !is_cdt(l.datatype().as_str()) {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    let prev_phase = last_phase_for_test();
+    #[cfg(test)]
+    set_phase(CdtPhase::MarkerScan);
+    const CHUNK: usize = 1024;
+    let bytes = l.value().as_bytes();
+    if bytes.len() < 2 {
+        #[cfg(test)]
+        set_phase(prev_phase);
+        return Ok(false);
+    }
+    let mut off = 0usize;
+    while off < bytes.len() {
+        poll()?;
+        // Overlap by 1 byte so a `_:` straddling a chunk boundary is never missed.
+        let end = (off + CHUNK).min(bytes.len());
+        let slice_end = (end + 1).min(bytes.len());
+        if memchr::memmem::find(&bytes[off..slice_end], b"_:").is_some() {
+            #[cfg(test)]
+            set_phase(prev_phase);
+            return Ok(true);
+        }
+        off = end;
+    }
+    #[cfg(test)]
+    set_phase(prev_phase);
+    Ok(false)
+}
+
 /// A composite literal with each blank node label in it replaced by `f(label)`, also in
 /// the lists, maps and composite literals nested in it, written in the canonical form.
 /// `None` when the literal is not a composite literal, names no blank node or is
@@ -4269,7 +4339,7 @@ where
     F: FnMut() -> crate::error::Result<()>,
     V: FnMut(&str) -> crate::error::Result<()>,
 {
-    if !may_name_bnodes(l) {
+    if !may_name_bnodes_checked(l, poll)? {
         return Ok(false);
     }
     let est = estimate_relabel_literal(
@@ -4305,7 +4375,7 @@ where
     F: FnMut() -> crate::error::Result<()>,
     R: FnMut(&str) -> crate::error::Result<String>,
 {
-    if !may_name_bnodes(l) {
+    if !may_name_bnodes_checked(l, poll)? {
         return Ok(None);
     }
     let est = estimate_relabel_literal(
@@ -4321,6 +4391,13 @@ where
         return Ok(None);
     };
     lex.shrink_to_fit();
+    #[cfg(test)]
+    {
+        let extra = TEST_EXTRA_SPARE_CAP.with(std::cell::Cell::get);
+        if extra > 0 {
+            lex.reserve_exact(extra);
+        }
+    }
     let lex_cap = lex.capacity();
     let literal = Literal::new_typed_literal(lex, NamedNode::new_unchecked(dt));
     let out_bytes = (lex_cap + literal.datatype().as_str().len() + 64) as u64;
@@ -4405,7 +4482,7 @@ where
                         *saw_bnode = true;
                         visit(b.as_str())?;
                     }
-                    Term::Literal(l) if may_name_bnodes(&l) => {
+                    Term::Literal(l) if may_name_bnodes_checked(&l, poll)? => {
                         if let Some(child) = start_visit(l.value(), l.datatype().as_str(), poll)? {
                             stack.push(child);
                         }
@@ -4427,7 +4504,7 @@ where
                             *saw_bnode = true;
                             visit(b.as_str())?;
                         }
-                        Term::Literal(l) if may_name_bnodes(&l) => {
+                        Term::Literal(l) if may_name_bnodes_checked(&l, poll)? => {
                             if let Some(child) =
                                 start_visit(l.value(), l.datatype().as_str(), poll)?
                             {
@@ -4449,7 +4526,7 @@ where
                         visit(b.as_str())?;
                         pending_val = Some(v);
                     }
-                    Term::Literal(l) if may_name_bnodes(&l) => {
+                    Term::Literal(l) if may_name_bnodes_checked(&l, poll)? => {
                         pending_val = Some(v);
                         if let Some(child) = start_visit(l.value(), l.datatype().as_str(), poll)? {
                             stack.push(child);
@@ -4587,7 +4664,9 @@ where
                                     poll,
                                 )?;
                             }
-                            Elem::Term(Term::Literal(vl)) if may_name_bnodes(&vl) => {
+                            Elem::Term(Term::Literal(vl))
+                                if may_name_bnodes_checked(&vl, poll)? =>
+                            {
                                 if let Some(child) =
                                     start_frame(vl.value(), vl.datatype().as_str(), poll)?
                                 {
@@ -4649,7 +4728,7 @@ where
                         let next = f(b.as_str())?;
                         out.push(Elem::Term(Term::BlankNode(BlankNode::new_unchecked(next))));
                     }
-                    Elem::Term(Term::Literal(l)) if may_name_bnodes(&l) => {
+                    Elem::Term(Term::Literal(l)) if may_name_bnodes_checked(&l, poll)? => {
                         if let Some(child) = start_frame(l.value(), l.datatype().as_str(), poll)? {
                             *waiting_orig = Some(l);
                             frames.push(child);
@@ -4684,7 +4763,7 @@ where
                         *changed = true;
                         Term::BlankNode(BlankNode::new_unchecked(f(b.as_str())?))
                     }
-                    Term::Literal(kl) if may_name_bnodes(&kl) => {
+                    Term::Literal(kl) if may_name_bnodes_checked(&kl, poll)? => {
                         if let Some(child) = start_frame(kl.value(), kl.datatype().as_str(), poll)?
                         {
                             *waiting_key = Some((kl, v));
@@ -4706,7 +4785,7 @@ where
                             poll,
                         )?;
                     }
-                    Elem::Term(Term::Literal(vl)) if may_name_bnodes(&vl) => {
+                    Elem::Term(Term::Literal(vl)) if may_name_bnodes_checked(&vl, poll)? => {
                         if let Some(child) = start_frame(vl.value(), vl.datatype().as_str(), poll)?
                         {
                             *waiting_val = Some((k, vl));
@@ -4729,7 +4808,7 @@ fn cmp_str_checked<F: FnMut() -> crate::error::Result<()>>(
     b: &str,
     poll: &mut F,
 ) -> crate::error::Result<Ordering> {
-    const CHUNK: usize = 1024;
+    const CHUNK: usize = 256;
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
     let common = ab.len().min(bb.len());
     let mut off = 0;
@@ -4749,18 +4828,30 @@ fn key_cmp_checked<F: FnMut() -> crate::error::Result<()>>(
     b: &Term,
     poll: &mut F,
 ) -> crate::error::Result<Ordering> {
-    match (a, b) {
+    #[cfg(test)]
+    let prev_phase = last_phase_for_test();
+    #[cfg(test)]
+    set_phase(CdtPhase::KeyCmp);
+    let res = match (a, b) {
         (Term::NamedNode(x), Term::NamedNode(y)) => cmp_str_checked(x.as_str(), y.as_str(), poll),
         (Term::NamedNode(_), _) => Ok(Ordering::Less),
         (_, Term::NamedNode(_)) => Ok(Ordering::Greater),
         (Term::Literal(x), Term::Literal(y)) => {
             match cmp_str_checked(x.datatype().as_str(), y.datatype().as_str(), poll)? {
                 Ordering::Equal => {}
-                ord => return Ok(ord),
+                ord => {
+                    #[cfg(test)]
+                    set_phase(prev_phase);
+                    return Ok(ord);
+                }
             }
             match cmp_str_checked(x.value(), y.value(), poll)? {
                 Ordering::Equal => {}
-                ord => return Ok(ord),
+                ord => {
+                    #[cfg(test)]
+                    set_phase(prev_phase);
+                    return Ok(ord);
+                }
             }
             match (x.language(), y.language()) {
                 (None, None) => Ok(Ordering::Equal),
@@ -4776,7 +4867,12 @@ fn key_cmp_checked<F: FnMut() -> crate::error::Result<()>>(
             term_ttl_checked(b, &mut sb, poll)?;
             cmp_str_checked(&sa, &sb, poll)
         }
+    };
+    #[cfg(test)]
+    if res.is_ok() {
+        set_phase(prev_phase);
     }
+    res
 }
 
 fn binary_search_terms_checked<F: FnMut() -> crate::error::Result<()>>(

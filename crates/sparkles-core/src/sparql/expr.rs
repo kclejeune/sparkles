@@ -1531,11 +1531,11 @@ pub(super) fn eval_charged<'c>(
                 super::plan::eval_exists(ctx, spec, &key, &row.table.vars)
             })
             .map_err(|error| {
-                // Preserve fatal refusals when an outer expression handles TypeError.
+                // Preserve fatal refusals when an outer expression handles TypeError;
+                // callback-originated failures already record `ctx.fail_extension` at
+                // their callback failure site, so ordinary resource refusals must not
+                // fan out to sibling writers sharing the dataset UUID.
                 ctx.fail_memory(&error);
-                if ctx.calls_extensions {
-                    ctx.fail_extension(super::extensions::ScalarError::from_engine(&error));
-                }
                 TypeError
             })?;
             if unbound {

@@ -160,6 +160,10 @@ pub(super) fn per_row<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+pub(super) fn in_per_row() -> bool {
+    PER_ROW.with(|d| d.get() > 0)
+}
+
 /// Cached unsubstituted plan and streaming eligibility verdicts for one [`ExistsSpec`].
 ///
 /// Kept strictly separate from [`Decor`] so automatic admission never mutates `EXPLAIN`

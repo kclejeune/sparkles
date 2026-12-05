@@ -3493,14 +3493,15 @@ impl Ctx {
     pub(crate) fn var_charge(&self) -> Result<VarCharge<'_>> {
         Ok(VarCharge {
             vector: self.charge(0)?,
+            vector_bytes: 0,
             text: self.charge(0)?,
             text_bytes: 0,
         })
     }
 
     /// Intern a variable name, pre-admitting old + new backing peak on `var_names`
-    /// vector growth (matching `var_prepared`'s ownership order) and newly allocated
-    /// string bytes before allocating.
+    /// vector growth (including any existing unowned backing from ordinary WHERE
+    /// planning) and newly allocated string bytes before allocating.
     pub(crate) fn var_admitted<'q>(
         &'q self,
         name: &str,
@@ -3514,6 +3515,19 @@ impl Ctx {
             return Ok(i as VarId);
         }
         if w.len() == w.capacity() {
+            let old_cap_bytes = (w.capacity() as u64)
+                .checked_mul(size_of::<String>() as u64)
+                .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
+            // If the WHERE planner filled `var_names` via `Ctx::var` with no vector
+            // charge owner yet, admit that live old backing before admitting the
+            // replacement so the full old + new peak is charged simultaneously.
+            if old_cap_bytes > 0
+                && paid.vector_bytes == 0
+                && self.prepared_var_names.lock().vector.is_none()
+            {
+                paid.vector.resize(old_cap_bytes)?;
+                paid.vector_bytes = old_cap_bytes;
+            }
             let next_cap = w
                 .capacity()
                 .checked_mul(2)
@@ -3522,7 +3536,7 @@ impl Ctx {
             let vec_bytes = (next_cap as u64)
                 .checked_mul(size_of::<String>() as u64)
                 .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
-            // Admit full new capacity while old backing & old `paid.vector` are still live.
+            // Admit full new capacity while old backing & old credit are still live.
             let new_vector_credit = self.charge(vec_bytes)?;
             let mut replacement = Vec::new();
             replacement
@@ -3532,7 +3546,9 @@ impl Ctx {
             let old = std::mem::replace(&mut *w, replacement);
             // Drop old backing BEFORE releasing old vector credit.
             drop(old);
+            self.prepared_var_names.lock().vector = None;
             paid.vector = new_vector_credit;
+            paid.vector_bytes = vec_bytes;
         }
         let next_text = paid.text_bytes.saturating_add(name.len() as u64);
         paid.text.resize(next_text)?;
@@ -5846,6 +5862,7 @@ impl Drop for StrictDecodeGuard<'_> {
 /// vector credit only after the old vector is freed.
 pub(crate) struct VarCharge<'a> {
     vector: Charge<'a>,
+    vector_bytes: u64,
     text: Charge<'a>,
     text_bytes: u64,
 }

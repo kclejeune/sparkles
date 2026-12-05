@@ -468,6 +468,17 @@ pub(super) fn take_calls(
     ctx: &Ctx,
     patterns: &[TriplePattern],
 ) -> Result<(Vec<Call>, Vec<TriplePattern>)> {
+    take_calls_inner(ctx, patterns).inspect_err(|e| {
+        if super::exists::in_per_row() {
+            ctx.fail_extension(ScalarError::from_engine(e));
+        }
+    })
+}
+
+fn take_calls_inner(
+    ctx: &Ctx,
+    patterns: &[TriplePattern],
+) -> Result<(Vec<Call>, Vec<TriplePattern>)> {
     let registry = ctx.extensions.as_ref().unwrap();
     let mut used = FxHashSet::default();
     let mut calls = Vec::new();
@@ -560,9 +571,11 @@ pub(super) fn attach(
             })
         });
         let Some(i) = ready else {
-            return Err(Error::invalid(
-                "property required input is unavailable or cyclic",
-            ));
+            let err = Error::invalid("property required input is unavailable or cyclic");
+            if super::exists::in_per_row() {
+                p.ctx.fail_extension(ScalarError::from_engine(&err));
+            }
+            return Err(err);
         };
         let mut spec = pending.remove(i);
         let mut vars = input.vars.clone();

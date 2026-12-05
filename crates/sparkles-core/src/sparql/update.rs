@@ -1355,7 +1355,9 @@ fn term_pattern_is_constant(t: &TermPattern, poll: &mut Poll<'_>) -> Result<bool
     poll.tick()?;
     match t {
         TermPattern::NamedNode(_) => Ok(true),
-        TermPattern::Literal(l) => Ok(!super::cdt::may_name_bnodes(l)),
+        TermPattern::Literal(l) => Ok(!super::cdt::may_name_bnodes_checked(l, &mut || {
+            poll.tick()
+        })?),
         TermPattern::Variable(_) | TermPattern::BlankNode(_) => Ok(false),
         TermPattern::Triple(tp) => {
             if !matches!(tp.predicate, NamedNodePattern::NamedNode(_)) {
@@ -1616,7 +1618,7 @@ impl<'a, 'q, 'c> InsertCompiler<'a, 'q, 'c> {
                 })
             }
             TermPattern::Literal(l) => {
-                if super::cdt::may_name_bnodes(l) {
+                if super::cdt::may_name_bnodes_checked(l, &mut || poll.tick())? {
                     let bnode_labels = &mut self.bnode_labels;
                     let num_bnode_slots = &mut self.num_bnode_slots;
                     let template_charge = self.template_charge;
@@ -5295,6 +5297,55 @@ mod hoist_stream_differential_tests {
             .unwrap()
             .boolean
         );
+
+        // Round 4 Finding 1 (P1): An ordinary resource refusal (`max_rows = 1`) inside
+        // `WHERE` `EXISTS` with an untaken extension arm must NOT fan out via
+        // `Expr::Exists`'s error path to abort a concurrent `main` writer!
+        let exists_ext_opts = QueryOptions {
+            max_rows: Some(1),
+            extensions: ext_opts.extensions.clone(),
+            ..Default::default()
+        };
+        let mut main_txn3 = main.write();
+        update_in(
+            &mut main_txn3,
+            "INSERT DATA { <urn:main_only> <urn:status> \"kept_with_exists_ext\" }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+
+        let mut sib_txn3 = sibling.write();
+        let err = update_in(
+            &mut sib_txn3,
+            "INSERT DATA { <urn:sib_prior> <urn:p> 1 } ; \
+             INSERT { ?s <urn:sib_exists_out> 1 } \
+             WHERE { \
+                 VALUES ?s { <urn:s:0> } \
+                 FILTER(IF(false, <urn:test:untakenExt>(?s), EXISTS { VALUES ?inner { 1 2 } })) \
+             }",
+            &exists_ext_opts,
+        );
+        assert!(
+            matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows),
+            "expected Rows refusal inside WHERE EXISTS, got {err:?}"
+        );
+        let sib_commit3 = sib_txn3.commit();
+        assert!(
+            matches!(sib_commit3, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows),
+            "sibling commit after prior INSERT DATA + EXISTS refusal must fail with Rows, got {sib_commit3:?}"
+        );
+        assert_eq!(sibling.head_commit(), sib_head);
+
+        main_txn3.commit().unwrap();
+        assert!(
+            query(
+                main.snapshot(),
+                "ASK { <urn:main_only> <urn:status> \"kept_with_exists_ext\" }",
+                &QueryOptions::default(),
+            )
+            .unwrap()
+            .boolean
+        );
     }
 
     /// Round 2 Finding 2 (P2): A no-op operation followed by a WHERE refusal leaves an
@@ -5723,7 +5774,10 @@ mod hoist_stream_differential_tests {
             );
         }
         {
-            let shared = "a".repeat(250_000);
+            // Two 300 KiB shared-prefix IRI keys: arm cancellation right as `key_cmp_checked`
+            // begins (`CdtPhase::KeyCmp`) so the 256-byte chunked comparison (~1,171 polls)
+            // cancels strictly inside `key_cmp_checked`, not during IRI parsing.
+            let shared = "a".repeat(300_000);
             let map_lit = Literal::new_typed_literal(
                 format!("{{<urn:{shared}1> : 1, <urn:{shared}2> : _:tail}}"),
                 NamedNode::new_unchecked(crate::sparql::cdt::MAP),
@@ -5731,25 +5785,64 @@ mod hoist_stream_differential_tests {
             let ctx = Ctx::new(store.snapshot());
             let mut poll = Poll::ctx_only(&ctx);
             let mut callbacks = 0usize;
-            // Cancel past preflight while parsing/comparing the two 250 KB IRI keys.
-            let target = map_lit.value().len() + 20_000;
-            CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = Some((target, ctx.cancel.clone())));
             let res = crate::sparql::cdt::visit_bnodes_admitted(
                 &ctx,
                 &map_lit,
-                &mut || poll.tick(),
+                &mut || {
+                    if crate::sparql::cdt::last_phase_for_test()
+                        == crate::sparql::cdt::CdtPhase::KeyCmp
+                    {
+                        ctx.cancel.store(true, Ordering::SeqCst);
+                    }
+                    poll.tick()
+                },
                 &mut |_| {
                     callbacks += 1;
                     Ok(())
                 },
             );
-            CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = None);
-            assert!(matches!(res, Err(Error::Cancelled)));
+            assert!(
+                matches!(res, Err(Error::Cancelled)),
+                "expected Cancelled inside key_cmp_checked, got {res:?}"
+            );
             assert_eq!(
                 crate::sparql::cdt::last_phase_for_test(),
-                crate::sparql::cdt::CdtPhase::Parse
+                crate::sparql::cdt::CdtPhase::KeyCmp,
+                "cancellation must occur specifically inside shared-prefix key_cmp"
             );
             assert_eq!(callbacks, 0);
+        }
+        {
+            // Round 4 Finding 3 (P2): Chunked marker scan (`may_name_bnodes_checked`)
+            // polls cancellation on huge CDT literals with no `_:` marker.
+            let no_bnode_lit = Literal::new_typed_literal(
+                format!("[{}]", "1, ".repeat(500_000)),
+                NamedNode::new_unchecked(crate::sparql::cdt::LIST),
+            );
+            let ctx = Ctx::new(store.snapshot());
+            let mut poll = Poll::ctx_only(&ctx);
+            let res = crate::sparql::cdt::visit_bnodes_admitted(
+                &ctx,
+                &no_bnode_lit,
+                &mut || {
+                    if crate::sparql::cdt::last_phase_for_test()
+                        == crate::sparql::cdt::CdtPhase::MarkerScan
+                    {
+                        ctx.cancel.store(true, Ordering::SeqCst);
+                    }
+                    poll.tick()
+                },
+                &mut |_| Ok(()),
+            );
+            assert!(
+                matches!(res, Err(Error::Cancelled)),
+                "expected Cancelled during chunked marker scan, got {res:?}"
+            );
+            assert_eq!(
+                crate::sparql::cdt::last_phase_for_test(),
+                crate::sparql::cdt::CdtPhase::MarkerScan,
+                "cancellation must occur specifically inside chunked marker scan"
+            );
         }
 
         // 4. End-to-end UPDATE with the single large CDT literal cancels cleanly and
@@ -5776,15 +5869,20 @@ mod hoist_stream_differential_tests {
         assert!(store.snapshot().is_empty());
     }
 
-    /// Round 3 Findings 2 & 3 (P2): Serialized CDT `String::capacity()` stays charged
-    /// through key interning and triple-term transfer, and `Ctx::var_admitted` admits the
-    /// full old + new vector backing peak when doubling `var_names`.
+    /// Round 3/4 Findings 2, 3, 4 (P2/P3): Serialized CDT `String::capacity()` (including
+    /// independently known spare capacity beyond `lex.len()`) stays charged in `ctx.live_bytes()`
+    /// after parser scratch drops and after triple-term transfer; and `Ctx::var_admitted`
+    /// admits the full old + new vector backing peak even when the initial slots were filled
+    /// by the ordinary WHERE planner (`Ctx::var`).
     #[test]
     fn cdt_capacity_credit_and_var_vector_peak_growth_admitted() {
         let store = Store::in_memory(StoreOptions::default());
 
-        // 1. `Minted::stored` transferring a rewritten CDT literal into a parent
-        //    `Term::Triple` retains the child's capacity credit and releases pool credit.
+        // 1. Inject 8,192 bytes of known spare `String` capacity into the serialized CDT
+        //    output so length-only accounting cannot pass, and assert against `ctx.live_bytes()`
+        //    (NOT peak or pool grant) after parser scratch has been released AND after
+        //    `Minted::stored` transfers the rewritten child into its parent `Term::Triple`.
+        const SPARE: usize = 8192;
         let pool = QueryPool::new(4 * 1024 * 1024);
         {
             let mut ctx = Ctx::new(store.snapshot());
@@ -5811,31 +5909,71 @@ mod hoist_stream_differential_tests {
                 NamedNode::new_unchecked("urn:p"),
                 cdt_lit,
             )));
+            crate::sparql::cdt::set_test_extra_spare_cap(SPARE);
             let admitted = minted
                 .stored(&mut txn, &ctx, &minted_charge, &mut poll, &triple)
                 .unwrap();
+            crate::sparql::cdt::set_test_extra_spare_cap(0);
+
+            let length_only = owned_term_bytes(&admitted.term);
             assert!(
-                admitted.bytes >= owned_term_bytes(&admitted.term),
-                "transferred triple credit ({}) must cover rewritten child capacity ({})",
-                admitted.bytes,
-                owned_term_bytes(&admitted.term)
-            );
-            assert!(
-                pool.granted() >= admitted.bytes,
-                "pool grant ({}) must cover transferred triple credit ({})",
-                pool.granted(),
+                admitted.bytes >= length_only + SPARE as u64,
+                "transferred triple credit ({}) must include {SPARE} B spare capacity above length-only ({length_only})",
                 admitted.bytes
             );
+            let live_with_triple = ctx.live_bytes();
+            assert!(
+                live_with_triple >= length_only + SPARE as u64,
+                "live ctx charge ({live_with_triple}) after scratch release must cover spare capacity ({} + {SPARE})",
+                length_only
+            );
+            // Parser scratch (~516 B/byte, >300 KiB) must already have been released.
+            assert!(
+                live_with_triple < 64 * 1024,
+                "parser scratch must have been released, live={live_with_triple}"
+            );
+            let admitted_bytes = admitted.bytes;
             drop(admitted);
+            assert_eq!(
+                live_with_triple - ctx.live_bytes(),
+                admitted_bytes,
+                "dropping admitted triple must release exactly its retained credit"
+            );
             txn.discard_terms().unwrap();
         }
         assert_eq!(pool.granted(), 0, "pool credit must be released on exit");
 
-        // 2. `Ctx::var_admitted` admits full old + new vector backing peak on doubling:
-        //    growing from cap 4 -> 8 requires holding 4*24 (old) + 8*24 (new) = 288 B
-        //    simultaneously (plus the 4 short names' text = 8 B -> 296 B peak). Setting
-        //    `mem_limit = 220` fits `4*24 + 8 + (4*24 delta) = 200`, so a delta-only
-        //    check would erroneously pass while old+new peak check MUST refuse.
+        // 2. Round 4 Finding 2 (P2): Ordinary WHERE planner registers 4 variables via
+        //    `Ctx::var` (filling the initial 4-slot `var_names` vector with no vector
+        //    charge owner yet). The FIRST template-triggered growth (4 -> 8) must admit
+        //    the live old 4-slot backing (4*24 = 96 B) + new 8-slot backing (8*24 = 192 B)
+        //    = 288 B peak, so `mem_limit = 220` (enough for 192 B alone) MUST refuse.
+        {
+            let parsed = parse_update(
+                "INSERT { <urn:s> <urn:p> ?tpl_only } \
+                 WHERE { VALUES (?a ?b ?c ?d) { (1 2 3 4) } }",
+                &QueryOptions::default(),
+            )
+            .unwrap();
+            let GraphUpdateOperation::DeleteInsert { pattern, .. } = &parsed.operations[0] else {
+                panic!("expected DeleteInsert");
+            };
+            let mut ctx = Ctx::new(store.snapshot());
+            let _node = Planner::new(&ctx)
+                .plan(pattern, &ActiveGraph::Default, Vec::new())
+                .unwrap();
+            assert_eq!(ctx.nvars(), 4, "WHERE VALUES must register 4 variables");
+            ctx.mem_limit = 220;
+            let mut vc = ctx.var_charge().unwrap();
+            let err = ctx.var_admitted("tpl_only", &mut vc);
+            assert!(
+                matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                "first template-triggered growth after WHERE planning must admit old+new peak (288 B > 220 B), got {err:?}"
+            );
+        }
+
+        // 3. Subsequent doubling (4 -> 8) when all names came from `var_admitted` also
+        //    enforces the full old + new backing peak.
         {
             let mut ctx = Ctx::new(store.snapshot());
             ctx.mem_limit = 220;
