@@ -67,7 +67,7 @@ fn sparesults_oracle(r: &crate::sparql::QueryResult, fmt: SolutionsFormat) -> Ve
     let vars: Vec<oxrdf::Variable> = r
         .variables()
         .iter()
-        .map(|v| oxrdf::Variable::new_unchecked(v))
+        .map(oxrdf::Variable::new_unchecked)
         .collect();
     let qfmt = match fmt {
         SolutionsFormat::Json => QueryResultsFormat::Json,
@@ -386,18 +386,13 @@ ORDER BY ?rep ?item
         let mut resumable_out = Some(Vec::new());
         let mut limit = 256u64;
         let mut pauses = 0usize;
-        loop {
-            match writer.write_until(&mut resumable_out, limit).unwrap() {
-                WriteStep::Paused => {
-                    pauses += 1;
-                    assert!(
-                        pauses < 10_000,
-                        "{fmt:?}: SelectWriter failed to make progress"
-                    );
-                    limit = limit.saturating_add(256);
-                }
-                WriteStep::Done(_) => break,
-            }
+        while let WriteStep::Paused = writer.write_until(&mut resumable_out, limit).unwrap() {
+            pauses += 1;
+            assert!(
+                pauses < 10_000,
+                "{fmt:?}: SelectWriter failed to make progress"
+            );
+            limit = limit.saturating_add(256);
         }
         assert!(
             pauses > 0,

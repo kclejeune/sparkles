@@ -1845,7 +1845,7 @@ fn extract_regex_prefilter(
 
     // Drop any single literal already contained within a longer single literal of the
     // same case sensitivity.
-    singles.sort_by(|a, b| b.bytes.len().cmp(&a.bytes.len()));
+    singles.sort_by_key(|a| std::cmp::Reverse(a.bytes.len()));
     let mut kept_singles: Vec<LitRun> = Vec::new();
     for run in singles {
         let redundant = kept_singles.iter().any(|existing| {

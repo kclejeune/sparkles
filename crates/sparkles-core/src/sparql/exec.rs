@@ -7048,13 +7048,13 @@ pub(super) fn filter_mask(ctx: &Ctx, t: &Table, exprs: &[Expr]) -> Result<Vec<bo
     {
         return Ok(mask);
     }
-    if let Some(keep) = super::colfilter::try_filter_mask(ctx, t, exprs)? {
-        return Ok(keep);
-    }
     if let [Expr::Cmp(a, b, op)] = exprs
         && let (Expr::Var(x), Expr::Var(y)) = (&**a, &**b)
         && let Some(keep) = string_order_mask(ctx, t, (*x, *y), *op, &exprs[0])?
     {
+        return Ok(keep);
+    }
+    if let Some(keep) = super::colfilter::try_filter_mask(ctx, t, exprs)? {
         return Ok(keep);
     }
     let t0 = Instant::now();

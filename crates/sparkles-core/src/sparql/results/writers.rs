@@ -482,7 +482,6 @@ impl<E: RowEncoder> BatchVisitor for EncodedRows<'_, '_, E> {
                     Err(error) => return Err(error),
                 };
                 if let Err(error) = self.out.begin_row() {
-                    drop(row);
                     if !retried && is_memory_budget(&error) && self.encoder.release_cache() {
                         retried = true;
                         continue;

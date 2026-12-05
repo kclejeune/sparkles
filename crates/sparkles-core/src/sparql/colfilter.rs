@@ -1586,6 +1586,7 @@ fn eval_chunk<'c>(
 /// back to exact scalar evaluation on any non-homogeneous chunk. Returns `Ok(None)` when
 /// `exprs` cannot be compiled or the table does not appear to match the inline tags.
 pub(super) fn try_filter_mask(ctx: &Ctx, t: &Table, exprs: &[Expr]) -> Result<Option<Vec<bool>>> {
+    #[allow(clippy::default_constructed_unit_structs)]
     let counters = ChunkCounters::default();
     try_filter_mask_counted(ctx, t, exprs, &counters)
 }
