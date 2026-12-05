@@ -59,6 +59,31 @@ pub fn is_cdt(dt: &str) -> bool {
 
 // ------------------------------------------------------------------ lexical forms ----
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CdtPhase {
+    Preflight,
+    Parse,
+    Walk,
+    Emit,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_CDT_PHASE: std::cell::Cell<CdtPhase> = const { std::cell::Cell::new(CdtPhase::Preflight) };
+}
+
+#[cfg(test)]
+#[inline]
+fn set_phase(phase: CdtPhase) {
+    LAST_CDT_PHASE.with(|p| p.set(phase));
+}
+
+#[cfg(test)]
+pub(crate) fn last_phase_for_test() -> CdtPhase {
+    LAST_CDT_PHASE.with(std::cell::Cell::get)
+}
+
 /// The elements of a `cdt:List` lexical form, or `None` when it is ill-formed.
 pub fn parse_list(lex: &str) -> Option<Vec<Elem>> {
     parse_list_checked(lex, &mut || Ok(())).ok().flatten()
@@ -68,6 +93,8 @@ fn parse_list_checked<F: FnMut() -> crate::error::Result<()>>(
     lex: &str,
     poll: &mut F,
 ) -> crate::error::Result<Option<Vec<Elem>>> {
+    #[cfg(test)]
+    set_phase(CdtPhase::Parse);
     let mut p = Parser { s: lex, i: 0 };
     p.ws_checked(poll)?;
     let Some(l) = p.list_checked(poll)? else {
@@ -87,6 +114,8 @@ fn parse_map_checked<F: FnMut() -> crate::error::Result<()>>(
     lex: &str,
     poll: &mut F,
 ) -> crate::error::Result<Option<Map>> {
+    #[cfg(test)]
+    set_phase(CdtPhase::Parse);
     let mut p = Parser { s: lex, i: 0 };
     p.ws_checked(poll)?;
     let Some(m) = p.map_checked(poll)? else {
@@ -105,6 +134,8 @@ fn list_lexical_checked<F: FnMut() -> crate::error::Result<()>>(
     l: &[Elem],
     poll: &mut F,
 ) -> crate::error::Result<String> {
+    #[cfg(test)]
+    set_phase(CdtPhase::Emit);
     let mut s = String::from("[");
     for (i, e) in l.iter().enumerate() {
         poll()?;
@@ -126,6 +157,8 @@ fn map_lexical_checked<F: FnMut() -> crate::error::Result<()>>(
     m: &[(Term, Elem)],
     poll: &mut F,
 ) -> crate::error::Result<String> {
+    #[cfg(test)]
+    set_phase(CdtPhase::Emit);
     let mut s = String::from("{");
     for (i, (k, v)) in m.iter().enumerate() {
         poll()?;
@@ -177,6 +210,30 @@ pub fn term_ttl(t: &Term, out: &mut String) {
     term_ttl_checked(t, out, &mut || Ok(())).expect("infallible poll");
 }
 
+fn push_str_checked<F: FnMut() -> crate::error::Result<()>>(
+    out: &mut String,
+    s: &str,
+    poll: &mut F,
+) -> crate::error::Result<()> {
+    const CHUNK: usize = 1024;
+    if s.len() <= CHUNK {
+        out.push_str(s);
+        return Ok(());
+    }
+    let mut rest = s;
+    while !rest.is_empty() {
+        poll()?;
+        let mut cut = CHUNK.min(rest.len());
+        while cut > 0 && !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let (head, tail) = rest.split_at(cut);
+        out.push_str(head);
+        rest = tail;
+    }
+    Ok(())
+}
+
 fn term_ttl_checked<F: FnMut() -> crate::error::Result<()>>(
     t: &Term,
     out: &mut String,
@@ -186,32 +243,32 @@ fn term_ttl_checked<F: FnMut() -> crate::error::Result<()>>(
     match t {
         Term::NamedNode(n) => {
             out.push('<');
-            out.push_str(n.as_str());
+            push_str_checked(out, n.as_str(), poll)?;
             out.push('>');
         }
         Term::BlankNode(b) => {
             out.push_str("_:");
-            out.push_str(b.as_str());
+            push_str_checked(out, b.as_str(), poll)?;
         }
         Term::Literal(l) => {
             let dt = l.datatype();
             let lex = l.value();
             if is_cdt(dt.as_str()) {
-                out.push_str(lex);
+                push_str_checked(out, lex, poll)?;
                 return Ok(());
             }
-            let bare = (dt == xsd::INTEGER && turtle_integer(lex))
-                || (dt == xsd::DECIMAL && turtle_decimal(lex))
-                || (dt == xsd::DOUBLE && turtle_double(lex))
+            let bare = (dt == xsd::INTEGER && turtle_integer_checked(lex, poll)?)
+                || (dt == xsd::DECIMAL && turtle_decimal_checked(lex, poll)?)
+                || (dt == xsd::DOUBLE && turtle_double_checked(lex, poll)?)
                 || (dt == xsd::BOOLEAN && (lex == "true" || lex == "false"));
             if bare {
-                out.push_str(lex);
+                push_str_checked(out, lex, poll)?;
                 return Ok(());
             }
             quote_checked(lex, out, poll)?;
             if let Some(lang) = l.language() {
                 out.push('@');
-                out.push_str(lang);
+                push_str_checked(out, lang, poll)?;
                 if let Some(d) = l.direction() {
                     out.push_str(match d {
                         oxrdf::BaseDirection::Ltr => "--ltr",
@@ -220,7 +277,7 @@ fn term_ttl_checked<F: FnMut() -> crate::error::Result<()>>(
                 }
             } else if dt != xsd::STRING {
                 out.push_str("^^<");
-                out.push_str(dt.as_str());
+                push_str_checked(out, dt.as_str(), poll)?;
                 out.push('>');
             }
         }
@@ -259,36 +316,83 @@ fn quote_checked<F: FnMut() -> crate::error::Result<()>>(
     Ok(())
 }
 
-fn digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+fn digits_checked<F: FnMut() -> crate::error::Result<()>>(
+    s: &str,
+    poll: &mut F,
+) -> crate::error::Result<bool> {
+    if s.is_empty() {
+        return Ok(false);
+    }
+    for chunk in s.as_bytes().chunks(256) {
+        poll()?;
+        if !chunk.iter().all(u8::is_ascii_digit) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn unsign(s: &str) -> &str {
     s.strip_prefix(['+', '-']).unwrap_or(s)
 }
 
-fn turtle_integer(s: &str) -> bool {
-    digits(unsign(s))
+fn find_byte_checked<F: FnMut() -> crate::error::Result<()>>(
+    s: &str,
+    pred: impl Fn(u8) -> bool,
+    poll: &mut F,
+) -> crate::error::Result<Option<usize>> {
+    let bytes = s.as_bytes();
+    let mut off = 0;
+    while off < bytes.len() {
+        poll()?;
+        let end = (off + 256).min(bytes.len());
+        if let Some(rel) = bytes[off..end].iter().position(|&b| pred(b)) {
+            return Ok(Some(off + rel));
+        }
+        off = end;
+    }
+    Ok(None)
 }
 
-fn turtle_decimal(s: &str) -> bool {
-    match unsign(s).split_once('.') {
-        Some((a, b)) => (a.is_empty() || digits(a)) && digits(b),
-        None => false,
+fn turtle_integer_checked<F: FnMut() -> crate::error::Result<()>>(
+    s: &str,
+    poll: &mut F,
+) -> crate::error::Result<bool> {
+    digits_checked(unsign(s), poll)
+}
+
+fn turtle_decimal_checked<F: FnMut() -> crate::error::Result<()>>(
+    s: &str,
+    poll: &mut F,
+) -> crate::error::Result<bool> {
+    let s = unsign(s);
+    match find_byte_checked(s, |b| b == b'.', poll)? {
+        Some(dot) => {
+            let (a, b) = (&s[..dot], &s[dot + 1..]);
+            Ok((a.is_empty() || digits_checked(a, poll)?) && digits_checked(b, poll)?)
+        }
+        None => Ok(false),
     }
 }
 
-fn turtle_double(s: &str) -> bool {
+fn turtle_double_checked<F: FnMut() -> crate::error::Result<()>>(
+    s: &str,
+    poll: &mut F,
+) -> crate::error::Result<bool> {
     let s = unsign(s);
-    let Some(e) = s.find(['e', 'E']) else {
-        return false;
+    let Some(e) = find_byte_checked(s, |b| b == b'e' || b == b'E', poll)? else {
+        return Ok(false);
     };
     let (m, x) = (&s[..e], unsign(&s[e + 1..]));
-    let mantissa = match m.split_once('.') {
-        Some((a, b)) => (digits(a) && (b.is_empty() || digits(b))) || (a.is_empty() && digits(b)),
-        None => digits(m),
+    let mantissa = match find_byte_checked(m, |b| b == b'.', poll)? {
+        Some(dot) => {
+            let (a, b) = (&m[..dot], &m[dot + 1..]);
+            (digits_checked(a, poll)? && (b.is_empty() || digits_checked(b, poll)?))
+                || (a.is_empty() && digits_checked(b, poll)?)
+        }
+        None => digits_checked(m, poll)?,
     };
-    mantissa && digits(x)
+    Ok(mantissa && digits_checked(x, poll)?)
 }
 
 /// A parser for the lexical forms (Jena's `cdt_literals.jj`).
@@ -387,7 +491,7 @@ impl<'a> Parser<'a> {
                 return Ok(None);
             };
             // a repeated key makes the literal ill-formed
-            match out.binary_search_by(|(k, _)| key_cmp(k, &key)) {
+            match binary_search_map_checked(&out, &key, poll)? {
                 Ok(_) => return Ok(None),
                 Err(at) => out.insert(at, (key, value)),
             }
@@ -401,6 +505,112 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Iteratively validate and skip a nested `[...]` or `{...}` container in O(1)
+    /// call-stack depth (checking syntax and duplicate map keys identically to
+    /// `list_checked`/`map_checked`).
+    fn skip_nested_container<F: FnMut() -> crate::error::Result<()>>(
+        &mut self,
+        is_map: bool,
+        poll: &mut F,
+    ) -> crate::error::Result<bool> {
+        enum NestedFrame {
+            List { first: bool },
+            Map { first: bool, keys: Vec<Term> },
+        }
+        let open = if is_map { '{' } else { '[' };
+        if !self.eat(open) {
+            return Ok(false);
+        }
+        let mut stack = vec![if is_map {
+            NestedFrame::Map {
+                first: true,
+                keys: Vec::new(),
+            }
+        } else {
+            NestedFrame::List { first: true }
+        }];
+        while let Some(frame) = stack.last_mut() {
+            poll()?;
+            self.ws_checked(poll)?;
+            match frame {
+                NestedFrame::List { first } => {
+                    if *first {
+                        if self.eat(']') {
+                            stack.pop();
+                            continue;
+                        }
+                        *first = false;
+                    } else {
+                        if self.eat(']') {
+                            stack.pop();
+                            continue;
+                        }
+                        if !self.eat(',') {
+                            return Ok(false);
+                        }
+                        self.ws_checked(poll)?;
+                    }
+                }
+                NestedFrame::Map { first, keys } => {
+                    if *first {
+                        if self.eat('}') {
+                            stack.pop();
+                            continue;
+                        }
+                        *first = false;
+                    } else {
+                        if self.eat('}') {
+                            stack.pop();
+                            continue;
+                        }
+                        if !self.eat(',') {
+                            return Ok(false);
+                        }
+                        self.ws_checked(poll)?;
+                    }
+                    let key = match self.term_checked(poll)? {
+                        Some(Elem::Term(t @ (Term::NamedNode(_) | Term::Literal(_)))) => t,
+                        _ => return Ok(false),
+                    };
+                    match binary_search_terms_checked(keys, &key, poll)? {
+                        Ok(_) => return Ok(false),
+                        Err(at) => keys.insert(at, key),
+                    }
+                    self.ws_checked(poll)?;
+                    if !self.eat(':') {
+                        return Ok(false);
+                    }
+                    self.ws_checked(poll)?;
+                }
+            }
+            let Some(c) = self.peek() else {
+                return Ok(false);
+            };
+            match c {
+                '[' => {
+                    self.i += 1;
+                    stack.push(NestedFrame::List { first: true });
+                }
+                '{' => {
+                    self.i += 1;
+                    stack.push(NestedFrame::Map {
+                        first: true,
+                        keys: Vec::new(),
+                    });
+                }
+                _ if self.rest().starts_with("null") && !self.word_continues(4) => {
+                    self.i += 4;
+                }
+                _ => {
+                    if self.term_checked(poll)?.is_none() {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// A list element or map value: a term, `null`, or a nested list or map.
     fn value_checked<F: FnMut() -> crate::error::Result<()>>(
         &mut self,
@@ -412,14 +622,14 @@ impl<'a> Parser<'a> {
         match c {
             '[' => {
                 let start = self.i;
-                if self.list_checked(poll)?.is_none() {
+                if !self.skip_nested_container(false, poll)? {
                     return Ok(None);
                 }
                 Ok(Some(Elem::Term(literal(&self.s[start..self.i], LIST))))
             }
             '{' => {
                 let start = self.i;
-                if self.map_checked(poll)?.is_none() {
+                if !self.skip_nested_container(true, poll)? {
                     return Ok(None);
                 }
                 Ok(Some(Elem::Term(literal(&self.s[start..self.i], MAP))))
@@ -3938,66 +4148,80 @@ pub(crate) struct CallbackRelabel<'q> {
 fn lexical_depth_checked<F: FnMut() -> crate::error::Result<()>>(
     ctx: &Ctx,
     lex: &str,
-    inherited: usize,
+    max_depth: Option<usize>,
     poll: &mut F,
     nesting_msg: &'static str,
 ) -> crate::error::Result<usize> {
-    // The preflight only retains one decoded string at each nesting level.
-    // Charge it before using the existing string decoder, including growth.
-    let _preflight = ctx.charge((lex.len() as u64).saturating_mul(2) + 256)?;
-    let mut parser = Parser { s: lex, i: 0 };
-    let mut depth = inherited;
-    let mut peak = depth;
-    while let Some(c) = parser.peek() {
-        poll()?;
-        match c {
-            '[' | '{' => {
-                depth += 1;
-                if depth > 128 {
-                    return Err(crate::error::Error::invalid(nesting_msg));
+    #[cfg(test)]
+    set_phase(CdtPhase::Preflight);
+    // Iterative scan across both bare `[` / `{` nesting and quoted nested CDTs.
+    // Charge one preflight buffer covering the current decoded string(s).
+    let preflight = ctx.charge((lex.len() as u64).saturating_mul(2).saturating_add(256))?;
+    let mut queued_bytes = (lex.len() as u64).saturating_mul(2).saturating_add(256);
+    let mut work: Vec<(std::borrow::Cow<'_, str>, usize)> =
+        vec![(std::borrow::Cow::Borrowed(lex), 0)];
+    let mut peak = 0usize;
+    while let Some((cur, inherited)) = work.pop() {
+        let cur_charge_bytes = match &cur {
+            std::borrow::Cow::Borrowed(_) => 0,
+            std::borrow::Cow::Owned(s) => (s.capacity() as u64).saturating_mul(2),
+        };
+        let mut parser = Parser { s: &cur, i: 0 };
+        let mut depth = inherited;
+        peak = peak.max(depth);
+        while let Some(c) = parser.peek() {
+            poll()?;
+            match c {
+                '[' | '{' => {
+                    depth = depth.saturating_add(1);
+                    if let Some(limit) = max_depth
+                        && depth > limit
+                    {
+                        return Err(crate::error::Error::invalid(nesting_msg));
+                    }
+                    peak = peak.max(depth);
+                    parser.i += 1;
                 }
-                peak = peak.max(depth);
-                parser.i += 1;
-            }
-            ']' | '}' => {
-                depth = depth.saturating_sub(1).max(inherited);
-                parser.i += 1;
-            }
-            '"' | '\'' => {
-                let Some(value) = parser.string_checked(poll)? else {
-                    break;
-                };
-                if parser.rest().starts_with("^^") {
-                    parser.i += 2;
-                    let Some(datatype) = parser.iri_checked(poll)? else {
+                ']' | '}' => {
+                    depth = depth.saturating_sub(1).max(inherited);
+                    parser.i += 1;
+                }
+                '"' | '\'' => {
+                    let Some(value) = parser.string_checked(poll)? else {
                         break;
                     };
-                    if is_cdt(&datatype) {
-                        // Quoted nested CDTs are opaque to the outer parser's
-                        // bracket depth; check their decoded forms as well.
-                        peak = peak.max(lexical_depth_checked(
-                            ctx,
-                            &value,
-                            depth,
-                            poll,
-                            nesting_msg,
-                        )?);
+                    if parser.rest().starts_with("^^") {
+                        parser.i += 2;
+                        let Some(datatype) = parser.iri_checked(poll)? else {
+                            break;
+                        };
+                        if is_cdt(&datatype) {
+                            let add = (value.capacity() as u64).saturating_mul(2);
+                            queued_bytes = queued_bytes.saturating_add(add);
+                            preflight.resize(queued_bytes)?;
+                            work.push((std::borrow::Cow::Owned(value), depth));
+                        }
                     }
                 }
-            }
-            '<' => {
-                let mut end = None;
-                for (j, ch) in parser.rest().char_indices() {
-                    poll()?;
-                    if ch == '>' {
-                        end = Some(j);
-                        break;
+                '<' => {
+                    let mut end = None;
+                    for (j, ch) in parser.rest().char_indices() {
+                        poll()?;
+                        if ch == '>' {
+                            end = Some(j);
+                            break;
+                        }
                     }
+                    let Some(end) = end else { break };
+                    parser.i += end + 1;
                 }
-                let Some(end) = end else { break };
-                parser.i += end + 1;
+                _ => parser.i += c.len_utf8(),
             }
-            _ => parser.i += c.len_utf8(),
+        }
+        drop(cur);
+        if cur_charge_bytes > 0 {
+            queued_bytes = queued_bytes.saturating_sub(cur_charge_bytes);
+            preflight.resize(queued_bytes)?;
         }
     }
     Ok(peak)
@@ -4006,24 +4230,28 @@ fn lexical_depth_checked<F: FnMut() -> crate::error::Result<()>>(
 fn estimate_relabel_literal<F: FnMut() -> crate::error::Result<()>>(
     ctx: &Ctx,
     l: &Literal,
+    max_depth: Option<usize>,
     poll: &mut F,
     nesting_msg: &'static str,
 ) -> crate::error::Result<u64> {
-    let depth = lexical_depth_checked(ctx, l.value(), 0, poll, nesting_msg)?;
+    let depth = lexical_depth_checked(ctx, l.value(), max_depth, poll, nesting_msg)?;
     // An element consumes at least one input byte. Four vector slots
     // per byte cover both parsed and rewritten list/map capacities;
     // 128 covers term metadata, implicit datatype and label growth.
     // Nested lexical copies add four bytes per byte and depth level.
     let per_byte =
-        4 * std::mem::size_of::<(Term, Elem)>() + 4 * std::mem::size_of::<Elem>() + 128 + 4 * depth;
+        (4 * std::mem::size_of::<(Term, Elem)>() + 4 * std::mem::size_of::<Elem>() + 128)
+            .saturating_add(4usize.saturating_mul(depth));
     Ok((l.value().len() as u64)
         .saturating_mul(per_byte as u64)
         .saturating_add(1024))
 }
 
-/// Admitted relabeled CDT literal carrying its retained memory credit until dropped.
+/// Admitted relabeled CDT literal carrying its retained memory credit (covering
+/// the serialized `String::capacity()`) until dropped.
 pub(crate) struct AdmittedRelabel<'q> {
     pub literal: Literal,
+    pub(crate) bytes: u64,
     pub(crate) charge: super::ctx::Charge<'q>,
 }
 
@@ -4044,7 +4272,13 @@ where
     if !may_name_bnodes(l) {
         return Ok(false);
     }
-    let est = estimate_relabel_literal(ctx, l, poll, "composite literal exceeds nesting ceiling")?;
+    let est = estimate_relabel_literal(
+        ctx,
+        l,
+        None,
+        poll,
+        "composite literal exceeds nesting ceiling",
+    )?;
     let _scratch = ctx.charge(est)?;
     let mut saw_bnode = false;
     visit_lexical_bnodes_checked(
@@ -4059,7 +4293,8 @@ where
 
 /// Pre-admit CDT parse/rewrite/serialization scratch, poll cancellation across
 /// parsing, relabeling, and serialization (propagating any error immediately),
-/// and return the relabeled literal with a retained charge sized to the output.
+/// and return the relabeled literal with a retained charge covering its actual
+/// `String::capacity()`.
 pub(crate) fn relabel_literal_admitted<'q, F, R>(
     ctx: &'q Ctx,
     l: &Literal,
@@ -4073,17 +4308,26 @@ where
     if !may_name_bnodes(l) {
         return Ok(None);
     }
-    let est = estimate_relabel_literal(ctx, l, poll, "composite literal exceeds nesting ceiling")?;
+    let est = estimate_relabel_literal(
+        ctx,
+        l,
+        None,
+        poll,
+        "composite literal exceeds nesting ceiling",
+    )?;
     let scratch = ctx.charge(est)?;
     let dt = l.datatype().as_str();
-    let Some(lex) = relabel_lexical_checked(l.value(), dt, poll, f)? else {
+    let Some(mut lex) = relabel_lexical_checked(l.value(), dt, poll, f)? else {
         return Ok(None);
     };
+    lex.shrink_to_fit();
+    let lex_cap = lex.capacity();
     let literal = Literal::new_typed_literal(lex, NamedNode::new_unchecked(dt));
-    let out_bytes = (literal.value().len() + literal.datatype().as_str().len() + 64) as u64;
+    let out_bytes = (lex_cap + literal.datatype().as_str().len() + 64) as u64;
     scratch.resize(out_bytes)?;
     Ok(Some(AdmittedRelabel {
         literal,
+        bytes: out_bytes,
         charge: scratch,
     }))
 }
@@ -4098,6 +4342,7 @@ pub(crate) fn callback_relabel_term<'q>(
             Term::Literal(l) if may_name_bnodes(l) => estimate_relabel_literal(
                 ctx,
                 l,
+                Some(128),
                 &mut || ctx.check(),
                 "callback composite literal exceeds nesting ceiling",
             ),
@@ -4126,63 +4371,98 @@ where
     F: FnMut() -> crate::error::Result<()>,
     V: FnMut(&str) -> crate::error::Result<()>,
 {
-    if dt == LIST {
-        let Some(parsed) = parse_list_checked(lex, poll)? else {
-            return Ok(());
-        };
-        for e in parsed {
-            poll()?;
-            visit_elem_bnodes_checked(&e, poll, visit, saw_bnode)?;
+    enum VisitFrame {
+        List(std::vec::IntoIter<Elem>),
+        Map(std::vec::IntoIter<(Term, Elem)>),
+    }
+
+    fn start_visit<F: FnMut() -> crate::error::Result<()>>(
+        lex: &str,
+        dt: &str,
+        poll: &mut F,
+    ) -> crate::error::Result<Option<VisitFrame>> {
+        if dt == LIST {
+            Ok(parse_list_checked(lex, poll)?.map(|l| VisitFrame::List(l.into_iter())))
+        } else {
+            Ok(parse_map_checked(lex, poll)?.map(|m| VisitFrame::Map(m.into_iter())))
         }
-    } else {
-        let Some(parsed) = parse_map_checked(lex, poll)? else {
-            return Ok(());
-        };
-        for (k, v) in parsed {
-            poll()?;
-            visit_term_bnodes_checked(&k, poll, visit, saw_bnode)?;
-            visit_elem_bnodes_checked(&v, poll, visit, saw_bnode)?;
+    }
+
+    let Some(root) = start_visit(lex, dt, poll)? else {
+        return Ok(());
+    };
+    let mut stack = vec![root];
+    let mut pending_val: Option<Elem> = None;
+
+    while let Some(frame) = stack.last_mut() {
+        #[cfg(test)]
+        set_phase(CdtPhase::Walk);
+        poll()?;
+        if let Some(val) = pending_val.take() {
+            if let Elem::Term(t) = val {
+                match t {
+                    Term::BlankNode(b) => {
+                        *saw_bnode = true;
+                        visit(b.as_str())?;
+                    }
+                    Term::Literal(l) if may_name_bnodes(&l) => {
+                        if let Some(child) = start_visit(l.value(), l.datatype().as_str(), poll)? {
+                            stack.push(child);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        match frame {
+            VisitFrame::List(iter) => {
+                let Some(e) = iter.next() else {
+                    stack.pop();
+                    continue;
+                };
+                if let Elem::Term(t) = e {
+                    match t {
+                        Term::BlankNode(b) => {
+                            *saw_bnode = true;
+                            visit(b.as_str())?;
+                        }
+                        Term::Literal(l) if may_name_bnodes(&l) => {
+                            if let Some(child) =
+                                start_visit(l.value(), l.datatype().as_str(), poll)?
+                            {
+                                stack.push(child);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            VisitFrame::Map(iter) => {
+                let Some((k, v)) = iter.next() else {
+                    stack.pop();
+                    continue;
+                };
+                match k {
+                    Term::BlankNode(b) => {
+                        *saw_bnode = true;
+                        visit(b.as_str())?;
+                        pending_val = Some(v);
+                    }
+                    Term::Literal(l) if may_name_bnodes(&l) => {
+                        pending_val = Some(v);
+                        if let Some(child) = start_visit(l.value(), l.datatype().as_str(), poll)? {
+                            stack.push(child);
+                        }
+                    }
+                    _ => {
+                        pending_val = Some(v);
+                    }
+                }
+            }
         }
     }
     Ok(())
-}
-
-fn visit_elem_bnodes_checked<F, V>(
-    e: &Elem,
-    poll: &mut F,
-    visit: &mut V,
-    saw_bnode: &mut bool,
-) -> crate::error::Result<()>
-where
-    F: FnMut() -> crate::error::Result<()>,
-    V: FnMut(&str) -> crate::error::Result<()>,
-{
-    match e {
-        Elem::Term(t) => visit_term_bnodes_checked(t, poll, visit, saw_bnode),
-        Elem::Null => Ok(()),
-    }
-}
-
-fn visit_term_bnodes_checked<F, V>(
-    t: &Term,
-    poll: &mut F,
-    visit: &mut V,
-    saw_bnode: &mut bool,
-) -> crate::error::Result<()>
-where
-    F: FnMut() -> crate::error::Result<()>,
-    V: FnMut(&str) -> crate::error::Result<()>,
-{
-    match t {
-        Term::BlankNode(b) => {
-            *saw_bnode = true;
-            visit(b.as_str())
-        }
-        Term::Literal(l) if may_name_bnodes(l) => {
-            visit_lexical_bnodes_checked(l.value(), l.datatype().as_str(), poll, visit, saw_bnode)
-        }
-        _ => Ok(()),
-    }
 }
 
 fn relabel_lexical(lex: &str, dt: &str, f: &mut dyn FnMut(&str) -> String) -> Option<String> {
@@ -4201,115 +4481,359 @@ where
     F: FnMut() -> crate::error::Result<()>,
     R: FnMut(&str) -> crate::error::Result<String>,
 {
-    let mut changed = false;
-    if dt == LIST {
-        let Some(parsed) = parse_list_checked(lex, poll)? else {
-            return Ok(None);
-        };
-        let mut l = Vec::with_capacity(parsed.len());
-        for e in parsed {
-            poll()?;
-            l.push(relabel_elem_checked(e, poll, f, &mut changed)?);
-        }
-        if changed {
-            Ok(Some(list_lexical_checked(&l, poll)?))
+    enum RelabelFrame {
+        List {
+            iter: std::vec::IntoIter<Elem>,
+            out: Vec<Elem>,
+            waiting_orig: Option<Literal>,
+            changed: bool,
+        },
+        Map {
+            iter: std::vec::IntoIter<(Term, Elem)>,
+            out: Map,
+            waiting_key: Option<(Literal, Elem)>,
+            waiting_val: Option<(Term, Literal)>,
+            changed: bool,
+        },
+    }
+
+    fn start_frame<F: FnMut() -> crate::error::Result<()>>(
+        lex: &str,
+        dt: &str,
+        poll: &mut F,
+    ) -> crate::error::Result<Option<RelabelFrame>> {
+        if dt == LIST {
+            let Some(parsed) = parse_list_checked(lex, poll)? else {
+                return Ok(None);
+            };
+            let out = Vec::with_capacity(parsed.len());
+            Ok(Some(RelabelFrame::List {
+                iter: parsed.into_iter(),
+                out,
+                waiting_orig: None,
+                changed: false,
+            }))
         } else {
-            Ok(None)
-        }
-    } else {
-        let Some(parsed) = parse_map_checked(lex, poll)? else {
-            return Ok(None);
-        };
-        let mut m = Map::with_capacity(parsed.len());
-        for (k, v) in parsed {
-            poll()?;
-            let k = relabel_elem_term_checked(k, poll, f, &mut changed)?;
-            let v = relabel_elem_checked(v, poll, f, &mut changed)?;
-            map_put(&mut m, k, v);
-        }
-        if changed {
-            Ok(Some(map_lexical_checked(&m, poll)?))
-        } else {
-            Ok(None)
+            let Some(parsed) = parse_map_checked(lex, poll)? else {
+                return Ok(None);
+            };
+            let out = Map::with_capacity(parsed.len());
+            Ok(Some(RelabelFrame::Map {
+                iter: parsed.into_iter(),
+                out,
+                waiting_key: None,
+                waiting_val: None,
+                changed: false,
+            }))
         }
     }
-}
 
-fn relabel_elem_checked<F, R>(
-    e: Elem,
-    poll: &mut F,
-    f: &mut R,
-    changed: &mut bool,
-) -> crate::error::Result<Elem>
-where
-    F: FnMut() -> crate::error::Result<()>,
-    R: FnMut(&str) -> crate::error::Result<String>,
-{
-    match e {
-        Elem::Term(t) => Ok(Elem::Term(relabel_elem_term_checked(t, poll, f, changed)?)),
-        Elem::Null => Ok(Elem::Null),
-    }
-}
+    let Some(root) = start_frame(lex, dt, poll)? else {
+        return Ok(None);
+    };
+    let mut frames = vec![root];
+    let mut completed: Option<Option<String>> = None;
 
-fn relabel_elem_term_checked<F, R>(
-    t: Term,
-    poll: &mut F,
-    f: &mut R,
-    changed: &mut bool,
-) -> crate::error::Result<Term>
-where
-    F: FnMut() -> crate::error::Result<()>,
-    R: FnMut(&str) -> crate::error::Result<String>,
-{
-    match t {
-        Term::BlankNode(b) => {
-            *changed = true;
-            let next = f(b.as_str())?;
-            Ok(Term::BlankNode(BlankNode::new_unchecked(next)))
-        }
-        Term::Literal(l) => {
-            if !may_name_bnodes(&l) {
-                return Ok(Term::Literal(l));
-            }
-            let dt = l.datatype().as_str();
-            match relabel_lexical_checked(l.value(), dt, poll, f)? {
-                Some(lex) => {
-                    *changed = true;
-                    Ok(Term::Literal(Literal::new_typed_literal(
-                        lex,
-                        NamedNode::new_unchecked(dt),
-                    )))
+    loop {
+        if let Some(child_res) = completed.take() {
+            let Some(parent) = frames.last_mut() else {
+                return Ok(child_res);
+            };
+            #[cfg(test)]
+            set_phase(CdtPhase::Walk);
+            match parent {
+                RelabelFrame::List {
+                    out,
+                    waiting_orig,
+                    changed,
+                    ..
+                } => {
+                    let orig = waiting_orig.take().expect("waiting_orig");
+                    let lit = match child_res {
+                        Some(new_lex) => {
+                            *changed = true;
+                            Literal::new_typed_literal(new_lex, orig.datatype().into_owned())
+                        }
+                        None => orig,
+                    };
+                    out.push(Elem::Term(Term::Literal(lit)));
                 }
-                None => Ok(Term::Literal(l)),
+                RelabelFrame::Map {
+                    out,
+                    waiting_key,
+                    waiting_val,
+                    changed,
+                    ..
+                } => {
+                    if let Some((orig_k, v)) = waiting_key.take() {
+                        let k = match child_res {
+                            Some(new_lex) => {
+                                *changed = true;
+                                Term::Literal(Literal::new_typed_literal(
+                                    new_lex,
+                                    orig_k.datatype().into_owned(),
+                                ))
+                            }
+                            None => Term::Literal(orig_k),
+                        };
+                        match v {
+                            Elem::Term(Term::BlankNode(b)) => {
+                                *changed = true;
+                                let next = f(b.as_str())?;
+                                map_put_checked(
+                                    out,
+                                    k,
+                                    Elem::Term(Term::BlankNode(BlankNode::new_unchecked(next))),
+                                    poll,
+                                )?;
+                            }
+                            Elem::Term(Term::Literal(vl)) if may_name_bnodes(&vl) => {
+                                if let Some(child) =
+                                    start_frame(vl.value(), vl.datatype().as_str(), poll)?
+                                {
+                                    *waiting_val = Some((k, vl));
+                                    frames.push(child);
+                                } else {
+                                    map_put_checked(out, k, Elem::Term(Term::Literal(vl)), poll)?;
+                                }
+                            }
+                            other => map_put_checked(out, k, other, poll)?,
+                        }
+                    } else if let Some((k, orig_v)) = waiting_val.take() {
+                        let v = match child_res {
+                            Some(new_lex) => {
+                                *changed = true;
+                                Elem::Term(Term::Literal(Literal::new_typed_literal(
+                                    new_lex,
+                                    orig_v.datatype().into_owned(),
+                                )))
+                            }
+                            None => Elem::Term(Term::Literal(orig_v)),
+                        };
+                        map_put_checked(out, k, v, poll)?;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Some(top) = frames.last_mut() else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        set_phase(CdtPhase::Walk);
+        poll()?;
+        match top {
+            RelabelFrame::List {
+                iter,
+                out,
+                waiting_orig,
+                changed,
+            } => {
+                let Some(e) = iter.next() else {
+                    let Some(RelabelFrame::List { out, changed, .. }) = frames.pop() else {
+                        unreachable!();
+                    };
+                    let res = if changed {
+                        Some(list_lexical_checked(&out, poll)?)
+                    } else {
+                        None
+                    };
+                    completed = Some(res);
+                    continue;
+                };
+                match e {
+                    Elem::Null => out.push(Elem::Null),
+                    Elem::Term(Term::BlankNode(b)) => {
+                        *changed = true;
+                        let next = f(b.as_str())?;
+                        out.push(Elem::Term(Term::BlankNode(BlankNode::new_unchecked(next))));
+                    }
+                    Elem::Term(Term::Literal(l)) if may_name_bnodes(&l) => {
+                        if let Some(child) = start_frame(l.value(), l.datatype().as_str(), poll)? {
+                            *waiting_orig = Some(l);
+                            frames.push(child);
+                        } else {
+                            out.push(Elem::Term(Term::Literal(l)));
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            RelabelFrame::Map {
+                iter,
+                out,
+                waiting_key,
+                waiting_val,
+                changed,
+            } => {
+                let Some((k, v)) = iter.next() else {
+                    let Some(RelabelFrame::Map { out, changed, .. }) = frames.pop() else {
+                        unreachable!();
+                    };
+                    let res = if changed {
+                        Some(map_lexical_checked(&out, poll)?)
+                    } else {
+                        None
+                    };
+                    completed = Some(res);
+                    continue;
+                };
+                let k = match k {
+                    Term::BlankNode(b) => {
+                        *changed = true;
+                        Term::BlankNode(BlankNode::new_unchecked(f(b.as_str())?))
+                    }
+                    Term::Literal(kl) if may_name_bnodes(&kl) => {
+                        if let Some(child) = start_frame(kl.value(), kl.datatype().as_str(), poll)?
+                        {
+                            *waiting_key = Some((kl, v));
+                            frames.push(child);
+                            continue;
+                        }
+                        Term::Literal(kl)
+                    }
+                    other => other,
+                };
+                match v {
+                    Elem::Term(Term::BlankNode(b)) => {
+                        *changed = true;
+                        let next = f(b.as_str())?;
+                        map_put_checked(
+                            out,
+                            k,
+                            Elem::Term(Term::BlankNode(BlankNode::new_unchecked(next))),
+                            poll,
+                        )?;
+                    }
+                    Elem::Term(Term::Literal(vl)) if may_name_bnodes(&vl) => {
+                        if let Some(child) = start_frame(vl.value(), vl.datatype().as_str(), poll)?
+                        {
+                            *waiting_val = Some((k, vl));
+                            frames.push(child);
+                        } else {
+                            map_put_checked(out, k, Elem::Term(Term::Literal(vl)), poll)?;
+                        }
+                    }
+                    other => map_put_checked(out, k, other, poll)?,
+                }
             }
         }
-        t => Ok(t),
     }
 }
 
 // ----------------------------------------------------------- equality and order ----
 
-/// Jena's order of map keys (`CDTKeySorter`): IRIs first, by IRI; then literals by
-/// datatype IRI, lexical form and language tag.
-pub fn key_cmp(a: &Term, b: &Term) -> Ordering {
+fn cmp_str_checked<F: FnMut() -> crate::error::Result<()>>(
+    a: &str,
+    b: &str,
+    poll: &mut F,
+) -> crate::error::Result<Ordering> {
+    const CHUNK: usize = 1024;
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let common = ab.len().min(bb.len());
+    let mut off = 0;
+    while off < common {
+        poll()?;
+        let end = (off + CHUNK).min(common);
+        match ab[off..end].cmp(&bb[off..end]) {
+            Ordering::Equal => off = end,
+            ord => return Ok(ord),
+        }
+    }
+    Ok(ab.len().cmp(&bb.len()))
+}
+
+fn key_cmp_checked<F: FnMut() -> crate::error::Result<()>>(
+    a: &Term,
+    b: &Term,
+    poll: &mut F,
+) -> crate::error::Result<Ordering> {
     match (a, b) {
-        (Term::NamedNode(x), Term::NamedNode(y)) => x.as_str().cmp(y.as_str()),
-        (Term::NamedNode(_), _) => Ordering::Less,
-        (_, Term::NamedNode(_)) => Ordering::Greater,
-        (Term::Literal(x), Term::Literal(y)) => x
-            .datatype()
-            .as_str()
-            .cmp(y.datatype().as_str())
-            .then_with(|| x.value().cmp(y.value()))
-            .then_with(|| x.language().cmp(&y.language())),
-        _ => term_string(a).cmp(&term_string(b)),
+        (Term::NamedNode(x), Term::NamedNode(y)) => cmp_str_checked(x.as_str(), y.as_str(), poll),
+        (Term::NamedNode(_), _) => Ok(Ordering::Less),
+        (_, Term::NamedNode(_)) => Ok(Ordering::Greater),
+        (Term::Literal(x), Term::Literal(y)) => {
+            match cmp_str_checked(x.datatype().as_str(), y.datatype().as_str(), poll)? {
+                Ordering::Equal => {}
+                ord => return Ok(ord),
+            }
+            match cmp_str_checked(x.value(), y.value(), poll)? {
+                Ordering::Equal => {}
+                ord => return Ok(ord),
+            }
+            match (x.language(), y.language()) {
+                (None, None) => Ok(Ordering::Equal),
+                (None, Some(_)) => Ok(Ordering::Less),
+                (Some(_), None) => Ok(Ordering::Greater),
+                (Some(lx), Some(ly)) => cmp_str_checked(lx, ly, poll),
+            }
+        }
+        _ => {
+            let mut sa = String::new();
+            term_ttl_checked(a, &mut sa, poll)?;
+            let mut sb = String::new();
+            term_ttl_checked(b, &mut sb, poll)?;
+            cmp_str_checked(&sa, &sb, poll)
+        }
     }
 }
 
-fn term_string(t: &Term) -> String {
-    let mut s = String::new();
-    term_ttl(t, &mut s);
-    s
+fn binary_search_terms_checked<F: FnMut() -> crate::error::Result<()>>(
+    keys: &[Term],
+    target: &Term,
+    poll: &mut F,
+) -> crate::error::Result<std::result::Result<usize, usize>> {
+    let mut lo = 0usize;
+    let mut hi = keys.len();
+    while lo < hi {
+        poll()?;
+        let mid = lo + (hi - lo) / 2;
+        match key_cmp_checked(&keys[mid], target, poll)? {
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+            Ordering::Equal => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(lo))
+}
+
+fn binary_search_map_checked<F: FnMut() -> crate::error::Result<()>>(
+    entries: &[(Term, Elem)],
+    target: &Term,
+    poll: &mut F,
+) -> crate::error::Result<std::result::Result<usize, usize>> {
+    let mut lo = 0usize;
+    let mut hi = entries.len();
+    while lo < hi {
+        poll()?;
+        let mid = lo + (hi - lo) / 2;
+        match key_cmp_checked(&entries[mid].0, target, poll)? {
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+            Ordering::Equal => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(lo))
+}
+
+fn map_put_checked<F: FnMut() -> crate::error::Result<()>>(
+    m: &mut Map,
+    key: Term,
+    value: Elem,
+    poll: &mut F,
+) -> crate::error::Result<()> {
+    match binary_search_map_checked(m, &key, poll)? {
+        Ok(at) => m[at].1 = value,
+        Err(at) => m.insert(at, (key, value)),
+    }
+    Ok(())
+}
+
+/// Jena's order of map keys (`CDTKeySorter`): IRIs first, by IRI; then literals by
+/// datatype IRI, lexical form and language tag.
+pub fn key_cmp(a: &Term, b: &Term) -> Ordering {
+    key_cmp_checked(a, b, &mut || Ok(())).expect("infallible poll")
 }
 
 /// The value of an element, for comparisons.

@@ -3488,13 +3488,23 @@ impl Ctx {
             .map(|i| i as VarId)
     }
 
-    /// Intern a variable name, pre-admitting newly allocated string bytes and
-    /// `var_names` table growth onto `charge` before allocating.
-    pub(crate) fn var_admitted(
-        &self,
+    /// Create a [`VarCharge`] for admitting template-only variable names and
+    /// `var_names` vector growth over the lifetime of this context.
+    pub(crate) fn var_charge(&self) -> Result<VarCharge<'_>> {
+        Ok(VarCharge {
+            vector: self.charge(0)?,
+            text: self.charge(0)?,
+            text_bytes: 0,
+        })
+    }
+
+    /// Intern a variable name, pre-admitting old + new backing peak on `var_names`
+    /// vector growth (matching `var_prepared`'s ownership order) and newly allocated
+    /// string bytes before allocating.
+    pub(crate) fn var_admitted<'q>(
+        &'q self,
         name: &str,
-        charge: &Charge<'_>,
-        retained: &mut u64,
+        paid: &mut VarCharge<'q>,
     ) -> Result<VarId> {
         if let Some(i) = self.var_names.read().iter().position(|n| n == name) {
             return Ok(i as VarId);
@@ -3503,26 +3513,36 @@ impl Ctx {
         if let Some(i) = w.iter().position(|n| n == name) {
             return Ok(i as VarId);
         }
-        let mut delta = name.len() as u64;
-        let grow_to = if w.len() == w.capacity() {
-            let next_cap = w.capacity().saturating_mul(2).max(4);
-            let added = next_cap.saturating_sub(w.capacity());
-            delta = delta.saturating_add((added as u64).saturating_mul(size_of::<String>() as u64));
-            Some(next_cap)
-        } else {
-            None
-        };
-        let next_retained = retained.saturating_add(delta);
-        charge.resize(next_retained)?;
-        if let Some(next_cap) = grow_to {
-            let cur_len = w.len();
-            w.reserve_exact(next_cap - cur_len);
+        if w.len() == w.capacity() {
+            let next_cap = w
+                .capacity()
+                .checked_mul(2)
+                .map(|c| c.max(4))
+                .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
+            let vec_bytes = (next_cap as u64)
+                .checked_mul(size_of::<String>() as u64)
+                .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
+            // Admit full new capacity while old backing & old `paid.vector` are still live.
+            let new_vector_credit = self.charge(vec_bytes)?;
+            let mut replacement = Vec::new();
+            replacement
+                .try_reserve_exact(next_cap)
+                .map_err(|_| self.memory_exceeded(vec_bytes))?;
+            replacement.append(&mut w);
+            let old = std::mem::replace(&mut *w, replacement);
+            // Drop old backing BEFORE releasing old vector credit.
+            drop(old);
+            paid.vector = new_vector_credit;
         }
+        let next_text = paid.text_bytes.saturating_add(name.len() as u64);
+        paid.text.resize(next_text)?;
         let mut owned = String::new();
-        owned.reserve_exact(name.len());
+        owned
+            .try_reserve_exact(name.len())
+            .map_err(|_| self.memory_exceeded(next_text))?;
         owned.push_str(name);
         w.push(owned);
-        *retained = next_retained;
+        paid.text_bytes = next_text;
         Ok((w.len() - 1) as VarId)
     }
 
@@ -5820,6 +5840,16 @@ impl Drop for StrictDecodeGuard<'_> {
 
 /// Estimated memory held by a running operator (its input tables), released when the
 /// guard drops, also while an error unwinds.
+/// Held memory credit for template-only variable names and `Ctx::var_names`
+/// vector backing growth. Separate vector and text charges allow admitting the
+/// full replacement vector while the old vector is still live and dropping old
+/// vector credit only after the old vector is freed.
+pub(crate) struct VarCharge<'a> {
+    vector: Charge<'a>,
+    text: Charge<'a>,
+    text_bytes: u64,
+}
+
 pub struct Charge<'a> {
     ctx: &'a Ctx,
     bytes: std::cell::Cell<u64>,
