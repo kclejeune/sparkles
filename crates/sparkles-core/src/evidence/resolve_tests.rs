@@ -3509,7 +3509,7 @@ fn pending_passages_scale_10k_linear_no_quadratic_blowup() {
         while let Some(req_idx) = pq.next_req_idx() {
             assert_eq!(req_idx, drained);
             let front = pq.peek_front().unwrap();
-            let entry = pq
+            let (entry, _needs_compact) = pq
                 .take_slot(
                     (front.view_key, front.view_index),
                     front.slot,
@@ -3807,21 +3807,65 @@ fn pending_passages_keep_outcome_vectors_and_taken_payloads_charged_until_droppe
     };
     let expected_payload = pending_payload_bytes(&pending);
     pq.enqueue(&prep, (vk, 0), pending).unwrap();
-    let taken = pq
+    let (taken, needs_compact) = pq
         .take_slot((vk, 0), 0, &Control::none())
         .unwrap()
         .expect("slot 0 taken");
+    assert!(!needs_compact);
     // Even after the view emptied and was removed, `taken._held` still charges the payload.
     assert_eq!(prep.inner_used(), base + expected_payload);
     drop(taken);
     assert_eq!(prep.inner_used(), base);
 
-    // 2. Tight Phase 2 cap covering a large `PendingOutcomes` vector + digest/cache admission:
-    //    hold a filler reservation right after Phase 1 probing so Phase 2 headroom is bounded
-    //    precisely without starving Phase 1; verify that `PendingOutcomes` stays charged while
-    //    promoting cached passages, refuses with `incomplete-evidence` when headroom cannot
-    //    cover both simultaneously, and succeeds once headroom covers both.
-    const COUNT: usize = 400;
+    // 1b. `remove_slot_drop` compacts without an extra uncharged rendition clone and settles
+    //     its charge after dropping the entry (both when compacting and when deleting the
+    //     last live slot of a rendition).
+    {
+        let mut pq_drop = PendingPassages::new(&prep).unwrap();
+        let long_rend = format!("urn:rend:drop:{}", "r".repeat(2048));
+        for i in 0..20usize {
+            let p = PendingPassage {
+                key: format!("urn:pass:drop:{i:02}"),
+                req_idx: i,
+                passage: iri(&format!("urn:pass:drop:{i:02}")),
+                graph: iri("urn:ev:sources"),
+                rendition_graph: iri("urn:ev:sources"),
+                span: VerifiedSpan {
+                    rendition: iri(&long_rend),
+                    start: 0,
+                    end: 4,
+                    text_digest: digest,
+                },
+                passage_lineage: true,
+                outcome: None,
+            };
+            pq_drop.enqueue(&prep, (vk, 0), p).unwrap();
+        }
+        // Remove 14 entries so live_count = 6, len = 20; the 15th removal triggers
+        // compaction (5 * 4 <= 20) while remaining headroom is 0 bytes.
+        for i in 0..14usize {
+            pq_drop
+                .remove_slot_drop((vk, 0), i, &Control::none())
+                .unwrap();
+        }
+        let zero_headroom = prep.reserve(prep.available_bytes()).unwrap();
+        pq_drop
+            .remove_slot_drop((vk, 0), 14, &Control::none())
+            .unwrap();
+        for i in 15..20usize {
+            pq_drop
+                .remove_slot_drop((vk, 0), i, &Control::none())
+                .unwrap();
+        }
+        drop(zero_headroom);
+        pq_drop.assert_invariants();
+        assert_eq!(prep.inner_used(), base);
+    }
+
+    // 2. Pre-admission of `PendingPassage` payload before copying `key` / IRIs during Phase 1,
+    //    and exact 1-byte Phase 2 promotion peak boundary covering `PendingOutcomes` +
+    //    `CachedPassage` + `TakenPendingPassage` overlap.
+    const COUNT: usize = 1_500;
     let text = "phase2-outcome-budget-payload-text";
     let d_span = Sha256Digest::of_bytes(b"phase2", &Control::none()).unwrap();
     let specs_owned: Vec<(String, usize, u64, u64)> = (0..COUNT)
@@ -3833,6 +3877,49 @@ fn pending_passages_keep_outcome_vectors_and_taken_payloads_charged_until_droppe
         .collect();
     let (s, rev, rends, passages) = build_deferred_passage_fixture(&[text], &specs);
 
+    // 2a. Phase 1 rejects an over-budget request key before allocating/enqueuing `PendingPassage`.
+    {
+        let mut p1_r = resolver();
+        p1_r.probe_record_with_selection_at(
+            passages[0].as_str(),
+            &s,
+            &s,
+            Some(&all()),
+            &passages[0],
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            0,
+        )
+        .unwrap();
+        let before_big_key = p1_r.preparation().inner_used();
+        let huge_key = "k".repeat(64 * 1024);
+        // Leave enough room for `Lookups` + metadata lookup (32 KiB) but less than `huge_key`.
+        let p1_filler = p1_r
+            .preparation()
+            .reserve(p1_r.preparation().available_bytes() - 32 * 1024)
+            .unwrap();
+        let err = p1_r
+            .probe_record_with_selection_at(
+                &huge_key,
+                &s,
+                &s,
+                Some(&all()),
+                &passages[1],
+                &[RecordKind::Passage],
+                SelectionRequirements::default(),
+                1,
+            )
+            .unwrap_err();
+        drop(p1_filler);
+        assert_eq!(err.code(), "incomplete-evidence");
+        assert_eq!(p1_r.preparation().inner_used(), before_big_key);
+        let rg = p1_r.record_graphs.as_ref().unwrap();
+        let (&vk_idx, view) = rg.pending_passages.views.iter().next().unwrap();
+        let _ = vk_idx;
+        assert!(view.get_by_passage(passages[1].as_str()).is_none());
+        rg.pending_passages.assert_invariants();
+    }
+
     let proposed_digest = Sha256Digest::of_bytes(b"outcome", &Control::none()).unwrap();
     let prop_slice = [ProposedPassage {
         key: "prop-budget",
@@ -3843,8 +3930,8 @@ fn pending_passages_keep_outcome_vectors_and_taken_payloads_charged_until_droppe
         quote: Some("outcome"),
     }];
 
-    // Directly verify `verify_pending_spans_in_text` keeps `PendingOutcomes` charged after return.
-    {
+    // 2b. Directly verify `verify_pending_spans_in_text` keeps `PendingOutcomes` charged after return.
+    let (per_slot_payload, per_slot_cache_charge) = {
         let mut scan_r = resolver();
         for (req_idx, p) in passages.iter().enumerate() {
             scan_r
@@ -3865,6 +3952,13 @@ fn pending_passages_keep_outcome_vectors_and_taken_payloads_charged_until_droppe
         let rg = scan_r.record_graphs.as_ref().unwrap();
         let (&vk_idx, view) = rg.pending_passages.views.iter().next().unwrap();
         let _ = vk_idx;
+        let sample = view.slot(0).unwrap();
+        let payload_bytes = pending_payload_bytes(sample);
+        let cache_charge = (sample.passage.as_str().len() as u64)
+            .saturating_add(sample.graph.as_str().len() as u64)
+            .saturating_add(sample.rendition_graph.as_str().len() as u64)
+            .saturating_add(sample.span.rendition.as_str().len() as u64)
+            .saturating_add(256);
         let rs = view.rendition_slots(rends[0].as_str()).unwrap();
         let outcomes = verify_pending_spans_in_text(text, view, rs, &prep_ref).unwrap();
         let expected_outcomes_bytes =
@@ -3873,13 +3967,25 @@ fn pending_passages_keep_outcome_vectors_and_taken_payloads_charged_until_droppe
         assert_eq!(prep_ref.inner_used(), before_scan + expected_outcomes_bytes);
         drop(outcomes);
         assert_eq!(prep_ref.inner_used(), before_scan);
-    }
+        (payload_bytes, cache_charge)
+    };
 
-    // Tight Phase 2 headroom via filler reservation after Phase 1 probing:
-    // headroom fits text scan + offsets/positions + PendingOutcomes, but cannot hold
-    // PendingOutcomes + all 400 CachedPassage promotions simultaneously -> incomplete-evidence.
+    // 2c. Exact net promotion peak after per-slot queue payload credits:
+    //     at slot `COUNT - 1`, `PendingOutcomes` + `literal_shape_charge` +
+    //     `(COUNT - 1) * (cache_charge - payload_bytes)` + `cache_charge` (before slot
+    //     `COUNT - 1`'s payload is dropped) must all be simultaneously admitted.
     let outcomes_vec_bytes =
         (COUNT as u64) * (std::mem::size_of::<(usize, PendingOutcome)>() as u64);
+    let literal_shape_charge = (rends[0].as_str().len() as u64).saturating_add(96);
+    let net_per_slot = per_slot_cache_charge - per_slot_payload;
+    let exact_promotion_peak = outcomes_vec_bytes
+        + literal_shape_charge
+        + ((COUNT - 1) as u64) * net_per_slot
+        + per_slot_cache_charge;
+
+    // 1 byte short of `exact_promotion_peak`: scan completes and `COUNT - 1` passages promote,
+    // hitting the exact final slot's `grow_by` admission boundary while `PendingOutcomes` is
+    // still charged, leaving the final passage preserved in `pending_passages`.
     let mut tight_r = resolver();
     for (req_idx, p) in passages.iter().enumerate() {
         tight_r
@@ -3895,10 +4001,9 @@ fn pending_passages_keep_outcome_vectors_and_taken_payloads_charged_until_droppe
             )
             .unwrap();
     }
-    let tight_phase2_headroom = outcomes_vec_bytes + 48 * 1024;
     let filler = tight_r
         .preparation()
-        .reserve(tight_r.preparation().available_bytes() - tight_phase2_headroom)
+        .reserve(tight_r.preparation().available_bytes() - (exact_promotion_peak - 1))
         .unwrap();
     let tight_out = tight_r.verify_proposed_passages_checked(
         &s,
@@ -3909,9 +4014,30 @@ fn pending_passages_keep_outcome_vectors_and_taken_payloads_charged_until_droppe
         COUNT,
     );
     drop(filler);
+    assert!(
+        tight_out.shape_confirmed,
+        "scan phase must succeed before hitting the final promotion boundary"
+    );
     assert_eq!(tight_out.result.unwrap_err().code(), "incomplete-evidence");
+    let tight_rg = tight_r.record_graphs.as_ref().unwrap();
+    let tight_cached = tight_rg
+        .verified_passages
+        .values()
+        .map(BTreeMap::len)
+        .sum::<usize>();
+    assert_eq!(
+        tight_cached,
+        COUNT - 1,
+        "must reach the exact final promotion admission boundary (cached {tight_cached} of {COUNT})"
+    );
+    assert_eq!(
+        tight_r.next_pending_passage_req_idx(),
+        Some(COUNT - 1),
+        "final uncached passage must stay in pending_passages after admission refusal"
+    );
+    tight_rg.pending_passages.assert_invariants();
 
-    // Giving enough Phase 2 headroom for PendingOutcomes + all 400 cached passages succeeds.
+    // Supplying the missing 1 byte (`exact_promotion_peak`) promotes all `COUNT` passages cleanly.
     let mut ok_r = resolver();
     for (req_idx, p) in passages.iter().enumerate() {
         ok_r.probe_record_with_selection_at(
@@ -3926,15 +4052,23 @@ fn pending_passages_keep_outcome_vectors_and_taken_payloads_charged_until_droppe
         )
         .unwrap();
     }
-    let generous_phase2_headroom = outcomes_vec_bytes + 512 * 1024;
     let ok_filler = ok_r
         .preparation()
-        .reserve(ok_r.preparation().available_bytes() - generous_phase2_headroom)
+        .reserve(ok_r.preparation().available_bytes() - exact_promotion_peak)
         .unwrap();
     ok_r.verify_proposed_passages_checked(&s, &s, Some(&all()), &rends[0], &prop_slice, COUNT)
         .result
         .unwrap();
     drop(ok_filler);
+    let ok_rg = ok_r.record_graphs.as_ref().unwrap();
+    let ok_cached = ok_rg
+        .verified_passages
+        .values()
+        .map(BTreeMap::len)
+        .sum::<usize>();
+    assert_eq!(ok_cached, COUNT);
+    assert_eq!(ok_r.next_pending_passage_req_idx(), None);
+    ok_rg.pending_passages.assert_invariants();
 }
 
 /// Regression test for bounded cancellation polling inside bulk queue walks and immediate
@@ -3984,7 +4118,7 @@ fn pending_passages_poll_cancellation_in_bulk_walks_and_stop_promotion_immediate
 
     // Clearing cancellation lets the sparse drain complete cleanly to slot 4095.
     cancel_flag.store(false, std::sync::atomic::Ordering::SeqCst);
-    let taken0 = pq
+    let (taken0, _needs_compact) = pq
         .take_slot((vk, 0), 0, &cancel_ctl)
         .unwrap()
         .expect("slot 0 taken");
@@ -4010,7 +4144,8 @@ fn pending_passages_poll_cancellation_in_bulk_walks_and_stop_promotion_immediate
     assert!(pq2.view(&(vk, 0)).unwrap().out_of_order.is_none());
     pq2.assert_invariants();
 
-    // 3. Promotion loop stops immediately on cancellation instead of processing remaining slots.
+    // 3. Cancellation arriving at `grow_by` inside `cache_and_remove_pending_slot` stops
+    //    `promote_pending` immediately and preserves the uncached passage in `pending_passages`.
     const PROMOTE_N: usize = 64;
     let text = "cancel-promote-immediately-payload";
     let d_span = Sha256Digest::of_bytes(b"cancel", &Control::none()).unwrap();
@@ -4023,7 +4158,8 @@ fn pending_passages_poll_cancellation_in_bulk_walks_and_stop_promotion_immediate
         .collect();
     let (s, rev, rends, passages) = build_deferred_passage_fixture(&[text], &specs);
 
-    let mut r = resolver();
+    let prom_cancel = Arc::new(AtomicBool::new(false));
+    let mut r = Resolver::new(Control::with_cancel(prom_cancel.clone()), MEMORY_BYTES).unwrap();
     for (req_idx, p) in passages.iter().enumerate() {
         r.probe_record_with_selection_at(
             p.as_str(),
@@ -4037,7 +4173,7 @@ fn pending_passages_poll_cancellation_in_bulk_walks_and_stop_promotion_immediate
         )
         .unwrap();
     }
-    CANCEL_PROMOTE_AT_STEP.with(|c| c.set(Some(5)));
+    CANCEL_CACHE_GROW_AT.with(|c| *c.borrow_mut() = Some((5, prom_cancel.clone())));
     let prop_digest = Sha256Digest::of_bytes(b"promote", &Control::none()).unwrap();
     let outcome = r.verify_proposed_passages_checked(
         &s,
@@ -4054,7 +4190,7 @@ fn pending_passages_poll_cancellation_in_bulk_walks_and_stop_promotion_immediate
         }],
         PROMOTE_N,
     );
-    CANCEL_PROMOTE_AT_STEP.with(|c| c.set(None));
+    CANCEL_CACHE_GROW_AT.with(|c| *c.borrow_mut() = None);
     assert!(
         matches!(outcome.result, Err(Error::Cancelled)),
         "expected Error::Cancelled, got {:?}",
@@ -4068,10 +4204,173 @@ fn pending_passages_poll_cancellation_in_bulk_walks_and_stop_promotion_immediate
         .sum::<usize>();
     assert_eq!(
         cached_count, 5,
-        "promotion must stop immediately on cancellation after 5 slots"
+        "promotion must stop immediately on grow_by cancellation after 5 slots"
     );
-    assert_eq!(r.next_pending_passage_req_idx(), Some(5));
+    assert_eq!(
+        r.next_pending_passage_req_idx(),
+        Some(5),
+        "slot 5 must NOT be consumed when cache admission is cancelled"
+    );
     rg.pending_passages.assert_invariants();
+
+    // 4. Cancellation arriving during post-removal compaction inside `cache_and_remove_pending_slot`
+    //    must keep the already-taken passage safely committed in `verified_passages`.
+    {
+        let compact_cancel = Arc::new(AtomicBool::new(false));
+        let mut cr =
+            Resolver::new(Control::with_cancel(compact_cancel.clone()), MEMORY_BYTES).unwrap();
+        for (req_idx, p) in passages.iter().take(20).enumerate() {
+            cr.probe_record_with_selection_at(
+                p.as_str(),
+                &s,
+                &s,
+                Some(&all()),
+                p,
+                &[RecordKind::Passage],
+                SelectionRequirements::default(),
+                req_idx,
+            )
+            .unwrap();
+        }
+        let (view_key, view_idx) = *cr
+            .record_graphs
+            .as_ref()
+            .unwrap()
+            .pending_passages
+            .views
+            .keys()
+            .next()
+            .unwrap();
+        // Remove 14 of 20 slots so live_count = 6, rs.slots.len() = 20.
+        // Caching slot 14 drops live_count to 5 (5 * 4 <= 20), triggering compaction.
+        for slot in 0..14usize {
+            cr.record_graphs
+                .as_mut()
+                .unwrap()
+                .pending_passages
+                .remove_slot_drop((view_key, view_idx), slot, &Control::none())
+                .unwrap();
+        }
+        CANCEL_COMPACT_FLAG.with(|c| *c.borrow_mut() = Some(compact_cancel.clone()));
+        let err = cr
+            .cache_and_remove_pending_slot(view_key, view_idx, 14)
+            .unwrap_err();
+        CANCEL_COMPACT_FLAG.with(|c| *c.borrow_mut() = None);
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        let rg = cr.record_graphs.as_ref().unwrap();
+        assert!(
+            rg.verified_passages
+                .get(&(view_key, view_idx))
+                .is_some_and(|m| m.contains_key(passages[14].as_str())),
+            "removed passage must already be committed to verified_passages when post-removal compaction cancels"
+        );
+        assert!(
+            rg.pending_passages
+                .get_slot((view_key, view_idx), 14)
+                .is_none()
+        );
+        assert_eq!(cr.next_pending_passage_req_idx(), Some(15));
+        rg.pending_passages.assert_invariants();
+    }
+
+    // 5. Rendition scan walks (standalone and mixed, offset collection and verification pass)
+    //    must poll cancellation before skipping large prefixes of already-resolved slots.
+    {
+        const WALK_N: usize = 3_072;
+        let walk_text = "rendition-scan-resolved-prefix-cancellation";
+        let walk_d = Sha256Digest::of_bytes(b"rend", &Control::none()).unwrap();
+        let walk_specs_owned: Vec<(String, usize, u64, u64)> = (0..WALK_N)
+            .map(|i| (format!("urn:pass:walk:{i:04}"), 0, 0, 4))
+            .collect();
+        let walk_specs: Vec<(&str, usize, u64, u64, Option<Sha256Digest>)> = walk_specs_owned
+            .iter()
+            .map(|(p, r, st, en)| (p.as_str(), *r, *st, *en, Some(walk_d)))
+            .collect();
+        let (ws, wrev, wrends, wpassages) =
+            build_deferred_passage_fixture(&[walk_text], &walk_specs);
+        let walk_prop = [ProposedPassage {
+            key: "walk-prop",
+            revision: &wrev,
+            start: 10,
+            end: 14,
+            text_digest: Sha256Digest::of_bytes(b"scan", &Control::none()).unwrap(),
+            quote: Some("scan"),
+        }];
+
+        let build_prefixed_resolver = |flag: Arc<AtomicBool>| -> Resolver {
+            let mut wr = Resolver::new(Control::with_cancel(flag), MEMORY_BYTES).unwrap();
+            for (req_idx, p) in wpassages.iter().enumerate() {
+                wr.probe_record_with_selection_at(
+                    p.as_str(),
+                    &ws,
+                    &ws,
+                    Some(&all()),
+                    p,
+                    &[RecordKind::Passage],
+                    SelectionRequirements::default(),
+                    req_idx,
+                )
+                .unwrap();
+            }
+            let rg = wr.record_graphs.as_mut().unwrap();
+            let (&vk_idx, _) = rg.pending_passages.views.iter().next().unwrap();
+            for slot in 0..(WALK_N - 1) {
+                rg.pending_passages
+                    .set_outcome(vk_idx, slot, PendingOutcome::Valid);
+            }
+            wr
+        };
+
+        for kind in [
+            ScanWalkKind::StandaloneOffsets,
+            ScanWalkKind::StandaloneVerify,
+            ScanWalkKind::MixedOffsets,
+            ScanWalkKind::MixedVerify,
+        ] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let mut wr = build_prefixed_resolver(flag.clone());
+            CANCEL_SCAN_WALK.with(|c| *c.borrow_mut() = Some((kind, 1024, flag.clone())));
+            let res = match kind {
+                ScanWalkKind::StandaloneOffsets | ScanWalkKind::StandaloneVerify => {
+                    let prep_ref = wr.preparation().clone();
+                    let rg = wr.record_graphs.as_ref().unwrap();
+                    let (_, view) = rg.pending_passages.views.iter().next().unwrap();
+                    let rs = view.rendition_slots(wrends[0].as_str()).unwrap();
+                    verify_pending_spans_in_text(walk_text, view, rs, &prep_ref).map(|_| ())
+                }
+                ScanWalkKind::MixedOffsets | ScanWalkKind::MixedVerify => {
+                    wr.verify_proposed_passages_checked(
+                        &ws,
+                        &ws,
+                        Some(&all()),
+                        &wrends[0],
+                        &walk_prop,
+                        WALK_N,
+                    )
+                    .result
+                }
+            };
+            let hook_consumed = CANCEL_SCAN_WALK.with(|c| c.borrow_mut().take().is_none());
+            assert!(
+                hook_consumed,
+                "expected walk hook at step 1024 inside resolved prefix to trigger"
+            );
+            assert!(
+                matches!(res, Err(Error::Cancelled)),
+                "expected Error::Cancelled during resolved-prefix walk, got {res:?}"
+            );
+            let rg = wr.record_graphs.as_ref().unwrap();
+            let (&vk_idx, _) = rg.pending_passages.views.iter().next().unwrap();
+            assert!(
+                rg.pending_passages
+                    .get_slot(vk_idx, WALK_N - 1)
+                    .unwrap()
+                    .outcome
+                    .is_none(),
+                "unresolved tail slot must remain unresolved when walk cancels mid-prefix"
+            );
+        }
+    }
 }
 
 /// Regression test for O(1) `GraphAccess` indexing inside `Resolver::view` across many

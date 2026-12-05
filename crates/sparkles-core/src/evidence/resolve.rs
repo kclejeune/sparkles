@@ -421,13 +421,87 @@ fn next_vec_cap(current: usize, min_cap: usize, min_needed: usize) -> Option<usi
 type PendingOrderHeap = BinaryHeap<Reverse<(usize, usize)>>;
 type PendingAllocResult = Result<(Option<(String, Vec<usize>)>, Option<PendingOrderHeap>)>;
 
-fn pending_payload_bytes(p: &PendingPassage) -> u64 {
-    (p.key.capacity() as u64)
-        .saturating_add(p.passage.as_str().len() as u64)
-        .saturating_add(p.graph.as_str().len() as u64)
-        .saturating_add(p.rendition_graph.as_str().len() as u64)
-        .saturating_add(p.span.rendition.as_str().len() as u64)
+fn pending_payload_bytes_for_lens(
+    key_len: usize,
+    passage_len: usize,
+    graph_len: usize,
+    rendition_graph_len: usize,
+    rendition_len: usize,
+) -> u64 {
+    (key_len as u64)
+        .saturating_add(passage_len as u64)
+        .saturating_add(graph_len as u64)
+        .saturating_add(rendition_graph_len as u64)
+        .saturating_add(rendition_len as u64)
         .saturating_add(160)
+}
+
+fn pending_payload_bytes(p: &PendingPassage) -> u64 {
+    pending_payload_bytes_for_lens(
+        p.key.capacity(),
+        p.passage.as_str().len(),
+        p.graph.as_str().len(),
+        p.rendition_graph.as_str().len(),
+        p.span.rendition.as_str().len(),
+    )
+}
+
+/// Pre-admit the owned string storage of a `PendingPassage` before copying `key`, `passage`
+/// and `graph`, returning an RAII wrapper that keeps those bytes charged until merged into
+/// the queue or dropped.
+#[allow(clippy::too_many_arguments)]
+fn admit_pending_passage(
+    preparation: &Preparation,
+    key: &str,
+    req_idx: usize,
+    passage: &NamedNode,
+    graph: &NamedNode,
+    rendition_graph: NamedNode,
+    span: VerifiedSpan,
+    passage_lineage: bool,
+) -> Result<TakenPendingPassage> {
+    let base_bytes = pending_payload_bytes_for_lens(
+        key.len(),
+        passage.as_str().len(),
+        graph.as_str().len(),
+        rendition_graph.as_str().len(),
+        span.rendition.as_str().len(),
+    );
+    let mut held = preparation.reserve(base_bytes)?;
+    let mut owned_key = String::new();
+    owned_key
+        .try_reserve_exact(key.len())
+        .map_err(|_| preparation.exhausted())?;
+    owned_key.push_str(key);
+    let extra_key_cap = owned_key.capacity().saturating_sub(key.len()) as u64;
+    if extra_key_cap > 0 {
+        held.grow_by(extra_key_cap)?;
+    }
+    let mut owned_passage = String::new();
+    owned_passage
+        .try_reserve_exact(passage.as_str().len())
+        .map_err(|_| preparation.exhausted())?;
+    owned_passage.push_str(passage.as_str());
+    let mut owned_graph = String::new();
+    owned_graph
+        .try_reserve_exact(graph.as_str().len())
+        .map_err(|_| preparation.exhausted())?;
+    owned_graph.push_str(graph.as_str());
+    let pending = PendingPassage {
+        key: owned_key,
+        req_idx,
+        passage: NamedNode::new_unchecked(owned_passage),
+        graph: NamedNode::new_unchecked(owned_graph),
+        rendition_graph,
+        span,
+        passage_lineage,
+        outcome: None,
+    };
+    debug_assert_eq!(held.bytes(), pending_payload_bytes(&pending));
+    Ok(TakenPendingPassage {
+        passage: pending,
+        _held: held,
+    })
 }
 
 fn pending_outer_btree_bytes(view_count: usize) -> u64 {
@@ -607,15 +681,20 @@ impl PendingView {
         self.slot(slot).map(|p| p.req_idx)
     }
 
-    fn enqueue(&mut self, preparation: &Preparation, pending: PendingPassage) -> Result<bool> {
-        let passage_hash = self.hasher.hash_one(pending.passage.as_str());
+    fn enqueue_admitted(
+        &mut self,
+        preparation: &Preparation,
+        admitted: TakenPendingPassage,
+    ) -> Result<bool> {
+        let pending_ref = &admitted.passage;
+        let passage_hash = self.hasher.hash_one(pending_ref.passage.as_str());
         if self
             .by_passage
             .find(passage_hash, |&slot| {
                 self.slots
                     .get(slot)
                     .and_then(Option::as_ref)
-                    .is_some_and(|p| p.passage == pending.passage)
+                    .is_some_and(|p| p.passage == pending_ref.passage)
             })
             .is_some()
         {
@@ -649,7 +728,7 @@ impl PendingView {
             0
         };
 
-        let rendition_str = pending.span.rendition.as_str();
+        let rendition_str = pending_ref.span.rendition.as_str();
         let existing_rendition = self.by_rendition.get(rendition_str);
         let is_new_rendition = existing_rendition.is_none();
         let need_rendition_map_reserve =
@@ -691,7 +770,9 @@ impl PendingView {
         };
 
         let becomes_out_of_order = self.out_of_order.is_none()
-            && self.last_req_idx.is_some_and(|last| pending.req_idx < last);
+            && self
+                .last_req_idx
+                .is_some_and(|last| pending_ref.req_idx < last);
         let (need_heap_grow, next_heap_cap) = if becomes_out_of_order {
             let needed = self.live_count.saturating_add(1);
             (
@@ -719,18 +800,20 @@ impl PendingView {
             0
         };
 
-        let payload_bytes = pending_payload_bytes(&pending);
+        let payload_bytes = pending_payload_bytes(pending_ref);
+        let extra_payload_bytes = payload_bytes.saturating_sub(admitted._held.bytes());
         let pre_admit = slots_overlap_bytes
             .checked_add(passage_overlap_bytes)
             .and_then(|n| n.checked_add(rendition_map_overlap_bytes))
             .and_then(|n| n.checked_add(new_rendition_key_bytes))
             .and_then(|n| n.checked_add(rendition_slots_overlap_bytes))
             .and_then(|n| n.checked_add(heap_overlap_bytes))
-            .and_then(|n| n.checked_add(payload_bytes))
+            .and_then(|n| n.checked_add(extra_payload_bytes))
             .ok_or_else(|| preparation.exhausted())?;
 
-        // Admit all new buffers and rehash/growth overlap atomically before mutating any
-        // index structure; a refusal leaves this view and its reservation unchanged.
+        // Admit all new index buffers and rehash/growth overlap atomically before mutating
+        // any index structure; a refusal leaves this view unchanged and drops `admitted`
+        // (freeing its owned strings before releasing its carried payload reservation).
         let pre = preparation.reserve(pre_admit)?;
         self.held.merge(pre);
 
@@ -836,6 +919,12 @@ impl PendingView {
                 return Err(e);
             }
         };
+
+        let TakenPendingPassage {
+            passage: pending,
+            _held: payload_held,
+        } = admitted;
+        self.held.merge(payload_held);
 
         let slot = self.slots.len();
         let req_idx = pending.req_idx;
@@ -1040,6 +1129,14 @@ impl PendingView {
         let mut write = 0usize;
         for read in 0..len {
             if (read & 1023) == 0 {
+                #[cfg(test)]
+                if read == 0 {
+                    CANCEL_COMPACT_FLAG.with(|slot| {
+                        if let Some(flag) = slot.borrow_mut().take() {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    });
+                }
                 control.check()?;
             }
             let s = rs.slots[read];
@@ -1110,14 +1207,18 @@ impl PendingView {
             self.cursor = next;
         }
 
-        Ok(Some((
-            entry,
-            payload_bytes,
-            needs_compact || remove_rendition,
-        )))
+        Ok(Some((entry, payload_bytes, needs_compact)))
     }
 
-    fn take_slot(&mut self, slot: usize, control: &Control) -> Result<Option<TakenPendingPassage>> {
+    /// Remove `slot` and transfer its payload charge into a `TakenPendingPassage` without
+    /// running any fallible post-removal compaction. Returns `needs_compact` so callers can
+    /// commit their use of the passage (for example, caching it) before invoking
+    /// `compact_rendition_slots`.
+    fn take_slot(
+        &mut self,
+        slot: usize,
+        control: &Control,
+    ) -> Result<Option<(TakenPendingPassage, bool)>> {
         let Some((entry, payload_bytes, needs_compact)) = self.take_slot_inner(slot, control)?
         else {
             return Ok(None);
@@ -1131,29 +1232,28 @@ impl PendingView {
             passage: entry,
             _held: payload_held,
         };
-        if needs_compact {
-            let rend = taken.passage.span.rendition.as_str();
-            self.compact_rendition_slots(rend, control)?;
-        }
-        Ok(Some(taken))
+        Ok(Some((taken, needs_compact)))
     }
 
     fn remove_slot_drop(&mut self, slot: usize, control: &Control) -> Result<bool> {
-        let Some((entry, _payload_bytes, needs_compact)) = self.take_slot_inner(slot, control)?
+        let Some((entry, payload_bytes, needs_compact)) = self.take_slot_inner(slot, control)?
         else {
             return Ok(false);
         };
-        let rend_for_compact = if needs_compact {
-            Some(entry.span.rendition.clone())
-        } else {
-            None
+        // Keep the removed entry charged while borrowing its existing rendition IRI for
+        // compaction, then drop the entry before releasing its payload charge.
+        let taken = TakenPendingPassage {
+            passage: entry,
+            _held: self.held.split(payload_bytes),
         };
-        drop(entry);
         self.held.release_to(self.accounted_bytes());
-        if let Some(rend) = rend_for_compact {
-            return self.compact_rendition_slots(rend.as_str(), control);
-        }
-        Ok(false)
+        let compacted = if needs_compact {
+            self.compact_rendition_slots(taken.passage.span.rendition.as_str(), control)
+        } else {
+            Ok(false)
+        };
+        drop(taken);
+        compacted
     }
 
     fn remove_rendition_matching(
@@ -1247,15 +1347,15 @@ impl PendingPassages {
         self.views.get(key)?.get_by_passage(passage)
     }
 
-    fn enqueue(
+    fn enqueue_admitted(
         &mut self,
         preparation: &Preparation,
         key: (ViewKey, usize),
-        pending: PendingPassage,
+        admitted: TakenPendingPassage,
     ) -> Result<()> {
         if let Some(view) = self.views.get_mut(&key) {
             let old_front = view.front_req_idx();
-            if !view.enqueue(preparation, pending)? {
+            if !view.enqueue_admitted(preparation, admitted)? {
                 return Ok(());
             }
             let new_front = view.front_req_idx();
@@ -1279,7 +1379,7 @@ impl PendingPassages {
                 return Err(e);
             }
         };
-        if let Err(e) = view.enqueue(preparation, pending) {
+        if let Err(e) = view.enqueue_admitted(preparation, admitted) {
             drop(view);
             self.held
                 .release_to(pending_outer_btree_bytes(self.views.len()));
@@ -1289,6 +1389,27 @@ impl PendingPassages {
         self.views.insert(key, view);
         self.view_order.insert((front, key.0, key.1));
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn enqueue(
+        &mut self,
+        preparation: &Preparation,
+        key: (ViewKey, usize),
+        pending: PendingPassage,
+    ) -> Result<()> {
+        if self
+            .get_by_passage(&key, pending.passage.as_str())
+            .is_some()
+        {
+            return Ok(());
+        }
+        let payload_held = preparation.reserve(pending_payload_bytes(&pending))?;
+        let admitted = TakenPendingPassage {
+            passage: pending,
+            _held: payload_held,
+        };
+        self.enqueue_admitted(preparation, key, admitted)
     }
 
     fn set_outcome(&mut self, key: (ViewKey, usize), slot: usize, outcome: PendingOutcome) {
@@ -1356,15 +1477,27 @@ impl PendingPassages {
         key: (ViewKey, usize),
         slot: usize,
         control: &Control,
-    ) -> Result<Option<TakenPendingPassage>> {
+    ) -> Result<Option<(TakenPendingPassage, bool)>> {
         let Some(view) = self.views.get_mut(&key) else {
             return Ok(None);
         };
         let old_front = view.front_req_idx();
         let res = view.take_slot(slot, control);
-        // Always keep `view_order` coherent even if post-removal compaction was interrupted.
+        // Keep `view_order` synchronized immediately whenever `slot` was removed.
         self.sync_view_order_after_removal(key, old_front);
         res
+    }
+
+    fn compact_rendition(
+        &mut self,
+        key: (ViewKey, usize),
+        rendition: &str,
+        control: &Control,
+    ) -> Result<bool> {
+        let Some(view) = self.views.get_mut(&key) else {
+            return Ok(false);
+        };
+        view.compact_rendition_slots(rendition, control)
     }
 
     fn remove_slot_drop(
@@ -2177,73 +2310,61 @@ impl Resolver {
                 }
             }
             PendingOutcome::Unavailable => {
-                let consumed = match self
+                if let Err(e) = self
                     .record_graphs
                     .as_mut()
                     .expect("prepared")
                     .pending_passages
-                    .take_slot((view_key, index), front_slot, self.preparation.control())
+                    .remove_slot_drop((view_key, index), front_slot, self.preparation.control())
                 {
-                    Ok(Some(taken)) => taken,
-                    Ok(None) => unreachable!("pending slot exists"),
-                    Err(e) => {
-                        return Phase2Outcome {
-                            result: Err(classify(&front_key, e)),
-                            shape_confirmed: false,
-                            failed_req_idx: None,
-                        };
-                    }
-                };
+                    return Phase2Outcome {
+                        result: Err(classify(&front_key, e)),
+                        shape_confirmed: false,
+                        failed_req_idx: None,
+                    };
+                }
                 Phase2Outcome {
-                    result: Err(unavailable(&consumed.passage.key)),
+                    result: Err(unavailable(&front_key)),
                     shape_confirmed: false,
                     failed_req_idx: None,
                 }
             }
             PendingOutcome::Conflict(msg) => {
-                let consumed = match self
+                if let Err(e) = self
                     .record_graphs
                     .as_mut()
                     .expect("prepared")
                     .pending_passages
-                    .take_slot((view_key, index), front_slot, self.preparation.control())
+                    .remove_slot_drop((view_key, index), front_slot, self.preparation.control())
                 {
-                    Ok(Some(taken)) => taken,
-                    Ok(None) => unreachable!("pending slot exists"),
-                    Err(e) => {
-                        return Phase2Outcome {
-                            result: Err(classify(&front_key, e)),
-                            shape_confirmed: false,
-                            failed_req_idx: None,
-                        };
-                    }
-                };
+                    return Phase2Outcome {
+                        result: Err(classify(&front_key, e)),
+                        shape_confirmed: false,
+                        failed_req_idx: None,
+                    };
+                }
                 Phase2Outcome {
-                    result: Err(conflict(&consumed.passage.key, msg)),
+                    result: Err(conflict(&front_key, msg)),
                     shape_confirmed: false,
                     failed_req_idx: None,
                 }
             }
             PendingOutcome::Span(why) => {
-                let consumed = match self
+                if let Err(e) = self
                     .record_graphs
                     .as_mut()
                     .expect("prepared")
                     .pending_passages
-                    .take_slot((view_key, index), front_slot, self.preparation.control())
+                    .remove_slot_drop((view_key, index), front_slot, self.preparation.control())
                 {
-                    Ok(Some(taken)) => taken,
-                    Ok(None) => unreachable!("pending slot exists"),
-                    Err(e) => {
-                        return Phase2Outcome {
-                            result: Err(classify(&front_key, e)),
-                            shape_confirmed: true,
-                            failed_req_idx: None,
-                        };
-                    }
-                };
+                    return Phase2Outcome {
+                        result: Err(classify(&front_key, e)),
+                        shape_confirmed: true,
+                        failed_req_idx: None,
+                    };
+                }
                 Phase2Outcome {
-                    result: Err(span(&consumed.passage.key, why)),
+                    result: Err(span(&front_key, why)),
                     shape_confirmed: true,
                     failed_req_idx: None,
                 }
@@ -2549,7 +2670,7 @@ impl Resolver {
         enum DeferredWork {
             None,
             CachePassage(NamedNode, VerifiedSpan),
-            EnqueuePending(PendingPassage),
+            EnqueuePending(TakenPendingPassage),
             MarkPendingOutcome(NamedNode, PendingOutcome),
         }
         struct InViewState {
@@ -2712,17 +2833,19 @@ impl Resolver {
                                         "the passage selector ends before it starts",
                                     ));
                                 }
-                                span = Some(meta.span.clone());
-                                deferred = DeferredWork::EnqueuePending(PendingPassage {
-                                    key: key.to_string(),
+                                let admitted = admit_pending_passage(
+                                    &self.preparation,
+                                    key,
                                     req_idx,
-                                    passage: iri.clone(),
-                                    graph: auth.graph.clone(),
-                                    rendition_graph: meta.rendition_graph,
-                                    span: meta.span,
-                                    passage_lineage: selection.passage_lineage,
-                                    outcome: None,
-                                });
+                                    iri,
+                                    &auth.graph,
+                                    meta.rendition_graph,
+                                    meta.span,
+                                    selection.passage_lineage,
+                                )
+                                .map_err(|e| classify(key, e))?;
+                                span = Some(admitted.passage.span.clone());
+                                deferred = DeferredWork::EnqueuePending(admitted);
                                 probe = SelectionProbe::DeferredLiteralShape;
                             }
                             Text::Many => {
@@ -3112,11 +3235,11 @@ impl Resolver {
         key: &str,
         view_key: ViewKey,
         index: usize,
-        pending: PendingPassage,
+        pending: TakenPendingPassage,
     ) -> Result<()> {
         let rg = self.record_graphs.as_mut().expect("prepared");
         rg.pending_passages
-            .enqueue(&self.preparation, (view_key, index), pending)
+            .enqueue_admitted(&self.preparation, (view_key, index), pending)
             .map_err(|e| classify(key, e))
     }
 
@@ -3141,46 +3264,60 @@ impl Resolver {
         else {
             return Ok(());
         };
+        #[cfg(test)]
+        CANCEL_CACHE_GROW_AT.with(|cell| {
+            let mut slot_ref = cell.borrow_mut();
+            if let Some((remaining, flag)) = slot_ref.as_mut() {
+                if *remaining == 0 {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    *slot_ref = None;
+                } else {
+                    *remaining -= 1;
+                }
+            }
+        });
         let old_held = rg._held.bytes();
-        let grow_res = rg._held.grow_by(charge).map_err(|e| classify(&key, e));
-        let taken =
+        // Return immediately on any admission failure (budget, cancellation or timeout)
+        // before mutating `pending_passages`, so the uncached passage stays in the queue.
+        rg._held.grow_by(charge).map_err(|e| classify(&key, e))?;
+        let (taken, needs_compact) =
             match rg
                 .pending_passages
                 .take_slot((view_key, index), slot, self.preparation.control())
             {
-                Ok(Some(taken)) => taken,
+                Ok(Some(v)) => v,
                 Ok(None) => {
-                    if grow_res.is_ok() {
-                        rg._held.release_to(old_held);
-                    }
-                    return grow_res;
+                    rg._held.release_to(old_held);
+                    return Ok(());
                 }
                 Err(e) => {
-                    if grow_res.is_ok() {
-                        rg._held.release_to(old_held);
-                    }
+                    rg._held.release_to(old_held);
                     return Err(classify(&key, e));
                 }
             };
-        if let Err(e) = grow_res {
-            drop(taken);
-            return Err(e);
-        }
+        // Commit boundary: `slot` is removed and its destination cache charge is admitted,
+        // so complete the cache transfer infallibly before any cancellable compaction.
         let TakenPendingPassage { passage, _held } = taken;
-        rg.verified_passages
+        let passage_key = passage.passage.as_str().to_string();
+        let entry = rg
+            .verified_passages
             .entry((view_key, index))
             .or_default()
-            .insert(
-                passage.passage.as_str().to_string(),
-                CachedPassage {
-                    graph: passage.graph,
-                    rendition_graph: passage.rendition_graph,
-                    span: passage.span,
-                },
-            );
+            .entry(passage_key)
+            .insert_entry(CachedPassage {
+                graph: passage.graph,
+                rendition_graph: passage.rendition_graph,
+                span: passage.span,
+            });
         drop(passage.key);
         drop(passage.passage);
         drop(_held);
+        if needs_compact {
+            let rend = entry.get().span.rendition.as_str();
+            rg.pending_passages
+                .compact_rendition((view_key, index), rend, self.preparation.control())
+                .map_err(|e| classify(&key, e))?;
+        }
         Ok(())
     }
 
@@ -3425,7 +3562,12 @@ impl Resolver {
                         if pending_count > 0
                             && let (Some(view), Some(rs)) = (pending_view, rendition_slots)
                         {
-                            for &slot in &rs.slots {
+                            for (step, &slot) in rs.slots.iter().enumerate() {
+                                if (step & 1023) == 0 {
+                                    #[cfg(test)]
+                                    test_maybe_cancel_scan_walk(ScanWalkKind::MixedOffsets, step);
+                                    control.check()?;
+                                }
                                 if let Some(p) = view.slot(slot)
                                     && p.outcome.is_none()
                                 {
@@ -3435,7 +3577,10 @@ impl Resolver {
                             }
                         }
                         if include_proposed {
-                            for p in passages {
+                            for (step, p) in passages.iter().enumerate() {
+                                if (step & 1023) == 0 {
+                                    control.check()?;
+                                }
                                 offsets.push(p.start);
                                 offsets.push(p.end);
                             }
@@ -3483,7 +3628,12 @@ impl Resolver {
                                 .try_reserve_exact(pending_count)
                                 .map_err(|_| preparation.exhausted())?;
                             let mut first_pending_err: Option<(usize, usize, &'static str)> = None;
-                            for &slot in &rs.slots {
+                            for (step, &slot) in rs.slots.iter().enumerate() {
+                                if (step & 1023) == 0 {
+                                    #[cfg(test)]
+                                    test_maybe_cancel_scan_walk(ScanWalkKind::MixedVerify, step);
+                                    control.check()?;
+                                }
                                 let Some(p) = view.slot(slot) else {
                                     continue;
                                 };
@@ -3637,28 +3787,13 @@ impl Resolver {
                             .set_outcome((view_key, index), slot, out);
                     }
                 }
-                let mut first_err: Option<Error> = None;
                 for (slot, out) in outcomes {
                     resolver.preparation.check()?;
-                    #[cfg(test)]
-                    if CANCEL_PROMOTE_AT_STEP.with(|c| match c.get() {
-                        Some(0) => {
-                            c.set(None);
-                            true
-                        }
-                        Some(n) => {
-                            c.set(Some(n - 1));
-                            false
-                        }
-                        None => false,
-                    }) {
-                        return Err(Error::Cancelled);
-                    }
                     if !matches!(out, PendingOutcome::Valid) {
                         continue;
                     }
-                    let step_res = if remove_valid {
-                        resolver.cache_and_remove_pending_slot(view_key, index, slot)
+                    if remove_valid {
+                        resolver.cache_and_remove_pending_slot(view_key, index, slot)?;
                     } else if let Some((k, passage, graph, rendition_graph, span)) = resolver
                         .record_graphs
                         .as_ref()
@@ -3681,17 +3816,7 @@ impl Resolver {
                             &graph,
                             &rendition_graph,
                             &span,
-                        )
-                    } else {
-                        Ok(())
-                    };
-                    if let Err(e) = step_res {
-                        if matches!(e, Error::Cancelled | Error::Timeout) {
-                            return Err(e);
-                        }
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
+                        )?;
                     }
                 }
                 drop(_held);
@@ -3701,9 +3826,6 @@ impl Resolver {
                         rendition.as_str(),
                         resolver.preparation.control(),
                     )?;
-                }
-                if let Some(e) = first_err {
-                    return Err(e);
                 }
                 Ok(())
             };
@@ -5103,11 +5225,44 @@ fn readable_record_graphs<'a>(
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanWalkKind {
+    StandaloneOffsets,
+    StandaloneVerify,
+    MixedOffsets,
+    MixedVerify,
+}
+
+#[cfg(test)]
+fn test_maybe_cancel_scan_walk(kind: ScanWalkKind, step: usize) {
+    CANCEL_SCAN_WALK.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((target_kind, target_step, flag)) = guard.as_ref()
+            && *target_kind == kind
+            && *target_step == step
+        {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            *guard = None;
+        }
+    });
+}
+
+#[cfg(test)]
+type CancelCacheGrowHook = Option<(usize, Arc<std::sync::atomic::AtomicBool>)>;
+#[cfg(test)]
+type CancelScanWalkHook = Option<(ScanWalkKind, usize, Arc<std::sync::atomic::AtomicBool>)>;
+
+#[cfg(test)]
 std::thread_local! {
     static PASSAGE_TEXT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VIEW_ACCESS_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANCEL_BASE64_AT_CHUNK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static CANCEL_PROMOTE_AT_STEP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static CANCEL_CACHE_GROW_AT: std::cell::RefCell<CancelCacheGrowHook> =
+        const { std::cell::RefCell::new(None) };
+    static CANCEL_COMPACT_FLAG: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+    static CANCEL_SCAN_WALK: std::cell::RefCell<CancelScanWalkHook> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(any(test, feature = "failpoints"))]
@@ -5825,6 +5980,8 @@ fn verify_pending_spans_in_text(
         .map_err(|_| preparation.exhausted())?;
     for (step, &slot) in rendition_slots.slots.iter().enumerate() {
         if (step & 1023) == 0 {
+            #[cfg(test)]
+            test_maybe_cancel_scan_walk(ScanWalkKind::StandaloneOffsets, step);
             control.check()?;
         }
         if let Some(p) = pending_view.slot(slot)
@@ -5871,7 +6028,12 @@ fn verify_pending_spans_in_text(
     outcomes
         .try_reserve_exact(pending_count)
         .map_err(|_| preparation.exhausted())?;
-    for &slot in &rendition_slots.slots {
+    for (step, &slot) in rendition_slots.slots.iter().enumerate() {
+        if (step & 1023) == 0 {
+            #[cfg(test)]
+            test_maybe_cancel_scan_walk(ScanWalkKind::StandaloneVerify, step);
+            control.check()?;
+        }
         let Some(p) = pending_view.slot(slot) else {
             continue;
         };
