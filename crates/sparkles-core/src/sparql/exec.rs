@@ -5204,6 +5204,7 @@ impl EagerIndex<'_> {
             shared,
             index: self.index.as_ref(),
             probe_keys: self.probe_keys.as_deref(),
+            probe_key_cols: None,
             equality: None,
             minus_skip: None,
         }
@@ -6391,6 +6392,7 @@ fn keyed_join(
         shared: &[],
         index: None,
         probe_keys: None,
+        probe_key_cols: None,
         equality: Some((lc, &index)),
         minus_skip: None,
     };

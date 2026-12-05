@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
-mod binary;
+pub(super) mod binary;
 mod bind;
 mod countjoin;
 mod distinct;

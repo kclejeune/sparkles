@@ -816,4 +816,84 @@ fn scoped_minus_composite_key_handles_large_single_graph_and_spills() {
         "expected composite-key scoped Minus to spill into JoinSpill, got spilledBytes={minus_spilled_bytes}"
     );
     assert_eq!(spill.reserved_bytes(), 0);
+
+    // Directly verify that Binary::select_build_key and Binary::select_spill_key choose
+    // `JoinKey::Composite` (width >= 2: active graph + bound user var) for this plan,
+    // while falling back to `JoinKey::Single` on the active graph when the user var may
+    // be unbound (OPTIONAL).
+    fn find_plan_minus(node: &plan::Node) -> Option<&plan::Node> {
+        if matches!(node.kind, plan::Kind::Minus { scope: Some(_) }) {
+            return Some(node);
+        }
+        node.children.iter().find_map(find_plan_minus)
+    }
+
+    let ctx = Ctx::new(store.snapshot());
+    let Query::Select { pattern, .. } = parse_query(&q, None, &[]).unwrap() else {
+        unreachable!()
+    };
+    let root = {
+        let _g = DisableSetOrientedGuard::new(false);
+        plan::Planner::new(&ctx)
+            .plan(&pattern, &plan::ActiveGraph::Default, Vec::new())
+            .unwrap()
+    };
+    let minus_plan = find_plan_minus(&root).expect("scoped Minus plan node");
+    let binary = cursor::binary::Binary::new(&ctx, minus_plan, false).unwrap();
+    let mut build_tbl = table::Table::new(minus_plan.children[1].vars.clone());
+    build_tbl.push_row(&vec![Id::from_i64(1).unwrap(); build_tbl.width()]);
+    let build_key = binary.select_build_key(&ctx, &build_tbl).unwrap();
+    let spill_key = binary.select_spill_key(&ctx, &build_tbl, None).unwrap();
+    assert!(
+        matches!(
+            &build_key,
+            Some(cursor::binary::JoinKey::Composite { probe_cols, build_cols })
+                if probe_cols.len() == 2 && build_cols.len() == 2
+        ),
+        "expected composite build key of width 2, got {build_key:?}"
+    );
+    assert!(
+        matches!(
+            &spill_key,
+            Some(cursor::binary::JoinKey::Composite { probe_cols, build_cols })
+                if probe_cols.len() == 2 && build_cols.len() == 2
+        ),
+        "expected composite spill key of width 2, got {spill_key:?}"
+    );
+
+    // When the only user shared var comes from OPTIONAL (not certain on probe), both
+    // build and spill keys must fall back to `JoinKey::Single` on the active-graph column.
+    let opt_q = format!(
+        "{PFX}SELECT ?g ?s ?v ?u WHERE {{ GRAPH ?g {{ ?s ex:a ?v . OPTIONAL {{ ?s ex:opt ?u }} MINUS {{ ?blk ex:drop ?u }} }} }}"
+    );
+    let Query::Select {
+        pattern: opt_pat, ..
+    } = parse_query(&opt_q, None, &[]).unwrap()
+    else {
+        unreachable!()
+    };
+    let opt_root = {
+        let _g = DisableSetOrientedGuard::new(false);
+        plan::Planner::new(&ctx)
+            .plan(&opt_pat, &plan::ActiveGraph::Default, Vec::new())
+            .unwrap()
+    };
+    let opt_minus = find_plan_minus(&opt_root).expect("scoped optional Minus plan node");
+    let opt_bin = cursor::binary::Binary::new(&ctx, opt_minus, false).unwrap();
+    let mut opt_build = table::Table::new(opt_minus.children[1].vars.clone());
+    opt_build.push_row(&vec![Id::from_i64(1).unwrap(); opt_build.width()]);
+    assert!(
+        matches!(
+            opt_bin.select_build_key(&ctx, &opt_build).unwrap(),
+            Some(cursor::binary::JoinKey::Single(..))
+        ),
+        "optional shared user var must fall back to single active-graph build key"
+    );
+    assert!(
+        matches!(
+            opt_bin.select_spill_key(&ctx, &opt_build, None).unwrap(),
+            Some(cursor::binary::JoinKey::Single(..))
+        ),
+        "optional shared user var must fall back to single active-graph spill key"
+    );
 }
