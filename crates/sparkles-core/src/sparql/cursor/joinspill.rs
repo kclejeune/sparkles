@@ -31,7 +31,7 @@
 //! probe rows, writes the output of every pass with the probe row's number, and merges
 //! those files by number at the end, which restores the probe input's order. A join
 //! whose order nothing above relies on emits each partition's output as it is made.
-use super::binary::{Binary, HashIndex, Mode, NO_ROW, gather};
+use super::binary::{Binary, JoinKey, Mode, NO_ROW, gather};
 use super::{Buffer, CursorOptions, Operator, merge};
 use crate::error::{Error, Result};
 use crate::id::Id;
@@ -584,8 +584,8 @@ pub(super) struct Stats {
 
 pub(super) struct JoinSpill {
     query: Arc<QuerySpill>,
-    /// The probe column and the build column of the key.
-    key: (usize, usize),
+    /// The probe/build key definition (single column or composite for scoped `MINUS`).
+    key: JoinKey,
     fanout: usize,
     /// The memory the join plans for once it has spilled.
     budget: u64,
@@ -624,7 +624,7 @@ impl JoinSpill {
     pub(super) fn start(
         ctx: &Arc<Ctx>,
         binary: &mut Binary,
-        key: (usize, usize),
+        key: JoinKey,
         build: Buffer,
         pending: Option<Buffer>,
         child: &mut Operator,
@@ -707,9 +707,9 @@ impl JoinSpill {
     /// the key unbound.
     fn route_build(&mut self, ctx: &Arc<Ctx>, parts: &mut Parts, table: &Table) -> Result<()> {
         ctx.check()?;
-        let keys = &table.cols[self.key.1];
         let mut unbound = Vec::new();
-        for (row, &key) in keys.iter().enumerate() {
+        for row in 0..table.len {
+            let key = self.key.build_key(table, row);
             if key.is_undef() {
                 unbound.push(row);
             } else {
@@ -835,8 +835,8 @@ impl JoinSpill {
         from: usize,
     ) -> Result<()> {
         ctx.check()?;
-        let keys = &table.cols[self.key.0];
-        for (row, &key) in keys.iter().enumerate().skip(from) {
+        for row in from..table.len {
+            let key = self.key.probe_key(table, row);
             let part = if key.is_undef() {
                 self.fanout
             } else {
@@ -870,7 +870,8 @@ impl JoinSpill {
             while let Some((columns, rows)) = reader.next_frame()? {
                 ctx.check()?;
                 for row in 0..rows {
-                    let part = partition(columns[self.key.1][row], level, self.fanout);
+                    let key = self.key.build_frame_key(&columns, row);
+                    let part = partition(key, level, self.fanout);
                     builds.push(part, &columns, row, None)?;
                 }
             }
@@ -884,7 +885,8 @@ impl JoinSpill {
             while let Some((columns, rows)) = reader.next_frame()? {
                 ctx.check()?;
                 for row in 0..rows {
-                    let part = partition(columns[self.key.0][row], level, self.fanout);
+                    let key = self.key.probe_frame_key(&columns, row);
+                    let part = partition(key, level, self.fanout);
                     probes.push(part, &columns, row, None)?;
                 }
             }
@@ -921,7 +923,7 @@ impl JoinSpill {
     /// Read the next chunk of a job's build rows into the kernel, with the unbound build
     /// rows in the first. False when the job's build rows are spent.
     fn load_chunk(&mut self, ctx: &Arc<Ctx>, binary: &mut Binary) -> Result<bool> {
-        binary.index = None;
+        binary.clear_index();
         binary.build = None;
         let width = binary.build_vars.len();
         let limit = self.chunk_rows(ctx, width) as usize;
@@ -982,7 +984,7 @@ impl JoinSpill {
             merge::append(ctx, &mut table, &self.unbound.table, 0..n)?;
         }
         if pass.job.keyed && table.table.len > 1 {
-            binary.index = Some(HashIndex::new(ctx, &table.table, self.key.1, self.key.0)?);
+            binary.build_index(ctx, &table.table, self.key.clone())?;
         }
         binary.build = Some(table);
         self.stats.chunks += u64::from(pass.deferred);
@@ -997,7 +999,7 @@ impl JoinSpill {
                 return Ok(false);
             };
             let width = binary.build_vars.len();
-            binary.index = None;
+            binary.clear_index();
             binary.build = None;
             let chunk = self.chunk_rows(ctx, width);
             // The rows of the partition and the unbound rows in memory: only these may
@@ -1064,7 +1066,7 @@ impl JoinSpill {
         pass.probe_at = 0;
         pass.base = 0;
         pass.read = 0;
-        binary.probe = None;
+        binary.set_probe(None);
         binary.row = 0;
         binary.offset = 0;
         binary.matched = false;
@@ -1078,7 +1080,7 @@ impl JoinSpill {
         ctx.check()?;
         let Some((mut columns, n)) = pass.reader.as_mut().expect("a probe reader").next_frame()?
         else {
-            binary.probe = None;
+            binary.set_probe(None);
             if pass.probe_at + 1 < pass.job.probes.len() {
                 pass.probe_at += 1;
                 pass.reader = Some(pass.job.probes[pass.probe_at].reader()?);
@@ -1100,7 +1102,7 @@ impl JoinSpill {
         buffer.reconcile()?;
         pass.base = pass.read;
         pass.read += n as u64;
-        binary.probe = Some(buffer);
+        binary.set_probe(Some(buffer));
         binary.row = 0;
         binary.offset = 0;
         binary.matched = false;
@@ -1219,15 +1221,15 @@ impl JoinSpill {
         let pass = self.pass.as_mut().expect("a running pass");
         if !pass.finishing && pass.deferred && binary.mode != Mode::Inner {
             pass.finishing = true;
-            binary.index = None;
+            binary.clear_index();
             binary.build = None;
             return self.restart_probe(binary);
         }
         // The job is done, and its files close.
         self.pass = None;
-        binary.index = None;
+        binary.clear_index();
         binary.build = None;
-        binary.probe = None;
+        binary.set_probe(None);
         binary.deferred = false;
         Ok(())
     }

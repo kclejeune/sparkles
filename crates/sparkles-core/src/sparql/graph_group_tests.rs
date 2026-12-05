@@ -562,10 +562,20 @@ fn property_path_in_complex_graph_matches_per_graph() {
         no_cache: true,
         ..Default::default()
     };
-    assert_differential(
-        &store,
-        "SELECT ?g ?s ?v ?u WHERE { GRAPH ?g { ?s ex:a+ ?v . OPTIONAL { ?s ex:opt ?u } } }",
-        &opts,
+    let body = "SELECT ?g ?s ?v ?u WHERE { GRAPH ?g { ?s ex:a+ ?v . OPTIONAL { ?s ex:opt ?u } } }";
+    assert_differential(&store, body, &opts);
+
+    // Verify property paths inside complex GRAPH ?g conservatively fall back to per-graph
+    // branches rather than set-oriented execution.
+    let q = format!("{PFX}{body}");
+    let res = {
+        let _g = DisableSetOrientedGuard::new(false);
+        query(store.snapshot(), &q, &opts).unwrap()
+    };
+    assert_eq!(
+        max_union_branches(res.plan()),
+        32,
+        "expected per-graph branch fallback (32 union branches) for property path inside complex GRAPH ?g"
     );
 }
 
@@ -687,6 +697,123 @@ fn scoped_minus_spilling_matches_eager_and_per_graph() {
     assert!(
         minus_spilled_bytes > 0,
         "expected scoped Minus operator to spill into JoinSpill, got spilledBytes={minus_spilled_bytes}"
+    );
+    assert_eq!(spill.reserved_bytes(), 0);
+}
+
+#[test]
+fn scoped_minus_composite_key_handles_large_single_graph_and_spills() {
+    // One large graph with 3,000 probe subjects and 3,500 build subjects (3,000 disjoint
+    // + 500 overlapping), plus a second graph sharing the overlapping subjects without
+    // drops: composite `(ag, ?s)` hashing avoids quadratic same-graph bucket scans while
+    // keeping disjoint graphs isolated, both in-memory and under `JoinSpill`.
+    let store = Store::in_memory(StoreOptions::default());
+    let mut nq = String::new();
+    for i in 0..3000 {
+        writeln!(
+            nq,
+            "<http://ex.org/s{i}> <http://ex.org/a> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://ex.org/g0> ."
+        )
+        .unwrap();
+        writeln!(
+            nq,
+            "<http://ex.org/d{i}> <http://ex.org/drop> <http://ex.org/y> <http://ex.org/g0> ."
+        )
+        .unwrap();
+    }
+    for i in 0..500 {
+        writeln!(
+            nq,
+            "<http://ex.org/s{i}> <http://ex.org/drop> <http://ex.org/y> <http://ex.org/g0> ."
+        )
+        .unwrap();
+        writeln!(
+            nq,
+            "<http://ex.org/s{i}> <http://ex.org/a> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://ex.org/g1> ."
+        )
+        .unwrap();
+        writeln!(
+            nq,
+            "<http://ex.org/d{i}> <http://ex.org/drop> <http://ex.org/y> <http://ex.org/g1> ."
+        )
+        .unwrap();
+    }
+    load(&store, &nq, RdfFormat::NQuads);
+    store.compact().unwrap();
+
+    let body = "SELECT ?g ?s ?v WHERE { GRAPH ?g { ?s ex:a ?v MINUS { ?s ex:drop ?d } } }";
+    let base_opts = QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+    assert_differential(&store, body, &base_opts);
+
+    // Verify in-memory streaming cursor (`RejectMaterialization`) and spilled cursor
+    // (`JoinSpill` on composite `(ag, ?s)`).
+    let q = format!("{PFX}{body}");
+    let expected = {
+        let _g = DisableSetOrientedGuard::new(true);
+        solutions(&query(store.snapshot(), &q, &base_opts).unwrap())
+    };
+    assert_eq!(expected.len(), 2500 + 500);
+
+    let copts = CursorOptions {
+        batch_rows: 32,
+        fallback: FallbackPolicy::RejectMaterialization,
+        ..Default::default()
+    };
+    let in_mem = {
+        let _g = DisableSetOrientedGuard::new(false);
+        cursor_solutions(&store, &q, &base_opts, &copts)
+    };
+    assert_eq!(in_mem, expected);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+        dir: tmp.path().to_path_buf(),
+        max_bytes: 1 << 28,
+        query_bytes: 1 << 28,
+        min_free_bytes: 0,
+        encrypted: false,
+    })
+    .unwrap();
+    let spill_opts = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(96 << 10),
+        spill: Some(spill.clone()),
+        ..Default::default()
+    };
+    let (spilled_rows, minus_spilled_bytes) = {
+        let _g = DisableSetOrientedGuard::new(false);
+        let mut cursor = select_cursor(store.snapshot(), &q, &spill_opts, &copts).unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            for r in 0..batch.len() {
+                let row = batch.row(r).unwrap();
+                let s: Vec<String> = row
+                    .values()
+                    .iter()
+                    .map(|t| t.as_ref().map_or("UNDEF".to_string(), |t| t.to_string()))
+                    .collect();
+                rows.push(s.join(" "));
+            }
+        }
+        rows.sort();
+        let minus_node = find_cursor_plan_node(cursor.plan(), "Minus")
+            .expect("set-oriented cursor plan must contain a Minus operator");
+        let spilled = minus_node
+            .operator
+            .counters
+            .as_ref()
+            .and_then(|c| c.get("spilledBytes"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        (rows, spilled)
+    };
+    assert_eq!(spilled_rows, expected);
+    assert!(
+        minus_spilled_bytes > 0,
+        "expected composite-key scoped Minus to spill into JoinSpill, got spilledBytes={minus_spilled_bytes}"
     );
     assert_eq!(spill.reserved_bytes(), 0);
 }

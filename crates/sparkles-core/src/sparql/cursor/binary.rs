@@ -12,6 +12,7 @@
 use super::joinspill::JoinSpill;
 use super::{Buffer, CursorOptions, Operator, merge};
 use crate::error::{Error, Result};
+use crate::id::Id;
 use crate::sparql::ctx::{Ctx, RetainedCharge};
 use crate::sparql::expr::Expr;
 use crate::sparql::join::hash::{Join, Probe};
@@ -52,6 +53,71 @@ pub(super) fn probe_side(node: &Node) -> usize {
     )
 }
 
+/// Hash / spill partition key for [`Binary`] and [`JoinSpill`].
+#[derive(Clone, Debug)]
+pub(super) enum JoinKey {
+    /// Single shared column `(probe_col, build_col)`.
+    Single(usize, usize),
+    /// Composite hash of multiple shared columns `(probe_col, build_col)` that are bound
+    /// on every probe row (used by scoped `MINUS` to hash on `(active_graph, user_keys...)`
+    /// so rows neither collide across disjoint graphs nor pile into one bucket inside a
+    /// single large graph).
+    Composite(Vec<(usize, usize)>),
+}
+
+impl JoinKey {
+    #[inline]
+    fn hash_cols(cols: &[(usize, usize)], probe_side: bool, get: impl Fn(usize) -> Id) -> Id {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        for &(p, b) in cols {
+            let id = get(if probe_side { p } else { b });
+            if id.is_undef() {
+                return Id::UNDEF;
+            }
+            id.0.hash(&mut h);
+        }
+        let raw = h.finish();
+        if raw == Id::UNDEF.0 {
+            Id(raw ^ 1)
+        } else {
+            Id(raw)
+        }
+    }
+
+    #[inline]
+    pub(super) fn build_key(&self, table: &Table, row: usize) -> Id {
+        match self {
+            JoinKey::Single(_, b) => table.cols[*b][row],
+            JoinKey::Composite(cols) => Self::hash_cols(cols, false, |c| table.cols[c][row]),
+        }
+    }
+
+    #[inline]
+    pub(super) fn probe_key(&self, table: &Table, row: usize) -> Id {
+        match self {
+            JoinKey::Single(p, _) => table.cols[*p][row],
+            JoinKey::Composite(cols) => Self::hash_cols(cols, true, |c| table.cols[c][row]),
+        }
+    }
+
+    #[inline]
+    pub(super) fn build_frame_key(&self, columns: &[Vec<Id>], row: usize) -> Id {
+        match self {
+            JoinKey::Single(_, b) => columns[*b][row],
+            JoinKey::Composite(cols) => Self::hash_cols(cols, false, |c| columns[c][row]),
+        }
+    }
+
+    #[inline]
+    pub(super) fn probe_frame_key(&self, columns: &[Vec<Id>], row: usize) -> Id {
+        match self {
+            JoinKey::Single(p, _) => columns[*p][row],
+            JoinKey::Composite(cols) => Self::hash_cols(cols, true, |c| columns[c][row]),
+        }
+    }
+}
+
 pub(super) struct Binary {
     pub(super) mode: Mode,
     pub(super) probe_side: usize,
@@ -60,7 +126,16 @@ pub(super) struct Binary {
     /// Probe columns in order of preference for the hash key: certain on the probe
     /// side first. The build data decides which one is used.
     pub(super) preferred: Vec<(usize, usize)>,
+    /// Whether each shared column `(p, b)` is statically guaranteed non-UNDEF on the probe
+    /// and build sides respectively.
+    probe_certain: Vec<bool>,
+    build_certain: Vec<bool>,
     pub(super) index: Option<HashIndex>,
+    /// Key definition used to build `index`, when `index` is `Some`.
+    index_key: Option<JoinKey>,
+    /// Precomputed composite probe keys for the active `probe` batch when `index_key` is
+    /// [`JoinKey::Composite`], charged against the query memory pool while live.
+    probe_keys: Option<(Vec<Id>, Option<RetainedCharge>)>,
     /// A keyed OPTIONAL's equality ([`Kind::KeyedLeftJoin`]): its variable's column on
     /// the probe side and on the build side, and once the build input is read, its index.
     pub(super) equality: Option<(usize, usize)>,
@@ -124,6 +199,14 @@ impl Binary {
             .enumerate()
             .filter_map(|(p, v)| build.vars.iter().position(|x| x == v).map(|b| (p, b)))
             .collect();
+        let probe_certain: Vec<bool> = shared
+            .iter()
+            .map(|&(p, _)| probe.certain.contains(&probe.vars[p]))
+            .collect();
+        let build_certain: Vec<bool> = shared
+            .iter()
+            .map(|&(_, b)| build.certain.contains(&build.vars[b]))
+            .collect();
         let minus_skip = match &node.kind {
             Kind::Minus { scope: Some(gv) } => {
                 shared.iter().position(|&(p, _)| probe.vars[p] == *gv)
@@ -154,7 +237,11 @@ impl Binary {
             columns,
             shared,
             preferred,
+            probe_certain,
+            build_certain,
             index: None,
+            index_key: None,
+            probe_keys: None,
             equality,
             equality_index: None,
             build: None,
@@ -174,6 +261,63 @@ impl Binary {
         })
     }
 
+    pub(super) fn clear_index(&mut self) {
+        self.index = None;
+        self.index_key = None;
+        self.probe_keys = None;
+    }
+
+    pub(super) fn set_probe(&mut self, probe: Option<Buffer>) {
+        self.probe = probe;
+        self.probe_keys = None;
+    }
+
+    /// Build `self.index` for `table` using `key`, charging any temporary composite key
+    /// buffer against `ctx`.
+    pub(super) fn build_index(&mut self, ctx: &Ctx, table: &Table, key: JoinKey) -> Result<()> {
+        self.clear_index();
+        let index = match &key {
+            JoinKey::Single(p, b) => HashIndex::new(ctx, table, *b, *p)?,
+            JoinKey::Composite(_) => {
+                let _charge = ctx.charge(table.len as u64 * 8 + 64)?;
+                let mut keys = Vec::with_capacity(table.len);
+                for row in 0..table.len {
+                    if row & 4095 == 0 {
+                        ctx.check()?;
+                    }
+                    keys.push(key.build_key(table, row));
+                }
+                HashIndex::from_keys(ctx, &keys, usize::MAX)?
+            }
+        };
+        self.index = Some(index);
+        self.index_key = Some(key);
+        Ok(())
+    }
+
+    /// Materialize composite probe keys for the current `probe` batch when `index_key` is
+    /// composite.
+    fn ensure_probe_keys(&mut self, ctx: &Ctx) -> Result<()> {
+        let Some(JoinKey::Composite(_)) = &self.index_key else {
+            return Ok(());
+        };
+        if self.probe_keys.is_some() {
+            return Ok(());
+        }
+        let key = self.index_key.as_ref().expect("composite key");
+        let probe = &self.probe.as_ref().expect("available probe").table;
+        let charge = ctx.retained_charge(probe.len as u64 * 8 + 64)?;
+        let mut keys = Vec::with_capacity(probe.len);
+        for row in 0..probe.len {
+            if row & 4095 == 0 {
+                ctx.check()?;
+            }
+            keys.push(key.probe_key(probe, row));
+        }
+        self.probe_keys = Some((keys, charge));
+        Ok(())
+    }
+
     fn ensure_probe(
         &mut self,
         ctx: &Arc<Ctx>,
@@ -184,10 +328,11 @@ impl Binary {
         if self.probe.as_ref().is_some_and(|b| self.row < b.table.len) {
             return Ok(true);
         }
-        self.probe = None;
+        self.set_probe(None);
         self.advance();
         self.row = 0;
-        self.probe = children[self.probe_side].next(ctx, options, cap)?;
+        let next = children[self.probe_side].next(ctx, options, cap)?;
+        self.set_probe(next);
         Ok(self.probe.is_some())
     }
 
@@ -268,15 +413,16 @@ impl Binary {
             self.build = Some(build);
             return Ok(());
         }
-        // Key on the shared column that the build data leaves unbound least often.
-        // A column that is unbound in every build row selects nothing.
-        let Some((p, b)) = self.key_column(ctx, &build.table)? else {
+        // Select the hash key: for scoped MINUS, combine the always-bound active-graph
+        // scope column with any fully bound user shared columns so rows neither collide
+        // across disjoint graphs nor pile into one bucket inside a single large graph.
+        let Some(key) = self.select_build_key(ctx, &build.table)? else {
             self.build = Some(build);
             return Ok(());
         };
         if build.table.len > 1 {
-            match HashIndex::new(ctx, &build.table, b, p) {
-                Ok(index) => self.index = Some(index),
+            match self.build_index(ctx, &build.table, key) {
+                Ok(()) => {}
                 Err(error) if spills(ctx, &error) => {
                     return self.start_spill(ctx, children, options, build, None, error);
                 }
@@ -285,6 +431,63 @@ impl Binary {
         }
         self.build = Some(build);
         Ok(())
+    }
+
+    /// Select the hash key for an in-memory materialized build table.
+    fn select_build_key(&self, ctx: &Ctx, table: &Table) -> Result<Option<JoinKey>> {
+        if let Some(scope_idx) = self.minus_skip {
+            let mut cols = vec![self.shared[scope_idx]];
+            for (idx, &(p, b)) in self.shared.iter().enumerate() {
+                ctx.check()?;
+                if idx != scope_idx
+                    && self.probe_certain[idx]
+                    && table.cols[b].iter().all(|x| !x.is_undef())
+                {
+                    cols.push((p, b));
+                }
+            }
+            if cols.len() > 1 {
+                return Ok(Some(JoinKey::Composite(cols)));
+            }
+            let (sp, sb) = self.shared[scope_idx];
+            return Ok(Some(JoinKey::Single(sp, sb)));
+        }
+        Ok(self
+            .key_column(ctx, table)?
+            .map(|(p, b)| JoinKey::Single(p, b)))
+    }
+
+    /// Select the partition + hash key for a spilling join. For scoped `MINUS`, combines
+    /// the active-graph column with every user shared column statically guaranteed
+    /// non-UNDEF on both sides so later streaming build batches can never introduce UNDEF
+    /// into a composite partition key.
+    fn select_spill_key(
+        &self,
+        ctx: &Ctx,
+        build: &Table,
+        pending: Option<&Table>,
+    ) -> Result<Option<JoinKey>> {
+        if let Some(scope_idx) = self.minus_skip {
+            let mut cols = vec![self.shared[scope_idx]];
+            for (idx, &(p, b)) in self.shared.iter().enumerate() {
+                if idx != scope_idx && self.probe_certain[idx] && self.build_certain[idx] {
+                    cols.push((p, b));
+                }
+            }
+            if cols.len() > 1 {
+                return Ok(Some(JoinKey::Composite(cols)));
+            }
+            let (sp, sb) = self.shared[scope_idx];
+            return Ok(Some(JoinKey::Single(sp, sb)));
+        }
+        let key = match self.key_column(ctx, build)? {
+            Some(key) => Some(key),
+            None => match pending {
+                Some(pending) => self.key_column(ctx, pending)?,
+                None => None,
+            },
+        };
+        Ok(key.map(|(p, b)| JoinKey::Single(p, b)))
     }
 
     /// The shared column to key on: the one that `table`, a build table, leaves unbound
@@ -318,18 +521,13 @@ impl Binary {
         pending: Option<Buffer>,
         error: Error,
     ) -> Result<()> {
-        self.index = None;
+        self.clear_index();
         // The rows read so far choose the key. A first batch that did not fit has no
         // rows before it, and build rows that leave every shared column unbound select
         // nothing, so the pending batch chooses the key then.
-        let key = match self.key_column(ctx, &build.table)? {
-            Some(key) => Some(key),
-            None => match &pending {
-                Some(pending) => self.key_column(ctx, &pending.table)?,
-                None => None,
-            },
-        };
-        let Some(key) = key else {
+        let Some(key) =
+            self.select_spill_key(ctx, &build.table, pending.as_ref().map(|b| &b.table))?
+        else {
             return Err(error);
         };
         let child = &mut children[1 - self.probe_side];
@@ -352,7 +550,7 @@ impl Binary {
             build: &self.build.as_ref().expect("captured build").table,
             shared: &self.shared,
             index: self.index.as_ref(),
-            probe_keys: None,
+            probe_keys: self.probe_keys.as_ref().map(|(keys, _)| keys.as_slice()),
             equality: self
                 .equality
                 .map(|(p, _)| p)
@@ -387,6 +585,7 @@ impl Binary {
         lp: &mut Vec<u32>,
         rp: &mut Vec<u32>,
     ) -> Result<()> {
+        self.ensure_probe_keys(ctx)?;
         let mut at = self.at();
         self.join().pairs(ctx, &mut at, room, lp, rp)?;
         self.resume(at);
@@ -404,6 +603,7 @@ impl Binary {
         lp: &mut Vec<u32>,
         rp: &mut Vec<u32>,
     ) -> Result<()> {
+        self.ensure_probe_keys(ctx)?;
         let mut at = self.at();
         let expression = self.expression.as_ref().expect("a join condition");
         self.join()
@@ -416,6 +616,7 @@ impl Binary {
     /// row passes a semi join when a build row matches it, and the others when none does.
     /// A deferred join lists the rows that a build row matches.
     pub(super) fn filter(&mut self, ctx: &Ctx, room: usize, lp: &mut Vec<u32>) -> Result<()> {
+        self.ensure_probe_keys(ctx)?;
         let mut at = self.at();
         self.join().filter(ctx, &mut at, room, self.deferred, lp)?;
         self.resume(at);
@@ -425,10 +626,10 @@ impl Binary {
     /// Release exhausted input and join state while keeping the operator's metadata.
     /// Parents that spill can use this room for their remaining passes.
     pub(super) fn release_working_sets(&mut self) {
-        self.index = None;
+        self.clear_index();
         self.equality_index = None;
         self.build = None;
-        self.probe = None;
+        self.set_probe(None);
         self.spill = None;
     }
 
