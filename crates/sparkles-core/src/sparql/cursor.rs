@@ -1779,7 +1779,10 @@ fn cursor_state_bytes(
             if build.vars.iter().any(|v| probe.vars.contains(v))
                 || matches!(
                     node.kind,
-                    Kind::KeyedLeftJoin { .. } | Kind::KeyedJoin { .. }
+                    Kind::KeyedLeftJoin { .. }
+                        | Kind::KeyedJoin { .. }
+                        | Kind::RangeLeftJoin { .. }
+                        | Kind::RangeJoin { .. }
                 )
             {
                 hashed(build, build.est)
@@ -3211,7 +3214,9 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
             | Kind::Assign(_, e)
             | Kind::Unfold { expr: e, .. }
             | Kind::KeyedLeftJoin { expr: e, .. }
-            | Kind::KeyedJoin { expr: e, .. } => expr_extra_bytes(
+            | Kind::KeyedJoin { expr: e, .. }
+            | Kind::RangeLeftJoin { expr: e, .. }
+            | Kind::RangeJoin { expr: e, .. } => expr_extra_bytes(
                 e,
                 charge_node,
                 seen_specs,
@@ -3822,7 +3827,10 @@ pub(super) fn own_exprs(kind: &Kind) -> Vec<&Expr> {
         | Kind::CountFilterScan { filter: exprs, .. } => exprs.iter().collect(),
         Kind::Extend(_, expr) | Kind::Assign(_, expr) | Kind::Unfold { expr, .. } => vec![expr],
         Kind::LeftJoin { expr } => expr.iter().collect(),
-        Kind::KeyedLeftJoin { expr, .. } | Kind::KeyedJoin { expr, .. } => vec![expr],
+        Kind::KeyedLeftJoin { expr, .. }
+        | Kind::KeyedJoin { expr, .. }
+        | Kind::RangeLeftJoin { expr, .. }
+        | Kind::RangeJoin { expr, .. } => vec![expr],
         Kind::OrderBy { keys, .. } => keys.iter().map(|(key, _)| key).collect(),
         Kind::Group { aggs, .. } => aggs
             .iter()
@@ -3961,6 +3969,8 @@ pub(super) fn value_ordered(node: &Node) -> bool {
         | Kind::LeftJoin { .. }
         | Kind::KeyedLeftJoin { .. }
         | Kind::KeyedJoin { .. }
+        | Kind::RangeLeftJoin { .. }
+        | Kind::RangeJoin { .. }
         | Kind::Lateral(_) => first(),
         Kind::Union => node.children.len() == 1 && first(),
         // A merge join keeps its left input's order, and a hash join its probe side's,

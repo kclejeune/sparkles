@@ -149,6 +149,8 @@ fn refs(ctx: &Ctx, node: &Node, held: &mut Reservation) -> Result<Option<Box<Pla
         | Kind::LeftJoin { .. }
         | Kind::KeyedLeftJoin { .. }
         | Kind::KeyedJoin { .. }
+        | Kind::RangeLeftJoin { .. }
+        | Kind::RangeJoin { .. }
         | Kind::Minus
         | Kind::HalfJoin { .. }
             if let [left, right] = node.children.as_slice() =>

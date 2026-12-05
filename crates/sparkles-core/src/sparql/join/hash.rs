@@ -339,14 +339,14 @@ impl EqualityIndex {
 /// The build rows a probe row may match: every build row, or the rows of its key and
 /// then the rows that leave the key unbound.
 #[derive(Clone, Copy)]
-enum Candidates<'a> {
+pub(super) enum Candidates<'a> {
     All(usize),
     Keyed(&'a [u32], &'a [u32]),
 }
 
 impl Candidates<'_> {
     #[inline]
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             Candidates::All(n) => *n,
             Candidates::Keyed(keyed, unbound) => keyed.len() + unbound.len(),
@@ -354,7 +354,7 @@ impl Candidates<'_> {
     }
 
     #[inline]
-    fn get(&self, k: usize) -> u32 {
+    pub(super) fn get(&self, k: usize) -> u32 {
         match self {
             Candidates::All(_) => k as u32,
             Candidates::Keyed(keyed, unbound) => match keyed.get(k) {
@@ -408,6 +408,8 @@ pub(crate) struct Join<'a> {
     pub probe_keys: Option<&'a [Id]>,
     /// A keyed join's equality: the probe column and the index of the build values.
     pub equality: Option<(usize, &'a EqualityIndex)>,
+    /// A range/band join's sorted integer index of the build values.
+    pub range: Option<&'a super::inequality::RangeIndex>,
 }
 
 impl Join<'_> {
@@ -438,6 +440,9 @@ impl Join<'_> {
     fn candidates(&self, ctx: &Ctx, row: usize) -> Result<Candidates<'_>> {
         if let Some((p, equality)) = self.equality {
             return equality.candidates(ctx, self.probe.cols[p][row]);
+        }
+        if let Some(range) = self.range {
+            return Ok(range.candidates(self.probe, row));
         }
         Ok(match self.index {
             Some(index) => {

@@ -666,7 +666,11 @@ mod on {
         let mut chain = Vec::new();
         while matches!(
             n.kind,
-            Kind::Filter(_) | Kind::Extend(..) | Kind::LeftJoin { .. } | Kind::KeyedLeftJoin { .. }
+            Kind::Filter(_)
+                | Kind::Extend(..)
+                | Kind::LeftJoin { .. }
+                | Kind::KeyedLeftJoin { .. }
+                | Kind::RangeLeftJoin { .. }
         ) {
             chain.push(n);
             n = &n.children[0];

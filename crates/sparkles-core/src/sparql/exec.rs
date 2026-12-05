@@ -905,6 +905,8 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
             | Kind::LeftJoin { .. }
             | Kind::KeyedLeftJoin { .. }
             | Kind::KeyedJoin { .. }
+            | Kind::RangeLeftJoin { .. }
+            | Kind::RangeJoin { .. }
             | Kind::Minus
             | Kind::HalfJoin { .. }
                 if n.children.len() == 2 =>
@@ -943,6 +945,8 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
         | Kind::LeftJoin { .. }
         | Kind::KeyedLeftJoin { .. }
         | Kind::KeyedJoin { .. }
+        | Kind::RangeLeftJoin { .. }
+        | Kind::RangeJoin { .. }
         | Kind::Minus
         | Kind::HalfJoin { .. }
         | Kind::PatternCount(_)
@@ -1714,6 +1718,16 @@ fn run_node<'ctx>(
             let l = child(0, infos)?;
             let r = child(1, infos)?;
             keyed_join(ctx, &l, &r, expr, (*left, *right), false, &mut note)?
+        }
+        Kind::RangeLeftJoin { expr, spec } => {
+            let l = child(0, infos)?;
+            let r = child(1, infos)?;
+            super::join::inequality::run_eager(ctx, &l, &r, expr, spec, true, &mut note)?
+        }
+        Kind::RangeJoin { expr, spec } => {
+            let l = child(0, infos)?;
+            let r = child(1, infos)?;
+            super::join::inequality::run_eager(ctx, &l, &r, expr, spec, false, &mut note)?
         }
         Kind::Minus => {
             let l = child(0, infos)?;
@@ -5016,15 +5030,15 @@ pub(super) fn values_leaf(t: Table) -> Node {
 }
 
 /// Output layout of a join: left vars, then right-only vars.
-struct JoinLayout {
-    vars: Vec<VarId>,
+pub(super) struct JoinLayout {
+    pub(super) vars: Vec<VarId>,
     /// for each shared var: (left col, right col)
-    shared: Vec<(usize, usize)>,
+    pub(super) shared: Vec<(usize, usize)>,
     /// right-only columns
     right_only: Vec<usize>,
 }
 
-fn layout(l: &Table, r: &Table) -> JoinLayout {
+pub(super) fn layout(l: &Table, r: &Table) -> JoinLayout {
     let mut vars = l.vars.clone();
     let mut shared = Vec::new();
     let mut right_only = Vec::new();
@@ -5057,7 +5071,7 @@ fn compatible(l: &Table, r: &Table, i: usize, j: usize, shared: &[(usize, usize)
 /// column is allocated at exactly the row count, since the algorithm join admits the
 /// table's bytes before it is built and a column grown from empty would take the
 /// allocator's minimum capacity instead for a few rows.
-fn materialize(l: &Table, r: &Table, lay: &JoinLayout, li: &[u32], rj: &[u32]) -> Table {
+pub(super) fn materialize(l: &Table, r: &Table, lay: &JoinLayout, li: &[u32], rj: &[u32]) -> Table {
     let mut t = Table::new(lay.vars.clone());
     for col in &mut t.cols {
         col.reserve_exact(li.len());
@@ -5131,7 +5145,7 @@ pub(super) const KEYED_CHUNK: usize = 1 << 16;
 /// rows, build rows), with the number of candidate pairs the condition was tested on.
 /// The condition is tested on the merged rows of a chunk of candidates at a time, and a
 /// chunk takes at most a quarter of the room the query has left.
-fn hash_condition(
+pub(super) fn hash_condition(
     ctx: &Ctx,
     join: &Join,
     lay: &JoinLayout,
@@ -5203,6 +5217,7 @@ impl EagerIndex<'_> {
             index: self.index.as_ref(),
             probe_keys: self.probe_keys.as_deref(),
             equality: None,
+            range: None,
         }
     }
 }
@@ -6289,7 +6304,7 @@ fn materialize_candidates(
     })
 }
 
-fn cross(ctx: &Ctx, l: &Table, r: &Table) -> Result<Table> {
+pub(super) fn cross(ctx: &Ctx, l: &Table, r: &Table) -> Result<Table> {
     let lay = layout(l, r);
     ctx.check_output(l.len().saturating_mul(r.len()), lay.vars.len() + 1)?;
     let (li, rj) = join_pairs(ctx, l, r, &lay, false, &mut None)?;
@@ -6389,6 +6404,7 @@ fn keyed_join(
         index: None,
         probe_keys: None,
         equality: Some((lc, &index)),
+        range: None,
     };
     let (li, rj, candidates) = hash_condition(ctx, &join, &lay, expr)?;
     *note = Some(format!(

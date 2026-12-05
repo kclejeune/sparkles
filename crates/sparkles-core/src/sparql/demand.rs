@@ -376,7 +376,9 @@ fn plain(node: &Node, left: &mut usize) -> bool {
         | Kind::Sort(_)
         | Kind::Distinct
         | Kind::Slice { .. } => true,
-        Kind::Extend(_, expr) | Kind::KeyedJoin { expr, .. } => effect_free(expr, left),
+        Kind::Extend(_, expr) | Kind::KeyedJoin { expr, .. } | Kind::RangeJoin { expr, .. } => {
+            effect_free(expr, left)
+        }
         Kind::Filter(exprs) => exprs.iter().all(|e| effect_free(e, left)),
         Kind::IndexJoin(spec) => spec
             .probes
