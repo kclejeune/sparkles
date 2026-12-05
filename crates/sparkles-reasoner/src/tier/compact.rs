@@ -544,7 +544,17 @@ pub(crate) fn dropped_keys_controlled(
     }
     debug_assert_eq!(k.len(), dropped);
     sort_controlled(&mut k, check)?;
-    k.dedup();
+    let mut write = 0usize;
+    for read in 0..k.len() {
+        if read & 0x3FF == 0 {
+            check()?;
+        }
+        if write == 0 || k[read] != k[write - 1] {
+            k[write] = k[read];
+            write += 1;
+        }
+    }
+    k.truncate(write);
     Ok(k)
 }
 
@@ -558,9 +568,16 @@ pub(crate) fn merged_controlled(
 ) -> anyhow::Result<Run> {
     let kept =
         |r: &Run, check: &mut dyn FnMut() -> anyhow::Result<()>| -> anyhow::Result<Vec<Entry>> {
-            let mut e = keyed_controlled(r.ids(), key, check)?;
-            e.retain(|x| keep(x.1));
             check()?;
+            let mut e: Vec<Entry> = Vec::with_capacity(r.len());
+            for (i, &id) in r.ids().iter().enumerate() {
+                if i & 0x3FF == 0 {
+                    check()?;
+                }
+                if keep(id) {
+                    e.push((key(id), id));
+                }
+            }
             Ok(e)
         };
     match runs {

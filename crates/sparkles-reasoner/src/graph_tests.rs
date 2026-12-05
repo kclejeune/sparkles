@@ -384,3 +384,256 @@ fn f16_estimates_follow_the_new_base() {
         (1_000, 1_000)
     );
 }
+
+#[test]
+fn shard_reserve_add_and_merge_account_for_rehash_in_place_and_doubling() {
+    let alloc_64 = sparkles_budget::sizes::table_bytes_for::<u32>(56);
+    let alloc_128 = sparkles_budget::sizes::table_bytes_for::<u32>(112);
+    assert_eq!(sparkles_budget::sizes::buckets(56), 64);
+    assert_eq!(sparkles_budget::sizes::buckets(112), 128);
+    assert!(alloc_128 > alloc_64 + 200);
+
+    // Collect distinct triples that all hash to shard 0 with predicate 10.
+    let mut shard0: Vec<Triple> = Vec::new();
+    let mut next_id = 1u64;
+    while shard0.len() < 400 {
+        let t = [next_id, 10, next_id + 10_000];
+        next_id += 1;
+        if Graph::shard_of(&t) == 0 {
+            shard0.push(t);
+        }
+    }
+
+    // Build a graph whose shard 0 has 64 physical buckets (`phys_cap = 56`), churned with
+    // tombstones until `len == capacity == target_cap` (`growth_left == 0`), with spare row
+    // and non-shard-0 capacities pre-settled so shard 0 is the only table that needs reserve.
+    let build_tombstoned_shard0 =
+        |target_budget: &Arc<Budget>, target_cap: usize| -> (Graph, usize) {
+            let setup_budget = Budget::new(Some(1 << 20));
+            let mut g = Graph::try_with_capacity(0, &setup_budget).unwrap();
+            // Reserve generous row capacity upfront so follow-up 1-triple operations never grow `rows`.
+            g.try_reserve_rows(128, 128).unwrap();
+            g.try_add_batch(shard0[..56].iter().copied()).unwrap();
+            let (len, cap, alloc) = g.index_shard_stats(0);
+            assert_eq!((len, cap, alloc), (56, 56, alloc_64));
+            let mut live: Vec<usize> = (0..56).collect();
+            let mut nxt = 56usize;
+            let mut cur = 0usize;
+            while cur < live.len() && nxt < shard0.len() {
+                let (l, c, a) = g.index_shard_stats(0);
+                assert_eq!(a, alloc_64);
+                if l == target_cap && c == target_cap {
+                    break;
+                }
+                let k = live[cur];
+                cur += 1;
+                g.kill(&shard0[k]).unwrap();
+                while nxt < shard0.len() {
+                    let (ll, cc, aa) = g.index_shard_stats(0);
+                    assert_eq!(aa, alloc_64);
+                    if ll >= cc {
+                        break;
+                    }
+                    g.try_add_batch([shard0[nxt]]).unwrap();
+                    live.push(nxt);
+                    nxt += 1;
+                }
+            }
+            let (l, c, a) = g.index_shard_stats(0);
+            assert_eq!((l, c, a), (target_cap, target_cap, alloc_64));
+            g.try_settle().unwrap();
+            let h = Held::try_new_exact(target_budget, g.heap_bytes()).unwrap();
+            drop(g.replace_credit(h));
+            assert_eq!(setup_budget.used(), 0);
+            (g, nxt)
+        };
+
+    // 1. Rehash-in-place (`len + 1 <= phys_cap / 2 == 28`):
+    //    `try_reserve_rows` and `try_add_batch` must succeed under a tight budget with 0
+    //    new shard bytes and MUST NOT subtract the still-live 64-bucket allocation.
+    {
+        // 1a. `try_reserve_rows` rehashes shard 0 in place at exact settled budget (0 headroom!).
+        let probe_b = Budget::new(Some(1 << 20));
+        let (probe_g, _) = build_tombstoned_shard0(&probe_b, 27);
+        let settled_heap = probe_g.heap_bytes();
+        drop(probe_g);
+        assert_eq!(probe_b.used(), 0);
+
+        let tight_b = Budget::new(Some(settled_heap));
+        let (mut g, _) = build_tombstoned_shard0(&tight_b, 27);
+        assert_eq!(tight_b.available(), 0);
+        // Set `min = 1, want = 1` (per-shard `div_ceil(SHARDS) == 1`) with `rows` already having
+        // spare capacity, so shard 0 is the only shard needing `reserve(1, ...)`.
+        g.try_reserve_rows(1, 1)
+            .expect("in-place rehash must fit with zero extra budget");
+        let (l, c, a) = g.index_shard_stats(0);
+        assert_eq!(l, 27);
+        assert_eq!(c, 56, "in-place rehash restores full 64-bucket capacity");
+        assert_eq!(a, alloc_64, "allocation size stays at 64 buckets");
+        assert_eq!(
+            tight_b.used(),
+            g.heap_bytes(),
+            "in-place rehash must never subtract the still-live 64-bucket allocation"
+        );
+        drop(g);
+        assert_eq!(tight_b.used(), 0);
+
+        // 1b. `try_add_batch` (via `add_rows`) rehashes shard 0 in place without subtracting `alloc_64`.
+        let b = Budget::new(Some(1 << 20));
+        let (mut g, nxt) = build_tombstoned_shard0(&b, 27);
+        assert_eq!(shard_reserve_charge(&g.index[0], 1), 0);
+        g.try_add_batch([shard0[nxt]]).unwrap();
+        let (l, c, a) = g.index_shard_stats(0);
+        assert_eq!((l, c, a), (28, 56, alloc_64));
+        assert!(b.used() >= g.heap_bytes());
+        drop(g);
+        assert_eq!(b.used(), 0);
+    }
+
+    // 2. Actual doubling growth (`len + 1 > phys_cap / 2 == 28`, e.g. `len = cap = 40`):
+    //    `table_grown(40, 40, 1)` would wrongly charge 64 buckets (`alloc_64`), whereas
+    //    hashbrown actually doubles from 64 buckets to 128 buckets (`alloc_128`) while
+    //    `alloc_64` is still live. Verify `try_reserve_rows`, `try_add_batch`, and `merge`
+    //    all refuse between `heap + alloc_64` and `heap + alloc_128`, and succeed above it.
+    {
+        let probe_b = Budget::new(Some(1 << 20));
+        let (probe_g, _) = build_tombstoned_shard0(&probe_b, 40);
+        let base_heap = probe_g.heap_bytes();
+        assert_eq!(shard_reserve_charge(&probe_g.index[0], 1), alloc_128);
+        drop(probe_g);
+        assert_eq!(probe_b.used(), 0);
+
+        // 2a. `try_reserve_rows`: tight budget strictly between `base_heap + alloc_64` and
+        //     `base_heap + alloc_128` must refuse BEFORE reallocating shard 0.
+        let tight_reserve_limit = base_heap + alloc_64 + (alloc_128 - alloc_64) / 2;
+        assert!(tight_reserve_limit > base_heap + alloc_64);
+        assert!(tight_reserve_limit < base_heap + alloc_128);
+        let tight_b = Budget::new(Some(tight_reserve_limit));
+        let (mut g, _) = build_tombstoned_shard0(&tight_b, 40);
+        let err = g
+            .try_reserve_rows(1, 1)
+            .expect_err("budget between alloc_64 and alloc_128 must refuse doubling reserve");
+        assert!(
+            anyhow::Error::from(err)
+                .downcast_ref::<crate::MemoryLimitExceeded>()
+                .is_some()
+        );
+        assert_eq!(
+            g.index_shard_stats(0).2,
+            alloc_64,
+            "refused reserve must keep 64-bucket allocation intact"
+        );
+        drop(g);
+        assert_eq!(tight_b.used(), 0);
+
+        // Sufficient budget succeeds and doubles shard 0 to 128 buckets.
+        let ok_b = Budget::new(Some(base_heap + alloc_128 + 1024));
+        let (mut g, _) = build_tombstoned_shard0(&ok_b, 40);
+        g.try_reserve_rows(1, 1).unwrap();
+        assert_eq!(g.index_shard_stats(0), (40, 112, alloc_128));
+        drop(g);
+        assert_eq!(ok_b.used(), 0);
+
+        // 2b. `try_add_batch` (`add_rows`): `rel` and `rows` already have capacity, so the
+        //     first charge in `add_rows` is shard 0 doubling (`alloc_128`). A tight budget
+        //     strictly between `base_heap + alloc_64` and `base_heap + alloc_128` must
+        //     refuse before `tbl.reserve` runs, while an ample budget doubles shard 0.
+        let tight_add_limit = base_heap + alloc_64 + (alloc_128 - alloc_64) / 2;
+        assert!(tight_add_limit > base_heap + alloc_64);
+        assert!(tight_add_limit < base_heap + alloc_128);
+        let tight_b = Budget::new(Some(tight_add_limit));
+        let (mut g, nxt) = build_tombstoned_shard0(&tight_b, 40);
+        let err = g
+            .try_add_batch([shard0[nxt]])
+            .expect_err("budget between alloc_64 and alloc_128 must refuse add_rows doubling");
+        assert!(
+            anyhow::Error::from(err)
+                .downcast_ref::<crate::MemoryLimitExceeded>()
+                .is_some()
+        );
+        assert_eq!(
+            g.index_shard_stats(0).2,
+            alloc_64,
+            "refused add_rows must not double shard 0"
+        );
+        drop(g);
+        assert_eq!(tight_b.used(), 0);
+
+        let ok_b = Budget::new(Some(1 << 20));
+        let (mut ok_g, nxt) = build_tombstoned_shard0(&ok_b, 40);
+        ok_g.try_add_batch([shard0[nxt]]).unwrap();
+        assert_eq!(ok_g.index_shard_stats(0), (41, 112, alloc_128));
+        drop(ok_g);
+        assert_eq!(ok_b.used(), 0);
+
+        // 2c. `merge` (`merge_charged` with a base tier): disable compaction (`floor = 0`)
+        //     so `work.try_grow(grow)` (containing shard 0's `alloc_128`) is the exact peak;
+        //     a budget `(alloc_128 - alloc_64) / 2` below that peak must refuse before
+        //     `tbl.reserve` runs (keeping `alloc_64`), whereas a sufficient budget succeeds.
+        let store = sparkles_core::store::Store::in_memory(Default::default());
+        let base_arc =
+            Arc::new(Base::new(store.snapshot(), &[sparkles_core::id::Id::DEFAULT_GRAPH]).unwrap());
+        let build_with_base = |target_budget: &Arc<Budget>| -> (Graph, usize) {
+            let setup_budget = Budget::new(Some(1 << 20));
+            let mut g = Graph::with_base_in(base_arc.clone(), &setup_budget).unwrap();
+            g.try_reserve_rows(128, 128).unwrap();
+            g.try_add_batch(shard0[..56].iter().copied()).unwrap();
+            let mut live: Vec<usize> = (0..56).collect();
+            let mut nxt = 56usize;
+            let mut cur = 0usize;
+            while cur < live.len() && nxt < shard0.len() {
+                let (l, c, a) = g.index_shard_stats(0);
+                assert_eq!(a, alloc_64);
+                if l == 40 && c == 40 {
+                    break;
+                }
+                let k = live[cur];
+                cur += 1;
+                g.kill(&shard0[k]).unwrap();
+                while nxt < shard0.len() {
+                    let (ll, cc, aa) = g.index_shard_stats(0);
+                    assert_eq!(aa, alloc_64);
+                    if ll >= cc {
+                        break;
+                    }
+                    g.try_add_batch([shard0[nxt]]).unwrap();
+                    live.push(nxt);
+                    nxt += 1;
+                }
+            }
+            g.set_compaction_floor(0);
+            g.try_settle().unwrap();
+            let h = Held::try_new_exact(target_budget, g.heap_bytes()).unwrap();
+            drop(g.replace_credit(h));
+            assert_eq!(setup_budget.used(), 0);
+            (g, nxt)
+        };
+        // Probe `merge_unindexed` (exact `merge_charged` path without `index_from`) with a
+        // small-step budget so `work.try_grow(grow)` containing shard 0's `alloc_128` is
+        // the exact peak.
+        let probe_b = Budget::new(Some(32 << 10));
+        let (mut probe_g, nxt) = build_with_base(&probe_b);
+        let base_merge_heap = probe_g.heap_bytes();
+        let before_merge = probe_b.used();
+        probe_g
+            .merge_unindexed(vec![shard0[nxt]], Held::new(&probe_b))
+            .unwrap();
+        let merge_peak_delta = probe_b.peak() - before_merge;
+        assert_eq!(probe_g.index_shard_stats(0), (41, 112, alloc_128));
+        assert!(merge_peak_delta >= alloc_128);
+        drop(probe_g);
+        assert_eq!(probe_b.used(), 0);
+
+        let tight_merge_limit = base_merge_heap + merge_peak_delta - (alloc_128 - alloc_64) / 2;
+        assert!(tight_merge_limit < base_merge_heap + merge_peak_delta);
+        let tight_b = Budget::new(Some(tight_merge_limit));
+        let (mut g, nxt) = build_with_base(&tight_b);
+        let err = g
+            .merge_unindexed(vec![shard0[nxt]], Held::new(&tight_b))
+            .expect_err("budget below doubling peak must refuse merge_charged shard growth");
+        assert!(err.downcast_ref::<crate::MemoryLimitExceeded>().is_some());
+        assert_eq!(g.index_shard_stats(0).2, alloc_64);
+        drop(g);
+        assert_eq!(tight_b.used(), 0);
+    }
+}

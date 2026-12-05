@@ -1175,16 +1175,45 @@ fn default_geometry_changes_controlled(
         }
     }
     radix_sort_u64(&mut changed, &mut scratch_held, CTX, &mut check)?;
-    changed.dedup();
+    let mut write = 0usize;
+    for read in 0..changed.len() {
+        if read & 0x3FF == 0 {
+            check()?;
+        }
+        if write == 0 || changed[read] != changed[write - 1] {
+            changed[write] = changed[read];
+            write += 1;
+        }
+    }
+    changed.truncate(write);
 
     // the default geometry of a feature, given its facts of the two properties
-    let of = |f: u64, facts: &[[u64; 3]]| -> Option<[u64; 3]> {
-        if facts.iter().any(|t| t[1] == default) {
-            return None;
+    let of = |f: u64,
+              facts: &[[u64; 3]],
+              check: &mut dyn FnMut() -> anyhow::Result<()>|
+     -> anyhow::Result<Option<[u64; 3]>> {
+        let mut first: Option<u64> = None;
+        let mut multiple = false;
+        for (i, t) in facts.iter().enumerate() {
+            if i & 0x3FF == 0 {
+                check()?;
+            }
+            if t[1] == default {
+                return Ok(None);
+            }
+            if t[1] == has {
+                match first {
+                    None => first = Some(t[2]),
+                    Some(g) if g != t[2] => multiple = true,
+                    Some(_) => {}
+                }
+            }
         }
-        let mut g = facts.iter().filter(|t| t[1] == has).map(|t| t[2]);
-        let first = g.next()?;
-        g.all(|x| x == first).then_some([f, default, first])
+        Ok(if multiple {
+            None
+        } else {
+            first.map(|g| [f, default, g])
+        })
     };
 
     let unknown = closure.defaults.is_none();
@@ -1272,10 +1301,21 @@ fn default_geometry_changes_controlled(
         if let Some(e) = refused {
             return Err(e.into());
         }
-        let after = of(f, &facts);
+        let after = of(f, &facts, &mut check)?;
         let then = if unknown {
             if !added_set.is_empty() {
-                facts.retain(|t| !added_set.contains(t));
+                let mut write = 0usize;
+                for read in 0..facts.len() {
+                    if read & 0x3FF == 0 {
+                        check()?;
+                    }
+                    let t = facts[read];
+                    if !added_set.contains(&t) {
+                        facts[write] = t;
+                        write += 1;
+                    }
+                }
+                facts.truncate(write);
             }
             let mut cur = removed_head.get(&f).copied().unwrap_or(usize::MAX);
             let mut replay_ticks = 0usize;
@@ -1287,7 +1327,7 @@ fn default_geometry_changes_controlled(
                 push_admitted(&mut facts, removed_triples[cur], &mut scratch_held, CTX)?;
                 cur = removed_next[cur];
             }
-            of(f, &facts)
+            of(f, &facts, &mut check)?
         } else {
             closure
                 .defaults
@@ -6127,8 +6167,10 @@ mod default_geometry_changes_tests {
                 drop(probe_closure);
                 assert_eq!(probe_budget.used(), 0);
 
-                // Tight budget just below the overlapping replacement peak must refuse before rebuilding.
-                let tight_limit = closure_heap + expected_new_bytes - 1;
+                // Tight budget strictly below the overlapping replacement peak (with margin for
+                // `Terms::new_in`'s `DateTime::now()` fractional-second string length) must
+                // refuse before rebuilding.
+                let tight_limit = closure_heap + expected_new_bytes - 32;
                 let tight_budget = Budget::new(Some(tight_limit));
                 let mut closure = make_tombstoned_closure(&tight_budget);
                 assert!(
@@ -7040,8 +7082,8 @@ mod default_geometry_changes_tests {
         assert!(
             mem_err
                 .context
-                .contains("reconciling the GeoSPARQL default geometries"),
-            "unexpected error context: {mem_err}"
+                .contains("reconciling the GeoSPARQL default geometries): object order"),
+            "expected refusal specifically during object-order indexing, got: {mem_err}"
         );
         // Confirm execution completed `rel_subj` order indexing and refused specifically
         // at the `rel_obj` order-index admission boundary (above `peak_delta - run_bytes`,
@@ -7483,26 +7525,91 @@ mod default_geometry_changes_tests {
             txn.insert([f_in, has, g_in, included]).unwrap();
             txn.commit().unwrap();
 
+            // Measure baseline polls for the identical restored run WITHOUT excluded rows,
+            // then compare with the 3,500-excluded-row store to pin cancellation strictly
+            // inside the excluded-graph raw scan (`Base::for_each_metered`).
+            let baseline_polls = {
+                let s0 = Store::in_memory(StoreOptions::default());
+                let mut t0 = s0.write();
+                let (h0, _d0) = geo_preds(&mut t0);
+                let in0 = intern(&mut t0, "http://ex.org/cancel_in");
+                let fi0 = intern(&mut t0, "http://ex.org/incl_f");
+                let gi0 = intern(&mut t0, "http://ex.org/incl_g");
+                t0.insert([fi0, h0, gi0, in0]).unwrap();
+                t0.commit().unwrap();
+                let snap0 = s0.snapshot();
+                let b0 = Budget::new(Some(4 << 20));
+                let terms0 = Terms::new_in(snap0.clone(), &b0).unwrap();
+                let base0 = facts::Base::new(snap0, &[in0]).unwrap();
+                let graph0 = graph::Graph::with_base_in(Arc::new(base0), &b0).unwrap();
+                let mut c0 = incremental::Closure::new(graph0, terms0).unwrap();
+                c0.defaults = None;
+                c0.put_lookups(lookups::Lookups::new(&b0, 0));
+                c0.settle().unwrap();
+                let base0_arc = c0.graph.base_arc().unwrap();
+                let mut ch0 = maintain::Changes {
+                    base_added: vec![[fi0.0, h0.0, gi0.0]],
+                    ..Default::default()
+                };
+                let mut n = 0usize;
+                let (_t, th) =
+                    default_geometry_changes_controlled(&base0_arc, &mut c0, &mut ch0, &b0, || {
+                        n += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                drop(th);
+                drop(base0_arc);
+                drop(c0);
+                n
+            };
+
             let snap = store.snapshot();
             let budget = Budget::new(Some(4 << 20));
             let terms = Terms::new_in(snap.clone(), &budget).unwrap();
             let base = facts::Base::new(snap.clone(), &[included]).unwrap();
 
-            // Confirm metered scanning over the excluded graph triggers multiple polls (> 3
-            // for 3,500 rows with METER_BATCH = 1,024) even though only 1 row is visible.
-            let mut metered_polls = 0usize;
-            let (_got, gh) = default_geometries_controlled(&base, &terms, &budget, || {
-                metered_polls += 1;
-                Ok(())
-            })
-            .unwrap();
-            drop(gh);
+            // Count full polls with 3,500 excluded rows in the restored scan; the extra
+            // polls (>= EXCLUDED_ROWS / 1,024 == 3) come exclusively from raw-row metering.
+            let mut full_excluded_polls = 0usize;
+            {
+                let terms_p = Terms::new_in(snap.clone(), &budget).unwrap();
+                let base_p = facts::Base::new(snap.clone(), &[included]).unwrap();
+                let graph_p = graph::Graph::with_base_in(Arc::new(base_p), &budget).unwrap();
+                let mut c_p = incremental::Closure::new(graph_p, terms_p).unwrap();
+                c_p.defaults = None;
+                c_p.put_lookups(lookups::Lookups::new(&budget, 0));
+                c_p.settle().unwrap();
+                let base_p_arc = c_p.graph.base_arc().unwrap();
+                let mut ch_p = maintain::Changes {
+                    base_added: vec![[f_in.0, has.0, g_in.0]],
+                    ..Default::default()
+                };
+                let (_t, th) = default_geometry_changes_controlled(
+                    &base_p_arc,
+                    &mut c_p,
+                    &mut ch_p,
+                    &budget,
+                    || {
+                        full_excluded_polls += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                drop(th);
+                drop(base_p_arc);
+                drop(c_p);
+            }
+            let extra_raw_scan_polls = full_excluded_polls.saturating_sub(baseline_polls);
             assert!(
-                metered_polls >= 6,
-                "expected raw-row metered polls across excluded graph, got {metered_polls}"
+                extra_raw_scan_polls >= 3,
+                "expected >= 3 extra metered polls across 3,500 excluded rows (baseline={baseline_polls}, full={full_excluded_polls})"
             );
 
-            // Cancel mid-way through the filtered-out scan in restored `default_geometry_changes_controlled`.
+            // Cancel strictly inside the excluded-graph raw scan: after at least one
+            // excluded-row metered batch and before the scan completes.
+            let cancel_at = full_excluded_polls - extra_raw_scan_polls + 1;
+            assert!(cancel_at < full_excluded_polls);
             let graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
             let mut closure = incremental::Closure::new(graph, terms).unwrap();
             closure.defaults = None;
@@ -7523,9 +7630,7 @@ mod default_geometry_changes_tests {
                 &budget,
                 || {
                     polls += 1;
-                    // Entry + geo_ids + feature probes + first few metered raw-row ticks
-                    // inside the restored `default_geometries_controlled` scan.
-                    if polls >= 9 {
+                    if polls >= cancel_at {
                         anyhow::bail!("reasoning cancelled");
                     }
                     Ok(())
@@ -7533,6 +7638,11 @@ mod default_geometry_changes_tests {
             )
             .expect_err("filtered-out scan must abort on cancellation");
             assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+            assert_eq!(polls, cancel_at);
+            assert!(
+                base_arc.scans() >= 1,
+                "cancellation must occur after entering the raw excluded-graph scan"
+            );
             assert!(closure.defaults.is_none());
             assert_eq!(ch.base_added, added_before);
             assert_eq!(budget.used(), used_before);
@@ -7591,6 +7701,32 @@ mod default_geometry_changes_tests {
                 ..Default::default()
             };
 
+            // Measure exact `prepare_batch` poll count on the same batch so we can pin
+            // cancellation strictly inside `prepare_batch` (after shard staging and inside
+            // order compaction / sorting).
+            let mut prepare_polls = 0usize;
+            {
+                let b_p = Budget::new(Some(8 << 20));
+                let c_p = make_large_closure(&b_p);
+                let mut to_add_sorted: Vec<[u64; 3]> =
+                    pairs.iter().map(|&(f, g)| [f, default.0, g]).collect();
+                to_add_sorted.sort_unstable_by_key(|t| t[0]);
+                let prepared = c_p
+                    .graph
+                    .prepare_batch(&to_add_sorted, None, None, "", &mut || {
+                        prepare_polls += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                drop(prepared);
+                drop(c_p);
+                assert_eq!(b_p.used(), 0);
+            }
+            assert!(
+                prepare_polls >= 12,
+                "expected multiple cancellation polls inside prepare_batch order merge/sort, got {prepare_polls}"
+            );
+
             let ref_budget = Budget::new(Some(8 << 20));
             let mut ref_closure = make_large_closure(&ref_budget);
             let ref_base = ref_closure.graph.base_arc().unwrap();
@@ -7613,8 +7749,11 @@ mod default_geometry_changes_tests {
             drop(ref_closure);
             assert_eq!(ref_budget.used(), 0);
 
-            // Cancel deep inside `prepare_batch` (last 10% of polls, inside order merge/sort).
-            let cancel_at = total_polls - (total_polls / 10).max(2);
+            // `prepare_batch` occupies `[prepare_start, total_polls - 1)` (the final poll
+            // at `total_polls` is the pre-publish check). Cancel midway inside `prepare_batch`.
+            let prepare_start = total_polls - prepare_polls - 1;
+            let cancel_at = prepare_start + prepare_polls / 2;
+            assert!(cancel_at > prepare_start && cancel_at < total_polls - 1);
             let budget = Budget::new(Some(8 << 20));
             let mut closure = make_large_closure(&budget);
             let base = closure.graph.base_arc().unwrap();
@@ -7637,6 +7776,11 @@ mod default_geometry_changes_tests {
                 .expect_err("cancellation inside large prepare_batch must abort");
             assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
             assert_eq!(polls, cancel_at);
+            assert!(
+                budget.peak() > used_before + BATCH * size_of::<[u64; 3]>(),
+                "cancellation must occur after staging into prepare_batch order indexing (peak={}, used_before={used_before})",
+                budget.peak()
+            );
             assert_eq!(closure.graph.len(), len_before);
             assert_eq!(closure.graph.heap_bytes(), heap_before);
             assert_eq!(closure.live().collect::<Vec<_>>(), live_before);

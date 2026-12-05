@@ -20,7 +20,7 @@
 //! allocation first, with the old one, and the merge charges its working buffers before
 //! it allocates them ([`crate::budget`]).
 
-use crate::budget::{Budget, BudgetFailure, Held, Meter, table_bytes, table_capacity, table_grown};
+use crate::budget::{Budget, BudgetFailure, Held, Meter, table_bytes, table_capacity};
 use crate::facts::{Base, Memo, Probe, ProbeFilter};
 use crate::tier::{PreparedTierBatch, ROW, Tier};
 use hashbrown::HashTable;
@@ -66,6 +66,49 @@ fn mix(x: u64) -> usize {
 #[inline]
 fn shard3(t: &Triple) -> usize {
     mix(t[0] ^ t[1].rotate_left(21) ^ t[2].rotate_left(42))
+}
+
+/// Physical nominal capacity of a `HashTable<u32>` derived from its live
+/// `allocation_size()` (independent of tombstones reducing `tbl.capacity()`).
+fn shard_phys_cap(tbl: &HashTable<u32>) -> usize {
+    let alloc = tbl.allocation_size();
+    if alloc == 0 {
+        return 0;
+    }
+    let group = sparkles_budget::sizes::table_control_group_width();
+    // For `u32` (size 4, align 4), `buckets >= 4` is a power of two so `4 * buckets`
+    // is always a multiple of `max(4, group)` on 32-bit, arm64/64-bit, and x86_64/SSE2.
+    let b = (alloc - group) / (size_of::<u32>() + 1);
+    debug_assert_eq!(
+        sparkles_budget::sizes::table_bytes_for_buckets_with_group(
+            b,
+            size_of::<u32>(),
+            std::mem::align_of::<u32>(),
+            group,
+        ),
+        alloc
+    );
+    if b < 8 { b - 1 } else { b / 8 * 7 }
+}
+
+/// Exact worst-case new allocation bytes for `tbl.reserve(add, ...)` when
+/// `tbl.len() + add > tbl.capacity()`, matching hashbrown 0.16's `reserve_rehash_inner`:
+/// - When `tbl.len() + add <= phys_cap / 2`, hashbrown rehashes in place (0 new bytes,
+///   existing allocation stays live).
+/// - Otherwise, hashbrown allocates a new table of capacity
+///   `table_capacity((tbl.len() + add).max(phys_cap + 1))` while the old allocation is live.
+fn shard_reserve_charge(tbl: &HashTable<u32>, add: usize) -> usize {
+    let want = tbl.len().saturating_add(add);
+    if want <= tbl.capacity() {
+        return 0;
+    }
+    let phys_cap = shard_phys_cap(tbl);
+    if phys_cap > 0 && want <= phys_cap / 2 {
+        0
+    } else {
+        let target_cap = table_capacity(want.max(phys_cap.saturating_add(1)));
+        sparkles_budget::sizes::table_bytes_for::<u32>(target_cap)
+    }
 }
 
 fn shards<T: Default>() -> Vec<T> {
@@ -492,13 +535,21 @@ impl Graph {
             if t.capacity() - t.len() >= min {
                 continue;
             }
-            let (old_cap, old_bytes, len) = (t.capacity(), t.allocation_size(), t.len());
-            let to = table_grown(old_cap, len, want.max(min));
-            self.held
-                .try_grow(sparkles_budget::sizes::table_bytes_for::<u32>(to))?;
+            let old_bytes = t.allocation_size();
+            let add = want.max(min);
+            let charge = shard_reserve_charge(t, add);
+            if charge > 0 {
+                self.held.try_grow(charge)?;
+            }
             let tier = &self.tier;
-            self.index[s].reserve(to - len, |&r| hash3(&tier.triple(r)));
-            self.held.shrink(old_bytes);
+            self.index[s].reserve(add, |&r| hash3(&tier.triple(r)));
+            let new_bytes = self.index[s].allocation_size();
+            let held_after = old_bytes + charge;
+            debug_assert!(
+                held_after >= new_bytes,
+                "shard reserve under-admitted: old={old_bytes} charge={charge} new={new_bytes}"
+            );
+            self.held.shrink(held_after - new_bytes);
         }
         self.try_settle()
     }
@@ -938,14 +989,19 @@ impl Graph {
                         m.sub(old * ROW);
                     }
                     if tbl.len() == tbl.capacity() {
-                        let old = tbl.allocation_size();
-                        m.add(sparkles_budget::sizes::table_bytes_for::<u32>(table_grown(
-                            tbl.capacity(),
-                            tbl.len(),
-                            1,
-                        )))?;
+                        let old_bytes = tbl.allocation_size();
+                        let charge = shard_reserve_charge(tbl, 1);
+                        if charge > 0 {
+                            m.add(charge)?;
+                        }
                         tbl.reserve(1, |&r| hash3(&tier.triple(r)));
-                        m.sub(old);
+                        let new_bytes = tbl.allocation_size();
+                        let expected = old_bytes + charge;
+                        debug_assert!(
+                            expected >= new_bytes,
+                            "add_rows shard under-admitted: old={old_bytes} charge={charge} new={new_bytes}"
+                        );
+                        m.sub(expected - new_bytes);
                     }
                     let id = tier.len();
                     tier.push(t);
@@ -1297,13 +1353,7 @@ impl Graph {
             grow += next * ROW;
         }
         for (tbl, ks) in self.index.iter().zip(&kept) {
-            if tbl.len() + ks.len() > tbl.capacity() {
-                grow += sparkles_budget::sizes::table_bytes_for::<u32>(table_grown(
-                    tbl.capacity(),
-                    tbl.len(),
-                    ks.len(),
-                ));
-            }
+            grow += shard_reserve_charge(tbl, ks.len());
         }
         work.try_grow(grow)?;
         if next > cap {

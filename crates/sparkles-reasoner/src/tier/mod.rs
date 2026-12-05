@@ -1005,7 +1005,16 @@ impl Tier {
             None => (0, 0),
             Some(r) => {
                 let len = if ids_retain_alive {
-                    r.ids.iter().filter(|&&id| keep(id)).count()
+                    let mut alive = 0usize;
+                    for (i, &id) in r.ids.iter().enumerate() {
+                        if i & 0x3FF == 0 {
+                            check()?;
+                        }
+                        if keep(id) {
+                            alive += 1;
+                        }
+                    }
+                    alive
                 } else {
                     r.ids.len()
                 };
@@ -1044,6 +1053,7 @@ impl Tier {
             commit_held,
             scratch_held,
             ctx,
+            "subject order",
             check,
         )?);
         let rel_obj = Some(prepare_order_update(
@@ -1057,6 +1067,7 @@ impl Tier {
             commit_held,
             scratch_held,
             ctx,
+            "object order",
             check,
         )?);
         let by_s = match &self.by_s {
@@ -1073,6 +1084,7 @@ impl Tier {
                     commit_held,
                     scratch_held,
                     ctx,
+                    "whole-tier subject order",
                     check,
                 )?)
             }
@@ -1092,6 +1104,7 @@ impl Tier {
                     commit_held,
                     scratch_held,
                     ctx,
+                    "whole-tier object order",
                     check,
                 )?)
             }
@@ -1210,8 +1223,10 @@ fn prepare_order_update(
     commit_held: &mut Held,
     scratch_held: &mut Held,
     ctx: &str,
+    order_label: &str,
     check: &mut dyn FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<PreparedOrderUpdate> {
+    let stage_ctx = || format!("{ctx}: {order_label}");
     check()?;
     let compact = if let Some(order) = existing
         && floor > 0
@@ -1222,11 +1237,11 @@ fn prepare_order_update(
         let scratch = compact::merge_bytes(total);
         scratch_held
             .try_grow(scratch)
-            .map_err(|e| e.with_context(ctx.into()))?;
+            .map_err(|e| e.with_context(stage_ctx()))?;
         let run_max_bytes = Run::bytes_for(total);
         commit_held
             .try_grow(run_max_bytes)
-            .map_err(|e| e.with_context(ctx.into()))?;
+            .map_err(|e| e.with_context(stage_ctx()))?;
         let run = compact::merged_controlled(runs, existing_key, keep, check)?;
         let run_actual_bytes = run.heap_bytes();
         if run_max_bytes > run_actual_bytes {
@@ -1237,7 +1252,7 @@ fn prepare_order_update(
             let gone_bytes = dropped * size_of::<u64>();
             scratch_held
                 .try_grow(gone_bytes)
-                .map_err(|e| e.with_context(ctx.into()))?;
+                .map_err(|e| e.with_context(stage_ctx()))?;
             let gone = compact::dropped_keys_controlled(runs, existing_key, keep, dropped, check)?;
             let still_held = |k: u64| {
                 run.holds(k, existing_key)
@@ -1261,28 +1276,49 @@ fn prepare_order_update(
                 let cap_len = order.ghosts().len() + fresh_ghosts;
                 commit_held
                     .try_grow(cap_len * size_of::<u64>())
-                    .map_err(|e| e.with_context(ctx.into()))?;
+                    .map_err(|e| e.with_context(stage_ctx()))?;
                 let mut all_ghosts = Vec::with_capacity(cap_len);
-                let mut new_iter = gone.iter().copied().filter(|&k| !still_held(k)).peekable();
-                let mut old_iter = order.ghosts().iter().copied().peekable();
+                let old_ghosts = order.ghosts();
+                let mut oi = 0usize;
+                let mut ni = 0usize;
                 let mut merge_ticks = 0usize;
                 loop {
                     if merge_ticks & 0x3FF == 0 {
                         check()?;
                     }
                     merge_ticks += 1;
-                    let k = match (old_iter.peek(), new_iter.peek()) {
-                        (Some(&a), Some(&b)) if a < b => old_iter.next(),
-                        (Some(&a), Some(&b)) if b < a => new_iter.next(),
-                        (Some(_), Some(_)) => {
-                            new_iter.next();
-                            old_iter.next()
+                    let mut skipped = 0usize;
+                    while ni < gone.len() && still_held(gone[ni]) {
+                        if skipped & 0x3FF == 0 {
+                            check()?;
                         }
-                        (Some(_), None) => old_iter.next(),
-                        (None, Some(_)) => new_iter.next(),
+                        skipped += 1;
+                        ni += 1;
+                    }
+                    match (old_ghosts.get(oi).copied(), gone.get(ni).copied()) {
+                        (Some(a), Some(b)) if a < b => {
+                            all_ghosts.push(a);
+                            oi += 1;
+                        }
+                        (Some(a), Some(b)) if b < a => {
+                            all_ghosts.push(b);
+                            ni += 1;
+                        }
+                        (Some(a), Some(_)) => {
+                            all_ghosts.push(a);
+                            oi += 1;
+                            ni += 1;
+                        }
+                        (Some(a), None) => {
+                            all_ghosts.push(a);
+                            oi += 1;
+                        }
+                        (None, Some(b)) => {
+                            all_ghosts.push(b);
+                            ni += 1;
+                        }
                         (None, None) => break,
-                    };
-                    all_ghosts.extend(k);
+                    }
                 }
                 Some(all_ghosts)
             } else {
@@ -1310,10 +1346,10 @@ fn prepare_order_update(
     let sort_scratch = compact::sort_bytes(n);
     scratch_held
         .try_grow(sort_scratch)
-        .map_err(|e| e.with_context(ctx.into()))?;
+        .map_err(|e| e.with_context(stage_ctx()))?;
     commit_held
         .try_grow(Run::bytes_for(n))
-        .map_err(|e| e.with_context(ctx.into()))?;
+        .map_err(|e| e.with_context(stage_ctx()))?;
     let (run, fresh) = match (existing, &compact) {
         (None, _) => compact::sorted_controlled(new_ids, new_key, true, &|_| true, check)?,
         (Some(order), None) => compact::sorted_controlled(
@@ -1359,7 +1395,7 @@ fn prepare_order_update(
         let next = (cap * 2).max(len_after_compact + 1).max(4);
         commit_held
             .try_grow(next * size_of::<Run>())
-            .map_err(|e| e.with_context(ctx.into()))?;
+            .map_err(|e| e.with_context(stage_ctx()))?;
         next
     } else {
         0
