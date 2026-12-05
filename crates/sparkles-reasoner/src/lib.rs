@@ -702,6 +702,20 @@ fn room_for_key(
 /// `geo:hasGeometry` (`G`) and no `geo:hasDefaultGeometry` (Jena's
 /// `applyDefaultGeometry`), sorted, with their charge to `budget`. Two scans of the
 /// input graphs, one per property.
+fn check_run_controls(opts: &ReasonOptions) -> anyhow::Result<()> {
+    if let Some(context) = &opts.analysis {
+        context.check()?;
+    }
+    if opts
+        .cancel
+        .as_ref()
+        .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+    {
+        anyhow::bail!("reasoning cancelled");
+    }
+    Ok(())
+}
+
 fn default_geometries_for_run(
     base: &facts::Base,
     terms: &Terms,
@@ -717,20 +731,37 @@ fn default_geometries_for_run(
             reported = true;
             progress(opts, 0.0, "finding default geometries");
         }
-        if let Some(context) = &opts.analysis {
-            context.check()?;
-        }
-        if opts
-            .cancel
-            .as_ref()
-            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
-        {
-            anyhow::bail!("reasoning cancelled");
-        }
-        Ok(())
+        check_run_controls(opts)
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static GEO_SCAN_RAW_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct GeoScanProgressGuard;
+
+#[cfg(test)]
+impl Drop for GeoScanProgressGuard {
+    fn drop(&mut self) {
+        GEO_SCAN_RAW_ROWS.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+fn track_geo_scan_raw_rows() -> GeoScanProgressGuard {
+    GEO_SCAN_RAW_ROWS.with(|cell| cell.set(Some(0)));
+    GeoScanProgressGuard
+}
+
+#[cfg(test)]
+fn read_geo_scan_raw_rows() -> usize {
+    GEO_SCAN_RAW_ROWS.with(|cell| cell.get().unwrap_or(0))
+}
+
+#[cfg(test)]
 fn default_geometries(
     base: &facts::Base,
     terms: &Terms,
@@ -749,40 +780,43 @@ fn default_geometries_controlled(
     let (has, default) = geo_ids_controlled(terms, &mut check)?;
     let mut held = Held::new(budget);
     let mut refused = None;
-    let mut stopped = None;
     // feature → its only geometry (`None` once it has a second)
     let mut one: FxHashMap<u64, Option<u64>> = FxHashMap::default();
     let entry = size_of::<(u64, Option<u64>)>();
-    base.for_each(None, Some(has), None, |t| {
-        if let Err(e) = check() {
-            stopped = Some(e);
-            return false;
-        }
-        if !one.contains_key(&t[0])
-            && let Err(e) = room_for_key(&mut held, one.capacity(), one.len(), entry)
-        {
-            refused = Some(e);
-            return false;
-        }
-        one.entry(t[0])
-            .and_modify(|x| {
-                if *x != Some(t[2]) {
-                    *x = None;
+    base.for_each_metered(
+        None,
+        Some(has),
+        None,
+        &mut |rows| {
+            #[cfg(test)]
+            GEO_SCAN_RAW_ROWS.with(|cell| {
+                if let Some(seen) = cell.get() {
+                    cell.set(Some(seen + rows as usize));
                 }
-            })
-            .or_insert(Some(t[2]));
-        true
-    })?;
-    if let Some(e) = stopped.take() {
-        return Err(e);
-    }
-    let mut with_default: FxHashSet<u64> = FxHashSet::default();
-    if refused.is_none() {
-        base.for_each(None, Some(default), None, |t| {
-            if let Err(e) = check() {
-                stopped = Some(e);
+            });
+            let _ = rows;
+            check()
+        },
+        |t| {
+            if !one.contains_key(&t[0])
+                && let Err(e) = room_for_key(&mut held, one.capacity(), one.len(), entry)
+            {
+                refused = Some(e);
                 return false;
             }
+            one.entry(t[0])
+                .and_modify(|x| {
+                    if *x != Some(t[2]) {
+                        *x = None;
+                    }
+                })
+                .or_insert(Some(t[2]));
+            true
+        },
+    )?;
+    let mut with_default: FxHashSet<u64> = FxHashSet::default();
+    if refused.is_none() {
+        base.for_each_metered(None, Some(default), None, &mut |_| check(), |t| {
             if one.contains_key(&t[0])
                 && !with_default.contains(&t[0])
                 && let Err(e) = room_for_key(
@@ -800,9 +834,6 @@ fn default_geometries_controlled(
             }
             true
         })?;
-    }
-    if let Some(e) = stopped {
-        return Err(e);
     }
     if let Some(e) = refused {
         return Err(e
@@ -830,8 +861,376 @@ fn default_geometries_controlled(
     }
     drop(with_default);
     held.shrink(tables);
-    out.sort_unstable();
+    radix_sort_triples_by_subject(
+        &mut out,
+        &mut held,
+        " (finding the GeoSPARQL default geometries)",
+        check,
+    )?;
     Ok((out, held))
+}
+
+fn budget_overflow(budget: &Budget, context: &str) -> budget::BudgetFailure {
+    if budget.parent().is_some() {
+        budget::BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow)
+            .with_context(context.into())
+    } else {
+        budget::BudgetFailure::local(
+            budget.used().saturating_add(budget.available()),
+            context.into(),
+        )
+    }
+}
+
+fn push_admitted<T>(
+    vec: &mut Vec<T>,
+    item: T,
+    held: &mut Held,
+    context: &str,
+) -> Result<(), budget::BudgetFailure> {
+    if vec.len() == vec.capacity() {
+        let elem = size_of::<T>();
+        let old = vec.capacity();
+        let next = sparkles_budget::sizes::vec_grown(old, vec.len(), 1, elem);
+        let grow = next
+            .checked_mul(elem)
+            .ok_or_else(|| budget_overflow(held.budget(), context))?;
+        held.try_grow(grow)
+            .map_err(|e| e.with_context(context.into()))?;
+        vec.reserve_exact(next - vec.len());
+        held.shrink(old * elem);
+    }
+    vec.push(item);
+    Ok(())
+}
+
+/// Sort `values` ascending in `O(values.len())` time using bounded-pass 8-bit LSD radix
+/// sort (skipping uniform byte lanes), charging the single scratch buffer against `held`
+/// and polling `check` each pass.
+#[cfg(test)]
+#[derive(Clone, Copy, Default, Debug)]
+struct ReconcileCancelProgress {
+    radix_u64_copyback_rows: usize,
+    radix_triple_copyback_rows: usize,
+    flag_merge_skipped: usize,
+    withdrawal_scan_rows: usize,
+    in_withdrawal_scan: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECONCILE_CANCEL_PROGRESS: std::cell::Cell<Option<ReconcileCancelProgress>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[inline]
+fn bump_reconcile_cancel(f: impl FnOnce(&mut ReconcileCancelProgress)) {
+    RECONCILE_CANCEL_PROGRESS.with(|cell| {
+        if let Some(mut progress) = cell.get() {
+            f(&mut progress);
+            cell.set(Some(progress));
+        }
+    });
+}
+
+#[cfg(test)]
+struct ReconcileCancelProgressGuard;
+
+#[cfg(test)]
+impl Drop for ReconcileCancelProgressGuard {
+    fn drop(&mut self) {
+        RECONCILE_CANCEL_PROGRESS.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+fn track_reconcile_cancel_progress() -> ReconcileCancelProgressGuard {
+    RECONCILE_CANCEL_PROGRESS.with(|cell| cell.set(Some(ReconcileCancelProgress::default())));
+    ReconcileCancelProgressGuard
+}
+
+#[cfg(test)]
+fn read_reconcile_cancel_progress() -> ReconcileCancelProgress {
+    RECONCILE_CANCEL_PROGRESS.with(|cell| cell.get().unwrap_or_default())
+}
+
+struct ShrinkGuard<'a> {
+    held: &'a mut Held,
+    bytes: usize,
+}
+
+impl Drop for ShrinkGuard<'_> {
+    fn drop(&mut self) {
+        self.held.shrink(self.bytes);
+    }
+}
+
+fn radix_sort_u64(
+    values: &mut Vec<u64>,
+    held: &mut Held,
+    context: &str,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    check()?;
+    let n = values.len();
+    if n <= 64 {
+        values.sort_unstable();
+        return Ok(());
+    }
+    let first = values[0];
+    let mut diff_mask = 0u64;
+    for (i, &v) in values[1..].iter().enumerate() {
+        if i > 0 && i & 0xFFF == 0 {
+            check()?;
+        }
+        diff_mask |= v ^ first;
+    }
+    if diff_mask == 0 {
+        return Ok(());
+    }
+    let tmp_bytes = n
+        .checked_mul(size_of::<u64>())
+        .ok_or_else(|| budget_overflow(held.budget(), context))?;
+    held.try_grow(tmp_bytes)
+        .map_err(|e| e.with_context(context.into()))?;
+    // Declared before `tmp` so `tmp` always drops before `held.shrink(tmp_bytes)` on
+    // both normal return and cancellation/error.
+    let _shrink = ShrinkGuard {
+        held,
+        bytes: tmp_bytes,
+    };
+    let mut tmp = vec![0u64; n];
+    let mut src_is_values = true;
+    for shift in (0..64).step_by(8) {
+        check()?;
+        if ((diff_mask >> shift) & 0xff) == 0 {
+            continue;
+        }
+        let mut counts = [0usize; 256];
+        let (src, dst) = if src_is_values {
+            (values.as_slice(), tmp.as_mut_slice())
+        } else {
+            (tmp.as_slice(), values.as_mut_slice())
+        };
+        for (i, &v) in src.iter().enumerate() {
+            if i > 0 && i & 0xFFF == 0 {
+                check()?;
+            }
+            counts[((v >> shift) & 0xff) as usize] += 1;
+        }
+        let mut sum = 0usize;
+        for c in &mut counts {
+            let count = *c;
+            *c = sum;
+            sum += count;
+        }
+        for (i, &v) in src.iter().enumerate() {
+            if i & 0xFFF == 0 {
+                check()?;
+            }
+            let b = ((v >> shift) & 0xff) as usize;
+            dst[counts[b]] = v;
+            counts[b] += 1;
+        }
+        src_is_values = !src_is_values;
+    }
+    if !src_is_values {
+        for (dst_chunk, src_chunk) in values.chunks_mut(4096).zip(tmp.chunks(4096)) {
+            check()?;
+            dst_chunk.copy_from_slice(src_chunk);
+            #[cfg(test)]
+            bump_reconcile_cancel(|p| p.radix_u64_copyback_rows += dst_chunk.len());
+        }
+    }
+    Ok(())
+}
+
+/// Sort `triples` ascending by `t[0]` in `O(triples.len())` time using bounded-pass 8-bit
+/// LSD radix sort (skipping uniform byte lanes), charging the single scratch buffer against
+/// `held` and polling `check` throughout each pass. When all `t[0]` values are distinct,
+/// this matches lexicographical `[u64; 3]` order.
+fn radix_sort_triples_by_subject(
+    triples: &mut Vec<[u64; 3]>,
+    held: &mut Held,
+    context: &str,
+    mut check: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    check()?;
+    let n = triples.len();
+    if n <= 64 {
+        triples.sort_unstable();
+        return Ok(());
+    }
+    let first = triples[0][0];
+    let mut diff_mask = 0u64;
+    for (i, t) in triples[1..].iter().enumerate() {
+        if i > 0 && i & 0xFFF == 0 {
+            check()?;
+        }
+        diff_mask |= t[0] ^ first;
+    }
+    if diff_mask == 0 {
+        return Ok(());
+    }
+    let tmp_bytes = n
+        .checked_mul(size_of::<[u64; 3]>())
+        .ok_or_else(|| budget_overflow(held.budget(), context))?;
+    held.try_grow(tmp_bytes)
+        .map_err(|e| e.with_context(context.into()))?;
+    let _shrink = ShrinkGuard {
+        held,
+        bytes: tmp_bytes,
+    };
+    let mut tmp = vec![[0u64; 3]; n];
+    let mut src_is_triples = true;
+    for shift in (0..64).step_by(8) {
+        if ((diff_mask >> shift) & 0xff) == 0 {
+            continue;
+        }
+        check()?;
+        let mut counts = [0usize; 256];
+        let (src, dst) = if src_is_triples {
+            (triples.as_slice(), tmp.as_mut_slice())
+        } else {
+            (tmp.as_slice(), triples.as_mut_slice())
+        };
+        for (i, t) in src.iter().enumerate() {
+            if i > 0 && i & 0xFFF == 0 {
+                check()?;
+            }
+            counts[((t[0] >> shift) & 0xff) as usize] += 1;
+        }
+        let mut sum = 0usize;
+        for c in &mut counts {
+            let count = *c;
+            *c = sum;
+            sum += count;
+        }
+        for (i, &t) in src.iter().enumerate() {
+            if i & 0xFFF == 0 {
+                check()?;
+            }
+            let b = ((t[0] >> shift) & 0xff) as usize;
+            dst[counts[b]] = t;
+            counts[b] += 1;
+        }
+        src_is_triples = !src_is_triples;
+    }
+    if !src_is_triples {
+        for (dst_chunk, src_chunk) in triples.chunks_mut(4096).zip(tmp.chunks(4096)) {
+            check()?;
+            dst_chunk.copy_from_slice(src_chunk);
+            #[cfg(test)]
+            bump_reconcile_cancel(|p| p.radix_triple_copyback_rows += dst_chunk.len());
+        }
+    }
+    Ok(())
+}
+
+/// Exact triple-identity index over a change vector's `geo:hasDefaultGeometry` entries,
+/// matching linear `.position(...)` + `swap_remove` cancellation order in `O(1)` expected
+/// time per triple even when the input contains duplicate triples.
+///
+/// Each key in `gone` or `new` is distinct and queried at most once. Because `swap_remove(i)`
+/// only ever moves the tail element to a lower index `i < last_idx`, maintaining the earliest
+/// live index per uncancelled key (`*pos = (*pos).min(i)`) preserves exact first-occurrence
+/// parity for both unique and duplicate entries without storing full occurrence lists.
+struct CancelIndex {
+    pred: u64,
+    by_triple: FxHashMap<[u64; 3], usize>,
+    table_bytes: usize,
+}
+
+impl CancelIndex {
+    fn empty(pred: u64) -> Self {
+        Self {
+            pred,
+            by_triple: FxHashMap::default(),
+            table_bytes: 0,
+        }
+    }
+
+    fn build(
+        vec: &[[u64; 3]],
+        pred: u64,
+        held: &mut Held,
+        context: &str,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let mut count = 0usize;
+        for (i, t) in vec.iter().enumerate() {
+            if i & 0x3FF == 0 {
+                #[cfg(test)]
+                bump_reconcile_cancel(|p| {
+                    if p.in_withdrawal_scan {
+                        p.withdrawal_scan_rows = i;
+                    }
+                });
+                check()?;
+            }
+            if t[1] == pred {
+                count += 1;
+            }
+        }
+        #[cfg(test)]
+        bump_reconcile_cancel(|p| {
+            if p.in_withdrawal_scan {
+                p.withdrawal_scan_rows = vec.len();
+            }
+        });
+        if count == 0 {
+            return Ok(Self::empty(pred));
+        }
+        let cap = budget::table_capacity(count);
+        let table_bytes = budget::table_bytes(cap, size_of::<([u64; 3], usize)>());
+        held.try_grow(table_bytes)
+            .map_err(|e| e.with_context(context.into()))?;
+        let mut by_triple: FxHashMap<[u64; 3], usize> =
+            FxHashMap::with_capacity_and_hasher(count, Default::default());
+        for (i, &t) in vec.iter().enumerate() {
+            if i & 0x3FF == 0 {
+                check()?;
+            }
+            if t[1] == pred {
+                by_triple.entry(t).or_insert(i);
+            }
+        }
+        Ok(Self {
+            pred,
+            by_triple,
+            table_bytes,
+        })
+    }
+
+    fn contains(&self, triple: &[u64; 3]) -> bool {
+        self.by_triple.contains_key(triple)
+    }
+
+    /// Cancel the earliest occurrence of `triple` in `vec` via `swap_remove`, updating
+    /// the moved tail element's earliest tracked index if it remains uncancelled.
+    fn swap_remove(&mut self, vec: &mut Vec<[u64; 3]>, triple: &[u64; 3]) -> bool {
+        let Some(i) = self.by_triple.remove(triple) else {
+            return false;
+        };
+        let last_idx = vec.len() - 1;
+        vec.swap_remove(i);
+        if i != last_idx {
+            let moved = vec[i];
+            if moved[1] == self.pred
+                && let Some(pos) = self.by_triple.get_mut(&moved)
+            {
+                *pos = (*pos).min(i);
+            }
+        }
+        true
+    }
+
+    fn release(self, held: &mut Held) {
+        let total = self.table_bytes;
+        drop(self.by_triple);
+        held.shrink(total);
+    }
 }
 
 /// Bring the default geometries of `closure` up to date with the changes `ch` of the
@@ -848,125 +1247,729 @@ fn default_geometries_controlled(
 /// input graphs, except for the changed features, whose facts then are their facts now
 /// without the added ones and with the removed ones. Those are flagged explicit in the
 /// closure, as a run that knows them has them.
+///
+/// Complexity bounds (for `|A|` added and `|R|` removed input triples, `F` changed
+/// features, `D` total default geometries, and `W` missing cancelled withdrawals):
+/// - Delta processing: `O(|A| + |R| + F)` expected time for collecting and radix-sorting
+///   changed feature ids, building the restored delta indexes, reconciling `CancelIndex`
+///   cancellations, and updating `closure.defaults` (plus `O(D)` when a restored closure
+///   scans `default_geometries` and flags unchanged defaults). Warm-map rebuilds allocate
+///   growth headroom so repeated small delete+insert updates amortize to `O(1)` copies.
+/// - Store probes: `2F` bound base-tier probes for the changed features (plus two full
+///   property scans on a restored closure), each proportional to the feature's incident
+///   geometry facts.
+/// - Derived-tier batch indexing: missing cancelled withdrawals enter `closure.graph` in
+///   a single `try_add_batch` call, producing at most one new run per order instead of
+///   `W` single-triple runs.
 fn default_geometry_changes(
     base: &facts::Base,
     closure: &mut incremental::Closure,
     ch: &mut maintain::Changes,
     budget: &Arc<Budget>,
-) -> anyhow::Result<Vec<[u64; 3]>> {
-    let (has, default) = geo_ids(&closure.terms)?;
-    let geo = |t: &&[u64; 3]| t[1] == has || t[1] == default;
-    let mut changed: Vec<u64> = ch
-        .base_added
-        .iter()
-        .chain(&ch.base_removed)
-        .filter(geo)
-        .map(|t| t[0])
-        .collect();
-    changed.sort_unstable();
-    changed.dedup();
-    let added: FxHashSet<[u64; 3]> = ch.base_added.iter().filter(geo).copied().collect();
-    let removed: FxHashSet<[u64; 3]> = ch.base_removed.iter().filter(geo).copied().collect();
-    // the default geometry of a feature, given its facts of the two properties
-    let of = |f: u64, facts: &[[u64; 3]]| -> Option<[u64; 3]> {
-        if facts.iter().any(|t| t[1] == default) {
-            return None;
+    opts: &ReasonOptions,
+) -> anyhow::Result<(Vec<[u64; 3]>, Held)> {
+    default_geometry_changes_controlled(base, closure, ch, budget, || check_run_controls(opts))
+}
+
+fn default_geometry_changes_controlled(
+    base: &facts::Base,
+    closure: &mut incremental::Closure,
+    ch: &mut maintain::Changes,
+    budget: &Arc<Budget>,
+    mut check: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<(Vec<[u64; 3]>, Held)> {
+    const CTX: &str = " (reconciling the GeoSPARQL default geometries)";
+    check()?;
+    let (has, default) = geo_ids_controlled(&closure.terms, &mut check)?;
+    let geo = |t: &[u64; 3]| t[1] == has || t[1] == default;
+
+    let mut geo_added_count = 0usize;
+    for (i, t) in ch.base_added.iter().enumerate() {
+        if i & 0x3FF == 0 {
+            check()?;
         }
-        let mut g = facts.iter().filter(|t| t[1] == has).map(|t| t[2]);
-        let first = g.next()?;
-        g.all(|x| x == first).then_some([f, default, first])
-    };
-    let known = closure.defaults.take();
-    let unknown = known.is_none();
-    let mut defaults = match known {
-        Some(d) => d,
-        None => {
-            let (now, _held) = default_geometries(base, &closure.terms, budget)?;
-            incremental::Defaults {
-                pred: default,
-                of: now
-                    .iter()
-                    .filter(|t| changed.binary_search(&t[0]).is_err())
-                    .map(|t| (t[0], t[2]))
-                    .collect(),
+        if geo(t) {
+            geo_added_count += 1;
+        }
+    }
+    let mut geo_removed_count = 0usize;
+    for (i, t) in ch.base_removed.iter().enumerate() {
+        if i & 0x3FF == 0 {
+            check()?;
+        }
+        if geo(t) {
+            geo_removed_count += 1;
+        }
+    }
+    let changed_cap = geo_added_count
+        .checked_add(geo_removed_count)
+        .ok_or_else(|| budget_overflow(budget, CTX))?;
+
+    let mut scratch_held = Held::new(budget);
+    let changed_bytes = changed_cap
+        .checked_mul(size_of::<u64>())
+        .ok_or_else(|| budget_overflow(budget, CTX))?;
+    scratch_held
+        .try_grow(changed_bytes)
+        .map_err(|e| e.with_context(CTX.into()))?;
+    let mut changed: Vec<u64> = Vec::with_capacity(changed_cap);
+    for (i, t) in ch.base_added.iter().chain(&ch.base_removed).enumerate() {
+        if i & 0x3FF == 0 {
+            check()?;
+        }
+        if geo(t) {
+            changed.push(t[0]);
+        }
+    }
+    radix_sort_u64(&mut changed, &mut scratch_held, CTX, &mut check)?;
+    let mut write = 0usize;
+    for read in 0..changed.len() {
+        if read & 0x3FF == 0 {
+            check()?;
+        }
+        if write == 0 || changed[read] != changed[write - 1] {
+            changed[write] = changed[read];
+            write += 1;
+        }
+    }
+    changed.truncate(write);
+
+    // the default geometry of a feature, given its facts of the two properties
+    let of = |f: u64,
+              facts: &[[u64; 3]],
+              check: &mut dyn FnMut() -> anyhow::Result<()>|
+     -> anyhow::Result<Option<[u64; 3]>> {
+        let mut first: Option<u64> = None;
+        let mut multiple = false;
+        for (i, t) in facts.iter().enumerate() {
+            if i & 0x3FF == 0 {
+                check()?;
+            }
+            if t[1] == default {
+                return Ok(None);
+            }
+            if t[1] == has {
+                match first {
+                    None => first = Some(t[2]),
+                    Some(g) if g != t[2] => multiple = true,
+                    Some(_) => {}
+                }
             }
         }
+        Ok(if multiple {
+            None
+        } else {
+            first.map(|g| [f, default, g])
+        })
     };
-    let (mut gone, mut new) = (Vec::new(), Vec::new());
-    let mut then_of = Vec::new();
+
+    let unknown = closure.defaults.is_none();
+
+    // For a restored closure, index added geometry facts in an O(1) hash set and removed
+    // geometry facts by subject in a flat intrusive index so each changed feature only
+    // inspects its own deltas without sorting or binary searching.
+    let mut added_set: FxHashSet<[u64; 3]> = FxHashSet::default();
+    let mut added_set_bytes = 0usize;
+    let mut removed_head: FxHashMap<u64, usize> = FxHashMap::default();
+    let mut removed_triples: Vec<[u64; 3]> = Vec::new();
+    let mut removed_next: Vec<usize> = Vec::new();
+    let mut removed_index_bytes = 0usize;
+    if unknown && !changed.is_empty() {
+        if geo_added_count > 0 {
+            let cap = budget::table_capacity(geo_added_count);
+            added_set_bytes = budget::table_bytes(cap, size_of::<[u64; 3]>());
+            scratch_held
+                .try_grow(added_set_bytes)
+                .map_err(|e| e.with_context(CTX.into()))?;
+            added_set = FxHashSet::with_capacity_and_hasher(geo_added_count, Default::default());
+            for (i, &t) in ch.base_added.iter().enumerate() {
+                if i & 0x3FF == 0 {
+                    check()?;
+                }
+                if geo(&t) {
+                    added_set.insert(t);
+                }
+            }
+        }
+        if geo_removed_count > 0 {
+            let head_entries = geo_removed_count.min(changed.len());
+            let head_cap = budget::table_capacity(head_entries);
+            let head_bytes = budget::table_bytes(head_cap, size_of::<(u64, usize)>());
+            let triples_bytes = geo_removed_count
+                .checked_mul(size_of::<[u64; 3]>())
+                .ok_or_else(|| budget_overflow(budget, CTX))?;
+            let next_bytes = geo_removed_count
+                .checked_mul(size_of::<usize>())
+                .ok_or_else(|| budget_overflow(budget, CTX))?;
+            removed_index_bytes = head_bytes
+                .checked_add(triples_bytes)
+                .and_then(|n| n.checked_add(next_bytes))
+                .ok_or_else(|| budget_overflow(budget, CTX))?;
+            scratch_held
+                .try_grow(removed_index_bytes)
+                .map_err(|e| e.with_context(CTX.into()))?;
+            removed_head = FxHashMap::with_capacity_and_hasher(head_entries, Default::default());
+            removed_triples.reserve_exact(geo_removed_count);
+            removed_next.reserve_exact(geo_removed_count);
+            for (i, &t) in ch.base_removed.iter().enumerate() {
+                if i & 0x3FF == 0 {
+                    check()?;
+                }
+                if geo(&t) {
+                    let idx = removed_triples.len();
+                    removed_triples.push(t);
+                    let prev = removed_head.insert(t[0], idx).unwrap_or(usize::MAX);
+                    removed_next.push(prev);
+                }
+            }
+        }
+    }
+
+    let mut gone: Vec<[u64; 3]> = Vec::new();
+    let mut new: Vec<[u64; 3]> = Vec::new();
+    let mut then_of: Vec<[u64; 3]> = Vec::new();
+    let mut facts: Vec<[u64; 3]> = Vec::new();
     for &f in &changed {
-        let mut facts: Vec<[u64; 3]> = Vec::new();
+        check()?;
+        facts.clear();
+        let mut refused = None;
         for p in [has, default] {
-            base.for_each(Some(f), Some(p), None, |t| {
-                facts.push(t);
+            if refused.is_some() {
+                break;
+            }
+            base.for_each_metered(Some(f), Some(p), None, &mut |_| check(), |t| {
+                if let Err(e) = push_admitted(&mut facts, t, &mut scratch_held, CTX) {
+                    refused = Some(e);
+                    return false;
+                }
                 true
             })?;
         }
-        let after = of(f, &facts);
+        if let Some(e) = refused {
+            return Err(e.into());
+        }
+        let after = of(f, &facts, &mut check)?;
         let then = if unknown {
-            facts.retain(|t| !added.contains(t));
-            facts.extend(removed.iter().filter(|t| t[0] == f));
-            of(f, &facts)
+            if !added_set.is_empty() {
+                let mut write = 0usize;
+                for read in 0..facts.len() {
+                    if read & 0x3FF == 0 {
+                        check()?;
+                    }
+                    let t = facts[read];
+                    if !added_set.contains(&t) {
+                        facts[write] = t;
+                        write += 1;
+                    }
+                }
+                facts.truncate(write);
+            }
+            let mut cur = removed_head.get(&f).copied().unwrap_or(usize::MAX);
+            let mut replay_ticks = 0usize;
+            while cur != usize::MAX {
+                if replay_ticks & 0x3FF == 0 {
+                    check()?;
+                }
+                replay_ticks += 1;
+                push_admitted(&mut facts, removed_triples[cur], &mut scratch_held, CTX)?;
+                cur = removed_next[cur];
+            }
+            of(f, &facts, &mut check)?
         } else {
-            defaults.of.get(&f).map(|g| [f, default, *g])
+            closure
+                .defaults
+                .as_ref()
+                .expect("checked unknown")
+                .of
+                .get(&f)
+                .map(|g| [f, default, *g])
         };
-        then_of.extend(then);
+        if unknown && let Some(t) = then {
+            push_admitted(&mut then_of, t, &mut scratch_held, CTX)?;
+        }
         if then != after {
-            gone.extend(then);
-            new.extend(after);
-        }
-    }
-    if unknown {
-        for (f, g) in then_of.iter().map(|t| (t[0], t[2])) {
-            defaults.of.insert(f, g);
-        }
-        for d in defaults.facts() {
-            if let Some(r) = closure.graph.position(&d) {
-                closure.set_flag(r, true);
+            if let Some(t) = then {
+                push_admitted(&mut gone, t, &mut scratch_held, CTX)?;
+            }
+            if let Some(t) = after {
+                push_admitted(&mut new, t, &mut scratch_held, CTX)?;
             }
         }
     }
-    for d in &gone {
-        defaults.of.remove(&d[0]);
+
+    let facts_bytes = facts.capacity() * size_of::<[u64; 3]>();
+    drop(facts);
+    drop(added_set);
+    drop(removed_head);
+    drop(removed_triples);
+    drop(removed_next);
+    scratch_held.shrink(facts_bytes + added_set_bytes + removed_index_bytes);
+
+    // Stage all `defaults` mutations and restored-closure flag updates without modifying
+    // `closure.defaults`, `closure.graph`, or `ch` so any budget refusal or cancellation
+    // leaves the closure and change vectors intact for retry.
+    enum StagedDefaults {
+        Replace(incremental::Defaults, Held),
+        InPlace {
+            removes: Vec<u64>,
+            updates: Vec<(u64, u64)>,
+            inserts: Vec<(u64, u64)>,
+        },
     }
-    for d in &new {
-        defaults.of.insert(d[0], d[2]);
+
+    let defaults_entry = size_of::<(u64, u64)>();
+    let mut restore_flag_rows: Vec<u32> = Vec::new();
+    let mut max_restore_flag_row: Option<u32> = None;
+    let staged_defaults = match closure.defaults.as_ref() {
+        None => {
+            let (now, now_held) =
+                default_geometries_controlled(base, &closure.terms, budget, &mut check)?;
+            // Record prior synthetic default rows in `closure.graph` to flag on commit:
+            // unchanged features from the sorted-stream merge of `now` and `changed`,
+            // plus `then_of`.
+            let mut ci = 0usize;
+            for (i, d) in now.iter().enumerate() {
+                if i & 0x3FF == 0 {
+                    check()?;
+                }
+                let mut skipped = 0usize;
+                while ci < changed.len() && changed[ci] < d[0] {
+                    if skipped > 0 && skipped & 0x3FF == 0 {
+                        check()?;
+                    }
+                    skipped += 1;
+                    ci += 1;
+                    #[cfg(test)]
+                    bump_reconcile_cancel(|p| p.flag_merge_skipped += 1);
+                }
+                if (ci == changed.len() || changed[ci] != d[0])
+                    && let Some(r) = closure.graph.position(d)
+                    && !closure.flagged(r)
+                {
+                    push_admitted(&mut restore_flag_rows, r, &mut scratch_held, CTX)?;
+                    max_restore_flag_row = Some(max_restore_flag_row.map_or(r, |m| m.max(r)));
+                }
+            }
+            for (i, d) in then_of.iter().enumerate() {
+                if i & 0x3FF == 0 {
+                    check()?;
+                }
+                if let Some(r) = closure.graph.position(d)
+                    && !closure.flagged(r)
+                {
+                    push_admitted(&mut restore_flag_rows, r, &mut scratch_held, CTX)?;
+                    max_restore_flag_row = Some(max_restore_flag_row.map_or(r, |m| m.max(r)));
+                }
+            }
+            let then_of_bytes = then_of.capacity() * size_of::<[u64; 3]>();
+            drop(then_of);
+            drop(changed);
+            scratch_held.shrink(then_of_bytes + changed_bytes);
+
+            let table_cap = budget::table_capacity(now.len());
+            let mut new_held = Held::new(budget);
+            new_held
+                .try_grow(budget::table_bytes(table_cap, defaults_entry))
+                .map_err(|e| e.with_context(CTX.into()))?;
+            let mut of_map = FxHashMap::with_capacity_and_hasher(now.len(), Default::default());
+            for (i, t) in now.iter().enumerate() {
+                if i & 0x3FF == 0 {
+                    check()?;
+                }
+                of_map.insert(t[0], t[2]);
+            }
+            drop(now);
+            drop(now_held);
+            let next_defaults = incremental::Defaults::new(default, of_map);
+            new_held
+                .try_set(next_defaults.heap_bytes())
+                .map_err(|e| e.with_context(CTX.into()))?;
+            StagedDefaults::Replace(next_defaults, new_held)
+        }
+        Some(cur_defaults) => {
+            drop(then_of);
+            drop(changed);
+            scratch_held.shrink(changed_bytes);
+
+            // Both `gone` and `new` ascend strictly by feature id. Plan overwrites,
+            // removals, and genuinely new inserts read-only so `closure.defaults` is
+            // untouched if rebuilding, cancellation, or later admissions fail.
+            let mut gi = 0usize;
+            let mut ni = 0usize;
+            let mut removes: Vec<u64> = Vec::new();
+            let mut updates: Vec<(u64, u64)> = Vec::new();
+            let mut inserts: Vec<(u64, u64)> = Vec::new();
+            let mut merge_ticks = 0usize;
+            while gi < gone.len() || ni < new.len() {
+                if merge_ticks & 0x3FF == 0 {
+                    check()?;
+                }
+                merge_ticks += 1;
+                match (gone.get(gi), new.get(ni)) {
+                    (Some(g), Some(n)) if g[0] == n[0] => {
+                        if cur_defaults.of.contains_key(&n[0]) {
+                            push_admitted(&mut updates, (n[0], n[2]), &mut scratch_held, CTX)?;
+                        } else {
+                            push_admitted(&mut inserts, (n[0], n[2]), &mut scratch_held, CTX)?;
+                        }
+                        gi += 1;
+                        ni += 1;
+                    }
+                    (Some(g), None) => {
+                        if cur_defaults.of.contains_key(&g[0]) {
+                            push_admitted(&mut removes, g[0], &mut scratch_held, CTX)?;
+                        }
+                        gi += 1;
+                    }
+                    (Some(g), Some(n)) if g[0] < n[0] => {
+                        if cur_defaults.of.contains_key(&g[0]) {
+                            push_admitted(&mut removes, g[0], &mut scratch_held, CTX)?;
+                        }
+                        gi += 1;
+                    }
+                    (_, Some(n)) => {
+                        if cur_defaults.of.contains_key(&n[0]) {
+                            push_admitted(&mut updates, (n[0], n[2]), &mut scratch_held, CTX)?;
+                        } else {
+                            push_admitted(&mut inserts, (n[0], n[2]), &mut scratch_held, CTX)?;
+                        }
+                        ni += 1;
+                    }
+                    (None, None) => break,
+                }
+            }
+            // In hashbrown, `capacity() - len()` is the exact `growth_left` remaining
+            // before any rehash or reallocation, and `remove` never decreases it.
+            let growth_left = cur_defaults
+                .of
+                .capacity()
+                .saturating_sub(cur_defaults.of.len());
+            if inserts.len() <= growth_left {
+                StagedDefaults::InPlace {
+                    removes,
+                    updates,
+                    inserts,
+                }
+            } else {
+                let final_len = cur_defaults
+                    .of
+                    .len()
+                    .saturating_sub(removes.len())
+                    .checked_add(inserts.len())
+                    .ok_or_else(|| budget_overflow(budget, CTX))?;
+                let target_items = final_len
+                    .checked_add((final_len / 2).max(8))
+                    .ok_or_else(|| budget_overflow(budget, CTX))?;
+                let new_cap = budget::table_capacity(target_items);
+                let new_bytes = budget::table_bytes(new_cap, defaults_entry);
+                let mut new_held = Held::new(budget);
+                new_held
+                    .try_grow(new_bytes)
+                    .map_err(|e| e.with_context(CTX.into()))?;
+                let mut remove_set: FxHashSet<u64> = FxHashSet::default();
+                let mut remove_set_bytes = 0usize;
+                if !removes.is_empty() {
+                    let rcap = budget::table_capacity(removes.len());
+                    remove_set_bytes = budget::table_bytes(rcap, size_of::<u64>());
+                    scratch_held
+                        .try_grow(remove_set_bytes)
+                        .map_err(|e| e.with_context(CTX.into()))?;
+                    remove_set =
+                        FxHashSet::with_capacity_and_hasher(removes.len(), Default::default());
+                    for (i, &f) in removes.iter().enumerate() {
+                        if i & 0x3FF == 0 {
+                            check()?;
+                        }
+                        remove_set.insert(f);
+                    }
+                }
+                let mut rebuilt =
+                    FxHashMap::with_capacity_and_hasher(target_items, Default::default());
+                if remove_set.is_empty() {
+                    for (i, (&f, &g)) in cur_defaults.of.iter().enumerate() {
+                        if i & 0x3FF == 0 {
+                            check()?;
+                        }
+                        rebuilt.insert(f, g);
+                    }
+                } else {
+                    for (i, (&f, &g)) in cur_defaults.of.iter().enumerate() {
+                        if i & 0x3FF == 0 {
+                            check()?;
+                        }
+                        if !remove_set.contains(&f) {
+                            rebuilt.insert(f, g);
+                        }
+                    }
+                }
+                drop(remove_set);
+                scratch_held.shrink(remove_set_bytes);
+                for (i, &(f, g)) in updates.iter().enumerate() {
+                    if i & 0x3FF == 0 {
+                        check()?;
+                    }
+                    rebuilt.insert(f, g);
+                }
+                for (i, &(f, g)) in inserts.iter().enumerate() {
+                    if i & 0x3FF == 0 {
+                        check()?;
+                    }
+                    rebuilt.insert(f, g);
+                }
+                let staged_vec_bytes = removes.capacity() * size_of::<u64>()
+                    + (updates.capacity() + inserts.capacity()) * size_of::<(u64, u64)>();
+                drop(removes);
+                drop(updates);
+                drop(inserts);
+                scratch_held.shrink(staged_vec_bytes);
+                #[cfg_attr(not(test), allow(unused_mut))]
+                let mut next_defaults = incremental::Defaults::new(default, rebuilt);
+                #[cfg(test)]
+                {
+                    next_defaults.rebuilds = cur_defaults.rebuilds + 1;
+                }
+                new_held
+                    .try_set(next_defaults.heap_bytes())
+                    .map_err(|e| e.with_context(CTX.into()))?;
+                StagedDefaults::Replace(next_defaults, new_held)
+            }
+        }
+    };
+
+    // Admit `touched`, cancellation indexes, change-vector growth, derived-tier batch
+    // indexing, and bitmap capacity BEFORE mutating `closure` or `ch`.
+    let mut out_held = Held::new(budget);
+    let touched_len = gone.len() + new.len();
+    let touched_bytes = touched_len
+        .checked_mul(size_of::<[u64; 3]>())
+        .ok_or_else(|| budget_overflow(budget, CTX))?;
+    out_held
+        .try_grow(touched_bytes)
+        .map_err(|e| e.with_context(CTX.into()))?;
+    let mut touched: Vec<[u64; 3]> = Vec::with_capacity(touched_len);
+    touched.extend_from_slice(&gone);
+    touched.extend_from_slice(&new);
+
+    let mut added_idx = if !gone.is_empty() {
+        CancelIndex::build(&ch.base_added, default, &mut scratch_held, CTX, &mut check)?
+    } else {
+        CancelIndex::empty(default)
+    };
+    let mut removed_idx = if !new.is_empty() {
+        #[cfg(test)]
+        struct WithdrawalScanGuard;
+        #[cfg(test)]
+        impl Drop for WithdrawalScanGuard {
+            fn drop(&mut self) {
+                bump_reconcile_cancel(|p| p.in_withdrawal_scan = false);
+            }
+        }
+        #[cfg(test)]
+        let _withdrawal_guard = {
+            bump_reconcile_cancel(|p| p.in_withdrawal_scan = true);
+            WithdrawalScanGuard
+        };
+        CancelIndex::build(
+            &ch.base_removed,
+            default,
+            &mut scratch_held,
+            CTX,
+            &mut check,
+        )?
+    } else {
+        CancelIndex::empty(default)
+    };
+
+    let mut gone_cancel_count = 0usize;
+    let mut max_kill: Option<u32> = None;
+    for (i, d) in gone.iter().enumerate() {
+        if i & 0x3FF == 0 {
+            check()?;
+        }
+        if added_idx.contains(d) {
+            gone_cancel_count += 1;
+            if let Some(r) = closure.graph.position(d) {
+                max_kill = Some(max_kill.map_or(r, |m| m.max(r)));
+            }
+        }
     }
-    closure.defaults = Some(defaults);
-    closure.settle()?;
+    let gone_push_count = gone.len() - gone_cancel_count;
+
+    let mut new_cancel_count = 0usize;
+    let mut max_flag_row: Option<u32> = max_restore_flag_row;
+    let mut to_add: Vec<[u64; 3]> = Vec::new();
+    for (i, d) in new.iter().enumerate() {
+        if i & 0x3FF == 0 {
+            check()?;
+        }
+        if removed_idx.contains(d) {
+            new_cancel_count += 1;
+            if let Some(r) = closure.graph.position(d) {
+                max_flag_row = Some(max_flag_row.map_or(r, |m| m.max(r)));
+            } else {
+                push_admitted(&mut to_add, *d, &mut scratch_held, CTX)?;
+            }
+        }
+    }
+    let new_push_count = new.len() - new_cancel_count;
+
+    // Pre-admit any capacity growth of `ch.base_removed` (for uncancelled `gone`) and
+    // `ch.base_added` (for uncancelled `new` after `gone_cancel_count` removals).
+    let triple_size = size_of::<[u64; 3]>();
+    let rem_old_cap = ch.base_removed.capacity();
+    let rem_needed = ch
+        .base_removed
+        .len()
+        .checked_add(gone_push_count)
+        .ok_or_else(|| budget_overflow(budget, CTX))?;
+    let rem_next_cap = if rem_needed > rem_old_cap {
+        sparkles_budget::sizes::vec_grown(
+            rem_old_cap,
+            ch.base_removed.len(),
+            gone_push_count,
+            triple_size,
+        )
+    } else {
+        rem_old_cap
+    };
+    let rem_grow_bytes = if rem_next_cap > rem_old_cap {
+        rem_next_cap
+            .checked_mul(triple_size)
+            .ok_or_else(|| budget_overflow(budget, CTX))?
+    } else {
+        0
+    };
+
+    let add_old_cap = ch.base_added.capacity();
+    let add_after_cancel = ch.base_added.len() - gone_cancel_count;
+    let add_needed = add_after_cancel
+        .checked_add(new_push_count)
+        .ok_or_else(|| budget_overflow(budget, CTX))?;
+    let add_next_cap = if add_needed > add_old_cap {
+        sparkles_budget::sizes::vec_grown(
+            add_old_cap,
+            add_after_cancel,
+            new_push_count,
+            triple_size,
+        )
+    } else {
+        add_old_cap
+    };
+    let add_grow_bytes = if add_next_cap > add_old_cap {
+        add_next_cap
+            .checked_mul(triple_size)
+            .ok_or_else(|| budget_overflow(budget, CTX))?
+    } else {
+        0
+    };
+    let ch_grow_bytes = rem_grow_bytes
+        .checked_add(add_grow_bytes)
+        .ok_or_else(|| budget_overflow(budget, CTX))?;
+    out_held
+        .try_grow(ch_grow_bytes)
+        .map_err(|e| e.with_context(CTX.into()))?;
+
+    // Settle existing closure charges and prepare all derived-tier batch insertions,
+    // order compactions/runs, shard replacements, and dead/flag bitmap capacities
+    // read-only before mutating `closure` or `ch`.
+    closure
+        .try_settle()
+        .map_err(|e| e.with_context(CTX.into()))?;
+    let prepared_graph =
+        closure
+            .graph
+            .prepare_batch(&to_add, max_kill, max_flag_row, CTX, &mut check)?;
+
+    // Final cancellation and budget check immediately before infallible publication.
     budget.check()?;
-    let touched: Vec<[u64; 3]> = gone.iter().chain(&new).copied().collect();
+    check()?;
+
+    // All fallible admissions and cancellation checks have succeeded. Publish graph rows,
+    // indexes, pre-admitted bitmap capacities, flags, kills, change-vector mutations, and
+    // defaults infallibly without releasing admitted credit back to a parent budget first.
+    closure.graph.commit_batch(&to_add, prepared_graph);
+
+    for r in &restore_flag_rows {
+        closure.graph.set_flag_admitted(*r, true);
+    }
+    let restore_flag_bytes = restore_flag_rows.capacity() * size_of::<u32>();
+    drop(restore_flag_rows);
+    scratch_held.shrink(restore_flag_bytes);
+
+    if rem_next_cap > rem_old_cap {
+        ch.base_removed
+            .reserve_exact(rem_next_cap - ch.base_removed.len());
+        out_held.shrink(rem_old_cap * triple_size);
+    }
+
     // a default geometry that is also stated, or no longer stated, does not change. It
     // only moves between the tiers: a stated one is in the base tier, and the derived
     // tier holds the others, flagged explicit
-    for d in gone {
-        match ch.base_added.iter().position(|t| *t == d) {
-            Some(i) => {
-                ch.base_added.swap_remove(i);
-                if let Some(r) = closure.graph.position(&d) {
-                    closure.set_flag(r, false);
-                    closure.graph.kill(&d)?;
-                }
+    for d in &gone {
+        if added_idx.swap_remove(&mut ch.base_added, d) {
+            if let Some(r) = closure.graph.position(d) {
+                closure.graph.kill_admitted(d);
+                closure.graph.set_flag_admitted(r, false);
             }
-            None => ch.base_removed.push(d),
+        } else {
+            ch.base_removed.push(*d);
         }
     }
-    for d in new {
-        match ch.base_removed.iter().position(|t| *t == d) {
-            Some(i) => {
-                ch.base_removed.swap_remove(i);
-                if closure.graph.position(&d).is_none() {
-                    closure.graph.try_add_batch([d])?;
-                }
-                if let Some(r) = closure.graph.position(&d) {
-                    closure.set_flag_with(r, true, true)?;
-                }
+    added_idx.release(&mut scratch_held);
+
+    if add_next_cap > add_old_cap {
+        ch.base_added
+            .reserve_exact(add_next_cap - ch.base_added.len());
+        out_held.shrink(add_old_cap * triple_size);
+    }
+
+    for d in &new {
+        if removed_idx.swap_remove(&mut ch.base_removed, d) {
+            if let Some(r) = closure.graph.position(d) {
+                closure.graph.set_flag_admitted(r, true);
             }
-            None => ch.base_added.push(d),
+        } else {
+            ch.base_added.push(*d);
         }
     }
-    closure.settle()?;
-    Ok(touched)
+    removed_idx.release(&mut scratch_held);
+    let to_add_bytes = to_add.capacity() * triple_size;
+    drop(to_add);
+    scratch_held.shrink(to_add_bytes);
+
+    match staged_defaults {
+        StagedDefaults::Replace(next_defaults, new_held) => {
+            closure.commit_defaults(next_defaults, new_held);
+        }
+        StagedDefaults::InPlace {
+            removes,
+            updates,
+            inserts,
+        } => {
+            let defaults = closure
+                .defaults
+                .as_mut()
+                .expect("warm closure keeps defaults");
+            for &(f, g) in &updates {
+                if let Some(slot) = defaults.of.get_mut(&f) {
+                    *slot = g;
+                }
+            }
+            for &f in &removes {
+                defaults.of.remove(&f);
+            }
+            for &(f, g) in &inserts {
+                defaults.of.insert(f, g);
+            }
+            defaults.observe_capacity();
+        }
+    }
+
+    drop(gone);
+    drop(new);
+    drop(scratch_held);
+
+    Ok((touched, out_held))
 }
 
 impl Derivation {
@@ -1102,10 +2105,7 @@ impl Derivation {
         let mut c = incremental::Closure::new(graph, terms)?;
         if let Some((d, _held)) = defaults {
             let (_, pred) = geo_ids(&c.terms)?;
-            let d = incremental::Defaults {
-                pred,
-                of: d.iter().map(|t| (t[0], t[2])).collect(),
-            };
+            let d = incremental::Defaults::new(pred, d.iter().map(|t| (t[0], t[2])).collect());
             for t in d.facts() {
                 if let Some(r) = c.graph.position(&t) {
                     c.set_flag_with(r, true, true)?;
@@ -2940,10 +3940,10 @@ fn update_closure(
     };
     // the default geometries count as explicit facts, so that the update keeps the facts
     // derived from them; those of the changed features change with the explicit ones
-    let touched = if extras.geo_default_geometry {
-        exec.install(|| default_geometry_changes(&base, &mut closure, &mut ch, &budget))?
+    let (touched, _touched_held) = if extras.geo_default_geometry {
+        exec.install(|| default_geometry_changes(&base, &mut closure, &mut ch, &budget, opts))?
     } else {
-        Vec::new()
+        (Vec::new(), Held::new(&budget))
     };
     let mut warnings = WorkingWarnings::new(&budget);
     let compiled = RunRules::new(&rules, &closure.terms, &mut warnings)?;
@@ -4062,6 +5062,3168 @@ mod geometry_analysis_control_tests {
             error.downcast_ref::<MemoryLimitExceeded>().is_some(),
             "{error:#}"
         );
+    }
+}
+
+#[cfg(test)]
+mod default_geometry_changes_tests {
+    use super::*;
+    use sparkles_core::store::StoreOptions;
+
+    fn nn(iri: &str) -> Term {
+        Term::NamedNode(NamedNode::new_unchecked(iri))
+    }
+
+    fn intern(txn: &mut sparkles_core::store::WriteTxn<'_>, iri: &str) -> Id {
+        txn.intern(&nn(iri)).unwrap()
+    }
+
+    fn geo_preds(txn: &mut sparkles_core::store::WriteTxn<'_>) -> (Id, Id) {
+        (
+            intern(txn, &format!("{GEO}hasGeometry")),
+            intern(txn, &format!("{GEO}hasDefaultGeometry")),
+        )
+    }
+
+    fn make_closure(
+        snap: Arc<Snapshot>,
+        budget: &Arc<Budget>,
+        derived_defaults: &[[u64; 3]],
+        warm: bool,
+        default_pred: u64,
+    ) -> incremental::Closure {
+        let terms = Terms::new_in(snap.clone(), budget).unwrap();
+        let base = facts::Base::new(snap, &[Id::DEFAULT_GRAPH]).unwrap();
+        let mut graph = graph::Graph::with_base_in(Arc::new(base), budget).unwrap();
+        if !derived_defaults.is_empty() {
+            graph
+                .try_add_batch(derived_defaults.iter().copied())
+                .unwrap();
+        }
+        let mut closure = incremental::Closure::new(graph, terms).unwrap();
+        if warm {
+            let mut of = FxHashMap::default();
+            for &t in derived_defaults {
+                let r = closure.graph.position(&t).expect("inserted default");
+                closure.set_flag_with(r, true, true).unwrap();
+                of.insert(t[0], t[2]);
+            }
+            closure.defaults = Some(incremental::Defaults::new(default_pred, of));
+        }
+        closure.settle().unwrap();
+        closure
+    }
+
+    /// Reference replay of the original linear `.position(...)` + `swap_remove` cancellation
+    /// algorithm over `base_added` and `base_removed`, for exact ordered parity assertions.
+    fn reference_reconcile_changes(
+        base_added: &[[u64; 3]],
+        base_removed: &[[u64; 3]],
+        gone: &[[u64; 3]],
+        new: &[[u64; 3]],
+    ) -> (Vec<[u64; 3]>, Vec<[u64; 3]>) {
+        let mut added = base_added.to_vec();
+        let mut removed = base_removed.to_vec();
+        for &d in gone {
+            match added.iter().position(|t| *t == d) {
+                Some(i) => {
+                    added.swap_remove(i);
+                }
+                None => removed.push(d),
+            }
+        }
+        for &d in new {
+            match removed.iter().position(|t| *t == d) {
+                Some(i) => {
+                    removed.swap_remove(i);
+                }
+                None => added.push(d),
+            }
+        }
+        (added, removed)
+    }
+
+    #[test]
+    fn default_geometry_changes_tier_transitions_warm_and_restored() {
+        for warm in [true, false] {
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let f_add_same = intern(&mut txn, "http://ex.org/f_add_same").0;
+            let f_withdraw_same = intern(&mut txn, "http://ex.org/f_withdraw_same").0;
+            let f_add_other = intern(&mut txn, "http://ex.org/f_add_other").0;
+            let f_withdraw_other = intern(&mut txn, "http://ex.org/f_withdraw_other").0;
+            let f_replace = intern(&mut txn, "http://ex.org/f_replace").0;
+            let f_ambiguous = intern(&mut txn, "http://ex.org/f_ambiguous").0;
+            let f_unique = intern(&mut txn, "http://ex.org/f_unique").0;
+            let f_unchanged = intern(&mut txn, "http://ex.org/f_unchanged").0;
+
+            let g1 = intern(&mut txn, "http://ex.org/g1").0;
+            let g2 = intern(&mut txn, "http://ex.org/g2").0;
+            let g3 = intern(&mut txn, "http://ex.org/g3").0;
+            let g3_alt = intern(&mut txn, "http://ex.org/g3_alt").0;
+            let g4_old = intern(&mut txn, "http://ex.org/g4_old").0;
+            let g4_new = intern(&mut txn, "http://ex.org/g4_new").0;
+            let g5_old = intern(&mut txn, "http://ex.org/g5_old").0;
+            let g5_new = intern(&mut txn, "http://ex.org/g5_new").0;
+            let g6a = intern(&mut txn, "http://ex.org/g6a").0;
+            let g6b = intern(&mut txn, "http://ex.org/g6b").0;
+            let g7a = intern(&mut txn, "http://ex.org/g7a").0;
+            let g7b = intern(&mut txn, "http://ex.org/g7b").0;
+            let g_keep = intern(&mut txn, "http://ex.org/g_keep").0;
+            let u_p = intern(&mut txn, "http://ex.org/other").0;
+            let u1 = [f_unchanged, u_p, g1];
+            let u2 = [f_unchanged, u_p, g2];
+            let u3 = [f_unchanged, u_p, g3];
+            let v1 = [f_unchanged, u_p, g4_old];
+            let v2 = [f_unchanged, u_p, g4_new];
+            let v3 = [f_unchanged, u_p, g5_old];
+
+            // State AFTER the update in the store:
+            for [s, p, o] in [
+                // f_add_same: now has explicit default g1 in addition to hasGeometry g1
+                [f_add_same, has.0, g1],
+                [f_add_same, default.0, g1],
+                // f_withdraw_same: explicit default g2 was deleted, only hasGeometry g2 remains
+                [f_withdraw_same, has.0, g2],
+                // f_add_other: explicit default g3_alt was added beside hasGeometry g3
+                [f_add_other, has.0, g3],
+                [f_add_other, default.0, g3_alt],
+                // f_withdraw_other: explicit default g4_old was deleted, hasGeometry g4_new remains
+                [f_withdraw_other, has.0, g4_new],
+                // f_replace: hasGeometry g5_old replaced by g5_new
+                [f_replace, has.0, g5_new],
+                // f_ambiguous: gained second geometry g6b
+                [f_ambiguous, has.0, g6a],
+                [f_ambiguous, has.0, g6b],
+                // f_unique: lost second geometry g7b, leaving only g7a
+                [f_unique, has.0, g7a],
+                // f_unchanged: still single geometry g_keep
+                [f_unchanged, has.0, g_keep],
+            ] {
+                txn.insert([Id(s), Id(p), Id(o), Id::DEFAULT_GRAPH])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+
+            let snap = store.snapshot();
+            let budget = Budget::unlimited();
+            // Synthetic defaults that existed BEFORE the update:
+            let prior_defaults = [
+                [f_add_same, default.0, g1],
+                [f_add_other, default.0, g3],
+                [f_replace, default.0, g5_old],
+                [f_ambiguous, default.0, g6a],
+                [f_unchanged, default.0, g_keep],
+            ];
+            let mut closure = make_closure(snap.clone(), &budget, &prior_defaults, warm, default.0);
+            let base = closure.graph.base_arc().unwrap();
+
+            let init_added = vec![
+                u1,
+                [f_add_same, default.0, g1],
+                u2,
+                [f_add_other, default.0, g3_alt],
+                [f_replace, has.0, g5_new],
+                [f_ambiguous, has.0, g6b],
+                u3,
+            ];
+            let init_removed = vec![
+                v1,
+                [f_withdraw_same, default.0, g2],
+                v2,
+                [f_withdraw_other, default.0, g4_old],
+                [f_replace, has.0, g5_old],
+                [f_unique, has.0, g7b],
+                v3,
+            ];
+            let mut ch = maintain::Changes {
+                base_added: init_added.clone(),
+                base_removed: init_removed.clone(),
+                ..Default::default()
+            };
+
+            let (touched, touched_held) = default_geometry_changes(
+                &base,
+                &mut closure,
+                &mut ch,
+                &budget,
+                &ReasonOptions::default(),
+            )
+            .unwrap();
+
+            // Exact ordered parity with reference replay of the old `.position` + `swap_remove` algorithm.
+            let mut ref_gone = vec![
+                [f_add_same, default.0, g1],
+                [f_add_other, default.0, g3],
+                [f_replace, default.0, g5_old],
+                [f_ambiguous, default.0, g6a],
+            ];
+            ref_gone.sort_unstable_by_key(|t| t[0]);
+            let mut ref_new = vec![
+                [f_withdraw_same, default.0, g2],
+                [f_withdraw_other, default.0, g4_new],
+                [f_replace, default.0, g5_new],
+                [f_unique, default.0, g7a],
+            ];
+            ref_new.sort_unstable_by_key(|t| t[0]);
+            let (ref_added, ref_removed) =
+                reference_reconcile_changes(&init_added, &init_removed, &ref_gone, &ref_new);
+            assert_eq!(
+                ch.base_added, ref_added,
+                "warm={warm}: exact base_added order"
+            );
+            assert_eq!(
+                ch.base_removed, ref_removed,
+                "warm={warm}: exact base_removed order"
+            );
+
+            // Tier transitions:
+            assert!(
+                closure
+                    .graph
+                    .position(&[f_add_same, default.0, g1])
+                    .is_none(),
+                "warm={warm}: explicit default added must be killed from derived tier"
+            );
+            let r_withdraw = closure
+                .graph
+                .position(&[f_withdraw_same, default.0, g2])
+                .expect("withdrawn explicit default must enter derived tier");
+            assert!(
+                closure.flagged(r_withdraw),
+                "warm={warm}: withdrawn explicit default must be flagged explicit"
+            );
+            let r_keep = closure
+                .graph
+                .position(&[f_unchanged, default.0, g_keep])
+                .expect("unchanged default stays in derived tier");
+            assert!(
+                closure.flagged(r_keep),
+                "warm={warm}: unchanged default must be flagged explicit"
+            );
+
+            // `defaults` matches exact post-update synthetic defaults.
+            let defaults = closure.defaults.as_ref().expect("defaults populated");
+            let mut got_defaults: Vec<_> = defaults.facts().collect();
+            got_defaults.sort_unstable();
+            let mut expected_defaults = vec![
+                [f_withdraw_same, default.0, g2],
+                [f_withdraw_other, default.0, g4_new],
+                [f_replace, default.0, g5_new],
+                [f_unique, default.0, g7a],
+                [f_unchanged, default.0, g_keep],
+            ];
+            expected_defaults.sort_unstable();
+            assert_eq!(got_defaults, expected_defaults, "warm={warm}");
+
+            // `touched` is exact `gone` followed by `new` in ascending feature order.
+            let mut expected_touched = ref_gone;
+            expected_touched.extend(ref_new);
+            assert_eq!(
+                touched, expected_touched,
+                "warm={warm}: exact touched order"
+            );
+
+            drop(touched_held);
+            drop(base);
+            drop(closure);
+            assert_eq!(budget.used(), 0, "warm={warm}: no leaked budget charge");
+        }
+    }
+
+    #[test]
+    fn default_geometry_changes_swap_remove_order_parity_with_duplicates_and_mixed_appends() {
+        for warm in [true, false] {
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let f1 = intern(&mut txn, "http://ex.org/sr_f1").0;
+            let f2 = intern(&mut txn, "http://ex.org/sr_f2").0;
+            let f3 = intern(&mut txn, "http://ex.org/sr_f3").0;
+            let f4 = intern(&mut txn, "http://ex.org/sr_f4").0;
+            let f5 = intern(&mut txn, "http://ex.org/sr_f5").0;
+            let g1 = intern(&mut txn, "http://ex.org/sr_g1").0;
+            let g2 = intern(&mut txn, "http://ex.org/sr_g2").0;
+            let g3 = intern(&mut txn, "http://ex.org/sr_g3").0;
+            let g4 = intern(&mut txn, "http://ex.org/sr_g4").0;
+            let g5a = intern(&mut txn, "http://ex.org/sr_g5a").0;
+            let g5b = intern(&mut txn, "http://ex.org/sr_g5b").0;
+            let p = intern(&mut txn, "http://ex.org/sr_p").0;
+            let u1 = [f1, p, g1];
+            let u2 = [f1, p, g2];
+            let u3 = [f2, p, g1];
+            let v1 = [f2, p, g2];
+            let v2 = [f3, p, g3];
+
+            // f1, f2: explicit defaults added (both cancel from base_added; f2 has duplicate copies
+            //         and one copy sits at the tail so swap_remove(f1) moves the tail copy of f2
+            //         into slot 0 before f2 cancels).
+            // f3, f4: explicit defaults withdrawn (cancel from base_removed; f3 has duplicates).
+            // f5: gained second geometry g5b so synthetic default g5a is appended to base_removed,
+            //     and subsequent withdrawal cancellation of f3/f4 moves that appended removal into
+            //     an earlier slot of base_removed!
+            for [s, pred, o] in [
+                [f1, has.0, g1],
+                [f1, default.0, g1],
+                [f2, has.0, g2],
+                [f2, default.0, g2],
+                [f3, has.0, g3],
+                [f4, has.0, g4],
+                [f5, has.0, g5a],
+                [f5, has.0, g5b],
+            ] {
+                txn.insert([Id(s), Id(pred), Id(o), Id::DEFAULT_GRAPH])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+
+            let snap = store.snapshot();
+            let budget = Budget::unlimited();
+            let d_f1 = [f1, default.0, g1];
+            let d_f2 = [f2, default.0, g2];
+            let d_f3 = [f3, default.0, g3];
+            let d_f4 = [f4, default.0, g4];
+            let d_f5 = [f5, default.0, g5a];
+            let mut closure =
+                make_closure(snap.clone(), &budget, &[d_f1, d_f2, d_f5], warm, default.0);
+            let base = closure.graph.base_arc().unwrap();
+
+            // Place d_f1 at index 0 and duplicate d_f2 at index 2 AND the tail (last index) so
+            // cancelling d_f1 moves the tail d_f2 into index 0 before d_f2 is cancelled.
+            let init_added = vec![d_f1, u1, d_f2, u2, [f5, has.0, g5b], u3, d_f2];
+            let init_removed = vec![v1, d_f3, v2, d_f3, d_f4];
+            let mut ch = maintain::Changes {
+                base_added: init_added.clone(),
+                base_removed: init_removed.clone(),
+                ..Default::default()
+            };
+
+            let (_touched, touched_held) = default_geometry_changes(
+                &base,
+                &mut closure,
+                &mut ch,
+                &budget,
+                &ReasonOptions::default(),
+            )
+            .unwrap();
+
+            let mut ref_gone = vec![d_f1, d_f2, d_f5];
+            ref_gone.sort_unstable_by_key(|t| t[0]);
+            let mut ref_new = vec![d_f3, d_f4];
+            ref_new.sort_unstable_by_key(|t| t[0]);
+            let (ref_added, ref_removed) =
+                reference_reconcile_changes(&init_added, &init_removed, &ref_gone, &ref_new);
+
+            assert_eq!(
+                ch.base_added, ref_added,
+                "warm={warm}: exact swap_remove parity on base_added with tail-moved duplicates"
+            );
+            assert_eq!(
+                ch.base_removed, ref_removed,
+                "warm={warm}: exact swap_remove parity on base_removed with appended synthetic removal"
+            );
+            // Specifically verify the appended synthetic removal `d_f5` was moved into slot 1 by
+            // `swap_remove` when `d_f3` cancelled, matching the original algorithm.
+            assert_eq!(ch.base_removed[1], d_f5, "warm={warm}");
+            assert!(closure.graph.position(&d_f1).is_none());
+            assert!(closure.graph.position(&d_f2).is_none());
+            assert!(closure.flagged(closure.graph.position(&d_f3).unwrap()));
+            assert!(closure.flagged(closure.graph.position(&d_f4).unwrap()));
+
+            drop(touched_held);
+            drop(base);
+            drop(closure);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn default_geometry_changes_bulk_withdrawals_batch_into_constant_runs() {
+        for warm in [true, false] {
+            for with_seed in [false, true] {
+                let mut observed_runs = Vec::new();
+                for n in [256usize, 1_024, 4_096] {
+                    let store = Store::in_memory(StoreOptions::default());
+                    let mut txn = store.write();
+                    let (has, default) = geo_preds(&mut txn);
+                    let mut seed_defaults = Vec::new();
+                    if with_seed {
+                        for s in 0..8 {
+                            let sf = intern(&mut txn, &format!("http://ex.org/seed_f/{s}")).0;
+                            let sg = intern(&mut txn, &format!("http://ex.org/seed_g/{s}")).0;
+                            txn.insert([Id(sf), has, Id(sg), Id::DEFAULT_GRAPH])
+                                .unwrap();
+                            seed_defaults.push([sf, default.0, sg]);
+                        }
+                    }
+                    let mut features = Vec::with_capacity(n);
+                    let mut geoms = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let f = intern(&mut txn, &format!("http://ex.org/bw_f/{i}")).0;
+                        let g = intern(&mut txn, &format!("http://ex.org/bw_g/{i}")).0;
+                        txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+                        features.push(f);
+                        geoms.push(g);
+                    }
+                    txn.commit().unwrap();
+
+                    let snap = store.snapshot();
+                    let budget = Budget::unlimited();
+                    let mut closure =
+                        make_closure(snap.clone(), &budget, &seed_defaults, warm, default.0);
+                    let runs_before = closure
+                        .graph
+                        .tier()
+                        .rel(default.0)
+                        .map_or(0, |r| r.subj.runs().len());
+                    let base = closure.graph.base_arc().unwrap();
+                    let mut ch = maintain::Changes {
+                        base_removed: (0..n).map(|i| [features[i], default.0, geoms[i]]).collect(),
+                        ..Default::default()
+                    };
+
+                    let (touched, touched_held) = default_geometry_changes(
+                        &base,
+                        &mut closure,
+                        &mut ch,
+                        &budget,
+                        &ReasonOptions::default(),
+                    )
+                    .unwrap();
+                    assert_eq!(touched.len(), n);
+                    assert!(ch.base_added.is_empty());
+                    assert!(ch.base_removed.is_empty());
+
+                    let rel = closure
+                        .graph
+                        .tier()
+                        .rel(default.0)
+                        .expect("default geometry relation present");
+                    let subj_runs = rel.subj.runs().len();
+                    let obj_runs = rel.obj.runs().len();
+                    assert!(
+                        subj_runs <= runs_before + 1 && obj_runs <= runs_before + 1,
+                        "warm={warm} with_seed={with_seed} n={n}: expected at most {} runs (single batched insert), got subj={subj_runs} obj={obj_runs}",
+                        runs_before + 1
+                    );
+                    observed_runs.push((subj_runs, obj_runs));
+
+                    for i in 0..n {
+                        let r = closure
+                            .graph
+                            .position(&[features[i], default.0, geoms[i]])
+                            .expect("withdrawn default added to derived tier");
+                        assert!(closure.flagged(r));
+                    }
+
+                    drop(touched_held);
+                    drop(base);
+                    drop(closure);
+                    assert_eq!(budget.used(), 0);
+                }
+                // Run count must stay constant (O(1)) across 256, 1024, and 4096 withdrawals.
+                assert_eq!(observed_runs[0], observed_runs[1]);
+                assert_eq!(observed_runs[1], observed_runs[2]);
+            }
+        }
+    }
+
+    #[test]
+    fn default_geometry_changes_scales_linearly_across_ten_thousand_features() {
+        const N: usize = 10_000;
+        for warm in [true, false] {
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let mut features = Vec::with_capacity(N);
+            let mut old_geoms = Vec::with_capacity(N);
+            let mut new_geoms = Vec::with_capacity(N);
+            for i in 0..N {
+                let f = intern(&mut txn, &format!("http://ex.org/f/{i}")).0;
+                let g_old = intern(&mut txn, &format!("http://ex.org/g_old/{i}")).0;
+                let g_new = intern(&mut txn, &format!("http://ex.org/g_new/{i}")).0;
+                txn.insert([Id(f), has, Id(g_new), Id::DEFAULT_GRAPH])
+                    .unwrap();
+                features.push(f);
+                old_geoms.push(g_old);
+                new_geoms.push(g_new);
+            }
+            txn.commit().unwrap();
+
+            let snap = store.snapshot();
+            let budget = Budget::unlimited();
+            let prior_defaults: Vec<[u64; 3]> = (0..N)
+                .map(|i| [features[i], default.0, old_geoms[i]])
+                .collect();
+            let mut closure = make_closure(snap.clone(), &budget, &prior_defaults, warm, default.0);
+            let base = closure.graph.base_arc().unwrap();
+
+            // Round 1: replace unique hasGeometry across all 10,000 features.
+            let mut ch = maintain::Changes {
+                base_added: (0..N).map(|i| [features[i], has.0, new_geoms[i]]).collect(),
+                base_removed: (0..N).map(|i| [features[i], has.0, old_geoms[i]]).collect(),
+                ..Default::default()
+            };
+            let (touched, touched_held) = default_geometry_changes(
+                &base,
+                &mut closure,
+                &mut ch,
+                &budget,
+                &ReasonOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(touched.len(), 2 * N, "warm={warm}");
+            assert_eq!(ch.base_added.len(), 2 * N, "warm={warm}");
+            assert_eq!(ch.base_removed.len(), 2 * N, "warm={warm}");
+            let defaults = closure.defaults.as_ref().unwrap();
+            assert_eq!(defaults.of.len(), N, "warm={warm}");
+            for i in 0..N {
+                assert_eq!(defaults.of.get(&features[i]), Some(&new_geoms[i]));
+            }
+            drop(touched_held);
+            drop(base);
+            drop(closure);
+            assert_eq!(budget.used(), 0);
+
+            // Round 2: cancel 5,000 explicit default additions and 5,000 explicit default withdrawals.
+            let half = N / 2;
+            let mut txn = store.write();
+            for i in 0..half {
+                txn.insert([
+                    Id(features[i]),
+                    default,
+                    Id(new_geoms[i]),
+                    Id::DEFAULT_GRAPH,
+                ])
+                .unwrap();
+            }
+            txn.commit().unwrap();
+            let snap2 = store.snapshot();
+            // Prior state: first half had synthetic default new_geoms[i], second half had explicit default new_geoms[i].
+            let prior_round2: Vec<[u64; 3]> = (0..half)
+                .map(|i| [features[i], default.0, new_geoms[i]])
+                .collect();
+            let mut closure2 = make_closure(snap2.clone(), &budget, &prior_round2, warm, default.0);
+            let base2 = closure2.graph.base_arc().unwrap();
+            let mut ch2 = maintain::Changes {
+                base_added: (0..half)
+                    .map(|i| [features[i], default.0, new_geoms[i]])
+                    .collect(),
+                base_removed: (half..N)
+                    .map(|i| [features[i], default.0, new_geoms[i]])
+                    .collect(),
+                ..Default::default()
+            };
+            let (touched2, touched_held2) = default_geometry_changes(
+                &base2,
+                &mut closure2,
+                &mut ch2,
+                &budget,
+                &ReasonOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(touched2.len(), N, "warm={warm}");
+            assert!(
+                ch2.base_added.is_empty(),
+                "warm={warm}: all 5,000 explicit additions cancel"
+            );
+            assert!(
+                ch2.base_removed.is_empty(),
+                "warm={warm}: all 5,000 explicit withdrawals cancel"
+            );
+            let defaults2 = closure2.defaults.as_ref().unwrap();
+            assert_eq!(defaults2.of.len(), half, "warm={warm}");
+            for i in 0..half {
+                assert!(
+                    closure2
+                        .graph
+                        .position(&[features[i], default.0, new_geoms[i]])
+                        .is_none()
+                );
+                assert!(!defaults2.of.contains_key(&features[i]));
+            }
+            for i in half..N {
+                let r = closure2
+                    .graph
+                    .position(&[features[i], default.0, new_geoms[i]])
+                    .expect("withdrawn default enters derived tier");
+                assert!(closure2.flagged(r));
+                assert_eq!(defaults2.of.get(&features[i]), Some(&new_geoms[i]));
+            }
+            drop(touched_held2);
+            drop(base2);
+            drop(closure2);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn materialize_incremental_geo_defaults_many_features_warm_and_restored() {
+        const N: usize = 3_000;
+        let profile = Profile::Rules(format!(
+            "[use: (?f <{GEO}hasDefaultGeometry> ?g) -> (?f <http://ex.org/resolved> ?g)]"
+        ));
+        let extras = Extras {
+            geo_default_geometry: true,
+            ..Default::default()
+        };
+
+        let inferred_triples = |store: &Store| -> Vec<Triple> {
+            let snap = store.snapshot();
+            let Some(g) = snap.lookup_iri(INFERRED_GRAPH) else {
+                return Vec::new();
+            };
+            let mut out: Vec<Triple> = snap
+                .scan_keys(Perm::Gspo, &[g.0])
+                .unwrap()
+                .into_iter()
+                .map(|k| {
+                    let q = snap.quad_to_terms(&Perm::Gspo.to_quad(&k)).unwrap();
+                    Triple::new(q.subject, q.predicate, q.object)
+                })
+                .collect();
+            out.sort_by_key(ToString::to_string);
+            out
+        };
+
+        let full_inferred_triples = |store: &Store| -> Vec<Triple> {
+            let (mut out, _) = infer_with_extras(
+                store.snapshot(),
+                &profile,
+                &extras,
+                &ReasonOptions::default(),
+            )
+            .unwrap();
+            out.sort_by_key(ToString::to_string);
+            out
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let persistent = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+        let mem = Store::in_memory(StoreOptions::default());
+
+        for (label, store, cache) in [
+            ("warm", mem, Some(Cache::new(1 << 20))),
+            ("restored", persistent, None),
+        ] {
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let mut features = Vec::with_capacity(N);
+            let mut old_geoms = Vec::with_capacity(N);
+            let mut new_geoms = Vec::with_capacity(N);
+            for i in 0..N {
+                let f = intern(&mut txn, &format!("http://ex.org/f/{i}"));
+                let g_old = intern(&mut txn, &format!("http://ex.org/g_old/{i}"));
+                let g_new = intern(&mut txn, &format!("http://ex.org/g_new/{i}"));
+                txn.insert([f, has, g_old, Id::DEFAULT_GRAPH]).unwrap();
+                features.push(f);
+                old_geoms.push(g_old);
+                new_geoms.push(g_new);
+            }
+            txn.commit().unwrap();
+
+            let go = |since: Option<u64>| {
+                materialize_incremental(
+                    &store,
+                    &profile,
+                    &extras,
+                    Incremental {
+                        since,
+                        cache: cache.as_ref(),
+                    },
+                    &ReasonOptions::default(),
+                )
+                .unwrap_or_else(|e| panic!("{label}: {e:#}"))
+            };
+
+            let r0 = go(None);
+            assert_eq!(r0.inferred, (2 * N) as u64, "{label}");
+            let mut since = r0.receipt.unwrap().commit.seq;
+
+            // Step 1: replace unique hasGeometry across all N features (total explicit = 6,000 < 10,000).
+            let mut txn = store.write();
+            for i in 0..N {
+                txn.delete([features[i], has, old_geoms[i], Id::DEFAULT_GRAPH])
+                    .unwrap();
+                txn.insert([features[i], has, new_geoms[i], Id::DEFAULT_GRAPH])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+
+            let r1 = go(Some(since));
+            assert_eq!(
+                r1.method,
+                Method::Incremental,
+                "{label} replace: {:?}",
+                r1.fallback
+            );
+            assert_eq!(
+                inferred_triples(&store),
+                full_inferred_triples(&store),
+                "{label} replace parity"
+            );
+            since = r1.receipt.unwrap().commit.seq;
+
+            // Step 2: explicitly assert geo:hasDefaultGeometry for half the features.
+            let half = N / 2;
+            let mut txn = store.write();
+            for i in 0..half {
+                txn.insert([features[i], default, new_geoms[i], Id::DEFAULT_GRAPH])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+
+            let r2 = go(Some(since));
+            assert_eq!(
+                r2.method,
+                Method::Incremental,
+                "{label} add explicit: {:?}",
+                r2.fallback
+            );
+            assert_eq!(
+                r2.inferred,
+                (2 * N - half) as u64,
+                "{label} add explicit count"
+            );
+            assert_eq!(
+                inferred_triples(&store),
+                full_inferred_triples(&store),
+                "{label} add explicit parity"
+            );
+            since = r2.receipt.unwrap().commit.seq;
+
+            // Step 3: withdraw explicit geo:hasDefaultGeometry for those half features.
+            let mut txn = store.write();
+            for i in 0..half {
+                txn.delete([features[i], default, new_geoms[i], Id::DEFAULT_GRAPH])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+
+            let r3 = go(Some(since));
+            assert_eq!(
+                r3.method,
+                Method::Incremental,
+                "{label} withdraw explicit: {:?}",
+                r3.fallback
+            );
+            assert_eq!(
+                r3.inferred,
+                (2 * N) as u64,
+                "{label} withdraw explicit count"
+            );
+            assert_eq!(
+                inferred_triples(&store),
+                full_inferred_triples(&store),
+                "{label} withdraw explicit parity"
+            );
+        }
+    }
+
+    #[test]
+    fn default_geometry_changes_refuses_tight_memory_budget_for_indexes() {
+        const N: usize = 2_000;
+
+        // 1. Restored closure: refuse when budget cannot admit the subject index for removed/added geo facts.
+        {
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let mut features = Vec::with_capacity(N);
+            let mut old_geoms = Vec::with_capacity(N);
+            let mut new_geoms = Vec::with_capacity(N);
+            for i in 0..N {
+                let f = intern(&mut txn, &format!("http://ex.org/rb_f/{i}")).0;
+                let g_old = intern(&mut txn, &format!("http://ex.org/rb_old/{i}")).0;
+                let g_new = intern(&mut txn, &format!("http://ex.org/rb_new/{i}")).0;
+                txn.insert([Id(f), has, Id(g_new), Id::DEFAULT_GRAPH])
+                    .unwrap();
+                features.push(f);
+                old_geoms.push(g_old);
+                new_geoms.push(g_new);
+            }
+            txn.commit().unwrap();
+
+            let snap = store.snapshot();
+            let prior_defaults: Vec<[u64; 3]> = (0..N)
+                .map(|i| [features[i], default.0, old_geoms[i]])
+                .collect();
+
+            // Measure unlimited peak vs baseline closure heap to place a tight limit right inside reconciliation.
+            let probe_budget = Budget::unlimited();
+            let mut probe_closure = make_closure(
+                snap.clone(),
+                &probe_budget,
+                &prior_defaults,
+                false,
+                default.0,
+            );
+            let base_used = probe_budget.used();
+            let probe_base = probe_closure.graph.base_arc().unwrap();
+            let mut probe_ch = maintain::Changes {
+                base_added: (0..N).map(|i| [features[i], has.0, new_geoms[i]]).collect(),
+                base_removed: (0..N).map(|i| [features[i], has.0, old_geoms[i]]).collect(),
+                ..Default::default()
+            };
+            let (_t, th) = default_geometry_changes(
+                &probe_base,
+                &mut probe_closure,
+                &mut probe_ch,
+                &probe_budget,
+                &ReasonOptions::default(),
+            )
+            .unwrap();
+            let peak_delta = probe_budget.peak() - base_used;
+            assert!(
+                peak_delta >= 2 * N * size_of::<[u64; 3]>(),
+                "restored reconciliation must charge subject index bytes (delta={peak_delta})"
+            );
+            drop(th);
+            drop(probe_base);
+            drop(probe_closure);
+            assert_eq!(probe_budget.used(), 0);
+
+            // Set limit above baseline + changed_bytes, but below what the subject index requires.
+            let tight_limit = base_used + 2 * N * size_of::<u64>() + 4096;
+            assert!(tight_limit < base_used + peak_delta);
+            let tight_budget = Budget::new(Some(tight_limit));
+            let mut closure = make_closure(
+                snap.clone(),
+                &tight_budget,
+                &prior_defaults,
+                false,
+                default.0,
+            );
+            let base = closure.graph.base_arc().unwrap();
+            let mut ch = maintain::Changes {
+                base_added: (0..N).map(|i| [features[i], has.0, new_geoms[i]]).collect(),
+                base_removed: (0..N).map(|i| [features[i], has.0, old_geoms[i]]).collect(),
+                ..Default::default()
+            };
+            let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+            let added_before = ch.base_added.clone();
+            let removed_before = ch.base_removed.clone();
+            let err = default_geometry_changes(
+                &base,
+                &mut closure,
+                &mut ch,
+                &tight_budget,
+                &ReasonOptions::default(),
+            )
+            .expect_err("restored reconciliation must refuse tight memory budget");
+            assert!(
+                err.downcast_ref::<MemoryLimitExceeded>().is_some(),
+                "expected MemoryLimitExceeded, got: {err:#}"
+            );
+            assert!(
+                closure.defaults.is_none(),
+                "restored refusal must not publish partial defaults"
+            );
+            assert_eq!(closure.live().collect::<Vec<_>>(), live_before);
+            assert_eq!(ch.base_added, added_before);
+            assert_eq!(ch.base_removed, removed_before);
+            drop(base);
+            drop(closure);
+            assert_eq!(tight_budget.used(), 0, "no budget leak on refusal");
+        }
+
+        // 2. Warm closure: refuse when budget cannot admit the triple-identity cancellation index.
+        {
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let mut features = Vec::with_capacity(N);
+            let mut geoms = Vec::with_capacity(N);
+            for i in 0..N {
+                let f = intern(&mut txn, &format!("http://ex.org/wb_f/{i}")).0;
+                let g = intern(&mut txn, &format!("http://ex.org/wb_g/{i}")).0;
+                txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+                txn.insert([Id(f), default, Id(g), Id::DEFAULT_GRAPH])
+                    .unwrap();
+                features.push(f);
+                geoms.push(g);
+            }
+            txn.commit().unwrap();
+
+            let snap = store.snapshot();
+            let prior_defaults: Vec<[u64; 3]> =
+                (0..N).map(|i| [features[i], default.0, geoms[i]]).collect();
+            let index_bytes =
+                budget::table_bytes(budget::table_capacity(N), size_of::<([u64; 3], usize)>());
+
+            let probe_budget = Budget::unlimited();
+            let mut probe_closure = make_closure(
+                snap.clone(),
+                &probe_budget,
+                &prior_defaults,
+                true,
+                default.0,
+            );
+            let base_used = probe_budget.used();
+            let probe_base = probe_closure.graph.base_arc().unwrap();
+            let mut probe_ch = maintain::Changes {
+                base_added: (0..N).map(|i| [features[i], default.0, geoms[i]]).collect(),
+                ..Default::default()
+            };
+            let (_t, th) = default_geometry_changes(
+                &probe_base,
+                &mut probe_closure,
+                &mut probe_ch,
+                &probe_budget,
+                &ReasonOptions::default(),
+            )
+            .unwrap();
+            let peak_delta = probe_budget.peak() - base_used;
+            assert!(
+                peak_delta >= index_bytes,
+                "warm reconciliation must charge triple-identity index bytes (delta={peak_delta}, index={index_bytes})"
+            );
+            drop(th);
+            drop(probe_base);
+            drop(probe_closure);
+            assert_eq!(probe_budget.used(), 0);
+
+            // Allow baseline + changed + gone + touched, but refuse added_idx.
+            let tight_limit = base_used + N * size_of::<[u64; 3]>() + index_bytes / 2;
+            assert!(tight_limit < base_used + peak_delta);
+            let tight_budget = Budget::new(Some(tight_limit));
+            let mut closure = make_closure(
+                snap.clone(),
+                &tight_budget,
+                &prior_defaults,
+                true,
+                default.0,
+            );
+            let base = closure.graph.base_arc().unwrap();
+            let mut ch = maintain::Changes {
+                base_added: (0..N).map(|i| [features[i], default.0, geoms[i]]).collect(),
+                ..Default::default()
+            };
+            let defaults_before = closure.defaults.as_ref().map(|d| d.of.clone());
+            let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+            let added_before = ch.base_added.clone();
+            let removed_before = ch.base_removed.clone();
+            let err = default_geometry_changes(
+                &base,
+                &mut closure,
+                &mut ch,
+                &tight_budget,
+                &ReasonOptions::default(),
+            )
+            .expect_err("warm reconciliation must refuse tight memory budget");
+            let mem_err = err
+                .downcast_ref::<MemoryLimitExceeded>()
+                .unwrap_or_else(|| panic!("expected MemoryLimitExceeded, got: {err:#}"));
+            assert!(
+                mem_err
+                    .context
+                    .contains("reconciling the GeoSPARQL default geometries"),
+                "unexpected error context: {mem_err}"
+            );
+            assert_eq!(
+                closure.defaults.as_ref().map(|d| d.of.clone()),
+                defaults_before,
+                "warm added_idx refusal must preserve closure.defaults"
+            );
+            assert_eq!(closure.live().collect::<Vec<_>>(), live_before);
+            assert_eq!(ch.base_added, added_before);
+            assert_eq!(ch.base_removed, removed_before);
+            drop(base);
+            drop(closure);
+            assert_eq!(tight_budget.used(), 0, "no budget leak on refusal");
+        }
+
+        // 3. Warm closure: refuse when budget cannot admit the withdrawal cancellation index (`removed_idx`).
+        {
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let mut features = Vec::with_capacity(N);
+            let mut geoms = Vec::with_capacity(N);
+            for i in 0..N {
+                let f = intern(&mut txn, &format!("http://ex.org/ww_f/{i}")).0;
+                let g = intern(&mut txn, &format!("http://ex.org/ww_g/{i}")).0;
+                txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+                features.push(f);
+                geoms.push(g);
+            }
+            txn.commit().unwrap();
+
+            let snap = store.snapshot();
+            let index_bytes =
+                budget::table_bytes(budget::table_capacity(N), size_of::<([u64; 3], usize)>());
+
+            let probe_budget = Budget::unlimited();
+            let mut probe_closure = make_closure(snap.clone(), &probe_budget, &[], true, default.0);
+            let base_used = probe_budget.used();
+            let probe_base = probe_closure.graph.base_arc().unwrap();
+            let mut probe_ch = maintain::Changes {
+                base_removed: (0..N).map(|i| [features[i], default.0, geoms[i]]).collect(),
+                ..Default::default()
+            };
+            let (_t, th) = default_geometry_changes(
+                &probe_base,
+                &mut probe_closure,
+                &mut probe_ch,
+                &probe_budget,
+                &ReasonOptions::default(),
+            )
+            .unwrap();
+            let peak_delta = probe_budget.peak() - base_used;
+            assert!(
+                peak_delta >= index_bytes,
+                "warm withdrawal must charge removed_idx bytes (delta={peak_delta}, index={index_bytes})"
+            );
+            drop(th);
+            drop(probe_base);
+            drop(probe_closure);
+            assert_eq!(probe_budget.used(), 0);
+
+            let defaults_table_bytes =
+                budget::table_bytes(budget::table_capacity(N), size_of::<(u64, u64)>());
+            // Allow closure + defaults growth + changed + new + touched, but refuse `removed_idx`.
+            let tight_limit =
+                base_used + defaults_table_bytes + N * size_of::<[u64; 3]>() + index_bytes / 2;
+            let tight_limit = tight_limit.min(base_used + peak_delta - 1);
+            let tight_budget = Budget::new(Some(tight_limit));
+            let mut closure = make_closure(snap.clone(), &tight_budget, &[], true, default.0);
+            let base = closure.graph.base_arc().unwrap();
+            let mut ch = maintain::Changes {
+                base_removed: (0..N).map(|i| [features[i], default.0, geoms[i]]).collect(),
+                ..Default::default()
+            };
+            let defaults_before = closure.defaults.as_ref().map(|d| d.of.clone());
+            let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+            let added_before = ch.base_added.clone();
+            let removed_before = ch.base_removed.clone();
+            let err = default_geometry_changes(
+                &base,
+                &mut closure,
+                &mut ch,
+                &tight_budget,
+                &ReasonOptions::default(),
+            )
+            .expect_err("warm withdrawal reconciliation must refuse tight memory budget");
+            let mem_err = err
+                .downcast_ref::<MemoryLimitExceeded>()
+                .unwrap_or_else(|| panic!("expected MemoryLimitExceeded, got: {err:#}"));
+            assert!(
+                mem_err
+                    .context
+                    .contains("reconciling the GeoSPARQL default geometries"),
+                "unexpected error context: {mem_err}"
+            );
+            assert_eq!(
+                closure.defaults.as_ref().map(|d| d.of.clone()),
+                defaults_before,
+                "warm removed_idx refusal must preserve closure.defaults"
+            );
+            assert_eq!(closure.live().collect::<Vec<_>>(), live_before);
+            assert_eq!(ch.base_added, added_before);
+            assert_eq!(ch.base_removed, removed_before);
+            drop(base);
+            drop(closure);
+            assert_eq!(tight_budget.used(), 0, "no budget leak on refusal");
+        }
+
+        // 4. End-to-end `materialize_incremental` refuses cleanly when `max_memory` cannot cover reconciliation.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+            let mut txn = store.write();
+            let (has, _default) = geo_preds(&mut txn);
+            let mut features = Vec::with_capacity(N);
+            let mut old_geoms = Vec::with_capacity(N);
+            let mut new_geoms = Vec::with_capacity(N);
+            for i in 0..N {
+                let f = intern(&mut txn, &format!("http://ex.org/e2e_f/{i}"));
+                let g_old = intern(&mut txn, &format!("http://ex.org/e2e_old/{i}"));
+                let g_new = intern(&mut txn, &format!("http://ex.org/e2e_new/{i}"));
+                txn.insert([f, has, g_old, Id::DEFAULT_GRAPH]).unwrap();
+                features.push(f);
+                old_geoms.push(g_old);
+                new_geoms.push(g_new);
+            }
+            txn.commit().unwrap();
+
+            let extras = Extras {
+                geo_default_geometry: true,
+                ..Default::default()
+            };
+            let r0 = materialize_incremental(
+                &store,
+                &Profile::RdfsSimple,
+                &extras,
+                Incremental {
+                    since: None,
+                    cache: None,
+                },
+                &ReasonOptions::default(),
+            )
+            .unwrap();
+            let since = r0.receipt.unwrap().commit.seq;
+
+            let mut txn = store.write();
+            for i in 0..N {
+                txn.delete([features[i], has, old_geoms[i], Id::DEFAULT_GRAPH])
+                    .unwrap();
+                txn.insert([features[i], has, new_geoms[i], Id::DEFAULT_GRAPH])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+
+            let tight_opts = ReasonOptions {
+                max_memory: Some(256 << 10),
+                ..Default::default()
+            };
+            let err = materialize_incremental(
+                &store,
+                &Profile::RdfsSimple,
+                &extras,
+                Incremental {
+                    since: Some(since),
+                    cache: None,
+                },
+                &tight_opts,
+            )
+            .expect_err("tight max_memory must refuse incremental geo reconciliation");
+            assert!(
+                err.downcast_ref::<MemoryLimitExceeded>().is_some(),
+                "expected MemoryLimitExceeded, got: {err:#}"
+            );
+        }
+
+        // 5. Deletion-heavy warm defaults map: tombstones reduce `capacity()` below the live
+        //    64-bucket allocation (e.g. `len == capacity() <= 28`), and rebuilding into a fresh
+        //    map admits the exact replacement allocation upfront while avoiding tombstone-induced
+        //    over-allocation.
+        {
+            const INIT: usize = 56;
+            const CHURN_LIMIT: usize = 256;
+            for add_count in [1usize, 9] {
+                let store = Store::in_memory(StoreOptions::default());
+                let mut txn = store.write();
+                let (has, default) = geo_preds(&mut txn);
+                let mut all_features = Vec::with_capacity(INIT + CHURN_LIMIT + add_count);
+                let mut all_geoms = Vec::with_capacity(INIT + CHURN_LIMIT + add_count);
+                for i in 0..(INIT + CHURN_LIMIT + add_count) {
+                    let f = intern(&mut txn, &format!("http://ex.org/tomb_f/{add_count}/{i}")).0;
+                    let g = intern(&mut txn, &format!("http://ex.org/tomb_g/{add_count}/{i}")).0;
+                    all_features.push(f);
+                    all_geoms.push(g);
+                }
+
+                // Construct a 64-bucket table (nominal capacity 56), then remove dense entries
+                // (refilling any freed EMPTY slot) until tombstones drive `len == capacity() <= 28`
+                // while all 64 buckets remain allocated.
+                let mut template_of: FxHashMap<u64, u64> =
+                    FxHashMap::with_capacity_and_hasher(INIT, Default::default());
+                for i in 0..INIT {
+                    template_of.insert(all_features[i], all_geoms[i]);
+                }
+                assert_eq!(template_of.capacity(), 56);
+                let mut live_indices: Vec<usize> = (0..INIT).collect();
+                let mut next_idx = INIT;
+                let mut cursor = 0usize;
+                while template_of.capacity() > 28 && cursor < live_indices.len() {
+                    let k_idx = live_indices[cursor];
+                    cursor += 1;
+                    template_of.remove(&all_features[k_idx]);
+                    while template_of.len() < template_of.capacity() {
+                        assert!(next_idx < INIT + CHURN_LIMIT);
+                        template_of.insert(all_features[next_idx], all_geoms[next_idx]);
+                        live_indices.push(next_idx);
+                        next_idx += 1;
+                    }
+                }
+                let tomb_len = template_of.len();
+                assert_eq!(template_of.capacity(), tomb_len);
+                assert!(
+                    tomb_len <= 28,
+                    "expected tombstones to drive capacity <= 28, got {tomb_len}"
+                );
+
+                // Populate the store with surviving features plus `add_count` brand-new features.
+                let new_start = next_idx;
+                for (&f, &g) in &template_of {
+                    txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+                }
+                for i in new_start..(new_start + add_count) {
+                    txn.insert([
+                        Id(all_features[i]),
+                        has,
+                        Id(all_geoms[i]),
+                        Id::DEFAULT_GRAPH,
+                    ])
+                    .unwrap();
+                }
+                txn.commit().unwrap();
+
+                let snap = store.snapshot();
+                let make_tombstoned_closure = |budget: &Arc<Budget>| {
+                    let terms = Terms::new_in(snap.clone(), budget).unwrap();
+                    let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+                    let graph = graph::Graph::with_base_in(Arc::new(base), budget).unwrap();
+                    let mut closure = incremental::Closure::new(graph, terms).unwrap();
+                    let mut of: FxHashMap<u64, u64> =
+                        FxHashMap::with_capacity_and_hasher(INIT, Default::default());
+                    for i in 0..INIT {
+                        of.insert(all_features[i], all_geoms[i]);
+                    }
+                    let mut defaults = incremental::Defaults::new(default.0, of);
+                    let mut live: Vec<usize> = (0..INIT).collect();
+                    let mut nxt = INIT;
+                    let mut cur = 0usize;
+                    while defaults.of.capacity() > 28 && cur < live.len() {
+                        let k_idx = live[cur];
+                        cur += 1;
+                        defaults.of.remove(&all_features[k_idx]);
+                        while defaults.of.len() < defaults.of.capacity() {
+                            defaults.of.insert(all_features[nxt], all_geoms[nxt]);
+                            live.push(nxt);
+                            nxt += 1;
+                        }
+                    }
+                    assert_eq!(defaults.of.len(), tomb_len);
+                    assert_eq!(defaults.of.capacity(), tomb_len);
+                    assert_eq!(defaults.phys_cap(), 56);
+                    closure.defaults = Some(defaults);
+                    closure.settle().unwrap();
+                    closure
+                };
+
+                let added_changes: Vec<[u64; 3]> = (new_start..(new_start + add_count))
+                    .map(|i| [all_features[i], has.0, all_geoms[i]])
+                    .collect();
+                let final_len = tomb_len + add_count;
+                let expected_target_items = final_len + (final_len / 2).max(8);
+                let expected_new_cap = budget::table_capacity(expected_target_items);
+                let expected_new_bytes =
+                    budget::table_bytes(expected_new_cap, size_of::<(u64, u64)>());
+
+                // Probe with a tiny-step budget so `used()` tracks exact live charges closely.
+                let probe_budget = Budget::new(Some(1 << 20));
+                let mut probe_closure = make_tombstoned_closure(&probe_budget);
+                let closure_heap = probe_closure.heap_bytes();
+                let base_used = probe_budget.used();
+                let probe_base = probe_closure.graph.base_arc().unwrap();
+                let mut probe_ch = maintain::Changes {
+                    base_added: added_changes.clone(),
+                    ..Default::default()
+                };
+                let (_t, th) = default_geometry_changes(
+                    &probe_base,
+                    &mut probe_closure,
+                    &mut probe_ch,
+                    &probe_budget,
+                    &ReasonOptions::default(),
+                )
+                .unwrap();
+                let rebuilt_defaults = probe_closure.defaults.as_ref().unwrap();
+                assert_eq!(rebuilt_defaults.of.len(), final_len);
+                assert_eq!(
+                    rebuilt_defaults.of.capacity(),
+                    expected_new_cap,
+                    "rebuilt defaults map must be tombstone-free with exact nominal capacity"
+                );
+                let peak_delta = probe_budget.peak() - base_used;
+                assert!(
+                    peak_delta >= expected_new_bytes,
+                    "add_count={add_count}: must admit full replacement table ({expected_new_bytes} B) overlapping old table (delta={peak_delta})"
+                );
+                drop(th);
+                drop(probe_base);
+                drop(probe_closure);
+                assert_eq!(probe_budget.used(), 0);
+
+                // Tight budget strictly below the overlapping replacement peak (with margin for
+                // `Terms::new_in`'s `DateTime::now()` fractional-second string length) must
+                // refuse before rebuilding.
+                let tight_limit = closure_heap + expected_new_bytes - 32;
+                let tight_budget = Budget::new(Some(tight_limit));
+                let mut closure = make_tombstoned_closure(&tight_budget);
+                assert!(
+                    tight_budget.available() < expected_new_bytes,
+                    "add_count={add_count}: available={} must be < expected_new_bytes={expected_new_bytes}",
+                    tight_budget.available()
+                );
+                let base = closure.graph.base_arc().unwrap();
+                let mut ch = maintain::Changes {
+                    base_added: added_changes,
+                    ..Default::default()
+                };
+                let defaults_before = closure
+                    .defaults
+                    .as_ref()
+                    .map(|d| (d.phys_cap(), d.of.clone()));
+                let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+                let added_before = ch.base_added.clone();
+                let removed_before = ch.base_removed.clone();
+                let err = default_geometry_changes(
+                    &base,
+                    &mut closure,
+                    &mut ch,
+                    &tight_budget,
+                    &ReasonOptions::default(),
+                )
+                .expect_err("tight budget below tombstone replacement peak must refuse");
+                let mem_err = err
+                    .downcast_ref::<MemoryLimitExceeded>()
+                    .unwrap_or_else(|| panic!("expected MemoryLimitExceeded, got: {err:#}"));
+                assert!(
+                    mem_err
+                        .context
+                        .contains("reconciling the GeoSPARQL default geometries"),
+                    "unexpected error context: {mem_err}"
+                );
+                assert_eq!(
+                    closure
+                        .defaults
+                        .as_ref()
+                        .map(|d| (d.phys_cap(), d.of.clone())),
+                    defaults_before,
+                    "tombstone rebuild refusal must preserve closure.defaults intact"
+                );
+                assert_eq!(closure.live().collect::<Vec<_>>(), live_before);
+                assert_eq!(ch.base_added, added_before);
+                assert_eq!(ch.base_removed, removed_before);
+                drop(base);
+                drop(closure);
+                assert_eq!(tight_budget.used(), 0, "no budget leak on refusal");
+            }
+        }
+    }
+
+    #[test]
+    fn default_geometry_changes_delete_only_retains_physical_charge_for_next_rebuild() {
+        const INIT: usize = 56;
+        const CHURN_LIMIT: usize = 256;
+        let elem = size_of::<(u64, u64)>();
+        let old_64_bytes = sparkles_budget::sizes::table_bytes(56, elem);
+        let new_32_bytes = sparkles_budget::sizes::table_bytes(28, elem);
+        assert_eq!(sparkles_budget::sizes::buckets(56), 64);
+        assert_eq!(sparkles_budget::sizes::buckets(28), 32);
+        assert_eq!(old_64_bytes - new_32_bytes, 32 * (elem + 1));
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let (has, default) = geo_preds(&mut txn);
+        let mut features = Vec::with_capacity(INIT + CHURN_LIMIT + 1);
+        let mut geoms = Vec::with_capacity(INIT + CHURN_LIMIT + 1);
+        for i in 0..(INIT + CHURN_LIMIT + 1) {
+            let f = intern(&mut txn, &format!("http://ex.org/delonly_f/{i}")).0;
+            let g = intern(&mut txn, &format!("http://ex.org/delonly_g/{i}")).0;
+            features.push(f);
+            geoms.push(g);
+        }
+
+        // Build a dense 64-bucket map (`phys_cap = 56`, `old_64_bytes` live) and select a
+        // sequence of tombstone-producing deletions so delete-only reconciles drive
+        // `of.len() == of.capacity() <= 28` (`growth_left == 0`, understated charge
+        // `<= new_32_bytes`) while keeping all 64 buckets allocated.
+        let mut template_of: FxHashMap<u64, u64> =
+            FxHashMap::with_capacity_and_hasher(INIT, Default::default());
+        for i in 0..INIT {
+            template_of.insert(features[i], geoms[i]);
+        }
+        assert_eq!(template_of.capacity(), 56);
+        let mut live_indices: Vec<usize> = (0..INIT).collect();
+        let mut next_idx = INIT;
+        let mut cursor = 0usize;
+        while template_of.capacity() > 40 && cursor < live_indices.len() {
+            let k_idx = live_indices[cursor];
+            cursor += 1;
+            template_of.remove(&features[k_idx]);
+            while template_of.len() < template_of.capacity() {
+                assert!(next_idx < INIT + CHURN_LIMIT);
+                template_of.insert(features[next_idx], geoms[next_idx]);
+                live_indices.push(next_idx);
+                next_idx += 1;
+            }
+        }
+        assert_eq!(template_of.len(), template_of.capacity());
+
+        let mut surviving_pairs: Vec<(u64, u64)> =
+            template_of.iter().map(|(&f, &g)| (f, g)).collect();
+        surviving_pairs.sort_unstable();
+
+        // Pick keys whose removal leaves tombstones (`len == capacity()`), driving
+        // `len == capacity()` down to `<= 16` (or as low as tombstone deletions reach <= 28)
+        // so the follow-up 1-feature insert is guaranteed to hit `growth_left == 0`.
+        let mut sim = template_of.clone();
+        let mut to_delete = Vec::new();
+        for &(f, g) in &surviving_pairs {
+            if sim.len() <= 16 {
+                break;
+            }
+            let mut probe = sim.clone();
+            probe.remove(&f);
+            if probe.len() == probe.capacity() {
+                sim = probe;
+                to_delete.push((f, g));
+            }
+        }
+        assert!(
+            !to_delete.is_empty() && sim.len() == sim.capacity() && sim.capacity() <= 28,
+            "expected tombstone deletions to leave len == capacity <= 28, got len={} cap={} deleted={}",
+            sim.len(),
+            sim.capacity(),
+            to_delete.len()
+        );
+        let del_len = sim.len();
+        let understated_bytes = sparkles_budget::sizes::table_bytes(del_len, elem);
+        assert!(
+            understated_bytes <= new_32_bytes,
+            "understated bytes ({understated_bytes}) must be <= new_32_bytes ({new_32_bytes})"
+        );
+        let final_len = del_len + 1;
+        let expected_new_cap =
+            sparkles_budget::sizes::table_capacity(final_len + (final_len / 2).max(8));
+        let expected_new_bytes = sparkles_budget::sizes::table_bytes(expected_new_cap, elem);
+        let understated_overlap = understated_bytes + expected_new_bytes;
+        let actual_overlap = old_64_bytes + expected_new_bytes;
+        assert!(actual_overlap > understated_overlap + 400);
+
+        let insert_idx = next_idx;
+        let insert_pair = (features[insert_idx], geoms[insert_idx]);
+
+        // Initial snapshot holds all `surviving_pairs` (after the dense setup).
+        for &(f, g) in &surviving_pairs {
+            txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let make_dense_closure = |snap: Arc<Snapshot>, budget: &Arc<Budget>| {
+            let terms = Terms::new_in(snap.clone(), budget).unwrap();
+            let base = facts::Base::new(snap, &[Id::DEFAULT_GRAPH]).unwrap();
+            let mut graph = graph::Graph::with_base_in(Arc::new(base), budget).unwrap();
+            // Seed the derived tier with the surviving synthetic defaults so refusal
+            // checks also verify live rows and explicit flags stay intact.
+            let seeded: Vec<[u64; 3]> = surviving_pairs
+                .iter()
+                .map(|&(f, g)| [f, default.0, g])
+                .collect();
+            graph.try_add_batch(seeded.iter().copied()).unwrap();
+            let mut closure = incremental::Closure::new(graph, terms).unwrap();
+            for t in &seeded {
+                let r = closure.graph.position(t).expect("seeded default row");
+                closure.set_flag_with(r, true, true).unwrap();
+            }
+            let mut of: FxHashMap<u64, u64> =
+                FxHashMap::with_capacity_and_hasher(INIT, Default::default());
+            for i in 0..INIT {
+                of.insert(features[i], geoms[i]);
+            }
+            let mut defaults = incremental::Defaults::new(default.0, of);
+            let mut live: Vec<usize> = (0..INIT).collect();
+            let mut nxt = INIT;
+            let mut cur = 0usize;
+            while defaults.of.capacity() > 40 && cur < live.len() {
+                let k_idx = live[cur];
+                cur += 1;
+                defaults.of.remove(&features[k_idx]);
+                while defaults.of.len() < defaults.of.capacity() {
+                    defaults.of.insert(features[nxt], geoms[nxt]);
+                    live.push(nxt);
+                    nxt += 1;
+                }
+            }
+            assert_eq!(defaults.phys_cap(), 56);
+            assert_eq!(defaults.heap_bytes(), old_64_bytes);
+            let _ = geo_ids(&closure.terms).unwrap();
+            closure.defaults = Some(defaults);
+            closure.settle().unwrap();
+            closure
+        };
+
+        // Measure the baseline heap excluding `defaults` (so we can place a limit strictly
+        // between the understated overlap and the actual overlap).
+        let probe_budget = Budget::new(Some(1 << 20));
+        let probe_closure = make_dense_closure(store.snapshot(), &probe_budget);
+        let non_defaults_heap = probe_closure.heap_bytes() - old_64_bytes;
+        drop(probe_closure);
+        assert_eq!(probe_budget.used(), 0);
+
+        type DefaultsSnapshot = Option<(u64, usize, Vec<(u64, u64)>)>;
+        let snapshot_defaults = |c: &incremental::Closure| -> DefaultsSnapshot {
+            c.defaults.as_ref().map(|d| {
+                let mut pairs: Vec<(u64, u64)> = d.of.iter().map(|(&f, &g)| (f, g)).collect();
+                pairs.sort_unstable();
+                (d.pred, d.phys_cap(), pairs)
+            })
+        };
+
+        // Run both: (1) tight limit strictly between understated and actual overlap ->
+        // must refuse the follow-up insert while preserving `defaults`, flags, and `ch`,
+        // then retry on a sufficient budget; (2) fresh run on a sufficient limit ->
+        // must match the retried result identically.
+        let tight_allowance = understated_overlap + 350;
+        assert!(tight_allowance < actual_overlap);
+        let sufficient_allowance = actual_overlap + 512;
+
+        let mut retry_outcome = None;
+        let mut fresh_outcome = None;
+
+        for (expect_refuse, defaults_allowance) in
+            [(true, tight_allowance), (false, sufficient_allowance)]
+        {
+            let s = Store::in_memory(StoreOptions::default());
+            let mut t = s.write();
+            let (s_has, s_default) = geo_preds(&mut t);
+            assert_eq!(s_has, has);
+            assert_eq!(s_default, default);
+            for i in 0..(INIT + CHURN_LIMIT + 1) {
+                let f = intern(&mut t, &format!("http://ex.org/delonly_f/{i}")).0;
+                let g = intern(&mut t, &format!("http://ex.org/delonly_g/{i}")).0;
+                assert_eq!(f, features[i]);
+                assert_eq!(g, geoms[i]);
+            }
+            for &(f, g) in &surviving_pairs {
+                t.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+            }
+            t.commit().unwrap();
+
+            let budget = Budget::new(Some(non_defaults_heap + defaults_allowance));
+            let mut closure = make_dense_closure(s.snapshot(), &budget);
+            let closure_non_defaults_heap = closure.heap_bytes() - old_64_bytes;
+
+            // Step 1: delete-only reconciles remove `to_delete` without inserting anything.
+            for &(f, g) in &to_delete {
+                let mut t = s.write();
+                t.delete([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+                t.commit().unwrap();
+                closure
+                    .set_inputs(s.snapshot(), &[Id::DEFAULT_GRAPH])
+                    .unwrap();
+                closure.put_lookups(lookups::Lookups::new(&budget, 0));
+                let base = closure.graph.base_arc().unwrap();
+                let mut ch = maintain::Changes {
+                    base_removed: vec![[f, has.0, g]],
+                    ..Default::default()
+                };
+                let (_touched, th) = default_geometry_changes(
+                    &base,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    &ReasonOptions::default(),
+                )
+                .expect("delete-only reconcile must succeed within budget");
+                drop(th);
+                drop(base);
+            }
+
+            let d_after_del = closure.defaults.as_ref().unwrap();
+            assert_eq!(d_after_del.of.len(), del_len);
+            assert_eq!(
+                d_after_del.of.capacity(),
+                del_len,
+                "tombstones must leave growth_left == 0 so next insert triggers rebuild"
+            );
+            assert_eq!(
+                sparkles_budget::sizes::table_bytes(d_after_del.of.capacity(), elem),
+                understated_bytes,
+                "understated charge would have dropped to <= new_32_bytes"
+            );
+            assert_eq!(
+                d_after_del.phys_cap(),
+                56,
+                "physical capacity must remain 56 after delete-only reconciles"
+            );
+            assert_eq!(
+                d_after_del.heap_bytes(),
+                old_64_bytes,
+                "delete-only reconciles must retain full 64-bucket charge"
+            );
+            assert!(
+                budget.used() >= closure_non_defaults_heap + old_64_bytes,
+                "budget must still charge full 64-bucket table (used={}, min={})",
+                budget.used(),
+                closure_non_defaults_heap + old_64_bytes
+            );
+
+            // Step 2: insert 1 new feature on the SAME retained closure & budget.
+            let mut t = s.write();
+            t.insert([Id(insert_pair.0), has, Id(insert_pair.1), Id::DEFAULT_GRAPH])
+                .unwrap();
+            t.commit().unwrap();
+            closure
+                .set_inputs(s.snapshot(), &[Id::DEFAULT_GRAPH])
+                .unwrap();
+            closure.put_lookups(lookups::Lookups::new(&budget, 0));
+            let base = closure.graph.base_arc().unwrap();
+            let mut ch = maintain::Changes {
+                base_added: vec![[insert_pair.0, has.0, insert_pair.1]],
+                ..Default::default()
+            };
+
+            let defaults_before = snapshot_defaults(&closure);
+            let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+            let added_before = ch.base_added.clone();
+            let removed_before = ch.base_removed.clone();
+
+            let res = default_geometry_changes(
+                &base,
+                &mut closure,
+                &mut ch,
+                &budget,
+                &ReasonOptions::default(),
+            );
+            if expect_refuse {
+                let err = res.expect_err(
+                    "budget between understated and actual overlap must refuse rebuild",
+                );
+                let mem_err = err
+                    .downcast_ref::<MemoryLimitExceeded>()
+                    .unwrap_or_else(|| panic!("expected MemoryLimitExceeded, got: {err:#}"));
+                assert!(
+                    mem_err
+                        .context
+                        .contains("reconciling the GeoSPARQL default geometries"),
+                    "unexpected error context: {mem_err}"
+                );
+
+                // Atomicity check: refusal must leave `defaults`, live flags, and `ch` intact.
+                assert_eq!(
+                    snapshot_defaults(&closure),
+                    defaults_before,
+                    "refusal must preserve closure.defaults intact"
+                );
+                assert_eq!(
+                    closure.live().collect::<Vec<_>>(),
+                    live_before,
+                    "refusal must preserve closure.graph rows and explicit flags"
+                );
+                assert_eq!(
+                    ch.base_added, added_before,
+                    "refusal must preserve ch.base_added"
+                );
+                assert_eq!(
+                    ch.base_removed, removed_before,
+                    "refusal must preserve ch.base_removed"
+                );
+
+                // Retry on the SAME closure and `ch` after raising the budget; must produce
+                // the identical result as a fresh run.
+                drop(base);
+                let retry_budget = Budget::new(Some(non_defaults_heap + sufficient_allowance));
+                closure.set_budget(&retry_budget).unwrap();
+                assert_eq!(
+                    budget.used(),
+                    0,
+                    "old budget cleanly released after transfer"
+                );
+                let retry_base = closure.graph.base_arc().unwrap();
+                let (retry_touched, retry_th) = default_geometry_changes(
+                    &retry_base,
+                    &mut closure,
+                    &mut ch,
+                    &retry_budget,
+                    &ReasonOptions::default(),
+                )
+                .expect("retry after budget refusal must succeed");
+                let d_rebuilt = closure.defaults.as_ref().unwrap();
+                assert_eq!(d_rebuilt.of.len(), final_len);
+                assert_eq!(d_rebuilt.of.capacity(), expected_new_cap);
+                assert_eq!(d_rebuilt.phys_cap(), expected_new_cap);
+                assert_eq!(d_rebuilt.heap_bytes(), expected_new_bytes);
+                retry_outcome = Some((
+                    retry_touched,
+                    ch.base_added.clone(),
+                    ch.base_removed.clone(),
+                    snapshot_defaults(&closure),
+                    closure.live().collect::<Vec<_>>(),
+                ));
+                drop(retry_th);
+                drop(retry_base);
+                drop(closure);
+                assert_eq!(retry_budget.used(), 0, "no retry budget leak");
+            } else {
+                let (touched, th) = res.expect("sufficient budget must allow rebuild");
+                let d_rebuilt = closure.defaults.as_ref().unwrap();
+                assert_eq!(d_rebuilt.of.len(), final_len);
+                assert_eq!(d_rebuilt.of.capacity(), expected_new_cap);
+                assert_eq!(d_rebuilt.phys_cap(), expected_new_cap);
+                assert_eq!(d_rebuilt.heap_bytes(), expected_new_bytes);
+                fresh_outcome = Some((
+                    touched,
+                    ch.base_added.clone(),
+                    ch.base_removed.clone(),
+                    snapshot_defaults(&closure),
+                    closure.live().collect::<Vec<_>>(),
+                ));
+                drop(th);
+                drop(base);
+                drop(closure);
+                assert_eq!(budget.used(), 0, "no budget leak");
+            }
+        }
+        assert_eq!(
+            retry_outcome, fresh_outcome,
+            "retry after refusal must produce the exact same state and outputs as a fresh run"
+        );
+    }
+
+    #[test]
+    fn default_geometry_changes_warm_rebuild_headroom_bounds_repeated_edits() {
+        const PAIRS: usize = 16;
+        for initial_n in [56usize, 224, 896] {
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let total_features = initial_n + 2 * PAIRS;
+            let mut features = Vec::with_capacity(total_features);
+            let mut geoms = Vec::with_capacity(total_features);
+            for i in 0..total_features {
+                let f = intern(&mut txn, &format!("http://ex.org/hr_f/{initial_n}/{i}")).0;
+                let g = intern(&mut txn, &format!("http://ex.org/hr_g/{initial_n}/{i}")).0;
+                if i < initial_n {
+                    txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+                }
+                features.push(f);
+                geoms.push(g);
+            }
+            txn.commit().unwrap();
+
+            let budget = Budget::unlimited();
+            let prior_defaults: Vec<[u64; 3]> = (0..initial_n)
+                .map(|i| [features[i], default.0, geoms[i]])
+                .collect();
+            let mut closure =
+                make_closure(store.snapshot(), &budget, &prior_defaults, true, default.0);
+            assert_eq!(closure.defaults.as_ref().unwrap().of.capacity(), initial_n);
+            assert_eq!(closure.defaults.as_ref().unwrap().rebuilds, 0);
+
+            for step in 0..PAIRS {
+                let del0 = 2 * step;
+                let del1 = del0 + 1;
+                let add0 = initial_n + 2 * step;
+                let add1 = add0 + 1;
+                let mut txn = store.write();
+                txn.delete([Id(features[del0]), has, Id(geoms[del0]), Id::DEFAULT_GRAPH])
+                    .unwrap();
+                txn.delete([Id(features[del1]), has, Id(geoms[del1]), Id::DEFAULT_GRAPH])
+                    .unwrap();
+                txn.insert([Id(features[add0]), has, Id(geoms[add0]), Id::DEFAULT_GRAPH])
+                    .unwrap();
+                txn.insert([Id(features[add1]), has, Id(geoms[add1]), Id::DEFAULT_GRAPH])
+                    .unwrap();
+                txn.commit().unwrap();
+
+                closure
+                    .set_inputs(store.snapshot(), &[Id::DEFAULT_GRAPH])
+                    .unwrap();
+                let base = closure.graph.base_arc().unwrap();
+                let mut ch = maintain::Changes {
+                    base_added: vec![
+                        [features[add0], has.0, geoms[add0]],
+                        [features[add1], has.0, geoms[add1]],
+                    ],
+                    base_removed: vec![
+                        [features[del0], has.0, geoms[del0]],
+                        [features[del1], has.0, geoms[del1]],
+                    ],
+                    ..Default::default()
+                };
+                let (touched, th) = default_geometry_changes(
+                    &base,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    &ReasonOptions::default(),
+                )
+                .unwrap();
+                assert_eq!(touched.len(), 4);
+                drop(th);
+                drop(base);
+            }
+
+            let defaults = closure.defaults.as_ref().unwrap();
+            assert_eq!(defaults.of.len(), initial_n);
+            assert!(
+                defaults.rebuilds <= 1,
+                "initial_n={initial_n}: 16 repeated 2-feature delete+insert pairs triggered {} rebuilds (expected <= 1)",
+                defaults.rebuilds
+            );
+            for i in (2 * PAIRS)..(initial_n + 2 * PAIRS) {
+                assert_eq!(defaults.of.get(&features[i]), Some(&geoms[i]));
+            }
+            drop(closure);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn default_geometries_radix_sort_matches_lexicographical_order() {
+        const N: usize = 256;
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let (has, default) = geo_preds(&mut txn);
+        let mut expected = Vec::with_capacity(N);
+        for i in (0..N).rev() {
+            let f = intern(&mut txn, &format!("http://ex.org/rs_f/{i}")).0;
+            let g = intern(&mut txn, &format!("http://ex.org/rs_g/{i}")).0;
+            txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+            expected.push([f, default.0, g]);
+        }
+        txn.commit().unwrap();
+        expected.sort_unstable();
+
+        let snap = store.snapshot();
+        let terms = Terms::new(snap.clone());
+        let base = facts::Base::new(snap, &[Id::DEFAULT_GRAPH]).unwrap();
+        let budget = Budget::unlimited();
+        let (got, held) = default_geometries(&base, &terms, &budget).unwrap();
+        assert_eq!(got, expected);
+        drop(held);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn materialize_incremental_geo_defaults_multi_graph_and_noop() {
+        let profile = Profile::Rules(format!(
+            "[use: (?f <{GEO}hasDefaultGeometry> ?g) -> (?f <http://ex.org/resolved> ?g)]"
+        ));
+        let extras = Extras {
+            geo_default_geometry: true,
+            ..Default::default()
+        };
+        let g_in1 = "http://ex.org/g_in1";
+        let g_in2 = "http://ex.org/g_in2";
+        let g_excl = "http://ex.org/g_excl";
+        let opts = ReasonOptions {
+            inputs: Inputs {
+                data_graphs: vec![
+                    GraphRef::Named(g_in1.to_string()),
+                    GraphRef::Named(g_in2.to_string()),
+                ],
+                ..Default::default()
+            },
+            inferred_change: true,
+            ..Default::default()
+        };
+
+        let inferred_triples = |store: &Store| -> Vec<Triple> {
+            let snap = store.snapshot();
+            let Some(g) = snap.lookup_iri(INFERRED_GRAPH) else {
+                return Vec::new();
+            };
+            let mut out: Vec<Triple> = snap
+                .scan_keys(Perm::Gspo, &[g.0])
+                .unwrap()
+                .into_iter()
+                .map(|k| {
+                    let q = snap.quad_to_terms(&Perm::Gspo.to_quad(&k)).unwrap();
+                    Triple::new(q.subject, q.predicate, q.object)
+                })
+                .collect();
+            out.sort_by_key(ToString::to_string);
+            out
+        };
+
+        let full_inferred_triples = |store: &Store| -> Vec<Triple> {
+            let (mut out, _) =
+                infer_with_extras(store.snapshot(), &profile, &extras, &opts).unwrap();
+            out.sort_by_key(ToString::to_string);
+            out
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let persistent = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+        let mem = Store::in_memory(StoreOptions::default());
+
+        for (label, store, cache) in [
+            ("warm", mem, Some(Cache::new(1 << 20))),
+            ("restored", persistent, None),
+        ] {
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let in1 = intern(&mut txn, g_in1);
+            let in2 = intern(&mut txn, g_in2);
+            let excl = intern(&mut txn, g_excl);
+            let f1 = intern(&mut txn, "http://ex.org/mg_f1");
+            let f2 = intern(&mut txn, "http://ex.org/mg_f2");
+            let f3 = intern(&mut txn, "http://ex.org/mg_f3");
+            let geom1 = intern(&mut txn, "http://ex.org/mg_geom1");
+            let geom2 = intern(&mut txn, "http://ex.org/mg_geom2");
+            let geom3 = intern(&mut txn, "http://ex.org/mg_geom3");
+
+            // f1: hasGeometry in both selected graphs AND excluded graph.
+            txn.insert([f1, has, geom1, in1]).unwrap();
+            txn.insert([f1, has, geom1, in2]).unwrap();
+            txn.insert([f1, has, geom1, excl]).unwrap();
+            // f2: hasGeometry in in1, explicit hasDefaultGeometry in both selected graphs AND excluded graph.
+            txn.insert([f2, has, geom2, in1]).unwrap();
+            txn.insert([f2, default, geom2, in1]).unwrap();
+            txn.insert([f2, default, geom2, in2]).unwrap();
+            txn.insert([f2, default, geom2, excl]).unwrap();
+            // f3: hasGeometry in in1 AND excluded graph.
+            txn.insert([f3, has, geom3, in1]).unwrap();
+            txn.insert([f3, has, geom3, excl]).unwrap();
+            txn.commit().unwrap();
+
+            let go = |since: Option<u64>| {
+                materialize_incremental(
+                    &store,
+                    &profile,
+                    &extras,
+                    Incremental {
+                        since,
+                        cache: cache.as_ref(),
+                    },
+                    &opts,
+                )
+                .unwrap_or_else(|e| panic!("{label}: {e:#}"))
+            };
+
+            let r0 = go(None);
+            assert_eq!(
+                inferred_triples(&store),
+                full_inferred_triples(&store),
+                "{label} initial parity"
+            );
+            let mut since = r0.receipt.unwrap().commit.seq;
+
+            // Step 1: remove copies from `g_in1` while `g_in2` still holds them (union unchanged).
+            let mut txn = store.write();
+            txn.delete([f1, has, geom1, in1]).unwrap();
+            txn.delete([f2, default, geom2, in1]).unwrap();
+            txn.commit().unwrap();
+
+            let r1 = go(Some(since));
+            assert_eq!(
+                r1.method,
+                Method::Incremental,
+                "{label} remove duplicate copy: {:?}",
+                r1.fallback
+            );
+            assert_eq!(r1.inferred_added, 0, "{label} duplicate copy added");
+            assert_eq!(r1.inferred_removed, 0, "{label} duplicate copy removed");
+            assert_eq!(
+                r1.inferred_change.as_deref(),
+                Some(&[][..]),
+                "{label} duplicate copy zset"
+            );
+            assert_eq!(
+                inferred_triples(&store),
+                full_inferred_triples(&store),
+                "{label} duplicate copy parity"
+            );
+            since = r1.receipt.unwrap().commit.seq;
+
+            // Step 2: remove the last selected copies while `g_excl` still holds copies.
+            let mut txn = store.write();
+            txn.delete([f1, has, geom1, in2]).unwrap();
+            txn.delete([f2, default, geom2, in2]).unwrap();
+            txn.delete([f3, has, geom3, in1]).unwrap();
+            txn.commit().unwrap();
+
+            let r2 = go(Some(since));
+            assert_eq!(
+                r2.method,
+                Method::Incremental,
+                "{label} remove last selected copy: {:?}",
+                r2.fallback
+            );
+            assert_eq!(
+                inferred_triples(&store),
+                full_inferred_triples(&store),
+                "{label} excluded-graph-only parity"
+            );
+            // Only f2's newly synthetic default and f2's resolved triple remain.
+            assert_eq!(
+                r2.inferred, 2,
+                "{label} only f2 synthetic default + resolved remain"
+            );
+            since = r2.receipt.unwrap().commit.seq;
+
+            // Step 3: unchanged follow-up from the latest receipt reports zero inferred changes.
+            let r3 = go(Some(since));
+            assert_eq!(
+                r3.method,
+                Method::Incremental,
+                "{label} noop rerun: {:?}",
+                r3.fallback
+            );
+            assert_eq!(r3.inferred_added, 0, "{label} noop added");
+            assert_eq!(r3.inferred_removed, 0, "{label} noop removed");
+            assert_eq!(
+                r3.inferred_change.as_deref(),
+                Some(&[][..]),
+                "{label} noop zset"
+            );
+            assert_eq!(
+                inferred_triples(&store),
+                full_inferred_triples(&store),
+                "{label} noop parity"
+            );
+        }
+    }
+
+    #[test]
+    fn default_geometry_changes_refuses_derived_batch_indexing_atomically_and_retries_identically()
+    {
+        const N: usize = 512;
+        const PRE: usize = 16;
+        const KILL_COUNT: usize = 8;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let (has, default) = geo_preds(&mut txn);
+        let mut pre_pairs = Vec::with_capacity(PRE);
+        for i in 0..PRE {
+            let f = intern(&mut txn, &format!("http://ex.org/idxref_pre_f/{i}")).0;
+            let g = intern(&mut txn, &format!("http://ex.org/idxref_pre_g/{i}")).0;
+            txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+            if i < KILL_COUNT {
+                // Newly stated explicit default moves these from derived tier to base tier (kills).
+                txn.insert([Id(f), default, Id(g), Id::DEFAULT_GRAPH])
+                    .unwrap();
+            }
+            pre_pairs.push((f, g));
+        }
+        let mut withdrawn_pairs = Vec::with_capacity(N);
+        for i in 0..N {
+            let f = intern(&mut txn, &format!("http://ex.org/idxref_wd_f/{i}")).0;
+            let g = intern(&mut txn, &format!("http://ex.org/idxref_wd_g/{i}")).0;
+            // Explicit default was withdrawn; only geo:hasGeometry remains in base.
+            txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+            withdrawn_pairs.push((f, g));
+        }
+        txn.commit().unwrap();
+        let snap = store.snapshot();
+
+        let make_warm_closure = |budget: &Arc<Budget>| {
+            let terms = Terms::new_in(snap.clone(), budget).unwrap();
+            let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+            let mut graph = graph::Graph::with_base_in(Arc::new(base), budget).unwrap();
+            let pre_defaults: Vec<[u64; 3]> =
+                pre_pairs.iter().map(|&(f, g)| [f, default.0, g]).collect();
+            graph.try_add_batch(pre_defaults.iter().copied()).unwrap();
+            let mut closure = incremental::Closure::new(graph, terms).unwrap();
+            for t in &pre_defaults {
+                let r = closure.graph.position(t).expect("seeded pre-default row");
+                closure.set_flag_with(r, true, true).unwrap();
+            }
+            let mut of = FxHashMap::with_capacity_and_hasher(PRE, Default::default());
+            for &(f, g) in &pre_pairs {
+                of.insert(f, g);
+            }
+            closure.defaults = Some(incremental::Defaults::new(default.0, of));
+            let _ = geo_ids(&closure.terms).unwrap();
+            closure.put_lookups(lookups::Lookups::new(budget, 0));
+            closure.settle().unwrap();
+            closure
+        };
+
+        let make_changes = || maintain::Changes {
+            base_added: pre_pairs[..KILL_COUNT]
+                .iter()
+                .map(|&(f, g)| [f, default.0, g])
+                .collect(),
+            base_removed: withdrawn_pairs
+                .iter()
+                .map(|&(f, g)| [f, default.0, g])
+                .collect(),
+            ..Default::default()
+        };
+
+        type DefaultsSnap = Option<(u64, usize, Vec<(u64, u64)>)>;
+        let snap_defaults = |c: &incremental::Closure| -> DefaultsSnap {
+            c.defaults.as_ref().map(|d| {
+                let mut pairs: Vec<(u64, u64)> = d.of.iter().map(|(&f, &g)| (f, g)).collect();
+                pairs.sort_unstable();
+                (d.pred, d.phys_cap(), pairs)
+            })
+        };
+        let rel_run_counts = |c: &incremental::Closure| -> Option<(usize, usize)> {
+            c.graph
+                .tier()
+                .rel(default.0)
+                .map(|r| (r.subj.runs().len(), r.obj.runs().len()))
+        };
+        let all_probe_pairs: Vec<(u64, u64)> = pre_pairs
+            .iter()
+            .chain(withdrawn_pairs.iter())
+            .copied()
+            .collect();
+        type OrderProbes = (Vec<Vec<[u64; 3]>>, Vec<Vec<[u64; 3]>>);
+        let probe_subj_and_obj = |c: &incremental::Closure| -> OrderProbes {
+            let hi = c.graph.len();
+            let subj_hits = all_probe_pairs
+                .iter()
+                .map(|&(f, _)| {
+                    let mut v: Vec<[u64; 3]> = c
+                        .graph
+                        .cands(Some(f), Some(default.0), None, 0, hi)
+                        .iter()
+                        .filter(|&id| c.graph.alive(id))
+                        .map(|id| c.graph.triple(id))
+                        .collect();
+                    v.sort_unstable();
+                    v
+                })
+                .collect();
+            let obj_hits = all_probe_pairs
+                .iter()
+                .map(|&(_, g)| {
+                    let mut v: Vec<[u64; 3]> = c
+                        .graph
+                        .cands(None, Some(default.0), Some(g), 0, hi)
+                        .iter()
+                        .filter(|&id| c.graph.alive(id))
+                        .map(|id| c.graph.triple(id))
+                        .collect();
+                    v.sort_unstable();
+                    v
+                })
+                .collect();
+            (subj_hits, obj_hits)
+        };
+
+        // Probe exact peak with a small-step budget and capture the clean reference outcome.
+        let probe_budget = Budget::new(Some(1 << 20));
+        let mut probe_closure = make_warm_closure(&probe_budget);
+        let base_used = probe_budget.used();
+        let probe_base = probe_closure.graph.base_arc().unwrap();
+        let mut probe_ch = make_changes();
+        let (fresh_touched, fresh_th) = default_geometry_changes(
+            &probe_base,
+            &mut probe_closure,
+            &mut probe_ch,
+            &probe_budget,
+            &ReasonOptions::default(),
+        )
+        .unwrap();
+        let peak_delta = probe_budget.peak() - base_used;
+        let fresh_probes = probe_subj_and_obj(&probe_closure);
+        let fresh_outcome = (
+            fresh_touched,
+            snap_defaults(&probe_closure),
+            probe_closure.live().collect::<Vec<_>>(),
+            probe_ch.base_added.clone(),
+            probe_ch.base_removed.clone(),
+            rel_run_counts(&probe_closure),
+        );
+        drop(fresh_th);
+        drop(probe_base);
+        drop(probe_closure);
+        assert_eq!(probe_budget.used(), 0);
+
+        // Pin the exact `rel_obj` order-index admission boundary inside `prepare_batch`:
+        // `rel_subj` retains `run_bytes` after releasing `sort_bytes(N)`, so `rel_obj`'s
+        // peak is `run_bytes` above `rel_subj`'s peak. Placing the limit `run_bytes / 2`
+        // below the full peak admits all row/shard/bitmap/defaults/cancel staging AND the
+        // complete `rel_subj` run, then refuses specifically on `rel_obj` order indexing.
+        let run_bytes = tier::run::Run::bytes_for(N);
+        let sort_bytes = tier::compact::sort_bytes(N);
+        assert!(
+            peak_delta > run_bytes * 2 + sort_bytes,
+            "expected peak_delta ({peak_delta}) > 2 * run_bytes ({}) + sort_bytes ({sort_bytes})",
+            run_bytes * 2
+        );
+        let tight_limit = base_used + peak_delta - (run_bytes / 2);
+        let tight_budget = Budget::new(Some(tight_limit));
+        let mut closure = make_warm_closure(&tight_budget);
+        let used_before = tight_budget.used();
+        let defaults_before = snap_defaults(&closure);
+        let graph_len_before = closure.graph.len();
+        let graph_live_before = closure.graph.live();
+        let graph_heap_before = closure.graph.heap_bytes();
+        let rel_runs_before = rel_run_counts(&closure);
+        let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+        let probes_before = probe_subj_and_obj(&closure);
+        let mut ch = make_changes();
+        let added_before = ch.base_added.clone();
+        let removed_before = ch.base_removed.clone();
+
+        let base = closure.graph.base_arc().unwrap();
+        let err = default_geometry_changes(
+            &base,
+            &mut closure,
+            &mut ch,
+            &tight_budget,
+            &ReasonOptions::default(),
+        )
+        .expect_err("tight budget at rel_obj order-index boundary must refuse");
+        let mem_err = err
+            .downcast_ref::<MemoryLimitExceeded>()
+            .unwrap_or_else(|| panic!("expected MemoryLimitExceeded, got: {err:#}"));
+        assert!(
+            mem_err
+                .context
+                .contains("reconciling the GeoSPARQL default geometries): object order"),
+            "expected refusal specifically during object-order indexing, got: {mem_err}"
+        );
+        // Confirm execution completed `rel_subj` order indexing and refused specifically
+        // at the `rel_obj` order-index admission boundary (above `peak_delta - run_bytes`,
+        // allowing for step-credit rounding difference between 1 MiB and tight budgets).
+        let rel_subj_floor = used_before + peak_delta - run_bytes;
+        assert!(
+            tight_budget.peak() >= rel_subj_floor.saturating_sub(512)
+                && tight_budget.peak() <= tight_limit
+                && tight_limit - tight_budget.peak() < run_bytes,
+            "expected refusal pinned at rel_obj order indexing (peak={}, rel_subj_floor={rel_subj_floor}, tight_limit={tight_limit}, run_bytes={run_bytes})",
+            tight_budget.peak()
+        );
+
+        // Full atomicity check: live graph, runs, subject/object probes, flags, defaults,
+        // and change vectors are completely untouched.
+        assert_eq!(snap_defaults(&closure), defaults_before);
+        assert_eq!(closure.graph.len(), graph_len_before);
+        assert_eq!(closure.graph.live(), graph_live_before);
+        assert_eq!(closure.graph.heap_bytes(), graph_heap_before);
+        assert_eq!(rel_run_counts(&closure), rel_runs_before);
+        assert_eq!(closure.live().collect::<Vec<_>>(), live_before);
+        assert_eq!(probe_subj_and_obj(&closure), probes_before);
+        assert_eq!(ch.base_added, added_before);
+        assert_eq!(ch.base_removed, removed_before);
+        drop(base);
+
+        // Retry the SAME closure and change vectors on a sufficient budget and verify
+        // bit-for-bit identical output and subject/object probe parity with the fresh run.
+        let retry_budget = Budget::new(Some(1 << 20));
+        closure.set_budget(&retry_budget).unwrap();
+        assert_eq!(tight_budget.used(), 0, "no budget leak on refusal");
+        closure.put_lookups(lookups::Lookups::new(&retry_budget, 0));
+        let retry_base = closure.graph.base_arc().unwrap();
+        let (retry_touched, retry_th) = default_geometry_changes(
+            &retry_base,
+            &mut closure,
+            &mut ch,
+            &retry_budget,
+            &ReasonOptions::default(),
+        )
+        .expect("retry after derived-batch indexing refusal must succeed");
+        let retry_outcome = (
+            retry_touched,
+            snap_defaults(&closure),
+            closure.live().collect::<Vec<_>>(),
+            ch.base_added.clone(),
+            ch.base_removed.clone(),
+            rel_run_counts(&closure),
+        );
+        assert_eq!(retry_outcome, fresh_outcome);
+        assert_eq!(probe_subj_and_obj(&closure), fresh_probes);
+        // Spot-check that killed pre-defaults are absent and restored defaults are present
+        // in both subject and object order probes.
+        for &(f, g) in &pre_pairs[..KILL_COUNT] {
+            assert!(
+                closure
+                    .graph
+                    .cands(Some(f), Some(default.0), None, 0, closure.graph.len())
+                    .iter()
+                    .all(|id| !closure.graph.alive(id))
+            );
+            assert!(
+                closure
+                    .graph
+                    .cands(None, Some(default.0), Some(g), 0, closure.graph.len())
+                    .iter()
+                    .all(|id| !closure.graph.alive(id))
+            );
+        }
+        for &(f, g) in &withdrawn_pairs {
+            assert_eq!(
+                closure
+                    .graph
+                    .cands(Some(f), Some(default.0), None, 0, closure.graph.len())
+                    .iter()
+                    .filter(|&id| closure.graph.alive(id))
+                    .map(|id| closure.graph.triple(id))
+                    .collect::<Vec<_>>(),
+                vec![[f, default.0, g]]
+            );
+            assert_eq!(
+                closure
+                    .graph
+                    .cands(None, Some(default.0), Some(g), 0, closure.graph.len())
+                    .iter()
+                    .filter(|&id| closure.graph.alive(id))
+                    .map(|id| closure.graph.triple(id))
+                    .collect::<Vec<_>>(),
+                vec![[f, default.0, g]]
+            );
+        }
+        drop(retry_th);
+        drop(retry_base);
+        drop(closure);
+        assert_eq!(retry_budget.used(), 0);
+    }
+
+    #[test]
+    fn default_geometry_changes_cancellation_during_preparation_preserves_state_and_retries_identically()
+     {
+        const N: usize = 64;
+        const PRE: usize = 12;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let (has, default) = geo_preds(&mut txn);
+        let mut pre_pairs = Vec::with_capacity(PRE);
+        for i in 0..PRE {
+            let f = intern(&mut txn, &format!("http://ex.org/cancel_pre_f/{i}")).0;
+            let g = intern(&mut txn, &format!("http://ex.org/cancel_pre_g/{i}")).0;
+            txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+            if i < 4 {
+                txn.insert([Id(f), default, Id(g), Id::DEFAULT_GRAPH])
+                    .unwrap();
+            }
+            pre_pairs.push((f, g));
+        }
+        let mut wd_pairs = Vec::with_capacity(N);
+        for i in 0..N {
+            let f = intern(&mut txn, &format!("http://ex.org/cancel_wd_f/{i}")).0;
+            let g = intern(&mut txn, &format!("http://ex.org/cancel_wd_g/{i}")).0;
+            txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+            wd_pairs.push((f, g));
+        }
+        txn.commit().unwrap();
+        let snap = store.snapshot();
+
+        let make_changes = || maintain::Changes {
+            base_added: pre_pairs[..4]
+                .iter()
+                .map(|&(f, g)| [f, default.0, g])
+                .collect(),
+            base_removed: wd_pairs.iter().map(|&(f, g)| [f, default.0, g]).collect(),
+            ..Default::default()
+        };
+
+        type DefaultsSnap = Option<(u64, usize, Vec<(u64, u64)>)>;
+        let snap_defaults = |c: &incremental::Closure| -> DefaultsSnap {
+            c.defaults.as_ref().map(|d| {
+                let mut pairs: Vec<(u64, u64)> = d.of.iter().map(|(&f, &g)| (f, g)).collect();
+                pairs.sort_unstable();
+                (d.pred, d.phys_cap(), pairs)
+            })
+        };
+
+        for warm in [true, false] {
+            let make_state = |budget: &Arc<Budget>| {
+                let pre_defaults: Vec<[u64; 3]> =
+                    pre_pairs.iter().map(|&(f, g)| [f, default.0, g]).collect();
+                make_closure(snap.clone(), budget, &pre_defaults, warm, default.0)
+            };
+
+            // Measure total check polls and clean reference outcome.
+            let ref_budget = Budget::new(Some(1 << 20));
+            let mut ref_closure = make_state(&ref_budget);
+            let ref_base = ref_closure.graph.base_arc().unwrap();
+            let mut ref_ch = make_changes();
+            let mut total_checks = 0usize;
+            let (ref_touched, ref_th) = default_geometry_changes_controlled(
+                &ref_base,
+                &mut ref_closure,
+                &mut ref_ch,
+                &ref_budget,
+                || {
+                    total_checks += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(
+                total_checks > 10,
+                "warm={warm}: expected multiple cancellation poll points, got {total_checks}"
+            );
+            let ref_outcome = (
+                ref_touched,
+                snap_defaults(&ref_closure),
+                ref_closure.live().collect::<Vec<_>>(),
+                ref_ch.base_added.clone(),
+                ref_ch.base_removed.clone(),
+            );
+            drop(ref_th);
+            drop(ref_base);
+            drop(ref_closure);
+            assert_eq!(ref_budget.used(), 0);
+
+            // Cancel both mid-preparation (during probes / restored scan) and on the final
+            // pre-publish poll, asserting exact working-state preservation and clean retry.
+            for cancel_at in [total_checks / 2, total_checks] {
+                let budget = Budget::new(Some(1 << 20));
+                let mut closure = make_state(&budget);
+                closure.put_lookups(lookups::Lookups::new(&budget, 0));
+                let base = closure.graph.base_arc().unwrap();
+                let mut ch = make_changes();
+
+                let used_before = budget.used();
+                let defaults_before = snap_defaults(&closure);
+                let graph_len_before = closure.graph.len();
+                let graph_live_before = closure.graph.live();
+                let graph_heap_before = closure.graph.heap_bytes();
+                let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+                let added_before = ch.base_added.clone();
+                let removed_before = ch.base_removed.clone();
+
+                let mut seen = 0usize;
+                let err = default_geometry_changes_controlled(
+                    &base,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    || {
+                        seen += 1;
+                        if seen >= cancel_at {
+                            anyhow::bail!("reasoning cancelled");
+                        }
+                        Ok(())
+                    },
+                )
+                .expect_err("cancellation during preparation must abort");
+                assert!(
+                    err.to_string().contains("reasoning cancelled"),
+                    "warm={warm} cancel_at={cancel_at}: unexpected error: {err:#}"
+                );
+                assert_eq!(seen, cancel_at);
+
+                // Working state before and after cancellation must match identically.
+                assert_eq!(snap_defaults(&closure), defaults_before);
+                assert_eq!(closure.graph.len(), graph_len_before);
+                assert_eq!(closure.graph.live(), graph_live_before);
+                assert_eq!(closure.graph.heap_bytes(), graph_heap_before);
+                assert_eq!(closure.live().collect::<Vec<_>>(), live_before);
+                assert_eq!(ch.base_added, added_before);
+                assert_eq!(ch.base_removed, removed_before);
+                assert_eq!(
+                    budget.used(),
+                    used_before,
+                    "warm={warm} cancel_at={cancel_at}: no budget leak on cancellation"
+                );
+
+                // Retry without cancellation on the SAME closure and change vectors.
+                let (retry_touched, retry_th) = default_geometry_changes(
+                    &base,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    &ReasonOptions::default(),
+                )
+                .expect("retry after cancellation must succeed");
+                let retry_outcome = (
+                    retry_touched,
+                    snap_defaults(&closure),
+                    closure.live().collect::<Vec<_>>(),
+                    ch.base_added.clone(),
+                    ch.base_removed.clone(),
+                );
+                assert_eq!(retry_outcome, ref_outcome);
+                drop(retry_th);
+                drop(base);
+                drop(closure);
+                assert_eq!(budget.used(), 0);
+            }
+        }
+
+        // Also verify live `ReasonOptions.cancel` flag flows directly through `default_geometry_changes`.
+        {
+            let budget = Budget::new(Some(1 << 20));
+            let pre_defaults: Vec<[u64; 3]> =
+                pre_pairs.iter().map(|&(f, g)| [f, default.0, g]).collect();
+            let mut closure = make_closure(snap.clone(), &budget, &pre_defaults, true, default.0);
+            let base = closure.graph.base_arc().unwrap();
+            let mut ch = make_changes();
+            let defaults_before = snap_defaults(&closure);
+            let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+            let added_before = ch.base_added.clone();
+            let removed_before = ch.base_removed.clone();
+            let cancel_opts = ReasonOptions {
+                cancel: Some(Arc::new(AtomicBool::new(true))),
+                ..Default::default()
+            };
+            let err = default_geometry_changes(&base, &mut closure, &mut ch, &budget, &cancel_opts)
+                .expect_err("pre-cancelled ReasonOptions must abort default_geometry_changes");
+            assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+            assert_eq!(snap_defaults(&closure), defaults_before);
+            assert_eq!(closure.live().collect::<Vec<_>>(), live_before);
+            assert_eq!(ch.base_added, added_before);
+            assert_eq!(ch.base_removed, removed_before);
+            drop(base);
+            drop(closure);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn default_geometry_changes_shard_tombstone_reuse_preserves_physical_accounting() {
+        // Reproduces hashbrown tombstone reuse across a 16/32 bucket sizing boundary:
+        // on a 32-bucket shard (nominal cap 28), inserting 27 entries leaves growth_left = 1,
+        // and killing 14 tombstone-producing entries drives `len = 13, capacity = 14` while
+        // keeping all 32 buckets physically allocated (`allocation_size()` unchanged).
+        // A non-grown `commit_batch` insert reusing a deleted slot bumps `capacity()` from
+        // 14 to 15 without reallocating; physical allocation tracking must not underflow.
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let (has, default) = geo_preds(&mut txn);
+        let dummy_p = intern(&mut txn, "http://ex.org/tomb_shard/p").0;
+
+        let mut shard0_seed: Vec<[u64; 3]> = Vec::new();
+        let mut shard0_candidates: Vec<(u64, u64)> = Vec::new();
+        let mut idx = 0usize;
+        while shard0_seed.len() < 256 || shard0_candidates.len() < 64 {
+            let s = intern(&mut txn, &format!("http://ex.org/tomb_shard/s/{idx}")).0;
+            let o = intern(&mut txn, &format!("http://ex.org/tomb_shard/o/{idx}")).0;
+            idx += 1;
+            let t_dummy = [s, dummy_p, o];
+            if shard0_seed.len() < 256 && graph::Graph::shard_of(&t_dummy) == 0 {
+                shard0_seed.push(t_dummy);
+            }
+            let t_def = [s, default.0, o];
+            if shard0_candidates.len() < 64 && graph::Graph::shard_of(&t_def) == 0 {
+                shard0_candidates.push((s, o));
+            }
+        }
+        // Populate `hasGeometry` for the candidate features so withdrawing their explicit
+        // default makes them synthetic defaults entering `closure.graph` via `to_add`.
+        for &(f, g) in &shard0_candidates {
+            txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let snap = store.snapshot();
+        let alloc_32 = sparkles_budget::sizes::table_bytes_for::<u32>(28);
+        assert_eq!(sparkles_budget::sizes::buckets(28), 32);
+        assert_eq!(sparkles_budget::sizes::buckets(14), 16);
+        assert_eq!(sparkles_budget::sizes::buckets(15), 32);
+
+        // Pick a candidate whose insertion into a 13-live / cap-14 (`growth_left == 1`)
+        // 32-bucket shard reuses a DELETED tombstone slot (so `capacity()` jumps 14 -> 15
+        // without reallocating).
+        let mut found_boundary_jump = false;
+        for &(cand_f, cand_g) in &shard0_candidates {
+            let budget = Budget::new(Some(1 << 20));
+            let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+            let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+            let mut graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
+            // Fill shard 0 to 27 live entries (32 buckets, growth_left = 1, capacity = 28).
+            graph
+                .try_add_batch(shard0_seed[..27].iter().copied())
+                .unwrap();
+            let (len, cap, alloc) = graph.index_shard_stats(0);
+            assert_eq!(len, 27);
+            assert_eq!(cap, 28);
+            assert_eq!(alloc, alloc_32);
+
+            // Churn shard 0 while keeping `growth_left == 1` (`len == cap - 1`) until
+            // tombstones drive `len == 13, capacity == 14` with all 32 buckets live.
+            let mut live_seed: Vec<usize> = (0..27).collect();
+            let mut next_seed = 27usize;
+            let mut cursor = 0usize;
+            while cursor < live_seed.len() && next_seed < shard0_seed.len() {
+                let (cur_len, cur_cap, cur_alloc) = graph.index_shard_stats(0);
+                assert_eq!(cur_alloc, alloc_32);
+                if cur_cap == 14 && cur_len == 13 {
+                    break;
+                }
+                let kill_idx = live_seed[cursor];
+                cursor += 1;
+                graph.kill(&shard0_seed[kill_idx]).unwrap();
+                while next_seed < shard0_seed.len() {
+                    let (l, c, a) = graph.index_shard_stats(0);
+                    assert_eq!(a, alloc_32);
+                    if c - l <= 1 {
+                        break;
+                    }
+                    graph.try_add_batch([shard0_seed[next_seed]]).unwrap();
+                    live_seed.push(next_seed);
+                    next_seed += 1;
+                }
+            }
+            let (len_before, cap_before, alloc_before) = graph.index_shard_stats(0);
+            assert_eq!(
+                (len_before, cap_before, alloc_before),
+                (13, 14, alloc_32),
+                "expected 32-bucket shard with 13 live entries and capacity 14 (growth_left=1)"
+            );
+
+            let mut closure = incremental::Closure::new(graph, terms).unwrap();
+            closure.defaults = Some(incremental::Defaults::new(default.0, FxHashMap::default()));
+            closure.put_lookups(lookups::Lookups::new(&budget, 0));
+            closure.settle().unwrap();
+            let base = closure.graph.base_arc().unwrap();
+            let mut ch = maintain::Changes {
+                base_removed: vec![[cand_f, default.0, cand_g]],
+                ..Default::default()
+            };
+            let (touched, th) = default_geometry_changes(
+                &base,
+                &mut closure,
+                &mut ch,
+                &budget,
+                &ReasonOptions::default(),
+            )
+            .expect("tombstone reuse across 14->15 capacity boundary must not underflow");
+            assert_eq!(touched, vec![[cand_f, default.0, cand_g]]);
+            let (len_after, cap_after, alloc_after) = closure.graph.index_shard_stats(0);
+            assert_eq!(len_after, 14);
+            assert_eq!(alloc_after, alloc_32);
+            closure.try_settle().unwrap();
+            drop(th);
+            drop(base);
+            drop(closure);
+            assert_eq!(budget.used(), 0);
+            if cap_after == 15 {
+                found_boundary_jump = true;
+                break;
+            }
+        }
+        assert!(
+            found_boundary_jump,
+            "expected at least one shard-0 candidate to reuse a tombstone and bump capacity 14 -> 15"
+        );
+    }
+
+    #[test]
+    fn default_geometry_changes_cancellation_polls_filtered_scan_and_large_preparation() {
+        // 1. Filtered-out scan: thousands of rows in an excluded named graph must poll
+        //    cancellation mid-scan inside the restored `hasGeometry` property scan
+        //    (`Base::for_each_metered`), aborting after inspecting excluded rows while
+        //    raw rows still remain.
+        {
+            const EXCLUDED_ROWS: usize = 3_500;
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, _default) = geo_preds(&mut txn);
+            let included = intern(&mut txn, "http://ex.org/cancel_in");
+            let excluded = intern(&mut txn, "http://ex.org/cancel_excl");
+            for i in 0..EXCLUDED_ROWS {
+                let f = intern(&mut txn, &format!("http://ex.org/excl_f/{i}"));
+                let g = intern(&mut txn, &format!("http://ex.org/excl_g/{i}"));
+                txn.insert([f, has, g, excluded]).unwrap();
+            }
+            let f_in = intern(&mut txn, "http://ex.org/incl_f");
+            let g_in = intern(&mut txn, "http://ex.org/incl_g");
+            txn.insert([f_in, has, g_in, included]).unwrap();
+            txn.commit().unwrap();
+
+            let snap = store.snapshot();
+            let budget = Budget::new(Some(4 << 20));
+            let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+            let base = facts::Base::new(snap.clone(), &[included]).unwrap();
+            let graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
+            let mut closure = incremental::Closure::new(graph, terms).unwrap();
+            closure.defaults = None;
+            closure.put_lookups(lookups::Lookups::new(&budget, 0));
+            closure.settle().unwrap();
+            let base_arc = closure.graph.base_arc().unwrap();
+            let mut ch = maintain::Changes {
+                base_added: vec![[f_in.0, has.0, g_in.0]],
+                ..Default::default()
+            };
+            let used_before = budget.used();
+            let added_before = ch.base_added.clone();
+
+            let _scan_guard = track_geo_scan_raw_rows();
+            let err = default_geometry_changes_controlled(
+                &base_arc,
+                &mut closure,
+                &mut ch,
+                &budget,
+                || {
+                    if read_geo_scan_raw_rows() >= 1_024 {
+                        anyhow::bail!("reasoning cancelled");
+                    }
+                    Ok(())
+                },
+            )
+            .expect_err("filtered-out scan must abort mid-scan on cancellation");
+            let seen = read_geo_scan_raw_rows();
+            assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+            assert!(
+                (1_024..EXCLUDED_ROWS).contains(&seen),
+                "expected cancellation strictly inside the excluded-graph raw scan (1024 <= seen < {EXCLUDED_ROWS}), got seen={seen}"
+            );
+            assert!(closure.defaults.is_none());
+            assert_eq!(ch.base_added, added_before);
+            assert_eq!(budget.used(), used_before);
+            drop(_scan_guard);
+            drop(base_arc);
+            drop(closure);
+            assert_eq!(budget.used(), 0);
+        }
+
+        // 2. Large preparation stage: dead-row `ids` recount, dead-row merge compaction
+        //    (`compact::merged_controlled`), dropped-key ghost construction, and new-batch
+        //    sorting (`compact::sorted_controlled`) each poll cancellation mid-loop with
+        //    work remaining, preserve live graph/defaults/change state, and retry identically.
+        {
+            const SEED_PER_RUN: usize = 1_500;
+            const SEED_TOTAL: usize = SEED_PER_RUN * 2;
+            const SEED_DEAD: usize = 1_200; // 1200 * 4 >= 3000 -> triggers ids_retain_alive + ghost compaction
+            const BATCH: usize = 1_500;
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let mut pairs = Vec::with_capacity(BATCH);
+            for i in 0..BATCH {
+                let f = intern(&mut txn, &format!("http://ex.org/large_prep_f/{i}")).0;
+                let g = intern(&mut txn, &format!("http://ex.org/large_prep_g/{i}")).0;
+                txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+                pairs.push((f, g));
+            }
+            let mut seed_runs = Vec::with_capacity(SEED_TOTAL);
+            for i in 0..SEED_TOTAL {
+                let f = intern(&mut txn, &format!("http://ex.org/large_seed_f/{i}")).0;
+                let g = intern(&mut txn, &format!("http://ex.org/large_seed_g/{i}")).0;
+                seed_runs.push([f, default.0, g]);
+            }
+            txn.commit().unwrap();
+            let snap = store.snapshot();
+
+            let make_large_closure = |budget: &Arc<Budget>| {
+                let terms = Terms::new_in(snap.clone(), budget).unwrap();
+                let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+                let mut graph = graph::Graph::with_base_in(Arc::new(base), budget).unwrap();
+                // Two runs + >=25% killed rows + floor = u32::MAX exercises ids recount,
+                // dead-row merge compaction, dropped-key ghost construction, and batch sort.
+                graph
+                    .try_add_batch(seed_runs[..SEED_PER_RUN].iter().copied())
+                    .unwrap();
+                graph
+                    .try_add_batch(seed_runs[SEED_PER_RUN..].iter().copied())
+                    .unwrap();
+                for row in 0..(SEED_DEAD / 2) {
+                    assert!(graph.kill(&seed_runs[row]).unwrap());
+                    assert!(graph.kill(&seed_runs[SEED_PER_RUN + row]).unwrap());
+                }
+                graph.set_compaction_floor(u32::MAX);
+                let mut closure = incremental::Closure::new(graph, terms).unwrap();
+                closure.defaults =
+                    Some(incremental::Defaults::new(default.0, FxHashMap::default()));
+                closure.put_lookups(lookups::Lookups::new(budget, 0));
+                closure.settle().unwrap();
+                closure
+            };
+            let make_ch = || maintain::Changes {
+                base_removed: pairs.iter().map(|&(f, g)| [f, default.0, g]).collect(),
+                ..Default::default()
+            };
+
+            let ref_budget = Budget::new(Some(16 << 20));
+            let mut ref_closure = make_large_closure(&ref_budget);
+            let ref_base = ref_closure.graph.base_arc().unwrap();
+            let mut ref_ch = make_ch();
+            let _ref_guard = tier::track_order_prep_progress();
+            let (ref_touched, ref_th) = default_geometry_changes_controlled(
+                &ref_base,
+                &mut ref_closure,
+                &mut ref_ch,
+                &ref_budget,
+                || Ok(()),
+            )
+            .unwrap();
+            let total = tier::read_order_prep_progress();
+            drop(_ref_guard);
+            let alive_per_order = SEED_TOTAL - SEED_DEAD;
+            assert_eq!(
+                total.recount_visited, SEED_TOTAL,
+                "expected full dead-row ids recount across {SEED_TOTAL} seed rows"
+            );
+            assert_eq!(
+                total.merge_emitted,
+                alive_per_order * 2,
+                "expected full dead-row merge emission across rel_subj + rel_obj ({} rows)",
+                alive_per_order * 2
+            );
+            assert_eq!(
+                total.ghost_checked,
+                SEED_DEAD * 2,
+                "expected full dropped-key ghost checks across rel_subj + rel_obj ({} keys)",
+                SEED_DEAD * 2
+            );
+            assert!(
+                total.sort_compared >= BATCH * 2,
+                "expected sort comparisons across rel_subj + rel_obj (>= {}), got {}",
+                BATCH * 2,
+                total.sort_compared
+            );
+            let ref_live: Vec<([u64; 3], bool)> = ref_closure.live().collect();
+            drop(ref_th);
+            drop(ref_base);
+            drop(ref_closure);
+            assert_eq!(ref_budget.used(), 0);
+
+            #[derive(Clone, Copy)]
+            enum Stage {
+                Recount,
+                Merge,
+                Ghost,
+                Sort,
+            }
+            for (name, stage) in [
+                ("ids recount", Stage::Recount),
+                ("dead-row merge compaction", Stage::Merge),
+                ("dropped-key ghost construction", Stage::Ghost),
+                ("new-batch sort", Stage::Sort),
+            ] {
+                let budget = Budget::new(Some(16 << 20));
+                let mut closure = make_large_closure(&budget);
+                let base = closure.graph.base_arc().unwrap();
+                let mut ch = make_ch();
+                let used_before = budget.used();
+                let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+                let len_before = closure.graph.len();
+                let heap_before = closure.graph.heap_bytes();
+                let removed_before = ch.base_removed.clone();
+
+                let _prep_guard = tier::track_order_prep_progress();
+                let err = default_geometry_changes_controlled(
+                    &base,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    || {
+                        let p = tier::read_order_prep_progress();
+                        let hit = match stage {
+                            Stage::Recount => p.recount_visited >= 1_024,
+                            Stage::Merge => p.merge_emitted >= 1_024,
+                            Stage::Ghost => p.ghost_checked >= 1_024,
+                            Stage::Sort => p.sort_compared >= 1_024,
+                        };
+                        if hit {
+                            anyhow::bail!("reasoning cancelled");
+                        }
+                        Ok(())
+                    },
+                )
+                .expect_err("cancellation mid-preparation stage must abort");
+                let p = tier::read_order_prep_progress();
+                drop(_prep_guard);
+
+                assert!(
+                    err.to_string().contains("reasoning cancelled"),
+                    "{name}: {err:#}"
+                );
+                let (done, order_limit) = match stage {
+                    Stage::Recount => (p.recount_visited, SEED_TOTAL),
+                    Stage::Merge => (p.merge_emitted, alive_per_order),
+                    Stage::Ghost => (p.ghost_checked, SEED_DEAD),
+                    Stage::Sort => (p.sort_compared, total.sort_compared / 2),
+                };
+                assert!(
+                    done >= 1_024 && done < order_limit,
+                    "{name}: expected cancellation mid-loop inside first order (1024 <= done < {order_limit}), got done={done} (progress={p:?}, total={total:?})"
+                );
+                match stage {
+                    Stage::Recount => {
+                        assert_eq!(p.merge_emitted, 0, "{name}");
+                        assert_eq!(p.ghost_checked, 0, "{name}");
+                        assert_eq!(p.sort_compared, 0, "{name}");
+                    }
+                    Stage::Merge => {
+                        assert_eq!(p.recount_visited, SEED_TOTAL, "{name}");
+                        assert_eq!(p.ghost_checked, 0, "{name}");
+                        assert_eq!(p.sort_compared, 0, "{name}");
+                    }
+                    Stage::Ghost => {
+                        assert_eq!(p.merge_emitted, alive_per_order, "{name}");
+                        assert_eq!(p.sort_compared, 0, "{name}");
+                    }
+                    Stage::Sort => {
+                        assert_eq!(p.merge_emitted, alive_per_order, "{name}");
+                        assert_eq!(p.ghost_checked, SEED_DEAD, "{name}");
+                    }
+                }
+                assert_eq!(closure.graph.len(), len_before, "{name}");
+                assert_eq!(closure.graph.heap_bytes(), heap_before, "{name}");
+                assert_eq!(closure.live().collect::<Vec<_>>(), live_before, "{name}");
+                assert_eq!(ch.base_removed, removed_before, "{name}");
+                assert_eq!(budget.used(), used_before, "{name}");
+
+                let (retry_touched, retry_th) = default_geometry_changes(
+                    &base,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    &ReasonOptions::default(),
+                )
+                .expect("retry after preparation cancellation must succeed");
+                assert_eq!(retry_touched, ref_touched, "{name}");
+                assert_eq!(closure.live().collect::<Vec<_>>(), ref_live, "{name}");
+                drop(retry_th);
+                drop(base);
+                drop(closure);
+                assert_eq!(budget.used(), 0, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_geometry_changes_cancellation_polls_radix_sort_flag_merge_and_withdrawals() {
+        // 1. `radix_sort_u64` polls inside uniform diff-mask and chunked copy-back, reuses
+        //    the caller `Held`'s rounded-up credit under a tight budget, and shrinks `Held`
+        //    back on cancellation.
+        {
+            const N: usize = 9_000;
+            let budget = Budget::new(Some(4 << 20));
+            let mut held = Held::new(&budget);
+            let mut uniform = vec![42u64; N];
+            let mut uniform_polls = 0usize;
+            radix_sort_u64(&mut uniform, &mut held, "", &mut || {
+                uniform_polls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                uniform_polls >= 3,
+                "expected multiple polls across {N} uniform u64 values, got {uniform_polls}"
+            );
+
+            // Tight-budget credit reuse: pre-charge `held` so it owns 100% of `budget` with
+            // `step - 1` unused rounded-up credit; a separate `Held` would fail, while
+            // charging the caller's `held` fits the 800-byte scratch buffer cleanly.
+            {
+                const STEP: usize = 1024;
+                const LIMIT: usize = STEP << 14;
+                let tight = Budget::new(Some(LIMIT));
+                let mut tight_held = Held::new(&tight);
+                tight_held.try_grow(LIMIT - STEP).unwrap();
+                tight_held.try_grow(1).unwrap();
+                assert_eq!(tight.used(), LIMIT);
+                let mut small: Vec<u64> = (0..100u64).rev().collect();
+                radix_sort_u64(&mut small, &mut tight_held, "", &mut || Ok(()))
+                    .expect("radix_sort_u64 must reuse caller Held credit under tight budget");
+                assert!(small.windows(2).all(|w| w[0] <= w[1]));
+                assert_eq!(tight_held.bytes(), LIMIT - STEP + 1);
+                drop(tight_held);
+                assert_eq!(tight.used(), 0);
+            }
+
+            // 3 active byte lanes (shifts 0, 8, 16) so final chunked copy-back runs.
+            let mut vals: Vec<u64> = (0..N as u64)
+                .rev()
+                .map(|i| ((i & 0xFF) << 16) | i)
+                .collect();
+            let _guard = track_reconcile_cancel_progress();
+            let err = radix_sort_u64(&mut vals, &mut held, "", &mut || {
+                if read_reconcile_cancel_progress().radix_u64_copyback_rows >= 4_096 {
+                    anyhow::bail!("reasoning cancelled");
+                }
+                Ok(())
+            })
+            .expect_err("radix_sort_u64 must abort mid-copy-back on cancellation");
+            let p = read_reconcile_cancel_progress();
+            drop(_guard);
+            assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+            assert!(
+                (4_096..N).contains(&p.radix_u64_copyback_rows),
+                "expected cancellation strictly mid-copy-back (4096 <= rows < {N}), got {}",
+                p.radix_u64_copyback_rows
+            );
+            assert_eq!(held.bytes(), 0);
+            drop(held);
+            assert_eq!(budget.used(), 0);
+        }
+
+        // 2. `radix_sort_triples_by_subject` reuses caller `Held` credit under a tight
+        //    budget and cancels strictly mid-copy-back while shrinking `Held`.
+        {
+            const N: usize = 9_000;
+            {
+                const STEP: usize = 4096;
+                const LIMIT: usize = STEP << 14;
+                let tight = Budget::new(Some(LIMIT));
+                let mut tight_held = Held::new(&tight);
+                tight_held.try_grow(LIMIT - STEP).unwrap();
+                tight_held.try_grow(1).unwrap();
+                assert_eq!(tight.used(), LIMIT);
+                let mut small: Vec<[u64; 3]> = (0..100u64).rev().map(|i| [i, 7, i + 1]).collect();
+                radix_sort_triples_by_subject(&mut small, &mut tight_held, "", || Ok(()))
+                    .expect("radix_sort_triples_by_subject must reuse caller Held credit");
+                assert!(small.windows(2).all(|w| w[0][0] <= w[1][0]));
+                assert_eq!(tight_held.bytes(), LIMIT - STEP + 1);
+                drop(tight_held);
+                assert_eq!(tight.used(), 0);
+            }
+
+            let budget = Budget::new(Some(4 << 20));
+            let mut held = Held::new(&budget);
+            let mut triples: Vec<[u64; 3]> = (0..N as u64)
+                .rev()
+                .map(|i| [((i & 0xFF) << 16) | i, 7, i + 1])
+                .collect();
+            let _guard = track_reconcile_cancel_progress();
+            let err = radix_sort_triples_by_subject(&mut triples, &mut held, "", || {
+                if read_reconcile_cancel_progress().radix_triple_copyback_rows >= 4_096 {
+                    anyhow::bail!("reasoning cancelled");
+                }
+                Ok(())
+            })
+            .expect_err("radix_sort_triples_by_subject must abort mid-copy-back on cancellation");
+            let p = read_reconcile_cancel_progress();
+            drop(_guard);
+            assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+            assert!(
+                (4_096..N).contains(&p.radix_triple_copyback_rows),
+                "expected cancellation strictly mid-copy-back (4096 <= rows < {N}), got {}",
+                p.radix_triple_copyback_rows
+            );
+            assert_eq!(held.bytes(), 0);
+            drop(held);
+            assert_eq!(budget.used(), 0);
+        }
+
+        // 3. Restored flag-restoration merge inner advance (`changed[ci] < d[0]`) and
+        //    `hasGeometry`-only large `base_removed` withdrawal scan each cancel mid-loop
+        //    through `default_geometry_changes_controlled` with live state preserved.
+        {
+            const SMALL_CHANGED: usize = 2_500;
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let mut removed_has = Vec::with_capacity(SMALL_CHANGED);
+            for i in 0..SMALL_CHANGED {
+                let f = intern(&mut txn, &format!("http://ex.org/small_chg_f/{i}")).0;
+                let g = intern(&mut txn, &format!("http://ex.org/small_chg_g/{i}")).0;
+                removed_has.push([f, has.0, g]);
+            }
+            // Interned last so `f_hi > all small_chg_f` (forcing `changed[ci] < d[0]` to skip
+            // all 2,500 entries in one inner while-loop when `now` contains `f_hi`), plus
+            // `f_new` which produces a `new` default so withdrawal scanning inspects `base_removed`.
+            let f_hi = intern(&mut txn, "http://ex.org/hi_unchanged_f");
+            let g_hi = intern(&mut txn, "http://ex.org/hi_unchanged_g");
+            txn.insert([f_hi, has, g_hi, Id::DEFAULT_GRAPH]).unwrap();
+            let f_new = intern(&mut txn, "http://ex.org/new_default_f");
+            let g_new = intern(&mut txn, "http://ex.org/new_default_g");
+            txn.insert([f_new, has, g_new, Id::DEFAULT_GRAPH]).unwrap();
+            txn.commit().unwrap();
+            let snap = store.snapshot();
+
+            // 3a. Cancel strictly inside the flag-restoration merge inner advance.
+            {
+                let budget = Budget::new(Some(8 << 20));
+                let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+                let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+                let mut graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
+                let hi_row = [f_hi.0, default.0, g_hi.0];
+                graph.try_add_batch(std::iter::once(hi_row)).unwrap();
+                let mut closure = incremental::Closure::new(graph, terms).unwrap();
+                closure.defaults = None;
+                closure.put_lookups(lookups::Lookups::new(&budget, 0));
+                closure.settle().unwrap();
+                let base_arc = closure.graph.base_arc().unwrap();
+                let mut ch = maintain::Changes {
+                    base_added: vec![[f_new.0, has.0, g_new.0]],
+                    base_removed: removed_has.clone(),
+                    ..Default::default()
+                };
+                let used_before = budget.used();
+                let added_before = ch.base_added.clone();
+                let removed_before = ch.base_removed.clone();
+
+                let _guard = track_reconcile_cancel_progress();
+                let err = default_geometry_changes_controlled(
+                    &base_arc,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    || {
+                        if read_reconcile_cancel_progress().flag_merge_skipped >= 1_024 {
+                            anyhow::bail!("reasoning cancelled");
+                        }
+                        Ok(())
+                    },
+                )
+                .expect_err("flag-restoration inner advance must abort on cancellation");
+                let p = read_reconcile_cancel_progress();
+                drop(_guard);
+                assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+                assert!(
+                    (1_024..SMALL_CHANGED).contains(&p.flag_merge_skipped),
+                    "expected cancellation mid flag-merge advance (1024 <= skipped < {SMALL_CHANGED}), got {}",
+                    p.flag_merge_skipped
+                );
+                assert!(closure.defaults.is_none());
+                assert!(!closure.flagged(closure.graph.position(&hi_row).unwrap()));
+                assert_eq!(ch.base_added, added_before);
+                assert_eq!(ch.base_removed, removed_before);
+                assert_eq!(budget.used(), used_before);
+
+                let (touched, th) = default_geometry_changes(
+                    &base_arc,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    &ReasonOptions::default(),
+                )
+                .expect("retry after flag-merge cancellation must succeed");
+                assert_eq!(touched.len(), SMALL_CHANGED + 1);
+                assert_eq!(touched.last(), Some(&[f_new.0, default.0, g_new.0]));
+                assert!(closure.flagged(closure.graph.position(&hi_row).unwrap()));
+                drop(th);
+                drop(base_arc);
+                drop(closure);
+                assert_eq!(budget.used(), 0);
+            }
+
+            // 3b. Cancel strictly inside withdrawal scanning (`CancelIndex::build(&ch.base_removed)`)
+            //     through `default_geometry_changes_controlled` on a `hasGeometry`-only removal batch.
+            {
+                let budget = Budget::new(Some(8 << 20));
+                let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+                let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+                let graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
+                let mut closure = incremental::Closure::new(graph, terms).unwrap();
+                let mut init_of = FxHashMap::default();
+                init_of.insert(f_hi.0, g_hi.0);
+                closure.defaults = Some(incremental::Defaults::new(default.0, init_of));
+                closure.put_lookups(lookups::Lookups::new(&budget, 0));
+                closure.settle().unwrap();
+                let base_arc = closure.graph.base_arc().unwrap();
+                let mut ch = maintain::Changes {
+                    base_added: vec![[f_new.0, has.0, g_new.0]],
+                    base_removed: removed_has,
+                    ..Default::default()
+                };
+                let used_before = budget.used();
+                let added_before = ch.base_added.clone();
+                let removed_before = ch.base_removed.clone();
+
+                let _guard = track_reconcile_cancel_progress();
+                let err = default_geometry_changes_controlled(
+                    &base_arc,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    || {
+                        if read_reconcile_cancel_progress().withdrawal_scan_rows >= 1_024 {
+                            anyhow::bail!("reasoning cancelled");
+                        }
+                        Ok(())
+                    },
+                )
+                .expect_err("withdrawal scan through reconciliation must abort on cancellation");
+                let p = read_reconcile_cancel_progress();
+                drop(_guard);
+                assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+                assert!(
+                    (1_024..SMALL_CHANGED).contains(&p.withdrawal_scan_rows),
+                    "expected cancellation mid withdrawal scan (1024 <= rows < {SMALL_CHANGED}), got {}",
+                    p.withdrawal_scan_rows
+                );
+                assert_eq!(closure.defaults.as_ref().unwrap().of.len(), 1);
+                assert_eq!(ch.base_added, added_before);
+                assert_eq!(ch.base_removed, removed_before);
+                assert_eq!(budget.used(), used_before);
+
+                let (touched, th) = default_geometry_changes(
+                    &base_arc,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    &ReasonOptions::default(),
+                )
+                .expect("retry after withdrawal-scan cancellation must succeed");
+                assert_eq!(touched, vec![[f_new.0, default.0, g_new.0]]);
+                assert_eq!(closure.defaults.as_ref().unwrap().of.len(), 2);
+                drop(th);
+                drop(base_arc);
+                drop(closure);
+                assert_eq!(budget.used(), 0);
+            }
+        }
     }
 }
 

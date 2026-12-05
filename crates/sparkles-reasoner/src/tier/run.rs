@@ -43,6 +43,24 @@ impl Run {
     pub fn from_sorted_counting(
         entries: impl ExactSizeIterator<Item = (u64, u32)>,
     ) -> (Run, usize) {
+        Self::from_sorted_counting_controlled(entries, &mut || Ok(())).expect("infallible control")
+    }
+
+    /// [`from_sorted`](Self::from_sorted), polling `check` periodically during construction.
+    pub fn from_sorted_controlled(
+        entries: impl ExactSizeIterator<Item = (u64, u32)>,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Run> {
+        Ok(Self::from_sorted_counting_controlled(entries, check)?.0)
+    }
+
+    /// [`from_sorted_counting`](Self::from_sorted_counting), polling `check` periodically
+    /// during construction.
+    pub fn from_sorted_counting_controlled(
+        entries: impl ExactSizeIterator<Item = (u64, u32)>,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<(Run, usize)> {
+        check()?;
         let n = entries.len();
         let mut ids = Vec::with_capacity(n);
         let mut fence = Vec::with_capacity(n.div_ceil(FENCE));
@@ -50,6 +68,9 @@ impl Run {
         let (mut lo, mut hi) = (u32::MAX, 0u32);
         let (mut distinct, mut prev) = (0, None);
         for (i, (k, id)) in entries.enumerate() {
+            if i & 0x3FF == 0 {
+                check()?;
+            }
             if prev != Some(k) {
                 distinct += 1;
                 prev = Some(k);
@@ -72,7 +93,7 @@ impl Run {
             lo,
             hi,
         };
-        (run, distinct)
+        Ok((run, distinct))
     }
 
     /// The heap of a run of `n` entries built at that size.

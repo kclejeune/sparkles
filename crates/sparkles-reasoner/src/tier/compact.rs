@@ -264,7 +264,7 @@ impl Iterator for Merge<'_> {
     #[inline]
     fn next(&mut self) -> Option<Entry> {
         let (a, b) = (self.a.get(self.i), self.b.get(self.j));
-        match (a, b) {
+        let out = match (a, b) {
             (Some(&x), Some(&y)) if x <= y => {
                 self.i += 1;
                 Some(x)
@@ -278,7 +278,12 @@ impl Iterator for Merge<'_> {
                 Some(y)
             }
             (None, None) => None,
+        };
+        #[cfg(test)]
+        if out.is_some() {
+            super::bump_order_prep(|p| p.merge_emitted += 1);
         }
+        out
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -288,6 +293,370 @@ impl Iterator for Merge<'_> {
 }
 
 impl ExactSizeIterator for Merge<'_> {}
+
+fn keyed_controlled(
+    ids: &[u32],
+    key: &(impl Fn(u32) -> u64 + Sync),
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<Entry>> {
+    check()?;
+    let mut e: Vec<Entry> = Vec::with_capacity(ids.len());
+    for (i, &id) in ids.iter().enumerate() {
+        if i & 0x3FF == 0 {
+            check()?;
+        }
+        e.push((key(id), id));
+    }
+    Ok(e)
+}
+
+fn sift_down<T: Ord>(slice: &mut [T], mut root: usize, end: usize) {
+    loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            break;
+        }
+        let mut child = left;
+        if left + 1 < end && slice[left + 1] > slice[left] {
+            child = left + 1;
+        }
+        if slice[root] < slice[child] {
+            slice.swap(root, child);
+            root = child;
+        } else {
+            break;
+        }
+    }
+}
+
+fn heapsort_controlled<T: Ord>(
+    slice: &mut [T],
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let n = slice.len();
+    if n < 2 {
+        return Ok(());
+    }
+    for (tick, start) in (0..n / 2).rev().enumerate() {
+        if tick & 0xFF == 0 {
+            check()?;
+        }
+        sift_down(slice, start, n);
+    }
+    for (tick, end) in (1..n).rev().enumerate() {
+        if tick & 0xFF == 0 {
+            check()?;
+        }
+        slice.swap(0, end);
+        sift_down(slice, 0, end);
+    }
+    Ok(())
+}
+
+/// Zero-allocation in-place 3-way introsort polling `check` throughout partitioning and
+/// depth-limited heapsort fallback so large preparation sorts respond promptly to cancellation.
+fn sort_controlled<T: Ord>(
+    slice: &mut [T],
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    const LEAF: usize = 256;
+    if slice.len() <= LEAF {
+        check()?;
+        slice.sort_unstable();
+        return Ok(());
+    }
+    let max_depth = (usize::BITS - slice.len().leading_zeros()) * 2;
+    let mut stack = [(0usize, 0usize, 0u32); 128];
+    let mut top = 1usize;
+    stack[0] = (0, slice.len(), max_depth);
+    while top > 0 {
+        top -= 1;
+        let (lo, hi, depth) = stack[top];
+        check()?;
+        let len = hi - lo;
+        if len <= LEAF {
+            slice[lo..hi].sort_unstable();
+            #[cfg(test)]
+            super::bump_order_prep(|p| {
+                if p.in_batch_sort {
+                    p.sort_compared += len;
+                }
+            });
+            continue;
+        }
+        if depth == 0 {
+            heapsort_controlled(&mut slice[lo..hi], check)?;
+            continue;
+        }
+        let mid = lo + len / 2;
+        if slice[mid] < slice[lo] {
+            slice.swap(lo, mid);
+        }
+        if slice[hi - 1] < slice[lo] {
+            slice.swap(lo, hi - 1);
+        }
+        if slice[mid] < slice[hi - 1] {
+            slice.swap(mid, hi - 1);
+        }
+        let mut lt = lo;
+        let mut i = lo;
+        let mut gt = hi - 1;
+        let mut ticks = 0usize;
+        while i < gt {
+            if ticks & 0x3FF == 0 {
+                check()?;
+            }
+            ticks += 1;
+            #[cfg(test)]
+            super::bump_order_prep(|p| {
+                if p.in_batch_sort {
+                    p.sort_compared += 1;
+                }
+            });
+            match slice[i].cmp(&slice[hi - 1]) {
+                std::cmp::Ordering::Less => {
+                    slice.swap(lt, i);
+                    lt += 1;
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    gt -= 1;
+                    slice.swap(i, gt);
+                }
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                }
+            }
+        }
+        slice.swap(gt, hi - 1);
+        let left = (lo, lt);
+        let right = (gt + 1, hi);
+        if left.1 - left.0 >= right.1 - right.0 {
+            if left.1 - left.0 > 1 {
+                stack[top] = (left.0, left.1, depth - 1);
+                top += 1;
+            }
+            if right.1 - right.0 > 1 {
+                stack[top] = (right.0, right.1, depth - 1);
+                top += 1;
+            }
+        } else {
+            if right.1 - right.0 > 1 {
+                stack[top] = (right.0, right.1, depth - 1);
+                top += 1;
+            }
+            if left.1 - left.0 > 1 {
+                stack[top] = (left.0, left.1, depth - 1);
+                top += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn digit_sorted_controlled(
+    e: Vec<Entry>,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<Entry>> {
+    let Some(&(first, _)) = e.first() else {
+        return Ok(e);
+    };
+    let mut differ = 0u64;
+    for (i, x) in e.iter().enumerate() {
+        if i & 0x3FF == 0 {
+            check()?;
+        }
+        differ |= x.0 ^ first;
+    }
+    let mut src = e;
+    let mut dst: Vec<Entry> = Vec::with_capacity(src.len());
+    let mask = (BUCKETS - 1) as u64;
+    for shift in (0..u64::BITS).step_by(DIGIT as usize) {
+        check()?;
+        if (differ >> shift) & mask == 0 {
+            continue;
+        }
+        if dst.is_empty() {
+            dst.resize(src.len(), (0, 0));
+        }
+        let digit = |x: &Entry| ((x.0 >> shift) & mask) as usize;
+        let mut at = vec![0usize; BUCKETS];
+        for (i, x) in src.iter().enumerate() {
+            if i & 0x3FF == 0 {
+                check()?;
+            }
+            at[digit(x)] += 1;
+        }
+        let mut sum = 0;
+        for c in &mut at {
+            let n = *c;
+            *c = sum;
+            sum += n;
+        }
+        for (i, &x) in src.iter().enumerate() {
+            if i & 0x3FF == 0 {
+                check()?;
+            }
+            let b = digit(&x);
+            dst[at[b]] = x;
+            at[b] += 1;
+            #[cfg(test)]
+            super::bump_order_prep(|p| {
+                if p.in_batch_sort {
+                    p.sort_compared += 1;
+                }
+            });
+        }
+        std::mem::swap(&mut src, &mut dst);
+    }
+    Ok(src)
+}
+
+/// [`sorted`] polling `check` periodically across keying, sorting, fresh counting, and run
+/// construction.
+pub(crate) fn sorted_controlled(
+    ids: &[u32],
+    key: &(impl Fn(u32) -> u64 + Sync),
+    all_fresh: bool,
+    fresh: &(impl Fn(u64) -> bool + Sync),
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<(Run, usize)> {
+    debug_assert!(ids.is_sorted(), "a batch's ids ascend");
+    let mut e = keyed_controlled(ids, key, check)?;
+    {
+        #[cfg(test)]
+        struct BatchSortGuard;
+        #[cfg(test)]
+        impl Drop for BatchSortGuard {
+            fn drop(&mut self) {
+                super::bump_order_prep(|p| p.in_batch_sort = false);
+            }
+        }
+        #[cfg(test)]
+        let _guard = {
+            super::bump_order_prep(|p| p.in_batch_sort = true);
+            BatchSortGuard
+        };
+        if by_digits(e.len()) {
+            e = digit_sorted_controlled(e, check)?;
+        } else {
+            sort_controlled(&mut e, check)?;
+        }
+    }
+    if all_fresh {
+        return Run::from_sorted_counting_controlled(e.iter().copied(), check);
+    }
+    let mut n = 0usize;
+    for i in 0..e.len() {
+        if i & 0x3FF == 0 {
+            check()?;
+        }
+        if (i == 0 || e[i - 1].0 != e[i].0) && fresh(e[i].0) {
+            n += 1;
+        }
+    }
+    let run = Run::from_sorted_controlled(e.iter().copied(), check)?;
+    Ok((run, n))
+}
+
+/// [`dropped_keys`] polling `check` periodically across collection and sorting.
+pub(crate) fn dropped_keys_controlled(
+    runs: &[Run],
+    key: &impl Fn(u32) -> u64,
+    keep: &impl Fn(u32) -> bool,
+    dropped: usize,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<u64>> {
+    let mut k: Vec<u64> = Vec::with_capacity(dropped);
+    let mut ticks = 0usize;
+    for r in runs {
+        for &id in r.ids() {
+            if ticks & 0x3FF == 0 {
+                check()?;
+            }
+            ticks += 1;
+            if !keep(id) {
+                k.push(key(id));
+            }
+        }
+    }
+    debug_assert_eq!(k.len(), dropped);
+    sort_controlled(&mut k, check)?;
+    let mut write = 0usize;
+    for read in 0..k.len() {
+        if read & 0x3FF == 0 {
+            check()?;
+        }
+        if write == 0 || k[read] != k[write - 1] {
+            k[write] = k[read];
+            write += 1;
+        }
+    }
+    k.truncate(write);
+    Ok(k)
+}
+
+/// [`merged`] polling `check` periodically across filtering, sorting/merging, and run
+/// construction.
+pub(crate) fn merged_controlled(
+    runs: &[Run],
+    key: &(impl Fn(u32) -> u64 + Sync),
+    keep: &(impl Fn(u32) -> bool + Sync),
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<Run> {
+    let kept =
+        |r: &Run, check: &mut dyn FnMut() -> anyhow::Result<()>| -> anyhow::Result<Vec<Entry>> {
+            check()?;
+            let mut e: Vec<Entry> = Vec::with_capacity(r.len());
+            for (i, &id) in r.ids().iter().enumerate() {
+                if i & 0x3FF == 0 {
+                    check()?;
+                }
+                if keep(id) {
+                    e.push((key(id), id));
+                }
+            }
+            Ok(e)
+        };
+    match runs {
+        [] => Run::from_sorted_controlled(std::iter::empty(), check),
+        [r] => {
+            let e = kept(r, check)?;
+            Run::from_sorted_controlled(e.into_iter(), check)
+        }
+        [a, b] => {
+            let a = kept(a, check)?;
+            let b = kept(b, check)?;
+            Run::from_sorted_controlled(
+                Merge {
+                    a: &a,
+                    b: &b,
+                    i: 0,
+                    j: 0,
+                },
+                check,
+            )
+        }
+        many => {
+            let total: usize = many.iter().map(Run::len).sum();
+            let mut all: Vec<Entry> = Vec::with_capacity(total);
+            let mut ticks = 0usize;
+            for r in many {
+                for &id in r.ids() {
+                    if ticks & 0x3FF == 0 {
+                        check()?;
+                    }
+                    ticks += 1;
+                    if keep(id) {
+                        all.push((key(id), id));
+                    }
+                }
+            }
+            sort_controlled(&mut all, check)?;
+            Run::from_sorted_controlled(all.into_iter(), check)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -149,6 +149,26 @@ impl Order {
         &self.runs
     }
 
+    #[inline]
+    pub fn runs_capacity(&self) -> usize {
+        self.runs.capacity()
+    }
+
+    pub fn reserve_runs_exact(&mut self, next_cap: usize) {
+        if next_cap > self.runs.capacity() {
+            self.runs.reserve_exact(next_cap - self.runs.len());
+        }
+    }
+
+    #[inline]
+    pub fn ghosts(&self) -> &[u64] {
+        &self.ghosts
+    }
+
+    pub fn set_ghosts(&mut self, ghosts: Vec<u64>) {
+        self.ghosts = ghosts;
+    }
+
     /// Entries of every run, dead facts included.
     #[inline]
     pub fn len(&self) -> usize {

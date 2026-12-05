@@ -31,12 +31,13 @@ pub(crate) mod join;
 pub(crate) mod order;
 pub(crate) mod run;
 
-use crate::budget::{BudgetFailure, Meter, table_bytes};
+use crate::budget::{BudgetFailure, Held, Meter, table_bytes};
 use order::Order;
 use rayon::prelude::*;
 use run::Run;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+use std::ops::Range;
 
 pub(crate) type Triple = [u64; 3];
 
@@ -557,6 +558,17 @@ impl Tier {
         bitmap_growth(&self.dead, self.at(id))
     }
 
+    /// Pre-grow the dead bitmap backing capacity so subsequent [`kill`](Self::kill) calls
+    /// for ids up to `id` never reallocate.
+    pub fn reserve_dead(&mut self, id: u32) {
+        let w = self.at(id) / 64;
+        let cap = self.dead.capacity();
+        if w >= cap {
+            self.dead
+                .reserve_exact(bitmap_grown(cap, w) - self.dead.len());
+        }
+    }
+
     /// Mark a live fact dead.
     pub fn kill(&mut self, id: u32) {
         let i = self.at(id);
@@ -584,6 +596,17 @@ impl Tier {
     /// allocation they release then: both zero when the bit fits.
     pub fn flag_growth(&self, id: u32) -> (usize, usize) {
         bitmap_growth(&self.flags, self.at(id))
+    }
+
+    /// Pre-grow the flags bitmap backing capacity so subsequent [`set_flag`](Self::set_flag)
+    /// calls for ids up to `id` never reallocate.
+    pub fn reserve_flags(&mut self, id: u32) {
+        let w = self.at(id) / 64;
+        let cap = self.flags.capacity();
+        if w >= cap {
+            self.flags
+                .reserve_exact(bitmap_grown(cap, w) - self.flags.len());
+        }
     }
 
     pub fn set_flag(&mut self, id: u32, on: bool) {
@@ -904,6 +927,553 @@ impl Tier {
         );
         Ok(())
     }
+
+    /// Prepare all tier allocations, order compactions, sorted runs, and bitmap capacity
+    /// growths for appending a single-predicate batch of distinct, non-live `triples`
+    /// without mutating `self`. All retained post-commit growth is charged to `commit_held`
+    /// and all temporary sort/merge buffers to `scratch_held`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_single_predicate_batch(
+        &self,
+        triples: &[Triple],
+        max_kill: Option<u32>,
+        max_flag: Option<u32>,
+        commit_held: &mut Held,
+        scratch_held: &mut Held,
+        ctx: &str,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<PreparedTierBatch> {
+        check()?;
+        if let Some(r) = max_kill {
+            let (grow, _) = self.dead_growth(r);
+            commit_held
+                .try_grow(grow)
+                .map_err(|e| e.with_context(ctx.into()))?;
+        }
+        if let Some(r) = max_flag {
+            let (grow, _) = self.flag_growth(r);
+            commit_held
+                .try_grow(grow)
+                .map_err(|e| e.with_context(ctx.into()))?;
+        }
+        if triples.is_empty() {
+            return Ok(PreparedTierBatch {
+                max_kill,
+                max_flag,
+                pred: 0,
+                rows_next_cap: 0,
+                ids_retain_alive: false,
+                ids_next_cap: 0,
+                rel_subj: None,
+                rel_obj: None,
+                by_s: None,
+                by_o: None,
+            });
+        }
+
+        let n = triples.len();
+        let pred = triples[0][1];
+        debug_assert!(triples.iter().all(|t| t[1] == pred));
+        let off = self.offset;
+        let start = self.rows.len();
+        let first = self.len();
+        let floor = self.floor;
+
+        let (rel_grow, _) = self.rel_growth(pred);
+        commit_held
+            .try_grow(rel_grow)
+            .map_err(|e| e.with_context(ctx.into()))?;
+
+        let rows_next_cap = if start + n > self.rows.capacity() {
+            let mut next = self.rows.capacity();
+            while next < start + n {
+                next = (next * 2).max(16);
+            }
+            commit_held
+                .try_grow(next * ROW)
+                .map_err(|e| e.with_context(ctx.into()))?;
+            next
+        } else {
+            0
+        };
+
+        let keep = |id: u32| alive_in(&self.dead, (id - off) as usize);
+        let existing_rel = self.rel(pred);
+        let ids_retain_alive = existing_rel
+            .is_some_and(|r| floor > 0 && r.dead > 0 && r.dead as usize * 4 >= r.subj.len());
+        let (ids_len_after, ids_cap) = match existing_rel {
+            None => (0, 0),
+            Some(r) => {
+                let len = if ids_retain_alive {
+                    let mut alive = 0usize;
+                    for (i, &id) in r.ids.iter().enumerate() {
+                        if i & 0x3FF == 0 {
+                            #[cfg(test)]
+                            bump_order_prep(|p| p.recount_visited = i);
+                            check()?;
+                        }
+                        if keep(id) {
+                            alive += 1;
+                        }
+                    }
+                    #[cfg(test)]
+                    bump_order_prep(|p| p.recount_visited = r.ids.len());
+                    alive
+                } else {
+                    r.ids.len()
+                };
+                (len, r.ids.capacity())
+            }
+        };
+        let ids_next_cap = if ids_len_after + n > ids_cap {
+            let grown = (ids_cap * 2).max(ids_len_after + n).max(16);
+            commit_held
+                .try_grow(grown * size_of::<u32>())
+                .map_err(|e| e.with_context(ctx.into()))?;
+            grown
+        } else {
+            0
+        };
+
+        let new_ids_bytes = n * size_of::<u32>();
+        scratch_held
+            .try_grow(new_ids_bytes)
+            .map_err(|e| e.with_context(ctx.into()))?;
+        let new_ids: Vec<u32> = (first..first + n as u32).collect();
+
+        let existing_key_s = |id: u32| self.rows[(id - off) as usize].s;
+        let existing_key_o = |id: u32| self.rows[(id - off) as usize].o;
+        let new_key_s = |id: u32| triples[(id - first) as usize][0];
+        let new_key_o = |id: u32| triples[(id - first) as usize][2];
+
+        let rel_subj = Some(prepare_order_update(
+            existing_rel.map(|r| &r.subj),
+            &new_ids,
+            floor,
+            ids_retain_alive,
+            &existing_key_s,
+            &new_key_s,
+            &keep,
+            commit_held,
+            scratch_held,
+            ctx,
+            "subject order",
+            check,
+        )?);
+        let rel_obj = Some(prepare_order_update(
+            existing_rel.map(|r| &r.obj),
+            &new_ids,
+            floor,
+            ids_retain_alive,
+            &existing_key_o,
+            &new_key_o,
+            &keep,
+            commit_held,
+            scratch_held,
+            ctx,
+            "object order",
+            check,
+        )?);
+        let by_s = match &self.by_s {
+            Some(order) => {
+                let all = order.dead > 0 && order.dead as usize * 4 >= order.len();
+                Some(prepare_order_update(
+                    Some(order),
+                    &new_ids,
+                    floor,
+                    all,
+                    &existing_key_s,
+                    &new_key_s,
+                    &keep,
+                    commit_held,
+                    scratch_held,
+                    ctx,
+                    "whole-tier subject order",
+                    check,
+                )?)
+            }
+            None => None,
+        };
+        let by_o = match &self.by_o {
+            Some(order) => {
+                let all = order.dead > 0 && order.dead as usize * 4 >= order.len();
+                Some(prepare_order_update(
+                    Some(order),
+                    &new_ids,
+                    floor,
+                    all,
+                    &existing_key_o,
+                    &new_key_o,
+                    &keep,
+                    commit_held,
+                    scratch_held,
+                    ctx,
+                    "whole-tier object order",
+                    check,
+                )?)
+            }
+            None => None,
+        };
+
+        drop(new_ids);
+        scratch_held.shrink(new_ids_bytes);
+
+        Ok(PreparedTierBatch {
+            max_kill,
+            max_flag,
+            pred,
+            rows_next_cap,
+            ids_retain_alive,
+            ids_next_cap,
+            rel_subj,
+            rel_obj,
+            by_s,
+            by_o,
+        })
+    }
+
+    /// Infallibly commit a [`PreparedTierBatch`] whose allocations have already been
+    /// pre-admitted into the owning graph's budget holder.
+    pub(crate) fn commit_single_predicate_batch(
+        &mut self,
+        triples: &[Triple],
+        batch: PreparedTierBatch,
+    ) {
+        if let Some(r) = batch.max_kill {
+            self.reserve_dead(r);
+        }
+        if let Some(r) = batch.max_flag {
+            self.reserve_flags(r);
+        }
+        if triples.is_empty() {
+            return;
+        }
+        let first = self.len();
+        if batch.rows_next_cap > 0 {
+            self.rows
+                .reserve_exact(batch.rows_next_cap - self.rows.len());
+        }
+        for &t in triples {
+            self.push(t);
+        }
+        let ri = self.rel_of[&batch.pred] as usize;
+        let off = self.offset;
+        let dead = &self.dead;
+        let rel = &mut self.rels[ri];
+        if batch.ids_retain_alive {
+            rel.ids.retain(|&id| alive_in(dead, (id - off) as usize));
+        }
+        if batch.ids_next_cap > 0 {
+            rel.ids.reserve_exact(batch.ids_next_cap - rel.ids.len());
+        }
+        rel.ids.extend(first..first + triples.len() as u32);
+        let dropped = apply_order_update(
+            &mut rel.subj,
+            batch.rel_subj.expect("prepared rel_subj order update"),
+        );
+        let _ = apply_order_update(
+            &mut rel.obj,
+            batch.rel_obj.expect("prepared rel_obj order update"),
+        );
+        rel.dead -= dropped as u32;
+        if let (Some(order), Some(update)) = (&mut self.by_s, batch.by_s) {
+            let dropped = apply_order_update(order, update);
+            order.dead -= dropped as u32;
+        }
+        if let (Some(order), Some(update)) = (&mut self.by_o, batch.by_o) {
+            let dropped = apply_order_update(order, update);
+            order.dead -= dropped as u32;
+        }
+        self.lower_floor(first);
+    }
+}
+
+struct PreparedCompaction {
+    which: Range<usize>,
+    run: Run,
+    dropped: usize,
+    new_ghosts: Option<Vec<u64>>,
+}
+
+struct PreparedOrderUpdate {
+    compact: Option<PreparedCompaction>,
+    run: Run,
+    fresh: usize,
+    next_runs_cap: usize,
+}
+
+pub(crate) struct PreparedTierBatch {
+    max_kill: Option<u32>,
+    max_flag: Option<u32>,
+    pred: u64,
+    rows_next_cap: usize,
+    ids_retain_alive: bool,
+    ids_next_cap: usize,
+    rel_subj: Option<PreparedOrderUpdate>,
+    rel_obj: Option<PreparedOrderUpdate>,
+    by_s: Option<PreparedOrderUpdate>,
+    by_o: Option<PreparedOrderUpdate>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_order_update(
+    existing: Option<&Order>,
+    new_ids: &[u32],
+    floor: u32,
+    all: bool,
+    existing_key: &(impl Fn(u32) -> u64 + Sync),
+    new_key: &(impl Fn(u32) -> u64 + Sync),
+    keep: &(impl Fn(u32) -> bool + Sync),
+    commit_held: &mut Held,
+    scratch_held: &mut Held,
+    ctx: &str,
+    order_label: &str,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<PreparedOrderUpdate> {
+    let stage_ctx = || format!("{ctx}: {order_label}");
+    check()?;
+    let compact = if let Some(order) = existing
+        && floor > 0
+        && let Some(which) = order.compaction(floor, all)
+    {
+        let runs = &order.runs()[which.clone()];
+        let total: usize = runs.iter().map(Run::len).sum();
+        let scratch = compact::merge_bytes(total);
+        scratch_held
+            .try_grow(scratch)
+            .map_err(|e| e.with_context(stage_ctx()))?;
+        let run_max_bytes = Run::bytes_for(total);
+        commit_held
+            .try_grow(run_max_bytes)
+            .map_err(|e| e.with_context(stage_ctx()))?;
+        let run = compact::merged_controlled(runs, existing_key, keep, check)?;
+        let run_actual_bytes = run.heap_bytes();
+        if run_max_bytes > run_actual_bytes {
+            commit_held.shrink(run_max_bytes - run_actual_bytes);
+        }
+        let dropped = total - run.len();
+        let new_ghosts = if dropped > 0 {
+            let gone_bytes = dropped * size_of::<u64>();
+            scratch_held
+                .try_grow(gone_bytes)
+                .map_err(|e| e.with_context(stage_ctx()))?;
+            let mut gone =
+                compact::dropped_keys_controlled(runs, existing_key, keep, dropped, check)?;
+            let still_held = |k: u64| {
+                run.holds(k, existing_key)
+                    || order.runs()[..which.start]
+                        .iter()
+                        .any(|r| r.holds(k, existing_key))
+                    || order.runs()[which.end..]
+                        .iter()
+                        .any(|r| r.holds(k, existing_key))
+            };
+            // Compact `gone` in place so each key is checked with `still_held` at most once.
+            let mut fresh_ghosts = 0usize;
+            for read in 0..gone.len() {
+                if read & 0x3FF == 0 {
+                    check()?;
+                }
+                let k = gone[read];
+                if !still_held(k) {
+                    gone[fresh_ghosts] = k;
+                    fresh_ghosts += 1;
+                }
+                #[cfg(test)]
+                bump_order_prep(|p| p.ghost_checked += 1);
+            }
+            gone.truncate(fresh_ghosts);
+            let merged_ghosts = if fresh_ghosts > 0 {
+                let cap_len = order.ghosts().len() + fresh_ghosts;
+                commit_held
+                    .try_grow(cap_len * size_of::<u64>())
+                    .map_err(|e| e.with_context(stage_ctx()))?;
+                let mut all_ghosts = Vec::with_capacity(cap_len);
+                let old_ghosts = order.ghosts();
+                let mut oi = 0usize;
+                let mut ni = 0usize;
+                let mut merge_ticks = 0usize;
+                loop {
+                    if merge_ticks & 0x3FF == 0 {
+                        check()?;
+                    }
+                    merge_ticks += 1;
+                    match (old_ghosts.get(oi).copied(), gone.get(ni).copied()) {
+                        (Some(a), Some(b)) if a < b => {
+                            all_ghosts.push(a);
+                            oi += 1;
+                        }
+                        (Some(a), Some(b)) if b < a => {
+                            all_ghosts.push(b);
+                            ni += 1;
+                        }
+                        (Some(a), Some(_)) => {
+                            all_ghosts.push(a);
+                            oi += 1;
+                            ni += 1;
+                        }
+                        (Some(a), None) => {
+                            all_ghosts.push(a);
+                            oi += 1;
+                        }
+                        (None, Some(b)) => {
+                            all_ghosts.push(b);
+                            ni += 1;
+                        }
+                        (None, None) => break,
+                    }
+                }
+                Some(all_ghosts)
+            } else {
+                None
+            };
+            drop(gone);
+            scratch_held.shrink(gone_bytes);
+            merged_ghosts
+        } else {
+            None
+        };
+        scratch_held.shrink(scratch);
+        Some(PreparedCompaction {
+            which,
+            run,
+            dropped,
+            new_ghosts,
+        })
+    } else {
+        None
+    };
+
+    check()?;
+    let n = new_ids.len();
+    let sort_scratch = compact::sort_bytes(n);
+    scratch_held
+        .try_grow(sort_scratch)
+        .map_err(|e| e.with_context(stage_ctx()))?;
+    commit_held
+        .try_grow(Run::bytes_for(n))
+        .map_err(|e| e.with_context(stage_ctx()))?;
+    let (run, fresh) = match (existing, &compact) {
+        (None, _) => compact::sorted_controlled(new_ids, new_key, true, &|_| true, check)?,
+        (Some(order), None) => compact::sorted_controlled(
+            new_ids,
+            new_key,
+            order.is_new(),
+            &|k| !order.holds(k, existing_key),
+            check,
+        )?,
+        (Some(order), Some(pc)) => {
+            let ghosts = pc.new_ghosts.as_deref().unwrap_or(order.ghosts());
+            let is_new =
+                pc.run.len() == 0 && order.runs().len() == pc.which.len() && ghosts.is_empty();
+            compact::sorted_controlled(
+                new_ids,
+                new_key,
+                is_new,
+                &|k| {
+                    !(pc.run.holds(k, existing_key)
+                        || order.runs()[..pc.which.start]
+                            .iter()
+                            .any(|r| r.holds(k, existing_key))
+                        || order.runs()[pc.which.end..]
+                            .iter()
+                            .any(|r| r.holds(k, existing_key))
+                        || ghosts.binary_search(&k).is_ok())
+                },
+                check,
+            )?
+        }
+    };
+    scratch_held.shrink(sort_scratch);
+
+    let (len_after_compact, cap) = match (existing, &compact) {
+        (None, _) => (0, 0),
+        (Some(order), None) => (order.runs().len(), order.runs_capacity()),
+        (Some(order), Some(pc)) => (
+            order.runs().len() - pc.which.len() + usize::from(pc.run.len() > 0),
+            order.runs_capacity(),
+        ),
+    };
+    let next_runs_cap = if run.len() > 0 && len_after_compact >= cap {
+        let next = (cap * 2).max(len_after_compact + 1).max(4);
+        commit_held
+            .try_grow(next * size_of::<Run>())
+            .map_err(|e| e.with_context(stage_ctx()))?;
+        next
+    } else {
+        0
+    };
+
+    Ok(PreparedOrderUpdate {
+        compact,
+        run,
+        fresh,
+        next_runs_cap,
+    })
+}
+
+fn apply_order_update(order: &mut Order, update: PreparedOrderUpdate) -> usize {
+    let mut dropped = 0usize;
+    if let Some(pc) = update.compact {
+        dropped = pc.dropped;
+        order.replace(pc.which, pc.run);
+        if let Some(ghosts) = pc.new_ghosts {
+            order.set_ghosts(ghosts);
+        }
+    }
+    if update.next_runs_cap > 0 {
+        order.reserve_runs_exact(update.next_runs_cap);
+    }
+    order.push(update.run, update.fresh);
+    dropped
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct OrderPrepProgress {
+    pub recount_visited: usize,
+    pub merge_emitted: usize,
+    pub ghost_checked: usize,
+    pub sort_compared: usize,
+    pub(super) in_batch_sort: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static ORDER_PREP_PROGRESS: std::cell::Cell<Option<OrderPrepProgress>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn bump_order_prep(f: impl FnOnce(&mut OrderPrepProgress)) {
+    ORDER_PREP_PROGRESS.with(|cell| {
+        if let Some(mut progress) = cell.get() {
+            f(&mut progress);
+            cell.set(Some(progress));
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) struct OrderPrepProgressGuard;
+
+#[cfg(test)]
+impl Drop for OrderPrepProgressGuard {
+    fn drop(&mut self) {
+        ORDER_PREP_PROGRESS.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn track_order_prep_progress() -> OrderPrepProgressGuard {
+    ORDER_PREP_PROGRESS.with(|cell| cell.set(Some(OrderPrepProgress::default())));
+    OrderPrepProgressGuard
+}
+
+#[cfg(test)]
+pub(crate) fn read_order_prep_progress() -> OrderPrepProgress {
+    ORDER_PREP_PROGRESS.with(|cell| cell.get().unwrap_or_default())
 }
 
 /// Merge the runs the order's policy names below `floor`, or with `all` every run

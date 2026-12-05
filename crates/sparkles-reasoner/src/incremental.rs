@@ -247,9 +247,48 @@ pub(crate) struct Closure {
 pub(crate) struct Defaults {
     pub pred: u64,
     pub of: FxHashMap<u64, u64>,
+    /// Monotonic nominal capacity backing `of`'s live physical bucket allocation.
+    /// `HashMap::capacity()` shrinks under `hashbrown` tombstones while the underlying
+    /// buckets stay allocated, so `heap_bytes()` charges `phys_cap` until `of` is
+    /// replaced or dropped.
+    phys_cap: usize,
+    #[cfg(test)]
+    pub rebuilds: usize,
 }
 
 impl Defaults {
+    pub fn new(pred: u64, of: FxHashMap<u64, u64>) -> Self {
+        let phys_cap = of.capacity();
+        Self {
+            pred,
+            of,
+            phys_cap,
+            #[cfg(test)]
+            rebuilds: 0,
+        }
+    }
+
+    /// The nominal capacity of `of`'s live physical bucket allocation.
+    pub fn phys_cap(&self) -> usize {
+        self.phys_cap.max(self.of.capacity())
+    }
+
+    /// Replace `of` with a freshly allocated table, resetting `phys_cap` to the new
+    /// table's nominal capacity.
+    pub fn replace_map(&mut self, of: FxHashMap<u64, u64>) {
+        self.phys_cap = of.capacity();
+        self.of = of;
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
+    }
+
+    /// Record any capacity increase on `of` without shrinking under tombstones.
+    pub fn observe_capacity(&mut self) {
+        self.phys_cap = self.phys_cap.max(self.of.capacity());
+    }
+
     /// Whether `t` is one of the default geometries.
     pub fn contains(&self, t: &Triple) -> bool {
         t[1] == self.pred && self.of.get(&t[0]) == Some(&t[2])
@@ -259,9 +298,9 @@ impl Defaults {
         self.of.iter().map(|(f, g)| [*f, self.pred, *g])
     }
 
-    /// The heap of the map.
+    /// The heap of the map, based on its live physical bucket allocation.
     pub fn heap_bytes(&self) -> usize {
-        table_bytes(self.of.capacity(), size_of::<(u64, u64)>())
+        table_bytes(self.phys_cap(), size_of::<(u64, u64)>())
     }
 
     /// Replace ids that moved. The new map is charged before it is built, beside the old
@@ -287,7 +326,9 @@ impl Defaults {
             } else {
                 held.grow(bytes)?;
             }
-            self.of = self.of.iter().map(|(f, g)| (m(*f), m(*g))).collect();
+            let rebuilt: FxHashMap<u64, u64> =
+                self.of.iter().map(|(f, g)| (m(*f), m(*g))).collect();
+            self.replace_map(rebuilt);
         }
         Ok(())
     }
@@ -474,6 +515,16 @@ impl Closure {
         let own = self.own_bytes();
         self.flags_held.try_set(own)?;
         self.graph.try_settle()
+    }
+
+    /// Infallibly publish `defaults` whose exact heap charge is already held by `held`
+    /// on the same budget, swapping `self.flags_held` directly without a release gap.
+    pub(crate) fn commit_defaults(&mut self, defaults: Defaults, held: Held) {
+        debug_assert_eq!(held.bytes(), defaults.heap_bytes());
+        debug_assert!(Arc::ptr_eq(held.budget(), self.flags_held.budget()));
+        self.defaults = Some(defaults);
+        let old = std::mem::replace(&mut self.flags_held, held);
+        drop(old);
     }
 
     /// Replace the base tier by the input graphs `graphs` of `snap`, a later snapshot of

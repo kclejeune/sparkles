@@ -20,9 +20,9 @@
 //! allocation first, with the old one, and the merge charges its working buffers before
 //! it allocates them ([`crate::budget`]).
 
-use crate::budget::{Budget, BudgetFailure, Held, Meter, table_bytes, table_capacity, table_grown};
+use crate::budget::{Budget, BudgetFailure, Held, Meter, table_bytes, table_capacity};
 use crate::facts::{Base, Memo, Probe, ProbeFilter};
-use crate::tier::{ROW, Tier};
+use crate::tier::{PreparedTierBatch, ROW, Tier};
 use hashbrown::HashTable;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
@@ -41,6 +41,16 @@ const PAR_MIN: usize = 1 << 14;
 /// merge's probe.
 pub(crate) const IN_BASE_SHARD: usize = 128;
 
+/// Pre-admitted batch publication plan built by [`Graph::prepare_batch`] and published
+/// infallibly by [`Graph::commit_batch`].
+pub(crate) struct PreparedGraphPublish {
+    grown_shards: Vec<(usize, HashTable<u32>)>,
+    shard_is_grown: [bool; SHARDS],
+    tier: PreparedTierBatch,
+    commit_held: Held,
+    scratch_held: Held,
+}
+
 #[inline]
 fn hash3(t: &Triple) -> u64 {
     rustc_hash::FxBuildHasher.hash_one(t)
@@ -56,6 +66,49 @@ fn mix(x: u64) -> usize {
 #[inline]
 fn shard3(t: &Triple) -> usize {
     mix(t[0] ^ t[1].rotate_left(21) ^ t[2].rotate_left(42))
+}
+
+/// Physical nominal capacity of a `HashTable<u32>` derived from its live
+/// `allocation_size()` (independent of tombstones reducing `tbl.capacity()`).
+fn shard_phys_cap(tbl: &HashTable<u32>) -> usize {
+    let alloc = tbl.allocation_size();
+    if alloc == 0 {
+        return 0;
+    }
+    let group = sparkles_budget::sizes::table_control_group_width();
+    // For `u32` (size 4, align 4), `buckets >= 4` is a power of two so `4 * buckets`
+    // is always a multiple of `max(4, group)` on 32-bit, arm64/64-bit, and x86_64/SSE2.
+    let b = (alloc - group) / (size_of::<u32>() + 1);
+    debug_assert_eq!(
+        sparkles_budget::sizes::table_bytes_for_buckets_with_group(
+            b,
+            size_of::<u32>(),
+            std::mem::align_of::<u32>(),
+            group,
+        ),
+        alloc
+    );
+    if b < 8 { b - 1 } else { b / 8 * 7 }
+}
+
+/// Exact worst-case new allocation bytes for `tbl.reserve(add, ...)` when
+/// `tbl.len() + add > tbl.capacity()`, matching hashbrown 0.16's `reserve_rehash_inner`:
+/// - When `tbl.len() + add <= phys_cap / 2`, hashbrown rehashes in place (0 new bytes,
+///   existing allocation stays live).
+/// - Otherwise, hashbrown allocates a new table of capacity
+///   `table_capacity((tbl.len() + add).max(phys_cap + 1))` while the old allocation is live.
+fn shard_reserve_charge(tbl: &HashTable<u32>, add: usize) -> usize {
+    let want = tbl.len().saturating_add(add);
+    if want <= tbl.capacity() {
+        return 0;
+    }
+    let phys_cap = shard_phys_cap(tbl);
+    if phys_cap > 0 && want <= phys_cap / 2 {
+        0
+    } else {
+        let target_cap = table_capacity(want.max(phys_cap.saturating_add(1)));
+        sparkles_budget::sizes::table_bytes_for::<u32>(target_cap)
+    }
 }
 
 fn shards<T: Default>() -> Vec<T> {
@@ -441,13 +494,14 @@ impl Graph {
     }
 
     /// The heap of the derived tier, by the capacities of its buffers and tables: the
-    /// tier's columns, orders and bitmaps, the triple index and the cache of base facts.
+    /// tier's columns, orders and bitmaps, the triple index (by physical allocation size
+    /// so tombstone churn and reuse never cause accounting drift) and the cache of base facts.
     pub fn heap_bytes(&self) -> usize {
         let mut n = self.tier.heap_bytes();
         n += self
             .index
             .iter()
-            .map(|t| table_bytes(t.capacity(), size_of::<u32>()))
+            .map(HashTable::allocation_size)
             .sum::<usize>();
         n += self
             .in_base
@@ -481,12 +535,21 @@ impl Graph {
             if t.capacity() - t.len() >= min {
                 continue;
             }
-            let (old, len) = (t.capacity(), t.len());
-            let to = table_grown(old, len, want.max(min));
-            self.held.try_grow(table_bytes(to, size_of::<u32>()))?;
+            let old_bytes = t.allocation_size();
+            let add = want.max(min);
+            let charge = shard_reserve_charge(t, add);
+            if charge > 0 {
+                self.held.try_grow(charge)?;
+            }
             let tier = &self.tier;
-            self.index[s].reserve(to - len, |&r| hash3(&tier.triple(r)));
-            self.held.shrink(table_bytes(old, size_of::<u32>()));
+            self.index[s].reserve(add, |&r| hash3(&tier.triple(r)));
+            let new_bytes = self.index[s].allocation_size();
+            let held_after = old_bytes + charge;
+            debug_assert!(
+                held_after >= new_bytes,
+                "shard reserve under-admitted: old={old_bytes} charge={charge} new={new_bytes}"
+            );
+            self.held.shrink(held_after - new_bytes);
         }
         self.try_settle()
     }
@@ -676,6 +739,218 @@ impl Graph {
         self.add_rows(ts, true, true, true)
     }
 
+    /// Prepare all allocations, triple-index shard replacements, order compactions,
+    /// sorted runs, and bitmap capacity growths needed to append a single-predicate batch
+    /// of distinct, non-live `triples` and subsequently kill rows up to `max_kill` and
+    /// flag rows up to `max_flag_existing` (plus appended rows) — without mutating `self`.
+    ///
+    /// On error (budget refusal or cancellation), `self` is completely untouched and all
+    /// temporary reservations are released. On success, pass the returned handle to
+    /// [`commit_batch`](Self::commit_batch) to publish atomically without releasing
+    /// pre-admitted credit back to a parent budget first.
+    pub(crate) fn prepare_batch(
+        &self,
+        triples: &[Triple],
+        max_kill: Option<u32>,
+        max_flag_existing: Option<u32>,
+        ctx: &str,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<PreparedGraphPublish> {
+        debug_assert!(
+            self.pending.is_none(),
+            "prepare_batch over an unindexed tail"
+        );
+        check()?;
+        let budget = self.held.budget();
+        let mut commit_held = Held::new(budget);
+        let mut scratch_held = Held::new(budget);
+
+        let first = self.len();
+        let max_flag = if !triples.is_empty() {
+            let future_max = first
+                .saturating_add(u32::try_from(triples.len()).unwrap_or(u32::MAX))
+                .saturating_sub(1);
+            Some(max_flag_existing.map_or(future_max, |m| m.max(future_max)))
+        } else {
+            max_flag_existing
+        };
+
+        let mut shard_adds = [0usize; SHARDS];
+        for (idx, t) in triples.iter().enumerate() {
+            if idx & 0x3FF == 0 {
+                check()?;
+            }
+            debug_assert!(
+                self.position(t).is_none(),
+                "prepare_batch expects non-live triples"
+            );
+            shard_adds[shard3(t)] += 1;
+        }
+
+        let mut grown_count = 0usize;
+        for (s, &add) in shard_adds.iter().enumerate() {
+            if add > 0 && self.index[s].len() + add > self.index[s].capacity() {
+                grown_count += 1;
+            }
+        }
+        let grown_vec_bytes = grown_count * size_of::<(usize, HashTable<u32>)>();
+        if grown_vec_bytes > 0 {
+            scratch_held
+                .try_grow(grown_vec_bytes)
+                .map_err(|e| e.with_context(ctx.into()))?;
+        }
+        let mut grown_shards = Vec::with_capacity(grown_count);
+        let mut shard_is_grown = [false; SHARDS];
+        let mut shard_slot = [usize::MAX; SHARDS];
+        for (s, &add) in shard_adds.iter().enumerate() {
+            if add == 0 {
+                continue;
+            }
+            let tbl = &self.index[s];
+            if tbl.len() + add > tbl.capacity() {
+                check()?;
+                let want = tbl.len() + add;
+                let cap_est = table_capacity(want);
+                let tbl_bytes = sparkles_budget::sizes::table_bytes_for::<u32>(cap_est);
+                commit_held
+                    .try_grow(tbl_bytes)
+                    .map_err(|e| e.with_context(ctx.into()))?;
+                let mut next = HashTable::with_capacity(want);
+                let actual_bytes = next.allocation_size();
+                if actual_bytes > tbl_bytes {
+                    commit_held
+                        .try_grow(actual_bytes - tbl_bytes)
+                        .map_err(|e| e.with_context(ctx.into()))?;
+                } else if actual_bytes < tbl_bytes {
+                    commit_held.shrink(tbl_bytes - actual_bytes);
+                }
+                for (copy_idx, &r) in tbl.iter().enumerate() {
+                    if copy_idx & 0x3FF == 0 {
+                        check()?;
+                    }
+                    let h = hash3(&self.tier.triple(r));
+                    next.insert_unique(h, r, |&id| hash3(&self.tier.triple(id)));
+                }
+                shard_is_grown[s] = true;
+                shard_slot[s] = grown_shards.len();
+                grown_shards.push((s, next));
+            }
+        }
+        for (j, t) in triples.iter().enumerate() {
+            if j & 0x3FF == 0 {
+                check()?;
+            }
+            let s = shard3(t);
+            if shard_is_grown[s] {
+                let id = first + j as u32;
+                let h = hash3(t);
+                let next = &mut grown_shards[shard_slot[s]].1;
+                next.insert_unique(h, id, |&r| {
+                    if r < first {
+                        hash3(&self.tier.triple(r))
+                    } else {
+                        hash3(&triples[(r - first) as usize])
+                    }
+                });
+            }
+        }
+
+        let tier = self.tier.prepare_single_predicate_batch(
+            triples,
+            max_kill,
+            max_flag,
+            &mut commit_held,
+            &mut scratch_held,
+            ctx,
+            check,
+        )?;
+
+        Ok(PreparedGraphPublish {
+            grown_shards,
+            shard_is_grown,
+            tier,
+            commit_held,
+            scratch_held,
+        })
+    }
+
+    /// Infallibly publish a [`PreparedGraphPublish`] created by [`prepare_batch`](Self::prepare_batch).
+    /// Absorbs all pre-admitted credit directly into `self.held` without releasing back to
+    /// the parent budget first, then settles downward to the exact post-commit heap.
+    pub(crate) fn commit_batch(&mut self, triples: &[Triple], batch: PreparedGraphPublish) {
+        let PreparedGraphPublish {
+            grown_shards,
+            shard_is_grown,
+            tier,
+            commit_held,
+            scratch_held,
+        } = batch;
+        self.held.absorb(commit_held);
+        let first = self.len();
+        self.tier.commit_single_predicate_batch(triples, tier);
+        for (s, next) in grown_shards {
+            let old = std::mem::replace(&mut self.index[s], next);
+            drop(old);
+        }
+        for (j, t) in triples.iter().enumerate() {
+            let s = shard3(t);
+            if !shard_is_grown[s] {
+                let id = first + j as u32;
+                let h = hash3(t);
+                let tier = &self.tier;
+                self.index[s].insert_unique(h, id, |&r| hash3(&tier.triple(r)));
+            }
+        }
+        self.live += triples.len();
+        drop(scratch_held);
+        let now = self.heap_bytes();
+        debug_assert!(
+            self.held.bytes() >= now,
+            "commit_batch under-admitted: held={} < heap={}",
+            self.held.bytes(),
+            now
+        );
+        self.held.shrink(self.held.bytes() - now);
+    }
+
+    /// Mark a live derived triple dead using dead-bitmap capacity already pre-admitted
+    /// and reserved by [`commit_batch`](Self::commit_batch).
+    pub(crate) fn kill_admitted(&mut self, t: &Triple) -> bool {
+        let tier = &self.tier;
+        let Some(&i) = self.index[shard3(t)].find(hash3(t), |&r| tier.eq(r, t)) else {
+            return false;
+        };
+        debug_assert_eq!(self.tier.dead_growth(i), (0, 0));
+        let tier = &self.tier;
+        self.index[shard3(t)]
+            .find_entry(hash3(t), |&r| tier.eq(r, t))
+            .expect("exclusive row stayed present")
+            .remove();
+        self.tier.kill(i);
+        self.live -= 1;
+        true
+    }
+
+    /// Set a derived fact's explicit flag using flag-bitmap capacity already pre-admitted
+    /// and reserved by [`commit_batch`](Self::commit_batch).
+    pub(crate) fn set_flag_admitted(&mut self, id: u32, on: bool) {
+        if on {
+            debug_assert_eq!(self.tier.flag_growth(id), (0, 0));
+        }
+        self.tier.set_flag(id, on);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shard_of(t: &Triple) -> usize {
+        shard3(t)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index_shard_stats(&self, s: usize) -> (usize, usize, usize) {
+        let t = &self.index[s];
+        (t.len(), t.capacity(), t.allocation_size())
+    }
+
     /// Protect the derived facts from id `floor` on from compaction, until the next call:
     /// the engine sets it to the start of each iteration's delta, so that the runs the
     /// iteration reads in part are never merged with older ones.
@@ -714,13 +989,19 @@ impl Graph {
                         m.sub(old * ROW);
                     }
                     if tbl.len() == tbl.capacity() {
-                        let old = table_bytes(tbl.capacity(), size_of::<u32>());
-                        m.add(table_bytes(
-                            table_grown(tbl.capacity(), tbl.len(), 1),
-                            size_of::<u32>(),
-                        ))?;
+                        let old_bytes = tbl.allocation_size();
+                        let charge = shard_reserve_charge(tbl, 1);
+                        if charge > 0 {
+                            m.add(charge)?;
+                        }
                         tbl.reserve(1, |&r| hash3(&tier.triple(r)));
-                        m.sub(old);
+                        let new_bytes = tbl.allocation_size();
+                        let expected = old_bytes + charge;
+                        debug_assert!(
+                            expected >= new_bytes,
+                            "add_rows shard under-admitted: old={old_bytes} charge={charge} new={new_bytes}"
+                        );
+                        m.sub(expected - new_bytes);
                     }
                     let id = tier.len();
                     tier.push(t);
@@ -1072,12 +1353,7 @@ impl Graph {
             grow += next * ROW;
         }
         for (tbl, ks) in self.index.iter().zip(&kept) {
-            if tbl.len() + ks.len() > tbl.capacity() {
-                grow += table_bytes(
-                    table_grown(tbl.capacity(), tbl.len(), ks.len()),
-                    size_of::<u32>(),
-                );
-            }
+            grow += shard_reserve_charge(tbl, ks.len());
         }
         work.try_grow(grow)?;
         if next > cap {
