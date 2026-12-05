@@ -15,6 +15,7 @@ mod charged;
 pub mod charsets;
 mod checked_layout;
 mod checked_syntax;
+mod colfilter;
 mod constkeys;
 pub mod ctx;
 pub mod cursor;

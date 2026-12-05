@@ -7074,6 +7074,9 @@ pub(super) fn filter_mask(ctx: &Ctx, t: &Table, exprs: &[Expr]) -> Result<Vec<bo
     {
         return Ok(mask);
     }
+    if let Some(keep) = super::colfilter::try_filter_mask(ctx, t, exprs)? {
+        return Ok(keep);
+    }
     if let [Expr::Cmp(a, b, op)] = exprs
         && let (Expr::Var(x), Expr::Var(y)) = (&**a, &**b)
         && let Some(keep) = string_order_mask(ctx, t, (*x, *y), *op, &exprs[0])?
@@ -7099,7 +7102,15 @@ pub(super) fn condition_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Vec<bool>
     if let Some(mask) = super::lateral_batch::exists_mask(ctx, t, e)? {
         return Ok(mask);
     }
+    if let Some(keep) = super::colfilter::try_filter_mask(ctx, t, std::slice::from_ref(e))? {
+        return Ok(keep);
+    }
     evaluate_mask(ctx, t, std::slice::from_ref(e), None)
+}
+
+#[cfg(test)]
+pub(super) fn evaluate_mask_scalar(ctx: &Ctx, t: &Table, exprs: &[Expr]) -> Result<Vec<bool>> {
+    evaluate_mask(ctx, t, exprs, None)
 }
 
 /// Evaluate `exprs` on every row of `t`, with the decoded columns `dec` when there are

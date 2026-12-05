@@ -894,6 +894,9 @@ fn batch_filter(
     let Some(d) = d else {
         drop(_held);
         return if key_bytes.is_none() {
+            if let Some(keep) = super::colfilter::try_filter_mask(ctx, t, exprs)? {
+                return Ok(Some((keep, Vec::new())));
+            }
             numeric_filter(ctx, t, exprs).map(|keep| keep.map(|keep| (keep, Vec::new())))
         } else {
             Ok(None)
