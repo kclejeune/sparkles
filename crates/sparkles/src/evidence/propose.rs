@@ -659,7 +659,7 @@ fn check_deferred_literal_shapes(
             )?;
         } else {
             resolution
-                .verify_next_pending_passage(main, logical, access.as_ref())
+                .verify_next_pending_passage_without_caching(main, logical, access.as_ref())
                 .result?;
         }
     }

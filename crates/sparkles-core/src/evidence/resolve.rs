@@ -1515,23 +1515,6 @@ impl PendingPassages {
         res.map(|_| ())
     }
 
-    fn remove_rendition_valid(
-        &mut self,
-        key: (ViewKey, usize),
-        rendition: &str,
-        control: &Control,
-    ) -> Result<()> {
-        let Some(view) = self.views.get_mut(&key) else {
-            return Ok(());
-        };
-        let old_front = view.front_req_idx();
-        let res = view.remove_rendition_matching(rendition, control, |entry| {
-            matches!(entry.outcome, Some(PendingOutcome::Valid))
-        });
-        self.sync_view_order_after_removal(key, old_front);
-        res
-    }
-
     fn remove_rendition_req_idx(
         &mut self,
         key: (ViewKey, usize),
@@ -2171,6 +2154,29 @@ impl Resolver {
         logical: &Store,
         access: Option<&Arc<GraphAccess>>,
     ) -> Phase2Outcome {
+        self.verify_next_pending_passage_inner(main, logical, access, true)
+    }
+
+    /// Like [`verify_next_pending_passage`](Self::verify_next_pending_passage), but skips
+    /// destination cache admission for already-verified `Valid` fronts. Used only by the
+    /// terminal error-precedence fallback so a prior cache refusal on a valid front does
+    /// not block reporting a later pending passage's failure.
+    pub fn verify_next_pending_passage_without_caching(
+        &mut self,
+        main: &Store,
+        logical: &Store,
+        access: Option<&Arc<GraphAccess>>,
+    ) -> Phase2Outcome {
+        self.verify_next_pending_passage_inner(main, logical, access, false)
+    }
+
+    fn verify_next_pending_passage_inner(
+        &mut self,
+        main: &Store,
+        logical: &Store,
+        access: Option<&Arc<GraphAccess>>,
+        cache_valid: bool,
+    ) -> Phase2Outcome {
         let Some(PendingFront {
             view_key: target_view_key,
             view_index: target_index,
@@ -2302,11 +2308,32 @@ impl Resolver {
         };
         match outcome {
             PendingOutcome::Valid => {
-                let cache_res = self.cache_and_remove_pending_slot(view_key, index, front_slot);
-                Phase2Outcome {
-                    result: cache_res,
-                    shape_confirmed: true,
-                    failed_req_idx: None,
+                if cache_valid {
+                    let cache_res = self.cache_and_remove_pending_slot(view_key, index, front_slot);
+                    Phase2Outcome {
+                        result: cache_res,
+                        shape_confirmed: true,
+                        failed_req_idx: None,
+                    }
+                } else {
+                    if let Err(e) = self
+                        .record_graphs
+                        .as_mut()
+                        .expect("prepared")
+                        .pending_passages
+                        .remove_slot_drop((view_key, index), front_slot, self.preparation.control())
+                    {
+                        return Phase2Outcome {
+                            result: Err(classify(&front_key, e)),
+                            shape_confirmed: true,
+                            failed_req_idx: None,
+                        };
+                    }
+                    Phase2Outcome {
+                        result: Ok(()),
+                        shape_confirmed: true,
+                        failed_req_idx: None,
+                    }
                 }
             }
             PendingOutcome::Unavailable => {
@@ -3250,16 +3277,15 @@ impl Resolver {
         slot: usize,
     ) -> Result<()> {
         let rg = self.record_graphs.as_mut().expect("prepared");
-        let Some((key, charge)) = rg
+        let Some(charge) = rg
             .pending_passages
             .get_slot((view_key, index), slot)
             .map(|p| {
-                let charge = (p.passage.as_str().len() as u64)
+                (p.passage.as_str().len() as u64)
                     .saturating_add(p.graph.as_str().len() as u64)
                     .saturating_add(p.rendition_graph.as_str().len() as u64)
                     .saturating_add(p.span.rendition.as_str().len() as u64)
-                    .saturating_add(256);
-                (p.key.clone(), charge)
+                    .saturating_add(256)
             })
         else {
             return Ok(());
@@ -3278,8 +3304,14 @@ impl Resolver {
         });
         let old_held = rg._held.bytes();
         // Return immediately on any admission failure (budget, cancellation or timeout)
-        // before mutating `pending_passages`, so the uncached passage stays in the queue.
-        rg._held.grow_by(charge).map_err(|e| classify(&key, e))?;
+        // before mutating `pending_passages`, borrowing the queued key without cloning.
+        if let Err(e) = rg._held.grow_by(charge) {
+            let key = rg
+                .pending_passages
+                .get_slot((view_key, index), slot)
+                .map_or("", |p| p.key.as_str());
+            return Err(classify(key, e));
+        }
         let (taken, needs_compact) =
             match rg
                 .pending_passages
@@ -3292,31 +3324,48 @@ impl Resolver {
                 }
                 Err(e) => {
                     rg._held.release_to(old_held);
-                    return Err(classify(&key, e));
+                    let key = rg
+                        .pending_passages
+                        .get_slot((view_key, index), slot)
+                        .map_or("", |p| p.key.as_str());
+                    return Err(classify(key, e));
                 }
             };
         // Commit boundary: `slot` is removed and its destination cache charge is admitted,
         // so complete the cache transfer infallibly before any cancellable compaction.
+        // Retain `orig_key` under its carried `_held` reservation through compaction so any
+        // diagnostic borrows the admitted key with zero uncharged copies.
         let TakenPendingPassage { passage, _held } = taken;
-        let passage_key = passage.passage.as_str().to_string();
+        let PendingPassage {
+            key: orig_key,
+            passage: orig_passage,
+            graph,
+            rendition_graph,
+            span,
+            ..
+        } = passage;
         let entry = rg
             .verified_passages
             .entry((view_key, index))
             .or_default()
-            .entry(passage_key)
+            .entry(orig_passage.into_string())
             .insert_entry(CachedPassage {
-                graph: passage.graph,
-                rendition_graph: passage.rendition_graph,
-                span: passage.span,
+                graph,
+                rendition_graph,
+                span,
             });
-        drop(passage.key);
-        drop(passage.passage);
-        drop(_held);
         if needs_compact {
             let rend = entry.get().span.rendition.as_str();
-            rg.pending_passages
+            let compact_res = rg
+                .pending_passages
                 .compact_rendition((view_key, index), rend, self.preparation.control())
-                .map_err(|e| classify(&key, e))?;
+                .map_err(|e| classify(&orig_key, e));
+            drop(orig_key);
+            drop(_held);
+            compact_res?;
+        } else {
+            drop(orig_key);
+            drop(_held);
         }
         Ok(())
     }
@@ -3771,64 +3820,34 @@ impl Resolver {
                 }
             }
         };
-        let promote_pending =
-            |resolver: &mut Self, pending: PendingOutcomes, remove_valid: bool| -> Result<()> {
-                if pending.is_empty() {
-                    return Ok(());
-                }
-                let PendingOutcomes { outcomes, _held } = pending;
-                if let Some(rg) = resolver.record_graphs.as_mut() {
-                    let control = resolver.preparation.control();
-                    for (step, &(slot, out)) in outcomes.iter().enumerate() {
-                        if (step & 1023) == 0 {
-                            control.check()?;
-                        }
-                        rg.pending_passages
-                            .set_outcome((view_key, index), slot, out);
+        let promote_pending = |resolver: &mut Self, pending: PendingOutcomes| -> Result<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let PendingOutcomes { outcomes, _held } = pending;
+            if let Some(rg) = resolver.record_graphs.as_mut() {
+                let control = resolver.preparation.control();
+                for (step, &(slot, out)) in outcomes.iter().enumerate() {
+                    if (step & 1023) == 0 {
+                        control.check()?;
                     }
+                    rg.pending_passages
+                        .set_outcome((view_key, index), slot, out);
                 }
-                for (slot, out) in outcomes {
-                    resolver.preparation.check()?;
-                    if !matches!(out, PendingOutcome::Valid) {
-                        continue;
-                    }
-                    if remove_valid {
-                        resolver.cache_and_remove_pending_slot(view_key, index, slot)?;
-                    } else if let Some((k, passage, graph, rendition_graph, span)) = resolver
-                        .record_graphs
-                        .as_ref()
-                        .and_then(|rg| rg.pending_passages.get_slot((view_key, index), slot))
-                        .map(|entry| {
-                            (
-                                entry.key.clone(),
-                                entry.passage.clone(),
-                                entry.graph.clone(),
-                                entry.rendition_graph.clone(),
-                                entry.span.clone(),
-                            )
-                        })
-                    {
-                        resolver.cache_verified_passage(
-                            &k,
-                            view_key,
-                            index,
-                            &passage,
-                            &graph,
-                            &rendition_graph,
-                            &span,
-                        )?;
-                    }
+            }
+            // Promote and remove only the `Valid` slots produced by this scan; never
+            // bulk-delete earlier uncached `Valid` slots that were preserved by a prior
+            // stopped promotion.
+            for (slot, out) in outcomes {
+                resolver.preparation.check()?;
+                if !matches!(out, PendingOutcome::Valid) {
+                    continue;
                 }
-                drop(_held);
-                if remove_valid && let Some(rg) = resolver.record_graphs.as_mut() {
-                    rg.pending_passages.remove_rendition_valid(
-                        (view_key, index),
-                        rendition.as_str(),
-                        resolver.preparation.control(),
-                    )?;
-                }
-                Ok(())
-            };
+                resolver.cache_and_remove_pending_slot(view_key, index, slot)?;
+            }
+            drop(_held);
+            Ok(())
+        };
         match checked {
             Text::Some(PassageOutcome::Ok(outcomes)) => {
                 self.cache_literal_shape(
@@ -3838,7 +3857,7 @@ impl Resolver {
                     RecordKind::Rendition,
                     CachedLiteralShape::Valid,
                 );
-                let res = promote_pending(self, outcomes, true);
+                let res = promote_pending(self, outcomes);
                 Phase2Outcome {
                     result: res,
                     shape_confirmed: true,
@@ -3854,7 +3873,7 @@ impl Resolver {
                     CachedLiteralShape::Valid,
                 );
                 if let Err(e @ (Error::Cancelled | Error::Timeout)) =
-                    promote_pending(self, outcomes, true)
+                    promote_pending(self, outcomes)
                 {
                     return Phase2Outcome {
                         result: Err(e),
@@ -3891,7 +3910,7 @@ impl Resolver {
                     CachedLiteralShape::Valid,
                 );
                 if let Err(e @ (Error::Cancelled | Error::Timeout)) =
-                    promote_pending(self, outcomes, true)
+                    promote_pending(self, outcomes)
                 {
                     return Phase2Outcome {
                         result: Err(e),
@@ -3916,7 +3935,7 @@ impl Resolver {
                     CachedLiteralShape::Valid,
                 );
                 if let Err(e @ (Error::Cancelled | Error::Timeout)) =
-                    promote_pending(self, outcomes, true)
+                    promote_pending(self, outcomes)
                 {
                     return Phase2Outcome {
                         result: Err(e),

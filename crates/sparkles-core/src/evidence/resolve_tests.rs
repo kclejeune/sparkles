@@ -4476,3 +4476,150 @@ fn resolver_view_lookup_scales_linearly_across_many_access_policies_at_one_commi
         "value-equal accesses must reuse existing cached views"
     );
 }
+
+/// Regression test verifying that a second mixed verification on the same rendition does
+/// not discard an uncached `Valid` suffix left behind by an earlier stopped promotion,
+/// and that `cache_and_remove_pending_slot` reports the original key on refusal without
+/// copying it before admission.
+#[test]
+fn pending_passages_second_mixed_verification_preserves_uncached_valid_suffix() {
+    const INITIAL_N: usize = 10;
+    let text = "preserve-uncached-valid-suffix-across-mixed-calls";
+    let d_span = Sha256Digest::of_bytes(b"preserve", &Control::none()).unwrap();
+    let specs_owned: Vec<(String, usize, u64, u64)> = (0..=INITIAL_N)
+        .map(|i| (format!("urn:pass:suffix:{i:02}"), 0, 0, 8))
+        .collect();
+    let specs: Vec<(&str, usize, u64, u64, Option<Sha256Digest>)> = specs_owned
+        .iter()
+        .map(|(p, r, st, en)| (p.as_str(), *r, *st, *en, Some(d_span)))
+        .collect();
+    let (s, rev, rends, passages) = build_deferred_passage_fixture(&[text], &specs);
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut r = Resolver::new(Control::with_cancel(cancel_flag.clone()), MEMORY_BYTES).unwrap();
+    for (req_idx, p) in passages.iter().take(INITIAL_N).enumerate() {
+        r.probe_record_with_selection_at(
+            p.as_str(),
+            &s,
+            &s,
+            Some(&all()),
+            p,
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            req_idx,
+        )
+        .unwrap();
+    }
+
+    let prop_digest = Sha256Digest::of_bytes(b"uncached", &Control::none()).unwrap();
+    let prop_slice = [ProposedPassage {
+        key: "prop-suffix",
+        revision: &rev,
+        start: 9,
+        end: 17,
+        text_digest: prop_digest,
+        quote: Some("uncached"),
+    }];
+
+    // First mixed call stops at slot 3's cache admission, leaving slots 3..INITIAL_N live
+    // in `pending_passages` with `outcome = Some(PendingOutcome::Valid)` and no cache entry.
+    CANCEL_CACHE_GROW_AT.with(|c| *c.borrow_mut() = Some((3, cancel_flag.clone())));
+    let first =
+        r.verify_proposed_passages_checked(&s, &s, Some(&all()), &rends[0], &prop_slice, INITIAL_N);
+    CANCEL_CACHE_GROW_AT.with(|c| *c.borrow_mut() = None);
+    assert!(matches!(first.result, Err(Error::Cancelled)));
+    assert_eq!(r.next_pending_passage_req_idx(), Some(3));
+
+    // Clear cancellation, defer one new passage on the same rendition, and run a second
+    // mixed verification. It must promote only the newly scanned passage and keep the
+    // earlier uncached `Valid` suffix intact and drainable.
+    cancel_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    let new_key = format!("urn:key:long-suffix:{}", "k".repeat(4096));
+    r.probe_record_with_selection_at(
+        &new_key,
+        &s,
+        &s,
+        Some(&all()),
+        &passages[INITIAL_N],
+        &[RecordKind::Passage],
+        SelectionRequirements::default(),
+        INITIAL_N,
+    )
+    .unwrap();
+
+    // Also verify `cache_and_remove_pending_slot` reports the original key on refusal
+    // without allocating a duplicate copy when remaining headroom is zero.
+    {
+        let (vk, vidx) = *r
+            .record_graphs
+            .as_ref()
+            .unwrap()
+            .pending_passages
+            .views
+            .keys()
+            .next()
+            .unwrap();
+        let new_slot = INITIAL_N;
+        let zero_headroom = r
+            .preparation()
+            .reserve(r.preparation().available_bytes())
+            .unwrap();
+        let err = r
+            .cache_and_remove_pending_slot(vk, vidx, new_slot)
+            .unwrap_err();
+        drop(zero_headroom);
+        assert_eq!(err.code(), "incomplete-evidence");
+        assert!(
+            err.to_string().contains(&new_key),
+            "refusal diagnostic must borrow the queued key"
+        );
+        assert!(
+            r.record_graphs
+                .as_ref()
+                .unwrap()
+                .pending_passages
+                .get_slot((vk, vidx), new_slot)
+                .is_some(),
+            "refused slot must remain queued"
+        );
+    }
+
+    r.verify_proposed_passages_checked(&s, &s, Some(&all()), &rends[0], &prop_slice, INITIAL_N + 1)
+        .result
+        .unwrap();
+
+    let rg = r.record_graphs.as_ref().unwrap();
+    let cached_after_second = rg
+        .verified_passages
+        .values()
+        .map(BTreeMap::len)
+        .sum::<usize>();
+    assert_eq!(
+        cached_after_second, 4,
+        "only slots 0..3 plus newly scanned slot 10 should be cached"
+    );
+    assert_eq!(
+        r.next_pending_passage_req_idx(),
+        Some(3),
+        "uncached Valid suffix 3..10 must NOT be deleted by second mixed verification"
+    );
+    rg.pending_passages.assert_invariants();
+
+    // Drain the preserved uncached Valid suffix via standalone drain with zero extra scans;
+    // every slot transfers into `verified_passages`.
+    PASSAGE_TEXT_SCANS.with(|c| c.set(0));
+    while r.next_pending_passage_req_idx().is_some() {
+        r.verify_next_pending_passage(&s, &s, Some(&all()))
+            .result
+            .unwrap();
+    }
+    assert_eq!(PASSAGE_TEXT_SCANS.with(std::cell::Cell::get), 0);
+    let rg = r.record_graphs.as_ref().unwrap();
+    let total_cached = rg
+        .verified_passages
+        .values()
+        .map(BTreeMap::len)
+        .sum::<usize>();
+    assert_eq!(total_cached, INITIAL_N + 1);
+    rg.pending_passages.assert_invariants();
+}

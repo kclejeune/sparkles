@@ -1438,3 +1438,247 @@ fn proposal_drain_handles_many_deferred_passages_with_one_scan_per_rendition_and
         "expected first bad passage, got: {err}"
     );
 }
+
+#[test]
+fn proposal_drain_cache_refusal_fallback_reports_later_resolved_span_error() {
+    use oxrdf::{Literal, Term};
+    use sparkles_core::evidence::resolve::{
+        kind_iri, literal_read_counts, reset_literal_read_counts,
+    };
+
+    const EV: &str = "urn:x-sparkles:evidence:";
+    const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    const PROV_DERIVED: &str = "http://www.w3.org/ns/prov#wasDerivedFrom";
+    const OA: &str = "http://www.w3.org/ns/oa#";
+    const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+    // 3,000 valid passages + 1 trailing passage = 3,001 total (9,003 ExistingRecord
+    // requirements < MAX_REFERENCES = 10,000; below the 3,584 hashbrown rehash threshold
+    // and 4,096 slot doubling threshold). With a 1,215-byte source graph IRI and 10-byte
+    // passage IRIs, each promoted passage adds +86 net bytes (~261 KiB over 3,000
+    // promotions), placing Phase 2 cache admission well above both Phase 1 probing and
+    // the single rendition text scan.
+    const VALID_COUNT: usize = 3_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let sg_iri = format!("urn:ev:sources:{}", "g".repeat(1200));
+    let settings = Settings {
+        enabled: true,
+        source_records: vec![sg_iri.clone()],
+        proposals: vec!["urn:ev:claims".into()],
+        ..Default::default()
+    };
+    crate::evidence::configure(&ds, &settings, &Control::none()).unwrap();
+    let capability = ds
+        .store()
+        .managed_writer(OwnerKind::Evidence, Uuid::new_v4())
+        .unwrap();
+    let nonce = capability
+        .protection(&sg_iri)
+        .expect("sources protection nonce");
+
+    let sg = oxrdf::GraphName::NamedNode(iri(&sg_iri));
+    let q = |s: &NamedNode, p: &str, o: Term| oxrdf::Quad::new(s.clone(), iri(p), o, sg.clone());
+    let lit = |v: &str| Term::Literal(Literal::new_simple_literal(v));
+    let int_lit =
+        |n: u64| Term::Literal(Literal::new_typed_literal(n.to_string(), iri(XSD_INTEGER)));
+
+    let op = iri("urn:op:fb");
+    let rev = iri("urn:rev:fb");
+    let other_rev = iri("urn:rev:fb2");
+    let rend = iri("urn:rend:fb");
+    let text = "fallback-span-body-text";
+    let ok_digest = Sha256Digest::of_bytes(b"body", &Control::none()).unwrap();
+    let bad_digest = Sha256Digest::of_bytes(b"XXXX", &Control::none()).unwrap();
+
+    let mut quads = vec![
+        q(&op, RDF_TYPE, iri(&format!("{EV}Operation")).into()),
+        q(
+            &op,
+            &format!("{EV}datasetId"),
+            lit(&ds.dataset_id().to_string()),
+        ),
+        q(
+            &op,
+            &format!("{EV}branchId"),
+            lit(&ds.store().branch_id().to_string()),
+        ),
+        q(&op, &format!("{EV}commit"), int_lit(1)),
+        q(
+            &op,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ),
+        q(
+            &rev,
+            RDF_TYPE,
+            iri(kind_iri(RecordKind::SourceRevision)).into(),
+        ),
+        q(&rev, &format!("{EV}availabilityReceipt"), op.clone().into()),
+        q(
+            &rev,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ),
+        q(
+            &other_rev,
+            RDF_TYPE,
+            iri(kind_iri(RecordKind::SourceRevision)).into(),
+        ),
+        q(
+            &other_rev,
+            &format!("{EV}availabilityReceipt"),
+            op.clone().into(),
+        ),
+        q(
+            &other_rev,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ),
+        q(&rend, RDF_TYPE, iri(kind_iri(RecordKind::Rendition)).into()),
+        q(
+            &rend,
+            &format!("{EV}availabilityReceipt"),
+            op.clone().into(),
+        ),
+        q(
+            &rend,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ),
+        q(&rend, PROV_DERIVED, rev.clone().into()),
+        q(&rend, &format!("{EV}normalizedText"), lit(text)),
+    ];
+
+    let mut push_passage = |pass: &NamedNode, sel: &NamedNode, digest: &Sha256Digest| {
+        quads.push(q(pass, RDF_TYPE, iri(kind_iri(RecordKind::Passage)).into()));
+        quads.push(q(
+            pass,
+            &format!("{EV}availabilityReceipt"),
+            op.clone().into(),
+        ));
+        quads.push(q(
+            pass,
+            &format!("{EV}graphProtection"),
+            lit(&nonce.to_string()),
+        ));
+        quads.push(q(pass, &format!("{EV}sourceRevision"), rev.clone().into()));
+        quads.push(q(pass, &format!("{OA}hasSource"), rend.clone().into()));
+        quads.push(q(pass, &format!("{OA}hasSelector"), sel.clone().into()));
+        quads.push(q(sel, &format!("{OA}start"), int_lit(14)));
+        quads.push(q(sel, &format!("{OA}end"), int_lit(18)));
+        quads.push(q(
+            pass,
+            &format!("{EV}textDigest"),
+            lit(&digest.to_string()),
+        ));
+    };
+
+    let mut valid_passages = Vec::with_capacity(VALID_COUNT);
+    for i in 0..VALID_COUNT {
+        let pass = iri(&format!("urn:p:{i:04}"));
+        let sel = iri(&format!("urn:s:{i:04}"));
+        push_passage(&pass, &sel, &ok_digest);
+        valid_passages.push(pass);
+    }
+    let tail_valid = iri("urn:p:9998");
+    let tail_bad = iri("urn:p:9999");
+    push_passage(&tail_valid, &iri("urn:s:9998"), &ok_digest);
+    push_passage(&tail_bad, &iri("urn:s:9999"), &bad_digest);
+
+    insert_managed_quads(&ds, quads);
+    ds.store().compact().unwrap();
+
+    let make_ref = |k: &str, expected_rev: &NamedNode, pass: &NamedNode| EvidenceRefInput {
+        version: RecordVersion::V1,
+        key: key(k),
+        occurrence_key: key(k),
+        target: EvidenceRefTarget::Passage {
+            revision: RecordRef::Existing(expected_rev.clone()),
+            rendition: RecordRef::Existing(rend.clone()),
+            passage: RecordRef::Existing(pass.clone()),
+        },
+    };
+
+    // Point ref 0 at `other_rev` (valid existing SourceRevision, mismatched with passage 0's
+    // `rev`). Once standalone drain completes all 895 cache promotions, the `PendingView`
+    // drops (~150 KiB freed) and `verify_passage_reference` on ref 0 immediately returns
+    // `"invalid"`. The transition from `"incomplete-evidence"` to `"invalid"` therefore
+    // pinpoints the exact Phase 2 standalone cache-admission peak.
+    let mut base_refs: Vec<EvidenceRefInput> = valid_passages
+        .iter()
+        .enumerate()
+        .map(|(i, pass)| {
+            make_ref(
+                &format!("r{i:04}"),
+                if i == 0 { &other_rev } else { &rev },
+                pass,
+            )
+        })
+        .collect();
+    let mut control_refs = base_refs.clone();
+    control_refs.push(make_ref("r9999", &rev, &tail_valid));
+    let control_input = EvidenceInput {
+        references: control_refs,
+        ..Default::default()
+    };
+
+    let mut lo = 6 * 1024 * 1024u64;
+    let mut hi = 16 * 1024 * 1024u64;
+    let hi_err = run_verify(&ds, &settings, &control_input, hi).unwrap_err();
+    assert_eq!(hi_err.code(), "invalid");
+    assert!(
+        hi_err.to_string().contains("another revision"),
+        "expected verify_passage_reference mismatch at hi, got: {hi_err}"
+    );
+    while lo + 128 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if run_verify(&ds, &settings, &control_input, mid)
+            .unwrap_err()
+            .code()
+            == "invalid"
+        {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let tight_cap = hi.saturating_sub(1024);
+
+    reset_literal_read_counts();
+    let valid_err = run_verify(&ds, &settings, &control_input, tight_cap).unwrap_err();
+    assert_eq!(
+        literal_read_counts(),
+        (1, 0),
+        "control run must finish Phase 1 and the single rendition scan before refusing cache admission"
+    );
+    assert_eq!(valid_err.code(), "incomplete-evidence");
+    assert!(
+        valid_err.to_string().contains("urn:p:")
+            && !valid_err.to_string().contains(tail_valid.as_str()),
+        "control run must fail Phase 2 cache admission on an earlier valid front (hi={hi}, tight={tight_cap}), got: {valid_err}"
+    );
+
+    // Test input: identical 3,580 valid fronts followed by a trailing passage with a bad
+    // digest on the same rendition (same IRI lengths as control). Standalone drain hits
+    // cache refusal on a valid front (with shape confirmed), and the terminal fallback
+    // must advance past the retained valid fronts to report `tail_bad`'s `span-mismatch`.
+    base_refs.push(make_ref("r9999", &rev, &tail_bad));
+    let valid_then_bad_input = EvidenceInput {
+        references: base_refs,
+        ..Default::default()
+    };
+
+    reset_literal_read_counts();
+    let fallback_err = run_verify(&ds, &settings, &valid_then_bad_input, tight_cap).unwrap_err();
+    assert_eq!(literal_read_counts(), (1, 0));
+    assert_eq!(
+        fallback_err.code(),
+        "span-mismatch",
+        "terminal fallback must advance past cache-refused valid fronts to report the later span error (hi={hi}, tight={tight_cap}, ctrl={valid_err}), got: {fallback_err}"
+    );
+    assert!(
+        fallback_err.to_string().contains(tail_bad.as_str()),
+        "expected trailing bad passage in span error, got: {fallback_err}"
+    );
+}
