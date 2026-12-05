@@ -1999,7 +1999,14 @@ fn parse_stream_inline<E: FromIoError, S: QuadSink<E>>(
         }
         let carried = filled - cut;
         if carried > 0 {
-            buf.copy_within(cut..filled, 0);
+            if buf.capacity() > chunk_bytes.saturating_mul(2) && carried <= chunk_bytes {
+                // Release an oversized single-line buffer instead of keeping it until EOF.
+                let mut fresh = Vec::with_capacity(chunk_bytes);
+                fresh.extend_from_slice(&buf[cut..filled]);
+                buf = fresh;
+            } else {
+                buf.copy_within(cut..filled, 0);
+            }
         } else if buf.capacity() > chunk_bytes {
             buf = Vec::new();
         }
@@ -2041,10 +2048,11 @@ fn parse_stream_inline<E: FromIoError, S: QuadSink<E>>(
 /// The first chunk is read synchronously so small documents parse directly on the calling
 /// thread with one sink and no task dispatch overhead. For larger streams called from
 /// outside Rayon, the calling thread continuously reads and dispatches ready chunks as
-/// non-blocking per-chunk tasks inside `rayon::scope` under a shared `max_in_flight_bytes`
-/// cap and bounded `parallelism` active tasks, reusing at most `parallelism` sinks. No
-/// Rayon task ever parks on a `Condvar`. When already executing inside a Rayon worker
-/// thread, parsing continues inline chunk-by-chunk to avoid blocking any Rayon worker.
+/// non-blocking per-chunk tasks inside `rayon::in_place_scope` under a shared
+/// `max_in_flight_bytes` cap and bounded `parallelism` active tasks, reusing at most
+/// `parallelism` sinks. No Rayon task ever parks on a `Condvar`. When already executing
+/// inside a Rayon worker thread or when the Rayon pool has at most one thread, parsing
+/// continues inline chunk-by-chunk to avoid blocking any Rayon worker.
 /// N-Triples / N-Quads blank node labels remain exact across chunk boundaries so the
 /// sink's document-scoped label mapping preserves blank node identity.
 fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
@@ -2114,9 +2122,9 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         return sink.finish();
     }
 
-    // Never park a Rayon worker thread on a Condvar: when called from inside Rayon,
-    // parse remaining chunks inline on the current thread so Rayon's pool cannot deadlock.
-    if rayon::current_thread_index().is_some() {
+    // Never park a Rayon worker thread on a Condvar: when already inside Rayon or when
+    // the Rayon pool has at most one thread, parse remaining chunks inline on the caller.
+    if rayon::current_thread_index().is_some() || rayon::current_num_threads() <= 1 {
         let sink = make_sink();
         return parse_stream_inline(src, format, &parser, r, buf, cut, filled, chunk_bytes, sink);
     }
@@ -2160,13 +2168,15 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     );
     let sink_pool: Mutex<Vec<S>> = Mutex::new(Vec::with_capacity(workers));
 
-    rayon::scope(|scope| {
+    // Use `in_place_scope` so the reader/dispatcher stays on the calling non-Rayon OS
+    // thread and never occupies a Rayon worker thread while waiting on `reader_cv`.
+    rayon::in_place_scope(|scope| {
         let coord_ref = &coord;
         let sink_pool_ref = &sink_pool;
         let parser_ref = &parser;
         let make_sink_ref = &make_sink;
         // Guard inside the scope closure around dispatch so any unwind cancels
-        // in-flight tasks before `rayon::scope` joins.
+        // in-flight tasks before `rayon::in_place_scope` joins.
         let mut dispatch_guard = DispatchGuard {
             coord: coord_ref,
             finished: false,
@@ -2186,7 +2196,8 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
                     coord_ref.release_chunk(c.bytes, c.reserved);
                     return;
                 }
-                let mut sink = sink_pool_ref.lock().pop().unwrap_or_else(make_sink_ref);
+                let existing = sink_pool_ref.lock().pop();
+                let mut sink = existing.unwrap_or_else(make_sink_ref);
                 let res = {
                     let c = lease.chunk.as_ref().unwrap();
                     parse_line_chunk(
@@ -3416,6 +3427,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stolen_count.load(Ordering::Relaxed), 2000);
+
+        // Inline fallback also handles an oversized line + carry-over followed by normal
+        // lines cleanly without retaining the oversized buffer.
+        let mut oversized_doc = format!("<http://e/big> <http://e/p> \"{}\" .\n", "z".repeat(8000));
+        for i in 0..200 {
+            oversized_doc.push_str(&format!("<http://e/s{i}> <http://e/p> \"{i}\" .\n"));
+        }
+        let oversized_gz = gzip(oversized_doc.as_bytes());
+        let inline_count = AtomicUsize::new(0);
+        pool1.install(|| {
+            let src = Source::from_bytes(oversized_gz, RdfFormat::NTriples, None);
+            let parser = source_parser(&src.as_source_ref()).unwrap();
+            parse_stream(&src.as_source_ref(), parser, 4, 1024, 4096, || {
+                RayonSink(&inline_count)
+            })
+            .unwrap();
+        });
+        assert_eq!(inline_count.load(Ordering::Relaxed), 201);
     }
 
     #[test]
