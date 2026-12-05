@@ -1,7 +1,8 @@
 //! Integration tests for R2-P2: automatic federated bound joins (`SERVICE` runtime
-//! key pushdown / chunked `VALUES`).
+//! key pushdown / single-chunk `VALUES`).
 
-use oxrdf::Term;
+use oxrdf::{BaseDirection, Literal, NamedNode, Term};
+use sparkles_core::id::Id;
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::outbound::{Allow, OutboundPolicy};
 use sparkles_core::sparql::pool::QueryPool;
@@ -14,7 +15,7 @@ use sparkles_core::store::{Store, StoreOptions};
 use sparkles_core::{BudgetKind, Error};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,6 +46,8 @@ struct MockServiceHandler {
     /// `0` = never fail; `usize::MAX` = always fail; `n > 0` = fail on the n-th request (1-based).
     fail_on_request: Arc<AtomicUsize>,
     request_counter: Arc<AtomicUsize>,
+    /// When true, emit a SPARQL JSON response whose `results` precede `head` (late-head).
+    late_head_json: Arc<AtomicBool>,
 }
 
 impl MockServiceHandler {
@@ -54,23 +57,26 @@ impl MockServiceHandler {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let fail_on_request = Arc::new(AtomicUsize::new(0));
         let request_counter = Arc::new(AtomicUsize::new(0));
+        let late_head_json = Arc::new(AtomicBool::new(false));
 
-        let (req_log, fail_at, counter) = (
+        let (req_log, fail_at, counter, late_head) = (
             requests.clone(),
             fail_on_request.clone(),
             request_counter.clone(),
+            late_head_json.clone(),
         );
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
-                let (data, req_log, fail_at, counter) = (
+                let (data, req_log, fail_at, counter, late_head) = (
                     data.clone(),
                     req_log.clone(),
                     fail_at.clone(),
                     counter.clone(),
+                    late_head.clone(),
                 );
                 std::thread::spawn(move || {
-                    handle_http(stream, &data, &req_log, &fail_at, &counter);
+                    handle_http(stream, &data, &req_log, &fail_at, &counter, &late_head);
                 });
             }
         });
@@ -80,6 +86,7 @@ impl MockServiceHandler {
             requests,
             fail_on_request,
             request_counter,
+            late_head_json,
         }
     }
 
@@ -97,8 +104,8 @@ impl MockServiceHandler {
             .store(if yes { usize::MAX } else { 0 }, Ordering::SeqCst);
     }
 
-    fn set_fail_on_nth(&self, nth: usize) {
-        self.fail_on_request.store(nth, Ordering::SeqCst);
+    fn set_late_head_json(&self, yes: bool) {
+        self.late_head_json.store(yes, Ordering::SeqCst);
     }
 }
 
@@ -108,6 +115,7 @@ fn handle_http(
     requests: &Mutex<Vec<RecordedRequest>>,
     fail_on_request: &AtomicUsize,
     request_counter: &AtomicUsize,
+    late_head_json: &AtomicBool,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut buf = Vec::new();
@@ -154,6 +162,9 @@ fn handle_http(
             b"mock endpoint failure".to_vec(),
             0,
         )
+    } else if late_head_json.load(Ordering::SeqCst) {
+        let late = br#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:item/7"},"label":{"type":"literal","value":"Item 7"}}]},"head":{"vars":["s","label"]}}"#;
+        ("200 OK", late.to_vec(), 1)
     } else {
         match query(data.snapshot(), &q, &QueryOptions::default()) {
             Ok(res) => {
@@ -305,13 +316,14 @@ fn selective_join_pushes_values_and_matches_non_bound_10_vs_10000() {
     mock.reset();
 }
 
-/// Multi-chunk join deduplicates left keys per chunk and restores exact local + remote
-/// bag multiplicity.
+/// Duplicate left-side keys are deduplicated inside a single `VALUES` request and exact
+/// local + remote bag multiplicity is restored. When distinct keys exceed a single
+/// `service_bulk_size` chunk, execution falls back cleanly to a single un-chunked request
+/// to preserve single-observation atomicity.
 #[test]
-fn duplicate_left_keys_deduplicated_and_multiplicity_restored_across_chunks() {
+fn duplicate_left_keys_deduplicated_and_single_chunk_cap_enforced() {
     let mut remote_nt = String::new();
     for i in 0..500usize {
-        // Every even item has 2 remote labels; odd items have 1; items >= 200 are noise.
         remote_nt.push_str(&format!("<urn:k/{i}> <urn:r> \"r1-{i}\" .\n"));
         if i.is_multiple_of(2) {
             remote_nt.push_str(&format!("<urn:k/{i}> <urn:r> \"r2-{i}\" .\n"));
@@ -320,8 +332,8 @@ fn duplicate_left_keys_deduplicated_and_multiplicity_restored_across_chunks() {
     let remote_store = store_from_nt(&remote_nt);
     let mock = MockServiceHandler::start(remote_store);
 
-    // 14 distinct keys on the left (plus 1 key absent from remote), with local multiplicity
-    // of 1, 2, or 3 rows per key via distinct local tags.
+    // 14 distinct keys + 1 missing key = 15 distinct keys, appearing with multiplicity 1..=3
+    // (>30 left rows total).
     let mut local_nt = String::new();
     for i in 0..14 {
         let copies = (i % 3) + 1;
@@ -336,33 +348,230 @@ fn duplicate_left_keys_deduplicated_and_multiplicity_restored_across_chunks() {
         "SELECT ?s ?tag ?r WHERE {{ ?s <urn:tag> ?tag . SERVICE <{}> {{ ?s <urn:r> ?r }} }}",
         mock.url()
     );
-    let mut opts = service_opts();
-    opts.outbound.service_bulk_size = 4; // 15 distinct keys -> 4 chunks (4+4+4+3)
 
-    let baseline = sorted_bag(&local_store, &q, &opts_without_bound(&opts));
+    // 1. Fits in a single VALUES chunk (`service_bulk_size = 20 >= 15`): sends 1 VALUES
+    // request with each distinct key once and returns only the 21 matching remote rows.
+    let mut single_opts = service_opts();
+    single_opts.outbound.service_bulk_size = 20;
+
+    let baseline = sorted_bag(&local_store, &q, &opts_without_bound(&single_opts));
     mock.reset();
 
-    let bound = sorted_bag(&local_store, &q, &opts);
+    let bound = sorted_bag(&local_store, &q, &single_opts);
     let reqs = mock.reset();
 
     assert_eq!(bound, baseline);
-    assert_eq!(
-        reqs.len(),
-        4,
-        "15 distinct keys with bulk_size=4 => 4 chunks"
-    );
-    for r in &reqs {
-        assert!(r.query.contains("VALUES"), "{}", r.query);
-    }
-    // Verify each distinct key was sent at most once across all chunks (no duplicates sent).
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].query.contains("VALUES"), "{}", reqs[0].query);
     for i in 0..14 {
         let needle = format!("<urn:k/{i}>");
-        let mentions: usize = reqs.iter().map(|r| r.query.matches(&needle).count()).sum();
-        assert_eq!(mentions, 1, "key {needle} should be sent exactly once");
+        assert_eq!(
+            reqs[0].query.matches(&needle).count(),
+            1,
+            "key {needle} should be sent exactly once"
+        );
     }
-    let total_remote: usize = reqs.iter().map(|r| r.rows_returned).sum();
-    // 7 even keys * 2 + 7 odd keys * 1 = 21 remote rows (vs 750 in remote store).
-    assert_eq!(total_remote, 21);
+    assert_eq!(reqs[0].rows_returned, 21);
+
+    // 2. Exceeds single chunk (`service_bulk_size = 4 < 15`): falls back cleanly to 1
+    // atomic un-chunked request (never splits into multiple non-atomic HTTP requests).
+    let mut capped_opts = service_opts();
+    capped_opts.outbound.service_bulk_size = 4;
+    let fallback_res = query(local_store.snapshot(), &q, &capped_opts).unwrap();
+    let fallback_reqs = mock.reset();
+    let fallback_plan = serde_json::to_string(fallback_res.plan()).unwrap();
+    assert_eq!(fallback_reqs.len(), 1, "must stay single atomic request");
+    assert!(
+        !fallback_reqs[0].query.contains("VALUES"),
+        "exceeding single chunk must fall back cleanly"
+    );
+    assert!(
+        fallback_plan.contains("distinct keys exceed single VALUES chunk"),
+        "{fallback_plan}"
+    );
+    assert_eq!(sorted_bag(&local_store, &q, &capped_opts), baseline);
+    mock.reset();
+}
+
+/// Invalid lenient IRIs (SPARQL injection payloads) and SPARQL 1.2 directional literals
+/// (`@ar--rtl`) are rejected by key validation and fall back cleanly to the un-chunked
+/// `SERVICE` query without injecting or emitting unsupported syntax.
+#[test]
+fn invalid_iri_injection_and_directional_literals_fall_back_cleanly() {
+    let remote_store = store_from_nt(
+        "<urn:safe/1> <urn:val> \"safe\" .\n\
+         <urn:secret> <urn:val> \"secret\" .\n",
+    );
+    let mock = MockServiceHandler::start(remote_store);
+    let opts = service_opts();
+
+    // 1. Lenient invalid IRI containing SPARQL injection payload.
+    let local_inj = Store::in_memory(StoreOptions::default());
+    {
+        let mut w = local_inj.write();
+        let evil = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://evil.example/a> } UNION { ?s <urn:val> ?v } #",
+            )))
+            .unwrap();
+        let safe = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:safe/1")))
+            .unwrap();
+        let pred = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:k")))
+            .unwrap();
+        let one = w.intern(&Term::Literal(Literal::from(1i64))).unwrap();
+        w.insert([evil, pred, one, Id::DEFAULT_GRAPH]).unwrap();
+        w.insert([safe, pred, one, Id::DEFAULT_GRAPH]).unwrap();
+        w.commit().unwrap();
+    }
+    let q_inj = format!(
+        "SELECT ?s ?v WHERE {{ ?s <urn:k> 1 . SERVICE <{}> {{ ?s <urn:val> ?v }} }}",
+        mock.url()
+    );
+    let baseline_inj = sorted_bag(&local_inj, &q_inj, &opts_without_bound(&opts));
+    mock.reset();
+
+    let res_inj = query(local_inj.snapshot(), &q_inj, &opts).unwrap();
+    let reqs_inj = mock.reset();
+    let plan_inj = serde_json::to_string(res_inj.plan()).unwrap();
+    assert_eq!(reqs_inj.len(), 1);
+    assert!(
+        !reqs_inj[0].query.contains("VALUES"),
+        "invalid IRI must not be formatted into VALUES: {}",
+        reqs_inj[0].query
+    );
+    assert!(
+        !reqs_inj[0].query.contains("evil.example"),
+        "injection payload must never reach remote query: {}",
+        reqs_inj[0].query
+    );
+    assert!(plan_inj.contains("unsupported key term"), "{plan_inj}");
+    assert_eq!(sorted_bag(&local_inj, &q_inj, &opts), baseline_inj);
+    mock.reset();
+
+    // 2. SPARQL 1.2 directional language-tagged literal (`@ar--rtl`).
+    let dir_lit =
+        Literal::new_directional_language_tagged_literal("مرحبا", "ar", BaseDirection::Rtl)
+            .unwrap();
+    let remote_dir = Store::in_memory(StoreOptions::default());
+    {
+        let mut w = remote_dir.write();
+        let s = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:doc/1")))
+            .unwrap();
+        let p = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:greeting")))
+            .unwrap();
+        let o = w.intern(&Term::Literal(dir_lit.clone())).unwrap();
+        w.insert([s, p, o, Id::DEFAULT_GRAPH]).unwrap();
+        w.commit().unwrap();
+    }
+    let mock_dir = MockServiceHandler::start(Arc::new(remote_dir));
+
+    let local_dir = Store::in_memory(StoreOptions::default());
+    {
+        let mut w = local_dir.write();
+        let s = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:req/1")))
+            .unwrap();
+        let p = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:want")))
+            .unwrap();
+        let o = w.intern(&Term::Literal(dir_lit)).unwrap();
+        w.insert([s, p, o, Id::DEFAULT_GRAPH]).unwrap();
+        w.commit().unwrap();
+    }
+    let q_dir = format!(
+        "SELECT ?req ?doc ?g WHERE {{ ?req <urn:want> ?g . SERVICE <{}> {{ ?doc <urn:greeting> ?g }} }}",
+        mock_dir.url()
+    );
+    let baseline_dir = sorted_bag(&local_dir, &q_dir, &opts_without_bound(&opts));
+    mock_dir.reset();
+
+    let res_dir = query(local_dir.snapshot(), &q_dir, &opts).unwrap();
+    let reqs_dir = mock_dir.reset();
+    let plan_dir = serde_json::to_string(res_dir.plan()).unwrap();
+    assert_eq!(reqs_dir.len(), 1);
+    assert!(
+        !reqs_dir[0].query.contains("VALUES"),
+        "directional literal must fall back for SPARQL 1.1 compatibility: {}",
+        reqs_dir[0].query
+    );
+    assert!(plan_dir.contains("unsupported key term"), "{plan_dir}");
+    assert_eq!(sorted_bag(&local_dir, &q_dir, &opts), baseline_dir);
+}
+
+/// Dependent operators (`apf:strSplit`, `text:query`) consuming variables bound by a
+/// `SERVICE` leaf keep access to those bindings when `BoundService` runs.
+#[test]
+fn dependent_operators_receive_service_bound_variables() {
+    let remote_store = store_from_nt(
+        "<urn:k/1> <urn:query> \"alpha,beta\" .\n\
+         <urn:k/2> <urn:query> \"gamma,delta\" .\n",
+    );
+    let mock = MockServiceHandler::start(remote_store);
+    let local_store = store_from_nt("");
+    let opts = service_opts();
+
+    let q_apf = format!(
+        "PREFIX apf: <http://jena.apache.org/ARQ/property#> \
+         SELECT ?k ?part WHERE {{ \
+           VALUES ?k {{ <urn:k/1> }} \
+           SERVICE <{}> {{ ?k <urn:query> ?q }} \
+           ?part apf:strSplit (?q \",\") \
+         }}",
+        mock.url()
+    );
+    let baseline = sorted_bag(&local_store, &q_apf, &opts_without_bound(&opts));
+    mock.reset();
+    let bound = sorted_bag(&local_store, &q_apf, &opts);
+    let reqs = mock.reset();
+    assert_eq!(bound, baseline);
+    assert_eq!(bound.len(), 2);
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].query.contains("VALUES"), "{}", reqs[0].query);
+    assert_eq!(reqs[0].rows_returned, 1);
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn text_query_dependent_operator_receives_service_bound_query_variable() {
+    use sparkles_core::text::TextConfig;
+
+    let remote_store = store_from_nt(
+        "<urn:k/1> <urn:query> \"fox\" .\n\
+         <urn:k/2> <urn:query> \"bear\" .\n",
+    );
+    let mock = MockServiceHandler::start(remote_store);
+
+    let local_store = store_from_nt(
+        "<urn:doc/1> <http://www.w3.org/2000/01/rdf-schema#label> \"The Quick Brown Fox\" .\n\
+         <urn:doc/2> <http://www.w3.org/2000/01/rdf-schema#label> \"Brown Bears\" .\n",
+    );
+    local_store.enable_text(TextConfig::default()).unwrap();
+
+    let q = format!(
+        "PREFIX text: <http://jena.apache.org/text#> \
+         SELECT ?k ?s WHERE {{ \
+           VALUES ?k {{ <urn:k/1> }} \
+           SERVICE <{}> {{ ?k <urn:query> ?q }} \
+           (?s ?score) text:query (?q 1) \
+         }}",
+        mock.url()
+    );
+    let opts = service_opts();
+
+    let baseline = sorted_bag(&local_store, &q, &opts_without_bound(&opts));
+    mock.reset();
+    let bound = sorted_bag(&local_store, &q, &opts);
+    let reqs = mock.reset();
+    assert_eq!(bound, baseline);
+    assert_eq!(bound.len(), 1);
+    assert_eq!(bound[0][1].as_deref(), Some("<urn:doc/1>"));
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].query.contains("VALUES"), "{}", reqs[0].query);
+    assert_eq!(reqs[0].rows_returned, 1);
 }
 
 /// Unbound join keys on the left preserve exact SPARQL join compatibility:
@@ -382,8 +591,6 @@ fn unbound_join_keys_preserve_exact_sparql_compatibility() {
     let local_store = store_from_nt("");
     let opts = service_opts();
 
-    // Case 1: Single join key `?s` has an UNDEF left row -> must match ALL 100 remote rows
-    // for the unbound left row plus 2 rows for `<urn:s/3>`.
     let q_single_undef = format!(
         "SELECT ?tag ?s ?p ?o WHERE {{ \
            VALUES (?tag ?s) {{ (\"bound\" <urn:s/3>) (\"any\" UNDEF) }} \
@@ -404,9 +611,6 @@ fn unbound_join_keys_preserve_exact_sparql_compatibility() {
         "unbound key must fall back"
     );
 
-    // Case 2: Two shared join keys (`?s`, `?p`), where `?s` is always bound on the left and
-    // `?p` is UNDEF on one left row -> pushes VALUES on `?s` only, transfers only 4 remote rows
-    // (2 for s/1, 2 for s/2) instead of 100, and matches `?p = UNDEF` compatibly!
     let q_partial_undef = format!(
         "SELECT ?tag ?s ?p ?o WHERE {{ \
            VALUES (?tag ?s ?p) {{ (\"exact\" <urn:s/1> <urn:p/a>) (\"wild-p\" <urn:s/2> UNDEF) }} \
@@ -420,7 +624,7 @@ fn unbound_join_keys_preserve_exact_sparql_compatibility() {
     let bound2 = sorted_bag(&local_store, &q_partial_undef, &opts);
     let reqs2 = mock.reset();
     assert_eq!(bound2, baseline2);
-    assert_eq!(bound2.len(), 3); // 1 for (s/1, p/a) + 2 for (s/2, UNDEF)
+    assert_eq!(bound2.len(), 3);
     assert_eq!(reqs2.len(), 1);
     assert!(reqs2[0].query.contains("VALUES"), "{}", reqs2[0].query);
     assert!(!reqs2[0].query.contains("UNDEF"), "{}", reqs2[0].query);
@@ -428,7 +632,7 @@ fn unbound_join_keys_preserve_exact_sparql_compatibility() {
 }
 
 /// `OPTIONAL { SERVICE ... }` (with and without an OPTIONAL `FILTER`) pushes `VALUES`
-/// chunks and preserves every unmatched left row.
+/// and preserves every unmatched left row.
 #[test]
 fn optional_service_preserves_unmatched_rows_and_filter_condition() {
     let mut remote_nt = String::new();
@@ -441,7 +645,6 @@ fn optional_service_preserves_unmatched_rows_and_filter_condition() {
     let remote_store = store_from_nt(&remote_nt);
     let mock = MockServiceHandler::start(remote_store);
 
-    // 5 existing remote keys + 5 absent remote keys
     let mut local_nt = String::new();
     for i in [1, 2, 3, 4, 5] {
         local_nt.push_str(&format!(
@@ -456,7 +659,6 @@ fn optional_service_preserves_unmatched_rows_and_filter_condition() {
     let local_store = store_from_nt(&local_nt);
     let opts = service_opts();
 
-    // Plain OPTIONAL { SERVICE ... }
     let q_opt = format!(
         "SELECT ?s ?sc WHERE {{ ?s <urn:min> ?min . OPTIONAL {{ SERVICE <{}> {{ ?s <urn:score> ?sc }} }} }}",
         mock.url()
@@ -473,7 +675,6 @@ fn optional_service_preserves_unmatched_rows_and_filter_condition() {
     assert!(reqs[0].query.contains("VALUES"));
     assert_eq!(reqs[0].rows_returned, 5);
 
-    // OPTIONAL { SERVICE ... FILTER(?sc > ?min) }
     let q_opt_filter = format!(
         "SELECT ?s ?sc WHERE {{ ?s <urn:min> ?min . OPTIONAL {{ SERVICE <{}> {{ ?s <urn:score> ?sc }} FILTER(?sc > ?min) }} }}",
         mock.url()
@@ -485,29 +686,29 @@ fn optional_service_preserves_unmatched_rows_and_filter_condition() {
     let reqs_f = mock.reset();
     assert_eq!(bound_f, baseline_f);
     assert_eq!(bound_f.len(), 10);
-    // Only e/3 (30), e/4 (40), e/5 (50) exceed 25; 7 rows remain unmatched.
     assert_eq!(bound_f.iter().filter(|r| r[1].is_some()).count(), 3);
     assert_eq!(reqs_f.len(), 1);
     assert!(reqs_f[0].query.contains("VALUES"));
     assert_eq!(reqs_f[0].rows_returned, 5);
 }
 
-/// `SERVICE SILENT` handles both full and multi-chunk partial failures atomically, while
-/// non-`SILENT` errors and policy refusals always propagate.
+/// `SERVICE SILENT` error classification matches ordinary `SERVICE SILENT`:
+/// - HTTP 500 -> suppressed into single unit solution (all left rows preserved with None).
+/// - `allow_service = false` -> suppressed into single unit solution, matching non-bound!
+/// - Non-`SILENT` HTTP 500 -> `Error::Service` propagates.
+/// - `OutboundPolicy` refusal -> `Error::NotPermitted` propagates even under `SILENT`.
 #[test]
-fn service_silent_handles_full_and_partial_multi_chunk_failures_atomically() {
+fn service_silent_error_classification_matches_ordinary_service() {
     let mut remote_nt = String::new();
     let mut local_nt = String::new();
-    for i in 0..9 {
+    for i in 0..6 {
         remote_nt.push_str(&format!("<urn:s/{i}> <urn:val> \"v{i}\" .\n"));
         local_nt.push_str(&format!("<urn:s/{i}> <urn:local> \"l{i}\" .\n"));
     }
     let remote_store = store_from_nt(&remote_nt);
     let local_store = store_from_nt(&local_nt);
     let mock = MockServiceHandler::start(remote_store);
-
-    let mut opts = service_opts();
-    opts.outbound.service_bulk_size = 3; // 9 keys -> 3 chunks
+    let opts = service_opts();
 
     let q_silent = format!(
         "SELECT ?s ?l ?v WHERE {{ ?s <urn:local> ?l . SERVICE SILENT <{}> {{ ?s <urn:val> ?v }} }}",
@@ -518,42 +719,38 @@ fn service_silent_handles_full_and_partial_multi_chunk_failures_atomically() {
         mock.url()
     );
 
-    // 1. Full endpoint failure under SILENT matches baseline (all 9 left rows kept with ?v = None).
+    // 1. Endpoint failure under SILENT matches non-bound.
     mock.set_fail_always(true);
     let baseline_fail = sorted_bag(&local_store, &q_silent, &opts_without_bound(&opts));
     mock.reset();
     let bound_fail = sorted_bag(&local_store, &q_silent, &opts);
     mock.reset();
     assert_eq!(bound_fail, baseline_fail);
-    assert_eq!(bound_fail.len(), 9);
+    assert_eq!(bound_fail.len(), 6);
     assert!(bound_fail.iter().all(|r| r[2].is_none()));
 
-    // 2. Non-SILENT propagates error.
+    // 2. Non-SILENT propagates Error::Service.
     assert!(matches!(
         query(local_store.snapshot(), &q_loud, &opts),
         Err(Error::Service(_))
     ));
     mock.reset();
 
-    // 3. Multi-chunk partial failure: chunk #1 succeeds (3 rows), chunk #2 returns HTTP 500.
-    // Atomic SERVICE SILENT discards chunk #1's partial rows and returns all 9 left rows
-    // with ?v = None (no partial mix!).
-    mock.set_fail_on_nth(2);
-    let partial_fail = sorted_bag(&local_store, &q_silent, &opts);
-    let reqs = mock.reset();
-    assert_eq!(reqs.len(), 2, "stops after failing chunk #2");
-    assert_eq!(
-        reqs[0].rows_returned, 3,
-        "chunk #1 succeeded before chunk #2 failed"
-    );
-    assert_eq!(partial_fail.len(), 9);
-    assert!(
-        partial_fail.iter().all(|r| r[2].is_none()),
-        "partial rows from chunk #1 must be discarded atomically under SILENT"
-    );
-
-    // 4. Outbound policy refusal (SSRF / allowlist) is NEVER suppressed by SILENT.
+    // 3. `allow_service = false` under SILENT matches ordinary SERVICE SILENT (suppressed).
     mock.set_fail_always(false);
+    let mut disabled = service_opts();
+    disabled.allow_service = false;
+    let baseline_disabled = sorted_bag(&local_store, &q_silent, &opts_without_bound(&disabled));
+    let bound_disabled = sorted_bag(&local_store, &q_silent, &disabled);
+    assert_eq!(bound_disabled, baseline_disabled);
+    assert_eq!(bound_disabled.len(), 6);
+    assert!(bound_disabled.iter().all(|r| r[2].is_none()));
+    assert!(matches!(
+        query(local_store.snapshot(), &q_loud, &disabled),
+        Err(Error::Service(_))
+    ));
+
+    // 4. OutboundPolicy refusal is NEVER suppressed by SILENT.
     let mut restricted = service_opts();
     restricted.outbound.allow_private = false;
     restricted.outbound.allow = vec![Allow::Host("allowed.example".into())];
@@ -563,14 +760,13 @@ fn service_silent_handles_full_and_partial_multi_chunk_failures_atomically() {
     ));
 }
 
-/// Blank-node scoping:
-/// - Local blank nodes never match remote blank nodes (and still enforce outbound policy).
-/// - Multi-chunk runs returning remote blank nodes detect them and fall back to one
-///   un-chunked request, preserving shared blank-node identity across chunks.
-/// - Single-chunk runs returning remote blank nodes keep 1 request with 1 unified scope.
+/// Blank-node scoping and all-blank-node fallback:
+/// - All-blank-node left keys fall back to the ordinary `SERVICE` request (preserving
+///   `SERVICE SILENT` unit-solution semantics and full `OutboundPolicy` checks).
+/// - Remote blank-node identity is preserved in a single atomic request (both within a
+///   single `VALUES` chunk and on fallback when distinct keys exceed one chunk).
 #[test]
-fn blank_node_scoping_preserved_on_left_and_across_chunks() {
-    // Remote dataset where two different subjects share the SAME remote blank node _:shared.
+fn blank_node_scoping_and_all_blank_node_fallback_preserved() {
     let remote_nt = "\
 <urn:s/0> <urn:addr> _:shared .\n\
 <urn:s/1> <urn:addr> _:shared .\n\
@@ -580,10 +776,15 @@ _:b0 <urn:addr> \"from-remote-bnode\" .\n";
     let remote_store = store_from_nt(remote_nt);
     let mock = MockServiceHandler::start(remote_store);
 
-    // 1. Local blank node joined with remote blank node -> 0 inner-join matches, 1 OPTIONAL row.
+    // 1. All-blank-node left keys contact the endpoint via fallback, matching non-bound
+    // on success, OPTIONAL, SILENT failure, and blocked-endpoint refusal.
     let local_bnode = store_from_nt("_:b0 <urn:tag> \"local\" .\n");
     let q_bnode_inner = format!(
         "SELECT ?s ?a WHERE {{ ?s <urn:tag> \"local\" . SERVICE <{}> {{ ?s <urn:addr> ?a }} }}",
+        mock.url()
+    );
+    let q_bnode_silent = format!(
+        "SELECT ?s ?a WHERE {{ ?s <urn:tag> \"local\" . SERVICE SILENT <{}> {{ ?s <urn:addr> ?a }} }}",
         mock.url()
     );
     let q_bnode_opt = format!(
@@ -592,16 +793,30 @@ _:b0 <urn:addr> \"from-remote-bnode\" .\n";
     );
     let opts = service_opts();
     assert!(sorted_bag(&local_bnode, &q_bnode_inner, &opts).is_empty());
+    let reqs = mock.reset();
     assert_eq!(
-        mock.reset().len(),
-        0,
-        "all-blank-node keys send 0 HTTP requests"
+        reqs.len(),
+        1,
+        "all-blank-node keys must fall back to ordinary SERVICE"
     );
+    assert!(!reqs[0].query.contains("VALUES"));
+
+    // Under SILENT + failing endpoint, blank-node left row joins with Table::unit() (1 row!).
+    mock.set_fail_always(true);
+    let baseline_bnode_silent =
+        sorted_bag(&local_bnode, &q_bnode_silent, &opts_without_bound(&opts));
+    mock.reset();
+    let bound_bnode_silent = sorted_bag(&local_bnode, &q_bnode_silent, &opts);
+    mock.reset();
+    assert_eq!(bound_bnode_silent, baseline_bnode_silent);
+    assert_eq!(bound_bnode_silent.len(), 1);
+    mock.set_fail_always(false);
+
     let opt_rows = sorted_bag(&local_bnode, &q_bnode_opt, &opts);
+    mock.reset();
     assert_eq!(opt_rows.len(), 1);
     assert!(opt_rows[0][1].is_none());
 
-    // Even with all-blank-node keys, SSRF/allowlist policy still refuses blocked endpoints.
     let mut blocked = service_opts();
     blocked.outbound.allow_private = false;
     assert!(matches!(
@@ -609,8 +824,8 @@ _:b0 <urn:addr> \"from-remote-bnode\" .\n";
         Err(Error::NotPermitted(_))
     ));
 
-    // 2. Multi-chunk run encountering remote blank nodes falls back to a single un-chunked
-    // request so _:shared has the same blank-node identity for <urn:s/0> and <urn:s/3>.
+    // 2. Shared remote blank-node identity is preserved in 1 single request both within a
+    // single VALUES chunk and on fallback when exceeding `service_bulk_size`.
     let local_four = store_from_nt(
         "<urn:s/0> <urn:k> 1 .\n<urn:s/1> <urn:k> 1 .\n<urn:s/2> <urn:k> 1 .\n<urn:s/3> <urn:k> 1 .\n",
     );
@@ -618,33 +833,28 @@ _:b0 <urn:addr> \"from-remote-bnode\" .\n";
         "SELECT (COUNT(DISTINCT ?a) AS ?n) WHERE {{ ?s <urn:k> 1 . SERVICE <{}> {{ ?s <urn:addr> ?a }} }}",
         mock.url()
     );
-    let mut multi_opts = service_opts();
-    multi_opts.outbound.service_bulk_size = 2; // 4 keys -> 2 chunks
-    let res = sorted_bag(&local_four, &q_count_distinct, &multi_opts);
-    let reqs = mock.reset();
+
+    let res_single = sorted_bag(&local_four, &q_count_distinct, &opts);
+    let reqs_single = mock.reset();
     assert_eq!(
-        res,
+        res_single,
         vec![vec![Some(
             "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>".into()
-        )]],
-        "shared blank node across chunks must keep identity via fallback"
+        )]]
     );
-    assert!(
-        reqs.last().is_some_and(|r| !r.query.contains("VALUES")),
-        "multi-chunk blank node must trigger single un-chunked fallback"
-    );
-
-    // 3. Single-chunk run (bulk_size = 10 >= 4 keys) keeps 1 request with VALUES and
-    // preserves COUNT(DISTINCT ?a) == 1 without falling back.
-    let single_opts = service_opts();
-    let res_single = sorted_bag(&local_four, &q_count_distinct, &single_opts);
-    let reqs_single = mock.reset();
-    assert_eq!(res_single, res);
     assert_eq!(reqs_single.len(), 1);
     assert!(reqs_single[0].query.contains("VALUES"));
+
+    let mut small_chunk = service_opts();
+    small_chunk.outbound.service_bulk_size = 2; // 4 > 2 -> single fallback request
+    let res_fallback = sorted_bag(&local_four, &q_count_distinct, &small_chunk);
+    let reqs_fallback = mock.reset();
+    assert_eq!(res_fallback, res_single);
+    assert_eq!(reqs_fallback.len(), 1);
+    assert!(!reqs_fallback[0].query.contains("VALUES"));
 }
 
-/// Ineligible SERVICE algebra (OPTIONAL, UNION, MINUS, sub-select LIMIT, RAND()) and
+/// Ineligible SERVICE algebra (OPTIONAL, UNION, MINUS, sub-select LIMIT, BIND) and
 /// variable endpoints (`SERVICE ?ep`) stay on their existing paths.
 #[test]
 fn ineligible_algebra_and_variable_endpoint_stay_on_existing_paths() {
@@ -687,7 +897,6 @@ fn ineligible_algebra_and_variable_endpoint_stay_on_existing_paths() {
         mock.reset();
     }
 
-    // Variable endpoint SERVICE ?ep stays on existing unsupported dispatch path.
     let q_var_ep = format!(
         "SELECT ?s ?p WHERE {{ VALUES (?s ?ep) {{ (<urn:s/1> <{}>) }} SERVICE ?ep {{ ?s <urn:p> ?p }} }}",
         mock.url()
@@ -701,6 +910,107 @@ fn ineligible_algebra_and_variable_endpoint_stay_on_existing_paths() {
         "expected Unsupported for variable endpoint, got {err:?}"
     );
     assert!(mock.reset().is_empty());
+}
+
+/// Strict cursor execution preserves `cursor/service.rs`'s late-head JSON refusal and
+/// `LocalEndpoints` memory-parent accounting.
+#[test]
+fn strict_cursor_preserves_late_head_refusal_and_local_memory_parent() {
+    // 1. Late-head JSON response is refused under FallbackPolicy::RejectMaterialization.
+    let remote_store = store_from_nt("<urn:item/7> <urn:label> \"Item 7\" .\n");
+    let local_store = store_from_nt("<urn:item/7> <urn:kind> <urn:Target> .\n");
+    let mock = MockServiceHandler::start(remote_store);
+    mock.set_late_head_json(true);
+
+    let q = format!(
+        "SELECT ?s ?label WHERE {{ ?s <urn:kind> <urn:Target> . SERVICE <{}> {{ ?s <urn:label> ?label }} }}",
+        mock.url()
+    );
+    let opts = service_opts();
+    let strict = CursorOptions {
+        fallback: FallbackPolicy::RejectMaterialization,
+        ..CursorOptions::default()
+    };
+    let mut cursor = select_cursor(local_store.snapshot(), &q, &opts, &strict).unwrap();
+    let err = match cursor.next_batch() {
+        Err(e) => e,
+        Ok(_) => panic!("strict cursor must refuse late-head JSON on BoundService"),
+    };
+    assert!(
+        matches!(&err, Error::Service(m) if m.contains("head")),
+        "expected late-head refusal, got {err:?}"
+    );
+    mock.reset();
+
+    // 2. LocalEndpoints under strict cursor inherits memory_parent and refuses tight cap.
+    struct Local(Arc<Store>);
+    impl std::fmt::Debug for Local {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Local")
+        }
+    }
+    impl LocalEndpoints for Local {
+        fn resolve(&self, iri: &str) -> Option<sparkles_core::Result<LocalTarget>> {
+            (iri == "http://local-tight.example/sparql").then(|| {
+                Ok(LocalTarget {
+                    snap: self.0.snapshot(),
+                    options: QueryOptions::default(),
+                    hold: None,
+                })
+            })
+        }
+    }
+    let mut big_remote = String::new();
+    let payload = "y".repeat(2048);
+    for i in 0..40 {
+        big_remote.push_str(&format!("<urn:x/1> <urn:p> \"{i}-{payload}\" .\n"));
+    }
+    let local_caller = store_from_nt("<urn:x/1> <urn:pick> 1 .\n");
+    let local_callee = store_from_nt(&big_remote);
+    let tight_opts = QueryOptions {
+        allow_service: true,
+        local_endpoints: Some(Arc::new(Local(local_callee))),
+        max_memory_bytes: Some(16 * 1024),
+        ..QueryOptions::default()
+    };
+    let q_local = "SELECT ?s ?o WHERE { ?s <urn:pick> 1 . SERVICE <http://local-tight.example/sparql> { ?s <urn:p> ?o } }";
+    let mut cursor = select_cursor(local_caller.snapshot(), q_local, &tight_opts, &strict).unwrap();
+    let err = match cursor.next_batch() {
+        Err(e) => e,
+        Ok(_) => panic!("tight memory budget must refuse via memory_parent"),
+    };
+    assert!(
+        matches!(err, Error::BudgetExceeded(ref b) if b.kind == BudgetKind::Memory),
+        "expected Memory BudgetExceeded, got {err:?}"
+    );
+}
+
+/// Cumulative `max_rows_produced` work accounting counts staged remote rows on `BoundService`.
+#[test]
+fn rows_produced_accounts_staged_remote_rows() {
+    let mut remote_nt = String::new();
+    for i in 0..50 {
+        remote_nt.push_str(&format!("<urn:x/1> <urn:p> \"v{i}\" .\n"));
+    }
+    let remote_store = store_from_nt(&remote_nt);
+    let local_store = store_from_nt("<urn:x/1> <urn:k> 1 .\n");
+    let mock = MockServiceHandler::start(remote_store);
+
+    let q = format!(
+        "SELECT ?s ?v WHERE {{ ?s <urn:k> 1 . SERVICE <{}> {{ ?s <urn:p> ?v }} }}",
+        mock.url()
+    );
+    let mut opts = service_opts();
+    // 1 left row + 50 staged remote rows + 50 joined output rows = 101 > 20.
+    opts.max_rows_produced = Some(20);
+    let err = match query(local_store.snapshot(), &q, &opts) {
+        Ok(_) => panic!("expected RowsProduced BudgetExceeded"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, Error::BudgetExceeded(ref b) if b.kind == BudgetKind::RowsProduced),
+        "expected RowsProduced BudgetExceeded, got {err:?}"
+    );
 }
 
 /// Memory budget charging via `QueryPool` / `max_memory_bytes` refuses oversized

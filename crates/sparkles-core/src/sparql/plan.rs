@@ -5098,27 +5098,8 @@ impl<'a> Planner<'a> {
                 leaves.push(vec![node]);
             }
         }
-        let mut extra_vars = FxHashSet::default();
-        for p in paths.iter() {
-            for e in [p.s, p.o] {
-                if let PT::V(v) = e {
-                    extra_vars.insert(v);
-                }
-            }
-        }
-        for u in unpacks.iter() {
-            extra_vars.insert(u.t);
-            for e in &u.parts {
-                if let PT::V(v) = *e {
-                    extra_vars.insert(v);
-                }
-            }
-        }
-        for d in dependent.iter() {
-            extra_vars.extend(d.vars.iter().copied());
-        }
         let mut bound_services =
-            super::bound_service::extract_bound_services(self.ctx, &mut leaves, &extra_vars);
+            super::bound_service::extract_bound_services(self.ctx, &mut leaves);
         // A deferred FILTER whose variables only the join's leaves bind is settled once
         // the components that hold them are planned, since a component holds every leaf
         // that shares a variable with it. The join of the components can then still key
@@ -5180,6 +5161,13 @@ impl<'a> Planner<'a> {
             self.grow_filters(&mut filters, more, 7, |f| f.append(&mut settled))?
         };
 
+        // attach extracted SERVICE leaves before paths, unpacks and dependent operators
+        // so downstream operators see every variable the SERVICE binds
+        while !bound_services.is_empty() {
+            result = super::bound_service::attach_next_join(self.ctx, result, &mut bound_services);
+            result = self.place_retained(result, &mut filters, true)?;
+        }
+
         // attach property paths, preferring those whose endpoint is already bound
         while !paths.is_empty() {
             let idx = paths
@@ -5211,10 +5199,6 @@ impl<'a> Planner<'a> {
                 Kind::HybridSearch(_) => super::hybrid::attach(self, result, d)?,
                 _ => self.attach_vector(result, d)?,
             };
-            result = self.place_retained(result, &mut filters, true)?;
-        }
-        while !bound_services.is_empty() {
-            result = super::bound_service::attach_next_join(self.ctx, result, &mut bound_services);
             result = self.place_retained(result, &mut filters, true)?;
         }
         _late_joined = if self.branch_payload.borrow().is_none() {

@@ -4621,7 +4621,7 @@ impl Operator {
         } else if expanding {
             State::Expand(Box::new(expand::Expand::new(node)))
         } else if whole_input {
-            State::Whole(Box::new(whole::Whole::new(node)))
+            State::Whole(Box::new(whole::Whole::new(node, fallback)))
         } else if walking {
             State::Walk(Box::new(walk::Walk::new(ctx, &node)?))
         } else if native_blocking {

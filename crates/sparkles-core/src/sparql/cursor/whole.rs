@@ -12,7 +12,10 @@
 //! input has ended it calls the kernel once, charges the answer and serves it batch by
 //! batch. It calls the kernel functions itself rather than the eager executor's node
 //! dispatch.
-use super::{Buffer, CursorOptions, Operator, PendingBuffer, capacity_bytes, collect_operator};
+use super::{
+    Buffer, CursorOptions, FallbackPolicy, Operator, PendingBuffer, capacity_bytes,
+    collect_operator,
+};
 use crate::error::Result;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::plan::{Kind, Node};
@@ -77,6 +80,7 @@ pub(super) fn bound(node: &Node) -> Option<String> {
 
 pub(super) struct Whole {
     node: Node,
+    fallback: FallbackPolicy,
     answer: PendingBuffer,
     /// The kernel's counters and the note of its plan node, once it has run.
     pub(super) counters: Option<serde_json::Map<String, serde_json::Value>>,
@@ -84,9 +88,10 @@ pub(super) struct Whole {
 }
 
 impl Whole {
-    pub(super) fn new(node: Node) -> Self {
+    pub(super) fn new(node: Node, fallback: FallbackPolicy) -> Self {
         Self {
             node,
+            fallback,
             answer: PendingBuffer::default(),
             counters: None,
             note: None,
@@ -132,7 +137,7 @@ impl Whole {
                 }
                 inputs.push(input);
             }
-            let mut answer = self.run(ctx, &mut inputs)?;
+            let mut answer = self.run(ctx, &mut inputs, options)?;
             drop(inputs);
             if !answer.table.sorted.starts_with(order) {
                 // Row indices and the reordered copy coexist with the answer.
@@ -154,7 +159,12 @@ impl Whole {
     }
 
     /// Run the kernel once over the charged input tables, which it takes.
-    fn run(&mut self, ctx: &Arc<Ctx>, inputs: &mut [Buffer]) -> Result<Buffer> {
+    fn run(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        inputs: &mut [Buffer],
+        options: &CursorOptions,
+    ) -> Result<Buffer> {
         let last = inputs.len().saturating_sub(1);
         // The group is the first child when the kernel reads one, and the edge pattern
         // the last.
@@ -211,7 +221,14 @@ impl Whole {
             }
             Kind::BoundService(spec) => {
                 let l = take(0);
-                let (t, st) = crate::sparql::bound_service::execute(ctx, spec, &l, vars)?;
+                let (t, st) = crate::sparql::bound_service::execute_cursor(
+                    ctx,
+                    spec,
+                    &l,
+                    vars,
+                    options,
+                    self.fallback,
+                )?;
                 self.note = Some(st.note());
                 (t, st.counters(), None)
             }
