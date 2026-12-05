@@ -1747,6 +1747,7 @@ mod tests {
         );
         let opts = QueryOptions {
             max_memory_bytes: Some(24 * 1024),
+            no_cache: true,
             ..QueryOptions::default()
         };
         let got_fallback = run_select_opts(
@@ -1906,6 +1907,7 @@ mod tests {
         // frontier of 2,000 nodes. Must return BudgetExceeded!
         let tight = QueryOptions {
             max_memory_bytes: Some(36 * 1024),
+            no_cache: true,
             ..QueryOptions::default()
         };
         let err = query(
@@ -2253,6 +2255,7 @@ mod tests {
         let before = VAR_VAR_BFS_FALLBACKS.with(|n| n.get());
         let tight = QueryOptions {
             max_memory_bytes: Some(60_000),
+            no_cache: true,
             ..QueryOptions::default()
         };
         let err = query(
@@ -2291,6 +2294,7 @@ mod tests {
         let before_bfs = VAR_VAR_BFS_FALLBACKS.with(|n| n.get());
         let fits = QueryOptions {
             max_memory_bytes: Some(80_000),
+            no_cache: true,
             ..QueryOptions::default()
         };
         let res = query(
