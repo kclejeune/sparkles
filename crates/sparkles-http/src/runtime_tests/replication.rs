@@ -3432,6 +3432,7 @@ async fn p1_6_outbound_policy_client_disables_env_proxy_discovery() {
         .env("http_proxy", &proxy_url)
         .env_remove("NO_PROXY")
         .env_remove("no_proxy")
+        .env_remove("REQUEST_METHOD")
         .output()
         .await
         .expect("spawn child test process");
