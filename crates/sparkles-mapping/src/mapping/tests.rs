@@ -1547,28 +1547,87 @@ fn tight_memory_budget_refuses_zero_and_combined_parent_tables() {
 
 #[test]
 fn join_honors_sink_backpressure_and_cancellation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Sink fails specifically on a joined quad (during high fan-out join emission) and
+    // must receive zero further calls after failure.
+    let fanout_map = format!(
+        r#"{RML}<http://ex.org/P> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "p.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/p/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:label ; rml:objectMap [ rml:reference "k" ] ] .
+        <http://ex.org/C> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "c.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/c/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:joined ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/P> ;
+            rml:joinCondition [ rml:child "k" ; rml:parent "k" ]
+          ] ] ."#
+    );
+    let mut parents_csv = String::from("id,k\n");
+    for i in 0..5000 {
+        parents_csv.push_str(&format!("{i},hot\n"));
+    }
     let dir = tempfile::tempdir().unwrap();
     let inputs = files(
         dir.path(),
-        &[("customer.csv", CUSTOMERS), ("orders.csv", ORDERS)],
+        &[("p.csv", &parents_csv), ("c.csv", "id,k\n1,hot\n2,hot\n")],
     );
-    let m = parse(SHOP_RML_CORE, MappingKind::Rml, None).unwrap();
-
-    // Sink error stops emission immediately.
-    let mut seen = 0u64;
-    let err = run(&m, &inputs, &RunOptions::default(), &mut |_| {
-        seen += 1;
-        if seen == 2 {
-            return Err(Error::invalid("sink full"));
+    let m = parse(&fanout_map, MappingKind::Rml, None).unwrap();
+    let mut joined_seen = 0u64;
+    let mut failed = false;
+    let mut calls_after_err = 0u64;
+    let err = run(&m, &inputs, &RunOptions::default(), &mut |q| {
+        if failed {
+            calls_after_err += 1;
+            return Ok(());
+        }
+        if q.predicate.as_str() == "http://ex.org/joined" {
+            joined_seen += 1;
+            if joined_seen == 2 {
+                failed = true;
+                return Err(Error::invalid("sink full"));
+            }
         }
         Ok(())
     })
     .unwrap_err()
     .to_string();
     assert!(err.contains("sink full"), "{err}");
-    assert_eq!(seen, 2);
+    assert_eq!(joined_seen, 2);
+    assert_eq!(
+        calls_after_err, 0,
+        "sink must receive no further calls after returning an error"
+    );
 
-    // Cancellation during a large multi-valued parent build stops promptly.
+    // 2. Cancellation during high fan-out joined probe emission stops promptly once triggered.
+    let cancel_after_parent = Arc::new(AtomicBool::new(false));
+    let cancel_flag = Arc::clone(&cancel_after_parent);
+    let mut probe_quads = 0u64;
+    let cancel_probe_opts = RunOptions {
+        check: Some(Arc::new(move || {
+            if cancel_flag.load(Ordering::Relaxed) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        })),
+        ..Default::default()
+    };
+    let res = run(&m, &inputs, &cancel_probe_opts, &mut |q| {
+        if q.predicate.as_str() == "http://ex.org/joined" {
+            probe_quads += 1;
+            cancel_after_parent.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
+    assert!(
+        probe_quads < 5000,
+        "cancellation should interrupt 5000-row join fan-out early, emitted {probe_quads}"
+    );
+
+    // 3. Cancellation during a large multi-valued parent build stops promptly.
     let mv_map = format!(
         r#"{RML}<http://ex.org/P> a rml:TriplesMap ;
           rml:logicalSource [ rml:source "p.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;

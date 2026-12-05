@@ -314,6 +314,8 @@ const EMPTY_SLOT: u32 = u32::MAX;
 struct MemoryTracker {
     limit: Option<u64>,
     used: StdCell<u64>,
+    #[cfg(test)]
+    peak: StdCell<u64>,
 }
 
 impl MemoryTracker {
@@ -321,6 +323,8 @@ impl MemoryTracker {
         Rc::new(Self {
             limit,
             used: StdCell::new(0),
+            #[cfg(test)]
+            peak: StdCell::new(0),
         })
     }
 
@@ -332,10 +336,16 @@ impl MemoryTracker {
             (Some(limit), Some(n)) if n > limit => Err(limit),
             (_, Some(n)) => {
                 self.used.set(n);
+                #[cfg(test)]
+                if n > self.peak.get() {
+                    self.peak.set(n);
+                }
                 Ok(())
             }
             (None, None) => {
                 self.used.set(u64::MAX);
+                #[cfg(test)]
+                self.peak.set(u64::MAX);
                 Ok(())
             }
         }
@@ -348,6 +358,11 @@ impl MemoryTracker {
     #[cfg(test)]
     fn used(&self) -> u64 {
         self.used.get()
+    }
+
+    #[cfg(test)]
+    fn peak(&self) -> u64 {
+        self.peak.get()
     }
 }
 
@@ -415,9 +430,11 @@ impl Drop for MemoryCharge {
     }
 }
 
-/// Admit capacity growth for `v` BEFORE allocating. Prefers doubling for amortized O(1)
+/// Admit capacity growth for `v` BEFORE allocating, charging the full replacement
+/// buffer size as relocation peak (while old and new buffers coexist) and releasing the
+/// old buffer's bytes once reallocation finishes. Prefers doubling for amortized O(1)
 /// growth, falling back to exact `len + additional` capacity when a tight budget cannot
-/// admit the full doubled growth.
+/// admit the doubled relocation peak.
 fn reserve_vec_growth<T>(
     v: &mut Vec<T>,
     additional: usize,
@@ -435,33 +452,29 @@ fn reserve_vec_growth<T>(
     }
     let elem = std::mem::size_of::<T>();
     let old_cap = v.capacity();
+    let old_bytes = old_cap.saturating_mul(elem) as u64;
     let min_cap = if elem <= 1 { 64 } else { 8 };
     let target_cap = if old_cap == 0 {
         needed.max(min_cap)
     } else {
         old_cap.saturating_mul(2).max(needed)
     };
-    let doubled_bytes = target_cap
-        .checked_sub(old_cap)
-        .and_then(|d| d.checked_mul(elem))
-        .map(|b| b as u64);
-    let growth_cap = if let Some(bytes) = doubled_bytes
-        && charge.try_admit(bytes)
+    let doubled_peak = target_cap.checked_mul(elem).map(|b| b as u64);
+    let growth_cap = if let Some(peak_bytes) = doubled_peak
+        && charge.try_admit(peak_bytes)
     {
         target_cap
     } else {
-        let exact_bytes = needed
-            .checked_sub(old_cap)
-            .and_then(|d| d.checked_mul(elem))
-            .ok_or_else(|| {
-                Error::invalid(format!(
-                    "{desc}: parent table size overflow after {row_no} parent rows"
-                ))
-            })? as u64;
-        charge.reserve(exact_bytes, desc, row_no)?;
+        let exact_peak = needed.checked_mul(elem).ok_or_else(|| {
+            Error::invalid(format!(
+                "{desc}: parent table size overflow after {row_no} parent rows"
+            ))
+        })? as u64;
+        charge.reserve(exact_peak, desc, row_no)?;
         needed
     };
     v.reserve_exact(growth_cap - v.len());
+    charge.release(old_bytes);
     let actual_cap = v.capacity();
     if actual_cap > growth_cap {
         let extra = (actual_cap - growth_cap).saturating_mul(elem) as u64;
@@ -470,13 +483,77 @@ fn reserve_vec_growth<T>(
     Ok(())
 }
 
-/// Heap bytes owned by a `Term` outside its inline `size_of::<Term>()` slot.
-fn term_heap_bytes(t: &Term) -> u64 {
+/// Admit capacity growth for `s` BEFORE allocating, charging the full replacement buffer
+/// during relocation and releasing the old buffer after reallocation.
+fn reserve_string_growth(
+    s: &mut String,
+    additional: usize,
+    charge: &mut MemoryCharge,
+    desc: &str,
+    row_no: u64,
+) -> Result<()> {
+    let needed = s.len().checked_add(additional).ok_or_else(|| {
+        Error::invalid(format!(
+            "{desc}: parent table size overflow after {row_no} parent rows"
+        ))
+    })?;
+    if needed <= s.capacity() {
+        return Ok(());
+    }
+    let old_cap = s.capacity();
+    let target_cap = if old_cap == 0 {
+        needed.max(64)
+    } else {
+        old_cap.saturating_mul(2).max(needed)
+    };
+    let growth_cap = if charge.try_admit(target_cap as u64) {
+        target_cap
+    } else {
+        charge.reserve(needed as u64, desc, row_no)?;
+        needed
+    };
+    s.reserve_exact(growth_cap - s.len());
+    charge.release(old_cap as u64);
+    let actual_cap = s.capacity();
+    if actual_cap > growth_cap {
+        charge.reserve((actual_cap - growth_cap) as u64, desc, row_no)?;
+    }
+    Ok(())
+}
+
+/// Rebuild an extra (non-IRI, non-blank-node) `Term` with exact-sized string buffers so
+/// retained heap memory never carries uncharged over-capacity slack.
+fn compact_extra_term(t: Term) -> Term {
+    match t {
+        Term::Literal(l) => {
+            let val = l.value().to_owned();
+            if let Some(lang) = l.language() {
+                Term::Literal(Literal::new_language_tagged_literal_unchecked(
+                    val,
+                    lang.to_owned(),
+                ))
+            } else if l.datatype() == oxrdf::vocab::xsd::STRING {
+                Term::Literal(Literal::new_simple_literal(val))
+            } else {
+                let dt = NamedNode::new_unchecked(l.datatype().as_str().to_owned());
+                Term::Literal(Literal::new_typed_literal(val, dt))
+            }
+        }
+        other => other,
+    }
+}
+
+/// Exact heap bytes owned by a compacted extra `Term` outside its inline `size_of::<Term>()` slot.
+fn extra_term_heap_bytes(t: &Term) -> u64 {
     match t {
         Term::NamedNode(n) => n.as_str().len() as u64,
         Term::BlankNode(b) => b.as_str().len() as u64,
         Term::Literal(l) => {
-            let dt = l.datatype().as_str().len();
+            let dt = if l.datatype() == oxrdf::vocab::xsd::STRING || l.language().is_some() {
+                0
+            } else {
+                l.datatype().as_str().len()
+            };
             let lang = l.language().map_or(0, str::len);
             (l.value().len() + dt + lang) as u64
         }
@@ -529,13 +606,22 @@ struct Posting {
     next: u32,
 }
 
+/// Compact handle for one retained parent subject term.
+#[derive(Clone, Copy, Debug)]
+enum StoredTerm {
+    Iri { start: usize, end: usize },
+    Blank { start: usize, end: usize },
+    Extra(usize),
+}
+
 /// Compact in-memory parent table for an RML/R2RML hash join.
 ///
 /// Distinct key tuples are interned as length-prefixed byte slices in one contiguous
 /// arena (`key_arena`) and indexed by an open-addressed table (`buckets`) storing
-/// 32-bit tuple IDs. Parent subjects are stored once per parent row in `terms` and
-/// linked per tuple ID via `heads_tails` + `postings`, preserving insertion order and
-/// duplicate parent rows without per-key heap allocations.
+/// 32-bit tuple IDs. Parent subject IRI/blank-node strings are packed into one
+/// contiguous `term_arena` (eliminating per-subject `String` allocations and capacity
+/// slack) and linked per tuple ID via `heads_tails` + `postings`, preserving insertion
+/// order and duplicate parent rows.
 #[derive(Default)]
 struct ParentTable {
     key_arena: Vec<u8>,
@@ -543,7 +629,9 @@ struct ParentTable {
     key_hashes: Vec<u64>,
     buckets: Vec<u32>,
     heads_tails: Vec<(u32, u32)>,
-    terms: Vec<Term>,
+    term_arena: String,
+    term_entries: Vec<StoredTerm>,
+    extra_terms: Vec<Term>,
     postings: Vec<Posting>,
     charge: MemoryCharge,
 }
@@ -580,7 +668,12 @@ impl ParentTable {
         }
     }
 
-    fn grow_buckets(&mut self, desc: &str, row_no: u64) -> Result<()> {
+    fn grow_buckets(
+        &mut self,
+        desc: &str,
+        row_no: u64,
+        check: Option<&super::Check>,
+    ) -> Result<()> {
         let old_cap = self.buckets.len();
         let new_cap = if old_cap == 0 {
             16usize
@@ -604,6 +697,15 @@ impl ParentTable {
         let mut new_buckets = vec![EMPTY_SLOT; new_cap];
         let mask = new_cap - 1;
         for (id, &hash) in self.key_hashes.iter().enumerate() {
+            if id > 0
+                && (id & 4095) == 0
+                && let Some(c) = check
+                && let Err(err) = c()
+            {
+                drop(new_buckets);
+                self.charge.release(new_bytes);
+                return Err(err);
+            }
             let mut slot = (hash as usize) & mask;
             while new_buckets[slot] != EMPTY_SLOT {
                 slot = (slot + 1) & mask;
@@ -617,7 +719,13 @@ impl ParentTable {
         Ok(())
     }
 
-    fn intern_tuple(&mut self, encoded: &[u8], desc: &str, row_no: u64) -> Result<u32> {
+    fn intern_tuple(
+        &mut self,
+        encoded: &[u8],
+        desc: &str,
+        row_no: u64,
+        check: Option<&super::Check>,
+    ) -> Result<u32> {
         let hash = hash_tuple(encoded);
         if let Some(id) = self.find_tuple(encoded, hash) {
             return Ok(id);
@@ -632,7 +740,7 @@ impl ParentTable {
         if self.buckets.is_empty()
             || ((id as u64) + 1).saturating_mul(10) > (self.buckets.len() as u64).saturating_mul(7)
         {
-            self.grow_buckets(desc, row_no)?;
+            self.grow_buckets(desc, row_no, check)?;
         }
         let offsets_add = if self.key_offsets.is_empty() { 2 } else { 1 };
         reserve_vec_growth(
@@ -675,7 +783,7 @@ impl ParentTable {
         desc: &str,
         row_no: u64,
     ) -> Result<Range<u32>> {
-        let start = self.terms.len();
+        let start = self.term_entries.len();
         let end = start
             .checked_add(row_terms.len())
             .filter(|&e| e <= EMPTY_SLOT as usize)
@@ -685,24 +793,85 @@ impl ParentTable {
                     EMPTY_SLOT
                 ))
             })?;
-        let mut heap_bytes = 0u64;
+        let mut arena_bytes = 0usize;
+        let mut extra_count = 0usize;
+        let mut extra_heap = 0u64;
         for t in row_terms.iter() {
-            heap_bytes = heap_bytes.saturating_add(term_heap_bytes(t));
+            match t {
+                Term::NamedNode(n) => {
+                    arena_bytes = arena_bytes.checked_add(n.as_str().len()).ok_or_else(|| {
+                        Error::invalid(format!(
+                            "{desc}: parent table subject arena overflow after {row_no} parent rows"
+                        ))
+                    })?;
+                }
+                Term::BlankNode(b) => {
+                    arena_bytes = arena_bytes.checked_add(b.as_str().len()).ok_or_else(|| {
+                        Error::invalid(format!(
+                            "{desc}: parent table subject arena overflow after {row_no} parent rows"
+                        ))
+                    })?;
+                }
+                other => {
+                    extra_count += 1;
+                    extra_heap = extra_heap.saturating_add(extra_term_heap_bytes(other));
+                }
+            }
         }
-        // Charge non-negotiable heap payload first so Vec growth can fall back to exact
-        // capacity under a tight budget.
-        self.charge.reserve(heap_bytes, desc, row_no)?;
-        if let Err(e) = reserve_vec_growth(
-            &mut self.terms,
-            row_terms.len(),
-            &mut self.charge,
-            desc,
-            row_no,
-        ) {
-            self.charge.release(heap_bytes);
+        // Admit non-negotiable extra-term heap bytes first, then arena & vector growth.
+        self.charge.reserve(extra_heap, desc, row_no)?;
+        let grow_res = (|| -> Result<()> {
+            reserve_string_growth(
+                &mut self.term_arena,
+                arena_bytes,
+                &mut self.charge,
+                desc,
+                row_no,
+            )?;
+            reserve_vec_growth(
+                &mut self.term_entries,
+                row_terms.len(),
+                &mut self.charge,
+                desc,
+                row_no,
+            )?;
+            if extra_count > 0 {
+                reserve_vec_growth(
+                    &mut self.extra_terms,
+                    extra_count,
+                    &mut self.charge,
+                    desc,
+                    row_no,
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = grow_res {
+            self.charge.release(extra_heap);
             return Err(e);
         }
-        self.terms.append(row_terms);
+        for t in row_terms.drain(..) {
+            match t {
+                Term::NamedNode(n) => {
+                    let s = self.term_arena.len();
+                    self.term_arena.push_str(n.as_str());
+                    let e = self.term_arena.len();
+                    self.term_entries.push(StoredTerm::Iri { start: s, end: e });
+                }
+                Term::BlankNode(b) => {
+                    let s = self.term_arena.len();
+                    self.term_arena.push_str(b.as_str());
+                    let e = self.term_arena.len();
+                    self.term_entries
+                        .push(StoredTerm::Blank { start: s, end: e });
+                }
+                other => {
+                    let idx = self.extra_terms.len();
+                    self.extra_terms.push(compact_extra_term(other));
+                    self.term_entries.push(StoredTerm::Extra(idx));
+                }
+            }
+        }
         Ok(start as u32..end as u32)
     }
 
@@ -747,17 +916,56 @@ impl ParentTable {
         Ok(())
     }
 
-    fn probe(&self, encoded: &[u8], out: &mut Vec<Term>) {
+    #[inline]
+    fn materialize_term(&self, term_id: usize) -> Term {
+        match self.term_entries[term_id] {
+            StoredTerm::Iri { start, end } => {
+                Term::NamedNode(NamedNode::new_unchecked(&self.term_arena[start..end]))
+            }
+            StoredTerm::Blank { start, end } => {
+                Term::BlankNode(BlankNode::new_unchecked(&self.term_arena[start..end]))
+            }
+            StoredTerm::Extra(idx) => self.extra_terms[idx].clone(),
+        }
+    }
+
+    /// Stream every parent subject matching `encoded` in insertion order without
+    /// buffering the posting chain, checking `check` periodically and stopping early
+    /// when `f` returns `Ok(false)` or `Err`.
+    fn probe_each(
+        &self,
+        encoded: &[u8],
+        check: Option<&super::Check>,
+        mut f: impl FnMut(Term) -> Result<bool>,
+    ) -> Result<()> {
         let hash = hash_tuple(encoded);
         let Some(tuple_id) = self.find_tuple(encoded, hash) else {
-            return;
+            return Ok(());
         };
         let mut cur = self.heads_tails[tuple_id as usize].0;
+        let mut visited = 0u64;
         while cur != EMPTY_SLOT {
+            visited += 1;
+            if visited.is_multiple_of(4096)
+                && let Some(c) = check
+            {
+                c()?;
+            }
             let posting = self.postings[cur as usize];
-            out.push(self.terms[posting.term_id as usize].clone());
+            if !f(self.materialize_term(posting.term_id as usize))? {
+                break;
+            }
             cur = posting.next;
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn probe(&self, encoded: &[u8], out: &mut Vec<Term>) {
+        let _ = self.probe_each(encoded, None, |t| {
+            out.push(t);
+            Ok(true)
+        });
     }
 }
 
@@ -1514,7 +1722,7 @@ impl Gen<'_> {
                 (None, g) => g.clone(),
             };
             stats.quads += 1;
-            if stats.quads.is_multiple_of(65_536)
+            if stats.quads.is_multiple_of(4096)
                 && let Some(c) = check
             {
                 c()?;
@@ -1538,6 +1746,7 @@ impl Gen<'_> {
             }
         }
         let mut preds = Vec::new();
+        let mut named_preds = Vec::new();
         let mut objs = Vec::new();
         let mut graphs = Vec::new();
         for po in &cm.pos {
@@ -1545,19 +1754,90 @@ impl Gen<'_> {
             for p in &po.preds {
                 self.terms(p, row, &cm.id, &mut preds)?;
             }
-            if preds.is_empty() {
+            named_preds.clear();
+            for p in preds.drain(..) {
+                if let Term::NamedNode(p) = p {
+                    named_preds.push(p);
+                }
+            }
+            if named_preds.is_empty() {
                 continue;
             }
-            objs.clear();
+            let mut graphs_ready = false;
+            let mut graphs_empty = false;
+            if !cm.graphs.is_empty() && po.graphs.is_empty() && sgraphs.is_empty() {
+                graphs_ready = true;
+                graphs_empty = true;
+            }
             for o in &po.objs {
                 match o {
-                    CObj::Term(t) => self.terms(t, row, &cm.id, &mut objs)?,
+                    CObj::Term(t) => {
+                        objs.clear();
+                        self.terms(t, row, &cm.id, &mut objs)?;
+                        if objs.is_empty() {
+                            continue;
+                        }
+                        if !graphs_ready {
+                            graphs.clear();
+                            graphs.extend(sgraphs.iter().cloned());
+                            self.graph_names(&po.graphs, row, &cm.id, &mut graphs)?;
+                            if graphs.is_empty() {
+                                if !cm.graphs.is_empty() || !po.graphs.is_empty() {
+                                    graphs_empty = true;
+                                } else {
+                                    graphs.push(GraphName::DefaultGraph);
+                                }
+                            }
+                            graphs_ready = true;
+                        }
+                        if graphs_empty {
+                            continue;
+                        }
+                        for s in &subjects {
+                            for p in &named_preds {
+                                for obj in &objs {
+                                    for g in &graphs {
+                                        emit(s, p, obj, g, stats)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     CObj::SameRow(t, base) | CObj::Joined(t, base) => {
+                        objs.clear();
                         // the parent's subject, under the parent's base
                         let own = std::mem::replace(&mut self.map_base, base.clone());
                         let r = self.terms(t, row, &cm.id, &mut objs);
                         self.map_base = own;
-                        r?
+                        r?;
+                        if objs.is_empty() {
+                            continue;
+                        }
+                        if !graphs_ready {
+                            graphs.clear();
+                            graphs.extend(sgraphs.iter().cloned());
+                            self.graph_names(&po.graphs, row, &cm.id, &mut graphs)?;
+                            if graphs.is_empty() {
+                                if !cm.graphs.is_empty() || !po.graphs.is_empty() {
+                                    graphs_empty = true;
+                                } else {
+                                    graphs.push(GraphName::DefaultGraph);
+                                }
+                            }
+                            graphs_ready = true;
+                        }
+                        if graphs_empty {
+                            continue;
+                        }
+                        for s in &subjects {
+                            for p in &named_preds {
+                                for obj in &objs {
+                                    for g in &graphs {
+                                        emit(s, p, obj, g, stats)?;
+                                    }
+                                }
+                            }
+                        }
                     }
                     CObj::Probe { table, keys } => {
                         if !self.eval_join_keys(keys, row, &cm.id, key_scratch, false)? {
@@ -1565,6 +1845,9 @@ impl Gen<'_> {
                         }
                         if key_scratch.combo_count().is_none() {
                             return Err(too_many(&cm.id, row, "the join's key values"));
+                        }
+                        if graphs_empty {
+                            continue;
                         }
                         let parent_table = &tables[*table].rows;
                         let mut probed = 0u64;
@@ -1575,35 +1858,38 @@ impl Gen<'_> {
                             {
                                 c()?;
                             }
-                            parent_table.probe(encoded, &mut objs);
-                            Ok(())
+                            if graphs_empty {
+                                return Ok(());
+                            }
+                            parent_table.probe_each(encoded, check, |obj| {
+                                if !graphs_ready {
+                                    graphs.clear();
+                                    graphs.extend(sgraphs.iter().cloned());
+                                    self.graph_names(&po.graphs, row, &cm.id, &mut graphs)?;
+                                    if graphs.is_empty() {
+                                        if !cm.graphs.is_empty() || !po.graphs.is_empty() {
+                                            graphs_empty = true;
+                                        } else {
+                                            graphs.push(GraphName::DefaultGraph);
+                                        }
+                                    }
+                                    graphs_ready = true;
+                                }
+                                if graphs_empty {
+                                    return Ok(false);
+                                }
+                                for s in &subjects {
+                                    for p in &named_preds {
+                                        for g in &graphs {
+                                            emit(s, p, &obj, g, stats)?;
+                                        }
+                                    }
+                                }
+                                Ok(true)
+                            })
                         })?;
                     }
                     CObj::Skip => {}
-                }
-            }
-            if objs.is_empty() {
-                continue;
-            }
-            graphs.clear();
-            graphs.extend(sgraphs.iter().cloned());
-            self.graph_names(&po.graphs, row, &cm.id, &mut graphs)?;
-            if graphs.is_empty() {
-                if !cm.graphs.is_empty() || !po.graphs.is_empty() {
-                    continue;
-                }
-                graphs.push(GraphName::DefaultGraph);
-            }
-            for s in &subjects {
-                for p in &preds {
-                    let Term::NamedNode(p) = p else {
-                        continue;
-                    };
-                    for o in &objs {
-                        for g in &graphs {
-                            emit(s, p, o, g, stats)?;
-                        }
-                    }
                 }
             }
         }
@@ -1689,7 +1975,7 @@ pub fn run(
                 {
                     c()?;
                 }
-                let tuple_id = table.intern_tuple(encoded, &desc, n)?;
+                let tuple_id = table.intern_tuple(encoded, &desc, n, opts.check.as_ref())?;
                 table.link_terms(tuple_id, term_range.clone(), &desc, n)
             })?;
             Ok(())
@@ -1842,7 +2128,9 @@ mod tests {
             let range = table
                 .push_terms(&mut row_terms, "join", i as u64 + 1)
                 .unwrap();
-            let id = table.intern_tuple(&enc, "join", i as u64 + 1).unwrap();
+            let id = table
+                .intern_tuple(&enc, "join", i as u64 + 1, None)
+                .unwrap();
             table.link_terms(id, range, "join", i as u64 + 1).unwrap();
         }
         assert_eq!(table.key_hashes.len(), 500);
@@ -1854,9 +2142,9 @@ mod tests {
         let k_empty = encode_fields(&[Some("")]);
         let k_null = encode_fields(&[None]);
 
-        let id1 = table.intern_tuple(&k_a_bc, "join", 501).unwrap();
+        let id1 = table.intern_tuple(&k_a_bc, "join", 501, None).unwrap();
         let arena_len_after_first = table.key_arena.len();
-        let id1_dup = table.intern_tuple(&k_a_bc, "join", 502).unwrap();
+        let id1_dup = table.intern_tuple(&k_a_bc, "join", 502, None).unwrap();
         assert_eq!(id1, id1_dup);
         assert_eq!(
             table.key_arena.len(),
@@ -1864,10 +2152,10 @@ mod tests {
             "duplicate tuple must reuse interned arena slice"
         );
 
-        let id2 = table.intern_tuple(&k_ab_c, "join", 503).unwrap();
+        let id2 = table.intern_tuple(&k_ab_c, "join", 503, None).unwrap();
         assert_ne!(id1, id2);
-        let id_empty = table.intern_tuple(&k_empty, "join", 504).unwrap();
-        let id_null = table.intern_tuple(&k_null, "join", 505).unwrap();
+        let id_empty = table.intern_tuple(&k_empty, "join", 504, None).unwrap();
+        let id_null = table.intern_tuple(&k_null, "join", 505, None).unwrap();
         assert_ne!(id_empty, id_null);
 
         for (id, uri) in [
@@ -1924,7 +2212,9 @@ mod tests {
             let enc = encode_fields(&[Some(&format!("t1-{i}"))]);
             let mut ts = vec![iri(&format!("http://ex.org/t1/{i}"))];
             let r = t1.push_terms(&mut ts, "join t1", i as u64 + 1).unwrap();
-            let id = t1.intern_tuple(&enc, "join t1", i as u64 + 1).unwrap();
+            let id = t1
+                .intern_tuple(&enc, "join t1", i as u64 + 1, None)
+                .unwrap();
             t1.link_terms(id, r, "join t1", i as u64 + 1).unwrap();
         }
         let used_by_t1 = tracker.used();
@@ -1938,13 +2228,19 @@ mod tests {
             let res = t2
                 .push_terms(&mut ts, "join t2", i as u64 + 1)
                 .and_then(|r| {
-                    let id = t2.intern_tuple(&enc, "join t2", i as u64 + 1)?;
+                    let id = t2.intern_tuple(&enc, "join t2", i as u64 + 1, None)?;
                     t2.link_terms(id, r, "join t2", i as u64 + 1)
                 });
             assert!(
                 tracker.used() <= limit,
                 "charged memory {} exceeded limit {}",
                 tracker.used(),
+                limit
+            );
+            assert!(
+                tracker.peak() <= limit,
+                "peak memory {} exceeded limit {}",
+                tracker.peak(),
                 limit
             );
             if let Err(err) = res {
@@ -1969,5 +2265,168 @@ mod tests {
             0,
             "dropping all parent tables must release every charged byte"
         );
+    }
+
+    #[test]
+    fn retained_subjects_drop_caller_overcapacity_slack_and_charge_exact_bytes() {
+        let tracker = MemoryTracker::new(Some(1024));
+        let mut table = ParentTable::with_tracker(Rc::clone(&tracker));
+
+        // Build NamedNode, BlankNode, and Literal backed by huge over-allocated Strings.
+        let mut big_iri = String::with_capacity(8192);
+        big_iri.push_str("http://ex.org/s/1");
+        let mut big_blank = String::with_capacity(8192);
+        big_blank.push_str("f0r1");
+        let mut big_lit = String::with_capacity(8192);
+        big_lit.push_str("hello");
+        let mut big_dt = String::with_capacity(8192);
+        big_dt.push_str("http://ex.org/dt");
+
+        let mut row_terms = vec![
+            Term::NamedNode(NamedNode::new_unchecked(big_iri)),
+            Term::BlankNode(BlankNode::new_unchecked(big_blank)),
+            Term::Literal(Literal::new_typed_literal(
+                big_lit,
+                NamedNode::new_unchecked(big_dt),
+            )),
+        ];
+        // Fits easily inside the 1 KiB budget because caller over-capacity is not retained.
+        let range = table.push_terms(&mut row_terms, "join", 1).unwrap();
+        assert_eq!(range, 0..3);
+        assert!(table.term_arena.capacity() <= 64);
+        assert_eq!(table.extra_terms.len(), 1);
+        assert!(tracker.peak() <= 1024);
+
+        let key = encode_fields(&[Some("k")]);
+        let tid = table.intern_tuple(&key, "join", 1, None).unwrap();
+        table.link_terms(tid, range, "join", 1).unwrap();
+
+        let mut out = Vec::new();
+        table.probe(&key, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                iri("http://ex.org/s/1"),
+                Term::BlankNode(BlankNode::new_unchecked("f0r1")),
+                Term::Literal(Literal::new_typed_literal(
+                    "hello",
+                    NamedNode::new_unchecked("http://ex.org/dt"),
+                )),
+            ]
+        );
+        drop(table);
+        assert_eq!(tracker.used(), 0);
+    }
+
+    #[test]
+    fn reserve_vec_growth_admits_relocation_peak_before_reallocation() {
+        // Element size is 8 bytes (u64). Initial capacity = 8 (64 bytes).
+        // Growing to 9 elements (exact fallback) has relocation peak 64 + 72 = 136 bytes.
+        let tracker_tight = MemoryTracker::new(Some(120));
+        let mut charge_tight = MemoryCharge::new(Rc::clone(&tracker_tight));
+        let mut v_tight: Vec<u64> = Vec::new();
+        reserve_vec_growth(&mut v_tight, 8, &mut charge_tight, "join", 1).unwrap();
+        v_tight.extend(0..8);
+        assert_eq!(tracker_tight.used(), 64);
+        // Steady-state 9 * 8 = 72 <= 120, but relocation peak 64 + 72 = 136 > 120 must refuse!
+        let err = reserve_vec_growth(&mut v_tight, 1, &mut charge_tight, "join", 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("memory budget"), "{err}");
+        assert_eq!(
+            v_tight.capacity(),
+            8,
+            "vector must not reallocate on refusal"
+        );
+        assert_eq!(tracker_tight.used(), 64);
+        drop(charge_tight);
+        assert_eq!(tracker_tight.used(), 0);
+
+        // With 136 bytes budget, exact relocation peak (64 + 72 = 136) succeeds and settles at 72.
+        let tracker_ok = MemoryTracker::new(Some(136));
+        let mut charge_ok = MemoryCharge::new(Rc::clone(&tracker_ok));
+        let mut v_ok: Vec<u64> = Vec::new();
+        reserve_vec_growth(&mut v_ok, 8, &mut charge_ok, "join", 1).unwrap();
+        v_ok.extend(0..8);
+        reserve_vec_growth(&mut v_ok, 1, &mut charge_ok, "join", 2).unwrap();
+        v_ok.push(8);
+        assert_eq!(tracker_ok.peak(), 136);
+        assert_eq!(tracker_ok.used(), (v_ok.capacity() * 8) as u64);
+        drop(charge_ok);
+        assert_eq!(tracker_ok.used(), 0);
+    }
+
+    #[test]
+    fn rehash_and_probe_each_honor_cancellation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Cancellation fires inside grow_buckets rehash loop (>4096 entries) and releases peak.
+        let tracker = MemoryTracker::new(None);
+        let mut table = ParentTable::with_tracker(Rc::clone(&tracker));
+        let cancel_rehash = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel_rehash);
+        let check: super::super::Check = Arc::new(move || {
+            if flag.load(Ordering::Relaxed) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        // Insert 5,734 distinct keys (fills 8,192 buckets right up to 70% load: 5734*10 <= 8192*7).
+        for i in 0..5734usize {
+            let enc = encode_fields(&[Some(&format!("k{i}"))]);
+            table
+                .intern_tuple(&enc, "join", i as u64 + 1, Some(&check))
+                .unwrap();
+        }
+        assert_eq!(table.buckets.len(), 8192);
+        let used_before_rehash = tracker.used();
+        // Next distinct key triggers grow_buckets (8192 -> 16384) over 5734 entries (>4096).
+        cancel_rehash.store(true, Ordering::Relaxed);
+        let enc_trigger = encode_fields(&[Some("k-trigger")]);
+        let res = table.intern_tuple(&enc_trigger, "join", 5735, Some(&check));
+        assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
+        assert_eq!(table.buckets.len(), 8192);
+        assert_eq!(
+            tracker.used(),
+            used_before_rehash,
+            "cancelled rehash must release replacement bucket charge"
+        );
+        drop(table);
+        assert_eq!(tracker.used(), 0);
+
+        // 2. Cancellation fires inside probe_each posting-chain traversal (>4096 postings).
+        let tracker2 = MemoryTracker::new(None);
+        let mut table2 = ParentTable::with_tracker(Rc::clone(&tracker2));
+        let shared_key = encode_fields(&[Some("hot")]);
+        let tid = table2.intern_tuple(&shared_key, "join", 1, None).unwrap();
+        for i in 0..6000usize {
+            let mut ts = vec![iri(&format!("http://ex.org/p/{i}"))];
+            let r = table2.push_terms(&mut ts, "join", i as u64 + 1).unwrap();
+            table2.link_terms(tid, r, "join", i as u64 + 1).unwrap();
+        }
+        let cancel_probe = Arc::new(AtomicBool::new(true));
+        let flag2 = Arc::clone(&cancel_probe);
+        let check2: super::super::Check = Arc::new(move || {
+            if flag2.load(Ordering::Relaxed) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        let seen = AtomicUsize::new(0);
+        let res = table2.probe_each(&shared_key, Some(&check2), |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        });
+        assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
+        assert!(
+            seen.load(Ordering::Relaxed) < 4096,
+            "probe_each should stop at the 4096 cancellation checkpoint, saw {}",
+            seen.load(Ordering::Relaxed)
+        );
+        drop(table2);
+        assert_eq!(tracker2.used(), 0);
     }
 }
