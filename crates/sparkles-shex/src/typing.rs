@@ -68,6 +68,8 @@ struct ReaderDrain {
     reclaim_gen: AtomicU64,
     #[cfg(test)]
     wait_entries: AtomicU64,
+    #[cfg(test)]
+    post_wake_hook: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     mu: Mutex<()>,
     cv: Condvar,
 }
@@ -78,6 +80,8 @@ impl ReaderDrain {
             reclaim_gen: AtomicU64::new(0),
             #[cfg(test)]
             wait_entries: AtomicU64::new(0),
+            #[cfg(test)]
+            post_wake_hook: Mutex::new(None),
             mu: Mutex::new(()),
             cv: Condvar::new(),
         }
@@ -229,10 +233,29 @@ fn with_local_pin<R>(cache_id: u64, f: impl FnOnce() -> R) -> R {
 /// the stack frame exits.
 struct WaitNode {
     waiting_for: u64,
+    /// Pointer to the target cache's `ReaderDrain::reclaim_gen` atomic. Valid for the
+    /// entire duration this `WaitNode` is linked in `WAIT_GRAPH`, because the waiting
+    /// thread keeps `self.drain: Arc<ReaderDrain>` live across `wait_for_reader_release`.
+    target_gen: *const AtomicU64,
+    /// Target cache's `reclaim_gen` snapshot when this wait started.
+    observed_gen: u64,
     pin_head: *const LocalPinNode,
     next: Cell<*const WaitNode>,
     visit_epoch: Cell<u64>,
     bfs_next: Cell<*const WaitNode>,
+}
+
+impl WaitNode {
+    /// Returns `true` when the target cache has already advanced its reclamation
+    /// generation since this wait started, meaning this waiter is already satisfied
+    /// (merely awaiting wakeup and unlink) and its stale edge cannot block a cycle.
+    #[inline]
+    fn is_satisfied(&self) -> bool {
+        // SAFETY: `self.target_gen` points to `ReaderDrain::reclaim_gen` inside the
+        // waiting thread's live `Arc<ReaderDrain>`, which outlives `WaitNode`'s presence
+        // in `WAIT_GRAPH`.
+        unsafe { (*self.target_gen).load(Ordering::Acquire) != self.observed_gen }
+    }
 }
 
 /// Process-global intrusive wait-for graph protected by `WAIT_GRAPH` mutex (touched only
@@ -244,8 +267,8 @@ struct WaitGraph {
 }
 
 // SAFETY: `WaitGraph` is only ever accessed while holding `WAIT_GRAPH`, and every
-// `WaitNode` plus its thread's immutable `LocalPinNode` chain remains live on its owner
-// thread's stack until the owner removes it under `WAIT_GRAPH`.
+// `WaitNode` plus its thread's immutable `LocalPinNode` chain and target `ReaderDrain`
+// remain live until the owner removes the node under `WAIT_GRAPH`.
 unsafe impl Send for WaitGraph {}
 
 static WAIT_GRAPH: Mutex<WaitGraph> = Mutex::new(WaitGraph {
@@ -294,7 +317,7 @@ impl WaitGraph {
         while !cur.is_null() {
             // SAFETY: Every linked `WaitNode` and its `pin_head` are live under `WAIT_GRAPH`.
             let node = unsafe { &*cur };
-            if pin_list_contains(node.pin_head, target_cache) {
+            if !node.is_satisfied() && pin_list_contains(node.pin_head, target_cache) {
                 node.visit_epoch.set(epoch);
                 node.bfs_next.set(stack_head);
                 stack_head = cur;
@@ -306,6 +329,9 @@ impl WaitGraph {
             // SAFETY: `stack_head` is a live `WaitNode` protected by `WAIT_GRAPH`.
             let popped = unsafe { &*stack_head };
             stack_head = popped.bfs_next.get();
+            if popped.is_satisfied() {
+                continue;
+            }
             let next_cache = popped.waiting_for;
             if pin_list_contains(caller_pins, next_cache) {
                 return true;
@@ -314,6 +340,7 @@ impl WaitGraph {
             while !scan.is_null() {
                 let candidate = unsafe { &*scan };
                 if candidate.visit_epoch.get() != epoch
+                    && !candidate.is_satisfied()
                     && pin_list_contains(candidate.pin_head, next_cache)
                 {
                     candidate.visit_epoch.set(epoch);
@@ -895,6 +922,8 @@ impl NeighCache {
         let caller_pins = LOCAL_PIN_HEAD.with(Cell::get);
         let wait_node = WaitNode {
             waiting_for: self.id,
+            target_gen: &self.drain.reclaim_gen,
+            observed_gen: gen_before,
             pin_head: caller_pins,
             next: Cell::new(std::ptr::null()),
             visit_epoch: Cell::new(0),
@@ -904,6 +933,12 @@ impl NeighCache {
         {
             let mut graph = WAIT_GRAPH.lock();
             if graph.would_deadlock(self.id, caller_pins) {
+                drop(graph);
+                // Recheck our own target drain predicate before refusing: an independent
+                // reader on `self` may have already released credit concurrently.
+                if self.drain.generation() != gen_before {
+                    return Ok(true);
+                }
                 // Waiting on `self.id` while holding `caller_pins` would form a self-cycle
                 // or cross-cache wait cycle with currently blocked threads. Return
                 // immediately so this call unwinds and releases its pins.
@@ -928,6 +963,12 @@ impl NeighCache {
             memory.check()?;
             let mut g = self.drain.mu.lock();
             if self.drain.generation() != gen_before {
+                drop(g);
+                #[cfg(test)]
+                if let Some((arrived_tx, release_rx)) = self.drain.post_wake_hook.lock().take() {
+                    let _ = arrived_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                }
                 return Ok(true);
             }
             if self.live_payload_bytes.load(Ordering::Acquire) == 0 {
@@ -942,6 +983,15 @@ impl NeighCache {
     #[cfg(test)]
     fn wait_entries(&self) -> u64 {
         self.drain.wait_entries.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn install_post_wake_hook(
+        &self,
+        arrived_tx: std::sync::mpsc::Sender<()>,
+        release_rx: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.drain.post_wake_hook.lock() = Some((arrived_tx, release_rx));
     }
 
     #[cfg(test)]
@@ -4182,13 +4232,18 @@ mod tests {
              ex:Ref { ex:tag xsd:integer {1,1} }",
         );
         let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        const BOUND: Duration = Duration::from_secs(5);
         let limit = 64 * 1024;
         // Explicitly NO timeout and NO deadline: completion must come purely from
-        // wait-graph cycle detection, never from a timeout.
+        // wait-graph cycle detection, never from a timeout. `cancel` is a bounded test
+        // safety latch that is tripped ONLY on regression failure to avoid hanging the
+        // test harness, and must remain false on the passing path.
+        let cancel = Arc::new(AtomicBool::new(false));
         let opts = ValidateOptions {
             parallel: true,
             timeout: None,
             deadline: None,
+            cancel: Some(Arc::clone(&cancel)),
             selector_query: Some(QueryOptions {
                 max_memory_bytes: Some(limit),
                 ..Default::default()
@@ -4221,7 +4276,7 @@ mod tests {
         );
         assert_eq!(env_b.neigh_cache.entry_count(), 1);
 
-        // Two-stage panic-safe rendezvous:
+        // Two-stage bounded panic-safe rendezvous:
         // 1. Both threads take their warm cache hits and enter `Read` holding their pins.
         // 2. Coordinator drops both shard tables and drains both budgets to < 32 B so
         //    each cross-cache `term()` (~160 B) cannot fit until the peer drops its pin
@@ -4230,6 +4285,8 @@ mod tests {
         let (b_pinned_tx, b_pinned_rx) = std::sync::mpsc::channel::<()>();
         let (go_a_tx, go_a_rx) = std::sync::mpsc::channel::<()>();
         let (go_b_tx, go_b_rx) = std::sync::mpsc::channel::<()>();
+        let (done_a_tx, done_a_rx) = std::sync::mpsc::channel::<()>();
+        let (done_b_tx, done_b_rx) = std::sync::mpsc::channel::<()>();
 
         let env_a_ref = &env_a;
         let env_b_ref = &env_b;
@@ -4245,7 +4302,7 @@ mod tests {
                         if let Some(t) = tx.borrow_mut().take() {
                             let _ = t.send(());
                         }
-                        if go_a_rx.recv().is_ok() {
+                        if go_a_rx.recv_timeout(BOUND).is_ok() {
                             *term_res.borrow_mut() = Some(env_b_ref.term(v));
                         }
                     }
@@ -4253,6 +4310,7 @@ mod tests {
                 };
                 let mut w = Worker::new(&env_a_ref.registry, snap_ref);
                 let eval_res = env_a_ref.eval(s_se, node_a, &read_a, &mut w);
+                let _ = done_a_tx.send(());
                 (eval_res, term_res.into_inner(), local_pin_depth())
             });
 
@@ -4265,7 +4323,7 @@ mod tests {
                         if let Some(t) = tx.borrow_mut().take() {
                             let _ = t.send(());
                         }
-                        if go_b_rx.recv().is_ok() {
+                        if go_b_rx.recv_timeout(BOUND).is_ok() {
                             *term_res.borrow_mut() = Some(env_a_ref.term(v));
                         }
                     }
@@ -4273,11 +4331,19 @@ mod tests {
                 };
                 let mut w = Worker::new(&env_b_ref.registry, snap_ref);
                 let eval_res = env_b_ref.eval(s_se, node_b, &read_b, &mut w);
+                let _ = done_b_tx.send(());
                 (eval_res, term_res.into_inner(), local_pin_depth())
             });
 
-            assert!(a_pinned_rx.recv().is_ok(), "thread A failed before pinning");
-            assert!(b_pinned_rx.recv().is_ok(), "thread B failed before pinning");
+            if a_pinned_rx.recv_timeout(BOUND).is_err() || b_pinned_rx.recv_timeout(BOUND).is_err()
+            {
+                cancel.store(true, Ordering::Relaxed);
+                drop(go_a_tx);
+                drop(go_b_tx);
+                let _ = h_a.join();
+                let _ = h_b.join();
+                panic!("workers failed to pin within {BOUND:?}");
+            }
             // Drop both shard tables so ONLY each thread's pinned ~1.7 KiB payload remains
             // live on its cache, then drain spare headroom on both roots to < 32 B.
             assert!(env_a.neigh_cache.reclaim_since(0));
@@ -4301,13 +4367,26 @@ mod tests {
             drop(go_a_tx);
             drop(go_b_tx);
 
+            let timed_out =
+                done_a_rx.recv_timeout(BOUND).is_err() || done_b_rx.recv_timeout(BOUND).is_err();
+            if timed_out {
+                cancel.store(true, Ordering::Relaxed);
+            }
             let res_a = h_a.join().expect("thread A panicked");
             let res_b = h_b.join().expect("thread B panicked");
             drop(drain_a);
             drop(drain_b);
+            assert!(
+                !timed_out,
+                "two-thread cross-cache wait did not finish within {BOUND:?} (deadlock regression)"
+            );
             (res_a, res_b)
         });
 
+        assert!(
+            !cancel.load(Ordering::Relaxed),
+            "passing path must complete without triggering cancellation"
+        );
         let (eval_a, term_a, depth_a) = res_a;
         let (eval_b, term_b, depth_b) = res_b;
         assert_eq!(eval_a.unwrap(), Tri::True);
@@ -4332,6 +4411,314 @@ mod tests {
             (ok_count, mem_err_count),
             (1, 1),
             "expected one thread to break the cycle with Memory and the other to succeed: A={term_a:?}, B={term_b:?}"
+        );
+        assert_eq!(env_a.neigh_cache.live_bytes(), 0);
+        assert_eq!(env_b.neigh_cache.live_bytes(), 0);
+        assert!(
+            !WAIT_GRAPH.lock().contains_cache(env_a.neigh_cache.id())
+                && !WAIT_GRAPH.lock().contains_cache(env_b.neigh_cache.id()),
+            "wait graph must unlink both Env A and Env B nodes on return"
+        );
+    }
+
+    #[test]
+    fn stale_satisfied_wait_node_does_not_falsely_refuse_second_waiter() {
+        // Round 10 P2: Thread B (holding pin on B) waits on Cache A (`B -> A`). An
+        // independent third reader (Thread C) drops its distinct pinned entry on Cache A,
+        // advancing A's reclamation generation and satisfying B's wait. While B's
+        // `WaitNode` is STILL linked in `WAIT_GRAPH` (paused at the post-wake hook before
+        // unlink), Thread A (holding pin on A) calls `B.term()`. Cycle detection must
+        // skip B's already-satisfied `WaitNode` instead of falsely refusing A, so A waits
+        // on B, B finishes and releases B's pin, and BOTH decodes succeed.
+        const BOUND: Duration = Duration::from_secs(5);
+        let mut ttl = String::new();
+        for node in ["nodeA", "nodeB", "nodeC"] {
+            ttl.push_str(&format!("ex:{node}"));
+            for i in 1..=200 {
+                if i == 1 {
+                    ttl.push_str(&format!(" ex:p ex:v{i}"));
+                } else {
+                    ttl.push_str(&format!(" , ex:v{i}"));
+                }
+            }
+            ttl.push_str(" .\n");
+        }
+        ttl.push_str("ex:v1 ex:tag 1 .\n");
+        let snap = make_store(&ttl);
+        let schema = make_schema(
+            "ex:S { ex:p @ex:Ref {1,250} }\n\
+             ex:Ref { ex:tag xsd:integer {1,1} }",
+        );
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 64 * 1024;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = ValidateOptions {
+            parallel: true,
+            timeout: None,
+            deadline: None,
+            cancel: Some(Arc::clone(&cancel)),
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let root_a = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env_a = Env::from_compiled(&schema, &snap, &data, Vec::new(), &opts, &root_a);
+        let root_b = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env_b = Env::from_compiled(&schema, &snap, &data, Vec::new(), &opts, &root_b);
+        assert_ne!(env_a.neigh_cache.id(), env_b.neigh_cache.id());
+
+        let s_se = schema.ir().pairs[schema.label(&format!("{EX}S")).unwrap().index()].se;
+        let node_a = iri_id(&snap, "nodeA");
+        let node_b = iri_id(&snap, "nodeB");
+        let node_c = iri_id(&snap, "nodeC");
+        let allow_all = |_: Id, _: PairKind| Tri::True;
+
+        // Warm Cache A with two distinct entries (`nodeA` and `nodeC`, ~1.7 KiB each) and
+        // Cache B with `nodeB` (~1.7 KiB).
+        let mut w_warm_a = Worker::new(&env_a.registry, &snap);
+        assert_eq!(
+            env_a.eval(s_se, node_a, &allow_all, &mut w_warm_a).unwrap(),
+            Tri::True
+        );
+        assert_eq!(
+            env_a.eval(s_se, node_c, &allow_all, &mut w_warm_a).unwrap(),
+            Tri::True
+        );
+        assert_eq!(env_a.neigh_cache.entry_count(), 2);
+        let mut w_warm_b = Worker::new(&env_b.registry, &snap);
+        assert_eq!(
+            env_b.eval(s_se, node_b, &allow_all, &mut w_warm_b).unwrap(),
+            Tri::True
+        );
+        assert_eq!(env_b.neigh_cache.entry_count(), 1);
+
+        let (a_pinned_tx, a_pinned_rx) = std::sync::mpsc::channel::<()>();
+        let (b_pinned_tx, b_pinned_rx) = std::sync::mpsc::channel::<()>();
+        let (c_pinned_tx, c_pinned_rx) = std::sync::mpsc::channel::<()>();
+        let (go_a_tx, go_a_rx) = std::sync::mpsc::channel::<()>();
+        let (go_b_tx, go_b_rx) = std::sync::mpsc::channel::<()>();
+        let (release_c_tx, release_c_rx) = std::sync::mpsc::channel::<()>();
+        let (done_a_tx, done_a_rx) = std::sync::mpsc::channel::<()>();
+        let (done_b_tx, done_b_rx) = std::sync::mpsc::channel::<()>();
+        let (done_c_tx, done_c_rx) = std::sync::mpsc::channel::<()>();
+        let (b_woken_tx, b_woken_rx) = std::sync::mpsc::channel::<()>();
+        let (release_b_wake_tx, release_b_wake_rx) = std::sync::mpsc::channel::<()>();
+
+        let env_a_ref = &env_a;
+        let env_b_ref = &env_b;
+        let snap_ref = &snap;
+
+        let (res_a, res_b, res_c) = std::thread::scope(|scope| {
+            let h_c = scope.spawn(move || {
+                let ran = Cell::new(false);
+                let tx = RefCell::new(Some(c_pinned_tx));
+                let read_c = |_: Id, _: PairKind| {
+                    if !ran.replace(true) {
+                        if let Some(t) = tx.borrow_mut().take() {
+                            let _ = t.send(());
+                        }
+                        let _ = release_c_rx.recv_timeout(BOUND);
+                    }
+                    Tri::True
+                };
+                let mut w = Worker::new(&env_a_ref.registry, snap_ref);
+                let eval_res = env_a_ref.eval(s_se, node_c, &read_c, &mut w);
+                let _ = done_c_tx.send(());
+                (eval_res, local_pin_depth())
+            });
+
+            let h_a = scope.spawn(move || {
+                let ran = Cell::new(false);
+                let tx = RefCell::new(Some(a_pinned_tx));
+                let term_res: RefCell<Option<sparkles_core::Result<_>>> = RefCell::new(None);
+                let read_a = |v: Id, _: PairKind| {
+                    if !ran.replace(true) {
+                        if let Some(t) = tx.borrow_mut().take() {
+                            let _ = t.send(());
+                        }
+                        if go_a_rx.recv_timeout(BOUND).is_ok() {
+                            *term_res.borrow_mut() = Some(env_b_ref.term(v));
+                        }
+                    }
+                    Tri::True
+                };
+                let mut w = Worker::new(&env_a_ref.registry, snap_ref);
+                let eval_res = env_a_ref.eval(s_se, node_a, &read_a, &mut w);
+                let _ = done_a_tx.send(());
+                (eval_res, term_res.into_inner(), local_pin_depth())
+            });
+
+            let h_b = scope.spawn(move || {
+                let ran = Cell::new(false);
+                let tx = RefCell::new(Some(b_pinned_tx));
+                let term_res: RefCell<Option<sparkles_core::Result<_>>> = RefCell::new(None);
+                let read_b = |v: Id, _: PairKind| {
+                    if !ran.replace(true) {
+                        if let Some(t) = tx.borrow_mut().take() {
+                            let _ = t.send(());
+                        }
+                        if go_b_rx.recv_timeout(BOUND).is_ok() {
+                            *term_res.borrow_mut() = Some(env_a_ref.term(v));
+                        }
+                    }
+                    Tri::True
+                };
+                let mut w = Worker::new(&env_b_ref.registry, snap_ref);
+                let eval_res = env_b_ref.eval(s_se, node_b, &read_b, &mut w);
+                let _ = done_b_tx.send(());
+                (eval_res, term_res.into_inner(), local_pin_depth())
+            });
+
+            if a_pinned_rx.recv_timeout(BOUND).is_err()
+                || b_pinned_rx.recv_timeout(BOUND).is_err()
+                || c_pinned_rx.recv_timeout(BOUND).is_err()
+            {
+                cancel.store(true, Ordering::Relaxed);
+                drop(go_a_tx);
+                drop(go_b_tx);
+                drop(release_c_tx);
+                drop(release_b_wake_tx);
+                let _ = h_a.join();
+                let _ = h_b.join();
+                let _ = h_c.join();
+                panic!("workers failed to pin within {BOUND:?}");
+            }
+
+            // Drop both shard tables so only the three pinned payloads remain live, then
+            // drain spare headroom on both roots to < 32 B.
+            assert!(env_a.neigh_cache.reclaim_since(0));
+            assert!(env_b.neigh_cache.reclaim_since(0));
+            assert!(env_a.neigh_cache.live_payload_bytes() >= 3000);
+            assert!(env_b.neigh_cache.live_payload_bytes() >= 1500);
+            let mut drain_a = Vec::new();
+            let mut drain_b = Vec::new();
+            let mut step = 32 * 1024u64;
+            while step >= 32 {
+                while let Ok(r) = root_a.budget().reserve(step) {
+                    drain_a.push(r);
+                }
+                while let Ok(r) = root_b.budget().reserve(step) {
+                    drain_b.push(r);
+                }
+                step /= 2;
+            }
+
+            // Hold Thread B inside `wait_for_reader_release` AFTER Cache A's generation
+            // advances (via Thread C releasing `nodeC`) while Thread B's `WaitNode` is
+            // STILL linked in `WAIT_GRAPH`.
+            env_a
+                .neigh_cache
+                .install_post_wake_hook(b_woken_tx, release_b_wake_rx);
+
+            // Step 1: let Thread B call `env_a.term(v)` and register `WaitNode(B -> A)`.
+            let _ = go_b_tx.send(());
+            drop(go_b_tx);
+            let wait_deadline = std::time::Instant::now() + BOUND;
+            while env_a.neigh_cache.wait_entries() == 0 {
+                if std::time::Instant::now() >= wait_deadline {
+                    cancel.store(true, Ordering::Relaxed);
+                    drop(release_c_tx);
+                    drop(release_b_wake_tx);
+                    drop(go_a_tx);
+                    let _ = h_a.join();
+                    let _ = h_b.join();
+                    let _ = h_c.join();
+                    panic!("thread B did not enter wait_for_reader_release within {BOUND:?}");
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            // Step 2: release independent third reader Thread C so it drops `nodeC` on
+            // Cache A, freeing ~1.7 KiB and advancing Cache A's generation -> waking B
+            // into the post-wake hook BEFORE B unlinks its `WaitNode`.
+            let _ = release_c_tx.send(());
+            drop(release_c_tx);
+            let b_paused_with_stale_node = b_woken_rx.recv_timeout(BOUND).is_ok();
+            if !b_paused_with_stale_node {
+                cancel.store(true, Ordering::Relaxed);
+                drop(release_b_wake_tx);
+                drop(go_a_tx);
+                let _ = h_a.join();
+                let _ = h_b.join();
+                let _ = h_c.join();
+                panic!("thread B did not reach post-wake hook within {BOUND:?}");
+            }
+            // Confirm B's already-satisfied `WaitNode(B -> A)` is still linked!
+            assert!(
+                WAIT_GRAPH.lock().contains_cache(env_a.neigh_cache.id()),
+                "thread B's WaitNode must still be linked while paused at post-wake hook"
+            );
+
+            // Step 3: release Thread A so it calls `env_b.term(v)` while B's stale
+            // `WaitNode(B -> A)` is linked. Thread A must skip B's satisfied edge and
+            // enter `env_b.neigh_cache.wait_for_reader_release` instead of refusing!
+            let _ = go_a_tx.send(());
+            drop(go_a_tx);
+            let a_wait_deadline = std::time::Instant::now() + BOUND;
+            let mut a_refused_early = false;
+            while env_b.neigh_cache.wait_entries() == 0 {
+                if done_a_rx.try_recv().is_ok() {
+                    a_refused_early = true;
+                    break;
+                }
+                if std::time::Instant::now() >= a_wait_deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            // Step 4: release Thread B from the post-wake hook so it retries `env_a.term`
+            // (succeeding with C's released credit), finishes `eval(nodeB)`, and drops
+            // its pin on Cache B, waking Thread A so `env_b.term` succeeds too.
+            let _ = release_b_wake_tx.send(());
+            drop(release_b_wake_tx);
+
+            let timed_out = (!a_refused_early && done_a_rx.recv_timeout(BOUND).is_err())
+                || done_b_rx.recv_timeout(BOUND).is_err()
+                || done_c_rx.recv_timeout(BOUND).is_err();
+            if timed_out {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            let res_a = h_a.join().expect("thread A panicked");
+            let res_b = h_b.join().expect("thread B panicked");
+            let res_c = h_c.join().expect("thread C panicked");
+            drop(drain_a);
+            drop(drain_b);
+            assert!(
+                !timed_out,
+                "stale-WaitNode fixture did not finish within {BOUND:?}"
+            );
+            assert!(
+                !a_refused_early,
+                "thread A should have waited on Cache B instead of refusing early on B's stale WaitNode: A={:?}",
+                res_a.1
+            );
+            (res_a, res_b, res_c)
+        });
+
+        assert!(
+            !cancel.load(Ordering::Relaxed),
+            "passing path must complete without triggering cancellation"
+        );
+        let (eval_a, term_a, depth_a) = res_a;
+        let (eval_b, term_b, depth_b) = res_b;
+        let (eval_c, depth_c) = res_c;
+        assert_eq!(eval_a.unwrap(), Tri::True);
+        assert_eq!(eval_b.unwrap(), Tri::True);
+        assert_eq!(eval_c.unwrap(), Tri::True);
+        assert_eq!(depth_a, 0);
+        assert_eq!(depth_b, 0);
+        assert_eq!(depth_c, 0);
+        assert!(
+            term_a.expect("thread A must invoke B.term()").is_ok(),
+            "thread A's B.term() must succeed after skipping B's stale satisfied WaitNode"
+        );
+        assert!(
+            term_b.expect("thread B must invoke A.term()").is_ok(),
+            "thread B's A.term() must succeed using Thread C's released credit"
         );
         assert_eq!(env_a.neigh_cache.live_bytes(), 0);
         assert_eq!(env_b.neigh_cache.live_bytes(), 0);
