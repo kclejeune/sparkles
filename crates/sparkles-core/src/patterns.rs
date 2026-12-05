@@ -523,6 +523,10 @@ impl PatternCollector {
         }
     }
 
+    pub(crate) fn is_skipped(&self) -> bool {
+        self.skipped.is_some()
+    }
+
     fn give_up(&mut self, why: String) {
         tracing::warn!(target: "sparkles::builder", "predicate patterns not built: {why}");
         self.skipped = Some(why);
