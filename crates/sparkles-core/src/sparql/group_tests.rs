@@ -5834,14 +5834,21 @@ fn parallel_distinct_wide_multi_key_and_charged_tight_budget_accounting() {
     let mut table = Table::new(table_vars);
     let mut row_buf = vec![Id::UNDEF; KEY_COLS + 1];
     for i in 0..n {
-        let g = (i % 2) as i64;
+        // Skewed 64-group distribution: half the rows land in group 0 (so sampling routes
+        // through `LowCardDistinct`) while 64 wide keys make parallel worker/partition state
+        // substantially exceed sequential peak.
+        let g = if i % 2 == 0 {
+            0i64
+        } else {
+            1 + ((i / 2) % 63) as i64
+        };
         for (k, slot) in row_buf[..KEY_COLS].iter_mut().enumerate() {
             *slot = int(&base_ctx, g * 100 + (k as i64));
         }
         row_buf[KEY_COLS] = if i % 97 == 0 {
             Id::UNDEF
         } else {
-            int(&base_ctx, (i % 500) as i64)
+            int(&base_ctx, (i % 100) as i64)
         };
         table.push_row(&row_buf);
     }
@@ -5884,9 +5891,9 @@ fn parallel_distinct_wide_multi_key_and_charged_tight_budget_accounting() {
 
     let (seq, _) = run_whole_in_pool(1, &base_ctx, &table, &key_vars, &aggs, true).unwrap();
 
-    // 1. Finite tight budget where wide-key LowCardDistinct fits: exact match, peak <= limit,
+    // 1. Finite budget where wide-key LowCardDistinct fits: exact match, peak <= limit,
     // and zero leaked live bytes after completion.
-    let fit_ctx = make_charged_ctx(4 * 1024 * 1024);
+    let fit_ctx = make_charged_ctx(8 * 1024 * 1024);
     let (par, _, _, path) =
         run_parallel_observing_path(4, &fit_ctx, &table, &key_vars, &aggs, true).unwrap();
     assert_eq!(path, DispatchPath::LowCardDistinct);
@@ -5904,23 +5911,292 @@ fn parallel_distinct_wide_multi_key_and_charged_tight_budget_accounting() {
         "all retained and scratch credit must be released"
     );
 
-    // 2. Budget just tight enough to refuse wide-key parallel scratch/rehash while still
-    // fitting sequential grouping: must fall back cleanly with zero leaked credit.
-    let seq_probe = make_charged_ctx(u64::MAX);
-    let _ = run_whole_in_pool(1, &seq_probe, &table, &key_vars, &aggs, true).unwrap();
+    // 2. Wide 64-key skewed 256-group table with value-DISTINCT aggregates: 4 parallel
+    // workers hold 4 copies of the 64-key group table + 8 partition states, so parallel peak
+    // strictly exceeds sequential peak. A budget just above sequential peak must refuse
+    // `LowCardDistinct` and fall back cleanly to `Sequential` with zero leaked credit.
+    let mut wide_fb_table = Table::new(table.vars.clone());
+    for i in 0..n {
+        let g = if i % 2 == 0 {
+            0i64
+        } else {
+            1 + ((i / 2) % 255) as i64
+        };
+        for (k, slot) in row_buf[..KEY_COLS].iter_mut().enumerate() {
+            *slot = int(&base_ctx, g * 100 + (k as i64));
+        }
+        row_buf[KEY_COLS] = if i % 97 == 0 {
+            Id::UNDEF
+        } else {
+            int(&base_ctx, (i % 10) as i64)
+        };
+        wide_fb_table.push_row(&row_buf);
+    }
+    let fb_aggs = aggs[..2].to_vec();
+    let (seq_fb, _) =
+        run_whole_in_pool(1, &base_ctx, &wide_fb_table, &key_vars, &fb_aggs, true).unwrap();
+
+    let seq_probe = make_charged_ctx(8 * 1024 * 1024);
+    let _ = run_whole_in_pool(1, &seq_probe, &wide_fb_table, &key_vars, &fb_aggs, true).unwrap();
     let seq_peak = seq_probe.mem_peak();
     assert_eq!(seq_probe.live_bytes(), 0);
 
-    let tight_ctx = make_charged_ctx(seq_peak.saturating_add(4 * 1024));
-    let (par_fb, _, _, _) =
-        run_parallel_observing_path(4, &tight_ctx, &table, &key_vars, &aggs, true).unwrap();
+    let par_probe = make_charged_ctx(8 * 1024 * 1024);
+    let (_, _, _, par_probe_path) =
+        run_parallel_observing_path(4, &par_probe, &wide_fb_table, &key_vars, &fb_aggs, true)
+            .unwrap();
+    assert_eq!(par_probe_path, DispatchPath::LowCardDistinct);
+    assert_eq!(par_probe.live_bytes(), 0);
+    assert!(
+        par_probe.mem_peak() > seq_peak + 8 * 1024,
+        "parallel wide-key peak ({}) must exceed sequential peak ({}) to test refusal",
+        par_probe.mem_peak(),
+        seq_peak
+    );
+
+    let tight_ctx = make_charged_ctx(seq_peak.saturating_add(8 * 1024));
+    let (par_fb, _, _, fb_path) =
+        run_parallel_observing_path(4, &tight_ctx, &wide_fb_table, &key_vars, &fb_aggs, true)
+            .unwrap();
+    assert_eq!(
+        fb_path,
+        DispatchPath::Sequential,
+        "tight budget above sequential peak must refuse parallel DISTINCT and fall back to Sequential"
+    );
     assert_tables_exact_eq_cross_ctx(
         &tight_ctx,
         &par_fb,
         &base_ctx,
-        &seq,
+        &seq_fb,
         "wide 64-key tight-budget fallback",
     );
     assert!(tight_ctx.mem_peak() <= tight_ctx.mem_limit);
     assert_eq!(tight_ctx.live_bytes(), 0);
+}
+
+#[test]
+fn parallel_distinct_full_chunk_and_short_tail_slots_accounting() {
+    use super::group::par::DispatchPath;
+
+    // 2 workers over 132_096 rows => each worker processes one full 65_536-row chunk
+    // followed by a 512-row short tail in Phase 1, and Phase 3 refold processes two full
+    // 65_536-row chunks followed by a 1_024-row short tail.
+    let base_ctx = ctx();
+    let v_k = base_ctx.var("k");
+    let v_x = base_ctx.var("x");
+    let v_s = base_ctx.var("s");
+    let labels: Vec<Id> = (0..5)
+        .map(|i| base_ctx.intern_value(&Value::Str(Arc::from(format!("v{i}")))))
+        .collect();
+
+    let n = 2 * (65_536 + 512);
+    let mut table = Table::new(vec![v_k, v_x, v_s]);
+    for i in 0..n {
+        table.push_row(&[
+            int(&base_ctx, (i % 8) as i64),
+            int(&base_ctx, (i % 250) as i64),
+            labels[i % labels.len()],
+        ]);
+    }
+
+    let aggs = vec![
+        (
+            100,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            101,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            102,
+            Agg {
+                func: AggregateFunction::GroupConcat {
+                    separator: Some(",".to_string()),
+                },
+                expr: Some(super::expr::Expr::Var(v_s)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+
+    let make_charged_ctx = |limit: u64| {
+        let mut c = ctx();
+        let _ = c.var("k");
+        let _ = c.var("x");
+        let _ = c.var("s");
+        for i in 0..5 {
+            let _ = c.intern_value(&Value::Str(Arc::from(format!("v{i}"))));
+        }
+        c.mem_limit = limit;
+        let shared = Arc::new(c);
+        shared.attach_owner();
+        shared
+    };
+
+    let (seq, _) = run_whole_in_pool(1, &base_ctx, &table, &[v_k], &aggs, true).unwrap();
+
+    // Baseline sequential retained live bytes (query-local terms interned by setup and
+    // `GROUP_CONCAT` output) under the same bounded budget.
+    let seq_probe = make_charged_ctx(16 * 1024 * 1024);
+    let _ = run_whole_in_pool(1, &seq_probe, &table, &[v_k], &aggs, true).unwrap();
+    let seq_live = seq_probe.live_bytes();
+
+    // 1. Parallel LowCardDistinct with full chunk + short tail in both Phase 1 and Phase 3.
+    let fit_ctx = make_charged_ctx(16 * 1024 * 1024);
+    let (par, _, _, path) =
+        run_parallel_observing_path(2, &fit_ctx, &table, &[v_k], &aggs, true).unwrap();
+    // Capture peak and live bytes immediately after grouping, before the test helper decodes
+    // output strings through `fit_ctx` (which grows `fit_ctx`'s decode envelope).
+    let fit_peak = fit_ctx.mem_peak();
+    let fit_live = fit_ctx.live_bytes();
+    assert_eq!(path, DispatchPath::LowCardDistinct);
+    assert!(fit_peak <= fit_ctx.mem_limit);
+    // Two workers simultaneously hold a full CHUNK_ROWS u32 slots buffer each (2 * 256 KiB).
+    assert!(
+        fit_peak >= 2 * (65_536 * std::mem::size_of::<u32>() as u64),
+        "peak ({fit_peak}) must reflect full-lifetime CHUNK_ROWS slot buffers across both workers",
+    );
+    assert_eq!(
+        fit_live, seq_live,
+        "parallel run must release all worker, slot, partition, and refold scratch credit"
+    );
+    assert_tables_exact_eq_cross_ctx(
+        &fit_ctx,
+        &par,
+        &base_ctx,
+        &seq,
+        "full chunk + short tail LowCardDistinct",
+    );
+
+    // 2. Budget below two simultaneous CHUNK_ROWS slot buffers refuses cleanly and leaks
+    // zero bytes beyond setup.
+    let oom_ctx = make_charged_ctx(16 * 1024 * 1024);
+    let setup_live = oom_ctx.live_bytes();
+    drop(oom_ctx);
+    let too_tight = make_charged_ctx(setup_live + 384 * 1024);
+    let oom_err = run_parallel_observing_path(2, &too_tight, &table, &[v_k], &aggs, true)
+        .expect_err("budget below two full-chunk slot buffers must refuse");
+    assert!(
+        matches!(oom_err, crate::Error::BudgetExceeded(_)),
+        "expected BudgetExceeded, got {oom_err:?}"
+    );
+    assert_eq!(
+        too_tight.live_bytes(),
+        setup_live,
+        "refused full-chunk slot admission must release all scratch credit"
+    );
+
+    // 3. Full chunk + short tail with 32 keys and skewed 2_048 groups (`SUM` +
+    // `COUNT(DISTINCT)`): 2-worker Phase 1 peak strictly exceeds sequential peak, so a
+    // budget just above sequential peak refuses `LowCardDistinct` and falls back cleanly to
+    // `Sequential` with zero leaked bytes.
+    const FB_KEYS: usize = 32;
+    let fb_base = ctx();
+    let fb_key_vars: Vec<VarId> = (0..FB_KEYS)
+        .map(|k| fb_base.var(&format!("fk{k}")))
+        .collect();
+    let fb_x = fb_base.var("fx");
+    let mut fb_vars = fb_key_vars.clone();
+    fb_vars.push(fb_x);
+    let mut fb_table = Table::new(fb_vars);
+    let mut row_buf = vec![Id::UNDEF; FB_KEYS + 1];
+    for i in 0..n {
+        let g = if i % 2 == 0 {
+            0i64
+        } else {
+            1 + ((i / 2) % 2_047) as i64
+        };
+        for (k, slot) in row_buf[..FB_KEYS].iter_mut().enumerate() {
+            *slot = int(&fb_base, g * 64 + (k as i64));
+        }
+        row_buf[FB_KEYS] = int(&fb_base, (i % 4) as i64);
+        fb_table.push_row(&row_buf);
+    }
+    let fb_aggs = vec![
+        (
+            200,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(fb_x)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            201,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(fb_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+    let make_fb_ctx = |limit: u64| {
+        let mut c = ctx();
+        for k in 0..FB_KEYS {
+            let _ = c.var(&format!("fk{k}"));
+        }
+        let _ = c.var("fx");
+        c.mem_limit = limit;
+        let shared = Arc::new(c);
+        shared.attach_owner();
+        shared
+    };
+
+    let (seq_fb, _) =
+        run_whole_in_pool(1, &fb_base, &fb_table, &fb_key_vars, &fb_aggs, true).unwrap();
+    let seq_fb_probe = make_fb_ctx(16 * 1024 * 1024);
+    let _ = run_whole_in_pool(1, &seq_fb_probe, &fb_table, &fb_key_vars, &fb_aggs, true).unwrap();
+    let seq_fb_peak = seq_fb_probe.mem_peak();
+    assert_eq!(seq_fb_probe.live_bytes(), 0);
+
+    let par_fb_probe = make_fb_ctx(16 * 1024 * 1024);
+    let (_, _, _, par_fb_path) =
+        run_parallel_observing_path(2, &par_fb_probe, &fb_table, &fb_key_vars, &fb_aggs, true)
+            .unwrap();
+    assert_eq!(par_fb_path, DispatchPath::LowCardDistinct);
+    assert_eq!(par_fb_probe.live_bytes(), 0);
+    assert!(
+        par_fb_probe.mem_peak() > seq_fb_peak + 8 * 1024,
+        "2-worker full-chunk peak ({}) must exceed sequential peak ({})",
+        par_fb_probe.mem_peak(),
+        seq_fb_peak
+    );
+
+    let tight_ctx = make_fb_ctx(seq_fb_peak.saturating_add(8 * 1024));
+    let (par_fb, _, _, fb_path) =
+        run_parallel_observing_path(2, &tight_ctx, &fb_table, &fb_key_vars, &fb_aggs, true)
+            .unwrap();
+    assert_eq!(
+        fb_path,
+        DispatchPath::Sequential,
+        "tight budget above sequential peak must refuse full-chunk parallel admission and fall back to Sequential"
+    );
+    assert!(tight_ctx.mem_peak() <= tight_ctx.mem_limit);
+    assert_eq!(tight_ctx.live_bytes(), 0);
+    assert_tables_exact_eq_cross_ctx(
+        &tight_ctx,
+        &par_fb,
+        &fb_base,
+        &seq_fb,
+        "full chunk + short tail tight-budget fallback",
+    );
 }

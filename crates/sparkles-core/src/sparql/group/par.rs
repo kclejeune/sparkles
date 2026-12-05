@@ -1392,10 +1392,11 @@ impl PartMemory {
     }
 }
 
-/// Grow a full `HashTable<T>` by pre-admitting the full replacement backing while the old
-/// backing remains charged in `mem`, migrating entries in [`REHASH_POLL_STEP`]-bounded
-/// batches with cancellation and peer-abort polling, dropping the old backing, and
-/// transferring only the net retained delta out of the rehash guard.
+/// Grow a full `HashTable<T>` by checking stop conditions, pre-admitting the full
+/// replacement backing while the old backing remains charged in `mem`, migrating entries
+/// via an owning iterator in [`REHASH_POLL_STEP`]-bounded batches with cancellation and
+/// peer-abort polling, dropping the old backing, and transferring only the net retained
+/// delta out of the rehash guard.
 fn grow_hash_table_cancellable<T, H>(
     ctx: &Ctx,
     abort: &AtomicBool,
@@ -1411,6 +1412,10 @@ where
     else {
         return Ok(());
     };
+    if abort.load(Ordering::Relaxed) {
+        return Err(WorkerErr::Aborted);
+    }
+    ctx.check().map_err(|e| WorkerErr::from_error(e, abort))?;
     let old_bytes = set.allocation_size() as u64;
     let rehash_guard = if mem.charge.is_some() {
         Some(
@@ -1420,9 +1425,21 @@ where
     } else {
         None
     };
+    if abort.load(Ordering::Relaxed) {
+        drop(rehash_guard);
+        return Err(WorkerErr::Aborted);
+    }
+    if let Err(e) = ctx.check() {
+        drop(rehash_guard);
+        return Err(WorkerErr::from_error(e, abort));
+    }
     let mut next = HashTable::with_capacity(next_cap);
     debug_assert_eq!(next.allocation_size() as u64, next_bytes);
-    for (moved, item) in set.drain().enumerate() {
+    // Owning `into_iter()` discards plain-data entries in O(1) on early cancel without
+    // scanning or clearing the old table's control bytes, while keeping the old backing
+    // (and its credit in `mem`) alive until the iterator drops.
+    let old_iter = std::mem::take(set).into_iter();
+    for (moved, item) in old_iter.enumerate() {
         if moved.is_multiple_of(REHASH_POLL_STEP) {
             if abort.load(Ordering::Relaxed) {
                 drop(next);
@@ -1438,8 +1455,7 @@ where
         let h = hasher(&item);
         next.insert_unique(h, item, &hasher);
     }
-    let old = std::mem::replace(set, next);
-    drop(old);
+    *set = next;
     let delta = next_bytes.saturating_sub(old_bytes);
     mem.commit_rehash(delta, rehash_guard)
         .map_err(|e| WorkerErr::from_error(e, abort))?;
@@ -1469,23 +1485,20 @@ impl ValuePartState {
         charged: bool,
     ) -> Result<Self> {
         let non_distinct = non_distinct_agg(agg);
-        let acc = if is_count {
+        let mut acc = if is_count {
             None
         } else {
-            let mut r = Running::new(&non_distinct, charged);
-            r.init(groups);
-            Some(r)
+            Some(Running::new(&non_distinct, charged))
         };
         let acc_bytes = if let Some(r) = &acc {
-            (groups as u64)
-                .saturating_mul(r.group_bytes())
-                .saturating_add(size_of::<ValuePartState>() as u64)
+            (groups as u64).saturating_mul(r.group_bytes())
         } else {
-            (groups as u64)
-                .saturating_mul(size_of::<u64>() as u64)
-                .saturating_add(size_of::<ValuePartState>() as u64)
+            (groups as u64).saturating_mul(size_of::<u64>() as u64)
         };
         let mem = PartMemory::new(ctx, acc_bytes, charged)?;
+        if let Some(r) = &mut acc {
+            r.init(groups);
+        }
         let set = if single_group {
             ValueSet::Single(HashTable::new())
         } else {
@@ -1650,12 +1663,15 @@ fn run_value_distinct_agg(
     } else {
         (size_of::<u8>() + size_of::<u16>() + size_of::<Id>() + size_of::<u16>()) as u64
     };
+    let part_vec_bytes = (parts_count as u64).saturating_mul(size_of::<ValuePartState>() as u64);
     let stripe_rows = choose_distinct_stripe_rows(
         ctx,
         table.len,
         workers,
         bytes_per_row,
-        fixed_scratch_bytes.saturating_add(undef_vec_bytes),
+        fixed_scratch_bytes
+            .saturating_add(undef_vec_bytes)
+            .saturating_add(part_vec_bytes),
     );
     let max_w_len = stripe_rows.div_ceil(workers);
     let stripe_scratch_bytes = (workers as u64)
@@ -1684,6 +1700,15 @@ fn run_value_distinct_agg(
         None
     };
 
+    let part_vec_charge = match ctx.charge(part_vec_bytes) {
+        Ok(c) => c,
+        Err(e) if is_memory_budget_error(&e) => {
+            return Ok(DistinctAggOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let mut part_states: Vec<ValuePartState> = Vec::with_capacity(parts_count);
     for _ in 0..parts_count {
         match ValuePartState::new(ctx, agg, groups, single_group, is_count, charged) {
@@ -2041,6 +2066,7 @@ fn run_value_distinct_agg(
             }
         }
         drop(part_states);
+        drop(part_vec_charge);
         let mut acc = Running::new(&non_distinct, false);
         acc.init(groups);
         acc.set_counts(&totals);
@@ -2090,6 +2116,7 @@ fn run_value_distinct_agg(
     drop(into_charge);
     let payload_bytes = base_acc.sum_payload_bytes();
     drop(base);
+    drop(part_vec_charge);
     Ok(DistinctAggOutcome::Done {
         acc: Box::new(base_acc),
         payload_bytes,
@@ -2129,9 +2156,7 @@ struct StarPartState {
 
 impl StarPartState {
     fn new(ctx: &Ctx, groups: usize, charged: bool) -> Result<Self> {
-        let base = (groups as u64)
-            .saturating_mul(size_of::<u64>() as u64)
-            .saturating_add(size_of::<StarPartState>() as u64);
+        let base = (groups as u64).saturating_mul(size_of::<u64>() as u64);
         let mem = PartMemory::new(ctx, base, charged)?;
         Ok(Self {
             set: HashTable::new(),
@@ -2219,8 +2244,14 @@ fn run_star_distinct_agg(
         .saturating_add(key_buf_bytes);
     let bytes_per_row: u64 =
         (size_of::<u8>() + size_of::<u64>() + size_of::<u32>() + size_of::<u64>()) as u64;
-    let stripe_rows =
-        choose_distinct_stripe_rows(ctx, table.len, workers, bytes_per_row, fixed_scratch_bytes);
+    let part_vec_bytes = (parts_count as u64).saturating_mul(size_of::<StarPartState>() as u64);
+    let stripe_rows = choose_distinct_stripe_rows(
+        ctx,
+        table.len,
+        workers,
+        bytes_per_row,
+        fixed_scratch_bytes.saturating_add(part_vec_bytes),
+    );
     let max_w_len = stripe_rows.div_ceil(workers);
     let stripe_scratch_bytes = (workers as u64)
         .saturating_mul((max_w_len as u64).saturating_mul(bytes_per_row))
@@ -2235,6 +2266,15 @@ fn run_star_distinct_agg(
         Err(e) => return Err(e),
     };
 
+    let part_vec_charge = match ctx.charge(part_vec_bytes) {
+        Ok(c) => c,
+        Err(e) if is_memory_budget_error(&e) => {
+            return Ok(DistinctAggOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let mut part_states: Vec<StarPartState> = Vec::with_capacity(parts_count);
     for _ in 0..parts_count {
         match StarPartState::new(ctx, groups, charged) {
@@ -2440,6 +2480,7 @@ fn run_star_distinct_agg(
         }
     }
     drop(part_states);
+    drop(part_vec_charge);
     let mut acc = Running::new(&non_distinct, false);
     acc.init(groups);
     acc.set_counts(&totals);
@@ -2568,7 +2609,20 @@ fn run_low_card_distinct(
                 } else {
                     None
                 };
-                let mut slots: Vec<u32> = Vec::new();
+                let slot_cap = if !range_indices.is_empty() {
+                    (end - start).min(CHUNK_ROWS)
+                } else {
+                    0
+                };
+                let _slot_charge = if slot_cap > 0 {
+                    Some(
+                        ctx.charge((slot_cap as u64).saturating_mul(size_of::<u32>() as u64))
+                            .map_err(|e| WorkerErr::from_error(e, &abort))?,
+                    )
+                } else {
+                    None
+                };
+                let mut slots: Vec<u32> = Vec::with_capacity(slot_cap);
                 let mut key_buf: Vec<Id> = if needs_key_buf {
                     vec![Id::UNDEF; nk]
                 } else {
@@ -2582,21 +2636,14 @@ fn run_low_card_distinct(
                     ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
                     let chunk_end = end.min(base + CHUNK_ROWS);
                     let chunk_len = chunk_end - base;
-                    let _slot_charge = if !range_indices.is_empty() {
-                        Some(
-                            ctx.charge(chunk_len as u64 * 4 + 64)
-                                .map_err(|e| WorkerErr::from_error(e, &abort))?,
-                        )
-                    } else {
-                        None
-                    };
                     if !range_indices.is_empty() {
                         slots.clear();
-                        slots.reserve(chunk_len);
                     }
 
                     if nk == 0 {
-                        slots.resize(chunk_len, 0);
+                        if !range_indices.is_empty() {
+                            slots.resize(chunk_len, 0);
+                        }
                     } else if let [Some(col)] = key_cols {
                         let column = &table.cols[*col];
                         for (offset, &id) in column[base..chunk_end].iter().enumerate() {
@@ -2970,7 +3017,7 @@ fn run_low_card_distinct(
             }
         }
         let needs_refold_key_buf = merged.groups > 1 && !matches!(key_cols, [Some(_)]);
-        let _refold_key_buf_charge = if needs_refold_key_buf {
+        let refold_key_buf_charge = if needs_refold_key_buf {
             match ctx.charge((nk as u64).saturating_mul(size_of::<Id>() as u64)) {
                 Ok(c) => Some(c),
                 Err(e) if is_memory_budget_error(&e) => {
@@ -2983,7 +3030,18 @@ fn run_low_card_distinct(
         } else {
             None
         };
-        let mut slots: Vec<u32> = Vec::new();
+        let slot_cap = len.min(CHUNK_ROWS);
+        let slot_charge =
+            match ctx.charge((slot_cap as u64).saturating_mul(size_of::<u32>() as u64)) {
+                Ok(c) => c,
+                Err(e) if is_memory_budget_error(&e) => {
+                    return Ok(RangeOutcome::MemoryFallback {
+                        during_merge: false,
+                    });
+                }
+                Err(e) => return Err(e),
+            };
+        let mut slots: Vec<u32> = Vec::with_capacity(slot_cap);
         let mut key_buf: Vec<Id> = if needs_refold_key_buf {
             vec![Id::UNDEF; nk]
         } else {
@@ -2994,17 +3052,7 @@ fn run_low_card_distinct(
             ctx.check()?;
             let chunk_end = len.min(base + CHUNK_ROWS);
             let chunk_len = chunk_end - base;
-            let _slot_charge = match ctx.charge(chunk_len as u64 * 4 + 64) {
-                Ok(c) => c,
-                Err(e) if is_memory_budget_error(&e) => {
-                    return Ok(RangeOutcome::MemoryFallback {
-                        during_merge: false,
-                    });
-                }
-                Err(e) => return Err(e),
-            };
             slots.clear();
-            slots.reserve(chunk_len);
             if merged.groups == 1 {
                 slots.resize(chunk_len, 0);
             } else if let [Some(col)] = key_cols {
@@ -3071,6 +3119,10 @@ fn run_low_card_distinct(
             }
             base = chunk_end;
         }
+        drop(key_buf);
+        drop(slots);
+        drop(slot_charge);
+        drop(refold_key_buf_charge);
     }
 
     // Phase 4: release dead lookup structures, probe combined output + finish-interning
@@ -4113,66 +4165,89 @@ mod tests {
             "all worker and rehash credit must be released after cancellation"
         );
 
-        // 2. Peer-abort across parallel partitions mid-migration: worker 0 cancels at 500,
-        // worker 1 aborts via shared `abort` / `cancel` before finishing, and both release
-        // 100% of their credit.
-        let mut raw2 = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
-        raw2.mem_limit = 16 * 1024 * 1024;
-        let cancel2 = Arc::new(AtomicBool::new(false));
-        raw2.cancel = cancel2.clone();
-        let ctx2 = Arc::new(raw2);
-        ctx2.attach_owner();
-        let mut parts: Vec<(HashTable<Id>, PartMemory)> = (0..2)
-            .map(|p| {
-                let a = AtomicBool::new(false);
-                let mut m = PartMemory::new(&ctx2, base_bytes, true).unwrap();
-                let mut s: HashTable<Id> = HashTable::new();
-                for i in 0..3_584i64 {
-                    grow_hash_table_cancellable(&ctx2, &a, &mut s, &mut m, |&x| {
-                        value_hash_single(x)
-                    })
-                    .unwrap_or_else(|_| panic!("init p={p} i={i}"));
-                    let id = Id::from_i64((p as i64) * 10_000 + i).unwrap();
-                    s.insert_unique(value_hash_single(id), id, |&x| value_hash_single(x));
-                }
-                (s, m)
-            })
-            .collect();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
-        let barrier = Barrier::new(2);
+        // 2. Peer-abort across parallel partitions mid-migration: synchronize both workers
+        // inside migration so worker 1 is guaranteed to be in flight when worker 0 cancels
+        // and publishes `abort2`, then verify worker 1 stops on `abort2` with bounded work
+        // and both workers release 100% of their credit.
+        let mut raw0 = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        raw0.mem_limit = 16 * 1024 * 1024;
+        let cancel0 = Arc::new(AtomicBool::new(false));
+        raw0.cancel = cancel0.clone();
+        let ctx0 = Arc::new(raw0);
+        ctx0.attach_owner();
+
+        let mut raw1 = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        raw1.mem_limit = 16 * 1024 * 1024;
+        let ctx1 = Arc::new(raw1);
+        ctx1.attach_owner();
+
+        let init_part = |c: &Arc<Ctx>, offset: i64| {
+            let a = AtomicBool::new(false);
+            let mut m = PartMemory::new(c, base_bytes, true).unwrap();
+            let mut s: HashTable<Id> = HashTable::new();
+            for i in 0..3_584i64 {
+                grow_hash_table_cancellable(c, &a, &mut s, &mut m, |&x| value_hash_single(x))
+                    .unwrap_or_else(|_| panic!("init offset={offset} i={i}"));
+                let id = Id::from_i64(offset + i).unwrap();
+                s.insert_unique(value_hash_single(id), id, |&x| value_hash_single(x));
+            }
+            (s, m)
+        };
+        let (mut set0, mut mem0) = init_part(&ctx0, 0);
+        let (mut set1, mut mem1) = init_part(&ctx1, 10_000);
+
+        let mid_barrier = Barrier::new(2);
+        let after_p0_abort = Barrier::new(2);
         let abort2 = AtomicBool::new(false);
-        let results: Vec<std::result::Result<(), WorkerErr>> = pool.install(|| {
-            parts
-                .par_iter_mut()
-                .enumerate()
-                .map(|(p, (s, m))| {
-                    let count = AtomicUsize::new(0);
-                    barrier.wait();
-                    grow_hash_table_cancellable(&ctx2, &abort2, s, m, |&x| {
-                        let n = count.fetch_add(1, Ordering::Relaxed) + 1;
-                        if p == 0 && n == 500 {
-                            cancel2.store(true, Ordering::Release);
-                        }
-                        value_hash_single(x)
-                    })
+        let count0 = AtomicUsize::new(0);
+        let count1 = AtomicUsize::new(0);
+
+        let (res0, res1) = std::thread::scope(|scope| {
+            let h0 = scope.spawn(|| {
+                let res = grow_hash_table_cancellable(&ctx0, &abort2, &mut set0, &mut mem0, |&x| {
+                    let n = count0.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 500 {
+                        mid_barrier.wait();
+                        cancel0.store(true, Ordering::Release);
+                    }
+                    value_hash_single(x)
+                });
+                after_p0_abort.wait();
+                res
+            });
+            let h1 = scope.spawn(|| {
+                grow_hash_table_cancellable(&ctx1, &abort2, &mut set1, &mut mem1, |&x| {
+                    let n = count1.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 500 {
+                        mid_barrier.wait();
+                        after_p0_abort.wait();
+                    }
+                    value_hash_single(x)
                 })
-                .collect()
+            });
+            (h0.join().unwrap(), h1.join().unwrap())
         });
         assert!(
-            results
-                .iter()
-                .any(|r| matches!(r, Err(WorkerErr::Real(Error::Cancelled)))),
-            "at least one worker must report Cancelled"
+            matches!(res0, Err(WorkerErr::Real(Error::Cancelled))),
+            "worker 0 must report Cancelled"
         );
         assert!(
-            results.iter().all(Result::is_err),
-            "peer worker must abort rather than silently completing"
+            matches!(res1, Err(WorkerErr::Aborted)),
+            "worker 1 must stop via peer abort rather than completing"
         );
-        drop(parts);
-        assert_eq!(ctx2.live_bytes(), 0);
+        assert_eq!(
+            count0.load(Ordering::Relaxed),
+            REHASH_POLL_STEP,
+            "worker 0 must stop at the first REHASH_POLL_STEP boundary after cancel"
+        );
+        assert_eq!(
+            count1.load(Ordering::Relaxed),
+            REHASH_POLL_STEP,
+            "worker 1 must stop at the first REHASH_POLL_STEP boundary after peer abort"
+        );
+        drop((set0, mem0, set1, mem1));
+        assert_eq!(ctx0.live_bytes(), 0);
+        assert_eq!(ctx1.live_bytes(), 0);
     }
 
     #[test]
