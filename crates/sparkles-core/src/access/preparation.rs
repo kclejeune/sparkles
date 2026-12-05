@@ -2274,6 +2274,17 @@ impl Reservation {
         self.bytes
     }
 
+    /// Transfer up to `bytes` of already-admitted allowance into a separate reservation
+    /// without changing the preparation's total reserved bytes.
+    pub(crate) fn split(&mut self, bytes: u64) -> Self {
+        let taken = bytes.min(self.bytes);
+        self.bytes -= taken;
+        Self {
+            preparation: self.preparation.clone(),
+            bytes: taken,
+        }
+    }
+
     pub(crate) fn merge(&mut self, mut other: Self) {
         assert!(self.preparation.inner.same(&other.preparation.inner));
         assert_eq!(

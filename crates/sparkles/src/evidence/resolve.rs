@@ -188,10 +188,25 @@ impl Resolution {
         &mut self,
         main: &Dataset,
         logical: &Dataset,
-        access: Option<Arc<GraphAccess>>,
+        access: Option<&Arc<GraphAccess>>,
     ) -> Phase2Outcome {
         self.resolver
-            .verify_next_pending_passage(main.store(), logical.store(), access.as_ref())
+            .verify_next_pending_passage(main.store(), logical.store(), access)
+    }
+
+    /// Verify and consume the earliest deferred existing passage without admitting a
+    /// destination cache entry on `Valid`, for terminal error-precedence fallback.
+    pub(crate) fn verify_next_pending_passage_without_caching(
+        &mut self,
+        main: &Dataset,
+        logical: &Dataset,
+        access: Option<&Arc<GraphAccess>>,
+    ) -> Phase2Outcome {
+        self.resolver.verify_next_pending_passage_without_caching(
+            main.store(),
+            logical.store(),
+            access,
+        )
     }
 
     /// Verify the exact vocabulary literal shape of a selected target whose single

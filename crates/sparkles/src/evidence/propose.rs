@@ -659,7 +659,7 @@ fn check_deferred_literal_shapes(
             )?;
         } else {
             resolution
-                .verify_next_pending_passage(main, logical, access.clone())
+                .verify_next_pending_passage_without_caching(main, logical, access.as_ref())
                 .result?;
         }
     }
@@ -1226,7 +1226,7 @@ fn verify_requirements_with_memory(
         };
         while let Some(pending_req_idx) = resolution.next_pending_passage_req_idx() {
             control.check()?;
-            let outcome = resolution.verify_next_pending_passage(main, logical, access.clone());
+            let outcome = resolution.verify_next_pending_passage(main, logical, access.as_ref());
             if let Err(e) = outcome.result {
                 let limit = match e.code() {
                     "span-mismatch" | "evidence-unavailable" | "immutable-record-conflict" => {
