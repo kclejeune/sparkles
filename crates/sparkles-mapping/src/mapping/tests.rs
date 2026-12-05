@@ -1109,3 +1109,553 @@ fn unsafe_iris_keep_their_characters_and_must_be_valid() {
     .to_string();
     assert!(e.contains("Emily Smith"), "{e}");
 }
+
+// ------------------------------------ parent-table tuple interning tests ----
+
+#[test]
+fn composite_multi_column_join_and_boundary_ambiguity() {
+    let m = format!(
+        r#"{RML}<http://ex.org/P> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "p.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
+          rml:subjectMap [ rml:template "http://ex.org/p/{{id}}" ] .
+        <http://ex.org/C> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "c.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
+          rml:subjectMap [ rml:template "http://ex.org/c/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:parent ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/P> ;
+            rml:joinCondition [ rml:child "k1" ; rml:parent "p1" ] ;
+            rml:joinCondition [ rml:child "k2" ; rml:parent "p2" ]
+          ] ] ."#
+    );
+    let parents = r#"[
+        {"id": 1, "p1": "a", "p2": "bc"},
+        {"id": 2, "p1": "ab", "p2": "c"},
+        {"id": 3, "p1": "", "p2": "a"},
+        {"id": 4, "p1": "a", "p2": ""},
+        {"id": 5, "p1": "a\u0000b", "p2": "c"},
+        {"id": 6, "p1": "a", "p2": "b\u0000c"}
+    ]"#;
+    let children = r#"[
+        {"id": 10, "k1": "a", "k2": "bc"},
+        {"id": 20, "k1": "ab", "k2": "c"},
+        {"id": 30, "k1": "", "k2": "a"},
+        {"id": 40, "k1": "a", "k2": ""},
+        {"id": 50, "k1": "a\u0000b", "k2": "c"},
+        {"id": 60, "k1": "a", "k2": "b\u0000c"},
+        {"id": 70, "k1": "a", "k2": "c"},
+        {"id": 80, "k1": "abc", "k2": ""}
+    ]"#;
+    let out = run_text(
+        MappingKind::Rml,
+        &m,
+        &[("p.json", parents), ("c.json", children)],
+    )
+    .unwrap();
+    let want: BTreeSet<String> = [
+        "<http://ex.org/c/10> <http://ex.org/parent> <http://ex.org/p/1> .",
+        "<http://ex.org/c/20> <http://ex.org/parent> <http://ex.org/p/2> .",
+        "<http://ex.org/c/30> <http://ex.org/parent> <http://ex.org/p/3> .",
+        "<http://ex.org/c/40> <http://ex.org/parent> <http://ex.org/p/4> .",
+        "<http://ex.org/c/50> <http://ex.org/parent> <http://ex.org/p/5> .",
+        "<http://ex.org/c/60> <http://ex.org/parent> <http://ex.org/p/6> .",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(out, want);
+}
+
+#[test]
+fn join_distinguishes_null_from_empty_string() {
+    let m = format!(
+        r#"{RML}<http://ex.org/P> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "p.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
+          rml:subjectMap [ rml:template "http://ex.org/p/{{id}}" ] .
+        <http://ex.org/C1> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "c.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
+          rml:subjectMap [ rml:template "http://ex.org/c1/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:single ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/P> ;
+            rml:joinCondition [ rml:child "k1" ; rml:parent "p1" ]
+          ] ] .
+        <http://ex.org/C2> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "c.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
+          rml:subjectMap [ rml:template "http://ex.org/c2/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:pair ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/P> ;
+            rml:joinCondition [ rml:child "k1" ; rml:parent "p1" ] ;
+            rml:joinCondition [ rml:child "k2" ; rml:parent "p2" ]
+          ] ] ."#
+    );
+    let parents = r#"[
+        {"id": 1, "p1": "", "p2": "x"},
+        {"id": 2, "p1": null, "p2": "x"},
+        {"id": 3, "p2": "x"},
+        {"id": 4, "p1": "", "p2": null},
+        {"id": 5, "p1": "", "p2": ""}
+    ]"#;
+    let children = r#"[
+        {"id": 10, "k1": "", "k2": "x"},
+        {"id": 11, "k1": null, "k2": "x"},
+        {"id": 12, "k2": "x"},
+        {"id": 13, "k1": "", "k2": null},
+        {"id": 14, "k1": "", "k2": ""}
+    ]"#;
+    let out = run_text(
+        MappingKind::Rml,
+        &m,
+        &[("p.json", parents), ("c.json", children)],
+    )
+    .unwrap();
+    let want: BTreeSet<String> = [
+        // C1 joins on p1 == "" (parents 1, 4, 5 match children 10, 13, 14; null/missing never join)
+        "<http://ex.org/c1/10> <http://ex.org/single> <http://ex.org/p/1> .",
+        "<http://ex.org/c1/10> <http://ex.org/single> <http://ex.org/p/4> .",
+        "<http://ex.org/c1/10> <http://ex.org/single> <http://ex.org/p/5> .",
+        "<http://ex.org/c1/13> <http://ex.org/single> <http://ex.org/p/1> .",
+        "<http://ex.org/c1/13> <http://ex.org/single> <http://ex.org/p/4> .",
+        "<http://ex.org/c1/13> <http://ex.org/single> <http://ex.org/p/5> .",
+        "<http://ex.org/c1/14> <http://ex.org/single> <http://ex.org/p/1> .",
+        "<http://ex.org/c1/14> <http://ex.org/single> <http://ex.org/p/4> .",
+        "<http://ex.org/c1/14> <http://ex.org/single> <http://ex.org/p/5> .",
+        // C2 joins on (p1, p2): ("", "x") -> p/1 and ("", "") -> p/5; any NULL column never joins
+        "<http://ex.org/c2/10> <http://ex.org/pair> <http://ex.org/p/1> .",
+        "<http://ex.org/c2/14> <http://ex.org/pair> <http://ex.org/p/5> .",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(out, want);
+}
+
+#[test]
+fn join_preserves_duplicate_parent_rows_and_multiplicity() {
+    let m = format!(
+        r#"{RML}<http://ex.org/P> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "p.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/p/{{id}}" ] .
+        <http://ex.org/C> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "c.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/c/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:parent ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/P> ;
+            rml:joinCondition [ rml:child "k1" ; rml:parent "p1" ] ;
+            rml:joinCondition [ rml:child "k2" ; rml:parent "p2" ]
+          ] ] ."#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = files(
+        dir.path(),
+        &[
+            ("p.csv", "id,p1,p2\n1,x,1\n2,x,1\n1,x,1\n3,y,1\n"),
+            ("c.csv", "id,k1,k2\n10,x,1\n"),
+        ],
+    );
+    let parsed = parse(&m, MappingKind::Rml, None).unwrap();
+    let mut emitted = Vec::new();
+    let stats = run(&parsed, &inputs, &RunOptions::default(), &mut |q| {
+        emitted.push(q.object.to_string());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(stats.quads, 3);
+    assert_eq!(
+        emitted,
+        vec![
+            "<http://ex.org/p/1>",
+            "<http://ex.org/p/2>",
+            "<http://ex.org/p/1>",
+        ]
+    );
+}
+
+#[test]
+fn join_multi_valued_composite_cross_products_and_row_cap() {
+    let m = format!(
+        r#"{RML}<http://ex.org/P> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "p.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
+          rml:subjectMap [ rml:template "http://ex.org/p/{{id}}" ] .
+        <http://ex.org/C> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "c.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
+          rml:subjectMap [ rml:template "http://ex.org/c/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:hit ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/P> ;
+            rml:joinCondition [ rml:child "k1[*]" ; rml:parent "p1[*]" ] ;
+            rml:joinCondition [ rml:child "k2[*]" ; rml:parent "p2[*]" ]
+          ] ] ."#
+    );
+    let parents = r#"[
+        {"id": 1, "p1": ["a", "b"], "p2": ["1", "2"]},
+        {"id": 2, "p1": ["b"], "p2": ["2", "3"]}
+    ]"#;
+    let children = r#"[
+        {"id": 7, "k1": ["a", "b"], "k2": ["2", "3"]}
+    ]"#;
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = files(dir.path(), &[("p.json", parents), ("c.json", children)]);
+    let parsed = parse(&m, MappingKind::Rml, None).unwrap();
+    let mut emitted = Vec::new();
+    let stats = run(&parsed, &inputs, &RunOptions::default(), &mut |q| {
+        emitted.push(q.object.to_string());
+        Ok(())
+    })
+    .unwrap();
+    // Probes in lexicographical order:
+    // ("a","2") -> p/1; ("a","3") -> none; ("b","2") -> p/1, p/2; ("b","3") -> p/2
+    assert_eq!(stats.quads, 4);
+    assert_eq!(
+        emitted,
+        vec![
+            "<http://ex.org/p/1>",
+            "<http://ex.org/p/1>",
+            "<http://ex.org/p/2>",
+            "<http://ex.org/p/2>",
+        ]
+    );
+
+    // Row-numbered diagnostics when parent multi-valued cross product exceeds MAX_ROW_VALUES
+    let arr = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let big_parent = format!(
+        r#"[{{"id":1,"p1":["a"],"p2":["1"]}},{{"id":2,"p1":[{}],"p2":[{}]}}]"#,
+        arr(400),
+        arr(400)
+    );
+    let err = run_text(
+        MappingKind::Rml,
+        &m,
+        &[("p.json", &big_parent), ("c.json", children)],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("<http://ex.org/P>"), "{err}");
+    assert!(err.contains("iteration 2"), "{err}");
+    assert!(err.contains("more than 100000 values"), "{err}");
+
+    // Row-numbered diagnostics when child multi-valued cross product exceeds MAX_ROW_VALUES
+    let big_child = format!(
+        r#"[{{"id":1,"k1":["a"],"k2":["1"]}},{{"id":2,"k1":[{}],"k2":[{}]}}]"#,
+        arr(400),
+        arr(400)
+    );
+    let err = run_text(
+        MappingKind::Rml,
+        &m,
+        &[("p.json", parents), ("c.json", &big_child)],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("<http://ex.org/C>"), "{err}");
+    assert!(err.contains("iteration 2"), "{err}");
+    assert!(err.contains("more than 100000 values"), "{err}");
+}
+
+#[test]
+fn join_preserves_blank_node_scoping_for_duplicate_and_composite_parent_keys() {
+    let m = format!(
+        r#"{RML}<http://ex.org/P1> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "p.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:termType rml:BlankNode ] ;
+          rml:predicateObjectMap [ rml:predicate ex:name ; rml:objectMap [ rml:reference "name" ] ] .
+        <http://ex.org/P2> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "p.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:termType rml:BlankNode ] ;
+          rml:predicateObjectMap [ rml:predicate ex:otherName ; rml:objectMap [ rml:reference "name" ] ] .
+        <http://ex.org/C> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "c.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/c/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:p1 ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/P1> ;
+            rml:joinCondition [ rml:child "dept" ; rml:parent "dept" ] ;
+            rml:joinCondition [ rml:child "grp" ; rml:parent "grp" ]
+          ] ] , [ rml:predicate ex:p2 ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/P2> ;
+            rml:joinCondition [ rml:child "dept" ; rml:parent "dept" ] ;
+            rml:joinCondition [ rml:child "grp" ; rml:parent "grp" ]
+          ] ] ."#
+    );
+    let out = run_text(
+        MappingKind::Rml,
+        &m,
+        &[
+            ("p.csv", "dept,grp,name\neng,1,Ann\neng,1,Bob\neng,2,Cal\n"),
+            ("c.csv", "id,dept,grp\n9,eng,1\n"),
+        ],
+    )
+    .unwrap();
+    let subj_for = |pred: &str, name: &str| {
+        out.iter()
+            .find(|l| l.contains(pred) && l.contains(&format!("\"{name}\"")))
+            .map(|l| l.split(' ').next().unwrap().to_string())
+            .unwrap()
+    };
+    let p1_ann = subj_for("<http://ex.org/name>", "Ann");
+    let p1_bob = subj_for("<http://ex.org/name>", "Bob");
+    let p1_cal = subj_for("<http://ex.org/name>", "Cal");
+    let p2_ann = subj_for("<http://ex.org/otherName>", "Ann");
+    let p2_bob = subj_for("<http://ex.org/otherName>", "Bob");
+
+    // Distinct rows in P1 get distinct blank nodes; P2 has its own separate blank-node scope.
+    assert_ne!(p1_ann, p1_bob);
+    assert_ne!(p1_ann, p1_cal);
+    assert_ne!(p1_ann, p2_ann);
+    assert_ne!(p1_bob, p2_bob);
+
+    assert!(
+        out.contains(&format!(
+            "<http://ex.org/c/9> <http://ex.org/p1> {p1_ann} ."
+        )),
+        "{out:?}"
+    );
+    assert!(
+        out.contains(&format!(
+            "<http://ex.org/c/9> <http://ex.org/p1> {p1_bob} ."
+        )),
+        "{out:?}"
+    );
+    assert!(
+        !out.contains(&format!(
+            "<http://ex.org/c/9> <http://ex.org/p1> {p1_cal} ."
+        )),
+        "{out:?}"
+    );
+    assert!(
+        out.contains(&format!(
+            "<http://ex.org/c/9> <http://ex.org/p2> {p2_ann} ."
+        )),
+        "{out:?}"
+    );
+    assert!(
+        out.contains(&format!(
+            "<http://ex.org/c/9> <http://ex.org/p2> {p2_bob} ."
+        )),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn tight_memory_budget_refuses_zero_and_combined_parent_tables() {
+    // 1. Zero-byte budget refuses on the first parent row.
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = files(
+        dir.path(),
+        &[("customer.csv", CUSTOMERS), ("orders.csv", ORDERS)],
+    );
+    let shop = parse(SHOP_RML_CORE, MappingKind::Rml, None).unwrap();
+    let e = nquads(
+        &shop,
+        &inputs,
+        &RunOptions {
+            memory_budget: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("after 1 parent rows"), "{e}");
+
+    // 2. Combined budget across two parent tables: each alone fits, both together exceed.
+    let two_joins = format!(
+        r#"{RML}<http://ex.org/PA> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "pa.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/pa/{{id}}" ] .
+        <http://ex.org/PB> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "pb.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/pb/{{id}}" ] .
+        <http://ex.org/C> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "c.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/c/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:a ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/PA> ;
+            rml:joinCondition [ rml:child "ka" ; rml:parent "id" ]
+          ] ] , [ rml:predicate ex:b ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/PB> ;
+            rml:joinCondition [ rml:child "kb" ; rml:parent "id" ]
+          ] ] ."#
+    );
+    let mut pa = String::from("id\n");
+    let mut pb = String::from("id\n");
+    for i in 0..150 {
+        pa.push_str(&format!("key-a-{i:04}-padding\n"));
+        pb.push_str(&format!("key-b-{i:04}-padding\n"));
+    }
+    let dir2 = tempfile::tempdir().unwrap();
+    let inputs2 = files(
+        dir2.path(),
+        &[
+            ("pa.csv", &pa),
+            ("pb.csv", &pb),
+            (
+                "c.csv",
+                "id,ka,kb\n1,key-a-0001-padding,key-b-0002-padding\n",
+            ),
+        ],
+    );
+    let parsed = parse(&two_joins, MappingKind::Rml, None).unwrap();
+    // Prove PA alone fits in 40 KiB, while PA + PB together exceed 40 KiB and refuse on PB.
+    let pa_only = format!(
+        r#"{RML}<http://ex.org/PA> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "pa.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/pa/{{id}}" ] .
+        <http://ex.org/C> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "c.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/c/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:a ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/PA> ;
+            rml:joinCondition [ rml:child "ka" ; rml:parent "id" ]
+          ] ] ."#
+    );
+    let parsed_pa = parse(&pa_only, MappingKind::Rml, None).unwrap();
+    assert_eq!(
+        nquads(
+            &parsed_pa,
+            &inputs2,
+            &RunOptions {
+                memory_budget: Some(40 << 10),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    let e = nquads(
+        &parsed,
+        &inputs2,
+        &RunOptions {
+            memory_budget: Some(40 << 10),
+            ..Default::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("the join of <http://ex.org/C> with <http://ex.org/PB>"),
+        "expected combined budget refusal on second parent table PB, got: {e}"
+    );
+    // Raising the budget succeeds and joins both tables.
+    let ok = nquads(
+        &parsed,
+        &inputs2,
+        &RunOptions {
+            memory_budget: Some(256 << 10),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ok.len(), 2, "{ok:?}");
+}
+
+#[test]
+fn join_honors_sink_backpressure_and_cancellation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Sink fails specifically on a joined quad (during high fan-out join emission) and
+    // must receive zero further calls after failure.
+    let fanout_map = format!(
+        r#"{RML}<http://ex.org/P> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "p.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/p/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:label ; rml:objectMap [ rml:reference "k" ] ] .
+        <http://ex.org/C> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "c.csv" ; rml:referenceFormulation rml:CSV ] ;
+          rml:subjectMap [ rml:template "http://ex.org/c/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:joined ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/P> ;
+            rml:joinCondition [ rml:child "k" ; rml:parent "k" ]
+          ] ] ."#
+    );
+    let mut parents_csv = String::from("id,k\n");
+    for i in 0..5000 {
+        parents_csv.push_str(&format!("{i},hot\n"));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = files(
+        dir.path(),
+        &[("p.csv", &parents_csv), ("c.csv", "id,k\n1,hot\n2,hot\n")],
+    );
+    let m = parse(&fanout_map, MappingKind::Rml, None).unwrap();
+    let mut joined_seen = 0u64;
+    let mut failed = false;
+    let mut calls_after_err = 0u64;
+    let err = run(&m, &inputs, &RunOptions::default(), &mut |q| {
+        if failed {
+            calls_after_err += 1;
+            return Ok(());
+        }
+        if q.predicate.as_str() == "http://ex.org/joined" {
+            joined_seen += 1;
+            if joined_seen == 2 {
+                failed = true;
+                return Err(Error::invalid("sink full"));
+            }
+        }
+        Ok(())
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("sink full"), "{err}");
+    assert_eq!(joined_seen, 2);
+    assert_eq!(
+        calls_after_err, 0,
+        "sink must receive no further calls after returning an error"
+    );
+
+    // 2. Cancellation during high fan-out joined probe emission stops promptly once triggered.
+    let cancel_after_parent = Arc::new(AtomicBool::new(false));
+    let cancel_flag = Arc::clone(&cancel_after_parent);
+    let mut probe_quads = 0u64;
+    let cancel_probe_opts = RunOptions {
+        check: Some(Arc::new(move || {
+            if cancel_flag.load(Ordering::Relaxed) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        })),
+        ..Default::default()
+    };
+    let res = run(&m, &inputs, &cancel_probe_opts, &mut |q| {
+        if q.predicate.as_str() == "http://ex.org/joined" {
+            probe_quads += 1;
+            cancel_after_parent.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
+    assert!(
+        probe_quads < 5000,
+        "cancellation should interrupt 5000-row join fan-out early, emitted {probe_quads}"
+    );
+
+    // 3. Cancellation during a large multi-valued parent build stops promptly.
+    let mv_map = format!(
+        r#"{RML}<http://ex.org/P> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "p.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
+          rml:subjectMap [ rml:template "http://ex.org/p/{{id}}" ] .
+        <http://ex.org/C> a rml:TriplesMap ;
+          rml:logicalSource [ rml:source "c.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
+          rml:subjectMap [ rml:template "http://ex.org/c/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:hit ; rml:objectMap [
+            rml:parentTriplesMap <http://ex.org/P> ;
+            rml:joinCondition [ rml:child "k1" ; rml:parent "p1[*]" ] ;
+            rml:joinCondition [ rml:child "k2" ; rml:parent "p2[*]" ]
+          ] ] ."#
+    );
+    let arr = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let parents = format!(r#"[{{"id":1,"p1":[{}],"p2":[{}]}}]"#, arr(100), arr(100));
+    let dir2 = tempfile::tempdir().unwrap();
+    let inputs2 = files(
+        dir2.path(),
+        &[
+            ("p.json", &parents),
+            ("c.json", r#"[{"id":1,"k1":"0","k2":"0"}]"#),
+        ],
+    );
+    let parsed = parse(&mv_map, MappingKind::Rml, None).unwrap();
+    let cancel_opts = RunOptions {
+        check: Some(Arc::new(|| Err(Error::Cancelled))),
+        ..Default::default()
+    };
+    let res = run(&parsed, &inputs2, &cancel_opts, &mut |_| Ok(()));
+    assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
+}
