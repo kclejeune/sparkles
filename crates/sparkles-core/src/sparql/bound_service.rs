@@ -15,10 +15,11 @@
 //!
 //! - **Single atomic remote observation:** Automatic pushdown emits at most one `VALUES`
 //!   request (bounded by `service_bulk_size` / `service_bulk_max` and a 64 KiB serialized
-//!   query-size cap, applied to every tuple including the first). Whenever deduplicated
-//!   keys exceed a single chunk, execution falls back cleanly to the single un-chunked
-//!   `SERVICE` query. This guarantees single-snapshot atomicity, a single blank-node scope,
-//!   and no partial-failure `SILENT` window.
+//!   `VALUES (...) { ... }` block cap covering variable headers, wrapper syntax, and every
+//!   escaped tuple including the first). Whenever deduplicated keys exceed a single chunk,
+//!   execution falls back cleanly to the single un-chunked `SERVICE` query. This guarantees
+//!   single-snapshot atomicity, a single blank-node scope, and no partial-failure `SILENT`
+//!   window.
 //! - **Exact bag multiplicity:** Left-side join keys are deduplicated before sending so
 //!   each matching remote solution is returned with its exact remote multiplicity; the
 //!   local join with `L` restores `L`'s multiplicity exactly once.
@@ -60,7 +61,8 @@ use std::sync::atomic::Ordering;
 /// Maximum planned left-side estimated row count for automatic bound-join admission.
 pub(super) const MAX_PLAN_EST_KEYS: f64 = 50_000.0;
 
-/// Exact serialized-term byte ceiling for the single `VALUES` block.
+/// Exact serialized byte ceiling for the single `VALUES (...) { ... }` block
+/// (variable header, wrapper syntax, and escaped tuples).
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
 
 /// `xsd:string` IRI omitted on plain string literals in SPARQL `VALUES` syntax.
@@ -678,30 +680,35 @@ pub(super) fn attach_next_join(ctx: &Ctx, result: Node, pending: &mut Vec<Node>)
 
 // ------------------------------------------------------------ query rewriting ----
 
+/// Exact serialized byte length of the `VALUES ( ?k1 ... ) { ... }` header and wrapper
+/// excluding the serialized tuples themselves.
+fn exact_values_wrapper_bytes<'a>(key_names: impl IntoIterator<Item = &'a str>) -> usize {
+    let vars_bytes: usize = key_names.into_iter().map(|n| n.len() + 2).sum();
+    "VALUES (".len() + vars_bytes + " ) {".len() + " }".len()
+}
+
 /// Compute the exact serialized SPARQL 1.1 query byte length for
 /// [`write_values_query_into`].
 fn exact_values_query_bytes(
     inner_body: &str,
-    key_names: &[String],
+    values_wrapper_bytes: usize,
     total_tuple_bytes: usize,
 ) -> usize {
-    // "SELECT * WHERE { VALUES (" + (" ?" + name)* + " ) {" + tuples + " } { " + inner + " } }"
-    let vars_bytes: usize = key_names.iter().map(|n| n.len() + 2).sum();
-    "SELECT * WHERE { VALUES (".len()
-        + vars_bytes
-        + " ) {".len()
+    // "SELECT * WHERE { " + VALUES (...) { tuples } + " { " + inner + " } }"
+    "SELECT * WHERE { ".len()
+        + values_wrapper_bytes
         + total_tuple_bytes
-        + " } { ".len()
+        + " { ".len()
         + inner_body.len()
         + " } }".len()
 }
 
 /// Serialize a standard SPARQL 1.1 `VALUES` bound-join query directly into a pre-sized
 /// `String` without allocating an intermediate `spargebra::GraphPattern::Values` tree.
-fn write_values_query_into(
+fn write_values_query_into<'a>(
     out: &mut String,
     inner_body: &str,
-    key_names: &[String],
+    key_names: impl IntoIterator<Item = &'a str>,
     tuples: &[Vec<Term>],
 ) -> Result<()> {
     out.push_str("SELECT * WHERE { VALUES (");
@@ -735,10 +742,16 @@ pub(super) fn build_values_query(
     tuples: &[Vec<Term>],
 ) -> Result<String> {
     let inner_body = inner.to_string();
+    let wrapper_bytes = exact_values_wrapper_bytes(key_names.iter().map(String::as_str));
     let total_tuple_bytes: usize = tuples.iter().map(|t| exact_serialized_tuple_bytes(t)).sum();
-    let exact = exact_values_query_bytes(&inner_body, key_names, total_tuple_bytes);
+    let exact = exact_values_query_bytes(&inner_body, wrapper_bytes, total_tuple_bytes);
     let mut out = String::with_capacity(exact);
-    write_values_query_into(&mut out, &inner_body, key_names, tuples)?;
+    write_values_query_into(
+        &mut out,
+        &inner_body,
+        key_names.iter().map(String::as_str),
+        tuples,
+    )?;
     debug_assert_eq!(out.len(), exact);
     Ok(out)
 }
@@ -774,12 +787,14 @@ fn is_eager_suppressible(ctx: &Ctx, err: &Error) -> bool {
 }
 
 /// Whether `err` may be suppressed under `SERVICE SILENT` on the streaming cursor path,
-/// matching [`super::cursor::service`]: propagates strict cursor materialization refusals
-/// (`REFUSAL`) and strict late-head refusals (`LATE_HEAD`, including from strict local
-/// calls) whenever the caller's pull policy is `RejectMaterialization`.
+/// matching [`super::cursor::service`]: propagates `Error::Cancelled`, `Error::Timeout`,
+/// strict cursor materialization refusals (`REFUSAL`), and strict late-head refusals
+/// (`LATE_HEAD`, including from strict local calls) whenever the caller's pull policy is
+/// `RejectMaterialization`.
 fn is_cursor_suppressible(ctx: &Ctx, err: &Error, fallback: FallbackPolicy) -> bool {
     let strict_policy = fallback.at_pull(ctx) == FallbackPolicy::RejectMaterialization;
-    is_eager_suppressible(ctx, err)
+    !matches!(err, Error::Cancelled | Error::Timeout)
+        && is_eager_suppressible(ctx, err)
         && !matches!(err, Error::Unsupported(m) if m.starts_with(super::cursor::REFUSAL))
         && !matches!(err, Error::Service(m) if strict_policy && m.starts_with(super::cursor::LATE_HEAD))
 }
@@ -828,9 +843,11 @@ fn push_remote_row(
     ctx.produced(1)
 }
 
-/// Pre-admit any newly materialized `UNDEF` columns and metadata required by
-/// `table.project(out_vars)` before allocating them.
+/// Pre-admit the full coexisting peak memory required by `table.project(out_vars)` before
+/// allocating: `table`'s live columns and metadata, newly materialized `UNDEF` columns,
+/// `out_vars` column/var vectors, and copied `sorted` metadata.
 fn project_admitted(ctx: &Ctx, table: Table, out_vars: &[VarId]) -> Result<Table> {
+    let live_bytes = super::algosvc::table_capacity(&table)?;
     let missing_cols = out_vars
         .iter()
         .filter(|v| table.col_of(**v).is_none())
@@ -838,9 +855,14 @@ fn project_admitted(ctx: &Ctx, table: Table, out_vars: &[VarId]) -> Result<Table
     let new_col_bytes = (missing_cols as u64)
         .saturating_mul(table.len() as u64)
         .saturating_mul(size_of::<Id>() as u64);
-    let meta_bytes =
+    let out_meta_bytes =
         (out_vars.len() as u64).saturating_mul((size_of::<Vec<Id>>() + size_of::<VarId>()) as u64);
-    let _proj_charge = ctx.charge(new_col_bytes.saturating_add(meta_bytes))?;
+    let sorted_bytes = (table.sorted.len() as u64).saturating_mul(size_of::<VarId>() as u64);
+    let peak_bytes = live_bytes
+        .saturating_add(new_col_bytes)
+        .saturating_add(out_meta_bytes)
+        .saturating_add(sorted_bytes);
+    let _proj_charge = ctx.charge(peak_bytes)?;
     Ok(table.project(out_vars))
 }
 
@@ -899,6 +921,20 @@ fn prepare_request<'a>(
     if active_keys.is_empty() {
         return Ok(PreparedRequest::Fallback {
             reason: FallbackReason::UnboundJoinKey,
+        });
+    }
+
+    let values_wrapper_bytes = {
+        let var_names = ctx.var_names.read();
+        exact_values_wrapper_bytes(
+            active_keys
+                .iter()
+                .map(|(v, _)| var_names[*v as usize].as_str()),
+        )
+    };
+    if values_wrapper_bytes > MAX_CHUNK_BYTES {
+        return Ok(PreparedRequest::Fallback {
+            reason: FallbackReason::ExceedsSingleChunk,
         });
     }
 
@@ -989,9 +1025,14 @@ fn prepare_request<'a>(
         if decoded_bnode || seen_terms.contains(&terms) {
             continue;
         }
-        // Apply the exact escaped 64 KiB byte cap to every tuple, including the first.
+        // Apply the exact 64 KiB `VALUES (...) { ... }` block cap (variable header,
+        // wrapper syntax, and escaped tuples) to every tuple, including the first.
         let tuple_bytes = exact_serialized_tuple_bytes(&terms);
-        if total_tuple_bytes.saturating_add(tuple_bytes) > MAX_CHUNK_BYTES {
+        if values_wrapper_bytes
+            .saturating_add(total_tuple_bytes)
+            .saturating_add(tuple_bytes)
+            > MAX_CHUNK_BYTES
+        {
             fallback_reason = Some(FallbackReason::ExceedsSingleChunk);
             break;
         }
@@ -1021,7 +1062,6 @@ fn prepare_request<'a>(
     }
 
     let distinct_keys = tuples.len();
-    let key_names: Vec<String> = active_keys.iter().map(|(v, _)| ctx.var_name(*v)).collect();
     // Reuse the already-formatted inner query body from `spec.fallback_query`
     // (`SELECT * WHERE { <inner> }`) to avoid allocating a second formatted copy.
     let inner_owned;
@@ -1037,13 +1077,23 @@ fn prepare_request<'a>(
         }
     };
 
-    let exact_bytes = exact_values_query_bytes(inner_body, &key_names, total_tuple_bytes);
+    let exact_bytes = exact_values_query_bytes(inner_body, values_wrapper_bytes, total_tuple_bytes);
     let query_charge = ctx.charge(exact_bytes as u64)?;
     let mut query = String::new();
     query
         .try_reserve_exact(exact_bytes)
         .map_err(|_| ctx.memory_exceeded(exact_bytes as u64))?;
-    write_values_query_into(&mut query, inner_body, &key_names, &tuples)?;
+    {
+        let var_names = ctx.var_names.read();
+        write_values_query_into(
+            &mut query,
+            inner_body,
+            active_keys
+                .iter()
+                .map(|(v, _)| var_names[*v as usize].as_str()),
+            &tuples,
+        )?;
+    }
     debug_assert_eq!(query.len(), exact_bytes);
     query_charge.resize(query.capacity() as u64)?;
 
@@ -1561,5 +1611,134 @@ mod tests {
         assert_eq!(connected_components(&[&[0, 1], &[1, 2]]), 1);
         assert_eq!(connected_components(&[&[0], &[1]]), 2);
         assert_eq!(connected_components(&[&[0], &[0, 1], &[1]]), 1);
+    }
+
+    #[test]
+    fn cursor_silent_propagates_cancelled_and_timeout_unconditionally() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        assert!(ctx.check().is_ok());
+
+        for err in [Error::Cancelled, Error::Timeout] {
+            assert!(
+                !is_cursor_suppressible(&ctx, &err, FallbackPolicy::AllowMaterialization),
+                "cursor SILENT must propagate {err:?} under AllowMaterialization"
+            );
+            assert!(
+                !is_cursor_suppressible(&ctx, &err, FallbackPolicy::RejectMaterialization),
+                "cursor SILENT must propagate {err:?} under RejectMaterialization"
+            );
+            // Eager path preserves callee-local suppression while caller is live.
+            assert!(
+                is_eager_suppressible(&ctx, &err),
+                "eager SILENT keeps ctx.check() distinction for {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn project_admitted_charges_full_coexisting_peak() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        let v_a = ctx.var("a");
+        let v_b = ctx.var("b");
+        let v_c = ctx.var("c");
+
+        let build_table = || {
+            let mut t = Table::new(vec![v_a, v_b]);
+            for _ in 0..256 {
+                t.push_row(&[Id::UNDEF, Id::UNDEF]);
+            }
+            t.sorted = vec![v_a];
+            t
+        };
+
+        let sample = build_table();
+        let live = super::super::algosvc::table_capacity(&sample).unwrap();
+        let new_col = 256u64 * size_of::<Id>() as u64;
+        let out_meta = 3u64 * (size_of::<Vec<Id>>() + size_of::<VarId>()) as u64;
+        let sorted = size_of::<VarId>() as u64;
+        let peak = live + new_col + out_meta + sorted;
+        assert!(live > new_col + out_meta);
+
+        // Budget larger than the incremental delta alone, but below the full coexisting peak.
+        let tight_pool = super::super::pool::QueryPool::new(peak - 1);
+        ctx.set_grant(Some(Arc::new(tight_pool.empty_grant())));
+        let err = project_admitted(&ctx, build_table(), &[v_a, v_b, v_c]).unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "expected BudgetExceeded below full coexisting peak, got {err:?}"
+        );
+
+        // Budget covering the full coexisting peak succeeds.
+        let ok_pool = super::super::pool::QueryPool::new(peak);
+        ctx.set_grant(Some(Arc::new(ok_pool.empty_grant())));
+        let projected = project_admitted(&ctx, build_table(), &[v_a, v_b, v_c]).unwrap();
+        assert_eq!(projected.len(), 256);
+        assert_eq!(projected.vars, vec![v_a, v_b, v_c]);
+    }
+
+    #[test]
+    fn chunk_byte_cap_covers_values_header_and_wrapper() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let v_k = ctx.var("join_key_var");
+        let inner = parse_service_inner("?join_key_var <urn:p> ?o");
+        let fallback_query = format!("SELECT * WHERE {{ {inner} }}");
+        let spec = BoundServiceSpec {
+            endpoint: NamedNode::new("http://example.org/sparql").unwrap(),
+            silent: false,
+            inner,
+            fallback_query,
+            service_vars: vec![v_k],
+            join_keys: vec![v_k],
+            optional: false,
+            optional_expr: None,
+        };
+
+        let wrapper_bytes = exact_values_wrapper_bytes(["join_key_var"]);
+        // One tuple `" ( \"" + payload + "\" )"` has 7 framing bytes around the plain literal.
+        let exact_payload_len = MAX_CHUNK_BYTES - wrapper_bytes - 7;
+
+        let make_left = |payload_len: usize| {
+            let lit = Term::Literal(Literal::new_simple_literal("a".repeat(payload_len)));
+            let id = ctx.intern_term(&lit);
+            let mut left = Table::new(vec![v_k]);
+            left.push_row(&[id]);
+            left
+        };
+
+        // Exactly at `MAX_CHUNK_BYTES` (header + wrapper + tuple) is admitted.
+        let left_fit = make_left(exact_payload_len);
+        match prepare_request(&ctx, &spec, &left_fit).unwrap() {
+            PreparedRequest::Bound {
+                query,
+                distinct_keys,
+                ..
+            } => {
+                assert_eq!(distinct_keys, 1);
+                let values_start = query.find("VALUES (").unwrap();
+                let values_end = query.find(" } { ").unwrap() + " }".len();
+                assert_eq!(values_end - values_start, MAX_CHUNK_BYTES);
+            }
+            PreparedRequest::Fallback { reason } => {
+                panic!("expected Bound at exact MAX_CHUNK_BYTES, got {reason:?}");
+            }
+        }
+
+        // One byte past `MAX_CHUNK_BYTES` (even though tuple_bytes alone < MAX_CHUNK_BYTES)
+        // must fall back.
+        let left_over = make_left(exact_payload_len + 1);
+        match prepare_request(&ctx, &spec, &left_over).unwrap() {
+            PreparedRequest::Fallback {
+                reason: FallbackReason::ExceedsSingleChunk,
+            } => {}
+            PreparedRequest::Fallback { reason } => {
+                panic!("expected ExceedsSingleChunk, got {reason:?}");
+            }
+            PreparedRequest::Bound { .. } => {
+                panic!("expected Fallback when VALUES header + tuple exceeds MAX_CHUNK_BYTES");
+            }
+        }
     }
 }
