@@ -102,3 +102,6 @@ zstd = ["dep:zstd", "sparkles-io/zstd", "tantivy?/zstd-compression"]
 brotli = ["sparkles-io/brotli"]
 # test hooks at named points of the store (`Store::set_failpoint`), for other crates' tests
 failpoints = ["sparkles-graph/failpoints", "sparkles-io/failpoints"]
+
+[lints]
+workspace = true

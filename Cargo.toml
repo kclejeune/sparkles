@@ -10,6 +10,16 @@ edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/kclejeune/sparkles"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "warn"
+large_futures = "warn"
+
 [workspace.dependencies]
 sparkles = { path = "crates/sparkles" }
 sparkles-core = { path = "crates/sparkles-core" }

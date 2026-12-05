@@ -432,6 +432,7 @@ async fn provider_cancellation_and_forbidden_server_key_locations_do_not_open_re
     assert!(pending.await.unwrap_err().is_cancelled());
     tokio::time::timeout(Duration::from_secs(5), async {
         // Inspect only the child PID this fixture owns; cancellation must reap it.
+        // SAFETY: signal 0 probes whether `pid` exists without delivering a signal.
         while unsafe { libc::kill(pid, 0) } == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

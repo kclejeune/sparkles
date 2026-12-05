@@ -22,3 +22,6 @@ fixtures = []
 name = "seed"
 path = "examples/seed.rs"
 required-features = ["fixtures"]
+
+[lints]
+workspace = true

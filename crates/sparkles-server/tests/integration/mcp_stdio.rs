@@ -489,6 +489,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
                 revents: 0,
             };
             let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+            // SAFETY: `pfd` is a valid initialized `pollfd` array of length 1.
             let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
@@ -499,6 +500,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
             }
             assert!(rc > 0, "timed out waiting for {label} from sparkles mcp");
             let mut byte = 0u8;
+            // SAFETY: `&mut byte` provides 1 writable byte for `read(2)` on live fd `fd`.
             let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
@@ -528,6 +530,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
                 revents: 0,
             };
             let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+            // SAFETY: `pfd` is a valid initialized `pollfd` array of length 1.
             let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
@@ -537,6 +540,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
                 panic!("poll(POLLOUT) failed writing {label}: {err}");
             }
             assert!(rc > 0, "timed out waiting to write {label} to sparkles mcp");
+            // SAFETY: `data` points to `data.len()` readable bytes for `write(2)` on live fd `fd`.
             let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
@@ -559,6 +563,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
             revents: 0,
         };
         loop {
+            // SAFETY: `pfd` is a valid initialized `pollfd` array of length 1.
             let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
             if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -575,15 +580,22 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
     // Create the stdout pipe directly so we retain a `FD_CLOEXEC` write-end probe (`probe_w`)
     // to observe kernel `!POLLOUT` backpressure directly instead of guessing from a pause.
     let mut fds = [0; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let stdout_pipe = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let child_stdout_w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    assert!(unsafe { libc::fcntl(stdout_pipe.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } >= 0);
-    assert!(
-        unsafe { libc::fcntl(child_stdout_w.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } >= 0
-    );
+    // SAFETY: `fds` provides two writable `c_int` slots for `pipe(2)`.
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    assert_eq!(rc, 0);
+    // SAFETY: `pipe(2)` succeeded and returned two newly opened owned descriptors.
+    let (stdout_pipe, child_stdout_w) =
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // SAFETY: `stdout_pipe` is an open owned descriptor and `F_SETFD` takes a `c_int` flag mask.
+    let rc = unsafe { libc::fcntl(stdout_pipe.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    assert!(rc >= 0);
+    // SAFETY: `child_stdout_w` is an open owned descriptor and `F_SETFD` takes a `c_int` flag mask.
+    let rc = unsafe { libc::fcntl(child_stdout_w.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    assert!(rc >= 0);
+    // SAFETY: `child_stdout_w` is an open owned descriptor and `F_DUPFD_CLOEXEC` takes a minimum fd `c_int`.
     let probe_fd = unsafe { libc::fcntl(child_stdout_w.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     assert!(probe_fd >= 0);
+    // SAFETY: `F_DUPFD_CLOEXEC` succeeded and returned a newly opened owned descriptor.
     let probe_w = unsafe { OwnedFd::from_raw_fd(probe_fd) };
 
     let dir = tempfile::tempdir().unwrap();
@@ -603,17 +615,18 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
     let stdin = child.0.as_mut().unwrap().stdin.take().unwrap();
     // Set `O_NONBLOCK` on our write end of the stdin pipe so every send is bounded by the
     // single outer `test_deadline` via `poll(POLLOUT)`.
+    // SAFETY: `stdin` is an open owned descriptor for `fcntl(2)`.
     let stdin_fl = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_GETFL) };
     assert!(stdin_fl >= 0);
-    assert!(
-        unsafe {
-            libc::fcntl(
-                stdin.as_raw_fd(),
-                libc::F_SETFL,
-                stdin_fl | libc::O_NONBLOCK,
-            )
-        } >= 0
-    );
+    // SAFETY: `stdin` is an open owned descriptor and `F_SETFL` takes a status flag mask.
+    let rc = unsafe {
+        libc::fcntl(
+            stdin.as_raw_fd(),
+            libc::F_SETFL,
+            stdin_fl | libc::O_NONBLOCK,
+        )
+    };
+    assert!(rc >= 0);
 
     // One outer deadline bounds the entire subprocess interaction (setup, paced fill, and exit).
     let test_deadline = Instant::now() + Duration::from_secs(20);
@@ -684,6 +697,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
     {
         // Use 8 KiB (2 pages) so multiple frames fill > 4 KiB before Linux's `PIPE_BUF`
         // (4096 B) writability threshold transitions the pipe to `!POLLOUT`.
+        // SAFETY: `stdout_pipe` is an open pipe fd and `F_SETPIPE_SZ` takes a `c_int` byte size.
         let _ = unsafe { libc::fcntl(stdout_pipe.as_raw_fd(), libc::F_SETPIPE_SZ, 8192) };
     }
 
@@ -695,6 +709,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
     let mut sent_frames = 0usize;
     loop {
         let mut readable: libc::c_int = 0;
+        // SAFETY: `stdout_pipe` is an open pipe fd and `&mut readable` is writable `c_int` storage for `FIONREAD`.
         let rc = unsafe { libc::ioctl(stdout_pipe.as_raw_fd(), libc::FIONREAD, &mut readable) };
         assert_eq!(rc, 0, "FIONREAD failed during fill");
         let readable_usize = readable.max(0) as usize;
@@ -750,10 +765,9 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
         "sparkles mcp exited in {eof_elapsed:?} after EOF instead of exercising Sparkles' 5 s bounded writer drain under stdout backpressure"
     );
     let mut final_readable: libc::c_int = 0;
-    assert_eq!(
-        unsafe { libc::ioctl(stdout_pipe.as_raw_fd(), libc::FIONREAD, &mut final_readable) },
-        0
-    );
+    // SAFETY: `stdout_pipe` is an open pipe fd and `&mut final_readable` is writable `c_int` storage for `FIONREAD`.
+    let rc = unsafe { libc::ioctl(stdout_pipe.as_raw_fd(), libc::FIONREAD, &mut final_readable) };
+    assert_eq!(rc, 0);
     assert!(
         (final_readable as usize) < total_expected_bytes && !pipe_is_writable(probe_w.as_raw_fd()),
         "stdout pipe was not still stalled at process exit (readable={final_readable}, expected={total_expected_bytes})"

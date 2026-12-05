@@ -79,10 +79,9 @@ impl Server {
     }
 
     fn hup(&self) {
-        assert_eq!(
-            unsafe { libc::kill(self.child.id() as i32, libc::SIGHUP) },
-            0
-        );
+        // SAFETY: `self.child.id()` is the PID of this test's spawned server child; SIGHUP triggers reload.
+        let rc = unsafe { libc::kill(self.child.id() as i32, libc::SIGHUP) };
+        assert_eq!(rc, 0);
     }
 }
 

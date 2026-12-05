@@ -60,6 +60,7 @@ impl VerifiedDir {
     }
 
     pub(super) fn dev_ino(&self) -> GitResult<(u64, u64)> {
+        // SAFETY: `libc::stat` is a plain C struct for which all-zero bytes are valid.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `self.fd` is a valid open directory fd and `st` is valid writable memory.
         let rc = unsafe { libc::fstat(self.fd.as_raw_fd(), &mut st) };
@@ -352,6 +353,7 @@ impl VerifiedDir {
     }
 
     pub(super) fn lstat_at(&self, name: &CStr) -> io::Result<libc::stat> {
+        // SAFETY: `libc::stat` is a plain C struct for which all-zero bytes are valid.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `self.fd` is a valid directory fd, `name` is NUL-terminated, `st` is writable.
         let rc = unsafe {

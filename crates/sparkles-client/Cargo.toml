@@ -37,3 +37,6 @@ blocking = ["tokio/rt-multi-thread"]
 gzip = ["reqwest/gzip"]
 zstd = ["reqwest/zstd"]
 brotli = ["reqwest/brotli"]
+
+[lints]
+workspace = true

@@ -23,3 +23,6 @@ serde_json_bytes = "0.2"
 tempfile.workspace = true
 oxrdfio.workspace = true
 oxttl.workspace = true
+
+[lints]
+workspace = true

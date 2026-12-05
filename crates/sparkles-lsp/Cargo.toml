@@ -26,3 +26,6 @@ toml.workspace = true
 [features]
 default = ["auth"]
 auth = ["dep:sparkles-client", "dep:reqwest"]
+
+[lints]
+workspace = true

@@ -35,3 +35,6 @@ geo = [
 ]
 proj4 = ["geo", "dep:proj4rs"]
 epsg = ["proj4", "dep:crs-definitions"]
+
+[lints]
+workspace = true

@@ -132,3 +132,6 @@ full = [
     "mapping-sqlite",
     "mapping-parquet",
 ]
+
+[lints]
+workspace = true

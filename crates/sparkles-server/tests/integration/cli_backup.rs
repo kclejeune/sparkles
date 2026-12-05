@@ -2266,7 +2266,9 @@ fn encrypted_offline_zero_dataset_policy_provider_cancellation_is_reaped_and_red
         .trim()
         .parse()
         .unwrap();
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    // SAFETY: `child.id()` is the PID of this test's live child process; SIGINT cancels it.
+    let rc = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert_eq!(rc, 0);
     let output = finish_policy_child(child);
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("cancelled"), "{}", stderr(&output));

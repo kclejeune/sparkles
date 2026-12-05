@@ -102,3 +102,6 @@ fmt = ["sparkles/fmt", "dep:sparkles-fmt", "sparkles-runtime/fmt"]
 graphql = ["dep:sparkles-graphql", "sparkles/graphql", "sparkles-runtime/graphql"]
 mimalloc = ["sparkles-runtime/mimalloc"]
 otel = ["sparkles-runtime/otel"]
+
+[lints]
+workspace = true

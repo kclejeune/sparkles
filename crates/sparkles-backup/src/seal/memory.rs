@@ -101,9 +101,9 @@ impl LockedKey {
 impl AsRef<[u8]> for LockedKey {
     fn as_ref(&self) -> &[u8] {
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        // SAFETY: construction allocated used initialized bytes; the mapping
-        // lives for self and cannot be mutated through shared references.
         {
+            // SAFETY: construction allocated used initialized bytes; the mapping
+            // lives for self and cannot be mutated through shared references.
             unsafe { std::slice::from_raw_parts(self.page.as_ptr(), self.used) }
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
@@ -151,10 +151,8 @@ mod macos_tests {
     fn limits() -> libc::rlimit {
         let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
         // SAFETY: a successful getrlimit initializes the structure.
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) },
-            0
-        );
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) };
+        assert_eq!(rc, 0);
         // SAFETY: `getrlimit` returned 0 above, initializing `limits`.
         unsafe { limits.assume_init() }
     }
@@ -170,7 +168,8 @@ mod macos_tests {
                 before.rlim_cur = 0;
                 assert_ne!(before.rlim_max, 0);
                 // SAFETY: only this child changes its own soft limit.
-                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &before) }, 0);
+                let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &before) };
+                assert_eq!(rc, 0);
                 assert!(!core_dumps_disabled());
                 assert!(LockedKey::new(Zeroizing::new([3; 32])).is_err());
                 assert_eq!(limits().rlim_max, before.rlim_max);
@@ -193,7 +192,8 @@ mod macos_tests {
                 rlim_max: 0,
             };
             // SAFETY: this invalid request must fail; it cannot raise the hard ceiling.
-            assert_ne!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) }, 0);
+            let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) };
+            assert_ne!(rc, 0);
             assert!(core_dumps_disabled());
             return;
         }

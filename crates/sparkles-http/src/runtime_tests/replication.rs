@@ -3383,6 +3383,29 @@ async fn p1_4_validator_preflight_rejects_malformed_shacl_and_shex_preserving_li
 async fn p1_6_outbound_policy_client_disables_env_proxy_discovery() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    const CHILD_ENV: &str = "SPARKLES_P1_6_ENV_PROXY_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        assert!(
+            std::env::var_os("HTTP_PROXY").is_some() && std::env::var_os("http_proxy").is_some(),
+            "child test process must inherit HTTP_PROXY and http_proxy"
+        );
+        let mut spec = ReplicaSpec::from_primary_url("ds".into(), "http://localhost:9".into());
+        spec.allow_http = true;
+        spec.enforce_outbound = true;
+        let policy = sparkles::outbound::OutboundPolicy::default();
+        let client =
+            sparkles_runtime::replication::follower::build_client(&spec, Some(&policy)).unwrap();
+        let res = client
+            .get("http://localhost:9/$/replication/ds")
+            .send()
+            .await;
+        assert!(
+            res.is_err(),
+            "localhost must be rejected by OutboundPolicy DNS resolver even with HTTP_PROXY set"
+        );
+        return;
+    }
+
     // Start a local listener pretending to be an HTTP proxy and count any connections.
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();
@@ -3394,42 +3417,32 @@ async fn p1_6_outbound_policy_client_disables_env_proxy_discovery() {
         }
     });
 
-    // Save/restore env vars around this check.
-    let prev_upper = std::env::var_os("HTTP_PROXY");
-    let prev_lower = std::env::var_os("http_proxy");
+    // Run the client check in a dedicated child process with `HTTP_PROXY`/`http_proxy`
+    // set via `Command::env`, avoiding unsafe process-wide `set_var` mutation under `cargo test`.
     let proxy_url = format!("http://{proxy_addr}");
-    // SAFETY: test runs in its own nextest process and restores env vars before exit.
-    unsafe {
-        std::env::set_var("HTTP_PROXY", &proxy_url);
-        std::env::set_var("http_proxy", &proxy_url);
-    }
+    let exe = std::env::current_exe().expect("current test executable path");
+    let output = tokio::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "runtime_tests::replication::p1_6_outbound_policy_client_disables_env_proxy_discovery",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .env("HTTP_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .await
+        .expect("spawn child test process");
 
-    let mut spec = ReplicaSpec::from_primary_url("ds".into(), "http://localhost:9".into());
-    spec.allow_http = true;
-    spec.enforce_outbound = true;
-    let policy = sparkles::outbound::OutboundPolicy::default();
-    let client =
-        sparkles_runtime::replication::follower::build_client(&spec, Some(&policy)).unwrap();
-    let res = client
-        .get("http://localhost:9/$/replication/ds")
-        .send()
-        .await;
-
-    unsafe {
-        match prev_upper {
-            Some(v) => std::env::set_var("HTTP_PROXY", v),
-            None => std::env::remove_var("HTTP_PROXY"),
-        }
-        match prev_lower {
-            Some(v) => std::env::set_var("http_proxy", v),
-            None => std::env::remove_var("http_proxy"),
-        }
-    }
     proxy_task.abort();
 
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        res.is_err(),
-        "localhost must be rejected by OutboundPolicy DNS resolver even with HTTP_PROXY set"
+        output.status.success() && stdout.contains("running 1 test"),
+        "child proxy-bypass test failed: stdout={stdout}\nstderr={stderr}"
     );
     assert_eq!(
         proxy_hits.load(Ordering::SeqCst),

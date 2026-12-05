@@ -15,3 +15,6 @@ libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 # the linker does not set `DF_STATIC_TLS` and force the library's entire `PT_TLS` segment
 # into glibc's bounded static TLS surplus.
 local-dynamic-tls = ["libmimalloc-sys/local_dynamic_tls"]
+
+[lints]
+workspace = true

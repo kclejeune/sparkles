@@ -3860,12 +3860,10 @@ mod tests {
             let mut state = 0u8;
             // SAFETY: at is a page-aligned offset inside the live mapping and state
             // has the one output byte required for this one-page query.
-            assert_eq!(
-                unsafe {
-                    libc::mincore(offsets.as_ptr().add(at).cast_mut().cast(), page, &mut state)
-                },
-                0
-            );
+            let rc = unsafe {
+                libc::mincore(offsets.as_ptr().add(at).cast_mut().cast(), page, &mut state)
+            };
+            assert_eq!(rc, 0);
             state & 1
         };
         let before = resident();

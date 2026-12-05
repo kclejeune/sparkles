@@ -32,3 +32,6 @@ tempfile.workspace = true
 tempfile.workspace = true
 # the hooks that pause a group commit's fence
 sparkles-core = { workspace = true, features = ["failpoints"] }
+
+[lints]
+workspace = true

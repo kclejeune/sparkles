@@ -40,3 +40,6 @@ zstd = ["dep:zstd"]
 brotli = ["dep:brotli"]
 # test hooks (`parse_lines_in_blocks`) for downstream tests
 failpoints = []
+
+[lints]
+workspace = true

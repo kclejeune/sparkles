@@ -40,3 +40,6 @@ parquet = { version = "60.2", default-features = false, features = ["snap", "fla
 mapping-sqlite = ["dep:rusqlite"]
 # Parquet files as sources of RML mappings (spec F19 §4.3)
 mapping-parquet = ["dep:parquet"]
+
+[lints]
+workspace = true

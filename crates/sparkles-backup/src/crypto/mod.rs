@@ -87,10 +87,8 @@ mod worker_tests {
         fn limits() -> libc::rlimit {
             let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
             // SAFETY: getrlimit initializes the structure on success.
-            assert_eq!(
-                unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) },
-                0
-            );
+            let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) };
+            assert_eq!(rc, 0);
             // SAFETY: `getrlimit` returned 0 above, initializing `limits`.
             unsafe { limits.assume_init() }
         }

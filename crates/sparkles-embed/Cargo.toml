@@ -41,3 +41,6 @@ path = "examples/embed_bench.rs"
 name = "candle_threads"
 path = "tests/candle_threads.rs"
 harness = false
+
+[lints]
+workspace = true

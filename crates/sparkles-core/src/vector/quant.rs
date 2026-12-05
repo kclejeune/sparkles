@@ -520,8 +520,9 @@ mod x86 {
         while i + 64 <= n {
             for (k, c) in acc.iter_mut().enumerate() {
                 let o = i + 16 * k;
-                // SAFETY: `o + 16 <= n`, inside both slices.
+                // SAFETY: `o + 16 <= n`, inside `codes`.
                 let vc = _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(pc.add(o).cast()) });
+                // SAFETY: `o + 16 <= n`, inside `q`.
                 let vq = unsafe { _mm256_loadu_si256(pq.add(o).cast()) };
                 let prod = _mm256_madd_epi16(vc, vq);
                 *c = _mm256_add_epi32(*c, prod);
@@ -529,8 +530,9 @@ mod x86 {
             i += 64;
         }
         while i + 16 <= n {
-            // SAFETY: `i + 16 <= n`, inside both slices.
+            // SAFETY: `i + 16 <= n`, inside `codes`.
             let vc = _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(pc.add(i).cast()) });
+            // SAFETY: `i + 16 <= n`, inside `q`.
             let vq = unsafe { _mm256_loadu_si256(pq.add(i).cast()) };
             acc[0] = _mm256_add_epi32(acc[0], _mm256_madd_epi16(vc, vq));
             i += 16;
@@ -560,10 +562,11 @@ mod x86 {
         while i + 32 <= n {
             for (k, c) in acc.iter_mut().enumerate() {
                 let o = i + 8 * k;
-                // SAFETY: `o + 8 <= n`, inside both slices.
+                // SAFETY: `o + 8 <= n`, inside `codes`.
                 let raw8 = unsafe { _mm_loadl_epi64(pc.add(o).cast()) };
                 let vf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw8));
                 let vx = _mm256_fmadd_ps(vf, vscale, vmin);
+                // SAFETY: `o + 8 <= n`, inside `q`.
                 let vq = unsafe { _mm256_loadu_ps(pq.add(o)) };
                 let diff = _mm256_sub_ps(vx, vq);
                 *c = _mm256_fmadd_ps(diff, diff, *c);
@@ -571,10 +574,11 @@ mod x86 {
             i += 32;
         }
         while i + 8 <= n {
-            // SAFETY: `i + 8 <= n`, inside both slices.
+            // SAFETY: `i + 8 <= n`, inside `codes`.
             let raw8 = unsafe { _mm_loadl_epi64(pc.add(i).cast()) };
             let vf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw8));
             let vx = _mm256_fmadd_ps(vf, vscale, vmin);
+            // SAFETY: `i + 8 <= n`, inside `q`.
             let vq = unsafe { _mm256_loadu_ps(pq.add(i)) };
             let diff = _mm256_sub_ps(vx, vq);
             acc[0] = _mm256_fmadd_ps(diff, diff, acc[0]);
