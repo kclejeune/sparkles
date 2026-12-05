@@ -18,7 +18,7 @@ use crate::id::{Id, Tag};
 use crate::incr::persist::{Reader, Writer};
 use crate::sparql::bignum::{AGG_SUM_SCRATCH_BYTES, BigDec, BigInt, FIXED_AVG_SCRATCH_BYTES};
 use crate::sparql::ctx::{Charge, Ctx};
-use crate::sparql::exec::{AggState, ScratchAdmit, SumAdmit};
+use crate::sparql::exec::{AggState, ScratchAdmit, SumAcc, SumAdmit};
 use crate::sparql::expr::Expr;
 use crate::sparql::plan::Agg;
 use crate::sparql::table::Table;
@@ -233,6 +233,76 @@ pub fn hbmap_insert_growth<K: Eq + std::hash::Hash, V>(map: &HbMap<K, V>, key_ex
         key_extra,
         sparkles_budget::sizes::table_control_group_width(),
     )
+}
+
+/// Target capacity and full byte size for the replacement [`hashbrown::HashTable`]
+/// backing when inserting into a full table (`len >= capacity`), or `None` when the
+/// table still has spare capacity. Callers pre-admit the full replacement backing while
+/// the old backing remains live, migrate entries, drop the old backing, and then release
+/// the old backing's credit.
+#[inline]
+pub(super) fn hbtable_next_backing<T>(
+    ctx: &Ctx,
+    table: &hashbrown::HashTable<T>,
+) -> Result<Option<(usize, u64)>> {
+    if table.len() < table.capacity() {
+        return Ok(None);
+    }
+    let elem = size_of::<T>();
+    let align = align_of::<T>();
+    let group_width = sparkles_budget::sizes::table_control_group_width();
+    let alloc = table.allocation_size();
+    let next_buckets = if alloc == 0 {
+        sparkles_budget::sizes::buckets(sparkles_budget::sizes::table_grown(0, 0, 1))
+    } else {
+        let mut buckets = sparkles_budget::sizes::buckets(table.capacity()).max(4);
+        while sparkles_budget::sizes::table_bytes_for_buckets_with_group(
+            buckets,
+            elem,
+            align,
+            group_width,
+        ) < alloc
+        {
+            let Some(doubled) = buckets.checked_mul(2) else {
+                return Err(Error::BudgetExceeded(crate::error::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: ctx.mem_limit,
+                    requested: u64::MAX,
+                }));
+            };
+            buckets = doubled;
+        }
+        buckets.checked_mul(2).ok_or_else(|| {
+            Error::BudgetExceeded(crate::error::Budget {
+                kind: crate::BudgetKind::Memory,
+                limit: ctx.mem_limit,
+                requested: u64::MAX,
+            })
+        })?
+    };
+    let next_cap = bucket_capacity(next_buckets);
+    let next_bytes = sparkles_budget::sizes::table_bytes_for_buckets_with_group(
+        next_buckets,
+        elem,
+        align,
+        group_width,
+    ) as u64;
+    Ok(Some((next_cap, next_bytes)))
+}
+
+/// Exact capacity and backing allocation size for a [`hashbrown::HashTable`] sized to a
+/// power-of-two `buckets` count (`>= 4`).
+#[inline]
+pub(super) fn hbtable_backing_for_buckets<T>(buckets: usize) -> (usize, u64) {
+    debug_assert!(buckets.is_power_of_two() && buckets >= 4);
+    let cap = bucket_capacity(buckets);
+    let bytes = sparkles_budget::sizes::table_bytes_for_buckets_with_group(
+        buckets,
+        size_of::<T>(),
+        align_of::<T>(),
+        sparkles_budget::sizes::table_control_group_width(),
+    ) as u64;
+    (cap, bytes)
 }
 
 #[inline]
@@ -682,6 +752,120 @@ impl Running {
         }
     }
 
+    /// Set per-group `COUNT` totals directly (used by parallel hash-partitioned DISTINCT).
+    pub(super) fn set_counts(&mut self, counts: &[u64]) {
+        debug_assert_eq!(self.states.len(), counts.len());
+        for (state, &count) in self.states.iter_mut().zip(counts) {
+            if let AggState::Count(n) = state {
+                *n = count;
+            }
+        }
+    }
+
+    /// Whether any `MIN`/`MAX` group observed a non-transitive ordering hazard
+    /// (incomparable values or mixed exact + floating-point numerics).
+    pub(super) fn has_best_hazard(&self) -> bool {
+        self.is_best() && self.states.iter().any(|state| !state.can_merge(state))
+    }
+
+    /// Fold `undef_counts[g]` `Id::UNDEF` arguments into each `SUM`/`AVG` group `g` in O(1).
+    /// Errors are never deduplicated by `DISTINCT`, and an `Id::UNDEF` argument always
+    /// transitions `SUM`/`AVG` to `HardError` while adding to both `rows` and `errs`.
+    pub(super) fn add_undef_counts(&mut self, undef_counts: &[u64]) {
+        debug_assert_eq!(self.states.len(), undef_counts.len());
+        for (state, &count) in self.states.iter_mut().zip(undef_counts) {
+            if count == 0 {
+                continue;
+            }
+            if let AggState::Sum {
+                acc, rows, errs, ..
+            } = state
+            {
+                *rows += count;
+                *errs += count;
+                *acc = SumAcc::HardError;
+            }
+        }
+    }
+
+    /// Owned heap bytes currently held across all `SUM`/`AVG` group states.
+    pub(super) fn sum_payload_bytes(&self) -> u64 {
+        self.states
+            .iter()
+            .map(AggState::sum_heap_bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Merge a disjoint value-hash partition `other` of the same `SUM`/`AVG` aggregate
+    /// into `self` with identity group mapping `into = 0..G`. Unlike [`Running::merge`],
+    /// `other`'s distinct values are interleaved with `self`'s rather than strictly after
+    /// them in row order, so non-empty merges involving floating-point or overflow states
+    /// are refused atomically while exact integer/decimal sums and hard errors merge.
+    pub(super) fn merge_unordered(
+        &mut self,
+        ctx: &Ctx,
+        other: &mut Running,
+        into: &[u32],
+        retain: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        if !self.is_sum()
+            || self.states.len() != other.states.len()
+            || into.len() != other.states.len()
+        {
+            return Err(Error::unsupported("this aggregate cannot be merged"));
+        }
+        for (l, r) in self.states.iter().zip(&other.states) {
+            let (
+                AggState::Sum {
+                    acc: la,
+                    rows: lr,
+                    deferred: ld,
+                    ..
+                },
+                AggState::Sum {
+                    acc: ra,
+                    rows: rr,
+                    deferred: rd,
+                    ..
+                },
+            ) = (l, r)
+            else {
+                return Err(Error::unsupported("this aggregate cannot be merged"));
+            };
+            if *ld || *rd {
+                return Err(Error::unsupported("this aggregate cannot be merged"));
+            }
+            if *lr == 0 || *rr == 0 {
+                continue;
+            }
+            if matches!(la, SumAcc::HardError) || matches!(ra, SumAcc::HardError) {
+                continue;
+            }
+            if matches!(la, SumAcc::Float(_) | SumAcc::Double(_) | SumAcc::Overflow)
+                || matches!(ra, SumAcc::Float(_) | SumAcc::Double(_) | SumAcc::Overflow)
+                || !l.can_merge(r)
+            {
+                return Err(Error::unsupported("this aggregate cannot be merged"));
+            }
+        }
+        self.merge(ctx, other, into, retain)
+    }
+
+    /// Initialize a fixed number of groups with exact `Vec::with_capacity(groups)`
+    /// allocation, avoiding `Vec::push`'s 4-element minimum growth when `groups < 4` so
+    /// pre-admitted `groups * group_bytes()` always covers the physical backing.
+    pub(super) fn init_exact(&mut self, groups: usize) {
+        debug_assert!(self.states.is_empty());
+        self.states = Vec::with_capacity(groups);
+        for _ in 0..groups {
+            self.states.push(AggState::new(&self.agg));
+        }
+        debug_assert_eq!(self.states.capacity(), groups);
+        if self.track && self.is_best() {
+            self.payload = vec![0; groups];
+        }
+    }
+
     fn is_best(&self) -> bool {
         matches!(
             self.agg.func,
@@ -694,6 +878,48 @@ impl Running {
             self.agg.func,
             AggregateFunction::Sum | AggregateFunction::Avg
         )
+    }
+}
+
+/// Whether an ordered merge of a nonempty left `SUM`/`AVG` state with a singleton right
+/// floating-point zero could lose `-0.0` sign semantics. A right worker starting from
+/// `SumAcc::Int { sum: 0 }` computes `0.0 + (-0.0) = +0.0`, losing whether the single
+/// operand was `+0.0` or `-0.0`. In IEEE 754 addition `a + (+0.0)` and `a + (-0.0)`
+/// differ if and only if `a` is negative zero (`-0.0`), so refuse whenever `left` holds
+/// `-0.0` and `right` is a singleton floating-point zero.
+fn is_ambiguous_singleton_float_zero(left: &AggState, right: &AggState) -> bool {
+    let (
+        AggState::Sum {
+            acc: la, rows: lr, ..
+        },
+        AggState::Sum {
+            acc: ra, rows: rr, ..
+        },
+    ) = (left, right)
+    else {
+        return false;
+    };
+    if *lr == 0 || *rr != 1 {
+        return false;
+    }
+    let left_neg_zero = match la {
+        SumAcc::Float(f) => {
+            let v = f32::from(*f);
+            v == 0.0 && v.is_sign_negative()
+        }
+        SumAcc::Double(d) => {
+            let v = f64::from(*d);
+            v == 0.0 && v.is_sign_negative()
+        }
+        _ => false,
+    };
+    if !left_neg_zero {
+        return false;
+    }
+    match ra {
+        SumAcc::Float(f) => f32::from(*f) == 0.0,
+        SumAcc::Double(d) => f64::from(*d) == 0.0,
+        _ => false,
     }
 }
 
@@ -888,11 +1114,10 @@ impl Accumulator for Running {
             .expect("an accumulator of the same kind");
         if other.states.len() != into.len()
             || has_invalid_or_duplicate_dest(into, self.states.len())
-            || other
-                .states
-                .iter()
-                .zip(into)
-                .any(|(state, &to)| !self.states[to as usize].can_merge(state))
+            || other.states.iter().zip(into).any(|(state, &to)| {
+                !self.states[to as usize].can_merge(state)
+                    || is_ambiguous_singleton_float_zero(&self.states[to as usize], state)
+            })
         {
             return Err(Error::unsupported("this aggregate cannot be merged"));
         }
@@ -4164,6 +4389,39 @@ mod tests {
             tight_budget.clear_state();
             drop(tight_budget);
             assert_eq!(tight_pool.granted(), 0);
+        }
+    }
+
+    #[test]
+    fn running_init_exact_allocates_exact_capacity_for_small_group_counts() {
+        for func in [
+            AggregateFunction::Sum,
+            AggregateFunction::Avg,
+            AggregateFunction::Count,
+        ] {
+            let agg = Agg {
+                func,
+                expr: Some(Expr::Var(0)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            };
+            for groups in [0usize, 1, 2, 3, 4, 8] {
+                let mut r = Running::new(&agg, true);
+                r.init_exact(groups);
+                assert_eq!(r.states.len(), groups);
+                assert_eq!(
+                    r.states.capacity(),
+                    groups,
+                    "init_exact({groups}) must not over-allocate RawVec min capacity"
+                );
+                let physical = (r.states.capacity() as u64) * (size_of::<AggState>() as u64);
+                let admitted = (groups as u64) * r.group_bytes();
+                assert!(
+                    physical <= admitted,
+                    "physical {physical} must not exceed admitted {admitted} for groups={groups}"
+                );
+            }
         }
     }
 }
