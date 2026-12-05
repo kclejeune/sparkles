@@ -1967,11 +1967,22 @@ fn run_node<'ctx>(
         }
         Kind::Lateral(spec) => {
             let l = child(0, infos)?;
-            let (t, groups, solutions) = super::lateral::run(ctx, spec, &l, &n.vars)?;
-            note = Some(format!("[{groups} groups evaluated]"));
+            let (t, st) = super::lateral::run(ctx, spec, &l, &n.vars)?;
+            note = Some(if st.batched {
+                format!(
+                    "[{} groups evaluated, batched in {} plan{}]",
+                    st.groups,
+                    st.plans,
+                    if st.plans == 1 { "" } else { "s" }
+                )
+            } else {
+                format!("[{} groups evaluated]", st.groups)
+            });
             let mut c = Counters::new();
-            c.insert("lateralGroups".into(), groups.into());
-            c.insert("lateralSolutions".into(), solutions.into());
+            c.insert("lateralGroups".into(), st.groups.into());
+            c.insert("lateralSolutions".into(), st.solutions.into());
+            c.insert("lateralPlans".into(), st.plans.into());
+            c.insert("lateralBatched".into(), usize::from(st.batched).into());
             counters = Some(c);
             t
         }
@@ -7010,6 +7021,8 @@ pub(super) fn apply_filter(ctx: &Ctx, t: &mut Table, exprs: &[Expr]) -> Result<E
     let mut report = ExprReport::default();
     let rest = super::exists::apply(ctx, t, exprs)?;
     let exprs = rest.as_deref().unwrap_or(exprs);
+    let batch_rest = super::lateral_batch::apply_exists(ctx, t, exprs)?;
+    let exprs = batch_rest.as_deref().unwrap_or(exprs);
     if exprs.is_empty() {
         return Ok(report);
     }
@@ -7048,6 +7061,11 @@ pub(super) fn filter_mask(ctx: &Ctx, t: &Table, exprs: &[Expr]) -> Result<Vec<bo
     {
         return Ok(mask);
     }
+    if let [e] = exprs
+        && let Some(mask) = super::lateral_batch::exists_mask(ctx, t, e)?
+    {
+        return Ok(mask);
+    }
     if let [Expr::Cmp(a, b, op)] = exprs
         && let (Expr::Var(x), Expr::Var(y)) = (&**a, &**b)
         && let Some(keep) = string_order_mask(ctx, t, (*x, *y), *op, &exprs[0])?
@@ -7068,6 +7086,9 @@ pub(super) fn filter_mask(ctx: &Ctx, t: &Table, exprs: &[Expr]) -> Result<Vec<bo
 /// its run. A condition `EXISTS { P }` is answered from the key set of P.
 pub(super) fn condition_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Vec<bool>> {
     if let Some(mask) = super::exists::mask(ctx, t, e)? {
+        return Ok(mask);
+    }
+    if let Some(mask) = super::lateral_batch::exists_mask(ctx, t, e)? {
         return Ok(mask);
     }
     evaluate_mask(ctx, t, std::slice::from_ref(e), None)
@@ -7973,6 +7994,9 @@ pub(super) fn compute_column(
     if let Some(col) = super::exists::column(ctx, t, e)? {
         return Ok(col);
     }
+    if let Some(col) = super::lateral_batch::exists_column(ctx, t, e)? {
+        return Ok(col);
+    }
     match super::exprcache::column(ctx, t, e, report, |v| column_rows(ctx, v, e))? {
         Some(ids) => Ok(ids),
         None => column_rows(ctx, t, e),
@@ -7996,6 +8020,9 @@ pub(super) fn compute_column_controlled(
         return Ok((compute_column(ctx, t, e, report)?, ColumnEval::default()));
     }
     if let Some(col) = super::exists::column(ctx, t, e)? {
+        return Ok((col, ColumnEval::default()));
+    }
+    if let Some(col) = super::lateral_batch::exists_column(ctx, t, e)? {
         return Ok((col, ColumnEval::default()));
     }
     let mut obs = ColumnEval::default();

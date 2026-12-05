@@ -70,6 +70,7 @@ mod inequality_join;
 mod jena_load;
 mod keyed_join;
 mod keyed_optional;
+mod lateral_batch;
 mod log_targets;
 mod memory_admission;
 mod merge_pair_extensions;

@@ -1,0 +1,1022 @@
+//! Differential equivalence, plan-count, and memory-budget tests for batched `LATERAL`
+//! and correlated `EXISTS` execution.
+
+use super::*;
+use crate::io::{RdfFormat, Source};
+use crate::sparql::extensions::{ExtensionRegistry, ScalarContext, ScalarDescriptor};
+use crate::sparql::pool::QueryPool;
+use crate::sparql::{Optimizations, PlanInfo, QueryOptions, QueryResult, query};
+use crate::store::{Store, StoreOptions};
+use oxrdf::Term;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const PREFIXES: &str =
+    "PREFIX ex: <http://ex.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+
+fn store_ttl(ttl: &str) -> Store {
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        ttl.as_bytes().to_vec(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    s
+}
+
+fn store_trig(trig: &str) -> Store {
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        trig.as_bytes().to_vec(),
+        RdfFormat::TriG,
+        None,
+    )])
+    .unwrap();
+    s
+}
+
+fn opts_default() -> QueryOptions {
+    QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    }
+}
+
+fn format_rows(r: &QueryResult, ordered: bool) -> Vec<String> {
+    let mut rows: Vec<String> = r
+        .test_application_rows()
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|t| t.map_or("-".to_string(), |t| t.to_string()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    if !ordered {
+        rows.sort();
+    }
+    rows
+}
+
+fn reset_counters() {
+    LATERAL_PLANS.with(|n| n.set(0));
+    LATERAL_BATCH_RUNS.with(|n| n.set(0));
+    EXISTS_BATCH_RUNS.with(|n| n.set(0));
+    EXISTS_BATCH_PLANS.with(|n| n.set(0));
+}
+
+struct ResetForce(bool);
+impl Drop for ResetForce {
+    fn drop(&mut self) {
+        FORCE_PER_KEY.with(|f| f.set(self.0));
+    }
+}
+
+fn run_with_mode(
+    snap: Arc<crate::store::Snapshot>,
+    q: &str,
+    options: &QueryOptions,
+    per_key: bool,
+) -> (QueryResult, usize, usize, usize, usize) {
+    let full = format!("{PREFIXES}{q}");
+    let _guard = ResetForce(FORCE_PER_KEY.with(|f| f.replace(per_key)));
+    reset_counters();
+    let res = query(snap, &full, options).unwrap_or_else(|e| panic!("{q}: {e}"));
+    let lp = LATERAL_PLANS.with(|n| n.get());
+    let lb = LATERAL_BATCH_RUNS.with(|n| n.get());
+    let eb = EXISTS_BATCH_RUNS.with(|n| n.get());
+    let ep = EXISTS_BATCH_PLANS.with(|n| n.get());
+    (res, lp, lb, eb, ep)
+}
+
+fn assert_lateral_differential(
+    s: &Store,
+    q: &str,
+    ordered: bool,
+    expect_batched: bool,
+) -> (Vec<String>, usize, usize) {
+    let opts = opts_default();
+    let (batched, b_plans, b_runs, _, _) = run_with_mode(s.snapshot(), q, &opts, false);
+    let (per_key, p_plans, p_runs, _, _) = run_with_mode(s.snapshot(), q, &opts, true);
+    let br = format_rows(&batched, ordered);
+    let pr = format_rows(&per_key, ordered);
+    assert_eq!(br, pr, "batched vs per-key mismatch for:\n{q}");
+    assert_eq!(p_runs, 0, "per-key mode must not batch: {q}");
+    if expect_batched {
+        assert!(b_runs > 0, "expected batched execution for:\n{q}");
+    } else {
+        assert_eq!(b_runs, 0, "expected per-key fallback for:\n{q}");
+    }
+    (br, b_plans, p_plans)
+}
+
+fn find_counter(plan: &PlanInfo, key: &str) -> Option<u64> {
+    if let Some(v) = plan
+        .counters
+        .as_ref()
+        .and_then(|c| c.get(key))
+        .and_then(|v| v.as_u64())
+    {
+        return Some(v);
+    }
+    plan.children.iter().find_map(|c| find_counter(c, key))
+}
+
+#[test]
+fn lateral_topk_differential_core_shapes() {
+    let ttl = r#"
+@prefix ex: <http://ex.org/> .
+ex:a a ex:Grp ; ex:w 10 ; ex:p 1, 2, 3, 4, 5 .
+ex:b a ex:Grp ; ex:w 1 ; ex:p 10, 20 .
+ex:c a ex:Grp ; ex:w 5 ; ex:p 7 .
+ex:d a ex:Grp ; ex:w 2 .
+ex:e a ex:Grp ; ex:w 3 ; ex:p -5, 0, 5, 10 .
+"#;
+    let s = store_ttl(ttl);
+
+    let cases: &[(&str, bool)] = &[
+        // ASC + LIMIT
+        (
+            "SELECT ?g ?v { ?g a ex:Grp . LATERAL { SELECT ?g ?v { ?g ex:p ?v } ORDER BY ?v LIMIT 2 } }",
+            true,
+        ),
+        // DESC + LIMIT
+        (
+            "SELECT ?g ?v { ?g a ex:Grp . LATERAL { SELECT ?g ?v { ?g ex:p ?v } ORDER BY DESC(?v) LIMIT 2 } }",
+            true,
+        ),
+        // DESC + LIMIT + OFFSET
+        (
+            "SELECT ?g ?v { ?g a ex:Grp . LATERAL { SELECT ?g ?v { ?g ex:p ?v } ORDER BY DESC(?v) LIMIT 2 OFFSET 1 } }",
+            true,
+        ),
+        // OFFSET beyond all group sizes
+        (
+            "SELECT ?g ?v { ?g a ex:Grp . LATERAL { SELECT ?g ?v { ?g ex:p ?v } ORDER BY ?v LIMIT 3 OFFSET 10 } }",
+            true,
+        ),
+        // OFFSET without LIMIT
+        (
+            "SELECT ?g ?v { ?g a ex:Grp . LATERAL { SELECT ?g ?v { ?g ex:p ?v } ORDER BY ?v OFFSET 2 } }",
+            true,
+        ),
+        // LIMIT 0 (plain)
+        (
+            "SELECT ?g ?v { ?g a ex:Grp . LATERAL { SELECT ?g ?v { ?g ex:p ?v } ORDER BY ?v LIMIT 0 } }",
+            true,
+        ),
+        // LIMIT 0 inside OPTIONAL preserves every outer row with UNDEF
+        (
+            "SELECT ?g ?v { ?g a ex:Grp . LATERAL { OPTIONAL { SELECT ?g ?v { ?g ex:p ?v } ORDER BY ?v LIMIT 0 } } }",
+            true,
+        ),
+        // OPTIONAL with ORDER BY + LIMIT + OFFSET preserves empty group ex:d and short groups
+        (
+            "SELECT ?g ?v { ?g a ex:Grp . LATERAL { OPTIONAL { SELECT ?g ?v { ?g ex:p ?v } ORDER BY DESC(?v) LIMIT 2 OFFSET 1 } } }",
+            true,
+        ),
+        // ORDER BY expression referencing an outer variable (?w)
+        (
+            "SELECT ?g ?w ?v { ?g a ex:Grp ; ex:w ?w . LATERAL { SELECT ?g ?w ?v { ?g ex:p ?v } ORDER BY DESC(?v + ?w) ASC(?v) LIMIT 2 } }",
+            true,
+        ),
+        // BIND inside LATERAL body used in ORDER BY
+        (
+            "SELECT ?g ?v ?dbl { ?g a ex:Grp . LATERAL { SELECT ?g ?v ?dbl { ?g ex:p ?v . BIND(?v * 2 AS ?dbl) } ORDER BY DESC(?dbl) LIMIT 2 } }",
+            true,
+        ),
+        // Non-sliced correlated FILTER over outer variable (?w)
+        (
+            "SELECT ?g ?w ?v { ?g a ex:Grp ; ex:w ?w . LATERAL { ?g ex:p ?v . FILTER(?v > ?w) } }",
+            true,
+        ),
+        // Non-deterministic ORDER BY RAND() must fall back to per-key
+        (
+            "SELECT ?g ?v { ?g a ex:Grp . LATERAL { SELECT ?g ?v { ?g ex:p ?v } ORDER BY RAND() LIMIT 0 } }",
+            false,
+        ),
+    ];
+
+    for &(q, expect_batched) in cases {
+        let (_rows, b_plans, p_plans) = assert_lateral_differential(&s, q, false, expect_batched);
+        if expect_batched {
+            assert!(
+                b_plans <= 1 && b_plans < p_plans,
+                "expected <= 1 batched plan (vs {p_plans} per-key) for:\n{q}\ngot {b_plans}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lateral_duplicate_outer_rows_optional_and_callbacks() {
+    let ttl = r#"
+@prefix ex: <http://ex.org/> .
+ex:a ex:tag "t1", "t2", "t3" .
+ex:b ex:tag "t1", "t2" .
+ex:c ex:tag "t1", "t2" .
+ex:a ex:item ex:i1, ex:i2, ex:i3 .
+ex:b ex:item ex:i4 .
+ex:i1 ex:score 10 .
+ex:i2 ex:score 30 .
+ex:i3 ex:score 20 .
+ex:i4 ex:score 5 .
+"#;
+    let s = store_ttl(ttl);
+
+    // Duplicate outer rows (projected to ?g so ex:a appears 3×, ex:b 2×, ex:c 2×).
+    let q_plain = "SELECT ?g ?i ?sc { \
+        { SELECT ?g { ?g ex:tag ?t } } \
+        LATERAL { SELECT ?g ?i ?sc { ?g ex:item ?i . ?i ex:score ?sc } ORDER BY DESC(?sc) LIMIT 2 } \
+    }";
+    let (rows_plain, b_plans, p_plans) = assert_lateral_differential(&s, q_plain, false, true);
+    // ex:a: 3 dupes × 2 top items = 6; ex:b: 2 dupes × 1 item = 2; ex:c: 0 -> 8 rows total.
+    assert_eq!(rows_plain.len(), 8);
+    assert_eq!(b_plans, 1);
+    assert_eq!(p_plans, 3);
+
+    // OPTIONAL preserves both duplicate rows of empty group ex:c with UNDEF.
+    let q_opt = "SELECT ?g ?i ?sc { \
+        { SELECT ?g { ?g ex:tag ?t } } \
+        LATERAL { OPTIONAL { SELECT ?g ?i ?sc { ?g ex:item ?i . ?i ex:score ?sc } ORDER BY DESC(?sc) LIMIT 2 } } \
+    }";
+    let (rows_opt, b_plans, _) = assert_lateral_differential(&s, q_opt, false, true);
+    assert_eq!(rows_opt.len(), 10); // 6 + 2 + 2 unmatched ex:c rows
+    assert_eq!(b_plans, 1);
+
+    // Registered extension callback inside LATERAL must NOT batch and must fire once per
+    // duplicate outer row (preserving lateral.rs callback observation semantics).
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let mut reg = ExtensionRegistry::builder();
+    reg.register_scalar(
+        ScalarDescriptor::new(
+            "http://ex.org/obs",
+            1..=1,
+            move |_ctx: &ScalarContext<'_>, args: &[Term]| {
+                calls_cb.fetch_add(1, Ordering::Relaxed);
+                Ok(args[0].clone())
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let opts = QueryOptions {
+        no_cache: true,
+        extensions: Some(reg.build()),
+        ..Default::default()
+    };
+    let q_cb = "SELECT ?g ?i ?v { \
+        { SELECT ?g { ?g ex:tag ?t } } \
+        LATERAL { SELECT ?g ?i ?v { ?g ex:item ?i . BIND(<http://ex.org/obs>(?i) AS ?v) } ORDER BY ?i LIMIT 1 } \
+    }";
+    let (res_cb, _, b_runs, _, _) = run_with_mode(s.snapshot(), q_cb, &opts, false);
+    assert_eq!(b_runs, 0, "callbacks inside LATERAL must bypass batching");
+    // ex:a (3 outer rows × 3 items = 9 calls) + ex:b (2 outer rows × 1 item = 2 calls) = 11 calls.
+    assert_eq!(calls.load(Ordering::Relaxed), 11);
+    assert_eq!(res_cb.len(), 5);
+}
+
+#[test]
+fn lateral_unbound_outer_keys_and_partial_masks() {
+    let ttl = r#"
+@prefix ex: <http://ex.org/> .
+ex:a1 ex:p ex:b1 ; ex:v 10 .
+ex:a1 ex:p ex:b2 ; ex:v 20 .
+ex:a2 ex:p ex:b1 ; ex:v 30 .
+ex:a2 ex:p ex:b3 ; ex:v 40 .
+ex:a3 ex:p ex:b2 ; ex:v 50 .
+ex:a4 ex:p ex:b4 ; ex:v 60 .
+ex:b1 ex:score 1 .
+ex:b2 ex:score 5 .
+ex:b3 ex:score 3 .
+ex:b4 ex:score 2 .
+"#;
+    let s = store_ttl(ttl);
+
+    // Mixed bound/unbound masks:
+    // - 2 rows with both (?a, ?b) bound
+    // - 2 rows with only ?a bound (?b = UNDEF) -> batched mask 0b01
+    // - 2 rows with only ?b bound (?a = UNDEF) -> batched mask 0b10
+    // - 1 row with both UNDEF -> per-key fallback for mask 0b00
+    let q = "SELECT ?a ?b ?sc { \
+        VALUES (?a ?b) { \
+            (ex:a1 ex:b1) (ex:a2 ex:b1) \
+            (ex:a1 UNDEF) (ex:a2 UNDEF) \
+            (UNDEF ex:b1) (UNDEF ex:b2) \
+            (UNDEF UNDEF) \
+        } \
+        LATERAL { \
+            SELECT ?a ?b ?sc { ?a ex:p ?b . ?b ex:score ?sc } \
+            ORDER BY DESC(?sc) ASC(?a) ASC(?b) LIMIT 1 \
+        } \
+    }";
+    let (_rows, b_plans, p_plans) = assert_lateral_differential(&s, q, false, true);
+    // 3 batched masks (1 plan each) + 1 fallback mask (1 plan) = 4 plans vs 7 per-key plans.
+    assert_eq!(b_plans, 4);
+    assert_eq!(p_plans, 7);
+
+    // Same with OPTIONAL wrapper.
+    let q_opt = "SELECT ?a ?b ?sc { \
+        VALUES (?a ?b) { \
+            (ex:a1 ex:b4) (ex:a2 ex:b4) \
+            (ex:a3 UNDEF) (ex:a4 UNDEF) \
+            (UNDEF UNDEF) \
+        } \
+        LATERAL { OPTIONAL { \
+            SELECT ?a ?b ?sc { ?a ex:p ?b . ?b ex:score ?sc } \
+            ORDER BY DESC(?sc) ASC(?a) ASC(?b) LIMIT 1 \
+        } } \
+    }";
+    assert_lateral_differential(&s, q_opt, false, true);
+}
+
+#[test]
+fn lateral_hidden_variables_and_order_ties() {
+    let ttl = r#"
+@prefix ex: <http://ex.org/> .
+ex:p1 ex:age 99 ; ex:knows ex:f1, ex:f2, ex:f3 .
+ex:p2 ex:age 88 ; ex:knows ex:f2, ex:f3, ex:f4 .
+ex:p3 ex:age 77 ; ex:knows ex:f1, ex:f4 .
+ex:f1 ex:age 20 .
+ex:f2 ex:age 40 .
+ex:f3 ex:age 40 .
+ex:f4 ex:age 10 .
+"#;
+    let s = store_ttl(ttl);
+
+    // Outer ?age (99/88/77) is hidden from sub-select; inner ?age (friend's age) orders
+    // friends, and outer ?age must survive untouched in the output.
+    let q_hidden = "SELECT ?p ?age ?f { \
+        ?p ex:age ?age . \
+        FILTER(?p IN (ex:p1, ex:p2, ex:p3)) \
+        LATERAL { SELECT ?p ?f { ?p ex:knows ?f . ?f ex:age ?age } ORDER BY DESC(?age) ASC(?f) LIMIT 2 } \
+    }";
+    let (rows_hidden, b_plans, _) = assert_lateral_differential(&s, q_hidden, false, true);
+    assert_eq!(b_plans, 1);
+    assert!(
+        rows_hidden
+            .iter()
+            .any(|r| r.contains("99") && r.contains("f2"))
+    );
+    assert!(
+        rows_hidden
+            .iter()
+            .any(|r| r.contains("88") && r.contains("f2"))
+    );
+
+    // Hidden variable referenced in ORDER BY (unbound inside sub-select, NOT outer ?age).
+    let q_hidden_order = "SELECT ?p ?f { \
+        ?p ex:age ?outer . \
+        FILTER(?p IN (ex:p1, ex:p2, ex:p3)) \
+        LATERAL { SELECT ?p ?f { ?p ex:knows ?f } ORDER BY (?outer + 1) ASC(?f) LIMIT 1 } \
+    }";
+    assert_lateral_differential(&s, q_hidden_order, false, true);
+
+    // Tied primary ORDER BY key (ex:f2 and ex:f3 both have age 40) with LIMIT 1:
+    // verify determinism across repeated runs and valid top-1 score per group.
+    let q_ties = "SELECT ?p ?f { \
+        VALUES ?p { ex:p1 ex:p2 ex:p3 } \
+        LATERAL { SELECT ?p ?f { ?p ex:knows ?f . ?f ex:age ?a } ORDER BY DESC(?a) LIMIT 1 } \
+    }";
+    let opts = opts_default();
+    let (r1, b_plans1, b_runs1, _, _) = run_with_mode(s.snapshot(), q_ties, &opts, false);
+    let (r2, _, _, _, _) = run_with_mode(s.snapshot(), q_ties, &opts, false);
+    assert_eq!(b_plans1, 1);
+    assert_eq!(b_runs1, 1);
+    let rows1 = format_rows(&r1, false);
+    let rows2 = format_rows(&r2, false);
+    assert_eq!(rows1, rows2, "tied ORDER BY top-K must be deterministic");
+    assert_eq!(rows1.len(), 3);
+    // For p1 and p2, the sole top-1 friend MUST be one of the age-40 ties (f2 or f3).
+    for prefix in ["<http://ex.org/p1> ", "<http://ex.org/p2> "] {
+        let hit = rows1.iter().find(|r| r.starts_with(prefix)).unwrap();
+        assert!(
+            hit.contains("f2") || hit.contains("f3"),
+            "unexpected tie winner: {hit}"
+        );
+    }
+    // For p3, max age is f1 (20 > 10).
+    assert!(
+        rows1
+            .iter()
+            .any(|r| r == "<http://ex.org/p3> <http://ex.org/f1>")
+    );
+}
+
+#[test]
+fn lateral_scoped_graph_and_domain_checks() {
+    let trig = r#"
+@prefix ex: <http://ex.org/> .
+ex:def ex:v 999 .
+ex:g1 {
+    ex:s1 ex:v 10, 30, 20 .
+    ex:s2 ex:v 5 .
+}
+ex:g2 {
+    ex:s1 ex:v 100, 50 .
+    ex:s3 ex:v 7, 9, 8 .
+}
+ex:g3 {
+    ex:s1 ex:v 1 .
+}
+"#;
+    let s = store_trig(trig);
+
+    // Correlated GRAPH ?g including non-existent graph and literal (invalid graph domain).
+    let q_graph_var = "SELECT ?g ?s ?v { \
+        VALUES ?g { ex:g1 ex:g2 ex:g3 ex:missing \"not-a-graph\" } \
+        LATERAL { SELECT ?g ?s ?v { GRAPH ?g { ?s ex:v ?v } } ORDER BY DESC(?v) ASC(?s) LIMIT 2 } \
+    }";
+    let (rows_g, b_plans, p_plans) = assert_lateral_differential(&s, q_graph_var, false, true);
+    assert_eq!(b_plans, 1);
+    assert_eq!(p_plans, 5);
+    assert!(
+        !rows_g
+            .iter()
+            .any(|r| r.contains("missing") || r.contains("not-a-graph") || r.contains("999"))
+    );
+
+    // FROM NAMED restriction must exclude ex:g3 cleanly in both batched and per-key.
+    let q_from_named = "SELECT ?g ?s ?v \
+        FROM NAMED ex:g1 FROM NAMED ex:g2 \
+        WHERE { \
+            VALUES ?g { ex:g1 ex:g2 ex:g3 } \
+            LATERAL { SELECT ?g ?s ?v { GRAPH ?g { ?s ex:v ?v } } ORDER BY DESC(?v) ASC(?s) LIMIT 2 } \
+        }";
+    let (rows_fn, b_plans, _) = assert_lateral_differential(&s, q_from_named, false, true);
+    assert_eq!(b_plans, 1);
+    assert!(!rows_fn.iter().any(|r| r.contains("ex.org/g3")));
+
+    // LATERAL inside GRAPH ?g scope.
+    let q_inside_graph = "SELECT ?g ?s ?v { \
+        GRAPH ?g { \
+            ?s ex:v ?any . \
+            LATERAL { SELECT ?s ?v { ?s ex:v ?v } ORDER BY DESC(?v) LIMIT 1 } \
+        } \
+    }";
+    assert_lateral_differential(&s, q_inside_graph, false, true);
+
+    // Correlated GRAPH ?g with OPTIONAL preserving invalid/missing graphs as UNDEF.
+    let q_graph_opt = "SELECT ?g ?s ?v { \
+        VALUES ?g { ex:g1 ex:g2 ex:missing \"lit\" } \
+        LATERAL { OPTIONAL { SELECT ?g ?s ?v { GRAPH ?g { ?s ex:v ?v } } ORDER BY DESC(?v) ASC(?s) LIMIT 1 } } \
+    }";
+    assert_lateral_differential(&s, q_graph_opt, false, true);
+}
+
+#[test]
+fn lateral_500_distinct_keys_single_batched_plan() {
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for k in 0..500usize {
+        ttl.push_str(&format!("ex:k{k} a ex:Group .\n"));
+        for j in 0..8usize {
+            let score = (k * 13 + j * 7) % 97;
+            ttl.push_str(&format!(
+                "ex:k{k} ex:has ex:i_{k}_{j} .\nex:i_{k}_{j} ex:score {score} .\n"
+            ));
+        }
+    }
+    // Add 20 empty groups with no items.
+    for k in 500..520usize {
+        ttl.push_str(&format!("ex:k{k} a ex:Group .\n"));
+    }
+    let s = store_ttl(&ttl);
+
+    let q = "SELECT ?k ?item ?score { \
+        ?k a ex:Group . \
+        LATERAL { \
+            SELECT ?k ?item ?score { ?k ex:has ?item . ?item ex:score ?score } \
+            ORDER BY DESC(?score) ASC(?item) LIMIT 3 \
+        } \
+    }";
+    let opts = opts_default();
+    let (batched, b_plans, b_runs, _, _) = run_with_mode(s.snapshot(), q, &opts, false);
+    let (per_key, p_plans, p_runs, _, _) = run_with_mode(s.snapshot(), q, &opts, true);
+
+    assert_eq!(format_rows(&batched, false), format_rows(&per_key, false));
+    assert_eq!(batched.len(), 500 * 3);
+    assert_eq!(p_runs, 0);
+    assert_eq!(p_plans, 520, "per-key baseline plans once per distinct key");
+    assert_eq!(b_runs, 1, "batched path must handle the query");
+    assert_eq!(
+        b_plans, 1,
+        "500+ distinct outer keys must run in a single batched plan, not 520 re-plans"
+    );
+    assert_eq!(find_counter(batched.plan(), "lateralPlans"), Some(1));
+    assert_eq!(find_counter(batched.plan(), "lateralGroups"), Some(520));
+    assert_eq!(find_counter(batched.plan(), "lateralBatched"), Some(1));
+}
+
+#[test]
+fn lateral_tight_memory_budget_refusal() {
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for k in 0..300usize {
+        ttl.push_str(&format!("ex:k{k} a ex:Group .\n"));
+        for j in 0..6usize {
+            ttl.push_str(&format!(
+                "ex:k{k} ex:has ex:i_{k}_{j} .\nex:i_{k}_{j} ex:score {} .\n",
+                j * 10 + (k % 5)
+            ));
+        }
+    }
+    let s = store_ttl(&ttl);
+    let q = format!(
+        "{PREFIXES}SELECT ?k ?item ?score {{ \
+            ?k a ex:Group . \
+            LATERAL {{ \
+                SELECT ?k ?item ?score {{ ?k ex:has ?item . ?item ex:score ?score }} \
+                ORDER BY DESC(?score) ASC(?item) LIMIT 3 \
+            }} \
+        }}"
+    );
+
+    // 1. Tight per-query `max_memory_bytes` refuses cleanly with BudgetExceeded.
+    let tight_opts = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(2048),
+        ..Default::default()
+    };
+    let err = match query(s.snapshot(), &q, &tight_opts) {
+        Err(e) => e,
+        Ok(r) => panic!(
+            "expected BudgetExceeded under tight max_memory_bytes, got {} rows",
+            r.len()
+        ),
+    };
+    assert!(
+        matches!(err, crate::error::Error::BudgetExceeded(_)),
+        "expected BudgetExceeded under tight max_memory_bytes, got {err:?}"
+    );
+
+    // 2. Tight shared `QueryPool` refuses cleanly with BudgetExceeded.
+    let pool = QueryPool::new(4096);
+    let pool_opts = QueryOptions {
+        no_cache: true,
+        pool: Some(pool),
+        ..Default::default()
+    };
+    let err = match query(s.snapshot(), &q, &pool_opts) {
+        Err(e) => e,
+        Ok(r) => panic!(
+            "expected BudgetExceeded under tight QueryPool, got {} rows",
+            r.len()
+        ),
+    };
+    assert!(
+        matches!(err, crate::error::Error::BudgetExceeded(_)),
+        "expected BudgetExceeded under tight QueryPool, got {err:?}"
+    );
+
+    // 3. Roomy pool succeeds and records peak memory above zero.
+    let roomy = QueryPool::new(64 << 20);
+    let roomy_opts = QueryOptions {
+        no_cache: true,
+        pool: Some(roomy),
+        ..Default::default()
+    };
+    let ok = query(s.snapshot(), &q, &roomy_opts).unwrap();
+    assert_eq!(ok.len(), 300 * 3);
+    assert!(ok.mem_peak_bytes > 0);
+}
+
+#[test]
+fn exists_batched_semijoin_differential_and_plan_count() {
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for d in 0..120usize {
+        for e in 0..5usize {
+            let sal = 50 + ((d * 7 + e * 13) % 40);
+            ttl.push_str(&format!("ex:e_{d}_{e} ex:dept ex:d{d} ; ex:sal {sal} .\n"));
+        }
+        ttl.push_str(&format!("ex:d{d} ex:alt ex:e_{d}_0 .\n"));
+    }
+    let s = store_ttl(&ttl);
+
+    let cases = [
+        // Inequality-correlated NOT EXISTS (highest salary per department)
+        "SELECT ?d ?e ?sal { \
+            ?e ex:dept ?d ; ex:sal ?sal . \
+            FILTER NOT EXISTS { ?e2 ex:dept ?d ; ex:sal ?sal2 . FILTER(?sal2 > ?sal) } \
+        }",
+        // Inequality-correlated EXISTS
+        "SELECT ?d ?e ?sal { \
+            ?e ex:dept ?d ; ex:sal ?sal . \
+            FILTER EXISTS { ?e2 ex:dept ?d ; ex:sal ?sal2 . FILTER(?sal2 > ?sal) } \
+        }",
+        // BIND(EXISTS { ... } AS ?hasHigher)
+        "SELECT ?e ?hasHigher { \
+            ?e ex:dept ?d ; ex:sal ?sal . \
+            BIND(EXISTS { ?e2 ex:dept ?d ; ex:sal ?sal2 . FILTER(?sal2 > ?sal) } AS ?hasHigher) \
+        }",
+        // UNION inside EXISTS
+        "SELECT ?d ?e { \
+            ?e ex:dept ?d . \
+            FILTER EXISTS { { ?d ex:alt ?e } UNION { ?e ex:sal 89 } } \
+        }",
+        // BIND + FILTER inside EXISTS
+        "SELECT ?d ?e ?sal { \
+            ?e ex:dept ?d ; ex:sal ?sal . \
+            FILTER EXISTS { ?e2 ex:dept ?d ; ex:sal ?sal2 . BIND(?sal2 - 5 AS ?adj) FILTER(?adj > ?sal) } \
+        }",
+        // Partial unbound keys via OPTIONAL (with BIND inside EXISTS so exists.rs
+        // declines and lateral_batch exercises both bound and unbound key masks)
+        "SELECT ?d ?e ?sal { \
+            ?e ex:dept ?d . \
+            OPTIONAL { ?e ex:sal ?sal FILTER(?sal > 70) } \
+            FILTER EXISTS { ?e2 ex:dept ?d ; ex:sal ?sal2 . BIND(?sal2 + 0 AS ?s3) FILTER(!BOUND(?sal) || ?s3 > ?sal) } \
+        }",
+    ];
+
+    let opt_on = opts_default();
+    let opt_off = QueryOptions {
+        no_cache: true,
+        optimizations: Some(Optimizations {
+            decorrelate_exists: false,
+            ..Optimizations::ALL
+        }),
+        ..Default::default()
+    };
+
+    for q in cases {
+        let (on, _, _, eb_runs, eb_plans) = run_with_mode(s.snapshot(), q, &opt_on, false);
+        let (off, _, _, off_runs, _) = run_with_mode(s.snapshot(), q, &opt_off, false);
+        assert_eq!(
+            format_rows(&on, false),
+            format_rows(&off, false),
+            "batched EXISTS mismatch for:\n{q}"
+        );
+        assert_eq!(off_runs, 0);
+        assert!(eb_runs >= 1, "expected batched EXISTS to trigger for:\n{q}");
+        assert!(
+            eb_plans <= 2,
+            "expected <= 2 batched plans instead of per-key planning for:\n{q}, got {eb_plans}"
+        );
+    }
+}
+
+#[test]
+fn lateral_and_exists_reject_rdfs_member_inside_graph_var() {
+    // Regression (Sol P1): `rdfs:member` rewrites to a container property function when
+    // containers exist in the store, scanning without emitting a `?g` column. Batching
+    // inside `GRAPH ?g` must reject it so rows from another graph never leak.
+    let trig = r#"
+@prefix ex: <http://ex.org/> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+ex:g1 {
+    ex:bag1 a rdf:Bag ; rdf:_1 ex:m1 ; rdf:_2 ex:m2 .
+}
+ex:g2 {
+    ex:bag2 a rdf:Bag ; rdf:_1 ex:m3 ; rdf:_2 ex:m4 .
+}
+"#;
+    let s = store_trig(trig);
+
+    let q_lat = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+        SELECT ?g ?c ?m { \
+            VALUES ?g { ex:g1 ex:g2 } \
+            LATERAL { SELECT ?g ?c ?m { GRAPH ?g { ?c rdfs:member ?m } } ORDER BY ?m LIMIT 2 } \
+        }";
+    let (rows_lat, _, _) = assert_lateral_differential(&s, q_lat, false, false);
+    assert_eq!(
+        rows_lat,
+        vec![
+            "<http://ex.org/g1> <http://ex.org/bag1> <http://ex.org/m1>",
+            "<http://ex.org/g1> <http://ex.org/bag1> <http://ex.org/m2>",
+            "<http://ex.org/g2> <http://ex.org/bag2> <http://ex.org/m3>",
+            "<http://ex.org/g2> <http://ex.org/bag2> <http://ex.org/m4>",
+        ]
+    );
+
+    let q_exists = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+        SELECT ?g ?target { \
+            VALUES (?g ?target) { \
+                (ex:g1 ex:m1) (ex:g1 ex:m3) \
+                (ex:g2 ex:m1) (ex:g2 ex:m3) \
+                (ex:g1 ex:m2) (ex:g2 ex:m4) \
+            } \
+            FILTER EXISTS { GRAPH ?g { ?c rdfs:member ?target } } \
+        }";
+    let opt_on = opts_default();
+    let opt_off = QueryOptions {
+        no_cache: true,
+        optimizations: Some(Optimizations {
+            decorrelate_exists: false,
+            ..Optimizations::ALL
+        }),
+        ..Default::default()
+    };
+    let (on, _, _, eb_runs, _) = run_with_mode(s.snapshot(), q_exists, &opt_on, false);
+    let (off, _, _, _, _) = run_with_mode(s.snapshot(), q_exists, &opt_off, false);
+    assert_eq!(format_rows(&on, false), format_rows(&off, false));
+    assert_eq!(eb_runs, 0, "rdfs:member inside EXISTS must not batch");
+    assert_eq!(
+        format_rows(&on, false),
+        vec![
+            "<http://ex.org/g1> <http://ex.org/m1>",
+            "<http://ex.org/g1> <http://ex.org/m2>",
+            "<http://ex.org/g2> <http://ex.org/m3>",
+            "<http://ex.org/g2> <http://ex.org/m4>",
+        ]
+    );
+
+    // Also test a filter-correlated EXISTS so exists.rs declines on the risky variable
+    // `?other` and `lateral_batch::apply_exists` is directly exercised rejecting `rdfs:member`.
+    let q_exists_risky = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+        SELECT ?g ?target { \
+            VALUES (?g ?target ?other) { \
+                (ex:g1 ex:m1 ex:x) (ex:g1 ex:m3 ex:x) \
+                (ex:g2 ex:m1 ex:x) (ex:g2 ex:m3 ex:x) \
+                (ex:g1 ex:m2 ex:x) (ex:g2 ex:m4 ex:x) \
+            } \
+            FILTER EXISTS { GRAPH ?g { ?c rdfs:member ?target } FILTER(?target != ?other) } \
+        }";
+    let (on_r, _, _, eb_runs_r, _) = run_with_mode(s.snapshot(), q_exists_risky, &opt_on, false);
+    let (off_r, _, _, _, _) = run_with_mode(s.snapshot(), q_exists_risky, &opt_off, false);
+    assert_eq!(format_rows(&on_r, false), format_rows(&off_r, false));
+    assert_eq!(
+        eb_runs_r, 0,
+        "rdfs:member inside risky EXISTS must not batch"
+    );
+    assert_eq!(
+        format_rows(&on_r, false),
+        vec![
+            "<http://ex.org/g1> <http://ex.org/m1>",
+            "<http://ex.org/g1> <http://ex.org/m2>",
+            "<http://ex.org/g2> <http://ex.org/m3>",
+            "<http://ex.org/g2> <http://ex.org/m4>",
+        ]
+    );
+}
+
+#[test]
+fn exists_batch_does_not_suppress_observable_cache_rm() {
+    // Regression (Sol P1): hoisting a batched EXISTS ahead of an observable conjunct like
+    // `se:cacheRm()` would skip `se:cacheRm()` when EXISTS returns false for every row.
+    use crate::sparql::svccache::{Parts, Rows, Slice, key};
+    use oxrdf::Literal;
+
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for d in 0..10usize {
+        ttl.push_str(&format!("ex:e{d} ex:dept ex:d{d} ; ex:sal {d} .\n"));
+    }
+    let s = store_ttl(&ttl);
+    let snap = s.snapshot();
+    let cache_key = key("", "http://e/sparql", "?s ?p ?o .", &[]);
+    snap.results.service.put(
+        cache_key.clone(),
+        Parts::of("", "http://e/sparql", "?s ?p ?o ."),
+        Slice::ALL,
+        Arc::new(Rows {
+            vars: vec!["x".into()],
+            rows: vec![vec![Some(Term::Literal(Literal::from(1i64)))]],
+        }),
+    );
+    assert!(snap.results.service.get(&cache_key, Slice::ALL).is_some());
+
+    let q = "PREFIX se: <http://jena.apache.org/service-enhancer#> \
+        SELECT ?d ?e { \
+            ?e ex:dept ?d ; ex:sal ?sal . \
+            FILTER(se:cacheRm() >= 0 && EXISTS { ?e2 ex:dept ?d ; ex:sal ?sal2 . FILTER(?sal2 > ?sal + 9999) }) \
+        }";
+    let opts = QueryOptions {
+        no_cache: true,
+        service_cache_mgmt: true,
+        ..Default::default()
+    };
+    let (res, _, _, eb_runs, _) = run_with_mode(snap.clone(), q, &opts, false);
+    assert_eq!(res.len(), 0);
+    assert_eq!(
+        eb_runs, 0,
+        "batched EXISTS must not hoist past observable se:cacheRm()"
+    );
+    assert!(
+        snap.results.service.get(&cache_key, Slice::ALL).is_none(),
+        "se:cacheRm() side effect must still run even when EXISTS fails on every row"
+    );
+}
+
+#[test]
+fn bind_exists_preserves_undef_on_fallback_error_in_mixed_batch() {
+    // Regression (Sol P2):
+    // 1. Mixed batched + fallback rows in `BIND(EXISTS/NOT EXISTS ...)` match per-row.
+    // 2. When a fallback row hits a non-resource expression error (TypeError), `exists_column`
+    //    must yield `Id::UNDEF` rather than collapsing to `false`.
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..8usize {
+        ttl.push_str(&format!("ex:s{i} ex:p ex:m{i} .\nex:m{i} ex:w {i} .\n"));
+    }
+    let s = store_ttl(&ttl);
+
+    // Part 1: mixed batched (5 bound keys) + UNDEF fallback row in BIND(EXISTS / NOT EXISTS).
+    for q in [
+        "SELECT ?s ?min ?b { \
+            VALUES (?s ?min) { \
+                (ex:s0 2) (ex:s1 2) (ex:s2 2) (ex:s3 2) (ex:s4 2) \
+                (UNDEF 2) \
+            } \
+            BIND(EXISTS { ?s ex:p ?m . ?m ex:w ?w . FILTER(?w > ?min) } AS ?b) \
+        }",
+        "SELECT ?s ?min ?b { \
+            VALUES (?s ?min) { \
+                (ex:s0 2) (ex:s1 2) (ex:s2 2) (ex:s3 2) (ex:s4 2) \
+                (UNDEF 2) \
+            } \
+            BIND(NOT EXISTS { ?s ex:p ?m . ?m ex:w ?w . FILTER(?w > ?min) } AS ?b) \
+        }",
+    ] {
+        let opt_on = opts_default();
+        let opt_off = QueryOptions {
+            no_cache: true,
+            optimizations: Some(Optimizations {
+                decorrelate_exists: false,
+                ..Optimizations::ALL
+            }),
+            ..Default::default()
+        };
+        let (on, _, _, eb_runs, _) = run_with_mode(s.snapshot(), q, &opt_on, false);
+        let (off, _, _, _, _) = run_with_mode(s.snapshot(), q, &opt_off, false);
+        assert_eq!(format_rows(&on, false), format_rows(&off, false), "{q}");
+        assert!(eb_runs >= 1, "expected mixed BIND EXISTS to batch: {q}");
+    }
+
+    // Part 2: non-resource Error::Invalid inside fallback `eval_exists` (unimplemented
+    // `shortest(...)` path) yields TypeError in `eval` and MUST produce `Id::UNDEF`
+    // in `eval_column_fallback_row` (for both EXISTS and NOT EXISTS), not `false`.
+    let ctx = Ctx::new(s.snapshot());
+    let v_s = ctx.var("s");
+    let bad_path = GraphPattern::Path {
+        subject: TermPattern::Variable(oxrdf::Variable::new_unchecked("s")),
+        path: PropertyPathExpression::Shortest(Box::new(PropertyPathExpression::NamedNode(
+            oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
+        ))),
+        object: TermPattern::Variable(oxrdf::Variable::new_unchecked("o")),
+    };
+    let spec = Arc::new(
+        ExistsSpec::compile_ordinary_with_admission(
+            &ctx,
+            &bad_path,
+            None,
+            ActiveGraph::Default,
+            &FxHashMap::default(),
+            None,
+        )
+        .unwrap(),
+    );
+    let mut table = Table::new(vec![v_s]);
+    table.push_row(&[Id::UNDEF]);
+    let var_map = table.var_map(ctx.nvars());
+
+    let e_pos = Expr::Exists(Arc::clone(&spec));
+    let e_neg = Expr::Not(Box::new(Expr::Exists(spec)));
+    assert_eq!(
+        eval_column_fallback_row(&ctx, &table, &e_pos, 0, &var_map).unwrap(),
+        Id::UNDEF,
+        "BIND(EXISTS ...) error must produce Id::UNDEF"
+    );
+    assert_eq!(
+        eval_column_fallback_row(&ctx, &table, &e_neg, 0, &var_map).unwrap(),
+        Id::UNDEF,
+        "BIND(NOT EXISTS ...) error must produce Id::UNDEF"
+    );
+}
+
+#[test]
+fn lateral_topk_intermediate_max_rows_falls_back_cleanly() {
+    // Regression (Sol P2): 50 outer groups × 10 inner rows = 500 intermediate rows >
+    // max_rows(120), while each per-key group has 10 rows <= 120 and the sliced output
+    // has 50 × 2 = 100 rows <= 120. Must fall back per-key and succeed (matching per-key),
+    // while still refusing when `max_rows` is smaller than the actual output (50 < 100).
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for g in 0..50usize {
+        ttl.push_str(&format!("ex:g{g} a ex:Grp .\n"));
+        for j in 0..10usize {
+            ttl.push_str(&format!(
+                "ex:g{g} ex:item ex:i_{g}_{j} .\nex:i_{g}_{j} ex:v {j} .\n"
+            ));
+        }
+    }
+    let s = store_ttl(&ttl);
+    let q = "SELECT ?g ?i ?v { \
+        ?g a ex:Grp . \
+        LATERAL { SELECT ?g ?i ?v { ?g ex:item ?i . ?i ex:v ?v } ORDER BY DESC(?v) LIMIT 2 } \
+    }";
+
+    let opts_ok = QueryOptions {
+        no_cache: true,
+        max_rows: Some(120),
+        ..Default::default()
+    };
+    let (batched, _, _, _, _) = run_with_mode(s.snapshot(), q, &opts_ok, false);
+    let (per_key, _, _, _, _) = run_with_mode(s.snapshot(), q, &opts_ok, true);
+    assert_eq!(format_rows(&batched, false), format_rows(&per_key, false));
+    assert_eq!(batched.len(), 100);
+
+    // Output itself exceeds `max_rows(50)` -> must still fail cleanly with BudgetExceeded(Rows).
+    let opts_too_small = QueryOptions {
+        no_cache: true,
+        max_rows: Some(50),
+        ..Default::default()
+    };
+    let full = format!("{PREFIXES}{q}");
+    let err = match query(s.snapshot(), &full, &opts_too_small) {
+        Err(e) => e,
+        Ok(r) => panic!("expected BudgetExceeded(Rows), got {} rows", r.len()),
+    };
+    assert!(
+        matches!(
+            err,
+            crate::error::Error::BudgetExceeded(crate::error::Budget {
+                kind: crate::error::BudgetKind::Rows,
+                ..
+            })
+        ),
+        "expected BudgetKind::Rows refusal, got {err:?}"
+    );
+}
+
+#[test]
+fn lateral_high_fanout_group_honors_cancellation() {
+    // Regression (Sol P2): ensure cancellation is checked inside high-fanout pair
+    // expansion and chunk pool grants return cleanly to 0 after completion/cancellation.
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for g in 0..2usize {
+        for tag in 0..100usize {
+            ttl.push_str(&format!("ex:g{g} ex:tag {tag} .\n"));
+        }
+        for item in 0..100usize {
+            ttl.push_str(&format!("ex:g{g} ex:item {item} .\n"));
+        }
+    }
+    let s = store_ttl(&ttl);
+    let pool = QueryPool::new(64 << 20);
+    let q = format!(
+        "{PREFIXES}SELECT ?g ?tag ?item {{ \
+            ?g ex:tag ?tag . \
+            LATERAL {{ SELECT ?g ?item {{ ?g ex:item ?item }} ORDER BY ?item LIMIT 100 }} \
+        }}"
+    );
+    let ok = query(
+        s.snapshot(),
+        &q,
+        &QueryOptions {
+            no_cache: true,
+            pool: Some(Arc::clone(&pool)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ok.len(), 2 * 100 * 100);
+    drop(ok);
+    assert_eq!(
+        pool.granted(),
+        0,
+        "all QueryPool charges must be released cleanly after batched LATERAL finishes"
+    );
+
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancelled);
+    let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_counter = Arc::clone(&hook_calls);
+
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            PAIR_EXPAND_HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+    PAIR_EXPAND_HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            hook_counter.fetch_add(1, Ordering::AcqRel);
+            cancel_trigger.store(true, Ordering::Release);
+        }));
+    });
+    let _clear = ClearHook;
+
+    let err = match query(
+        s.snapshot(),
+        &q,
+        &QueryOptions {
+            no_cache: true,
+            pool: Some(Arc::clone(&pool)),
+            cancel: Some(cancelled),
+            ..Default::default()
+        },
+    ) {
+        Err(e) => e,
+        Ok(r) => panic!("expected Cancelled mid-expansion, got {} rows", r.len()),
+    };
+    assert_eq!(
+        hook_calls.load(Ordering::Acquire),
+        1,
+        "pair-loop ctx.check()? must abort immediately after the first 4096-pair hook (fixture has 20,000 > 8,192 pairs)"
+    );
+    assert!(matches!(err, crate::error::Error::Cancelled), "{err:?}");
+    assert_eq!(
+        pool.granted(),
+        0,
+        "all QueryPool charges must be released cleanly on mid-expansion cancellation"
+    );
+}

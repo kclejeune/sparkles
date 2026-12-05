@@ -146,6 +146,11 @@ fn forced() -> bool {
     false
 }
 
+/// Whether this thread is inside per-row EXISTS evaluation.
+pub(super) fn in_per_row() -> bool {
+    PER_ROW.with(|d| d.get() > 0)
+}
+
 /// Run `f`, the evaluation of an EXISTS pattern substituted for one outer row: the
 /// EXISTS filters inside it are not decorrelated.
 pub(super) fn per_row<T>(f: impl FnOnce() -> T) -> T {
@@ -1786,7 +1791,7 @@ fn certain_budgeted<'a>(
     let mut out = VarSet::new(budget);
     match gp {
         GP::Bgp { patterns } => {
-            if let Err(reason) = property_functions(patterns) {
+            if let Err(reason) = property_functions(ctx, patterns) {
                 return Ok(Err(reason));
             }
             for t in patterns {
@@ -1891,7 +1896,8 @@ fn construct(gp: &GraphPattern) -> &'static str {
 
 /// Property functions compute their solutions instead of matching triples (a text
 /// search with a result limit and a bound subject is not the unbound search restricted).
-fn property_functions(patterns: &[TriplePattern]) -> std::result::Result<(), String> {
+fn property_functions(ctx: &Ctx, patterns: &[TriplePattern]) -> std::result::Result<(), String> {
+    let geo_rewrite = super::georewrite::rewrite_enabled(ctx);
     let calls = super::arqpf::has_calls(patterns)
         || patterns.iter().any(|triple| {
             let NamedNodePattern::NamedNode(predicate) = &triple.predicate else {
@@ -1900,11 +1906,16 @@ fn property_functions(patterns: &[TriplePattern]) -> std::result::Result<(), Str
             let iri = predicate.as_str();
             matches!(
                 iri,
-                super::textpf::TEXT_QUERY
+                super::arqpf::RDFS_MEMBER
+                    | super::textpf::TEXT_QUERY
                     | crate::vector::VECTOR_SEARCH
                     | super::hybrid::HYBRID_SEARCH
                     | super::svcfn::CACHE_LS
+                    | super::georewrite::SPATIAL_EQUALS
             ) || crate::geo::SpatialPfKind::from_iri(iri).is_some()
+                || (geo_rewrite
+                    && (crate::geo::Relation::from_property(iri).is_some()
+                        || crate::geo::MetricProperty::from_property(iri).is_some()))
         });
     if calls {
         Err("it calls a property function".into())
@@ -2145,9 +2156,11 @@ mod borrowed_input_tests {
         assert_eq!(ctx.live_bytes(), 0);
 
         for predicate in [
+            super::super::arqpf::RDFS_MEMBER,
             super::super::textpf::TEXT_QUERY,
             crate::vector::VECTOR_SEARCH,
             super::super::hybrid::HYBRID_SEARCH,
+            super::super::georewrite::SPATIAL_EQUALS,
             "http://jena.apache.org/spatial#nearby",
             "http://jena.apache.org/ARQ/list#member",
         ] {
@@ -2156,7 +2169,7 @@ mod borrowed_input_tests {
                 predicate: NamedNodePattern::NamedNode(oxrdf::NamedNode::new_unchecked(predicate)),
                 object: TermPattern::Literal(oxrdf::Literal::new_simple_literal("argument")),
             };
-            assert!(property_functions(&[triple]).is_err(), "{predicate}");
+            assert!(property_functions(&ctx, &[triple]).is_err(), "{predicate}");
         }
     }
 

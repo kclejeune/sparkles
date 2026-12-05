@@ -256,14 +256,18 @@ fn plan_with(
     })
 }
 
-/// Run a [`LateralSpec`] over the left side's rows `l`: the rows of `vars`, the number
-/// of groups evaluated and the right side's solutions summed over them.
+/// Run a [`LateralSpec`] over the left side's rows `l`: the rows of `vars` and run
+/// statistics (groups evaluated, inner solutions, plan count, and whether batched
+/// execution ran).
 pub(super) fn run(
     ctx: &Ctx,
     spec: &LateralSpec,
     l: &Table,
     vars: &[VarId],
-) -> Result<(Table, usize, usize)> {
+) -> Result<(Table, super::lateral_batch::LateralRunStats)> {
+    if let Some(res) = super::lateral_batch::run_lateral(ctx, spec, l, vars)? {
+        return Ok(res);
+    }
     let cols: Vec<Option<usize>> = spec.keys.iter().map(|k| l.col_of(*k)).collect();
     let mut groups: FxHashMap<Vec<Id>, Vec<usize>> = FxHashMap::default();
     let mut order: Vec<Vec<Id>> = Vec::new();
@@ -292,51 +296,79 @@ pub(super) fn run(
     let mut out = Table::new(vars.to_vec());
     let mut solutions = 0;
     for key in &order {
-        ctx.check()?;
-        let lease_mark = ctx.plan_lease_count();
-        let _lease_guard = LeaseGuard(ctx, lease_mark);
-        let mut p = Planner::new(ctx);
-        p.subst.extend(spec.outer.iter().copied());
-        p.scoped.extend(spec.outer_scoped.iter().copied());
-        if calls_extensions {
-            p.property_inputs.extend(spec.keys.iter().copied());
-            if !spec.unscoped {
-                p.scoped.extend(spec.keys.iter().copied());
-            }
-        }
-        for (k, id) in spec.keys.iter().zip(key) {
-            if !id.is_undef() {
-                p.subst.insert(*k, *id);
-                if !spec.unscoped {
-                    p.scoped.insert(*k);
-                }
-            }
-        }
-        let graph = match &spec.graph {
-            ActiveGraph::Var(v) => match p.subst.get(v) {
-                Some(id) => ActiveGraph::Named(*id),
-                None => spec.graph.clone(),
-            },
-            g => g.clone(),
-        };
-        let node = p.plan(&spec.pattern, &graph, Vec::new())?;
-        let (input, _) = execute_materialized(ctx, &node)?;
-        let r = input.as_table();
-        solutions += r.len();
-        let rows = l.take_rows(&groups[key]);
-        let joined = match &spec.optional {
-            Some(expr) => {
-                let expr = expr.as_ref().map(|e| p.compile(e, &graph)).transpose()?;
-                let mut note = None;
-                super::exec::left_join(ctx, &rows, r, expr.as_ref(), &mut note)?
-            }
-            None if r.is_empty() => continue,
-            None => join_tables(ctx, &rows, r, &[], false)?,
-        };
-        ctx.check_output(out.len() + joined.len(), vars.len())?;
-        out.append(joined.project(vars));
+        solutions += run_group(ctx, spec, l, key, &groups[key], vars, &mut out)?;
     }
-    Ok((out, order.len(), solutions))
+    Ok((
+        out,
+        super::lateral_batch::LateralRunStats {
+            groups: order.len(),
+            solutions,
+            plans: order.len(),
+            batched: false,
+        },
+    ))
+}
+
+/// Evaluate one outer key group of `spec` by per-key substitution and append its joined
+/// rows to `out`, returning the number of inner solutions produced.
+pub(super) fn run_group(
+    ctx: &Ctx,
+    spec: &LateralSpec,
+    l: &Table,
+    key: &[Id],
+    group_rows: &[usize],
+    vars: &[VarId],
+    out: &mut Table,
+) -> Result<usize> {
+    ctx.check()?;
+    let calls_extensions = ctx
+        .extensions
+        .as_ref()
+        .is_some_and(|r| r.references(&spec.pattern));
+    let lease_mark = ctx.plan_lease_count();
+    let _lease_guard = LeaseGuard(ctx, lease_mark);
+    let mut p = Planner::new(ctx);
+    p.subst.extend(spec.outer.iter().copied());
+    p.scoped.extend(spec.outer_scoped.iter().copied());
+    if calls_extensions {
+        p.property_inputs.extend(spec.keys.iter().copied());
+        if !spec.unscoped {
+            p.scoped.extend(spec.keys.iter().copied());
+        }
+    }
+    for (k, id) in spec.keys.iter().zip(key) {
+        if !id.is_undef() {
+            p.subst.insert(*k, *id);
+            if !spec.unscoped {
+                p.scoped.insert(*k);
+            }
+        }
+    }
+    let graph = match &spec.graph {
+        ActiveGraph::Var(v) => match p.subst.get(v) {
+            Some(id) => ActiveGraph::Named(*id),
+            None => spec.graph.clone(),
+        },
+        g => g.clone(),
+    };
+    super::lateral_batch::note_lateral_plan();
+    let node = p.plan(&spec.pattern, &graph, Vec::new())?;
+    let (input, _) = execute_materialized(ctx, &node)?;
+    let r = input.as_table();
+    let solutions = r.len();
+    let rows = l.take_rows(group_rows);
+    let joined = match &spec.optional {
+        Some(expr) => {
+            let expr = expr.as_ref().map(|e| p.compile(e, &graph)).transpose()?;
+            let mut note = None;
+            super::exec::left_join(ctx, &rows, r, expr.as_ref(), &mut note)?
+        }
+        None if r.is_empty() => return Ok(solutions),
+        None => join_tables(ctx, &rows, r, &[], false)?,
+    };
+    ctx.check_output(out.len() + joined.len(), vars.len())?;
+    out.append(joined.project(vars));
+    Ok(solutions)
 }
 
 struct LeaseGuard<'a>(&'a Ctx, usize);
