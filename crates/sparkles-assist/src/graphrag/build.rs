@@ -325,23 +325,10 @@ struct CachedSubject {
     next_use: usize,
 }
 
-/// Conservative byte estimate for the physical backing table of a `HashMap<K, V>` with
-/// `cap` usable capacity (hashbrown power-of-two buckets at 7/8 load factor + 1 control byte).
-fn hash_table_bytes<K, V>(cap: usize) -> u64 {
-    if cap == 0 {
-        return 0;
-    }
-    let min_buckets = cap.saturating_mul(8).div_ceil(7).max(4);
-    let buckets = min_buckets
-        .checked_next_power_of_two()
-        .unwrap_or(usize::MAX);
-    let slot = std::mem::size_of::<(K, V)>() + 1;
-    (buckets as u64).saturating_mul(slot as u64)
-}
-
 /// Conservative byte estimate for one cached subject's retained payload (`Vec<Fact>`
-/// backing array, heap strings, and BTreeSet eviction-index overhead). The `HashMap`
-/// backing table is tracked separately and monotonically via [`SubjectFactCache::table_bytes`].
+/// backing array, heap strings, and BTreeSet eviction-index overhead). The flat slot array
+/// (`Vec<Option<CachedSubject>>`) is pre-admitted and accounted in
+/// [`SubjectFactCache::schedule_bytes`].
 fn subject_payload_bytes(facts: &[Fact], vec_cap: usize) -> u64 {
     let vec_bytes = (vec_cap as u64).saturating_mul(std::mem::size_of::<Fact>() as u64);
     let heap_bytes: u64 = facts
@@ -505,18 +492,76 @@ impl StepBytesTree {
     }
 }
 
+/// In-place heapsort that polls `check_cancel` every `PREPARE_CANCEL_STRIDE` sift steps.
+/// Uses O(1) extra memory and guarantees O(n log n) worst-case comparisons.
+fn cancellable_sort_by<T, F>(
+    slice: &mut [T],
+    mut cmp: F,
+    check_cancel: &dyn Fn() -> Result<(), RunError>,
+) -> Result<(), RunError>
+where
+    F: FnMut(&T, &T) -> std::cmp::Ordering,
+{
+    let len = slice.len();
+    if len <= 1 {
+        return Ok(());
+    }
+    let mut work = 0usize;
+    let sift_down = |slice: &mut [T],
+                     mut root: usize,
+                     end: usize,
+                     cmp: &mut F,
+                     work: &mut usize|
+     -> Result<(), RunError> {
+        loop {
+            let left = root * 2 + 1;
+            if left >= end {
+                break;
+            }
+            *work += 1;
+            if (*work).is_multiple_of(PREPARE_CANCEL_STRIDE) {
+                check_cancel()?;
+            }
+            let right = left + 1;
+            let mut largest = root;
+            if cmp(&slice[left], &slice[largest]) == std::cmp::Ordering::Greater {
+                largest = left;
+            }
+            if right < end && cmp(&slice[right], &slice[largest]) == std::cmp::Ordering::Greater {
+                largest = right;
+            }
+            if largest == root {
+                break;
+            }
+            slice.swap(root, largest);
+            root = largest;
+        }
+        Ok(())
+    };
+    for start in (0..(len / 2)).rev() {
+        sift_down(slice, start, len, &mut cmp, &mut work)?;
+    }
+    for end in (1..len).rev() {
+        slice.swap(0, end);
+        sift_down(slice, 0, end, &mut cmp, &mut work)?;
+    }
+    Ok(())
+}
+
 /// Bounded cross-level cache of evidence-filtered facts per multi-use subject under a fixed
-/// authorized build view. Pre-admits schedule, physical `HashMap` backing capacity, and
-/// payload bytes before allocating/retaining, drops payloads/containers before releasing
+/// authorized build view. Pre-admits schedule, flat slot array (`Vec<Option<CachedSubject>>`),
+/// and payload bytes before allocating/retaining, drops payloads/containers before releasing
 /// credit, and evicts entries needed furthest in the future when capped.
 struct SubjectFactCache {
     schedule: Option<SubjectSchedule>,
-    entries: HashMap<u32, CachedSubject>,
+    /// Flat direct-indexed slot array sized once to `num_reused` in `init_schedule`.
+    /// Eliminates `HashMap` tombstone growth and post-insert table-capacity reconciliation.
+    entries: Vec<Option<CachedSubject>>,
+    live_entries: usize,
     /// `(next_use_step, subject_id)` ordered so `last()` is needed furthest in the future.
     eviction: BTreeSet<(usize, u32)>,
     step_bytes: StepBytesTree,
     schedule_bytes: u64,
-    table_bytes: u64,
     payload_bytes: u64,
     used_bytes: u64,
     grant: Option<Arc<sparkles::sparql::pool::PoolGrant>>,
@@ -530,11 +575,11 @@ impl SubjectFactCache {
     fn new(grant: Option<Arc<sparkles::sparql::pool::PoolGrant>>, owns_grant: bool) -> Self {
         Self {
             schedule: None,
-            entries: HashMap::new(),
+            entries: Vec::new(),
+            live_entries: 0,
             eviction: BTreeSet::new(),
             step_bytes: StepBytesTree::default(),
             schedule_bytes: 0,
-            table_bytes: 0,
             payload_bytes: 0,
             used_bytes: 0,
             grant,
@@ -545,10 +590,31 @@ impl SubjectFactCache {
         }
     }
 
-    /// Pre-admit and construct the compact multi-use subject schedule for `nodes` in
-    /// traversal `order`. Skips one-time subjects, polls cancellation on a bounded cadence,
-    /// and falls back cleanly (leaving `schedule = None`) if there is no cross-level reuse
-    /// or the budget/pool cannot admit the schedule.
+    #[cfg(test)]
+    fn init_slots_for_test(&mut self, slots: usize, steps: usize) -> bool {
+        let sched_bytes = (slots as u64)
+            .saturating_mul(std::mem::size_of::<Option<CachedSubject>>() as u64)
+            .saturating_add(((steps + 1) as u64).saturating_mul(std::mem::size_of::<u64>() as u64));
+        if sched_bytes > 0
+            && let Some(g) = &self.grant
+            && g.charge(sched_bytes).is_err()
+        {
+            return false;
+        }
+        let mut entries = Vec::with_capacity(slots);
+        entries.resize_with(slots, || None);
+        self.entries = entries;
+        self.step_bytes = StepBytesTree::new(steps);
+        self.schedule_bytes = sched_bytes;
+        self.used_bytes = self.used_bytes.saturating_add(sched_bytes);
+        debug_assert_eq!(self.used_bytes, self.schedule_bytes + self.payload_bytes);
+        true
+    }
+
+    /// Pre-admit and construct the compact multi-use subject schedule and flat slot array
+    /// for `nodes` in traversal `order`. Skips one-time subjects, polls cancellation on a
+    /// bounded monotonic work cadence, and falls back cleanly (leaving `schedule = None`)
+    /// if there is no cross-level reuse or the budget/pool cannot admit the schedule.
     fn init_schedule(
         &mut self,
         nodes: &[Node],
@@ -597,22 +663,32 @@ impl SubjectFactCache {
         }
         check_cancel()?;
         // Sort by subject ascending, then step descending so popping from the tail yields
-        // ascending traversal steps.
-        refs.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| b.1.cmp(&a.1)));
+        // ascending traversal steps, polling cancellation inside the sort.
+        cancellable_sort_by(
+            &mut refs,
+            |a, b| a.0.cmp(b.0).then_with(|| b.1.cmp(&a.1)),
+            check_cancel,
+        )?;
         check_cancel()?;
 
-        // Count multi-use subjects and exact retained schedule bytes before allocating.
+        // Count multi-use subjects and exact retained schedule + slot-array bytes before allocating.
         let mut num_reused = 0usize;
         let mut reused_steps = 0usize;
         let mut reused_str_bytes = 0u64;
+        let mut scan_work = 0usize;
         let mut pos = 0usize;
         while pos < refs.len() {
-            if pos.is_multiple_of(PREPARE_CANCEL_STRIDE) {
+            scan_work += 1;
+            if scan_work.is_multiple_of(PREPARE_CANCEL_STRIDE) {
                 check_cancel()?;
             }
             let subj = refs[pos].0;
             let mut end = pos + 1;
             while end < refs.len() && refs[end].0 == subj {
+                scan_work += 1;
+                if scan_work.is_multiple_of(PREPARE_CANCEL_STRIDE) {
+                    check_cancel()?;
+                }
                 end += 1;
             }
             let run_len = end - pos;
@@ -628,10 +704,11 @@ impl SubjectFactCache {
             drop(temp_guard);
             return Ok(());
         }
+        let per_reused = std::mem::size_of::<String>()
+            + std::mem::size_of::<(u32, u32)>()
+            + std::mem::size_of::<Option<CachedSubject>>();
         let schedule_bytes = (num_reused as u64)
-            .saturating_mul(
-                (std::mem::size_of::<String>() + std::mem::size_of::<(u32, u32)>()) as u64,
-            )
+            .saturating_mul(per_reused as u64)
             .saturating_add(reused_str_bytes)
             .saturating_add((reused_steps as u64).saturating_mul(std::mem::size_of::<u32>() as u64))
             .saturating_add(
@@ -647,6 +724,8 @@ impl SubjectFactCache {
             drop(temp_guard);
             return Ok(());
         }
+        // Declare `sched_guard` BEFORE retained containers so any early cancellation drops
+        // them before releasing their transient reservation.
         let Some(mut sched_guard) =
             TransientGrantGuard::acquire(self.grant.as_ref(), self.owns_grant, schedule_bytes)
         else {
@@ -661,19 +740,29 @@ impl SubjectFactCache {
         let mut subjects = Vec::with_capacity(num_reused);
         let mut steps = Vec::with_capacity(reused_steps);
         let mut ranges = Vec::with_capacity(num_reused);
+        let mut pop_work = 0usize;
         let mut pos = 0usize;
         while pos < refs.len() {
-            if pos.is_multiple_of(PREPARE_CANCEL_STRIDE) {
+            pop_work += 1;
+            if pop_work.is_multiple_of(PREPARE_CANCEL_STRIDE) {
                 check_cancel()?;
             }
             let subj = refs[pos].0;
             let mut end = pos + 1;
             while end < refs.len() && refs[end].0 == subj {
+                pop_work += 1;
+                if pop_work.is_multiple_of(PREPARE_CANCEL_STRIDE) {
+                    check_cancel()?;
+                }
                 end += 1;
             }
             if end - pos >= 2 {
                 let start = steps.len() as u32;
                 for &(_, step) in &refs[pos..end] {
+                    pop_work += 1;
+                    if pop_work.is_multiple_of(PREPARE_CANCEL_STRIDE) {
+                        check_cancel()?;
+                    }
                     steps.push(step);
                 }
                 let stop = steps.len() as u32;
@@ -682,17 +771,26 @@ impl SubjectFactCache {
             }
             pos = end;
         }
+        let mut entries: Vec<Option<CachedSubject>> = Vec::with_capacity(num_reused);
+        for idx in 0..num_reused {
+            if idx.is_multiple_of(PREPARE_CANCEL_STRIDE) {
+                check_cancel()?;
+            }
+            entries.push(None);
+        }
         let step_bytes = StepBytesTree::new(nodes.len());
         // Drop temporary `refs` BEFORE releasing its transient grant reservation.
         drop(refs);
         drop(temp_guard);
-        // Transfer schedule reservation ownership into `SubjectFactCache`.
+        // Transfer schedule + slot-array reservation ownership into `SubjectFactCache`.
         sched_guard.disarm();
         self.schedule = Some(SubjectSchedule {
             subjects,
             steps,
             ranges,
         });
+        self.entries = entries;
+        self.live_entries = 0;
         self.step_bytes = step_bytes;
         self.schedule_bytes = schedule_bytes;
         self.used_bytes = self.used_bytes.saturating_add(schedule_bytes);
@@ -700,10 +798,7 @@ impl SubjectFactCache {
         {
             self.stats.peak_cache_bytes = self.stats.peak_cache_bytes.max(self.used_bytes);
         }
-        debug_assert_eq!(
-            self.used_bytes,
-            self.schedule_bytes + self.table_bytes + self.payload_bytes
-        );
+        debug_assert_eq!(self.used_bytes, self.schedule_bytes + self.payload_bytes);
         Ok(())
     }
 
@@ -716,21 +811,33 @@ impl SubjectFactCache {
     }
 
     fn contains_id(&self, id: u32) -> bool {
-        self.entries.contains_key(&id)
+        self.entries.get(id as usize).is_some_and(Option::is_some)
     }
 
     fn contains_subject(&self, subject: &str) -> bool {
         self.subject_id(subject)
-            .is_some_and(|id| self.entries.contains_key(&id))
+            .is_some_and(|id| self.contains_id(id))
     }
 
     fn get_by_subject(&self, subject: &str) -> Option<&[Fact]> {
         let id = self.subject_id(subject)?;
-        self.entries.get(&id).map(|e| e.facts.as_slice())
+        self.entries
+            .get(id as usize)?
+            .as_ref()
+            .map(|e| e.facts.as_slice())
     }
 
     fn used_bytes(&self) -> u64 {
         self.used_bytes
+    }
+
+    /// Return any spare pool granules held by an owned grant back to the shared `QueryPool`.
+    fn trim_grant(&self) {
+        if self.owns_grant
+            && let Some(grant) = &self.grant
+        {
+            grant.trim_to_used();
+        }
     }
 
     fn release_bytes(&mut self, bytes: u64) {
@@ -758,9 +865,10 @@ impl SubjectFactCache {
     }
 
     /// Remove `id` from `entries`, drop its `Vec<Fact>` payload BEFORE releasing its
-    /// payload credit, and keep `HashMap` physical backing capacity charged.
+    /// payload credit, and keep the pre-admitted flat slot array in `schedule_bytes`.
     fn remove_id(&mut self, id: u32) {
-        if let Some(entry) = self.entries.remove(&id) {
+        if let Some(entry) = self.entries.get_mut(id as usize).and_then(Option::take) {
+            self.live_entries -= 1;
             let removed = self.eviction.remove(&(entry.next_use, id));
             debug_assert!(removed);
             self.step_bytes.sub(entry.next_use, entry.bytes);
@@ -769,10 +877,7 @@ impl SubjectFactCache {
             drop(entry);
             self.payload_bytes = self.payload_bytes.saturating_sub(payload);
             self.release_bytes(payload);
-            debug_assert_eq!(
-                self.used_bytes,
-                self.schedule_bytes + self.table_bytes + self.payload_bytes
-            );
+            debug_assert_eq!(self.used_bytes, self.schedule_bytes + self.payload_bytes);
         }
     }
 
@@ -780,7 +885,8 @@ impl SubjectFactCache {
         let Some((step, id)) = self.eviction.pop_last() else {
             return false;
         };
-        if let Some(entry) = self.entries.remove(&id) {
+        if let Some(entry) = self.entries.get_mut(id as usize).and_then(Option::take) {
+            self.live_entries -= 1;
             debug_assert_eq!(entry.next_use, step);
             self.step_bytes.sub(step, entry.bytes);
             let payload = entry.bytes;
@@ -792,27 +898,9 @@ impl SubjectFactCache {
             {
                 self.stats.evictions += 1;
             }
-            debug_assert_eq!(
-                self.used_bytes,
-                self.schedule_bytes + self.table_bytes + self.payload_bytes
-            );
+            debug_assert_eq!(self.used_bytes, self.schedule_bytes + self.payload_bytes);
         }
         true
-    }
-
-    /// Free the empty `HashMap` backing table and release `table_bytes` only after
-    /// replacing and dropping the container.
-    fn release_empty_table(&mut self) {
-        if self.entries.is_empty() && self.table_bytes > 0 {
-            drop(std::mem::take(&mut self.entries));
-            let freed = self.table_bytes;
-            self.table_bytes = 0;
-            self.release_bytes(freed);
-            debug_assert_eq!(
-                self.used_bytes,
-                self.schedule_bytes + self.table_bytes + self.payload_bytes
-            );
-        }
     }
 
     /// Advance a cached subject after `current_step`, retiring it immediately once it has
@@ -822,7 +910,7 @@ impl SubjectFactCache {
             self.remove_id(id);
             return;
         };
-        if let Some(entry) = self.entries.get_mut(&id) {
+        if let Some(entry) = self.entries.get_mut(id as usize).and_then(Option::as_mut) {
             let removed = self.eviction.remove(&(entry.next_use, id));
             debug_assert!(removed && entry.next_use == current_step);
             self.step_bytes.sub(entry.next_use, entry.bytes);
@@ -833,22 +921,35 @@ impl SubjectFactCache {
     }
 
     /// Evict furthest-future entries until `used_bytes <= limit`, leaving entries needed
-    /// at or before `min_step` intact.
-    fn shrink_above_step(&mut self, limit: u64, min_step: usize) {
+    /// at or before `min_step` intact and polling cancellation every `PREPARE_CANCEL_STRIDE`
+    /// evictions.
+    fn shrink_above_step(
+        &mut self,
+        limit: u64,
+        min_step: usize,
+        check_cancel: &dyn Fn() -> Result<(), RunError>,
+    ) -> Result<(), RunError> {
         let mut evicted = false;
+        let mut evict_steps = 0usize;
         while self.used_bytes > limit
             && self
                 .eviction
                 .last()
                 .is_some_and(|&(step, _)| step > min_step)
         {
+            evict_steps += 1;
+            if evict_steps.is_multiple_of(PREPARE_CANCEL_STRIDE) {
+                if evicted
+                    && self.owns_grant
+                    && let Some(grant) = &self.grant
+                {
+                    grant.trim_to_used();
+                }
+                check_cancel()?;
+            }
             if !self.evict_furthest() {
                 break;
             }
-            evicted = true;
-        }
-        if self.used_bytes > limit && self.entries.is_empty() {
-            self.release_empty_table();
             evicted = true;
         }
         if evicted
@@ -857,20 +958,33 @@ impl SubjectFactCache {
         {
             grant.trim_to_used();
         }
+        Ok(())
     }
 
-    /// Evict furthest-future entries (then empty backing table, then schedule if still
-    /// over `limit`) until `used_bytes <= limit`.
-    fn shrink_to(&mut self, limit: u64) {
+    /// Evict furthest-future entries (then schedule and slot array if still over `limit`)
+    /// until `used_bytes <= limit`, polling cancellation every `PREPARE_CANCEL_STRIDE`
+    /// evictions.
+    fn shrink_to(
+        &mut self,
+        limit: u64,
+        check_cancel: &dyn Fn() -> Result<(), RunError>,
+    ) -> Result<(), RunError> {
         let mut evicted = false;
+        let mut evict_steps = 0usize;
         while self.used_bytes > limit {
+            evict_steps += 1;
+            if evict_steps.is_multiple_of(PREPARE_CANCEL_STRIDE) {
+                if evicted
+                    && self.owns_grant
+                    && let Some(grant) = &self.grant
+                {
+                    grant.trim_to_used();
+                }
+                check_cancel()?;
+            }
             if !self.evict_furthest() {
                 break;
             }
-            evicted = true;
-        }
-        if self.used_bytes > limit && self.entries.is_empty() {
-            self.release_empty_table();
             evicted = true;
         }
         if self.used_bytes > limit && self.schedule_bytes > 0 {
@@ -881,8 +995,8 @@ impl SubjectFactCache {
             drop(std::mem::take(&mut self.schedule));
             drop(std::mem::take(&mut self.step_bytes));
             let freed = self.used_bytes;
+            self.live_entries = 0;
             self.payload_bytes = 0;
-            self.table_bytes = 0;
             self.schedule_bytes = 0;
             self.release_bytes(freed);
             self.disabled = true;
@@ -895,22 +1009,23 @@ impl SubjectFactCache {
             grant.trim_to_used();
         }
         debug_assert!(self.used_bytes <= limit);
+        Ok(())
     }
 
-    /// Drop every cached payload, backing table, and schedule container BEFORE releasing
+    /// Drop every cached payload, flat slot array, and schedule container BEFORE releasing
     /// budget/pool credit, and disable further caching for this run.
     fn clear_and_disable(&mut self) {
         #[cfg(test)]
         {
-            self.stats.evictions += self.entries.len();
+            self.stats.evictions += self.live_entries;
         }
         drop(std::mem::take(&mut self.entries));
         drop(std::mem::take(&mut self.eviction));
         drop(std::mem::take(&mut self.schedule));
         drop(std::mem::take(&mut self.step_bytes));
         let bytes = self.used_bytes;
+        self.live_entries = 0;
         self.payload_bytes = 0;
-        self.table_bytes = 0;
         self.schedule_bytes = 0;
         self.release_bytes(bytes);
         if self.owns_grant
@@ -919,14 +1034,6 @@ impl SubjectFactCache {
             grant.trim_to_used();
         }
         self.disabled = true;
-    }
-
-    fn predicted_table_growth(&self) -> u64 {
-        if self.entries.len() < self.entries.capacity() {
-            return 0;
-        }
-        let next_cap = self.entries.capacity().saturating_mul(2).max(4);
-        hash_table_bytes::<u32, CachedSubject>(next_cap).saturating_sub(self.table_bytes)
     }
 
     /// Pre-admit and retain `facts` for subject `id` (next needed at `next_use`) under
@@ -940,8 +1047,10 @@ impl SubjectFactCache {
         limit: u64,
         check_cancel: &dyn Fn() -> Result<(), RunError>,
     ) -> Result<(), RunError> {
-        if self.disabled || limit == 0 || self.entries.contains_key(&id) {
-            if !self.entries.contains_key(&id) {
+        let slot = id as usize;
+        if self.disabled || limit == 0 || slot >= self.entries.len() || self.entries[slot].is_some()
+        {
+            if slot < self.entries.len() && self.entries[slot].is_none() {
                 #[cfg(test)]
                 {
                     self.stats.skipped_for_budget += 1;
@@ -950,8 +1059,15 @@ impl SubjectFactCache {
             return Ok(());
         }
         facts.shrink_to_fit();
+        for f in &mut facts {
+            f.s.shrink_to_fit();
+            f.p.shrink_to_fit();
+            f.o.shrink_to_fit();
+            if let Some(r) = &mut f.reifier {
+                r.shrink_to_fit();
+            }
+        }
         let payload = subject_payload_bytes(&facts, facts.capacity());
-        let mut table_growth = self.predicted_table_growth();
         if self.schedule_bytes.saturating_add(payload) > limit {
             #[cfg(test)]
             {
@@ -959,26 +1075,8 @@ impl SubjectFactCache {
             }
             return Ok(());
         }
-        if self
-            .used_bytes
-            .saturating_add(payload)
-            .saturating_add(table_growth)
-            > limit
-        {
-            // When `entries` has no allocated capacity yet, no eviction can create a free slot.
-            if self.entries.capacity() == 0 {
-                #[cfg(test)]
-                {
-                    self.stats.skipped_for_budget += 1;
-                }
-                return Ok(());
-            }
-            // Evicting at least one entry opens a slot in `entries`, eliminating table growth.
-            let needed = if self.used_bytes.saturating_add(payload) > limit {
-                self.used_bytes.saturating_add(payload) - limit
-            } else {
-                1
-            };
+        if self.used_bytes.saturating_add(payload) > limit {
+            let needed = self.used_bytes.saturating_add(payload) - limit;
             if self.reclaimable_after(next_use) < needed {
                 #[cfg(test)]
                 {
@@ -987,11 +1085,7 @@ impl SubjectFactCache {
                 return Ok(());
             }
             let mut evict_steps = 0usize;
-            while self
-                .used_bytes
-                .saturating_add(payload)
-                .saturating_add(self.predicted_table_growth())
-                > limit
+            while self.used_bytes.saturating_add(payload) > limit
                 && self
                     .eviction
                     .last()
@@ -1010,13 +1104,7 @@ impl SubjectFactCache {
             {
                 grant.trim_to_used();
             }
-            table_growth = self.predicted_table_growth();
-            if self
-                .used_bytes
-                .saturating_add(payload)
-                .saturating_add(table_growth)
-                > limit
-            {
+            if self.used_bytes.saturating_add(payload) > limit {
                 #[cfg(test)]
                 {
                     self.stats.skipped_for_budget += 1;
@@ -1024,11 +1112,10 @@ impl SubjectFactCache {
                 return Ok(());
             }
         }
-        let mut charge = payload.saturating_add(table_growth);
         if let Some(grant) = self.grant.clone() {
             let mut evict_steps = 0usize;
             loop {
-                match grant.charge(charge) {
+                match grant.charge(payload) {
                     Ok(()) => break,
                     Err(_) => {
                         #[cfg(test)]
@@ -1054,73 +1141,40 @@ impl SubjectFactCache {
                         if self.owns_grant {
                             grant.trim_to_used();
                         }
-                        table_growth = self.predicted_table_growth();
-                        charge = payload.saturating_add(table_growth);
                     }
                 }
             }
         }
-        self.entries.insert(
-            id,
-            CachedSubject {
-                facts,
-                bytes: payload,
-                next_use,
-            },
-        );
+        self.entries[slot] = Some(CachedSubject {
+            facts,
+            bytes: payload,
+            next_use,
+        });
+        self.live_entries += 1;
         self.eviction.insert((next_use, id));
         self.step_bytes.add(next_use, payload);
         self.payload_bytes = self.payload_bytes.saturating_add(payload);
-        self.used_bytes = self.used_bytes.saturating_add(charge);
-        // Reconcile actual physical `HashMap` backing capacity after insertion.
-        let actual_table = hash_table_bytes::<u32, CachedSubject>(self.entries.capacity());
-        let charged_table = self.table_bytes.saturating_add(table_growth);
-        if actual_table < charged_table {
-            let excess = charged_table - actual_table;
-            self.table_bytes = actual_table;
-            self.release_bytes(excess);
-        } else if actual_table > charged_table {
-            let extra = actual_table - charged_table;
-            self.table_bytes = actual_table;
-            let fits = self.used_bytes.saturating_add(extra) <= limit
-                && self.grant.as_ref().is_none_or(|g| g.charge(extra).is_ok());
-            if fits {
-                self.used_bytes = self.used_bytes.saturating_add(extra);
-            } else {
-                // Roll back the entry payload (dropping it before releasing credit),
-                // while keeping actual backing capacity accounted for.
-                self.remove_id(id);
-                if let Some(grant) = &self.grant {
-                    let _ = grant.charge(extra);
-                }
-                self.used_bytes = self.used_bytes.saturating_add(extra);
-            }
-        } else {
-            self.table_bytes = actual_table;
-        }
+        self.used_bytes = self.used_bytes.saturating_add(payload);
         #[cfg(test)]
         {
             self.stats.peak_cache_bytes = self.stats.peak_cache_bytes.max(self.used_bytes);
         }
-        debug_assert_eq!(
-            self.used_bytes,
-            self.schedule_bytes + self.table_bytes + self.payload_bytes
-        );
+        debug_assert_eq!(self.used_bytes, self.schedule_bytes + self.payload_bytes);
         Ok(())
     }
 }
 
 impl Drop for SubjectFactCache {
     fn drop(&mut self) {
-        // Drop all retained payloads, tables, and schedule containers BEFORE releasing
-        // budget/pool grant credit.
+        // Drop all retained payloads, flat slot array, and schedule containers BEFORE
+        // releasing budget/pool grant credit.
         drop(std::mem::take(&mut self.entries));
         drop(std::mem::take(&mut self.eviction));
         drop(std::mem::take(&mut self.schedule));
         drop(std::mem::take(&mut self.step_bytes));
         let bytes = self.used_bytes;
+        self.live_entries = 0;
         self.payload_bytes = 0;
-        self.table_bytes = 0;
         self.schedule_bytes = 0;
         self.release_bytes(bytes);
         if self.owns_grant
@@ -1131,24 +1185,80 @@ impl Drop for SubjectFactCache {
     }
 }
 
+/// Borrowed or filtered slice of member IRIs within one original `CHUNK`-sized slice.
+/// Avoids cloning member IRI strings on every community query.
+enum MemberChunk<'a> {
+    /// Whole original `CHUNK`-sized slice (zero allocation and zero string cloning).
+    Borrowed(&'a [String]),
+    /// Filtered subset of one original slice borrowing `&'a str` directly (zero string cloning).
+    Filtered(Vec<&'a str>),
+}
+
+impl<'a> MemberChunk<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(s) => s.len(),
+            Self::Filtered(v) => v.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn iri_list(&self) -> String {
+        match self {
+            Self::Borrowed(s) => iri_list(s),
+            Self::Filtered(v) => v.join(" "),
+        }
+    }
+
+    fn insert_into_set(&self, set: &mut HashSet<&'a str>) {
+        match self {
+            Self::Borrowed(s) => {
+                for m in *s {
+                    set.insert(m.as_str());
+                }
+            }
+            Self::Filtered(v) => {
+                for &m in v {
+                    set.insert(m);
+                }
+            }
+        }
+    }
+}
+
 /// Filter misses within each original `CHUNK`-sized slice of `members` (skipping chunks
 /// with zero misses) so separate original chunks are never combined into a single SPARQL
-/// query that could exceed per-query row budgets.
-fn missing_chunks(
-    members: &[String],
+/// query that could exceed per-query row budgets. Borrows original slices when every
+/// member in a chunk is missing, and borrows `&str` without cloning when partially filtered.
+fn missing_chunks<'a>(
+    members: &'a [String],
     mut is_missing: impl FnMut(&str) -> bool,
     check_cancel: &dyn Fn() -> Result<(), RunError>,
-) -> Result<Vec<Vec<String>>, RunError> {
+) -> Result<Vec<MemberChunk<'a>>, RunError> {
     let mut chunks = Vec::new();
     for orig_chunk in members.chunks(CHUNK) {
         check_cancel()?;
-        let misses: Vec<String> = orig_chunk
-            .iter()
-            .filter(|m| is_missing(m.as_str()))
-            .cloned()
-            .collect();
-        if !misses.is_empty() {
-            chunks.push(misses);
+        if let Some(first_hit) = orig_chunk.iter().position(|m| !is_missing(m.as_str())) {
+            let mut misses: Vec<&'a str> = Vec::new();
+            if first_hit > 0 {
+                misses.reserve(orig_chunk.len() - 1);
+                for m in &orig_chunk[..first_hit] {
+                    misses.push(m.as_str());
+                }
+            }
+            for m in &orig_chunk[first_hit + 1..] {
+                if is_missing(m.as_str()) {
+                    misses.push(m.as_str());
+                }
+            }
+            if !misses.is_empty() {
+                chunks.push(MemberChunk::Filtered(misses));
+            }
+        } else if !orig_chunk.is_empty() {
+            chunks.push(MemberChunk::Borrowed(orig_chunk));
         }
     }
     Ok(chunks)
@@ -2029,14 +2139,14 @@ impl Run<'_> {
             // Direct single-vector uncached path when cross-level caching is inactive
             // (zero cap, single-level / no-reuse hierarchy, or disabled after pressure).
             if !cache.is_active() {
-                let chunks = if graphs.is_empty() {
+                let read = if graphs.is_empty() || nodes[i].members.is_empty() {
                     Vec::new()
                 } else {
-                    missing_chunks(&nodes[i].members, |_| true, &check_cancel)?
-                };
-                let read = if chunks.is_empty() {
-                    Vec::new()
-                } else {
+                    let chunks: Vec<MemberChunk<'_>> = nodes[i]
+                        .members
+                        .chunks(CHUNK)
+                        .map(MemberChunk::Borrowed)
+                        .collect();
                     self.facts_of_chunks_raw(
                         view,
                         &fact_opts,
@@ -2048,6 +2158,7 @@ impl Run<'_> {
                     )
                     .map_err(run_error)?
                 };
+                cache.trim_grant();
                 let facts: Vec<Fact> = match ev.as_mut() {
                     None => read.into_iter().map(|(f, _)| f).collect(),
                     Some(e) => {
@@ -2065,6 +2176,7 @@ impl Run<'_> {
                                         cache.stats.peak_combined_bytes.max(ev_after);
                                 }
                                 let _ = remaining;
+                                Ok(())
                             })?;
                         }
                         read.into_iter()
@@ -2080,7 +2192,8 @@ impl Run<'_> {
             }
 
             // Preserve original 400-member chunk boundaries when filtering cache misses
-            // so separate chunks are never merged into one SPARQL query.
+            // so separate chunks are never merged into one SPARQL query. Borrows member
+            // IRI slices without cloning strings.
             let mut miss_chunks = if graphs.is_empty() {
                 Vec::new()
             } else {
@@ -2090,7 +2203,7 @@ impl Run<'_> {
                     &check_cancel,
                 )?
             };
-            let mut miss_count: usize = miss_chunks.iter().map(Vec::len).sum();
+            let mut miss_count: usize = miss_chunks.iter().map(MemberChunk::len).sum();
             let mut all_misses = miss_count == nodes[i].members.len();
             let read = if miss_chunks.is_empty() {
                 Vec::new()
@@ -2116,7 +2229,11 @@ impl Run<'_> {
                             cache.stats.pool_refusals += 1;
                         }
                         cache.clear_and_disable();
-                        miss_chunks = missing_chunks(&nodes[i].members, |_| true, &check_cancel)?;
+                        miss_chunks = nodes[i]
+                            .members
+                            .chunks(CHUNK)
+                            .map(MemberChunk::Borrowed)
+                            .collect();
                         miss_count = nodes[i].members.len();
                         all_misses = true;
                         self.facts_of_chunks_raw(
@@ -2133,6 +2250,7 @@ impl Run<'_> {
                     Err(e) => return Err(run_error(e)),
                 }
             };
+            cache.trim_grant();
             let mut hit_evicted = false;
             let mut filtered: Vec<Fact> = match ev.as_mut() {
                 None => read.into_iter().map(|(f, _)| f).collect(),
@@ -2147,10 +2265,10 @@ impl Run<'_> {
                     if !keys.is_empty() {
                         e.read_with_reclaim(&keys, &mut |remaining| {
                             let target = base_limit.min(remaining);
-                            cache.shrink_above_step(target, k);
+                            cache.shrink_above_step(target, k, &check_cancel)?;
                             if cache.used_bytes() > target {
                                 hit_evicted = true;
-                                cache.shrink_to(target);
+                                cache.shrink_to(target, &check_cancel)?;
                             }
                             #[cfg(test)]
                             {
@@ -2160,6 +2278,7 @@ impl Run<'_> {
                                 cache.stats.peak_combined_bytes =
                                     cache.stats.peak_combined_bytes.max(combined);
                             }
+                            Ok(())
                         })?;
                     }
                     read.into_iter()
@@ -2174,9 +2293,7 @@ impl Run<'_> {
             if !all_misses && hit_evicted && !graphs.is_empty() {
                 let mut miss_set: HashSet<&str> = HashSet::with_capacity(miss_count);
                 for chunk in &miss_chunks {
-                    for m in chunk {
-                        miss_set.insert(m.as_str());
-                    }
+                    chunk.insert_into_set(&mut miss_set);
                 }
                 let evicted_chunks = missing_chunks(
                     &nodes[i].members,
@@ -2184,7 +2301,7 @@ impl Run<'_> {
                     &check_cancel,
                 )?;
                 if !evicted_chunks.is_empty() {
-                    let evicted_count: usize = evicted_chunks.iter().map(Vec::len).sum();
+                    let evicted_count: usize = evicted_chunks.iter().map(MemberChunk::len).sum();
                     miss_count += evicted_count;
                     all_misses = miss_count == nodes[i].members.len();
                     let extra_read = match self.facts_of_chunks_raw(
@@ -2228,6 +2345,7 @@ impl Run<'_> {
                         }
                         Err(e) => return Err(run_error(e)),
                     };
+                    cache.trim_grant();
                     match ev.as_mut() {
                         None => filtered.extend(extra_read.into_iter().map(|(f, _)| f)),
                         Some(e) => {
@@ -2239,7 +2357,7 @@ impl Run<'_> {
                             if !extra_keys.is_empty() {
                                 e.read_with_reclaim(&extra_keys, &mut |remaining| {
                                     let target = base_limit.min(remaining);
-                                    cache.shrink_to(target);
+                                    cache.shrink_to(target, &check_cancel)?;
                                     #[cfg(test)]
                                     {
                                         let ev_after = run_limit_bytes.saturating_sub(remaining);
@@ -2248,6 +2366,7 @@ impl Run<'_> {
                                         cache.stats.peak_combined_bytes =
                                             cache.stats.peak_combined_bytes.max(combined);
                                     }
+                                    Ok(())
                                 })?;
                             }
                             filtered.extend(
@@ -2264,6 +2383,7 @@ impl Run<'_> {
                     filtered.dedup();
                 }
             }
+            drop(miss_chunks);
 
             #[cfg(test)]
             {
@@ -2281,7 +2401,7 @@ impl Run<'_> {
                         Some(e) => base_limit.min(e.remaining_bytes()),
                         None => base_limit,
                     };
-                    cache.shrink_to(effective_limit);
+                    cache.shrink_to(effective_limit, &check_cancel)?;
                     if cache.is_active() {
                         let mut it = filtered.into_iter().peekable();
                         let mut work = 0usize;
@@ -2473,7 +2593,7 @@ impl Run<'_> {
                     Some(e) => base_limit.min(e.remaining_bytes()),
                     None => base_limit,
                 };
-                cache.shrink_to(effective_limit);
+                cache.shrink_to(effective_limit, &check_cancel)?;
                 if cache.is_active() {
                     for (idx, (id, next, m)) in to_admit.into_iter().enumerate() {
                         if idx.is_multiple_of(PREPARE_CANCEL_STRIDE) {
@@ -2719,7 +2839,7 @@ impl Run<'_> {
         view: &BuildView,
         opts: &QueryOptions,
         graphs: &[String],
-        chunks: &[Vec<String>],
+        chunks: &[MemberChunk<'_>],
         output: Option<&str>,
         #[cfg(test)] mut stats: Option<&mut SubjectFactStats>,
     ) -> Result<Vec<(Fact, Origin)>, sparkles::Error> {
@@ -2773,7 +2893,7 @@ impl Run<'_> {
             let q = format!(
                 "SELECT ?s ?p ?o (MIN(?rf) AS ?r){origin} WHERE {{ VALUES ?g {{ {} }} VALUES ?s {{ {} }} GRAPH ?g {{ ?s ?p ?o OPTIONAL {{ ?rf <{}> <<( ?s ?p ?o )>> FILTER(isIRI(?rf)) }} }} FILTER(?p != <{}> && !isBlank(?o) && !isTRIPLE(?o)) {filter} }} GROUP BY ?s ?p ?o",
                 iri_list(graphs),
-                iri_list(chunk),
+                chunk.iri_list(),
                 REIFIES,
                 store::RDF_TYPE
             );
@@ -2811,7 +2931,8 @@ impl Run<'_> {
         members: &[String],
         output: Option<&str>,
     ) -> Result<Vec<(Fact, Origin)>, RunError> {
-        let chunks: Vec<Vec<String>> = members.chunks(CHUNK).map(|c| c.to_vec()).collect();
+        let chunks: Vec<MemberChunk<'_>> =
+            members.chunks(CHUNK).map(MemberChunk::Borrowed).collect();
         self.facts_of_chunks_raw(view, opts, graphs, &chunks, output, None)
             .map_err(run_error)
     }

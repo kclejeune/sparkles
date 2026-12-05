@@ -310,7 +310,7 @@ impl Evidence {
 
     /// Charge `bytes` to the run's allowance before they are kept.
     pub fn charge(&mut self, bytes: u64) -> Result<(), RunError> {
-        self.charge_with_reclaim(bytes, &mut |_| {})
+        self.charge_with_reclaim(bytes, &mut |_| Ok(()))
     }
 
     /// Charge `bytes` to the run's allowance, invoking `reclaim(remaining_bytes)` before
@@ -318,7 +318,7 @@ impl Evidence {
     fn charge_with_reclaim(
         &mut self,
         bytes: u64,
-        reclaim: &mut dyn FnMut(u64),
+        reclaim: &mut dyn FnMut(u64) -> Result<(), RunError>,
     ) -> Result<(), RunError> {
         let spent = self.spent.saturating_add(bytes);
         if spent > self.limits.bytes {
@@ -327,7 +327,7 @@ impl Evidence {
                 self.limits.bytes
             )));
         }
-        reclaim(self.limits.bytes - spent);
+        reclaim(self.limits.bytes - spent)?;
         self.spent = spent;
         Ok(())
     }
@@ -350,14 +350,14 @@ impl Evidence {
 
     /// The position of a pair, kept on first use.
     pub fn intern(&mut self, claim: &str, decision: &str) -> Result<u32, RunError> {
-        self.intern_with_reclaim(claim, decision, &mut |_| {})
+        self.intern_with_reclaim(claim, decision, &mut |_| Ok(()))
     }
 
     fn intern_with_reclaim(
         &mut self,
         claim: &str,
         decision: &str,
-        reclaim: &mut dyn FnMut(u64),
+        reclaim: &mut dyn FnMut(u64) -> Result<(), RunError>,
     ) -> Result<u32, RunError> {
         if let Some(&i) = self.by_claim.get(claim)
             && self.pairs[i as usize].1 == decision
@@ -398,7 +398,7 @@ impl Evidence {
     /// live acceptance supports that project it when the principal may see the claim's
     /// occurrence and it is accepted, with its current decision.
     pub fn read(&mut self, triples: &[TripleKey]) -> Result<(), RunError> {
-        self.read_with_reclaim(triples, &mut |_| {})
+        self.read_with_reclaim(triples, &mut |_| Ok(()))
     }
 
     /// Like [`Evidence::read`], invoking `reclaim(remaining_bytes)` before every byte
@@ -407,7 +407,7 @@ impl Evidence {
     pub(super) fn read_with_reclaim(
         &mut self,
         triples: &[TripleKey],
-        reclaim: &mut dyn FnMut(u64),
+        reclaim: &mut dyn FnMut(u64) -> Result<(), RunError>,
     ) -> Result<(), RunError> {
         let todo: Vec<(TripleKey, oxrdf::Triple)> = {
             let mut seen = BTreeSet::new();
