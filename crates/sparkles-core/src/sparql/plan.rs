@@ -5531,9 +5531,12 @@ impl<'a> Planner<'a> {
             .find_map(|f| equality_key(f, &a, &b))
         {
             ComponentKey::Equality(x, y)
-        } else if !filters
-            .iter()
-            .any(|f| super::exprcache::observable(self.ctx, f).is_some())
+        } else if self.ctx.source_preparation.is_none()
+            && !filters
+                .iter()
+                .any(|f| super::exprcache::observable(self.ctx, f).is_some())
+            && !super::join::inequality::node_observable(self.ctx, &a)
+            && !super::join::inequality::node_observable(self.ctx, &b)
             && let Some(choice) = super::join::inequality::plan_inner_range(filters, &a, &b, bound)
         {
             ComponentKey::Range(choice)
@@ -5591,13 +5594,6 @@ impl<'a> Planner<'a> {
                 })
             }
             ComponentKey::Range(choice) => {
-                if self.branch_payload.borrow().is_some()
-                    && let Some(credit) = self.planning_scratch(|layout| {
-                        layout.slots::<super::join::inequality::RangeBound>(choice.max_bounds)
-                    })?
-                {
-                    self.retain_planning(credit);
-                }
                 let (probe, build) = if choice.swap { (b, a) } else { (a, b) };
                 let spec =
                     super::join::inequality::build_inner_range_spec(&expr, &probe, &build, choice);
@@ -6110,21 +6106,16 @@ impl<'a> Planner<'a> {
     }
     fn plan_left_join(&self, l: Node, r: Node, expr: Option<Expr>) -> Result<Node> {
         if !l.is_empty()
+            && self.ctx.source_preparation.is_none()
             && self.ctx.opt.keyed_left_join
             && !self.ctx.calls_extensions
             && !l.vars.iter().any(|v| r.vars.contains(v))
             && let Some(e) = &expr
             && equality_key(e, &l, &r).is_none()
             && super::exprcache::observable(self.ctx, e).is_none()
+            && !super::join::inequality::node_observable(self.ctx, &r)
             && let Some(choice) = super::join::inequality::plan_expr_range(e, &l, &r)
         {
-            if self.branch_payload.borrow().is_some()
-                && let Some(credit) = self.planning_scratch(|layout| {
-                    layout.slots::<super::join::inequality::RangeBound>(choice.max_bounds)
-                })?
-            {
-                self.retain_planning(credit);
-            }
             let spec = super::join::inequality::build_expr_range_spec(e, &l, &r, choice);
             return Ok(super::join::inequality::range_left_join(
                 l,

@@ -665,26 +665,51 @@ fn dense_eager_range_join_charges_accumulated_pairs_within_budget() {
     }
     load(&store, data);
 
+    // Use COUNT(*) so result Term decoding does not dominate memory over the join peak.
     let q = "PREFIX ex: <http://example.org/>
-        SELECT ?l ?r WHERE {
+        SELECT (COUNT(*) AS ?n) WHERE {
           ?l ex:t1 ?a .
           ?r ex:t2 ?b .
           FILTER(?b >= ?a && ?b <= ?a)
         }";
-    // 192 KiB easily fits both 250-row inputs and the 250-row RangeIndex, but cannot hold
-    // 62,500 accumulated output pairs + materialized output.
+    // 62,500 rows x 4 join cols (?l, ?a, ?r, ?b) = 2,000,000 bytes for output IDs alone,
+    // plus 500,000 bytes for the accumulated (lp, rp) pair lease = 2,500,000 bytes peak.
+    // Setting max_memory_bytes = 2,250,000 sits strictly between output_ids_only and
+    // output_ids + pair_lease, proving the pair lease is charged through materialization.
     let tight = QueryOptions {
-        max_memory_bytes: Some(192 << 10),
+        max_memory_bytes: Some(2_250_000),
         no_cache: true,
         ..Default::default()
     };
     let err = query(store.snapshot(), q, &tight)
         .err()
-        .expect("dense eager output pairs must be refused under 192 KiB budget");
+        .expect("dense eager output + pair lease peak must exceed 2.25 MB budget");
     let msg = err.to_string().to_ascii_lowercase();
     assert!(
         msg.contains("memory") || msg.contains("budget") || msg.contains("limit"),
         "expected memory/budget refusal, got: {err}"
+    );
+
+    // With room for both output IDs and the pair lease (3.5 MB), the same query succeeds
+    // and records a peak >= 2,500,000 bytes.
+    let roomy = QueryOptions {
+        max_memory_bytes: Some(3_500_000),
+        no_cache: true,
+        ..Default::default()
+    };
+    let ok = query(store.snapshot(), q, &roomy).unwrap();
+    let rows = ok.rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    let first = rows.into_iter().next().unwrap();
+    assert!(
+        format!("{:?}", first.values()[0]).contains("62500"),
+        "expected COUNT(*) = 62500, got {:?}",
+        first.values()
+    );
+    assert!(
+        ok.mem_peak_bytes >= 2_500_000,
+        "expected peak >= 2,500,000 bytes (output IDs + pair lease), got {}",
+        ok.mem_peak_bytes
     );
 }
 
@@ -777,4 +802,61 @@ fn empty_probe_short_circuits_build_side_in_eager_and_cursor() {
         r_opt.plan()
     );
     assert!(strict_cursor_rows(&store, q_opt, &opts_optional(100_000, true), 16).is_empty());
+}
+
+#[test]
+fn empty_left_optional_still_evaluates_observable_right_subtree() {
+    let store = integer_fixture();
+    let q = "PREFIX ex: <http://example.org/>
+        PREFIX se: <http://jena.apache.org/service-enhancer#>
+        SELECT ?l ?r ?removed WHERE {
+          { SELECT ?l ?a WHERE { ?l ex:lv ?a . FILTER(?a < -1000) } }
+          OPTIONAL {
+            ?r ex:rv ?b .
+            BIND(se:cacheRm() AS ?removed)
+            FILTER(?b >= ?a && ?b <= ?a + 2)
+          }
+        }";
+
+    // Without service_cache_mgmt, evaluating se:cacheRm() on the right side MUST fail with
+    // NotPermitted (if the empty left side had skipped child 1, this would silently return 0 rows).
+    let no_mgmt = QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+    let err = query(store.snapshot(), q, &no_mgmt)
+        .err()
+        .expect("observable right subtree must not be skipped on empty left OPTIONAL");
+    assert!(
+        err.to_string().contains("se:cacheRm"),
+        "expected se:cacheRm permission error proving right subtree ran, got: {err}"
+    );
+
+    // With service_cache_mgmt enabled, the right subtree evaluates (not skipped) and yields 0 rows.
+    let with_mgmt = QueryOptions {
+        no_cache: true,
+        service_cache_mgmt: true,
+        ..Default::default()
+    };
+    let r = query(store.snapshot(), q, &with_mgmt).unwrap();
+    assert!(r.rows().unwrap().is_empty());
+    let mut todo = vec![r.plan()];
+    let mut saw_opt = false;
+    while let Some(p) = todo.pop() {
+        if p.operator == "OptionalJoin" {
+            saw_opt = true;
+            assert!(
+                p.children[1]
+                    .fidelity
+                    .as_ref()
+                    .and_then(|f| f.skipped.as_deref())
+                    .is_none(),
+                "observable right subtree must not be skipped: {:#?}",
+                p.children[1]
+            );
+            assert!(p.children[1].actual_rows > 0);
+        }
+        todo.extend(&p.children);
+    }
+    assert!(saw_opt, "expected OptionalJoin in plan: {:#?}", r.plan());
 }

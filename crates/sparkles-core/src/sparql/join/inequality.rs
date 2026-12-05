@@ -279,6 +279,38 @@ fn extract_cmp_bound(
     ))
 }
 
+/// Whether evaluating `node` can be observed from outside the query (e.g. extension
+/// callbacks, `se:cacheRm()`, `RAND()`, `SERVICE`, or observable subexpressions), so
+/// skipping it when the probe side is empty would change observable behavior.
+pub(crate) fn node_observable(ctx: &Ctx, node: &Node) -> bool {
+    if ctx.calls_extensions {
+        return true;
+    }
+    let own = match &node.kind {
+        Kind::Service { .. } | Kind::RegisteredProperty(_) | Kind::PropertyFn(_) => true,
+        Kind::Lateral(l) => {
+            l.service.is_some()
+                || crate::sparql::cursor::pattern_observable(&l.pattern)
+                || l.optional
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|e| {
+                        let pat = spargebra::algebra::GraphPattern::Filter {
+                            expr: e.clone(),
+                            inner: Box::new(spargebra::algebra::GraphPattern::Bgp {
+                                patterns: Vec::new(),
+                            }),
+                        };
+                        crate::sparql::cursor::pattern_observable(&pat)
+                    })
+        }
+        _ => crate::sparql::cursor::own_exprs(&node.kind)
+            .into_iter()
+            .any(|e| crate::sparql::exprcache::observable(ctx, e).is_some()),
+    };
+    own || node.children.iter().any(|c| node_observable(ctx, c))
+}
+
 /// Count eligible bounds targeting `target_build_var` in `e` with zero heap allocations,
 /// updating `(has_lower, has_upper, count)`.
 fn count_expr_bounds_for_var(
@@ -835,6 +867,10 @@ pub(crate) fn run_eager(
     if !lay.shared.is_empty() {
         return generic(note);
     }
+    u32::try_from(l.len)
+        .ok()
+        .filter(|&n| n < NO_ROW)
+        .ok_or_else(|| Error::invalid("a range join probe input has too many rows"))?;
     let Some(index) = RangeIndex::new(ctx, r, &l.vars, spec)? else {
         return generic(note);
     };
@@ -854,10 +890,7 @@ pub(crate) fn run_eager(
     };
     let (li, rj, candidates, _pairs_lease) = exec::hash_condition(ctx, &join, &lay, expr)?;
     drop(index);
-    let out_bytes = (li.len() as u64)
-        .saturating_mul(lay.vars.len() as u64)
-        .saturating_mul(8);
-    let _out_charge = ctx.charge(out_bytes)?;
+    let _out_charge = ctx.charge(exec::materialize_bytes(li.len(), lay.vars.len()))?;
     *note = Some(format!(
         "[range on ?{}: {} candidate pairs]",
         ctx.var_name(spec.build_var),
@@ -873,10 +906,10 @@ pub(crate) fn run_eager(
 const SORT_CHECK_INTERVAL: usize = 2048;
 
 #[inline]
-fn sort_tick(ctx: &Ctx, cmp_count: &mut usize) -> Result<()> {
+fn sort_tick(check: &mut impl FnMut() -> Result<()>, cmp_count: &mut usize) -> Result<()> {
     *cmp_count += 1;
     if cmp_count.is_multiple_of(SORT_CHECK_INTERVAL) {
-        ctx.check()?;
+        check()?;
     }
     Ok(())
 }
@@ -885,27 +918,34 @@ fn sort_tick(ctx: &Ctx, cmp_count: &mut usize) -> Result<()> {
 /// ascending. Guarantees `O(n log n)` worst-case time via heapsort depth fallback and
 /// deterministic ordering on duplicate keys via the `row` tiebreaker.
 fn checked_sort_pairs(ctx: &Ctx, slice: &mut [(i64, u32)]) -> Result<()> {
-    ctx.check()?;
+    checked_sort_pairs_with(slice, &mut || ctx.check())
+}
+
+fn checked_sort_pairs_with(
+    slice: &mut [(i64, u32)],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    check()?;
     let n = slice.len();
     if n <= 1 {
         return Ok(());
     }
     let max_depth = 2 * (usize::BITS - n.leading_zeros());
     let mut cmp_count = 0usize;
-    introsort(ctx, slice, max_depth, &mut cmp_count)?;
-    ctx.check()
+    introsort(check, slice, max_depth, &mut cmp_count)?;
+    check()
 }
 
 fn introsort(
-    ctx: &Ctx,
+    check: &mut impl FnMut() -> Result<()>,
     mut slice: &mut [(i64, u32)],
     mut depth_limit: u32,
     cmp_count: &mut usize,
 ) -> Result<()> {
     while slice.len() > 16 {
-        sort_tick(ctx, cmp_count)?;
+        sort_tick(check, cmp_count)?;
         if depth_limit == 0 {
-            return heapsort(ctx, slice, cmp_count);
+            return heapsort(check, slice, cmp_count);
         }
         depth_limit -= 1;
 
@@ -913,13 +953,13 @@ fn introsort(
         let mut i = 0usize;
         let mut j = slice.len() - 1;
         loop {
-            sort_tick(ctx, cmp_count)?;
+            sort_tick(check, cmp_count)?;
             while slice[i] < pivot {
-                sort_tick(ctx, cmp_count)?;
+                sort_tick(check, cmp_count)?;
                 i += 1;
             }
             while slice[j] > pivot {
-                sort_tick(ctx, cmp_count)?;
+                sort_tick(check, cmp_count)?;
                 j -= 1;
             }
             if i >= j {
@@ -931,18 +971,18 @@ fn introsort(
         }
         let split = j + 1;
         if split == 0 || split >= slice.len() {
-            return heapsort(ctx, slice, cmp_count);
+            return heapsort(check, slice, cmp_count);
         }
         let (left, right) = slice.split_at_mut(split);
         if left.len() <= right.len() {
-            introsort(ctx, left, depth_limit, cmp_count)?;
+            introsort(check, left, depth_limit, cmp_count)?;
             slice = right;
         } else {
-            introsort(ctx, right, depth_limit, cmp_count)?;
+            introsort(check, right, depth_limit, cmp_count)?;
             slice = left;
         }
     }
-    insertion_sort(ctx, slice, cmp_count)
+    insertion_sort(check, slice, cmp_count)
 }
 
 #[inline]
@@ -961,12 +1001,16 @@ fn median_of_three(slice: &mut [(i64, u32)]) -> (i64, u32) {
     slice[mid]
 }
 
-fn insertion_sort(ctx: &Ctx, slice: &mut [(i64, u32)], cmp_count: &mut usize) -> Result<()> {
+fn insertion_sort(
+    check: &mut impl FnMut() -> Result<()>,
+    slice: &mut [(i64, u32)],
+    cmp_count: &mut usize,
+) -> Result<()> {
     for i in 1..slice.len() {
-        sort_tick(ctx, cmp_count)?;
+        sort_tick(check, cmp_count)?;
         let mut j = i;
         while j > 0 && slice[j] < slice[j - 1] {
-            sort_tick(ctx, cmp_count)?;
+            sort_tick(check, cmp_count)?;
             slice.swap(j, j - 1);
             j -= 1;
         }
@@ -974,16 +1018,20 @@ fn insertion_sort(ctx: &Ctx, slice: &mut [(i64, u32)], cmp_count: &mut usize) ->
     Ok(())
 }
 
-fn heapsort(ctx: &Ctx, slice: &mut [(i64, u32)], cmp_count: &mut usize) -> Result<()> {
+fn heapsort(
+    check: &mut impl FnMut() -> Result<()>,
+    slice: &mut [(i64, u32)],
+    cmp_count: &mut usize,
+) -> Result<()> {
     fn sift(
-        ctx: &Ctx,
+        check: &mut impl FnMut() -> Result<()>,
         slice: &mut [(i64, u32)],
         mut root: usize,
         end: usize,
         cmp_count: &mut usize,
     ) -> Result<()> {
         while root < end / 2 {
-            sort_tick(ctx, cmp_count)?;
+            sort_tick(check, cmp_count)?;
             let mut child = root * 2 + 1;
             if child + 1 < end && slice[child] < slice[child + 1] {
                 child += 1;
@@ -998,11 +1046,11 @@ fn heapsort(ctx: &Ctx, slice: &mut [(i64, u32)], cmp_count: &mut usize) -> Resul
     }
     let n = slice.len();
     for root in (0..n / 2).rev() {
-        sift(ctx, slice, root, n, cmp_count)?;
+        sift(check, slice, root, n, cmp_count)?;
     }
     for end in (1..n).rev() {
         slice.swap(0, end);
-        sift(ctx, slice, 0, end, cmp_count)?;
+        sift(check, slice, 0, end, cmp_count)?;
     }
     Ok(())
 }
@@ -1256,17 +1304,22 @@ mod tests {
     }
 
     #[test]
-    fn checked_sort_honors_cancellation() {
-        let store = Store::in_memory(StoreOptions::default());
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let mut ctx = Ctx::new(store.snapshot());
-        ctx.cancellation = Some(crate::task::Cancellation::from_flags([flag]));
-        let mut pairs: Vec<(i64, u32)> = (0..4096).map(|i| (i % 2, i as u32)).collect();
-        let err =
-            checked_sort_pairs(&ctx, &mut pairs).expect_err("cancelled sort must abort cleanly");
-        assert!(
-            err.to_string().to_ascii_lowercase().contains("cancel"),
-            "{err}"
-        );
+    fn checked_sort_honors_cancellation_mid_partition() {
+        // Flip cancellation on the 3rd poll (after entry check and initial partition ticks)
+        // while sorting a 16,384-element alternating array to prove partition loop iterations
+        // actively poll cancellation mid-sort.
+        let mut polls = 0usize;
+        let mut pairs: Vec<(i64, u32)> = (0..16_384).map(|i| (i % 2, i as u32)).collect();
+        let err = checked_sort_pairs_with(&mut pairs, &mut || {
+            polls += 1;
+            if polls >= 3 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("mid-sort cancellation must abort cleanly");
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert_eq!(polls, 3);
     }
 }

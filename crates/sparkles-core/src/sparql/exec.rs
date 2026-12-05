@@ -1721,7 +1721,7 @@ fn run_node<'ctx>(
         }
         Kind::RangeLeftJoin { expr, spec } => {
             let l = child(0, infos)?;
-            if l.is_empty() {
+            if l.is_empty() && !super::join::inequality::node_observable(ctx, &n.children[1]) {
                 infos.push(describe(ctx, &n.children[1]).skip(LEFT_EMPTY));
                 Table::empty(n.vars.clone())
             } else {
@@ -1731,7 +1731,7 @@ fn run_node<'ctx>(
         }
         Kind::RangeJoin { expr, spec } => {
             let l = child(0, infos)?;
-            if l.is_empty() {
+            if l.is_empty() && !super::join::inequality::node_observable(ctx, &n.children[1]) {
                 infos.push(describe(ctx, &n.children[1]).skip(LEFT_EMPTY));
                 Table::empty(n.vars.clone())
             } else {
@@ -5081,6 +5081,21 @@ fn compatible(l: &Table, r: &Table, i: usize, j: usize, shared: &[(usize, usize)
 /// column is allocated at exactly the row count, since the algorithm join admits the
 /// table's bytes before it is built and a column grown from empty would take the
 /// allocator's minimum capacity instead for a few rows.
+/// Exact byte footprint allocated by [`materialize`] for `rows` rows and `width` columns,
+/// including `Table::vars`, column `Vec` headers, `hash::columns` gather mapping, and column
+/// payloads.
+pub(super) fn materialize_bytes(rows: usize, width: usize) -> u64 {
+    let meta = (width as u64).saturating_mul(
+        (std::mem::size_of::<VarId>()
+            + std::mem::size_of::<Vec<Id>>()
+            + std::mem::size_of::<(Option<usize>, Option<usize>)>()) as u64,
+    );
+    let data = (rows as u64)
+        .saturating_mul(width as u64)
+        .saturating_mul(std::mem::size_of::<Id>() as u64);
+    meta.saturating_add(data)
+}
+
 pub(super) fn materialize(l: &Table, r: &Table, lay: &JoinLayout, li: &[u32], rj: &[u32]) -> Table {
     let mut t = Table::new(lay.vars.clone());
     for col in &mut t.cols {
@@ -6470,10 +6485,7 @@ fn keyed_join(
     };
     let (li, rj, candidates, _pairs_lease) = hash_condition(ctx, &join, &lay, expr)?;
     drop(index);
-    let out_bytes = (li.len() as u64)
-        .saturating_mul(lay.vars.len() as u64)
-        .saturating_mul(8);
-    let _out_charge = ctx.charge(out_bytes)?;
+    let _out_charge = ctx.charge(materialize_bytes(li.len(), lay.vars.len()))?;
     *note = Some(format!(
         "[keyed on ?{} = ?{}: {} candidate pairs]",
         ctx.var_name(a),
