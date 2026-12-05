@@ -287,7 +287,12 @@ pub(crate) fn node_observable(ctx: &Ctx, node: &Node) -> bool {
         return true;
     }
     let own = match &node.kind {
-        Kind::Service { .. } | Kind::RegisteredProperty(_) | Kind::PropertyFn(_) => true,
+        Kind::Service { .. }
+        | Kind::ViewRead(_)
+        | Kind::AlgoCall(_)
+        | Kind::HistoryChanges(_)
+        | Kind::RegisteredProperty(_)
+        | Kind::PropertyFn(_) => true,
         Kind::Lateral(l) => {
             l.service.is_some()
                 || crate::sparql::cursor::pattern_observable(&l.pattern)

@@ -1723,6 +1723,7 @@ fn run_node<'ctx>(
             let l = child(0, infos)?;
             if l.is_empty() && !super::join::inequality::node_observable(ctx, &n.children[1]) {
                 infos.push(describe(ctx, &n.children[1]).skip(LEFT_EMPTY));
+                let _empty = ctx.charge(materialize_bytes(0, n.vars.len()))?;
                 Table::empty(n.vars.clone())
             } else {
                 let r = child(1, infos)?;
@@ -1733,6 +1734,7 @@ fn run_node<'ctx>(
             let l = child(0, infos)?;
             if l.is_empty() && !super::join::inequality::node_observable(ctx, &n.children[1]) {
                 infos.push(describe(ctx, &n.children[1]).skip(LEFT_EMPTY));
+                let _empty = ctx.charge(materialize_bytes(0, n.vars.len()))?;
                 Table::empty(n.vars.clone())
             } else {
                 let r = child(1, infos)?;
@@ -7050,6 +7052,11 @@ fn evaluate_mask(
     let t0 = Instant::now();
     let nested = super::exists::nested(ctx, t, &exprs.iter().collect::<Vec<_>>())?;
     let exists = nested.as_ref().map(|n| &n.answers);
+    let var_map_len = ctx
+        .nvars()
+        .max(t.vars.iter().map(|&v| v as usize + 1).max().unwrap_or(0));
+    let _var_map_charge = ctx
+        .charge((var_map_len as u64).saturating_mul(std::mem::size_of::<Option<usize>>() as u64))?;
     let map = t.var_map(ctx.nvars());
     let test = |i: usize| {
         let row = Row {

@@ -673,17 +673,18 @@ fn dense_eager_range_join_charges_accumulated_pairs_within_budget() {
           FILTER(?b >= ?a && ?b <= ?a)
         }";
     // 62,500 rows x 4 join cols (?l, ?a, ?r, ?b) = 2,000,000 bytes for output IDs alone,
-    // plus 500,000 bytes for the accumulated (lp, rp) pair lease = 2,500,000 bytes peak.
-    // Setting max_memory_bytes = 2,250,000 sits strictly between output_ids_only and
-    // output_ids + pair_lease, proving the pair lease is charged through materialization.
+    // and hash_condition's 5-slot check_output estimates 62,500 * 5 * 8 = 2,500,000 bytes.
+    // Setting max_memory_bytes = 2,700,000 sits strictly ABOVE that 5-slot estimate (2.5 MB)
+    // and strictly BELOW the live pair-lease + materialization peak (~3.05 MB), proving the
+    // pair-lease ceiling itself enforces the limit.
     let tight = QueryOptions {
-        max_memory_bytes: Some(2_250_000),
+        max_memory_bytes: Some(2_700_000),
         no_cache: true,
         ..Default::default()
     };
     let err = query(store.snapshot(), q, &tight)
         .err()
-        .expect("dense eager output + pair lease peak must exceed 2.25 MB budget");
+        .expect("dense eager output + pair lease peak must exceed 2.7 MB budget");
     let msg = err.to_string().to_ascii_lowercase();
     assert!(
         msg.contains("memory") || msg.contains("budget") || msg.contains("limit"),
@@ -691,7 +692,7 @@ fn dense_eager_range_join_charges_accumulated_pairs_within_budget() {
     );
 
     // With room for both output IDs and the pair lease (3.5 MB), the same query succeeds
-    // and records a peak >= 2,500,000 bytes.
+    // and records a peak strictly above the 2,500,000-byte 5-slot estimate.
     let roomy = QueryOptions {
         max_memory_bytes: Some(3_500_000),
         no_cache: true,
@@ -707,8 +708,8 @@ fn dense_eager_range_join_charges_accumulated_pairs_within_budget() {
         first.values()
     );
     assert!(
-        ok.mem_peak_bytes >= 2_500_000,
-        "expected peak >= 2,500,000 bytes (output IDs + pair lease), got {}",
+        ok.mem_peak_bytes > 2_700_000,
+        "expected peak > 2,700,000 bytes (above 5-slot estimate due to pair lease), got {}",
         ok.mem_peak_bytes
     );
 }

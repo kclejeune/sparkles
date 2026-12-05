@@ -607,9 +607,6 @@ impl Join<'_> {
         let max_rows = (at.end - at.row).min(room);
         let max_pairs = (at.end - at.row).saturating_mul(self.build.len).min(room);
         let width = vars.len();
-        let var_map_len = ctx
-            .nvars()
-            .max(vars.iter().map(|&v| v as usize + 1).max().unwrap_or(0));
         let rows_bytes =
             (max_rows as u64).saturating_mul(std::mem::size_of::<(u32, u32, bool)>() as u64);
         let pair_bytes = (max_pairs as u64).saturating_mul(8);
@@ -619,16 +616,12 @@ impl Join<'_> {
             .saturating_mul(width as u64)
             .saturating_mul(std::mem::size_of::<Id>() as u64);
         let mask_bytes = max_pairs as u64;
-        let var_map_bytes =
-            (var_map_len as u64).saturating_mul(std::mem::size_of::<Option<usize>>() as u64);
         let scratch_bytes = rows_bytes
             .saturating_add(pair_bytes)
             .saturating_add(merged_meta_bytes)
             .saturating_add(merged_data_bytes)
-            .saturating_add(mask_bytes)
-            .saturating_add(var_map_bytes);
-        // The candidate pairs, chunk row metadata, merged candidate table, condition mask,
-        // and evaluate_mask variable map.
+            .saturating_add(mask_bytes);
+        // The candidate pairs, chunk row metadata, merged candidate table, and condition mask.
         let _scratch = ctx.charge(scratch_bytes)?;
         // The rows of the chunk: the row, its first pair, and whether all its candidates
         // were visited.
