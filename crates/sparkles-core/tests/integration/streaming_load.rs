@@ -448,3 +448,221 @@ fn streaming_cancels_after_several_reads_before_its_byte_budget() {
         assert_eq!(emitted, 6000);
     }
 }
+
+#[test]
+fn large_compressed_line_streams_preserve_cross_chunk_bnodes_and_match_serial() {
+    let dir = tempfile::tempdir().unwrap();
+    // > 5 MiB decompressed so the default 2 MiB streaming chunk path runs across multiple
+    // chunks and workers in parallel.
+    let mut nt = String::with_capacity(6 << 20);
+    let mut nq = String::with_capacity(6 << 20);
+    nt.push_str("# header comment\r\n\r\n");
+    nq.push_str("# header comment\r\n\n");
+    nt.push_str("_:cross_chunk <urn:pos> \"start\" .\r\n");
+    nq.push_str("_:cross_chunk <urn:pos> \"start\" _:cross_graph .\r\n");
+    for i in 0..95_000 {
+        let eol = if i % 3 == 0 { "\r\n" } else { "\n" };
+        if i % 5000 == 0 {
+            nt.push_str(&format!("# chunk-area comment {i}{eol}{eol}"));
+            nq.push_str(&format!("# chunk-area comment {i}{eol}  {eol}"));
+        }
+        let b = format!("_:b{}", i % 16);
+        nt.push_str(&format!(
+            "{b} <urn:p> \"payload-{i:06}-padding-to-cross-chunks\" .{eol}"
+        ));
+        nq.push_str(&format!(
+            "{b} <urn:p> \"payload-{i:06}-padding-to-cross-chunks\" <urn:g{}> .{eol}",
+            i % 4
+        ));
+    }
+    nt.push_str("_:cross_chunk <urn:pos> \"end\" .\n");
+    nq.push_str("_:cross_chunk <urn:pos> \"end\" _:cross_graph .\n");
+    assert!(nt.len() > 5 << 20, "nt.len() = {}", nt.len());
+    assert!(nq.len() > 5 << 20, "nq.len() = {}", nq.len());
+
+    let codecs: Vec<Codec> = [Codec::Gzip, Codec::Zstd]
+        .into_iter()
+        .filter(|c| c.supported())
+        .collect();
+    assert!(codecs.contains(&Codec::Gzip));
+
+    for (format, ext, body) in [
+        (RdfFormat::NTriples, "nt", &nt),
+        (RdfFormat::NQuads, "nq", &nq),
+    ] {
+        // Serial baseline via ParseMode::Streaming.
+        let mut serial_src =
+            Source::from_bytes(compressed(Codec::Gzip, body.as_bytes()), format, None);
+        serial_src.parse_mode = ParseMode::Streaming;
+        let serial_store = Store::in_memory(StoreOptions::default());
+        let expected_quads = serial_store.load(&[serial_src]).unwrap();
+        assert_eq!(expected_quads, 95_002);
+
+        for &codec in &codecs {
+            let path = dir.path().join(format!("bulk.{ext}{}", codec.extension()));
+            std::fs::write(&path, compressed(codec, body.as_bytes())).unwrap();
+            let src = Source::from_path(&path, None).unwrap();
+            let store = Store::in_memory(StoreOptions::default());
+            let loaded = store.load(&[src]).unwrap();
+            assert_eq!(loaded, expected_quads, "{format} {codec}");
+
+            // Cross-chunk blank node `_:cross_chunk` appeared at byte 0 and past 5 MiB;
+            // both quads must share the exact same blank node in the loaded store.
+            let mut dump = Vec::new();
+            store.dump_nquads(&mut dump).unwrap();
+            let text = String::from_utf8(dump).unwrap();
+            let mut start_bnode = None;
+            let mut end_bnode = None;
+            let mut start_graph = None;
+            let mut end_graph = None;
+            for line in text.lines() {
+                if line.contains("<urn:pos> \"start\"") {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    start_bnode = Some(parts[0].to_owned());
+                    if format == RdfFormat::NQuads {
+                        start_graph = Some(parts[3].to_owned());
+                    }
+                } else if line.contains("<urn:pos> \"end\"") {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    end_bnode = Some(parts[0].to_owned());
+                    if format == RdfFormat::NQuads {
+                        end_graph = Some(parts[3].to_owned());
+                    }
+                }
+            }
+            assert!(start_bnode.is_some(), "{format} {codec}");
+            assert_eq!(
+                start_bnode, end_bnode,
+                "cross-chunk blank node split across chunks for {format} {codec}"
+            );
+            if format == RdfFormat::NQuads {
+                assert!(start_graph.is_some(), "{format} {codec}");
+                assert_eq!(
+                    start_graph, end_graph,
+                    "cross-chunk blank-node graph split across chunks for {format} {codec}"
+                );
+            }
+            // All 16 recurring blank nodes + 1 cross_chunk = 17 distinct subject blank nodes.
+            let subjects: std::collections::HashSet<&str> = text
+                .lines()
+                .map(|l| l.split_whitespace().next().unwrap())
+                .collect();
+            assert_eq!(
+                subjects.len(),
+                17,
+                "blank node labels must stay document-scoped across chunks for {format} {codec}"
+            );
+        }
+    }
+
+    // Two separate compressed sources using the same `_:cross_chunk` label must stay
+    // distinct across document boundaries.
+    let small_a = compressed(Codec::Gzip, b"_:same <urn:src> \"a\" .\n");
+    let small_b = compressed(Codec::Gzip, b"_:same <urn:src> \"b\" .\n");
+    let store = Store::in_memory(StoreOptions::default());
+    assert_eq!(
+        store
+            .load(&[
+                Source::from_bytes(small_a, RdfFormat::NTriples, None),
+                Source::from_bytes(small_b, RdfFormat::NTriples, None),
+            ])
+            .unwrap(),
+        2
+    );
+    let mut dump = Vec::new();
+    store.dump_nquads(&mut dump).unwrap();
+    let subjects: std::collections::HashSet<String> = String::from_utf8(dump)
+        .unwrap()
+        .lines()
+        .map(|l| l.split_whitespace().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(subjects.len(), 2);
+
+    // Malformed line mid-stream in a large compressed file rolls back cleanly.
+    let mut broken = nt.clone();
+    let mid = broken[broken.len() / 2..]
+        .find('\n')
+        .map(|i| broken.len() / 2 + i + 1)
+        .unwrap();
+    broken.insert_str(mid, "<urn:malformed> <urn:missing_obj> .\n");
+    let store = Store::in_memory(StoreOptions::default());
+    let src = Source::from_bytes(
+        compressed(Codec::Gzip, broken.as_bytes()),
+        RdfFormat::NTriples,
+        None,
+    );
+    assert!(matches!(store.load(&[src]), Err(Error::RdfParse(_))));
+    assert_eq!(store.snapshot().len(), 0);
+}
+
+#[test]
+fn compressed_trig_and_rdfxml_remain_on_context_preserving_parsers() {
+    // TriG with multiline string literals, graph contexts, and changing @prefix/@base.
+    let trig = concat!(
+        "@base <http://example.org/a/> .\n",
+        "@prefix ex: <http://example.org/ns1/> .\n",
+        "ex:g1 {\n",
+        "  <s1> ex:note \"\"\"line 1\n",
+        "line 2 with . and } inside\n",
+        "line 3\"\"\" .\n",
+        "}\n",
+        "@base <http://example.org/b/> .\n",
+        "@prefix ex: <http://example.org/ns2/> .\n",
+        "ex:g2 {\n",
+        "  <s2> ex:note \"second\" .\n",
+        "}\n",
+    );
+    let mut trig_src = Source::from_bytes(
+        compressed(Codec::Gzip, trig.as_bytes()),
+        RdfFormat::TriG,
+        None,
+    );
+    trig_src.auto_buffer_bytes = Some(16);
+    let (trig_lines, _) = load(trig_src).unwrap();
+    assert_eq!(trig_lines.len(), 2);
+    assert!(
+        trig_lines
+            .iter()
+            .any(|l| l.contains("<http://example.org/a/s1>")
+                && l.contains("<http://example.org/ns1/g1>")),
+        "{trig_lines:?}"
+    );
+    assert!(
+        trig_lines
+            .iter()
+            .any(|l| l.contains("<http://example.org/b/s2>")
+                && l.contains("<http://example.org/ns2/g2>")),
+        "{trig_lines:?}"
+    );
+
+    // RDF/XML with inherited xml:base, xml:lang, namespace, and rdf:nodeID.
+    let rdfxml = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns:ex="http://example.org/xml/"
+        xml:base="http://example.org/base/"
+        xml:lang="en">
+        <rdf:Description rdf:nodeID="shared">
+            <ex:label>hello</ex:label>
+        </rdf:Description>
+        <rdf:Description rdf:about="item">
+            <ex:ref rdf:nodeID="shared"/>
+        </rdf:Description>
+    </rdf:RDF>"#;
+    let mut xml_src = Source::from_bytes(
+        compressed(Codec::Gzip, rdfxml.as_bytes()),
+        RdfFormat::RdfXml,
+        None,
+    );
+    xml_src.auto_buffer_bytes = Some(16);
+    let (xml_lines, _) = load(xml_src).unwrap();
+    assert_eq!(xml_lines.len(), 2);
+    assert!(
+        xml_lines.iter().any(|l| l.contains("\"hello\"@en")),
+        "{xml_lines:?}"
+    );
+    assert!(
+        xml_lines
+            .iter()
+            .any(|l| l.contains("<http://example.org/base/item>")),
+        "{xml_lines:?}"
+    );
+}

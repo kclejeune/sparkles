@@ -5074,8 +5074,9 @@ copy. In automatic mode, small transactional loads are parsed from a reader. A s
 that is read once, such as a Python file object or `SourceData::Reader` in Rust, is cut
 into bounded parallel blocks when it is N-Triples or N-Quads, whatever its compression.
 In another syntax it is read ahead up to the cutoff, as a compressed document is. Block
-parsing holds at most two blocks, one parsed while the next is filled, and a block buffer
-grows from 64 KiB as it fills. Buffered mode decodes a stream into memory up to the
+parsing cuts line-oriented streams into 2 MiB newline-delimited chunks parsed in parallel
+under a shared in-flight byte cap of at most 64 MiB, and each chunk buffer grows from
+64 KiB as it fills. Buffered mode decodes a stream into memory up to the
 cutoff and into an unnamed temporary file past it. `guard::WriteOptions::before_publish`
 takes a `PublishHook` that the store runs after a write is parsed, indexed and validated,
 right before it is published, for transactions and bulk rebuilds alike. An `Err` from it
