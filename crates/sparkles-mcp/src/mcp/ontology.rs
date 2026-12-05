@@ -20,7 +20,10 @@ use super::schemas::{
     obj_req, out_ds_commit, s, types,
 };
 use super::tools::{Tools, dataset_prefixes, evidence_bytes, parse};
-use super::update::{if_head, preview_json};
+use super::update::{
+    MAX_CHANGES, dry_run_options, elapsed_ms, if_head, preview_json, restricted_validation_failed,
+    validate_dry_run_changes,
+};
 use crate::auth::{Endpoint, Level};
 use crate::http::ontology::{AxiomQuery, ClassifyQuery, axiom_page, classify_body, edit_body};
 use serde::Deserialize;
@@ -786,14 +789,7 @@ impl Tools<'_> {
         };
         let mut add = list(&a.add, "add")?;
         let remove = list(&a.remove, "remove")?;
-        let changes = a.changes.unwrap_or(0);
-        if changes > 100 {
-            return Err(ToolError::bad_argument("changes must be at most 100"));
-        }
-        let dry_run = a.dry_run.unwrap_or(false);
-        if changes > 0 && !dry_run {
-            return Err(ToolError::bad_argument("changes needs dryRun"));
-        }
+        let (dry_run, changes) = validate_dry_run_changes(a.dry_run, false, a.changes)?;
         let message = self.commit_message(a.message.as_deref())?;
         let source = a
             .source
@@ -920,21 +916,16 @@ impl Tools<'_> {
         };
         let restricted = opts.graphs.is_some();
         opts.write = sparkles::guard::WriteOptions {
-            bypass_validation: false,
             deadline: Some(deadline),
             cancel: Some(self.call.cancel.clone()),
             message: message.clone(),
             author: crate::http::author(p),
             precondition: a.if_head.map(if_head),
             graphs: opts.graphs.clone(),
-            dry_run: dry_run.then_some(sparkles::preview::DryRun {
-                changes,
-                ..Default::default()
-            }),
+            dry_run: dry_run_options(dry_run, changes),
             ..Default::default()
         };
         let t0 = Instant::now();
-        let elapsed = || (t0.elapsed().as_secs_f64() * 1_000_000.0).round() / 1000.0;
         let e = match ds.dataset.ontology().edit(&req, &edit, &opts) {
             Err(sparkles::Error::DryRun(preview)) => {
                 let mut out = preview_json(
@@ -943,7 +934,7 @@ impl Tools<'_> {
                     &prefixes,
                     restricted,
                     changes,
-                    elapsed(),
+                    elapsed_ms(t0),
                 );
                 if let Some(act) = &activity {
                     out["activity"] = json!(act);
@@ -955,11 +946,7 @@ impl Tools<'_> {
             }
             // a caller limited to some graphs learns that the guard refused, not its results
             Err(sparkles::Error::Rejected(_)) if restricted => {
-                return Err(ToolError::new(
-                    "validation-failed",
-                    422,
-                    "the edit does not conform to the dataset's validation guard; nothing was written",
-                ));
+                return Err(restricted_validation_failed("the edit does"));
             }
             Err(e) => return Err(ctx.engine(e)),
             Ok(e) => e,
@@ -967,7 +954,7 @@ impl Tools<'_> {
         let mut out = edit_body(&e, &renderer);
         out["dataset"] = json!(ds.name);
         out["commit"] = json!(e.receipt.commit.seq);
-        out["elapsedMs"] = json!(elapsed());
+        out["elapsedMs"] = json!(elapsed_ms(t0));
         if let Some(act) = activity {
             out["activity"] = json!(act);
         }
@@ -1424,14 +1411,7 @@ impl Tools<'_> {
         }
 
         let p = &self.call.principal;
-        let changes = a.changes.unwrap_or(0);
-        if changes > 100 {
-            return Err(ToolError::bad_argument("changes must be at most 100"));
-        }
-        let dry_run = a.dry_run.unwrap_or(false);
-        if changes > 0 && !dry_run {
-            return Err(ToolError::bad_argument("changes needs dryRun"));
-        }
+        let (dry_run, changes) = validate_dry_run_changes(a.dry_run, false, a.changes)?;
         let message = if writes {
             if self.server.state.read_only
                 || !self.cfg().allow_update
@@ -1477,23 +1457,18 @@ impl Tools<'_> {
         let restricted = opts.graphs.is_some();
         if writes {
             opts.write = sparkles::guard::WriteOptions {
-                bypass_validation: false,
                 deadline: Some(deadline),
                 cancel: Some(self.call.cancel.clone()),
                 message: message.clone(),
                 author: crate::http::author(p),
                 precondition: a.if_head.map(if_head),
                 graphs: opts.graphs.clone(),
-                dry_run: dry_run.then_some(sparkles::preview::DryRun {
-                    changes,
-                    ..Default::default()
-                }),
+                dry_run: dry_run_options(dry_run, changes),
                 ..Default::default()
             };
         }
 
         let t0 = Instant::now();
-        let elapsed = || (t0.elapsed().as_secs_f64() * 1_000_000.0).round() / 1000.0;
         let out = match ds.dataset.ontology().classify(&req, &c, &opts) {
             Err(sparkles::Error::DryRun(preview)) => {
                 let out = preview_json(
@@ -1502,17 +1477,13 @@ impl Tools<'_> {
                     &prefixes,
                     restricted,
                     changes,
-                    elapsed(),
+                    elapsed_ms(t0),
                 );
                 evidence_bytes(&out, max_bytes, &ctx)?;
                 return Ok(Outcome::Structured(out));
             }
             Err(sparkles::Error::Rejected(_)) if restricted => {
-                return Err(ToolError::new(
-                    "validation-failed",
-                    422,
-                    "the taxonomy write does not conform to the dataset's validation guard; nothing was written",
-                ));
+                return Err(restricted_validation_failed("the taxonomy write does"));
             }
             Err(e) => {
                 return Err(ontology_tool_error(e, &ctx, max_bytes));
@@ -1761,7 +1732,7 @@ fn full_classify_def(cfg: &super::McpConfig) -> ToolDef {
             .s("target", "Write the inferred taxonomy to this named graph in one commit")
             .p("message", s().max_len(1024).desc("Commit message for the taxonomy write"))
             .b("dryRun", "Preview the taxonomy write without committing")
-            .p("changes", int_range(0, 100).desc("With dryRun, list up to this many changed quads"))
+            .p("changes", int_range(0, MAX_CHANGES).desc("With dryRun, list up to this many changed quads"))
             .p("ifHead", int().min(0).desc("Write only while this commit is the dataset's head")),
         obj_req("dataset")
             .with_ds_commit()
@@ -1883,7 +1854,7 @@ fn full_def(cfg: &super::McpConfig) -> ToolDef {
             .p("agent", input_obj("name").desc("The software agent that acts for the caller").strs("name model"))
             .bd("provenance", true, "Annotate the added axioms with PROV-O provenance and record the activity")
             .b("dryRun", "Preview the edit: nothing is written, and the result gives the commit it would make, its counts, the validation and the storage check")
-            .p("changes", int_range(0, 100).desc("With dryRun, list up to this many changed quads"))
+            .p("changes", int_range(0, MAX_CHANGES).desc("With dryRun, list up to this many changed quads"))
             .p("ifHead", int().min(0).desc("Edit only while this commit is the dataset's head")),
         obj_req("dataset")
             .with_ds_commit()

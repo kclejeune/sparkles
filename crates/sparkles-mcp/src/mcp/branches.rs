@@ -105,9 +105,6 @@ pub fn validate_handoff_recipients(raw: &[String]) -> Result<Vec<String>, String
 /// Write tools that a retry with the same arguments does not repeat.
 pub(super) const IDEMPOTENT: [&str; 2] = ["assert_facts", "register_source"];
 
-/// The most changed quads a merge preview lists.
-const MAX_CHANGES: usize = 100;
-
 fn branch_schema() -> Value {
     json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$","description":"Work on this branch of the dataset instead of main (see list_branches). Your grants apply on the branch as they do on main."})
 }
@@ -647,16 +644,8 @@ impl Tools<'_> {
     pub(super) fn merge_branch(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
         let a: MergeArgs = parse(args)?;
         let timeout = self.timeout(a.timeout_seconds)?;
-        let changes = a.changes.unwrap_or(0);
-        if changes > MAX_CHANGES {
-            return Err(ToolError::bad_argument(format!(
-                "changes must be at most {MAX_CHANGES}"
-            )));
-        }
-        let dry_run = a.dry_run.unwrap_or(true);
-        if changes > 0 && !dry_run {
-            return Err(ToolError::bad_argument("changes needs dryRun"));
-        }
+        let (dry_run, changes) =
+            super::update::validate_dry_run_changes(a.dry_run, true, a.changes)?;
         let p = self.caller();
         let ds = self.server.main_dataset(&p, a.dataset.as_deref())?;
         let source = a.source.trim().to_string();
@@ -845,15 +834,12 @@ impl Tools<'_> {
         };
         let st = &self.server.state;
         let t0 = Instant::now();
-        let elapsed = || (t0.elapsed().as_secs_f64() * 1e6).round() / 1000.0;
         if dry_run {
             let mut po = o.clone();
             po.write.dry_run = Some(sparkles::preview::DryRun {
                 changes,
-                all_changes: false,
                 max_changes: st.limits.max_rows as u64,
-                retain_states: false,
-                state_max_memory: None,
+                ..Default::default()
             });
             let prefix_map = dataset_prefixes(&ds);
             let prefixes = Prefixes::new(&prefix_map);
@@ -873,7 +859,7 @@ impl Tools<'_> {
                         &prefixes,
                         restricted,
                         changes,
-                        elapsed(),
+                        super::update::elapsed_ms(t0),
                     );
                     doc["mergeable"] = true.into();
                     if let Some(g) = &pv.gate {
@@ -958,7 +944,7 @@ impl Tools<'_> {
                 }
                 j["dataset"] = ds.name.clone().into();
                 j["committed"] = r.merged.into();
-                j["elapsedMs"] = elapsed().into();
+                j["elapsedMs"] = super::update::elapsed_ms(t0).into();
                 Ok(Outcome::Structured(j))
             }
         }
@@ -1245,7 +1231,7 @@ pub fn tool_defs(cfg: &McpConfig) -> Vec<ToolDef> {
                 .p("expect", input_obj("").desc("The heads a preview returned; required with dryRun false").p("source", int().min(0)).p("target", int().min(0)))
                 .p("message", s().max_len(1024).desc("The merge commit's message"))
                 .bd("squash", false, "Make one commit without a second parent")
-                .p("changes", int_range(0, MAX_CHANGES).desc("With dryRun, list up to this many changed quads"))
+                .p("changes", int_range(0, super::update::MAX_CHANGES).desc("With dryRun, list up to this many changed quads"))
                 .with_timeout(cfg),
             obj_req("dataset committed")
                 .strs("dataset error")

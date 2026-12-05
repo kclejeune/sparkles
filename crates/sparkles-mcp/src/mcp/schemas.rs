@@ -1305,7 +1305,7 @@ pub fn tools(cfg: &McpConfig) -> Vec<ToolDef> {
                 .p("message", s().max_len(1024).desc("Commit message recorded with the change (one line, at most 1024 bytes)"))
                 .p("ifHead", int().min(0).desc("Write only if this commit is still the dataset's head (the `commit` of the result you based the change on); otherwise nothing is written and the call fails with precondition-failed"))
                 .b("dryRun", "Preview the update instead of committing it: it runs up to its commit, nothing is written, and the result gives the commit it would make, its counts per graph, the validation it would pass or fail, and whether it fits the storage quota")
-                .p("changes", int_range(0, 100).desc("With dryRun, list up to this many changed quads"))
+                .p("changes", int_range(0, super::update::MAX_CHANGES).desc("With dryRun, list up to this many changed quads"))
                 .with_timeout(cfg),
             obj_req("dataset committed commit inserted deleted elapsedMs")
                 .with_ds_commit()

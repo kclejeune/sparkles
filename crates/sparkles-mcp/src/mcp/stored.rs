@@ -8,6 +8,10 @@
 use super::McpServer;
 use super::errors::ToolError;
 use super::tools::{SparqlQueryArgs, Tools};
+use super::update::{
+    MAX_CHANGES, dry_run_options, elapsed_ms, if_head, preview_json, require_write_access,
+    restricted_validation_failed, validate_dry_run_changes, write_outcome,
+};
 use crate::auth::{Endpoint, Level, Principal};
 use crate::state::Dataset;
 use serde_json::{Map, Value, json};
@@ -17,9 +21,6 @@ use std::sync::Arc;
 
 /// The longest tool name most clients accept.
 const MAX_TOOL_NAME: usize = 64;
-
-/// The most changed quads a stored update's dry run lists, as for `sparql_update`.
-const MAX_CHANGES: usize = 100;
 
 /// One stored query offered as a tool.
 #[derive(Clone)]
@@ -455,33 +456,16 @@ impl Tools<'_> {
         mut args: Map<String, Value>,
     ) -> Result<super::Outcome, ToolError> {
         let message: Option<String> = control(&mut args, "message")?;
-        let dry_run: bool = control(&mut args, "dryRun")?.unwrap_or(false);
-        let changes: usize = control(&mut args, "changes")?.unwrap_or(0);
-        let if_head: Option<u64> = control(&mut args, "ifHead")?;
+        let dry_run: Option<bool> = control(&mut args, "dryRun")?;
+        let changes: Option<usize> = control(&mut args, "changes")?;
+        let if_head_commit: Option<u64> = control(&mut args, "ifHead")?;
         let timeout_secs: Option<f64> = control(&mut args, "timeoutSeconds")?;
-        if changes > MAX_CHANGES {
-            return Err(ToolError::bad_argument(format!(
-                "changes must be at most {MAX_CHANGES}"
-            )));
-        }
-        if changes > 0 && !dry_run {
-            return Err(ToolError::bad_argument("changes needs dryRun"));
-        }
+        let (dry_run, changes) = validate_dry_run_changes(dry_run, false, changes)?;
         let timeout = self.timeout(timeout_secs)?;
         // the dataset on the branch the call names, not the main the tool was listed from
         let ds = self.dataset(Some(&tool.dataset.name))?;
         let p = &self.call.principal;
-        if !p.can(&ds.name, Level::Write) || !p.can_at(&ds.name, Endpoint::Update, Level::Write) {
-            return Err(ToolError::new(
-                "forbidden",
-                403,
-                format!(
-                    "write access to the update endpoint of dataset {} required",
-                    ds.name
-                ),
-            )
-            .hint("this caller may only read the dataset"));
-        }
+        require_write_access(p, &ds.name, Endpoint::Update)?;
         let given: BTreeMap<String, Value> = args.into_iter().collect();
         let prefixes_map = super::tools::dataset_prefixes(&ds);
         let bindings = tool
@@ -503,29 +487,17 @@ impl Tools<'_> {
         opts.initial_bindings = bindings.initial;
         opts.list_bindings = bindings.lists;
         opts.write = sparkles::guard::WriteOptions {
-            bypass_validation: false,
             deadline: Some(deadline),
             cancel: Some(self.call.cancel.clone()),
-            cancellation: None,
-            report_limit: None,
             message: message.clone(),
             author: crate::http::author(&self.call.principal),
-            precondition: if_head.map(super::update::if_head),
-            no_wait: false,
-            preview_as_new_branch: false,
-            before_publish: None,
+            precondition: if_head_commit.map(if_head),
             graphs: opts.graphs.clone(),
-            dry_run: dry_run.then_some(sparkles::preview::DryRun {
-                changes,
-                all_changes: false,
-                max_changes: 0,
-                retain_states: false,
-                state_max_memory: None,
-            }),
+            dry_run: dry_run_options(dry_run, changes),
+            ..Default::default()
         };
         let restricted = opts.graphs.is_some();
         let t0 = std::time::Instant::now();
-        let elapsed = || (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
 
         match sparkles::sparql::update::update_as(
             &ds.store,
@@ -533,34 +505,30 @@ impl Tools<'_> {
             &opts,
             sparkles::commit::CommitKind::Update,
         ) {
-            Err(sparkles::Error::DryRun(preview)) => {
-                Ok(super::Outcome::Structured(super::update::preview_json(
-                    &ds.name,
-                    &preview,
-                    &prefixes,
-                    restricted,
-                    changes,
-                    elapsed(),
-                )))
+            Err(sparkles::Error::DryRun(preview)) => Ok(super::Outcome::Structured(preview_json(
+                &ds.name,
+                &preview,
+                &prefixes,
+                restricted,
+                changes,
+                elapsed_ms(t0),
+            ))),
+            Err(sparkles::Error::Rejected(_)) if restricted => {
+                Err(restricted_validation_failed("the update does"))
             }
-            Err(sparkles::Error::Rejected(_)) if restricted => Err(ToolError::new(
-                "validation-failed",
-                422,
-                "the update does not conform to the dataset's validation guard; nothing was written",
-            )),
             Err(e) => Err(ctx.engine(e)),
             Ok(stats) => {
                 let Some(receipt) = stats.commit else {
                     return Err(ToolError::internal(&self.call.request_id));
                 };
-                Ok(super::Outcome::Structured(super::update::write_outcome(
+                Ok(super::Outcome::Structured(write_outcome(
                     &ds.name,
                     &receipt,
                     stats.inserted,
                     stats.deleted,
                     message.as_deref(),
                     restricted,
-                    elapsed(),
+                    elapsed_ms(t0),
                 )))
             }
         }
