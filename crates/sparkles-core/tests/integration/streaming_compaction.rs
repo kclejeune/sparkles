@@ -16,7 +16,8 @@ use sparkles_core::store::{
 use sparkles_core::vocab::Vocab;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 fn upd(s: &Store, sparql: &str) {
     sparql::update::update(s, sparql, &QueryOptions::default())
@@ -783,6 +784,7 @@ fn streaming_full_compaction_cancellation_cleans_up_temp_files_and_in_memory_par
 
     let before_dump = dump_store(&store);
     let before_gen = store.snapshot().generation.name.clone();
+    let before_current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
     let err = store
@@ -799,6 +801,10 @@ fn streaming_full_compaction_cancellation_cleans_up_temp_files_and_in_memory_par
         .unwrap_err();
     assert!(matches!(err, sparkles_core::Error::Cancelled), "{err}");
     assert_eq!(store.snapshot().generation.name, before_gen);
+    assert_eq!(
+        std::fs::read_to_string(root.join("CURRENT")).unwrap(),
+        before_current
+    );
     assert_eq!(dump_store(&store), before_dump);
 
     // No unfinished generation directory remains on disk.
@@ -1061,16 +1067,17 @@ fn streaming_full_compaction_cancels_mid_lower_delta_vocab_interleave() {
     upd(&store, &ins);
 
     let before_gen = store.snapshot().generation.name.clone();
+    let before_current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
     let before_dump = dump_store(&store);
     let cancel = Arc::new(AtomicBool::new(false));
-    let fired = Arc::new(AtomicBool::new(false));
+    let emitted_lower = Arc::new(AtomicUsize::new(0));
     store.set_failpoint(
         "streaming-full-after-lower-delta-vocab",
         Some(Arc::new({
             let cancel = cancel.clone();
-            let fired = fired.clone();
+            let emitted_lower = emitted_lower.clone();
             move |_| {
-                fired.store(true, Ordering::SeqCst);
+                emitted_lower.fetch_add(1, Ordering::SeqCst);
                 cancel.store(true, Ordering::SeqCst);
             }
         })),
@@ -1084,9 +1091,17 @@ fn streaming_full_compaction_cancels_mid_lower_delta_vocab_interleave() {
         .unwrap_err();
     store.set_failpoint("streaming-full-after-lower-delta-vocab", None);
 
-    assert!(fired.load(Ordering::SeqCst));
+    let lower_count = emitted_lower.load(Ordering::SeqCst);
+    assert!(
+        (1..2000).contains(&lower_count),
+        "expected cancellation mid-interleave before draining all 2000 lower delta keys, saw {lower_count}"
+    );
     assert!(matches!(err, sparkles_core::Error::Cancelled), "{err}");
     assert_eq!(store.snapshot().generation.name, before_gen);
+    assert_eq!(
+        std::fs::read_to_string(root.join("CURRENT")).unwrap(),
+        before_current
+    );
     assert_eq!(dump_store(&store), before_dump);
     let gen_dirs: Vec<String> = std::fs::read_dir(&root)
         .unwrap()
@@ -1107,10 +1122,12 @@ fn streaming_full_compaction_cancels_mid_lower_delta_vocab_interleave() {
             ..Default::default()
         })
         .unwrap();
+    let collected = msgs.lock().clone();
     assert_eq!(rep.mode, "full");
     assert_eq!(
-        msgs.lock().last().map(String::as_str),
-        Some("streaming full compaction: complete")
+        collected.last().map(String::as_str),
+        Some("streaming full compaction: complete"),
+        "saw {collected:?}"
     );
     assert_eq!(dump_store(&store), before_dump);
     let check_rep = check::check(&root, &Default::default()).unwrap();
@@ -1143,6 +1160,7 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
     upd(&store, "INSERT DATA { <urn:new> <urn:p> \"delta\" }");
 
     let before_gen = store.snapshot().generation.name.clone();
+    let before_current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
     let before_dump = dump_store(&store);
     let fired = Arc::new(AtomicBool::new(false));
     store.set_failpoint(
@@ -1154,13 +1172,16 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
             }
         })),
     );
+    let t0 = Instant::now();
     let err = store
         .compact_with(&CompactOptions {
             partial: Some(PartialMode::Off),
             threads: Some(4),
+            io_bytes_per_sec: Some(50_000),
             ..Default::default()
         })
         .unwrap_err();
+    let elapsed = t0.elapsed();
     store.set_failpoint("streaming-full-mid-perm-io-error", None);
 
     assert!(fired.load(Ordering::SeqCst));
@@ -1168,7 +1189,15 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
         matches!(err, sparkles_core::Error::Io(_)),
         "mid-permutation I/O error must be preserved, got {err}"
     );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "paced peers should stop promptly after mid-perm error ({elapsed:?})"
+    );
     assert_eq!(store.snapshot().generation.name, before_gen);
+    assert_eq!(
+        std::fs::read_to_string(root.join("CURRENT")).unwrap(),
+        before_current
+    );
     assert_eq!(dump_store(&store), before_dump);
     let gen_dirs: Vec<String> = std::fs::read_dir(&root)
         .unwrap()
@@ -1189,10 +1218,12 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
             ..Default::default()
         })
         .unwrap();
+    let collected = msgs.lock().clone();
     assert_eq!(rep.mode, "full");
     assert_eq!(
-        msgs.lock().last().map(String::as_str),
-        Some("streaming full compaction: complete")
+        collected.last().map(String::as_str),
+        Some("streaming full compaction: complete"),
+        "saw {collected:?}"
     );
     assert_eq!(dump_store(&store), before_dump);
     let check_rep = check::check(&root, &Default::default()).unwrap();
@@ -1203,31 +1234,37 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
 fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_reference() {
     let dir = tempfile::tempdir().unwrap();
     let tight_root = dir.path().join("fsst-tight");
+    let flush_root = dir.path().join("fsst-mid-flush");
     let s_root = dir.path().join("fsst-streaming");
     let r_root = dir.path().join("fsst-reference");
 
     // 512 KiB literals exceed fsst::TRAIN_BYTES (256 KiB) to exercise suffix sampling caps
-    // and checked VocabWriter FSST batch admission.
+    // and checked VocabWriter FSST batch-flush overlap admission.
     let big_base = "a".repeat(512 << 10);
     let big_delta = "b".repeat(512 << 10);
     let mut nt = String::new();
     for i in 0..40 {
         nt.push_str(&format!("<urn:s{i:03}> <urn:p> \"val-{i}\" .\n"));
     }
-    nt.push_str(&format!("<urn:big:base> <urn:p> \"{big_base}\" .\n"));
+    for i in 0..4 {
+        nt.push_str(&format!(
+            "<urn:big:base{i}> <urn:p> \"b{i}_{big_base}\" .\n"
+        ));
+    }
     let src = [Source::from_bytes(
         nt.into_bytes(),
         RdfFormat::NTriples,
         None,
     )];
-    let u = format!("INSERT DATA {{ <urn:big:delta> <urn:p> \"{big_delta}\" }}");
+    let u = format!("INSERT DATA {{ <urn:big:delta> <urn:p> \"d_{big_delta}\" }}");
 
-    // 1. Tight binding max_memory_bytes must fail with BudgetExceeded instead of falling back.
+    // 1. Tight binding compaction budget (6 MiB > 3.52 MiB fixed FSST preflight + ~1 MiB FSST
+    // training) passes vocabulary preflight and fails specifically inside FSST batch admission
+    // when input + simultaneous flush output exceeds the binding limit.
     let tight = Store::open(
         &tight_root,
         StoreOptions {
             bulk_threshold: 0,
-            max_memory_bytes: Some(1 << 20),
             build: sparkles_core::builder::BuildOptions {
                 vocab_codec: Some(VocabCodec::Fsst),
                 patterns: false,
@@ -1239,21 +1276,41 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
     .unwrap();
     tight.load(&src).unwrap();
     upd(&tight, &u);
+    let tight_msgs: Arc<Mutex<Vec<String>>> = Default::default();
     let err = tight
         .compact_with(&CompactOptions {
             partial: Some(PartialMode::Off),
+            threads: Some(1),
+            max_memory_bytes: Some(6 << 20),
+            progress: Some(Arc::new({
+                let tight_msgs = tight_msgs.clone();
+                move |m: &str| tight_msgs.lock().push(m.to_string())
+            })),
             ..Default::default()
         })
         .unwrap_err();
+    let collected = tight_msgs.lock().clone();
     assert!(
         matches!(err, sparkles_core::Error::BudgetExceeded(_)),
         "tight FSST binding budget must return BudgetExceeded, got {err}"
     );
+    assert!(
+        collected
+            .iter()
+            .any(|m| m.starts_with("streaming full compaction: merging vocabulary")),
+        "expected tight FSST test to pass preflight and enter FSST vocab merge, saw {collected:?}"
+    );
+    assert!(
+        !collected
+            .iter()
+            .any(|m| m == "streaming full compaction: complete"),
+        "failed FSST compaction must not emit completion, saw {collected:?}"
+    );
 
-    // 2. Under a sufficient binding budget, streaming FSST compaction completes with exact parity.
+    // 2. Under a sufficient binding compaction budget, streaming FSST compaction completes with
+    // exact parity against the reference builder.
     let fsst_opts = StoreOptions {
         bulk_threshold: 0,
-        max_memory_bytes: Some(16 << 20),
         build: sparkles_core::builder::BuildOptions {
             vocab_codec: Some(VocabCodec::Fsst),
             ..Default::default()
@@ -1266,12 +1323,91 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
     r.load(&src).unwrap();
     upd(&s, &u);
     upd(&r, &u);
-    compact_and_assert_exact_parity(
-        &s,
-        &r,
-        Some(&s_root),
-        Some(&r_root),
-        true,
-        "fsst-oversized-literal",
+    let msgs: Arc<Mutex<Vec<String>>> = Default::default();
+    let rs = s
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            max_memory_bytes: Some(32 << 20),
+            progress: Some(Arc::new({
+                let msgs = msgs.clone();
+                move |m: &str| msgs.lock().push(m.to_string())
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+    let collected = msgs.lock().clone();
+    assert_eq!(
+        collected.last().map(String::as_str),
+        Some("streaming full compaction: complete"),
+        "expected FSST streaming completion, saw {collected:?}"
     );
+    let rr = r
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            force_reference_full: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rs.quads, rr.quads);
+    assert_eq!(dump_store(&s), dump_store(&r));
+    assert_eq!(stats_snapshot(&s), stats_snapshot(&r));
+    let dir_s = s.snapshot().generation.dir.clone().unwrap();
+    let dir_r = r.snapshot().generation.dir.clone().unwrap();
+    assert_eq!(read_all_vocab(&dir_s, true), read_all_vocab(&dir_r, true));
+    for perm in Perm::ALL {
+        assert_eq!(read_perm_keys(&dir_s, perm), read_perm_keys(&dir_r, perm));
+    }
+
+    // 3. Mid-stream FSST batch flush (>64 MiB of suffixes across >FC_BLOCK keys) under a binding
+    // compaction budget completes cleanly via streaming and passes `sparkles check`.
+    let flush_store = Store::open(
+        &flush_root,
+        StoreOptions {
+            bulk_threshold: 0,
+            build: sparkles_core::builder::BuildOptions {
+                vocab_codec: Some(VocabCodec::Fsst),
+                patterns: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let chunk_val = "z".repeat(2_200_000);
+    let mut big_nt = String::with_capacity(32 * 2_200_100);
+    for i in 0..32 {
+        big_nt.push_str(&format!(
+            "<urn:f{i:02}> <urn:p> \"f{i:02}_{chunk_val}\" .\n"
+        ));
+    }
+    flush_store
+        .load(&[Source::from_bytes(
+            big_nt.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    upd(&flush_store, "INSERT DATA { <urn:f99> <urn:p> \"tail\" }");
+    let flush_msgs: Arc<Mutex<Vec<String>>> = Default::default();
+    let rep = flush_store
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            threads: Some(2),
+            max_memory_bytes: Some(256 << 20),
+            progress: Some(Arc::new({
+                let flush_msgs = flush_msgs.clone();
+                move |m: &str| flush_msgs.lock().push(m.to_string())
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+    let collected = flush_msgs.lock().clone();
+    assert_eq!(rep.quads, 33);
+    assert_eq!(
+        collected.last().map(String::as_str),
+        Some("streaming full compaction: complete"),
+        "expected mid-flush FSST streaming completion, saw {collected:?}"
+    );
+    let check_rep = check::check(&flush_root, &Default::default()).unwrap();
+    assert_eq!(check_rep.status, Status::Ok, "{}", check_rep.to_text());
 }
