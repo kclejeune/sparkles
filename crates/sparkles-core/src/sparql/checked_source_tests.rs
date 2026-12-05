@@ -2590,13 +2590,12 @@ fn checked_graph_r12_eager_limit_zero_admits_and_refuses_skipped_diagnostics() {
         "expected BudgetExceeded when skipped diagnostics exceed cap {tight_cap}, got {:?}",
         failure.error
     );
-    // Failure plan must NOT rebuild unchecked GraphBranches skip subtrees after refusal.
-    if let Some(failed_plan) = &failure.plan {
-        assert!(
-            eager_group(failed_plan).is_none(),
-            "refused LIMIT 0 failure path must not rebuild unchecked GraphBranches skip tree: {failed_plan:?}"
-        );
-    }
+    // Refused LIMIT 0 diagnostics must not allocate an unchecked failure header or skip tree.
+    assert!(
+        failure.plan.is_none(),
+        "refused LIMIT 0 failure path must omit uncharged failure plan: {:?}",
+        failure.plan
+    );
     drop(failure);
     assert_eq!(prep_tight.inner_used(), before_tight);
 

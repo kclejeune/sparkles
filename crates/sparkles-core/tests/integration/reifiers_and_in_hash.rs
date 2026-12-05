@@ -804,10 +804,16 @@ fn ext05_masked_reifier_scan_hides_probed_counts_in_eager_and_cursor_plans() {
     let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
 
     // Keep one visible anchor triple in <urn:g1> so GRAPH <urn:g1> is not pruned to Empty
-    // when all rdf:reifies quads are masked, and also mark <urn:secret_*> with <urn:Secret>
-    // for a partial-mask case alongside one visible <urn:public_0> reifier.
+    // when all rdf:reifies quads are masked, mark <urn:secret_*> with <urn:Secret> for a
+    // partial-mask case alongside one visible <urn:public_0> reifier, and seed enough
+    // asserted <urn:opt_p> triples that OPTIONAL probing fires on the unrestricted plan.
     let mut ins = String::from("INSERT DATA { GRAPH <urn:g1> {\n");
-    ins.push_str("  <urn:anchor> <urn:tag> \"visible\" .\n");
+    ins.push_str("  <urn:anchor> <urn:tag> \"visible\" ; <urn:opt_p> \"found\" .\n");
+    for i in 0..500 {
+        ins.push_str(&format!(
+            "  <urn:opt_s_{i:04}> <urn:opt_p> <urn:opt_v_{i:04}> .\n"
+        ));
+    }
     for i in 0..10 {
         ins.push_str(&format!(
             "  <urn:secret_{i}> a <urn:Secret> ; <{RDF_REIFIES}> <<( <urn:rare> <urn:p> <urn:v_{i}> )>> .\n"
@@ -1039,9 +1045,17 @@ fn ext05_masked_reifier_scan_hides_probed_counts_in_eager_and_cursor_plans() {
             "plan redaction must not strip user literal text: {lit_json}"
         );
 
-        // OPTIONAL probe notes must also be suppressed on restricted/pre-masked plans.
-        let opt_q = "SELECT ?s ?o WHERE { GRAPH <urn:g1> { ?s <urn:tag> \"visible\" . OPTIONAL { ?s <urn:p> ?o } } }";
+        // OPTIONAL probe notes must fire on the unrestricted snapshot and be suppressed
+        // on restricted/pre-masked plans.
+        let opt_q = "SELECT ?s ?o WHERE { GRAPH <urn:g1> { ?s <urn:tag> \"visible\" . OPTIONAL { ?s <urn:opt_p> ?o } } }";
+        let opt_unrestricted = query(snap.clone(), opt_q, &plain_opts).unwrap();
+        let opt_unrestricted_json = serde_json::to_string(opt_unrestricted.plan()).unwrap();
+        assert!(
+            opt_unrestricted_json.contains("probed for the left side"),
+            "expected unrestricted OPTIONAL plan to exercise optional_probe: {opt_unrestricted_json}"
+        );
         let opt_eager = query(pre_masked, opt_q, &plain_opts).unwrap();
+        assert_eq!(opt_eager.len(), 1);
         let opt_json = serde_json::to_string(opt_eager.plan()).unwrap();
         assert!(
             !opt_json.contains("probed for the left side"),

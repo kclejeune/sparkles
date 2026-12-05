@@ -1613,8 +1613,36 @@ pub(super) fn eval_charged<'c>(
                                 }
                                 Ok(None) => return Ok(ChargedVal::uncharged(b(false))),
                                 Err(crate::Error::BudgetExceeded(_)) => {
-                                    // Optional base key-copy scratch was refused; fall
-                                    // through to exact scalar comparison.
+                                    // Delta and local constants were already checked
+                                    // directly without matching; compare only base
+                                    // constants so a refused base key copy never decodes
+                                    // long delta constants into owned values.
+                                    let mut base_err = false;
+                                    for e in list {
+                                        if let Expr::Const(id) = e
+                                            && id.tag() == Tag::Vocab
+                                        {
+                                            match eval_charged(e, row, ctx)
+                                                .and_then(|y| val_eq(x.val.clone(), y.val, ctx))
+                                            {
+                                                Ok(true) => {
+                                                    return Ok(ChargedVal::uncharged(b(true)));
+                                                }
+                                                Ok(false) => {}
+                                                Err(_) => {
+                                                    if ctx.has_memory_failure() {
+                                                        return Err(TypeError);
+                                                    }
+                                                    base_err = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return if base_err {
+                                        Err(TypeError)
+                                    } else {
+                                        Ok(ChargedVal::uncharged(b(false)))
+                                    };
                                 }
                                 Err(error) => {
                                     ctx.fail_memory(&error);
@@ -5199,10 +5227,13 @@ mod exists_admission_tests {
             "urn:huge-hit:{}",
             "h".repeat(crate::vocab::PREPARED_PROBE_BYTES + 64)
         );
+        // Same byte length as `huge_hit` so `iri.len() <= max_delta_iri_len` triggers
+        // `over_delta_probe` on a miss too.
         let huge_miss = format!(
-            "urn:huge-miss:{}",
+            "urn:huge-mis:{}",
             "m".repeat(crate::vocab::PREPARED_PROBE_BYTES + 64)
         );
+        assert_eq!(huge_hit.len(), huge_miss.len());
         let mut ins = String::from("INSERT DATA {\n");
         for i in 0..2000 {
             ins.push_str(&format!("  <urn:delta:{i}> <urn:p> <urn:v:{i}> .\n"));
@@ -5259,23 +5290,33 @@ mod exists_admission_tests {
             ">1 MiB miss over short delta IriInSet ran {checks_short} checks (linear dvocab scan?)"
         );
 
-        // 2. >1 MiB computed IRI miss and hit against IriInSet containing a >1 MiB delta IRI
-        //    must compare borrowed delta keys directly without owned decoding (staying well
-        //    below the 8x ~8.8 MiB decode envelope) and without traversing all 2,000 delta entries.
+        // 2. >1 MiB computed IRI miss (exact same length as `huge_hit`) and hit against an
+        //    IriInSet containing BOTH a >1 MiB delta IRI and a short base IRI:
+        //    - direct borrowed delta check avoids the 8x (~8.8 MiB) owned decode envelope
+        //    - when the optional 1 MiB base key copy is refused by the tight headroom cap,
+        //      fallback checks ONLY base constants and never decodes the >1 MiB delta IRI
+        //    - never traverses all 2,000 delta entries.
+        let base_id = ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:base:0")));
+        assert_eq!(base_id.tag(), Tag::Vocab);
+        let mut mixed_base_and_huge = mixed_huge_list.clone();
+        mixed_base_and_huge[0] = Expr::Const(base_id);
+
         let mut tight_ctx = Ctx::new(store.snapshot());
-        let huge_miss_in = Expr::in_expr(&tight_ctx, Box::new(lhs_miss), mixed_huge_list.clone());
+        let huge_miss_in =
+            Expr::in_expr(&tight_ctx, Box::new(lhs_miss), mixed_base_and_huge.clone());
         assert!(matches!(&huge_miss_in, Expr::In(_, _, Some(_))));
         let huge_miss_not_in = Expr::Not(Box::new(huge_miss_in.clone()));
         let lhs_hit = Expr::Call(
             Func::Builtin(Function::Iri),
             vec![Expr::Lit(Id::UNDEF, Value::Str(huge_hit.clone().into()))],
         );
-        let huge_hit_in = Expr::in_expr(&tight_ctx, Box::new(lhs_hit), mixed_huge_list);
+        let huge_hit_in = Expr::in_expr(&tight_ctx, Box::new(lhs_hit), mixed_base_and_huge);
         assert!(matches!(&huge_hit_in, Expr::In(_, _, Some(_))));
         let huge_hit_not_in = Expr::Not(Box::new(huge_hit_in.clone()));
-        // 2 MiB headroom fits evaluating the 1 MiB LHS IRI itself but is far below the
-        // 8x (~8.8 MiB) owned decode envelope that generic scalar fallback would require.
-        tight_ctx.mem_limit = tight_ctx.live_bytes().saturating_add(2 << 20);
+        // 512 KiB headroom is below BOTH the 1 MiB base key-copy scratch (forcing base
+        // fallback) and the 8x (~8.8 MiB) owned decode envelope for `huge_hit_id`, while
+        // easily admitting the short `<urn:base:0>` comparison.
+        tight_ctx.mem_limit = tight_ctx.live_bytes().saturating_add(512 << 10);
         let before = super::super::ctx::CHECKS.with(std::cell::Cell::get);
         assert_eq!(
             eval(&huge_miss_in, &row, &tight_ctx)
@@ -5301,15 +5342,17 @@ mod exists_admission_tests {
                 .into_id(&tight_ctx),
             Id::from_bool(false)
         );
+        assert!(
+            !tight_ctx.has_memory_failure(),
+            "refused base key-copy scratch must fall back to base-only comparison without latching memory failure"
+        );
         let checks_huge = super::super::ctx::CHECKS.with(std::cell::Cell::get) - before;
         assert!(
             checks_huge < 256,
-            ">1 MiB probe over huge delta IriInSet ran {checks_huge} checks (linear dvocab scan?)"
+            ">1 MiB probe over huge delta+base IriInSet ran {checks_huge} checks (linear dvocab scan?)"
         );
 
         // 3. Repeated reifier direct comparison against delta and base reifiers must not scan dvocab.
-        let base_id = ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:base:0")));
-        assert_eq!(base_id.tag(), Tag::Vocab);
         let delta_short_id =
             ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:delta:0")));
         assert_eq!(delta_short_id.tag(), Tag::Delta);

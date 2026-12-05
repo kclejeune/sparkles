@@ -1325,12 +1325,20 @@ fn fail(ctx: &Ctx, n: &Node, start: Instant, infos: Vec<PlanInfo>) {
 /// never run. The node's own counts are unknown, and it is marked incomplete.
 #[cold]
 fn fail_at(ctx: &Ctx, n: &Node, start: Instant, mut known: Vec<(usize, PlanInfo)>) {
-    if ctx.source_preparation.is_some() {
-        // Under a prepared source, never rebuild child diagnostic subtrees or call
-        // infallible `PlanInfo::skip` outside Preparation reservations after a failure
-        // (which may itself be a diagnostic budget refusal or cancellation). Keep only
-        // this shallow header and any already-admitted child failure plans.
-        let mut info = describe_node(ctx, n);
+    if let Some(preparation) = &ctx.source_preparation {
+        // Under a prepared source, admit the shallow failure header through
+        // Preparation instead of calling unchecked `describe_node` or `PlanInfo::skip`.
+        // If Preparation refuses (for example after a diagnostic budget refusal or
+        // cancellation), omit the failed plan with zero uncharged allocations.
+        let Ok(mut held) = graph_diagnostics::owner(preparation) else {
+            return;
+        };
+        if held.grow_by(size_of::<PlanFidelity>() as u64).is_err() {
+            return;
+        }
+        let Ok(mut info) = graph_diagnostics::leaf(ctx, n, &mut held, None) else {
+            return;
+        };
         info.time_ms = start.elapsed().as_secs_f64() * 1000.0;
         info.fidelity_mut().incomplete = true;
         for (i, c) in n.children.iter().enumerate() {
@@ -1341,7 +1349,17 @@ fn fail_at(ctx: &Ctx, n: &Node, start: Instant, mut known: Vec<(usize, PlanInfo)
             }
         }
         known.sort_by_key(|(i, _)| *i);
-        info.children = known.into_iter().map(|(_, p)| p).collect();
+        let child_bytes = known.len().saturating_mul(size_of::<PlanInfo>()) as u64;
+        if held.grow_by(child_bytes).is_err() {
+            return;
+        }
+        let mut children = Vec::new();
+        if children.try_reserve_exact(known.len()).is_err() {
+            return;
+        }
+        children.extend(known.into_iter().map(|(_, p)| p));
+        info.children = children;
+        PreparedDiagnostics::attach(&mut info, held);
         if ctx.should_redact_plan() {
             info.redact();
         }
@@ -1824,12 +1842,15 @@ fn run_node<'ctx>(
             table
         }
         Kind::Slice { limit: Some(0), .. } => {
-            infos.push(try_skip(
-                ctx,
-                &n.children[0],
-                "LIMIT 0",
-                checked_diagnostics,
-            )?);
+            match try_skip(ctx, &n.children[0], "LIMIT 0", checked_diagnostics) {
+                Ok(info) => infos.push(info),
+                Err(error) => {
+                    if ctx.source_preparation.is_some() {
+                        *failing = false;
+                    }
+                    return Err(error);
+                }
+            }
             Table::empty(n.vars.clone())
         }
         Kind::Slice {
