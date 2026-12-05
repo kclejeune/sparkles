@@ -1777,14 +1777,15 @@ impl Store {
                     parking_lot::Condvar::new(),
                 ));
                 let state_cb = state.clone();
-                let hook: Arc<dyn Fn(Duration) + Send + Sync> =
-                    Arc::new(move |remaining: Duration| {
+                let hook: Arc<dyn Fn(Instant) + Send + Sync> =
+                    Arc::new(move |deadline: Instant| {
                         if streaming_full::current_perm() == Some(Perm::Pos)
-                            && remaining > Duration::from_secs(3)
+                            && deadline.saturating_duration_since(Instant::now())
+                                > Duration::from_secs(3)
                         {
                             let mut st = state_cb.0.lock();
                             if st.armed {
-                                st.entered_deadline = Some(Instant::now() + remaining);
+                                st.entered_deadline = Some(deadline);
                                 state_cb.1.notify_all();
                             }
                         }
@@ -1889,7 +1890,7 @@ impl Store {
         o: &CompactOptions,
         dir: &Path,
         peer_stop: Option<Arc<AtomicBool>>,
-        on_pacing_enter: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
+        on_pacing_enter: Option<Arc<dyn Fn(Instant) + Send + Sync>>,
     ) -> crate::builder::InterruptFn {
         let cancel = o.cancel.clone();
         let reserve = self.root.as_ref().and(self.opts.min_free_disk_bytes);
@@ -1907,12 +1908,13 @@ impl Store {
             if let Some(rate) = rate {
                 // ahead of the rate: wait until the bytes written so far are due
                 let due = Duration::from_secs_f64(dir_size(&dir) as f64 / rate as f64);
+                let deadline = start + due;
                 let mut notified = false;
                 while start.elapsed() < due {
                     if !notified {
                         notified = true;
                         if let Some(hook) = &on_pacing_enter {
-                            hook(due.saturating_sub(start.elapsed()));
+                            hook(deadline);
                         }
                     }
                     if stop() {
@@ -2048,9 +2050,9 @@ mod streaming_full {
     const VOCAB_POLL_BYTES: u64 = 1 << 20;
     /// Poll `interrupt` inside checked in-place sorts every this many sift steps.
     const SORT_POLL_EVERY: u64 = 4096;
-    /// Fixed `BufWriter` footprint of [`VocabWriter`] (`1 MiB` data + `8 KiB` offsets +
-    /// `2 * 1 MiB` `NumWriter` kinds/values buffers).
-    const VOCAB_WRITER_FIXED_BYTES: u64 = (3 << 20) + (8 << 10);
+    /// Fixed `BufWriter` and scratch footprint of [`VocabWriter`] (`1 MiB` data + `8 KiB`
+    /// offsets + `2 * 1 MiB` `NumWriter` kinds/values buffers + `256 B` initial `buf`).
+    const VOCAB_WRITER_FIXED_BYTES: u64 = (3 << 20) + (8 << 10) + 256;
     /// Fixed entry buffer footprint of FSST [`VocabWriter`] (`FC_BLOCK * 4096 * 8 = 512 KiB`).
     const FSST_WRITER_ENTS_BYTES: u64 = (FC_BLOCK * 4096 * 8) as u64;
     /// Maximum buffered suffix bytes before FSST [`VocabWriter`] flushes a batch.
@@ -2130,6 +2132,27 @@ mod streaming_full {
     }
 
     #[cfg(any(test, feature = "failpoints"))]
+    static POS_PACING_DEADLINES: std::sync::LazyLock<Mutex<FxHashMap<usize, Instant>>> =
+        std::sync::LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
+    #[cfg(any(test, feature = "failpoints"))]
+    fn record_pos_pacing_deadline(store: &Store, deadline: Instant) {
+        POS_PACING_DEADLINES
+            .lock()
+            .insert(store as *const Store as usize, deadline);
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    impl Store {
+        #[doc(hidden)]
+        pub fn take_streaming_pacing_deadline(&self) -> Option<Instant> {
+            POS_PACING_DEADLINES
+                .lock()
+                .remove(&(self as *const Store as usize))
+        }
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
     std::thread_local! {
         static CURRENT_PERM: std::cell::Cell<Option<Perm>> = const { std::cell::Cell::new(None) };
     }
@@ -2157,9 +2180,21 @@ mod streaming_full {
         }
     }
 
-    /// Peak heap bytes of a hashbrown table holding up to `entries` live elements of `T`,
-    /// covering tombstone-driven bucket doubling (`old` nominal table + `2x` reallocated table).
+    /// Peak heap bytes of an insert-only hashbrown table holding `entries` elements of `T`,
+    /// covering the final table plus the previous half-size table live during its final rehash.
     fn hash_table_peak_bytes<T>(entries: usize) -> u64 {
+        if entries == 0 {
+            return 0;
+        }
+        let cap = sparkles_budget::sizes::table_capacity(entries);
+        let nominal = sparkles_budget::sizes::table_bytes_for::<T>(cap) as u64;
+        nominal.saturating_add(nominal / 2)
+    }
+
+    /// Peak heap bytes of a hashbrown table subject to deletions/evictions holding up to
+    /// `entries` live elements of `T`, covering tombstone-driven bucket doubling (`old` nominal
+    /// table + `2x` reallocated table).
+    fn hash_table_tombstone_peak_bytes<T>(entries: usize) -> u64 {
         if entries == 0 {
             return 0;
         }
@@ -3391,9 +3426,8 @@ mod streaming_full {
                 }
                 let entered_deadline = st.entered_deadline;
                 drop(st);
-                if entered_deadline.is_some_and(|d| {
-                    d.saturating_duration_since(Instant::now()) > Duration::from_secs(3)
-                }) {
+                if let Some(d) = entered_deadline {
+                    record_pos_pacing_deadline(store, d);
                     store.failpoint("streaming-full-pos-pacing-enter");
                 }
             }
@@ -4075,7 +4109,11 @@ mod streaming_full {
                               st: &mut VocabPushState|
          -> std::result::Result<u64, MergeAbort> {
             st.max_vocab_key_bytes = st.max_vocab_key_bytes.max(key.len() as u64);
-            let shared = if (st.pushed as usize).is_multiple_of(FC_BLOCK) {
+            let cur_buf_cap = vw.buf_capacity();
+            // Skip scanning the shared prefix in Front-coded mode when even the uncompressed key
+            // plus both worst-case varints (<= 20 B) already fits inside `vw.buf`.
+            let need_shared = st.is_fsst || key.len().saturating_add(20) > cur_buf_cap;
+            let shared = if !need_shared || (st.pushed as usize).is_multiple_of(FC_BLOCK) {
                 0
             } else {
                 prev_key.iter().zip(key).take_while(|(a, b)| a == b).count()
@@ -4106,10 +4144,9 @@ mod streaming_full {
                     })?;
             }
             let mut vw_buf_pre_admit = 0u64;
-            if !st.is_fsst {
+            if !st.is_fsst && need_shared {
                 // `VocabWriter::push` clears `buf`, writes varint(shared) + varint(suffix_len)
                 // byte-by-byte, then extends with the exact suffix (`&key[shared..]`).
-                let cur_buf_cap = vw.buf_capacity();
                 let varints_len = varint_len(shared as u64) + varint_len(suffix_len as u64);
                 let cap1 = sparkles_budget::sizes::vec_grown(cur_buf_cap, 0, varints_len, 1);
                 let cap2 = sparkles_budget::sizes::vec_grown(cap1, varints_len, suffix_len, 1);
@@ -4244,7 +4281,7 @@ mod streaming_full {
             st.vw_prev_admitted = actual_vw_prev.min(vw_prev_held);
             if !st.is_fsst {
                 let vw_buf_held = st.vw_buf_admitted.saturating_add(vw_buf_pre_admit);
-                let actual_vw_buf = (vw.buf_capacity() as u64).saturating_sub(256);
+                let actual_vw_buf = vw.buf_capacity() as u64;
                 if vw_buf_held > actual_vw_buf {
                     vocab_scratch_guard.release_some(vw_buf_held - actual_vw_buf);
                 }
@@ -4717,12 +4754,20 @@ mod streaming_full {
             };
             let per_thread_tally = round_pow2(max_sig_width).saturating_mul(48);
             // Shared `Admitted` (`sigs` hashbrown table + `ranked` binary heap, holding 2 copies
-            // of each signature) plus the merged `SetMap` hashbrown table and final `Vec<CharSet>`.
+            // of each signature) plus the insert-only merged `SetMap` and final `Vec<CharSet>`.
+            // Apply the tombstone-doubling bound only to tables that can actually evict/prune
+            // (`total_nodes > node_sets_seen`).
+            let can_evict = total_nodes > bopts.node_sets_seen as u64;
             let shared_sig_items = rows
                 .saturating_mul(2)
                 .min(admitted_cap.saturating_mul(max_sig_width));
             let admitted_cap_usize = usize::try_from(admitted_cap).unwrap_or(usize::MAX);
-            let shared_sets_bytes = hash_table_peak_bytes::<Box<[u64]>>(admitted_cap_usize)
+            let shared_sigs_bytes = if can_evict {
+                hash_table_tombstone_peak_bytes::<Box<[u64]>>(admitted_cap_usize)
+            } else {
+                hash_table_peak_bytes::<Box<[u64]>>(admitted_cap_usize)
+            };
+            let shared_sets_bytes = shared_sigs_bytes
                 .saturating_add(round_pow2(admitted_cap).saturating_mul(48))
                 .saturating_add(hash_table_peak_bytes::<(Box<[u64]>, (u64, Vec<u64>))>(
                     admitted_cap_usize,
@@ -4735,8 +4780,11 @@ mod streaming_full {
             let per_worker_entries =
                 usize::try_from(total_nodes.min(admitted_cap.saturating_mul(2)))
                     .unwrap_or(usize::MAX);
-            let per_worker_table_bytes =
-                hash_table_peak_bytes::<(Box<[u64]>, (u64, Vec<u64>))>(per_worker_entries);
+            let per_worker_table_bytes = if can_evict {
+                hash_table_tombstone_peak_bytes::<(Box<[u64]>, (u64, Vec<u64>))>(per_worker_entries)
+            } else {
+                hash_table_peak_bytes::<(Box<[u64]>, (u64, Vec<u64>))>(per_worker_entries)
+            };
             let est_blocks = rows.div_ceil(crate::index::BLOCK_ROWS as u64).max(1);
             let mut node_sets_threads = bopts.threads.max(1);
             let mut node_sets_guard = AdmitGuard::new(&mem);
@@ -5508,16 +5556,16 @@ mod tests {
             other => panic!("expected BudgetExceeded at Step 5 node_sets_seen, got {other}"),
         }
 
-        // 3. Under a 36 MiB binding budget with 7 threads requested, permutation concurrency clamps
-        // (6 workers ~34.2 MiB fit while 7 workers ~39.9 MiB do not), Step 5 `node_sets_seen`
-        // clamps to 1 worker (~34.0 MiB with tombstone-doubling hash-table accounting) and fits,
-        // and streaming completes cleanly.
+        // 3. Under a 24 MiB binding budget with 7 threads requested, permutation concurrency clamps
+        // (4 workers ~22.8 MiB fit while 5 workers ~28.5 MiB do not), Step 5 `node_sets_seen`
+        // clamps to 1 worker (~23.2 MiB with insert-only hash-table accounting because
+        // `total_nodes <= node_sets_seen`) and fits, and streaming completes cleanly.
         let msgs: Arc<Mutex<Vec<String>>> = Default::default();
         let rep = store
             .compact_with(&CompactOptions {
                 partial: Some(PartialMode::Off),
                 threads: Some(7),
-                max_memory_bytes: Some(36 << 20),
+                max_memory_bytes: Some(24 << 20),
                 progress: Some(Arc::new({
                     let msgs = msgs.clone();
                     move |m: &str| msgs.lock().push(m.to_string())

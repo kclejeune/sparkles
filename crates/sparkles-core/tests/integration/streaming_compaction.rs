@@ -1186,17 +1186,18 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
     let spo_done_rx = Mutex::new(spo_done_rx);
     let spo_done = Arc::new(AtomicBool::new(false));
     let spo_received = Arc::new(AtomicBool::new(false));
-    let pos_pacing_entered = Arc::new(AtomicBool::new(false));
+    let pos_pacing_deadline: Arc<Mutex<Option<Instant>>> = Default::default();
     let fired = Arc::new(AtomicBool::new(false));
     let err_fired_at: Arc<Mutex<Option<Instant>>> = Default::default();
 
     // Deterministic handshake across production peers in Batch 0 ([Spo, Pso, Pos, Osp]) using
     // the normal production `compaction_interrupt_with_hooks` callback (no `peer_stop` bypass):
     // 1. `Spo` finishes `w.finish()` (flushing `spo.dat` >= 80 KiB) and signals `spo_done`.
-    // 2. `Pos` waits for `spo_done`, then enters its block loop and hits `check_stop()?`,
-    //    entering the >= 8s production write-rate pacing wait (`remaining > 3s`), which wakes `Pso`.
-    // 3. `Pso` observes `streaming-full-pos-pacing-enter`, records `err_fired_at`, sets
-    //    `peer_stop`, and returns the injected I/O error; `Pos` must wake promptly (<3s).
+    // 2. `Pos` waits for `spo_done`, arms pacing observation, then enters its block loop and
+    //    hits `check_stop()?`, recording the exact pacing `Instant` deadline and waking `Pso`.
+    // 3. `Pso` observes `streaming-full-pos-pacing-enter` (receiving the original pacing
+    //    deadline), records `err_fired_at`, sets `peer_stop`, and returns the injected I/O error;
+    //    we assert `pacing_deadline - err_fired_at > 3s` and `wake_elapsed < 3s`.
     store.set_failpoint(
         "streaming-full-after-spo-finish",
         Some(Arc::new({
@@ -1225,9 +1226,9 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
     store.set_failpoint(
         "streaming-full-pos-pacing-enter",
         Some(Arc::new({
-            let pos_pacing_entered = pos_pacing_entered.clone();
-            move |_| {
-                pos_pacing_entered.store(true, Ordering::SeqCst);
+            let pos_pacing_deadline = pos_pacing_deadline.clone();
+            move |s| {
+                *pos_pacing_deadline.lock() = s.take_streaming_pacing_deadline();
             }
         })),
     );
@@ -1250,10 +1251,14 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
             ..Default::default()
         })
         .unwrap_err();
-    let wake_elapsed = err_fired_at
+    let injected_at = err_fired_at
         .lock()
-        .expect("mid-perm error hook did not record timestamp")
-        .elapsed();
+        .expect("mid-perm error hook did not record timestamp");
+    let wake_elapsed = injected_at.elapsed();
+    let pacing_deadline = pos_pacing_deadline
+        .lock()
+        .expect("timed out waiting for Pos peer to enter production write-rate pacing");
+    let remaining_at_inject = pacing_deadline.saturating_duration_since(injected_at);
     store.set_failpoint("streaming-full-after-spo-finish", None);
     store.set_failpoint("streaming-full-before-pos-loop", None);
     store.set_failpoint("streaming-full-pos-pacing-enter", None);
@@ -1268,8 +1273,8 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
         "Pos timed out waiting for Spo peer to finish spo.dat"
     );
     assert!(
-        pos_pacing_entered.load(Ordering::SeqCst),
-        "timed out waiting for Pos peer to enter production write-rate pacing with >3s remaining"
+        remaining_at_inject > Duration::from_secs(3),
+        "expected >3s remaining on original Pos pacing deadline at PSO injection, got {remaining_at_inject:?}"
     );
     assert!(fired.load(Ordering::SeqCst));
     assert!(
@@ -1278,7 +1283,7 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
     );
     assert!(
         wake_elapsed < Duration::from_secs(3),
-        "paced peer must wake promptly after PSO sets peer_stop, not sleep full >=8s pacing window ({wake_elapsed:?})"
+        "paced peer must wake promptly after PSO sets peer_stop ({wake_elapsed:?} vs {remaining_at_inject:?} remaining)"
     );
     assert_eq!(store.snapshot().generation.name, before_gen);
     assert_eq!(
