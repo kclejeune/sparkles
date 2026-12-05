@@ -2045,6 +2045,12 @@ mod imp {
 
     /// Entries a [`Terms`] memo holds before it starts over (graphs can be many).
     const MEMO_MAX: usize = 1 << 16;
+    /// Largest object key cached in [`Terms::last_o`]. Larger literals are not retained
+    /// in per-worker memo state so blocked workers do not pin multi-MiB keys.
+    const LAST_O_MAX_BYTES: usize = 64 << 10;
+    /// Minimum estimated `TantivyDocument` buffer size (`TantivyDocument::default()`
+    /// starts with a 1 KiB backing buffer).
+    const MIN_DOC_ESTIMATE_BYTES: usize = 1024;
 
     /// What documents need of predicates and graphs, decoded once per batch: the IRI (or
     /// graph name), its key, and whether it is in scope.
@@ -2127,15 +2133,35 @@ mod imp {
             if !matches!(q[2].tag(), Tag::Vocab | Tag::Delta) {
                 return None;
             }
-            let o = match &self.last_o {
-                Some((id, o)) if *id == q[2] => o.clone()?,
-                _ => {
-                    let o: Option<Arc<[u8]>> = snap.key(q[2]).map(|k| Arc::from(&*k));
-                    self.last_o = Some((q[2], o.clone()));
-                    o?
+            let cached_o = match &self.last_o {
+                Some((id, o)) if *id == q[2] => Some(o.clone()?),
+                _ => None,
+            };
+            let mut o_small: Option<Arc<[u8]>> = None;
+            let mut o_large: Option<std::borrow::Cow<'_, [u8]>> = None;
+            let o: &[u8] = if let Some(arc) = cached_o {
+                o_small = Some(arc);
+                o_small.as_deref().unwrap()
+            } else {
+                match snap.key(q[2]) {
+                    Some(k) if k.len() <= LAST_O_MAX_BYTES => {
+                        let arc: Arc<[u8]> = Arc::from(&*k);
+                        self.last_o = Some((q[2], Some(arc.clone())));
+                        o_small = Some(arc);
+                        o_small.as_deref().unwrap()
+                    }
+                    Some(k) => {
+                        // Never retain oversized keys in `last_o`.
+                        o_large = Some(k);
+                        o_large.as_deref().unwrap()
+                    }
+                    None => {
+                        self.last_o = Some((q[2], None));
+                        return None;
+                    }
                 }
             };
-            let (lex, lang) = string_literal(&o)?;
+            let (lex, lang) = string_literal(o)?;
             if self.preds.len() >= self.memo_max {
                 self.preds.clear();
             }
@@ -2170,9 +2196,9 @@ mod imp {
                 })
                 .as_ref()?;
             let s = term_key(snap, q[0])?;
-            let key = doc_key([&s, pk, &o, gk]);
-            let hash = doc_hash(&s, &o);
             if !(*p_in && *g_in) {
+                let key = doc_key([&s, pk, o, gk]);
+                let hash = doc_hash(&s, o);
                 return Some(Doc {
                     key,
                     hash,
@@ -2180,6 +2206,8 @@ mod imp {
                 });
             }
             if !build {
+                let key = doc_key([&s, pk, o, gk]);
+                let hash = doc_hash(&s, o);
                 return Some(Doc {
                     key,
                     hash,
@@ -2187,33 +2215,60 @@ mod imp {
                 });
             }
             let lang_lower = lang.map(str::to_ascii_lowercase);
-            let prefix = super::truncate_text(lex, cfg.max_text_bytes);
+            let prefix_len = super::truncate_text(lex, cfg.max_text_bytes).len();
             let stemmed = lang_lower.as_deref().and_then(|t| f.stemmed_for(t));
-            let mut d = TantivyDocument::default();
+            let o_len = o.len();
+
+            let mut reserve_payload = None;
             if let Some(admit) = admit.as_mut() {
                 let payload_est = 16usize
                     .saturating_add(s.len())
                     .saturating_add(p.len())
-                    .saturating_add(o.len())
+                    .saturating_add(o_len)
                     .saturating_add(g.len())
                     .saturating_add(
                         lang_lower
                             .as_deref()
                             .map_or(0, |t| t.len().saturating_mul(2).saturating_add(16)),
                     )
-                    .saturating_add(prefix.len())
-                    .saturating_add(if stemmed.is_some() { prefix.len() } else { 0 })
+                    .saturating_add(prefix_len)
+                    .saturating_add(if stemmed.is_some() { prefix_len } else { 0 })
                     .saturating_add(128);
-                let doc_est = std::mem::size_of::<TantivyDocument>().saturating_add(payload_est);
-                if !admit(doc_est) {
+                let doc_est = std::mem::size_of::<TantivyDocument>()
+                    .saturating_add(payload_est.max(MIN_DOC_ESTIMATE_BYTES));
+                let refetch_large = o_large.is_some();
+                if refetch_large {
+                    // Drop any multi-MiB key allocation before potentially blocking in
+                    // `acquire_bytes`, and reload it only after admission succeeds.
+                    drop(o_large.take());
+                    if !admit(doc_est) {
+                        return None;
+                    }
+                    o_large = Some(snap.key(q[2])?);
+                } else if !admit(doc_est) {
                     return None;
                 }
-                d.node_data.reserve_exact(payload_est);
+                reserve_payload = Some(payload_est);
+            }
+
+            let o: &[u8] = o_small
+                .as_deref()
+                .or(o_large.as_deref())
+                .expect("object key available after admission");
+            let (lex, _) = string_literal(o)?;
+            let prefix = super::truncate_text(lex, cfg.max_text_bytes);
+            let key = doc_key([&s, pk, o, gk]);
+            let hash = doc_hash(&s, o);
+            let mut d = TantivyDocument::default();
+            if let Some(payload_est) = reserve_payload
+                && payload_est > d.node_data.capacity()
+            {
+                d.node_data.reserve_exact(payload_est - d.node_data.len());
             }
             d.add_bytes(f.key, &key);
             d.add_bytes(f.s, &s);
             d.add_text(f.p, p);
-            d.add_bytes(f.o, &o);
+            d.add_bytes(f.o, o);
             d.add_text(f.g, g);
             if let Some(tag) = lang_lower.as_deref() {
                 if let Some((primary, _)) = tag.split_once('-') {
@@ -3583,7 +3638,7 @@ mod imp {
         }
     }
 
-    fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
         if let Some(s) = payload.downcast_ref::<&str>() {
             (*s).to_string()
         } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -3591,6 +3646,16 @@ mod imp {
         } else {
             "unknown panic".to_string()
         }
+    }
+
+    fn abort_on_child_panic(
+        pipeline: &BulkPipeline,
+        role: &str,
+        payload: Box<dyn std::any::Any + Send>,
+    ) {
+        let msg = panic_payload_message(&*payload);
+        pipeline.abort(Some(text_err(format!("{role} panicked: {msg}"))));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
     }
 
     struct AbortOnDrop<'a> {
@@ -3701,10 +3766,7 @@ mod imp {
                                         p.worker_loop(snap, fields, config, memo_max);
                                     }))
                                 {
-                                    p.abort(Some(text_err(format!(
-                                        "document producer panicked: {}",
-                                        panic_payload_message(payload)
-                                    ))));
+                                    abort_on_child_panic(p, "document producer", payload);
                                 }
                             });
                         if spawned.is_ok() {
@@ -3725,10 +3787,7 @@ mod imp {
                                         p.submitter_loop(sub);
                                     }))
                                 {
-                                    p.abort(Some(text_err(format!(
-                                        "document submitter panicked: {}",
-                                        panic_payload_message(payload)
-                                    ))));
+                                    abort_on_child_panic(p, "document submitter", payload);
                                 }
                             })
                             .is_ok()
@@ -7185,6 +7244,18 @@ mod imp {
                 "mixed peak_inflight_bytes {} exceeded bound {mixed_upper}",
                 mixed_stats.peak_inflight_bytes
             );
+
+            // 3. Verify `Terms::last_o` never caches oversized keys (> LAST_O_MAX_BYTES).
+            let mut terms = Terms::default();
+            for_each_candidate(&snap, &config, |q| {
+                let _ = terms.document(&snap, &fields, &config, q);
+                assert!(
+                    terms.last_o.is_none(),
+                    "oversized literal key must not be retained in Terms::last_o"
+                );
+                Ok(())
+            })
+            .unwrap();
         }
 
         #[test]
@@ -7258,6 +7329,48 @@ mod imp {
                     );
                 }
                 other => panic!("expected producer panic error, got {other:?}"),
+            }
+
+            // (c) Custom panic payload whose Drop itself panics still aborts cleanly and
+            //     never escapes `thread::scope`.
+            struct PanickingDropPayload;
+            impl Drop for PanickingDropPayload {
+                fn drop(&mut self) {
+                    panic!("panic inside payload drop");
+                }
+            }
+            let mut seen_drop = 0usize;
+            let res_drop = populate_writer(
+                &snap,
+                &fields,
+                &config,
+                BulkBuildLimits {
+                    producer_workers: 4,
+                    batch_quads: 64,
+                    small_corpus_quads: 128,
+                    max_inflight_batches: 8,
+                    max_inflight_bytes: 1 << 20,
+                    part_max_bytes: 64 << 10,
+                    panic_worker_on_seq: None,
+                },
+                &|| Ok(()),
+                move |_| {
+                    seen_drop += 1;
+                    if seen_drop == 50 {
+                        std::panic::panic_any(PanickingDropPayload);
+                    }
+                    Ok(())
+                },
+                None,
+            );
+            match res_drop {
+                Err(Error::Invalid(msg)) => {
+                    assert!(
+                        msg.contains("document submitter panicked: unknown panic"),
+                        "unexpected panicking-drop error: {msg}"
+                    );
+                }
+                other => panic!("expected panicking-drop error, got {other:?}"),
             }
         }
     }
