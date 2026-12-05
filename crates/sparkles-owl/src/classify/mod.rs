@@ -1294,6 +1294,10 @@ struct IncompleteAdmission {
     paid_memory: usize,
     /// bytes of the incomplete class list reflected in the classification's memory estimate
     incomplete_memory: usize,
+    /// shared live-memory ledger coordinated with the originating [`Saturation`]'s query cache
+    query_ledger: std::sync::Arc<query::SharedQueryLedger>,
+    /// baseline `stats.memory` captured when this admission handle was established
+    initial_base_memory: usize,
 }
 
 impl IncompleteAdmission {
@@ -1311,14 +1315,29 @@ impl IncompleteAdmission {
             .saturating_sub(self.incomplete_memory)
             .saturating_add(bytes);
         let peak = used.saturating_add(beside);
+        let extra = peak.saturating_sub(self.initial_base_memory);
+        let Some((combined_peak, prev_extra)) =
+            self.query_ledger
+                .try_reserve_admitted(peak, extra, limits.max_memory)
+        else {
+            let cache_live = self.query_ledger.cache_live();
+            return Err(Error::Memory {
+                limit: limits.max_memory.unwrap_or(usize::MAX),
+                used: peak.saturating_add(cache_live),
+            });
+        };
         let charge = limits
             .charge
             .as_deref()
             .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
-        if !cover_memory(peak, limits.max_memory, charge, &mut self.paid_memory) {
+        // Hard `max_memory` above accounts for simultaneous phase + live query cache bytes.
+        // Any retained query cache under a pooled run holds its own `MemoryLease`, so only
+        // phase growth above `self.paid_memory` is charged here (zero double-debit).
+        if !cover_memory(peak, None, charge, &mut self.paid_memory) {
+            self.query_ledger.set_admitted_extra(prev_extra);
             return Err(Error::Memory {
                 limit: limits.max_memory.unwrap_or(usize::MAX),
-                used: peak,
+                used: combined_peak,
             });
         }
         Ok(used)
@@ -1327,19 +1346,37 @@ impl IncompleteAdmission {
     fn record_beside(&mut self, stats: &mut Stats, bytes: usize, used: usize, beside: usize) {
         self.incomplete_memory = bytes;
         stats.memory = used;
-        stats.peak_memory = stats.peak_memory.max(used.saturating_add(beside));
+        let cache_live = self.query_ledger.cache_live();
+        stats.peak_memory = stats
+            .peak_memory
+            .max(used.saturating_add(beside).saturating_add(cache_live));
+        self.query_ledger
+            .set_admitted_extra(used.saturating_sub(self.initial_base_memory));
+    }
+
+    fn rollback_extra(&self, stats: &Stats) {
+        self.query_ledger
+            .set_admitted_extra(stats.memory.saturating_sub(self.initial_base_memory));
     }
 }
 
 impl AdmittedClassification {
-    fn new(classification: Classification, limits: Limits, paid_memory: usize) -> Self {
+    fn new(
+        classification: Classification,
+        limits: Limits,
+        paid_memory: usize,
+        query_ledger: std::sync::Arc<query::SharedQueryLedger>,
+    ) -> Self {
         let incomplete_memory = Classification::incomplete_vec_bytes(&classification.incomplete);
+        let initial_base_memory = classification.stats.memory;
         Self {
             classification,
             limits,
             admission: IncompleteAdmission {
                 paid_memory,
                 incomplete_memory,
+                query_ledger,
+                initial_base_memory,
             },
         }
     }
@@ -1573,23 +1610,65 @@ impl Classification {
         });
         let stop = || poll(limits).is_err();
         // The pass's index, extractions and lists are admitted beside what the run
-        // holds, against the run's limit and the pool's grant, before each growth. They
-        // raise the run's peak and leave its held estimate as it was.
+        // holds (including any live query cache on the originating `Saturation`), against
+        // the run's limit and the pool's grant, before each growth. They raise the run's
+        // peak and leave its held estimate as it was.
         let held = self.stats.memory;
+        let initial_base = admission.as_ref().map_or(held, |a| a.initial_base_memory);
+        let ledger = admission.as_ref().map(|a| a.query_ledger.clone());
+        let prev_extra = held.saturating_sub(initial_base);
+        struct AdmittedExtraGuard {
+            ledger: Option<std::sync::Arc<query::SharedQueryLedger>>,
+            restore: usize,
+            active: bool,
+        }
+        impl Drop for AdmittedExtraGuard {
+            fn drop(&mut self) {
+                if self.active
+                    && let Some(l) = &self.ledger
+                {
+                    l.set_admitted_extra(self.restore);
+                }
+            }
+        }
+        let mut extra_guard = AdmittedExtraGuard {
+            ledger: ledger.clone(),
+            restore: prev_extra,
+            active: true,
+        };
         let paid = std::cell::Cell::new(admission.as_ref().map_or(0, |a| a.paid_memory));
         let refused = std::cell::Cell::new(None);
+        let max_cache_seen = std::cell::Cell::new(0usize);
         let admit = |scratch: usize| {
             let used = held.saturating_add(scratch);
+            let extra = used.saturating_sub(initial_base);
+            let (combined, prev_admitted) = if let Some(l) = &ledger {
+                let Some((c, prev)) = l.try_reserve_admitted(used, extra, limits.max_memory) else {
+                    let cache_live = l.cache_live();
+                    refused.set(Some(used.saturating_add(cache_live)));
+                    return false;
+                };
+                max_cache_seen.set(max_cache_seen.get().max(c.saturating_sub(used)));
+                (c, prev)
+            } else {
+                (used, prev_extra)
+            };
             let charge = limits
                 .charge
                 .as_deref()
                 .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
             let mut p = paid.get();
-            if cover_memory(used, limits.max_memory, charge, &mut p) {
+            // Hard `max_memory` already accounted for `used + cache_live` above; any live
+            // pooled cache owns its own `MemoryLease`, so only phase growth is debited here.
+            if cover_memory(used, None, charge, &mut p) {
                 paid.set(p);
                 true
             } else {
-                refused.set(Some(used));
+                // Preserve the prior successful reservation while live pass scratch unwinds.
+                if let Some(l) = &ledger {
+                    l.set_admitted_extra(prev_admitted);
+                }
+                refused.set(Some(combined));
                 false
             }
         };
@@ -1618,39 +1697,43 @@ impl Classification {
         })();
         // the list of left-out axioms and whatever an early refusal left are dropped, and
         // the meter counts the list the pass answers
-        meter.settle(
-            mark,
-            0,
-            c.as_ref().map_or(0, |c| {
-                c.incomplete
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<&Class>())
-            }),
-        );
+        let incoming_bytes = c.as_ref().map_or(0, |c| {
+            c.incomplete
+                .capacity()
+                .saturating_mul(std::mem::size_of::<&Class>())
+        });
+        meter.settle(mark, 0, incoming_bytes);
+        // Retain `incoming_bytes` in the shared ledger while `c.incomplete` remains live.
+        if let Some(l) = &ledger {
+            l.set_admitted_extra(prev_extra.saturating_add(incoming_bytes));
+        }
         self.stats.coverage = start.elapsed();
         self.stats.coverage_memory = meter.peak();
         // An unadmitted pass leaves the run's estimates as they were and only reports its
         // peak.
         if let Some(a) = admission.as_deref_mut() {
             a.paid_memory = paid.get();
-            self.stats.peak_memory = self
-                .stats
-                .peak_memory
-                .max(held.saturating_add(meter.peak()));
+            self.stats.peak_memory = self.stats.peak_memory.max(
+                held.saturating_add(meter.peak())
+                    .saturating_add(max_cache_seen.get()),
+            );
         }
         let c = match c {
             Ok(c) => c,
             Err(crate::transform::Stopped::Caller) => {
+                drop(extra_guard);
                 self.stopped_pass_admitted(limits, admission)?;
                 return Ok(None);
             }
             // A partial run answers as a pass that its deadline stopped would, once the
             // pass's state is freed, and any other run fails with the refusal.
             Err(crate::transform::Stopped::Memory) if limits.partial => {
+                drop(extra_guard);
                 self.stopped_pass_admitted(limits, admission)?;
                 return Ok(None);
             }
             Err(crate::transform::Stopped::Memory) => {
+                drop(extra_guard);
                 return Err(Error::Memory {
                     limit: limits.max_memory.unwrap_or(usize::MAX),
                     used: refused.get().unwrap_or(held),
@@ -1668,6 +1751,9 @@ impl Classification {
                 admission.as_deref_mut(),
                 c.incomplete,
             );
+            // `admit_and_merge_incomplete` has dropped `incoming` and settled `admitted_extra`.
+            extra_guard.active = false;
+            drop(extra_guard);
             match merged {
                 Ok(()) => {}
                 // The list the pass answered is dropped by now, and a partial run answers
@@ -1678,6 +1764,11 @@ impl Classification {
                 }
                 Err(e) => return Err(e),
             }
+        } else {
+            // Free `c.incomplete` (which may hold non-zero capacity) before releasing its
+            // reservation in the shared ledger.
+            drop(c.incomplete);
+            drop(extra_guard);
         }
         self.complete = false;
         if !consistency_known {
@@ -1831,6 +1922,7 @@ impl Classification {
             additional
         };
         if self.incomplete.try_reserve_exact(additional).is_err() {
+            admission.rollback_extra(&self.stats);
             return Err(Error::Memory {
                 limit: limits.max_memory.unwrap_or(usize::MAX),
                 used,
@@ -1890,6 +1982,8 @@ fn admit_and_merge_incomplete<'c>(
     };
     let unsatisfiable_count = unsatisfiable().count();
     if incoming.is_empty() && unsatisfiable_count == 0 {
+        drop(incoming);
+        admission.rollback_extra(stats);
         return Ok(());
     }
     let unsatisfiable_strs = unsatisfiable()
@@ -1913,8 +2007,17 @@ fn admit_and_merge_incomplete<'c>(
         .capacity()
         .saturating_mul(std::mem::size_of::<&Class>())
         .saturating_add(moved_buffer(incomplete, additional, added_strs));
-    let used = admission.admit_beside(stats, bytes, beside, limits)?;
+    let used = match admission.admit_beside(stats, bytes, beside, limits) {
+        Ok(u) => u,
+        Err(e) => {
+            drop(incoming);
+            admission.rollback_extra(stats);
+            return Err(e);
+        }
+    };
     if incomplete.try_reserve_exact(additional).is_err() {
+        drop(incoming);
+        admission.rollback_extra(stats);
         return Err(Error::Memory {
             limit: limits.max_memory.unwrap_or(usize::MAX),
             used,
@@ -1929,6 +2032,8 @@ fn admit_and_merge_incomplete<'c>(
             incomplete.push(class.clone());
         }
     }
+    // Free `incoming` before `record_beside` releases its reservation in the shared ledger.
+    drop(incoming);
     admission.record_beside(stats, bytes, used, beside);
     incomplete.sort_unstable();
     incomplete.dedup();
@@ -2181,9 +2286,15 @@ pub struct Saturation {
     /// tracked EL dependency graph for merges, real reachability, keys, universal facts,
     /// and conditional worlds across incremental edits (roadmap item 664)
     el_deps: ElDeps,
-    /// cached upward top closure and equivalence-inferred bottom closure for
-    /// [`Saturation::describe`], cleared whenever a new run starts or finishes
-    query_cache: std::sync::OnceLock<query::QueryClosure>,
+    /// cached upward top closure, equivalence-inferred bottom closure, and lazy reverse
+    /// taxonomy & instance index for [`Saturation::describe`], cleared whenever a new run
+    /// starts, finishes, or invalidates
+    query_cache: query::QueryCache,
+    /// memory budget and pool ownership state from the last completed run, used to
+    /// pre-admit and lease lazy query caches in [`Saturation::describe`]
+    query_budget: query::QueryBudget,
+    /// optional owned [`sparkles_budget::ParentHandle`] backing lazy query cache leases
+    query_cache_parent: Option<sparkles_budget::ParentHandle>,
     /// whether the last run's contexts depend on one another through individuals in ways
     /// the invalidation does not follow: a context merged with an individual, a world, a
     /// key or a fact of a universal role
@@ -5268,11 +5379,21 @@ impl Classifier {
         self.sat.realization()
     }
 
+    /// Attaches an owned [`sparkles_budget::ParentHandle`] to back lazy query caches on
+    /// this classifier's underlying [`Saturation`].
+    pub fn set_query_cache_parent(&mut self, parent: Option<sparkles_budget::ParentHandle>) {
+        self.sat.set_query_cache_parent(parent);
+    }
+
     fn with_held<T>(
         &mut self,
         limits: &Limits,
         run: impl FnOnce(&mut Saturation, &[&AxiomKind], Changes<'_>, usize) -> T,
     ) -> T {
+        // Retire any retained query caches and their budget before allocating held-axiom
+        // vectors or change lists, preserving `self.sat.dirty` for incremental reuse.
+        self.sat.clear_query_cache();
+        self.sat.query_budget = query::QueryBudget::disabled();
         let threads = threads_of(limits);
         let mut added: Vec<&AxiomKind> = Vec::new();
         let mut removed: Vec<&AxiomKind> = Vec::new();
@@ -5473,7 +5594,9 @@ impl Saturation {
             dirty: true,
             worlds: PhysHashMap::default(),
             el_deps: ElDeps::default(),
-            query_cache: std::sync::OnceLock::new(),
+            query_cache: query::QueryCache::default(),
+            query_budget: query::QueryBudget::default(),
+            query_cache_parent: None,
             entangled: false,
             el_no_track: false,
             el_track_memory_stop: None,
@@ -5558,11 +5681,20 @@ impl Saturation {
         }
     }
 
+    /// Clears cached query closures and any lazy reverse index, releasing their reserved
+    /// live bytes from the active query ledger after their buffers and leases drop.
+    fn clear_query_cache(&mut self) {
+        self.query_cache = query::QueryCache::default();
+        self.query_budget.clear_cache_live();
+    }
+
     /// Invalidates any retained classification/saturation answer before returning an
     /// error through a public API (`Classifier::classify`, `Saturation::classify`, or
     /// split abort) so `describe(&C)` returns `None`.
     fn invalidate_for_error(&mut self) {
         self.dirty = true;
+        self.clear_query_cache();
+        self.query_budget = query::QueryBudget::disabled();
         self.retained_taxonomy = None;
         self.retained_coverage = None;
         #[cfg(test)]
@@ -5648,20 +5780,26 @@ impl Saturation {
             self.invalidate_for_error();
             return Err(Error::Incomplete(self.excluded.clone()));
         }
-        let mut admitted = AdmittedClassification::new(out, limits.clone(), self.last_paid);
+        let ledger = self.query_budget.ledger().unwrap_or_default();
+        let mut admitted =
+            AdmittedClassification::new(out, limits.clone(), self.last_paid, ledger.clone());
         let prev_cov = self.retained_coverage.take();
         let prev_cov_bytes = prev_cov.as_ref().map_or(0, |c| c.bytes());
         // Coverage describes the selected taxonomy. Its memory refusal propagates
         // directly to the caller after any retries and tier fallbacks have completed.
         if !limits.cover_later && !self.excluded.is_empty() {
-            self.cover_incremental(
+            if let Err(e) = self.cover_incremental(
                 &mut admitted,
                 axioms,
                 changes,
                 prev_cov,
                 prev_cov_bytes,
                 limits,
-            )?;
+            ) {
+                self.clear_query_cache();
+                self.query_budget = query::QueryBudget::disabled();
+                return Err(e);
+            }
         } else if prev_cov_bytes > 0 {
             drop(prev_cov);
             admitted.classification.stats.memory = admitted
@@ -5670,6 +5808,10 @@ impl Saturation {
                 .memory
                 .saturating_sub(prev_cov_bytes);
         }
+        let final_base = admitted.classification.stats.memory;
+        self.query_budget.update_base_memory(final_base);
+        admitted.admission.initial_base_memory = final_base;
+        ledger.set_admitted_extra(0);
         Ok(admitted)
     }
 
@@ -6022,6 +6164,12 @@ impl Saturation {
         {
             self.split_answer = None;
         }
+        // Clear any prior query cache and retire its budget before `interchangeable` and
+        // reduction planning run, without disturbing `self.dirty` for incremental reuse.
+        self.clear_query_cache();
+        self.query_budget = query::QueryBudget::disabled();
+        let caller_max_memory = limits.max_memory;
+        let caller_had_charge = limits.charge.is_some();
         // the class assertions that another one stands for add nothing (roadmap item
         // 1281), and the run reads the other axioms, whose list it holds beside the
         // caller's
@@ -6099,6 +6247,16 @@ impl Saturation {
             } else {
                 0
             };
+            let (budget, _) = query::QueryBudget::active(
+                stats.memory,
+                caller_max_memory,
+                caller_had_charge,
+                self.query_cache_parent.clone(),
+            );
+            self.query_budget = budget;
+        } else {
+            self.clear_query_cache();
+            self.query_budget = query::QueryBudget::disabled();
         }
         r
     }
@@ -8651,6 +8809,7 @@ impl Saturation {
         self.leaf_individuals = Vec::new();
         self.reduced = false;
         self.dirty = false;
+        self.clear_query_cache();
         self.consistent = consistent;
         let split_bytes = split_answer.owned_bytes();
         self.split_answer = Some(split_answer);
@@ -13152,7 +13311,7 @@ impl Saturation {
         let again = self.dirty || self.index.is_none();
         // until the saturation ends, a stop leaves the state for a run that starts again
         self.dirty = true;
-        self.query_cache = std::sync::OnceLock::new();
+        self.clear_query_cache();
         self.horn_tried = false;
         self.dl_tried = false;
         self.partial_over = false;
@@ -13303,7 +13462,7 @@ impl Saturation {
         // Allocated only AFTER `build_with` admits `prev_tax_bytes` (which includes
         // `tax_dirty_reserved`) against `limits.max_memory` and `limits.charge`.
         let mut tax_dirty = TaxDirty::empty();
-        self.query_cache = std::sync::OnceLock::new();
+        self.clear_query_cache();
         if full {
             self.interner = Interner::default();
             #[cfg(test)]
@@ -18525,7 +18684,7 @@ impl Saturation {
         // the saturated state is complete: a stop from here on keeps it for the next run. A
         // partial answer's is not, and the next run starts again.
         self.dirty = open.is_some();
-        self.query_cache = std::sync::OnceLock::new();
+        self.clear_query_cache();
         self.kept = kept_now;
         let ix_nominals = ix.nominals.clone();
         self.index = Some(ix);
