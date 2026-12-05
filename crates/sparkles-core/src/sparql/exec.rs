@@ -2679,6 +2679,8 @@ fn par_count_on_keys(
         return Ok(None);
     }
     let vocab = &ctx.snap.generation.vocab;
+    let only_literals = kf.only_literals();
+    let block_pf = kf.block_prefilter(vocab);
     let piece = PIECE.min(
         (ctx.memory_remaining() / rayon::current_num_threads().max(1) as u64 / 128).max(1) as usize,
     );
@@ -2702,35 +2704,13 @@ fn par_count_on_keys(
                     }
                 });
                 let mut pass = vec![false; ids.len()];
-                let mut j = 0;
                 let bound = kf.bind();
-                let mut test = |p, key: &[u8]| {
-                    while ids[j] != p {
-                        j += 1;
-                    }
-                    pass[j] = bound.test(key);
+                let end = if only_literals {
+                    ids.partition_point(|&p| p < vocab.first_triple())
+                } else {
+                    ids.len()
                 };
-                let scratch = ctx.charge(0)?;
-                let mut reserved = 0;
-                let mut tested = 0usize;
-                vocab.get_sorted_checked(
-                    &ids,
-                    |need| {
-                        ctx.check()?;
-                        let bytes = (need as u64).saturating_mul(2);
-                        scratch.add(bytes.saturating_sub(reserved))?;
-                        reserved = bytes;
-                        Ok::<(), Error>(())
-                    },
-                    |p, key| {
-                        test(p, key);
-                        tested += 1;
-                        if tested.is_multiple_of(1024) {
-                            ctx.check()?;
-                        }
-                        Ok::<(), Error>(())
-                    },
-                )?;
+                bound.test_vocab_payloads(ctx, vocab, &ids[..end], block_pf, &mut pass[..end])?;
                 for (h, n) in pass.iter().zip(&counts) {
                     if *h {
                         out.rows += n;
@@ -2998,6 +2978,8 @@ pub(super) fn filter_scan_morsel(
     use crate::id::Tag;
     let kc = spec.cols[0].0;
     let vocab = &ctx.snap.generation.vocab;
+    let only_literals = kf.only_literals();
+    let block_pf = kf.block_prefilter(vocab);
     let width = cols.len();
     let parts =
         ctx.snap
@@ -3040,25 +3022,17 @@ pub(super) fn filter_scan_morsel(
                 // expressions then start with warm caches.
                 let kf = filters.lock().pop().unwrap_or_else(|| kf.clone());
                 let bound = kf.bind();
-                let scratch = ctx.charge(0)?;
-                let mut reserved = 0;
-                let mut at = 0;
-                vocab.get_sorted_checked(
-                    &payloads,
-                    |need| {
-                        ctx.check()?;
-                        let bytes = (need as u64).saturating_mul(2);
-                        scratch.add(bytes.saturating_sub(reserved))?;
-                        reserved = bytes;
-                        Ok::<(), Error>(())
-                    },
-                    |p, k| {
-                        while payloads[at] != p {
-                            at += 1;
-                        }
-                        pass[lo + at] = bound.test(k);
-                        Ok::<(), Error>(())
-                    },
+                let end = if only_literals {
+                    payloads.partition_point(|&p| p < vocab.first_triple())
+                } else {
+                    payloads.len()
+                };
+                bound.test_vocab_payloads(
+                    ctx,
+                    vocab,
+                    &payloads[..end],
+                    block_pf,
+                    &mut pass[lo..lo + end],
                 )?;
                 drop(bound);
                 drop(payloads);

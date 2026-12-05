@@ -42,6 +42,9 @@ enum Test {
         re: Option<super::query_regex::RegexHandle>,
         /// the text every match starts with, for a pattern anchored at the start
         prefix: Option<Arc<str>>,
+        /// conservative byte-level mandatory-literal prefilter run on raw key bytes
+        /// before UTF-8 validation and the regex engine
+        prefilter: Option<RegexPrefilter>,
     },
     /// `LANGMATCHES(LANG(?v), "range")`
     LangMatches(Arc<str>),
@@ -345,7 +348,8 @@ impl KeyFilter {
                         [f] => const_str(f)?,
                         _ => "",
                     };
-                    const_str(p)?.len().saturating_add(flags.len())
+                    let strings = const_str(p)?.len().saturating_add(flags.len());
+                    return Some((strings as u64).saturating_mul(4).saturating_add(4096));
                 }
                 _ => return None,
             };
@@ -416,10 +420,17 @@ impl KeyFilter {
                         .handle()),
                         Programs::None => None,
                     };
+                    let prefix: Option<Arc<str>> = regex_prefix(pattern, flags).map(Into::into);
+                    let prefilter = if matches!(ctx, Programs::None) {
+                        None
+                    } else {
+                        extract_regex_prefilter(pattern, flags, prefix.as_deref())
+                    };
                     Test::Regex {
                         arg,
                         re,
-                        prefix: regex_prefix(pattern, flags).map(Into::into),
+                        prefix,
+                        prefilter,
                     }
                 }
                 (Function::LangMatches, [Expr::Call(Func::Builtin(Function::Lang), l), r])
@@ -469,7 +480,56 @@ impl KeyFilter {
         })
     }
 
+    /// Whether every term passing this filter must be a literal (`"…`), never an IRI or
+    /// triple term.
+    pub(super) fn only_literals(&self) -> bool {
+        self.0.iter().any(|t| {
+            matches!(
+                t,
+                Test::LangMatches(_)
+                    | Test::Length { arg: Arg::Term, .. }
+                    | Test::Str { arg: Arg::Term, .. }
+                    | Test::Regex { arg: Arg::Term, .. }
+            )
+        })
+    }
+
+    /// Sorted, disjoint base-vocabulary id ranges `[lo, hi)` that can pass this filter.
+    /// When a conjunct fixes an anchored prefix, uses [`Vocab::prefix_range`]; otherwise
+    /// narrows by term kind (`"…` literals, and `<…` IRIs when `STR(?v)` is tested),
+    /// skipping IRIs for literal-only filters and triple terms for all key filters.
+    pub(super) fn vocab_spans(&self, vocab: &crate::vocab::Vocab) -> Vec<(u64, u64)> {
+        if let Some(prefixes) = self.key_prefixes() {
+            let mut spans: Vec<(u64, u64)> = prefixes
+                .iter()
+                .map(|p| vocab.prefix_range(p))
+                .filter(|(a, b)| a < b)
+                .collect();
+            spans.sort_unstable();
+            return spans;
+        }
+        let mut spans = Vec::with_capacity(2);
+        if vocab.first_triple() > 0 {
+            spans.push((0, vocab.first_triple()));
+        }
+        if !self.only_literals() && vocab.first_iri() < vocab.len() {
+            spans.push((vocab.first_iri(), vocab.len()));
+        }
+        spans
+    }
+
+    /// Compile a fixed-size, heap-free raw-block prefilter for `vocab` from any
+    /// mandatory literals (`>= 3` bytes) in `CONTAINS` / `STRSTARTS` / `STRENDS` / `REGEX`
+    /// conjuncts. `None` when no selective block-level check can be proven.
+    pub(super) fn block_prefilter(
+        &self,
+        vocab: &crate::vocab::Vocab,
+    ) -> Option<VocabBlockPrefilter> {
+        VocabBlockPrefilter::compile(self, vocab)
+    }
+
     /// Whether the term with this key passes (type errors fail the filter).
+    #[cfg(test)]
     pub fn test(&self, key: &[u8]) -> bool {
         self.test_with(key, |_, re, s| {
             re.as_ref()
@@ -536,12 +596,15 @@ impl KeyFilter {
                         _ => s.ends_with(needle.as_bytes()),
                     }
             }),
-            Test::Regex { arg, re, .. } => {
+            Test::Regex {
+                arg, re, prefilter, ..
+            } => {
                 let i = regexes;
                 regexes += 1;
-                arg.read(&key)
-                    .and_then(|(s, _)| utf8(s))
-                    .is_some_and(|s| regex(i, re, s))
+                arg.read(&key).is_some_and(|(s, _)| {
+                    prefilter.as_ref().is_none_or(|pf| pf.matches(s))
+                        && utf8(s).is_some_and(|s| regex(i, re, s))
+                })
             }
             Test::LangMatches(range) => match &key {
                 // Basic language filtering only compares bytes. The final validity
@@ -577,6 +640,63 @@ impl BoundKeyFilter<'_> {
                 .is_match(s)
         })
     }
+
+    /// Test sorted, deduplicated base-vocabulary `payloads` against this filter, writing
+    /// each match outcome into `hit` (which must be pre-initialized to `false` and have
+    /// the same length as `payloads`). Skips whole front-coded blocks that `block_pf`
+    /// proves cannot match, admits decode scratch through `ctx`, and polls `ctx.check()`.
+    pub(super) fn test_vocab_payloads(
+        &self,
+        ctx: &super::ctx::Ctx,
+        vocab: &crate::vocab::Vocab,
+        payloads: &[u64],
+        block_pf: Option<VocabBlockPrefilter>,
+        hit: &mut [bool],
+    ) -> crate::error::Result<()> {
+        debug_assert_eq!(payloads.len(), hit.len());
+        if payloads.is_empty() {
+            return Ok(());
+        }
+        let scratch = ctx.charge(0)?;
+        let mut reserved = 0u64;
+        let mut j = 0usize;
+        let mut examined = 0usize;
+        let reserve = |need: usize| {
+            ctx.check()?;
+            let bytes = (need as u64).saturating_mul(2);
+            scratch.add(bytes.saturating_sub(reserved))?;
+            reserved = bytes;
+            Ok::<(), crate::error::Error>(())
+        };
+        let on_key = |p: u64, key: &[u8]| {
+            while payloads[j] != p {
+                j += 1;
+            }
+            if examined.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            examined += 1;
+            hit[j] = self.test(key);
+            Ok::<(), crate::error::Error>(())
+        };
+        if let Some(bp) = block_pf {
+            let mut blocks_checked = 0usize;
+            vocab.get_sorted_checked_filtered(
+                payloads,
+                |b, raw| {
+                    if blocks_checked.is_multiple_of(256) {
+                        ctx.check()?;
+                    }
+                    blocks_checked += 1;
+                    Ok(bp.may_match_block(b, raw))
+                },
+                reserve,
+                on_key,
+            )
+        } else {
+            vocab.get_sorted_checked(payloads, reserve, on_key)
+        }
+    }
 }
 
 /// The text every match of an XPath `pattern` starts with, when the pattern is anchored
@@ -611,6 +731,1354 @@ fn compatible_bytes(a: Option<KeyLang<'_>>, b: super::value::StringLang<'_>) -> 
         (_, None) => true,
         (Some((x, dx)), Some((y, dy))) => x.eq_ignore_ascii_case(y.as_bytes()) && dx == dy,
         (None, Some(_)) => false,
+    }
+}
+
+// ---- Mandatory-literal prefiltering for REGEX and block-level skipping ----------------
+
+/// Minimum byte length of a proven mandatory literal substring required to engage
+/// key-level and block-level prefiltering.
+const MIN_PREFILTER_BYTES: usize = 3;
+/// Patterns longer than this skip mandatory-literal parsing and fall back to the regex.
+const MAX_PATTERN_BYTES: usize = 4096;
+/// Maximum parenthesized group nesting depth accepted by the conservative regex parser.
+const MAX_PARSE_DEPTH: usize = 64;
+/// Maximum byte length retained for one extracted mandatory literal.
+const MAX_LIT_LEN: usize = 256;
+/// Maximum clauses retained in a compiled [`RegexPrefilter`].
+const MAX_CLAUSES: usize = 4;
+/// Maximum alternation branches converted into an [`PrefilterClause::AnyOf`] clause.
+const MAX_ANY_BRANCHES: usize = 4;
+/// Maximum total literal finders across all clauses of one [`RegexPrefilter`].
+const MAX_TOTAL_LITS: usize = 6;
+/// Maximum raw-byte checks per FSST table in a [`VocabBlockPrefilter`].
+const MAX_BLOCK_CHECKS: usize = 3;
+/// Maximum number of raw bytes in an FSST code mask considered selective enough to check.
+const MAX_FSST_MASK_POPCOUNT: u16 = 24;
+
+/// Whether a lowercased ASCII byte `b` has no non-ASCII Unicode simple case-fold partner
+/// under Rust `regex` (`(?i)`).
+///
+/// Under Unicode simple case folding (`CaseFolding.txt` statuses `C` and `S`), only
+/// `'k'`/`'K'` (`U+212A` KELVIN SIGN `K`) and `'s'`/`'S'` (`U+017F` LATIN SMALL LETTER
+/// LONG S `ſ`) fold with non-ASCII code points.
+#[inline]
+fn is_unicode_icase_safe(b: u8) -> bool {
+    debug_assert!(b.is_ascii() && !b.is_ascii_uppercase());
+    b != b'k' && b != b's'
+}
+
+/// Heuristic rarity rank for picking a SIMD search anchor byte (higher = rarer).
+fn byte_rarity(b: u8, icase: bool) -> u8 {
+    if b >= 0x80 {
+        return 240;
+    }
+    let b = if icase { b.to_ascii_lowercase() } else { b };
+    match b {
+        0..=0x1F | 0x7F => 225,
+        b'Q' | b'Z' | b'X' | b'J' => 215,
+        b'A'..=b'Z' => 195,
+        b'q' | b'z' | b'x' | b'j' => 180,
+        b'k' | b'v' | b'w' | b'y' => 155,
+        b'f' | b'b' | b'g' | b'p' | b'm' => 135,
+        b'0'..=b'9' => 125,
+        b'u' | b'c' | b'd' | b'l' | b'h' => 105,
+        b'r' | b'n' | b'i' | b'o' | b's' | b'a' | b't' | b'e' => 85,
+        b' ' | b'/' | b':' | b'.' | b'-' | b'_' => 45,
+        _ => 170,
+    }
+}
+
+/// Fast SIMD ASCII case-insensitive substring matcher backed by `memchr`/`memchr2`.
+#[derive(Clone, Debug)]
+struct AsciiIcaseFinder {
+    /// Lowercased ASCII bytes (`len() >= MIN_PREFILTER_BYTES`).
+    needle: Box<[u8]>,
+    /// Position of the rarest byte in `needle`.
+    anchor: usize,
+    /// True iff every byte in `needle` satisfies [`is_unicode_icase_safe`]. When false,
+    /// a non-matching haystack is rejected only when `haystack.is_ascii()`, ensuring
+    /// Unicode simple-case-fold partners (`ſ`, `K`) are never dropped.
+    unicode_safe: bool,
+}
+
+impl AsciiIcaseFinder {
+    fn new(lower_ascii: Vec<u8>, unicode_safe: bool) -> Self {
+        debug_assert!(lower_ascii.len() >= MIN_PREFILTER_BYTES);
+        let anchor = lower_ascii
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, &b)| (byte_rarity(b, true), !b.is_ascii_alphabetic()))
+            .map_or(0, |(i, _)| i);
+        Self {
+            needle: lower_ascii.into_boxed_slice(),
+            anchor,
+            unicode_safe,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, haystack: &[u8]) -> bool {
+        let m = self.needle.len();
+        // Every character in `needle` is 1-byte ASCII, and any Unicode scalar value that
+        // folds to it (`ſ` = 2 bytes, `K` = 3 bytes) is at least 1 byte in UTF-8.
+        if haystack.len() < m {
+            return false;
+        }
+        let pos = self.anchor;
+        let search = &haystack[pos..haystack.len() - (m - 1 - pos)];
+        let b = self.needle[pos];
+        let found = if b.is_ascii_alphabetic() {
+            memchr::memchr2_iter(b, b.to_ascii_uppercase(), search)
+                .any(|i| haystack[i..i + m].eq_ignore_ascii_case(&self.needle))
+        } else {
+            memchr::memchr_iter(b, search)
+                .any(|i| haystack[i..i + m].eq_ignore_ascii_case(&self.needle))
+        };
+        found || (!self.unicode_safe && !haystack.is_ascii())
+    }
+}
+
+#[derive(Clone)]
+enum MandatoryLit {
+    Exact(Box<memchr::memmem::Finder<'static>>),
+    AsciiIcase(AsciiIcaseFinder),
+}
+
+impl MandatoryLit {
+    #[inline]
+    fn matches(&self, haystack: &[u8]) -> bool {
+        match self {
+            MandatoryLit::Exact(finder) => finder.find(haystack).is_some(),
+            MandatoryLit::AsciiIcase(finder) => finder.matches(haystack),
+        }
+    }
+
+    /// Best single target byte-set (1 or 2 bytes) that every matching haystack must
+    /// contain, safe for raw-block skipping on all UTF-8 keys.
+    fn rarest_safe_target(&self) -> Option<([u8; 2], usize, u8)> {
+        match self {
+            MandatoryLit::Exact(finder) => finder
+                .needle()
+                .iter()
+                .copied()
+                .map(|b| ([b, 0], 1, byte_rarity(b, false)))
+                .max_by_key(|&(_, _, r)| r),
+            MandatoryLit::AsciiIcase(finder) => finder
+                .needle
+                .iter()
+                .copied()
+                .filter(|&b| is_unicode_icase_safe(b))
+                .map(|b| {
+                    if b.is_ascii_alphabetic() {
+                        ([b, b.to_ascii_uppercase()], 2, byte_rarity(b, true))
+                    } else {
+                        ([b, 0], 1, byte_rarity(b, true))
+                    }
+                })
+                .max_by_key(|&(_, len, r)| (r, usize::MAX - len)),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum PrefilterClause {
+    Single(MandatoryLit),
+    AnyOf(Vec<MandatoryLit>),
+}
+
+#[derive(Clone)]
+struct RegexPrefilter {
+    clauses: Vec<PrefilterClause>,
+}
+
+impl RegexPrefilter {
+    #[inline]
+    fn matches(&self, haystack: &[u8]) -> bool {
+        self.clauses.iter().all(|clause| match clause {
+            PrefilterClause::Single(lit) => lit.matches(haystack),
+            PrefilterClause::AnyOf(lits) => lits.iter().any(|lit| lit.matches(haystack)),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LitRun {
+    /// Exact UTF-8 bytes when `!icase`, or lowercased ASCII bytes when `icase`.
+    bytes: Vec<u8>,
+    icase: bool,
+}
+
+impl LitRun {
+    fn concat_with(&self, other: &Self) -> Option<Self> {
+        if self.icase != other.icase {
+            return None;
+        }
+        let total = self.bytes.len().checked_add(other.bytes.len())?;
+        if total > MAX_LIT_LEN {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(&self.bytes);
+        bytes.extend_from_slice(&other.bytes);
+        Some(Self {
+            bytes,
+            icase: self.icase,
+        })
+    }
+
+    fn common_prefix(&self, other: &Self) -> Option<Self> {
+        if self.icase != other.icase {
+            return None;
+        }
+        let mut n = self
+            .bytes
+            .iter()
+            .zip(&other.bytes)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if !self.icase {
+            // Back up to a valid UTF-8 character boundary.
+            while n > 0 && n < self.bytes.len() && (self.bytes[n] & 0xC0) == 0x80 {
+                n -= 1;
+            }
+        }
+        (n > 0).then(|| Self {
+            bytes: self.bytes[..n].to_vec(),
+            icase: self.icase,
+        })
+    }
+
+    fn common_suffix(&self, other: &Self) -> Option<Self> {
+        if self.icase != other.icase {
+            return None;
+        }
+        let mut n = self
+            .bytes
+            .iter()
+            .rev()
+            .zip(other.bytes.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if !self.icase {
+            // Advance start to a valid UTF-8 character boundary.
+            while n > 0 && (self.bytes[self.bytes.len() - n] & 0xC0) == 0x80 {
+                n -= 1;
+            }
+        }
+        (n > 0).then(|| Self {
+            bytes: self.bytes[self.bytes.len() - n..].to_vec(),
+            icase: self.icase,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ClauseSpec {
+    Single(LitRun),
+    AnyOf(Vec<LitRun>),
+}
+
+/// Conservative summary of mandatory literal substrings guaranteed to appear in every
+/// match of a regex sub-expression.
+#[derive(Clone, Debug)]
+struct ExprSummary {
+    /// Literal run that every match of this sub-expression starts with.
+    prefix: Option<LitRun>,
+    /// Literal run that every match of this sub-expression ends with.
+    suffix: Option<LitRun>,
+    /// True iff this sub-expression matches only the exact literal in `prefix` (or the
+    /// empty string when `prefix` is `None`).
+    is_exact: bool,
+    /// Mandatory clauses guaranteed to occur somewhere inside every match.
+    clauses: Vec<ClauseSpec>,
+}
+
+impl ExprSummary {
+    fn empty() -> Self {
+        Self {
+            prefix: None,
+            suffix: None,
+            is_exact: true,
+            clauses: Vec::new(),
+        }
+    }
+
+    fn opaque() -> Self {
+        Self {
+            prefix: None,
+            suffix: None,
+            is_exact: false,
+            clauses: Vec::new(),
+        }
+    }
+
+    fn literal_char(c: char, flags: ParseFlags) -> Self {
+        let run = if flags.icase {
+            if !c.is_ascii() {
+                return Self::opaque();
+            }
+            LitRun {
+                bytes: vec![(c as u8).to_ascii_lowercase()],
+                icase: true,
+            }
+        } else {
+            let mut buf = [0u8; 4];
+            let s = c.encode_utf8(&mut buf);
+            LitRun {
+                bytes: s.as_bytes().to_vec(),
+                icase: false,
+            }
+        };
+        Self {
+            prefix: Some(run.clone()),
+            suffix: Some(run),
+            is_exact: true,
+            clauses: Vec::new(),
+        }
+    }
+
+    fn push_clause(clauses: &mut Vec<ClauseSpec>, clause: ClauseSpec) {
+        if clauses.len() < MAX_CLAUSES * 2 {
+            clauses.push(clause);
+        }
+    }
+
+    fn push_lit(clauses: &mut Vec<ClauseSpec>, lit: &LitRun) {
+        if lit.bytes.len() >= MIN_PREFILTER_BYTES {
+            Self::push_clause(clauses, ClauseSpec::Single(lit.clone()));
+        }
+    }
+
+    fn concat(self, rhs: Self) -> Self {
+        if self.is_exact && self.prefix.is_none() {
+            return rhs;
+        }
+        if rhs.is_exact && rhs.prefix.is_none() {
+            return self;
+        }
+        if self.is_exact
+            && rhs.is_exact
+            && let (Some(a), Some(b)) = (&self.prefix, &rhs.prefix)
+            && let Some(joined) = a.concat_with(b)
+        {
+            return Self {
+                prefix: Some(joined.clone()),
+                suffix: Some(joined),
+                is_exact: true,
+                clauses: Vec::new(),
+            };
+        }
+        let mut clauses = self.clauses;
+        for c in rhs.clauses {
+            Self::push_clause(&mut clauses, c);
+        }
+        let merged = match (&self.suffix, &rhs.prefix) {
+            (Some(a), Some(b)) => a.concat_with(b),
+            _ => None,
+        };
+        if let Some(m) = &merged {
+            Self::push_lit(&mut clauses, m);
+        } else {
+            if let Some(a) = &self.suffix {
+                Self::push_lit(&mut clauses, a);
+            }
+            if let Some(b) = &rhs.prefix {
+                Self::push_lit(&mut clauses, b);
+            }
+        }
+        let prefix = if self.is_exact {
+            match (&self.prefix, &rhs.prefix) {
+                (Some(a), Some(b)) => a.concat_with(b).or_else(|| Some(a.clone())),
+                (Some(a), None) => Some(a.clone()),
+                (None, bp) => bp.clone(),
+            }
+        } else {
+            self.prefix
+        };
+        let suffix = if rhs.is_exact {
+            match (&self.suffix, &rhs.suffix) {
+                (Some(a), Some(b)) => a.concat_with(b).or_else(|| Some(b.clone())),
+                (None, Some(b)) => Some(b.clone()),
+                (asuf, None) => asuf.clone(),
+            }
+        } else {
+            rhs.suffix
+        };
+        Self {
+            prefix,
+            suffix,
+            is_exact: false,
+            clauses,
+        }
+    }
+
+    fn quantify(mut self, min: usize, max: Option<usize>) -> Self {
+        if min == 0 {
+            return Self::opaque();
+        }
+        if min == 1 && max == Some(1) {
+            return self;
+        }
+        if self.is_exact
+            && max == Some(min)
+            && let Some(p) = &self.prefix
+            && let Some(total) = p.bytes.len().checked_mul(min)
+            && total <= 64
+        {
+            let mut bytes = Vec::with_capacity(total);
+            for _ in 0..min {
+                bytes.extend_from_slice(&p.bytes);
+            }
+            let run = LitRun {
+                bytes,
+                icase: p.icase,
+            };
+            return Self {
+                prefix: Some(run.clone()),
+                suffix: Some(run),
+                is_exact: true,
+                clauses: Vec::new(),
+            };
+        }
+        if min >= 2
+            && let (Some(suf), Some(pre)) = (&self.suffix, &self.prefix)
+            && let Some(joined) = suf.concat_with(pre)
+        {
+            Self::push_lit(&mut self.clauses, &joined);
+        }
+        if let Some(p) = &self.prefix {
+            Self::push_lit(&mut self.clauses, p);
+        }
+        if let Some(s) = &self.suffix {
+            Self::push_lit(&mut self.clauses, s);
+        }
+        self.is_exact = false;
+        self
+    }
+
+    /// Best single mandatory literal run (`>= MIN_PREFILTER_BYTES`) guaranteed by this
+    /// expression, used when summarizing each branch of a small alternation.
+    fn best_single_lit(&self) -> Option<LitRun> {
+        fn consider<'a>(best: &mut Option<&'a LitRun>, run: &'a LitRun) {
+            if run.bytes.len() < MIN_PREFILTER_BYTES {
+                return;
+            }
+            let replace = match *best {
+                None => true,
+                Some(cur) => (!run.icase, run.bytes.len()) > (!cur.icase, cur.bytes.len()),
+            };
+            if replace {
+                *best = Some(run);
+            }
+        }
+        let mut best: Option<&LitRun> = None;
+        if let Some(p) = &self.prefix {
+            consider(&mut best, p);
+        }
+        if let Some(s) = &self.suffix {
+            consider(&mut best, s);
+        }
+        for c in &self.clauses {
+            if let ClauseSpec::Single(run) = c {
+                consider(&mut best, run);
+            }
+        }
+        best.cloned()
+    }
+
+    fn alt(branches: Vec<Self>) -> Self {
+        debug_assert!(branches.len() >= 2);
+        let mut common_pre = branches[0].prefix.clone();
+        let mut common_suf = branches[0].suffix.clone();
+        for b in &branches[1..] {
+            common_pre = match (&common_pre, &b.prefix) {
+                (Some(a), Some(bp)) => a.common_prefix(bp),
+                _ => None,
+            };
+            common_suf = match (&common_suf, &b.suffix) {
+                (Some(a), Some(bs)) => a.common_suffix(bs),
+                _ => None,
+            };
+        }
+        let mut clauses = Vec::new();
+        if let Some(p) = &common_pre {
+            Self::push_lit(&mut clauses, p);
+        }
+        if let Some(s) = &common_suf {
+            Self::push_lit(&mut clauses, s);
+        }
+        if branches.len() <= MAX_ANY_BRANCHES {
+            let mut lits = Vec::with_capacity(branches.len());
+            let mut all_have = true;
+            for b in &branches {
+                if let Some(lit) = b.best_single_lit() {
+                    if !lits.contains(&lit) {
+                        lits.push(lit);
+                    }
+                } else {
+                    all_have = false;
+                    break;
+                }
+            }
+            if all_have && !lits.is_empty() {
+                if lits.len() == 1 {
+                    Self::push_clause(&mut clauses, ClauseSpec::Single(lits.pop().unwrap()));
+                } else {
+                    Self::push_clause(&mut clauses, ClauseSpec::AnyOf(lits));
+                }
+            }
+        }
+        Self {
+            prefix: common_pre,
+            suffix: common_suf,
+            is_exact: false,
+            clauses,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParseFlags {
+    icase: bool,
+}
+
+enum Atom {
+    Expr(ExprSummary),
+    Assertion,
+    FlagDirective,
+}
+
+struct RegexParser<'a> {
+    src: &'a str,
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> RegexParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    #[inline]
+    fn next_char(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    fn parse_alt(&mut self, flags: &mut ParseFlags, top: bool) -> Result<ExprSummary, ()> {
+        let first = self.parse_concat(flags, top)?;
+        if self.peek() != Some('|') {
+            return Ok(first);
+        }
+        let mut branches = vec![first];
+        while self.peek() == Some('|') {
+            self.next_char();
+            branches.push(self.parse_concat(flags, top)?);
+        }
+        Ok(ExprSummary::alt(branches))
+    }
+
+    fn parse_concat(&mut self, flags: &mut ParseFlags, top: bool) -> Result<ExprSummary, ()> {
+        let mut acc = ExprSummary::empty();
+        while let Some(c) = self.peek() {
+            match c {
+                '|' => break,
+                ')' => {
+                    if top {
+                        return Err(());
+                    }
+                    break;
+                }
+                _ => {
+                    let atom = self.parse_atom(flags)?;
+                    match atom {
+                        Atom::FlagDirective => {
+                            if self.parse_quantifier()?.is_some() {
+                                return Err(());
+                            }
+                        }
+                        Atom::Assertion => {
+                            if self.parse_quantifier()?.is_some() {
+                                return Err(());
+                            }
+                            acc = acc.concat(ExprSummary::opaque());
+                        }
+                        Atom::Expr(mut summary) => {
+                            if let Some((min, max)) = self.parse_quantifier()? {
+                                summary = summary.quantify(min, max);
+                            }
+                            acc = acc.concat(summary);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(acc)
+    }
+
+    fn parse_atom(&mut self, flags: &mut ParseFlags) -> Result<Atom, ()> {
+        let Some(c) = self.next_char() else {
+            return Err(());
+        };
+        match c {
+            '(' => self.parse_group(flags),
+            '[' => {
+                self.skip_char_class()?;
+                Ok(Atom::Expr(ExprSummary::opaque()))
+            }
+            '\\' => self.parse_escape(*flags),
+            '.' => Ok(Atom::Expr(ExprSummary::opaque())),
+            '^' | '$' => Ok(Atom::Assertion),
+            '*' | '+' | '?' | '{' | '}' => Err(()),
+            other => Ok(Atom::Expr(ExprSummary::literal_char(other, *flags))),
+        }
+    }
+
+    fn parse_group(&mut self, flags: &mut ParseFlags) -> Result<Atom, ()> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            return Err(());
+        }
+        let res = if self.peek() != Some('?') {
+            let saved = *flags;
+            let inner = self.parse_alt(flags, false)?;
+            if self.next_char() != Some(')') {
+                return Err(());
+            }
+            *flags = saved;
+            Ok(Atom::Expr(inner))
+        } else {
+            self.next_char(); // consume '?'
+            match self.peek() {
+                Some(':') => {
+                    self.next_char();
+                    let saved = *flags;
+                    let inner = self.parse_alt(flags, false)?;
+                    if self.next_char() != Some(')') {
+                        return Err(());
+                    }
+                    *flags = saved;
+                    Ok(Atom::Expr(inner))
+                }
+                Some('<') => {
+                    self.next_char();
+                    self.skip_capture_name()?;
+                    let saved = *flags;
+                    let inner = self.parse_alt(flags, false)?;
+                    if self.next_char() != Some(')') {
+                        return Err(());
+                    }
+                    *flags = saved;
+                    Ok(Atom::Expr(inner))
+                }
+                Some('P') => {
+                    self.next_char();
+                    if self.next_char() != Some('<') {
+                        return Err(());
+                    }
+                    self.skip_capture_name()?;
+                    let saved = *flags;
+                    let inner = self.parse_alt(flags, false)?;
+                    if self.next_char() != Some(')') {
+                        return Err(());
+                    }
+                    *flags = saved;
+                    Ok(Atom::Expr(inner))
+                }
+                _ => self.parse_inline_flags(flags),
+            }
+        };
+        self.depth -= 1;
+        res
+    }
+
+    fn skip_capture_name(&mut self) -> Result<(), ()> {
+        let mut len = 0usize;
+        while let Some(c) = self.next_char() {
+            if c == '>' {
+                return if len > 0 { Ok(()) } else { Err(()) };
+            }
+            len += 1;
+        }
+        Err(())
+    }
+
+    fn parse_inline_flags(&mut self, flags: &mut ParseFlags) -> Result<Atom, ()> {
+        let mut next = *flags;
+        let mut neg = false;
+        let mut last_was_neg = false;
+        let mut saw_flag = false;
+        let mut seen = 0u8;
+        while let Some(fc) = self.next_char() {
+            match fc {
+                'i' | 'm' | 's' | 'U' | 'u' | 'R' => {
+                    let bit = match fc {
+                        'i' => 1 << 0,
+                        'm' => 1 << 1,
+                        's' => 1 << 2,
+                        'U' => 1 << 3,
+                        'u' => 1 << 4,
+                        'R' => 1 << 5,
+                        _ => unreachable!(),
+                    };
+                    if seen & bit != 0 {
+                        return Err(());
+                    }
+                    seen |= bit;
+                    saw_flag = true;
+                    last_was_neg = false;
+                    if fc == 'i' {
+                        next.icase = !neg;
+                    } else if fc == 'u' && neg {
+                        // `(?-u)` switches to non-Unicode byte mode; bail conservatively.
+                        return Err(());
+                    }
+                }
+                // Inline `(?x)` alters whitespace/comment tokenization inside groups and
+                // character classes; bail conservatively.
+                'x' => return Err(()),
+                '-' if !neg => {
+                    neg = true;
+                    last_was_neg = true;
+                }
+                ')' if saw_flag && !last_was_neg => {
+                    *flags = next;
+                    return Ok(Atom::FlagDirective);
+                }
+                ':' if !last_was_neg => {
+                    let saved = *flags;
+                    *flags = next;
+                    let inner = self.parse_alt(flags, false)?;
+                    if self.next_char() != Some(')') {
+                        return Err(());
+                    }
+                    *flags = saved;
+                    return Ok(Atom::Expr(inner));
+                }
+                _ => return Err(()),
+            }
+        }
+        Err(())
+    }
+
+    fn skip_char_class(&mut self) -> Result<(), ()> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Start {
+            None,
+            AfterOpen,
+            AfterNeg,
+        }
+        let mut depth = 1usize;
+        let mut start = Start::AfterOpen;
+        while let Some(c) = self.next_char() {
+            match c {
+                '\\' => {
+                    if self.next_char().is_none() {
+                        return Err(());
+                    }
+                    start = Start::None;
+                }
+                '[' => {
+                    depth += 1;
+                    if depth > MAX_PARSE_DEPTH {
+                        return Err(());
+                    }
+                    start = Start::AfterOpen;
+                }
+                '^' if start == Start::AfterOpen => {
+                    start = Start::AfterNeg;
+                }
+                ']' => {
+                    if start != Start::None {
+                        start = Start::None;
+                    } else {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Ok(());
+                        }
+                    }
+                }
+                _ => {
+                    start = Start::None;
+                }
+            }
+        }
+        Err(())
+    }
+
+    fn parse_escape(&mut self, flags: ParseFlags) -> Result<Atom, ()> {
+        let Some(c) = self.next_char() else {
+            return Err(());
+        };
+        match c {
+            c if c.is_ascii_punctuation() => Ok(Atom::Expr(ExprSummary::literal_char(c, flags))),
+            'n' => Ok(Atom::Expr(ExprSummary::literal_char('\n', flags))),
+            'r' => Ok(Atom::Expr(ExprSummary::literal_char('\r', flags))),
+            't' => Ok(Atom::Expr(ExprSummary::literal_char('\t', flags))),
+            'f' => Ok(Atom::Expr(ExprSummary::literal_char('\x0C', flags))),
+            'v' => Ok(Atom::Expr(ExprSummary::literal_char('\x0B', flags))),
+            'a' => Ok(Atom::Expr(ExprSummary::literal_char('\x07', flags))),
+            'd' | 'D' | 's' | 'S' | 'w' | 'W' => Ok(Atom::Expr(ExprSummary::opaque())),
+            'b' | 'B' | 'A' | 'z' => Ok(Atom::Assertion),
+            'p' | 'P' => {
+                if self.peek() == Some('{') {
+                    self.next_char();
+                    self.skip_braced()?;
+                } else if self.next_char().is_none() {
+                    return Err(());
+                }
+                Ok(Atom::Expr(ExprSummary::opaque()))
+            }
+            'x' | 'u' | 'U' => {
+                if self.peek() == Some('{') {
+                    self.next_char();
+                    self.skip_braced()?;
+                } else {
+                    let count = match c {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    for _ in 0..count {
+                        let Some(h) = self.next_char() else {
+                            return Err(());
+                        };
+                        if !h.is_ascii_hexdigit() {
+                            return Err(());
+                        }
+                    }
+                }
+                Ok(Atom::Expr(ExprSummary::opaque()))
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn skip_braced(&mut self) -> Result<(), ()> {
+        let mut len = 0usize;
+        while let Some(c) = self.next_char() {
+            if c == '}' {
+                return if len > 0 { Ok(()) } else { Err(()) };
+            }
+            len += 1;
+        }
+        Err(())
+    }
+
+    fn parse_quantifier(&mut self) -> Result<Option<(usize, Option<usize>)>, ()> {
+        let q = match self.peek() {
+            Some('?') => {
+                self.next_char();
+                (0, Some(1))
+            }
+            Some('*') => {
+                self.next_char();
+                (0, None)
+            }
+            Some('+') => {
+                self.next_char();
+                (1, None)
+            }
+            Some('{') => {
+                self.next_char();
+                let min = self.parse_uint()?;
+                let max = match self.next_char() {
+                    Some('}') => Some(min),
+                    Some(',') => {
+                        if self.peek() == Some('}') {
+                            self.next_char();
+                            None
+                        } else {
+                            let m = self.parse_uint()?;
+                            if self.next_char() != Some('}') || m < min {
+                                return Err(());
+                            }
+                            Some(m)
+                        }
+                    }
+                    _ => return Err(()),
+                };
+                (min, max)
+            }
+            _ => return Ok(None),
+        };
+        if self.peek() == Some('?') {
+            self.next_char();
+        }
+        if matches!(self.peek(), Some('*' | '+' | '?' | '{')) {
+            return Err(());
+        }
+        Ok(Some(q))
+    }
+
+    fn parse_uint(&mut self) -> Result<usize, ()> {
+        let mut n = 0usize;
+        let mut digits = 0usize;
+        while let Some(c) = self.peek() {
+            let Some(d) = c.to_digit(10) else {
+                break;
+            };
+            self.next_char();
+            n = n
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(d as usize))
+                .ok_or(())?;
+            digits += 1;
+        }
+        if digits == 0 { Err(()) } else { Ok(n) }
+    }
+}
+
+/// Convert a [`LitRun`] (`>= MIN_PREFILTER_BYTES`) into a [`MandatoryLit`].
+///
+/// For ASCII case-insensitive runs, prefers the longest contiguous sub-slice free of
+/// `'k'`/`'s'` (unconditionally safe under Unicode simple case folding) when one of at
+/// least `MIN_PREFILTER_BYTES` exists; otherwise keeps the full run with
+/// `unicode_safe = false` so non-ASCII haystacks fall through to the regex engine.
+fn compile_mandatory_lit(run: &LitRun) -> Option<MandatoryLit> {
+    if run.bytes.len() < MIN_PREFILTER_BYTES {
+        return None;
+    }
+    if !run.icase {
+        let bytes = &run.bytes[..run.bytes.len().min(MAX_LIT_LEN)];
+        return Some(MandatoryLit::Exact(Box::new(
+            memchr::memmem::Finder::new(bytes).into_owned(),
+        )));
+    }
+    let best_safe = run
+        .bytes
+        .split(|&b| !is_unicode_icase_safe(b))
+        .max_by_key(|s| s.len())
+        .unwrap_or(&[]);
+    if best_safe.len() >= MIN_PREFILTER_BYTES {
+        let slice = &best_safe[..best_safe.len().min(MAX_LIT_LEN)];
+        Some(MandatoryLit::AsciiIcase(AsciiIcaseFinder::new(
+            slice.to_vec(),
+            true,
+        )))
+    } else {
+        let slice = &run.bytes[..run.bytes.len().min(MAX_LIT_LEN)];
+        Some(MandatoryLit::AsciiIcase(AsciiIcaseFinder::new(
+            slice.to_vec(),
+            false,
+        )))
+    }
+}
+
+/// Extract a conservative byte-level mandatory-literal prefilter for an XPath `REGEX`
+/// pattern and flags. Returns `None` when no mandatory literal substring of at least
+/// [`MIN_PREFILTER_BYTES`] bytes can be proven.
+fn extract_regex_prefilter(
+    pattern: &str,
+    flags: &str,
+    prefix: Option<&str>,
+) -> Option<RegexPrefilter> {
+    if !flags
+        .chars()
+        .all(|c| matches!(c, 'i' | 's' | 'm' | 'x' | 'q'))
+    {
+        return None;
+    }
+    // Under XPath `q`, the whole pattern is literal text.
+    if flags.contains('q') {
+        let icase = flags.contains('i');
+        if !icase {
+            if pattern.len() < MIN_PREFILTER_BYTES {
+                return None;
+            }
+            let end = pattern.floor_char_boundary(pattern.len().min(MAX_LIT_LEN));
+            let lit = compile_mandatory_lit(&LitRun {
+                bytes: pattern.as_bytes()[..end].to_vec(),
+                icase: false,
+            })?;
+            return Some(RegexPrefilter {
+                clauses: vec![PrefilterClause::Single(lit)],
+            });
+        }
+        // Extract contiguous ASCII runs from the literal pattern.
+        let mut runs: Vec<LitRun> = Vec::new();
+        let mut cur = Vec::new();
+        for c in pattern.chars() {
+            if c.is_ascii() {
+                if cur.len() < MAX_LIT_LEN {
+                    cur.push((c as u8).to_ascii_lowercase());
+                }
+            } else if cur.len() >= MIN_PREFILTER_BYTES {
+                runs.push(LitRun {
+                    bytes: std::mem::take(&mut cur),
+                    icase: true,
+                });
+            } else {
+                cur.clear();
+            }
+        }
+        if cur.len() >= MIN_PREFILTER_BYTES {
+            runs.push(LitRun {
+                bytes: cur,
+                icase: true,
+            });
+        }
+        let best = runs.into_iter().max_by_key(|r| r.bytes.len())?;
+        let lit = compile_mandatory_lit(&best)?;
+        return Some(RegexPrefilter {
+            clauses: vec![PrefilterClause::Single(lit)],
+        });
+    }
+
+    if pattern.len() > MAX_PATTERN_BYTES {
+        return None;
+    }
+    let translated = super::query_regex::translate_xpath_pattern(pattern, flags)?;
+    let mut parser = RegexParser::new(&translated);
+    let mut parse_flags = ParseFlags { icase: false };
+    let summary = parser.parse_alt(&mut parse_flags, true).ok()?;
+    if parser.pos != translated.len() {
+        return None;
+    }
+
+    let mut singles: Vec<LitRun> = Vec::new();
+    let mut anys: Vec<Vec<LitRun>> = Vec::new();
+    let mut add_single = |run: LitRun| {
+        if run.bytes.len() >= MIN_PREFILTER_BYTES && !singles.contains(&run) {
+            singles.push(run);
+        }
+    };
+    if let Some(p) = summary.prefix {
+        add_single(p);
+    }
+    if let Some(s) = summary.suffix {
+        add_single(s);
+    }
+    for clause in summary.clauses {
+        match clause {
+            ClauseSpec::Single(run) => add_single(run),
+            ClauseSpec::AnyOf(runs) => anys.push(runs),
+        }
+    }
+
+    // Drop any single literal already contained within a longer single literal of the
+    // same case sensitivity.
+    singles.sort_by(|a, b| b.bytes.len().cmp(&a.bytes.len()));
+    let mut kept_singles: Vec<LitRun> = Vec::new();
+    for run in singles {
+        let redundant = kept_singles.iter().any(|existing| {
+            existing.icase == run.icase
+                && memchr::memmem::find(&existing.bytes, &run.bytes).is_some()
+        });
+        if !redundant {
+            kept_singles.push(run);
+        }
+    }
+
+    // Order singles so non-prefix, exact, longer literals are checked first.
+    let prefix_bytes = prefix.map(str::as_bytes);
+    kept_singles.sort_by(|a, b| {
+        let rank = |r: &LitRun| {
+            let outside_prefix =
+                prefix_bytes.is_none_or(|p| r.icase || memchr::memmem::find(p, &r.bytes).is_none());
+            let max_rarity = r
+                .bytes
+                .iter()
+                .map(|&x| byte_rarity(x, r.icase))
+                .max()
+                .unwrap_or(0);
+            (outside_prefix, !r.icase, r.bytes.len(), max_rarity)
+        };
+        rank(b).cmp(&rank(a))
+    });
+
+    let mut clauses: Vec<PrefilterClause> = Vec::new();
+    let mut total_lits = 0usize;
+    for run in &kept_singles {
+        if clauses.len() >= MAX_CLAUSES || total_lits >= MAX_TOTAL_LITS {
+            break;
+        }
+        if let Some(lit) = compile_mandatory_lit(run) {
+            clauses.push(PrefilterClause::Single(lit));
+            total_lits += 1;
+        }
+    }
+    for branch_runs in anys {
+        if clauses.len() >= MAX_CLAUSES || total_lits + branch_runs.len() > MAX_TOTAL_LITS {
+            continue;
+        }
+        // Skip an AnyOf if any branch is already implied by a kept Single clause.
+        let implied = branch_runs.iter().any(|br| {
+            kept_singles
+                .iter()
+                .any(|s| s.icase == br.icase && memchr::memmem::find(&s.bytes, &br.bytes).is_some())
+        });
+        if implied {
+            continue;
+        }
+        let compiled: Option<Vec<MandatoryLit>> =
+            branch_runs.iter().map(compile_mandatory_lit).collect();
+        if let Some(lits) = compiled
+            && lits.len() >= 2
+        {
+            total_lits += lits.len();
+            clauses.push(PrefilterClause::AnyOf(lits));
+        }
+    }
+
+    (!clauses.is_empty()).then_some(RegexPrefilter { clauses })
+}
+
+// ---- Block-level raw-byte prefiltering for front-coded Vocab blocks -------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawByteCheck {
+    One(u8),
+    Two(u8, u8),
+    Three(u8, u8, u8),
+    Mask([u64; 4]),
+}
+
+impl RawByteCheck {
+    #[inline]
+    fn matches(self, raw: &[u8]) -> bool {
+        match self {
+            RawByteCheck::One(a) => memchr::memchr(a, raw).is_some(),
+            RawByteCheck::Two(a, b) => memchr::memchr2(a, b, raw).is_some(),
+            RawByteCheck::Three(a, b, c) => memchr::memchr3(a, b, c, raw).is_some(),
+            RawByteCheck::Mask(mask) => raw
+                .iter()
+                .any(|&b| (mask[(b >> 6) as usize] >> (b & 63)) & 1 != 0),
+        }
+    }
+
+    fn from_mask(mask: [u64; 4], count: u16) -> Option<Self> {
+        if count == 0 || count > MAX_FSST_MASK_POPCOUNT {
+            return None;
+        }
+        if count <= 3 {
+            let mut found = [0u8; 3];
+            let mut n = 0usize;
+            for (w, &bits) in mask.iter().enumerate() {
+                let mut m = bits;
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    found[n] = (w * 64 + tz) as u8;
+                    n += 1;
+                    m &= m - 1;
+                }
+            }
+            return Some(match n {
+                1 => RawByteCheck::One(found[0]),
+                2 => RawByteCheck::Two(found[0], found[1]),
+                _ => RawByteCheck::Three(found[0], found[1], found[2]),
+            });
+        }
+        Some(RawByteCheck::Mask(mask))
+    }
+
+    fn from_plain_targets(targets: &[u8]) -> Option<(Self, u16)> {
+        let mut mask = [0u64; 4];
+        let mut count = 0u16;
+        for &b in targets {
+            let word = (b >> 6) as usize;
+            let bit = 1u64 << (b & 63);
+            if mask[word] & bit == 0 {
+                mask[word] |= bit;
+                count += 1;
+            }
+        }
+        Self::from_mask(mask, count).map(|c| (c, count))
+    }
+}
+
+/// Fixed-size, heap-free raw-block prefilter compiled for one [`crate::vocab::Vocab`] and
+/// [`KeyFilter`].
+#[derive(Clone, Copy)]
+pub(super) struct VocabBlockPrefilter {
+    /// For FSST vocabularies, the id splitting table 0 (literals) and table 1 (other).
+    /// `None` for plain vocabularies.
+    fsst_split: Option<u64>,
+    table0: [RawByteCheck; MAX_BLOCK_CHECKS],
+    table0_len: u8,
+    table1: [RawByteCheck; MAX_BLOCK_CHECKS],
+    table1_len: u8,
+}
+
+impl VocabBlockPrefilter {
+    fn compile(kf: &KeyFilter, vocab: &crate::vocab::Vocab) -> Option<Self> {
+        // Each target group is a small set of bytes (1..=8) such that every matching key
+        // must contain at least one byte from the group.
+        let mut groups: Vec<([u8; 8], usize, u8)> = Vec::new();
+        fn push_group(groups: &mut Vec<([u8; 8], usize, u8)>, bytes: &[u8], rarity: u8) {
+            if bytes.is_empty() || bytes.len() > 8 {
+                return;
+            }
+            let mut arr = [0u8; 8];
+            arr[..bytes.len()].copy_from_slice(bytes);
+            groups.push((arr, bytes.len(), rarity));
+        }
+        let push_lit = |groups: &mut Vec<([u8; 8], usize, u8)>, lit: &MandatoryLit| match lit {
+            MandatoryLit::Exact(finder) => {
+                for &b in finder.needle() {
+                    push_group(groups, &[b], byte_rarity(b, false));
+                }
+            }
+            MandatoryLit::AsciiIcase(finder) => {
+                for &b in &finder.needle {
+                    if is_unicode_icase_safe(b) {
+                        if b.is_ascii_alphabetic() {
+                            push_group(groups, &[b, b.to_ascii_uppercase()], byte_rarity(b, true));
+                        } else {
+                            push_group(groups, &[b], byte_rarity(b, true));
+                        }
+                    }
+                }
+            }
+        };
+
+        for test in &kf.0 {
+            match test {
+                Test::Str {
+                    f: Function::Contains | Function::StrStarts | Function::StrEnds,
+                    needle,
+                    ..
+                } if needle.len() >= MIN_PREFILTER_BYTES => {
+                    for &b in needle.as_bytes() {
+                        push_group(&mut groups, &[b], byte_rarity(b, false));
+                    }
+                }
+                Test::Regex {
+                    prefilter: Some(pf),
+                    ..
+                } => {
+                    for clause in &pf.clauses {
+                        match clause {
+                            PrefilterClause::Single(lit) => push_lit(&mut groups, lit),
+                            PrefilterClause::AnyOf(lits) => {
+                                // Every branch must contribute one safe target byte-set;
+                                // the union must appear in any matching block.
+                                let mut union = [0u8; 8];
+                                let mut len = 0usize;
+                                let mut min_rarity = u8::MAX;
+                                let mut ok = true;
+                                for lit in lits {
+                                    let Some((bytes, n, rarity)) = lit.rarest_safe_target() else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    min_rarity = min_rarity.min(rarity);
+                                    for &b in &bytes[..n] {
+                                        if !union[..len].contains(&b) {
+                                            if len >= union.len() {
+                                                ok = false;
+                                                break;
+                                            }
+                                            union[len] = b;
+                                            len += 1;
+                                        }
+                                    }
+                                    if !ok {
+                                        break;
+                                    }
+                                }
+                                if ok && len > 0 {
+                                    push_group(&mut groups, &union[..len], min_rarity);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if groups.is_empty() {
+            return None;
+        }
+
+        let build_checks =
+            |fsst_table: Option<&crate::vocab::fsst::Table>| -> ([RawByteCheck; MAX_BLOCK_CHECKS], u8) {
+                let mut scored: Vec<(u16, u8, RawByteCheck)> = Vec::new();
+                for &(arr, len, rarity) in &groups {
+                    let targets = &arr[..len];
+                    let built = match fsst_table {
+                        Some(t) => {
+                            let (mask, count) = t.raw_byte_mask_for(targets);
+                            RawByteCheck::from_mask(mask, count).map(|c| (c, count))
+                        }
+                        None => RawByteCheck::from_plain_targets(targets),
+                    };
+                    if let Some((check, count)) = built
+                        && !scored.iter().any(|(_, _, existing)| *existing == check)
+                    {
+                        scored.push((count, rarity, check));
+                    }
+                }
+                // Prefer smallest raw-byte popcount (SIMD memchr/memchr2/memchr3), then
+                // highest heuristic rarity.
+                scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+                let mut out = [RawByteCheck::One(0); MAX_BLOCK_CHECKS];
+                let n = scored.len().min(MAX_BLOCK_CHECKS);
+                for (dst, (_, _, check)) in out.iter_mut().zip(scored.into_iter().take(n)) {
+                    *dst = check;
+                }
+                (out, n as u8)
+            };
+
+        let (fsst_split, (table0, table0_len), (table1, table1_len)) = match vocab.fsst_tables() {
+            Some(tables) => (
+                Some(tables.split),
+                build_checks(Some(&tables.tables[0])),
+                if kf.only_literals() {
+                    ([RawByteCheck::One(0); MAX_BLOCK_CHECKS], 0)
+                } else {
+                    build_checks(Some(&tables.tables[1]))
+                },
+            ),
+            None => (
+                None,
+                build_checks(None),
+                ([RawByteCheck::One(0); MAX_BLOCK_CHECKS], 0),
+            ),
+        };
+        if table0_len == 0 && table1_len == 0 {
+            return None;
+        }
+        Some(Self {
+            fsst_split,
+            table0,
+            table0_len,
+            table1,
+            table1_len,
+        })
+    }
+
+    /// Whether front-coded block `block` with raw bytes `raw` can possibly contain a
+    /// matching key. Returning `false` proves no key in `block` can match.
+    #[inline]
+    pub(super) fn may_match_block(&self, block: usize, raw: &[u8]) -> bool {
+        let checks = match self.fsst_split {
+            None => &self.table0[..self.table0_len as usize],
+            Some(split) => {
+                let start_id = (block * crate::vocab::FC_BLOCK) as u64;
+                let end_id = start_id.saturating_add(crate::vocab::FC_BLOCK as u64);
+                if end_id <= split {
+                    &self.table0[..self.table0_len as usize]
+                } else if start_id >= split {
+                    &self.table1[..self.table1_len as usize]
+                } else {
+                    // At most one block straddles the FSST table split; never skip it.
+                    return true;
+                }
+            }
+        };
+        checks.iter().all(|c| c.matches(raw))
     }
 }
 
@@ -1208,5 +2676,704 @@ mod tests {
         )
         .unwrap();
         assert!(fcls.test(&dot) && !fcls.test(&ok) && !fcls.test(&cr));
+    }
+
+    #[test]
+    fn unicode_simple_case_fold_ascii_partners_are_only_k_and_s() {
+        let mut all_non_ascii = String::with_capacity(4 << 20);
+        for cp in 0x80u32..=0x10FFFF {
+            if let Some(ch) = char::from_u32(cp) {
+                all_non_ascii.push(ch);
+            }
+        }
+        // Every ASCII code point except 'k'/'K' and 's'/'S' must never match any
+        // non-ASCII scalar value under `(?i)` in `query_regex`.
+        let safe_ascii =
+            super::super::query_regex::RegexState::compile(None, r"[\x00-\x7F&&[^kKsS]]", "i")
+                .unwrap()
+                .unwrap();
+        assert!(
+            !safe_ascii.is_match(&all_non_ascii),
+            "found an ASCII byte other than k/s that case-folds to a non-ASCII char"
+        );
+        // Confirm the two non-ASCII partners (`ſ` and `K`) and non-folding neighbors (`ß`, `İ`, `ı`).
+        let re_k = super::super::query_regex::RegexState::compile(None, "k", "i")
+            .unwrap()
+            .unwrap();
+        assert!(re_k.is_match("\u{212A}"));
+        let re_s = super::super::query_regex::RegexState::compile(None, "s", "i")
+            .unwrap()
+            .unwrap();
+        assert!(re_s.is_match("\u{017F}"));
+        let re_i = super::super::query_regex::RegexState::compile(None, "i", "i")
+            .unwrap()
+            .unwrap();
+        assert!(!re_i.is_match("\u{0130}") && !re_i.is_match("\u{0131}"));
+        let re_ss = super::super::query_regex::RegexState::compile(None, "ss", "i")
+            .unwrap()
+            .unwrap();
+        assert!(!re_ss.is_match("\u{00DF}"));
+    }
+
+    #[test]
+    fn mandatory_literal_extraction_covers_patterns_and_bails_conservatively() {
+        let has_pf = |p: &str, f: &str| extract_regex_prefilter(p, f, None).is_some();
+        for (p, f) in [
+            (".*needle.*", ""),
+            (".*needle.*", "i"),
+            (".*sparkles.*", "i"),
+            (".*desk.*", "i"),
+            (r"^http://example\.org/.*/profile$", ""),
+            ("abc+def", ""),
+            ("(ab){2}cd", ""),
+            ("a{3}", ""),
+            ("(foo|bar).*baz.*", ""),
+            ("apple|banana", ""),
+            ("apple|banana", "i"),
+            ("(abc_123|xyz_123)", ""),
+            ("(abc)?def", ""),
+            ("(abc)*def", ""),
+            ("a{0,3}def", ""),
+            ("ab?cdef", ""),
+            ("a b c", "x"),
+            ("a.b*c?", "q"),
+            ("a.b*c?", "iq"),
+            ("(?-i:ABC).*def", "i"),
+            ("(?P<name>foo).*bar", ""),
+            ("(?<id>baz).*qux", ""),
+            ("[a-z&&[^c]]+widget[0-9]+", ""),
+            ("[]a]needle[^]b]", ""),
+            ("ünï", ""),
+            ("straße", "i"),
+            ("über", "i"),
+        ] {
+            assert!(has_pf(p, f), "expected prefilter for {p:?} flags={f:?}");
+        }
+        for (p, f) in [
+            ("a|b", ""),
+            ("ab", ""),
+            (".*", ""),
+            ("^.{0,2}$", ""),
+            ("foo|.*", ""),
+            ("foo|", ""),
+            ("|foo", ""),
+            ("foo|ab", ""),
+            ("(needle)?", ""),
+            ("(needle)*", ""),
+            ("(needle){0,5}", ""),
+            ("ab?c", ""),
+            ("a.*b.*c", ""),
+            ("ab+c", ""),
+            ("ß", "i"),
+            ("İ", "i"),
+            ("übe", "i"),
+            ("日本", "i"),
+            ("(?x)foo # comment", ""),
+            ("(?-u)foo", ""),
+            ("aaa|bbb|ccc|ddd|eee", ""),
+            ("ab", "q"),
+            ("ab", "iq"),
+        ] {
+            assert!(!has_pf(p, f), "expected no prefilter for {p:?} flags={f:?}");
+        }
+
+        // Verify `.*sparkles.*` under `i` splits at both `'s'` and `'k'` to pick `"par"`,
+        // `.*smith.*` splits at `'s'` to pick `"mith"`, and `.*desk.*` keeps `"desk"`
+        // with `unicode_safe = false` (falling through on non-ASCII haystacks).
+        let pf_sparkles = extract_regex_prefilter(".*sparkles.*", "i", None).unwrap();
+        assert!(matches!(
+            pf_sparkles.clauses.as_slice(),
+            [PrefilterClause::Single(MandatoryLit::AsciiIcase(f))]
+                if &*f.needle == b"par" && f.unicode_safe
+        ));
+        let pf_smith = extract_regex_prefilter(".*smith.*", "i", None).unwrap();
+        assert!(matches!(
+            pf_smith.clauses.as_slice(),
+            [PrefilterClause::Single(MandatoryLit::AsciiIcase(f))]
+                if &*f.needle == b"mith" && f.unicode_safe
+        ));
+        let pf_desk = extract_regex_prefilter(".*desk.*", "i", None).unwrap();
+        assert!(matches!(
+            pf_desk.clauses.as_slice(),
+            [PrefilterClause::Single(MandatoryLit::AsciiIcase(f))]
+                if &*f.needle == b"desk" && !f.unicode_safe
+        ));
+    }
+
+    #[test]
+    fn prefiltered_regex_matches_unfiltered_regex_across_edge_cases() {
+        let terms: Vec<Term> = vec![
+            Literal::new_simple_literal("").into(),
+            Literal::new_simple_literal("a").into(),
+            Literal::new_simple_literal("ab").into(),
+            Literal::new_simple_literal("é").into(),
+            Literal::new_simple_literal("ß").into(),
+            Literal::new_simple_literal("İ").into(),
+            Literal::new_simple_literal("needle").into(),
+            Literal::new_simple_literal("xxNEEDLEyy").into(),
+            Literal::new_simple_literal("sparkles").into(),
+            Literal::new_simple_literal("ſparkleſ").into(),
+            Literal::new_simple_literal("SPARKLES").into(),
+            Literal::new_simple_literal("desk").into(),
+            Literal::new_simple_literal("deſk").into(),
+            Literal::new_simple_literal("deſ\u{212A}").into(),
+            Literal::new_simple_literal("DESK").into(),
+            Literal::new_simple_literal("kelvin").into(),
+            Literal::new_simple_literal("\u{212A}elvin").into(),
+            Literal::new_simple_literal("straße").into(),
+            Literal::new_simple_literal("STRAßE").into(),
+            Literal::new_simple_literal("STRAẞE").into(),
+            Literal::new_simple_literal("STRASSE").into(),
+            Literal::new_simple_literal("strasse").into(),
+            Literal::new_simple_literal("İstanbul").into(),
+            Literal::new_simple_literal("istanbul").into(),
+            Literal::new_simple_literal("ISTANBUL").into(),
+            Literal::new_simple_literal("ıstanbul").into(),
+            Literal::new_simple_literal("İzmir").into(),
+            Literal::new_simple_literal("izmir").into(),
+            Literal::new_simple_literal("teſt").into(),
+            Literal::new_simple_literal("TEST").into(),
+            Literal::new_simple_literal("apple pie").into(),
+            Literal::new_simple_literal("BANANA split").into(),
+            Literal::new_simple_literal("foo-123-baz").into(),
+            Literal::new_simple_literal("bar_baz").into(),
+            Literal::new_simple_literal("def").into(),
+            Literal::new_simple_literal("abcdef").into(),
+            Literal::new_simple_literal("abccdef").into(),
+            Literal::new_simple_literal("abbc").into(),
+            Literal::new_simple_literal("foo\nneedle\rbar").into(),
+            Literal::new_simple_literal("a.b*c?").into(),
+            Literal::new_simple_literal("ABC_def").into(),
+            Literal::new_simple_literal("abc_def").into(),
+            Literal::new_language_tagged_literal_unchecked("needle", "en").into(),
+            Literal::new_language_tagged_literal_unchecked("deſk", "EN-gb").into(),
+            Literal::new_directional_language_tagged_literal_unchecked(
+                "teſt",
+                "en-US",
+                oxrdf::BaseDirection::Ltr,
+            )
+            .into(),
+            Literal::new_directional_language_tagged_literal_unchecked(
+                "banana",
+                "ar",
+                oxrdf::BaseDirection::Rtl,
+            )
+            .into(),
+            Literal::new_typed_literal("needle", NamedNode::new_unchecked("http://ex.org/dt"))
+                .into(),
+            Literal::new_typed_literal(
+                "123",
+                NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
+            )
+            .into(),
+            NamedNode::new_unchecked("http://example.org/person/42/profile").into(),
+            NamedNode::new_unchecked("http://example.org/deſk").into(),
+            oxrdf::BlankNode::new_unchecked("needle").into(),
+            Term::Triple(Box::new(oxrdf::Triple::new(
+                NamedNode::new_unchecked("http://example.org/s"),
+                NamedNode::new_unchecked("http://example.org/p"),
+                Literal::new_simple_literal("needle"),
+            ))),
+        ];
+        let patterns: &[(&str, &str)] = &[
+            (".*needle.*", ""),
+            (".*needle.*", "i"),
+            (".*sparkles.*", "i"),
+            (".*desk.*", "i"),
+            (".*kelvin.*", "i"),
+            (".*test.*", "i"),
+            (".*straße.*", ""),
+            (".*straße.*", "i"),
+            (".*strasse.*", "i"),
+            (".*istanbul.*", "i"),
+            (".*İzmir.*", "i"),
+            (".*ß.*", "i"),
+            ("apple|banana", ""),
+            ("apple|banana", "i"),
+            ("(foo|bar).*baz.*", ""),
+            ("(abc)?def", ""),
+            ("(abc)*def", ""),
+            ("abc+def", ""),
+            ("ab+c", ""),
+            ("a|b", ""),
+            ("foo|.*", ""),
+            ("a.b*c?", "q"),
+            ("a.b*c?", "iq"),
+            ("n e e d l e", "x"),
+            ("(?-i:ABC).*def", "i"),
+            ("(?i:abc)_def", ""),
+            ("foo|(?i)bar|baz", ""),
+            (r"^http://example\.org/.*/profile$", ""),
+            ("^foo.*bar$", ""),
+            ("^foo.*bar$", "s"),
+            ("[]a]needle", ""),
+        ];
+        let v = 0;
+        for &(pattern, flags) in patterns {
+            let reference = super::super::query_regex::RegexState::compile(None, pattern, flags)
+                .unwrap()
+                .unwrap();
+            for stringified in [false, true] {
+                let arg_expr = if stringified {
+                    call(Function::Str, vec![Expr::Var(v)])
+                } else {
+                    Expr::Var(v)
+                };
+                let mut args = vec![arg_expr, lit(pattern)];
+                if !flags.is_empty() {
+                    args.push(lit(flags));
+                }
+                let expr = call(Function::Regex, args);
+                let kf = KeyFilter::new(&[expr], v).unwrap();
+                let bound = kf.bind();
+                for term in &terms {
+                    let k = key(term.clone());
+                    let text: Option<&str> = match term {
+                        Term::Literal(l)
+                            if stringified
+                                || l.language().is_some()
+                                || l.datatype().as_str()
+                                    == "http://www.w3.org/2001/XMLSchema#string" =>
+                        {
+                            Some(l.value())
+                        }
+                        Term::NamedNode(n) if stringified => Some(n.as_str()),
+                        _ => None,
+                    };
+                    let expected = text.is_some_and(|s| reference.is_match(s));
+                    assert_eq!(
+                        kf.test(&k),
+                        expected,
+                        "KeyFilter::test mismatch: pattern={pattern:?} flags={flags:?} STR={stringified} term={term}"
+                    );
+                    assert_eq!(
+                        bound.test(&k),
+                        expected,
+                        "BoundKeyFilter::test mismatch: pattern={pattern:?} flags={flags:?} STR={stringified} term={term}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vocab_block_prefilter_skips_blocks_and_matches_unfiltered_for_plain_and_fsst() {
+        use crate::vocab::{Vocab, VocabWriter, fsst};
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for i in 0..320 {
+            let s = match i {
+                17 => "Quantum widget".to_string(),
+                83 => "deſk lamp".to_string(),
+                129 => "STRAẞE north".to_string(),
+                145 => "İstanbul bridge".to_string(),
+                199 => "Zephyr breeze".to_string(),
+                241 => "a".to_string(),
+                242 => "ab".to_string(),
+                243 => "".to_string(),
+                260 => "\u{212A}elvin scale".to_string(),
+                _ => format!("common_entry_{i:04}_alpha"),
+            };
+            let term: Term = match i % 5 {
+                0 => Literal::new_simple_literal(&s).into(),
+                1 => Literal::new_language_tagged_literal_unchecked(&s, "en").into(),
+                2 => Literal::new_directional_language_tagged_literal_unchecked(
+                    &s,
+                    "en-US",
+                    oxrdf::BaseDirection::Ltr,
+                )
+                .into(),
+                3 => Literal::new_typed_literal(&s, NamedNode::new_unchecked("http://ex.org/dt"))
+                    .into(),
+                _ => Literal::new_simple_literal(&s).into(),
+            };
+            keys.push(key(term));
+        }
+        // Add triple terms and IRIs so vocab_spans and table 1 are exercised too.
+        for i in 0..32 {
+            keys.push(key(Term::Triple(Box::new(oxrdf::Triple::new(
+                NamedNode::new_unchecked(format!("http://ex.org/s{i}")),
+                NamedNode::new_unchecked("http://ex.org/p"),
+                Literal::new_simple_literal(format!("Quantum_triple_{i}")),
+            )))));
+        }
+        for i in 0..128 {
+            let suffix = if i == 64 { "Quantum_iri" } else { "common_iri" };
+            keys.push(key(NamedNode::new_unchecked(format!(
+                "http://ex.org/{suffix}/{i:04}"
+            ))
+            .into()));
+        }
+        keys.sort();
+        keys.dedup();
+
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = super::super::ctx::Ctx::new(store.snapshot());
+
+        for use_fsst in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut b = if use_fsst {
+                let lits: Vec<&[u8]> = keys
+                    .iter()
+                    .filter(|k| k.first() == Some(&b'"'))
+                    .map(Vec::as_slice)
+                    .collect();
+                let other: Vec<&[u8]> = keys
+                    .iter()
+                    .filter(|k| k.first() != Some(&b'"'))
+                    .map(Vec::as_slice)
+                    .collect();
+                VocabWriter::create_fsst(dir.path(), fsst::Encoder::train([&lits, &other])).unwrap()
+            } else {
+                VocabWriter::create(dir.path()).unwrap()
+            };
+            for k in &keys {
+                b.push(k).unwrap();
+            }
+            b.finish().unwrap();
+            let vocab = Vocab::open_codec(dir.path(), use_fsst).unwrap();
+            assert_eq!(vocab.is_fsst(), use_fsst);
+
+            let payloads: Vec<u64> = (0..vocab.len()).collect();
+            let v = 0;
+            let str_v = || call(Function::Str, vec![Expr::Var(v)]);
+            let cases: Vec<(Vec<Expr>, bool)> = vec![
+                (
+                    vec![call(Function::Contains, vec![Expr::Var(v), lit("Quantum")])],
+                    true,
+                ),
+                (
+                    vec![call(Function::Contains, vec![str_v(), lit("Quantum")])],
+                    true,
+                ),
+                (
+                    vec![call(
+                        Function::Regex,
+                        vec![Expr::Var(v), lit(".*Quantum.*")],
+                    )],
+                    true,
+                ),
+                (
+                    vec![call(
+                        Function::Regex,
+                        vec![Expr::Var(v), lit(".*quantum.*"), lit("i")],
+                    )],
+                    true,
+                ),
+                (
+                    vec![call(
+                        Function::Regex,
+                        vec![Expr::Var(v), lit(".*desk.*"), lit("i")],
+                    )],
+                    false,
+                ),
+                (
+                    vec![call(
+                        Function::Regex,
+                        vec![Expr::Var(v), lit(".*kelvin.*"), lit("i")],
+                    )],
+                    true,
+                ),
+                (
+                    vec![call(
+                        Function::Regex,
+                        vec![Expr::Var(v), lit("Quantum|Zephyr")],
+                    )],
+                    true,
+                ),
+                (
+                    vec![call(Function::Regex, vec![str_v(), lit(".*Quantum_iri.*")])],
+                    true,
+                ),
+                (
+                    vec![call(Function::Contains, vec![Expr::Var(v), lit("ab")])],
+                    false,
+                ),
+            ];
+
+            for (exprs, expect_skip) in cases {
+                let kf = KeyFilter::new(&exprs, v).unwrap();
+                let bound = kf.bind();
+                let bp = kf.block_prefilter(&vocab);
+                if expect_skip {
+                    assert!(bp.is_some(), "expected block prefilter (fsst={use_fsst})");
+                }
+
+                // Count skipped blocks directly to prove block-level skipping actually fires.
+                let mut skipped_blocks = 0usize;
+                let mut hit_filtered = vec![false; payloads.len()];
+                if let Some(bp) = bp {
+                    let mut j = 0usize;
+                    vocab
+                        .get_sorted_checked_filtered(
+                            &payloads,
+                            |blk, raw| {
+                                let keep = bp.may_match_block(blk, raw);
+                                if !keep {
+                                    skipped_blocks += 1;
+                                }
+                                Ok::<bool, crate::error::Error>(keep)
+                            },
+                            |_| Ok(()),
+                            |p, k| {
+                                while payloads[j] != p {
+                                    j += 1;
+                                }
+                                hit_filtered[j] = bound.test(k);
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                } else {
+                    bound
+                        .test_vocab_payloads(&ctx, &vocab, &payloads, None, &mut hit_filtered)
+                        .unwrap();
+                }
+                if expect_skip {
+                    assert!(
+                        skipped_blocks > 0,
+                        "expected at least one skipped block (fsst={use_fsst})"
+                    );
+                }
+
+                // Compare against full unfiltered scan over every vocabulary key.
+                let mut hit_full = vec![false; payloads.len()];
+                bound
+                    .test_vocab_payloads(&ctx, &vocab, &payloads, None, &mut hit_full)
+                    .unwrap();
+                assert_eq!(
+                    hit_filtered, hit_full,
+                    "block-prefiltered mask diverged from full scan (fsst={use_fsst})"
+                );
+
+                // Also verify vocab_spans covers every passing id.
+                let mut hit_spans = vec![false; payloads.len()];
+                for (a, b) in kf.vocab_spans(&vocab) {
+                    let slice = &payloads[a as usize..b as usize];
+                    bound
+                        .test_vocab_payloads(
+                            &ctx,
+                            &vocab,
+                            slice,
+                            bp,
+                            &mut hit_spans[a as usize..b as usize],
+                        )
+                        .unwrap();
+                }
+                assert_eq!(
+                    hit_spans, hit_full,
+                    "vocab_spans mask diverged from full scan (fsst={use_fsst})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn memory_admission_and_cancellation_respected_by_prefiltered_scans() {
+        use crate::vocab::{Vocab, VocabWriter};
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = VocabWriter::create(dir.path()).unwrap();
+        let mut keys: Vec<Vec<u8>> = (0..1024)
+            .map(|i| key(Literal::new_simple_literal(format!("entry_{i:04}")).into()))
+            .collect();
+        keys.sort();
+        for k in &keys {
+            b.push(k).unwrap();
+        }
+        b.finish().unwrap();
+        let vocab = Vocab::open_codec(dir.path(), false).unwrap();
+        let payloads: Vec<u64> = (0..vocab.len()).collect();
+
+        let store = crate::store::Store::in_memory(Default::default());
+        let mut tiny = super::super::ctx::Ctx::new(store.snapshot());
+        tiny.mem_limit = 64;
+        let expr = call(
+            Function::Regex,
+            vec![Expr::Var(0), lit(".*Quantum.*"), lit("i")],
+        );
+        assert!(
+            KeyFilter::new_for(&tiny, std::slice::from_ref(&expr), 0).is_none(),
+            "tiny budget must decline KeyFilter admission cleanly"
+        );
+
+        let ctx = super::super::ctx::Ctx::new(store.snapshot());
+        let kf = KeyFilter::new(&[expr], 0).unwrap();
+        let bp = kf.block_prefilter(&vocab);
+        assert!(bp.is_some());
+        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut hit = vec![false; payloads.len()];
+        let err = kf
+            .bind()
+            .test_vocab_payloads(&ctx, &vocab, &payloads, bp, &mut hit)
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::Cancelled));
+    }
+
+    #[test]
+    fn end_to_end_differential_contains_and_regex_with_delta_local_and_non_strings() {
+        use super::super::Optimizations;
+        use super::super::opt_tests::{run, solutions, update};
+        use crate::io::{RdfFormat, Source};
+        use crate::store::{Store, StoreOptions};
+
+        let mut trig = String::from(
+            "@prefix ex: <http://ex.org/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
+        );
+        let base_values = [
+            "\"\"",
+            "\"a\"",
+            "\"ab\"",
+            "\"é\"",
+            "\"ß\"",
+            "\"İ\"",
+            "\"needle\"",
+            "\"xxNEEDLEyy\"",
+            "\"sparkles\"",
+            "\"ſparkleſ\"",
+            "\"SPARKLES\"",
+            "\"desk\"",
+            "\"deſk\"",
+            "\"deſ\u{212A}\"",
+            "\"kelvin\"",
+            "\"\u{212A}elvin\"",
+            "\"straße\"",
+            "\"STRAßE\"",
+            "\"STRAẞE\"",
+            "\"STRASSE\"",
+            "\"İstanbul\"",
+            "\"istanbul\"",
+            "\"ISTANBUL\"",
+            "\"ıstanbul\"",
+            "\"İzmir\"",
+            "\"izmir\"",
+            "\"teſt\"",
+            "\"TEST\"",
+            "\"apple pie\"",
+            "\"BANANA split\"",
+            "\"foo-123-baz\"",
+            "\"bar_baz\"",
+            "\"def\"",
+            "\"abcdef\"",
+            "\"abccdef\"",
+            "\"abbc\"",
+            "\"a.b*c?\"",
+            "\"ABC_def\"",
+            "\"abc_def\"",
+            "\"needle\"@en",
+            "\"deſk\"@EN-gb",
+            "\"teſt\"@en-US--ltr",
+            "\"banana\"@ar--rtl",
+            "\"needle\"^^ex:dt",
+            "42",
+            "3.14",
+            "true",
+            "\"2026-12-05\"^^xsd:date",
+            "ex:needle_iri",
+            "ex:deſk_iri",
+            "_:b1",
+        ];
+        for (i, val) in base_values.iter().enumerate() {
+            trig.push_str(&format!("ex:s{i} ex:v {val} .\n"));
+        }
+        // Add enough filler terms to span multiple front-coded blocks and trigger block skipping.
+        for i in 0..400 {
+            trig.push_str(&format!("ex:f{i} ex:v \"filler_item_{i:04}\" .\n"));
+            trig.push_str(&format!("ex:f{i} ex:tag ex:t{} .\n", i % 5));
+        }
+        for i in 0..base_values.len() {
+            trig.push_str(&format!("ex:s{i} ex:tag ex:t0 .\n"));
+        }
+
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
+            .unwrap();
+
+        // Add delta terms via SPARQL Update (including short, Unicode, lang-tagged, typed, IRI).
+        update(
+            &store,
+            "INSERT DATA { \
+             ex:d0 ex:v \"delta_needle\" ; ex:tag ex:t0 . \
+             ex:d1 ex:v \"deſk_delta\"@en ; ex:tag ex:t0 . \
+             ex:d2 ex:v \"\u{212A}elvin_delta\" ; ex:tag ex:t0 . \
+             ex:d3 ex:v \"STRAẞE_delta\" ; ex:tag ex:t0 . \
+             ex:d4 ex:v \"ab\" ; ex:tag ex:t0 . \
+             ex:d5 ex:v \"delta_needle\"^^ex:dt ; ex:tag ex:t0 . \
+             ex:d6 ex:v ex:delta_needle_iri ; ex:tag ex:t0 . \
+             ex:d7 ex:v \"İstanbul_delta\"@tr ; ex:tag ex:t0 \
+             }",
+        );
+
+        let filters = [
+            r#"CONTAINS(?v, "needle")"#,
+            r#"CONTAINS(STR(?v), "needle")"#,
+            r#"CONTAINS(?v, "ab")"#,
+            r#"CONTAINS(?v, "needle"@en)"#,
+            r#"CONTAINS(?v, "banana"@ar--rtl)"#,
+            r#"REGEX(?v, ".*needle.*")"#,
+            r#"REGEX(?v, ".*needle.*", "i")"#,
+            r#"REGEX(STR(?v), ".*needle.*", "i")"#,
+            r#"REGEX(?v, ".*sparkles.*", "i")"#,
+            r#"REGEX(?v, ".*desk.*", "i")"#,
+            r#"REGEX(?v, ".*kelvin.*", "i")"#,
+            r#"REGEX(?v, ".*test.*", "i")"#,
+            r#"REGEX(?v, ".*straße.*", "i")"#,
+            r#"REGEX(?v, ".*strasse.*", "i")"#,
+            r#"REGEX(?v, ".*istanbul.*", "i")"#,
+            r#"REGEX(?v, ".*İzmir.*", "i")"#,
+            r#"REGEX(?v, ".*ß.*", "i")"#,
+            r#"REGEX(?v, "apple|banana", "i")"#,
+            r#"REGEX(?v, "(foo|bar).*baz.*")"#,
+            r#"REGEX(?v, "(abc)?def")"#,
+            r#"REGEX(?v, "abc+def")"#,
+            r#"REGEX(?v, "ab+c")"#,
+            r#"REGEX(?v, "a.b*c?", "q")"#,
+            r#"REGEX(?v, "(?-i:ABC).*def", "i")"#,
+            r#"REGEX(?v, "n e e d l e", "x")"#,
+        ];
+
+        for f in filters {
+            // 1. Direct scan + filter (runs / morsels)
+            let q_scan = format!("SELECT ?s ?v WHERE {{ ?s ex:v ?v FILTER({f}) }} ORDER BY ?s ?v");
+            let fast = run(&store, &q_scan, Optimizations::ALL);
+            let slow = run(&store, &q_scan, Optimizations::NONE);
+            assert_eq!(solutions(&fast), solutions(&slow), "{q_scan}");
+            // Inline Rust flag syntax `(?-i:...)` is an engine extension not supported by
+            // the XPath-only reference evaluator.
+            if !f.contains("(?-") {
+                super::super::opt_tests::same_as_reference(&store, &q_scan, &fast);
+            }
+
+            // 2. Post-join filter (exprcache::key_filter_mask)
+            let q_join = format!(
+                "SELECT ?s ?v WHERE {{ ?s ex:tag ex:t0 . ?s ex:v ?v FILTER({f}) }} ORDER BY ?s ?v"
+            );
+            let fast = run(&store, &q_join, Optimizations::ALL);
+            let slow = run(&store, &q_join, Optimizations::NONE);
+            assert_eq!(solutions(&fast), solutions(&slow), "{q_join}");
+
+            // 3. Count over filtered scan (par_count_on_keys)
+            let q_cnt =
+                format!("SELECT (COUNT(DISTINCT ?v) AS ?c) WHERE {{ ?s ex:v ?v FILTER({f}) }}");
+            let fast = run(&store, &q_cnt, Optimizations::ALL);
+            let slow = run(&store, &q_cnt, Optimizations::NONE);
+            assert_eq!(solutions(&fast), solutions(&slow), "{q_cnt}");
+        }
+
+        // 4. Query-local computed terms (Tag::Local via BIND + CONCAT)
+        for f in [
+            r#"CONTAINS(?loc, "local_needle")"#,
+            r#"REGEX(?loc, ".*local_needle.*", "i")"#,
+            r#"REGEX(?loc, ".*deſk_local.*|.*kelvin_local.*", "i")"#,
+            r#"REGEX(?loc, ".*desk_local.*", "i")"#,
+        ] {
+            let q_local = format!(
+                "SELECT ?s ?loc WHERE {{ ?s ex:tag ex:t0 . ?s ex:v ?v \
+                 BIND(CONCAT(STR(?v), \"_local_needle\") AS ?loc) FILTER({f}) }} ORDER BY ?s ?loc"
+            );
+            let fast = run(&store, &q_local, Optimizations::ALL);
+            let slow = run(&store, &q_local, Optimizations::NONE);
+            assert_eq!(solutions(&fast), solutions(&slow), "{q_local}");
+            super::super::opt_tests::same_as_reference(&store, &q_local, &fast);
+        }
     }
 }

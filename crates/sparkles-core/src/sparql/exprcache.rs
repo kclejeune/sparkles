@@ -1404,23 +1404,18 @@ pub(super) fn key_filter_mask(
     let hi = lo + uniq[lo..].partition_point(|id| id.tag() == Tag::Vocab);
     ctx.check()?;
     // the vocabulary ids whose keys are read: with a fixed start, only those of the keys
-    // with that start (the vocabulary is sorted by key), the others fail unread
-    let spans: Vec<(usize, usize)> = match kf.key_prefixes() {
-        Some(prefixes) => {
-            let mut spans: Vec<(usize, usize)> = prefixes
-                .iter()
-                .map(|p| {
-                    let (a, b) = vocab.prefix_range(p);
-                    let at = |x: u64| lo + uniq[lo..hi].partition_point(|id| id.payload() < x);
-                    (at(a), at(b))
-                })
-                .filter(|(s, e)| s < e)
-                .collect();
-            spans.sort_unstable();
-            spans
-        }
-        _ => vec![(lo, hi)],
-    };
+    // with that start (the vocabulary is sorted by key); otherwise narrowed by term kind
+    // (skipping IRIs for literal-only filters and triple terms for all key filters)
+    let spans: Vec<(usize, usize)> = kf
+        .vocab_spans(vocab)
+        .into_iter()
+        .map(|(a, b)| {
+            let at = |x: u64| lo + uniq[lo..hi].partition_point(|id| id.payload() < x);
+            (at(a), at(b))
+        })
+        .filter(|(s, e)| s < e)
+        .collect();
+    let block_pf = kf.block_prefilter(vocab);
     // a copy of the filter per task: threads sharing a regular expression contend for
     // its match caches
     let mut read: Vec<(&mut [bool], &[Id])> = Vec::with_capacity(spans.len());
@@ -1436,31 +1431,11 @@ pub(super) fn key_filter_mask(
     if uniq.len() <= 4096 {
         // A few thousand values, such as those of a cursor's batch, do not amortize
         // scheduling tasks on Rayon.
+        let bound = kf.bind();
         for (h, ids) in read {
             let _payload_charge = ctx.charge(ids.len() as u64 * 8 + 64)?;
             let payloads: Vec<u64> = ids.iter().map(|id| id.payload()).collect();
-            let scratch = ctx.charge(0)?;
-            let mut reserved = 0;
-            let mut j = 0;
-            vocab.get_sorted_checked(
-                &payloads,
-                |need| {
-                    let bytes = (need as u64).saturating_mul(2);
-                    scratch.add(bytes.saturating_sub(reserved))?;
-                    reserved = bytes;
-                    ctx.check()
-                },
-                |p, key| {
-                    while payloads[j] != p {
-                        j += 1;
-                    }
-                    if j.is_multiple_of(1024) {
-                        ctx.check()?;
-                    }
-                    h[j] = kf.test(key);
-                    Ok::<_, crate::error::Error>(())
-                },
-            )?;
+            bound.test_vocab_payloads(ctx, vocab, &payloads, block_pf, h)?;
         }
     } else {
         read.into_par_iter()
@@ -1469,50 +1444,28 @@ pub(super) fn key_filter_mask(
                 || kf.clone(),
                 |kf, (h, ids)| {
                     let payloads: Vec<u64> = ids.iter().map(|id| id.payload()).collect();
-                    let mut j = 0;
-                    let mut test = |p, k: &[u8]| {
-                        while payloads[j] != p {
-                            j += 1;
-                        }
-                        h[j] = kf.test(k);
-                    };
-                    // Decoding a block reserves its keys in both accounting modes.
-                    let scratch = ctx.charge(0)?;
-                    let mut reserved = 0;
-                    let mut examined = 0usize;
-                    vocab.get_sorted_checked(
-                        &payloads,
-                        |need| {
-                            let bytes = (need as u64).saturating_mul(2);
-                            scratch.add(bytes.saturating_sub(reserved))?;
-                            reserved = bytes;
-                            Ok::<_, crate::error::Error>(())
-                        },
-                        |p, k| {
-                            if examined.is_multiple_of(1024) {
-                                ctx.check()?;
-                            }
-                            examined += 1;
-                            test(p, k);
-                            Ok::<_, crate::error::Error>(())
-                        },
-                    )?;
-                    Ok::<_, crate::error::Error>(())
+                    let bound = kf.bind();
+                    bound.test_vocab_payloads(ctx, vocab, &payloads, block_pf, h)
                 },
             )?;
     }
     let mut rest = Table::new(vec![v]);
     let mut rest_at = Vec::new();
+    let bound_other = (lo > 0 || hi < uniq.len()).then(|| kf.bind());
     for (i, id) in uniq.iter().enumerate().filter(|(i, _)| *i < lo || *i >= hi) {
+        if i.is_multiple_of(1024) {
+            ctx.check()?;
+        }
         // Terms added by updates and query-local terms are tested on their keys without
         // copying them, and the rest by the general evaluator.
+        let bound = bound_other.as_ref().expect("non-vocab id exists");
         let test = match id.tag() {
             Tag::Delta => ctx
                 .snap
                 .generation
                 .dvocab
-                .with(|vocab| vocab.get(id.payload()).map(|key| kf.test(key))),
-            Tag::Local => ctx.with_local_key(id.payload(), |key| kf.test(key)),
+                .with(|vocab| vocab.get(id.payload()).map(|key| bound.test(key))),
+            Tag::Local => ctx.with_local_key(id.payload(), |key| bound.test(key)),
             _ => None,
         };
         match test {
