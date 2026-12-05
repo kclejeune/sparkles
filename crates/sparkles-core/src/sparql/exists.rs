@@ -1905,7 +1905,8 @@ fn property_functions(patterns: &[TriplePattern]) -> std::result::Result<(), Str
             let iri = predicate.as_str();
             matches!(
                 iri,
-                super::textpf::TEXT_QUERY
+                super::arqpf::RDFS_MEMBER
+                    | super::textpf::TEXT_QUERY
                     | crate::vector::VECTOR_SEARCH
                     | super::hybrid::HYBRID_SEARCH
                     | super::svcfn::CACHE_LS

@@ -655,3 +655,345 @@ fn exists_batched_semijoin_differential_and_plan_count() {
         );
     }
 }
+
+#[test]
+fn lateral_and_exists_reject_rdfs_member_inside_graph_var() {
+    // Regression (Sol P1): `rdfs:member` rewrites to a container property function when
+    // containers exist in the store, scanning without emitting a `?g` column. Batching
+    // inside `GRAPH ?g` must reject it so rows from another graph never leak.
+    let trig = r#"
+@prefix ex: <http://ex.org/> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+ex:g1 {
+    ex:bag1 a rdf:Bag ; rdf:_1 ex:m1 ; rdf:_2 ex:m2 .
+}
+ex:g2 {
+    ex:bag2 a rdf:Bag ; rdf:_1 ex:m3 ; rdf:_2 ex:m4 .
+}
+"#;
+    let s = store_trig(trig);
+
+    let q_lat = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+        SELECT ?g ?c ?m { \
+            VALUES ?g { ex:g1 ex:g2 } \
+            LATERAL { SELECT ?g ?c ?m { GRAPH ?g { ?c rdfs:member ?m } } ORDER BY ?m LIMIT 2 } \
+        }";
+    let (rows_lat, _, _) = assert_lateral_differential(&s, q_lat, false, false);
+    assert_eq!(
+        rows_lat,
+        vec![
+            "<http://ex.org/g1> <http://ex.org/bag1> <http://ex.org/m1>",
+            "<http://ex.org/g1> <http://ex.org/bag1> <http://ex.org/m2>",
+            "<http://ex.org/g2> <http://ex.org/bag2> <http://ex.org/m3>",
+            "<http://ex.org/g2> <http://ex.org/bag2> <http://ex.org/m4>",
+        ]
+    );
+
+    let q_exists = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+        SELECT ?g ?target { \
+            VALUES (?g ?target) { \
+                (ex:g1 ex:m1) (ex:g1 ex:m3) \
+                (ex:g2 ex:m1) (ex:g2 ex:m3) \
+                (ex:g1 ex:m2) (ex:g2 ex:m4) \
+            } \
+            FILTER EXISTS { GRAPH ?g { ?c rdfs:member ?target } } \
+        }";
+    let opt_on = opts_default();
+    let opt_off = QueryOptions {
+        no_cache: true,
+        optimizations: Some(Optimizations {
+            decorrelate_exists: false,
+            ..Optimizations::ALL
+        }),
+        ..Default::default()
+    };
+    let (on, _, _, eb_runs, _) = run_with_mode(s.snapshot(), q_exists, &opt_on, false);
+    let (off, _, _, _, _) = run_with_mode(s.snapshot(), q_exists, &opt_off, false);
+    assert_eq!(format_rows(&on, false), format_rows(&off, false));
+    assert_eq!(eb_runs, 0, "rdfs:member inside EXISTS must not batch");
+    assert_eq!(
+        format_rows(&on, false),
+        vec![
+            "<http://ex.org/g1> <http://ex.org/m1>",
+            "<http://ex.org/g1> <http://ex.org/m2>",
+            "<http://ex.org/g2> <http://ex.org/m3>",
+            "<http://ex.org/g2> <http://ex.org/m4>",
+        ]
+    );
+
+    // Also test a filter-correlated EXISTS so exists.rs declines on the risky variable
+    // `?other` and `lateral_batch::apply_exists` is directly exercised rejecting `rdfs:member`.
+    let q_exists_risky = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+        SELECT ?g ?target { \
+            VALUES (?g ?target ?other) { \
+                (ex:g1 ex:m1 ex:x) (ex:g1 ex:m3 ex:x) \
+                (ex:g2 ex:m1 ex:x) (ex:g2 ex:m3 ex:x) \
+                (ex:g1 ex:m2 ex:x) (ex:g2 ex:m4 ex:x) \
+            } \
+            FILTER EXISTS { GRAPH ?g { ?c rdfs:member ?target } FILTER(?target != ?other) } \
+        }";
+    let (on_r, _, _, eb_runs_r, _) = run_with_mode(s.snapshot(), q_exists_risky, &opt_on, false);
+    let (off_r, _, _, _, _) = run_with_mode(s.snapshot(), q_exists_risky, &opt_off, false);
+    assert_eq!(format_rows(&on_r, false), format_rows(&off_r, false));
+    assert_eq!(
+        eb_runs_r, 0,
+        "rdfs:member inside risky EXISTS must not batch"
+    );
+    assert_eq!(
+        format_rows(&on_r, false),
+        vec![
+            "<http://ex.org/g1> <http://ex.org/m1>",
+            "<http://ex.org/g1> <http://ex.org/m2>",
+            "<http://ex.org/g2> <http://ex.org/m3>",
+            "<http://ex.org/g2> <http://ex.org/m4>",
+        ]
+    );
+}
+
+#[test]
+fn exists_batch_does_not_suppress_observable_cache_rm() {
+    // Regression (Sol P1): hoisting a batched EXISTS ahead of an observable conjunct like
+    // `se:cacheRm()` would skip `se:cacheRm()` when EXISTS returns false for every row.
+    use crate::sparql::svccache::{Parts, Rows, Slice, key};
+    use oxrdf::Literal;
+
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for d in 0..10usize {
+        ttl.push_str(&format!("ex:e{d} ex:dept ex:d{d} ; ex:sal {d} .\n"));
+    }
+    let s = store_ttl(&ttl);
+    let snap = s.snapshot();
+    let cache_key = key("", "http://e/sparql", "?s ?p ?o .", &[]);
+    snap.results.service.put(
+        cache_key.clone(),
+        Parts::of("", "http://e/sparql", "?s ?p ?o ."),
+        Slice::ALL,
+        Arc::new(Rows {
+            vars: vec!["x".into()],
+            rows: vec![vec![Some(Term::Literal(Literal::from(1i64)))]],
+        }),
+    );
+    assert!(snap.results.service.get(&cache_key, Slice::ALL).is_some());
+
+    let q = "PREFIX se: <http://jena.apache.org/service-enhancer#> \
+        SELECT ?d ?e { \
+            ?e ex:dept ?d ; ex:sal ?sal . \
+            FILTER(se:cacheRm() >= 0 && EXISTS { ?e2 ex:dept ?d ; ex:sal ?sal2 . FILTER(?sal2 > ?sal + 9999) }) \
+        }";
+    let opts = QueryOptions {
+        no_cache: true,
+        service_cache_mgmt: true,
+        ..Default::default()
+    };
+    let (res, _, _, eb_runs, _) = run_with_mode(snap.clone(), q, &opts, false);
+    assert_eq!(res.len(), 0);
+    assert_eq!(
+        eb_runs, 0,
+        "batched EXISTS must not hoist past observable se:cacheRm()"
+    );
+    assert!(
+        snap.results.service.get(&cache_key, Slice::ALL).is_none(),
+        "se:cacheRm() side effect must still run even when EXISTS fails on every row"
+    );
+}
+
+#[test]
+fn bind_exists_preserves_undef_on_fallback_error_in_mixed_batch() {
+    // Regression (Sol P2):
+    // 1. Mixed batched + fallback rows in `BIND(EXISTS/NOT EXISTS ...)` match per-row.
+    // 2. When a fallback row hits a non-resource expression error (TypeError), `exists_column`
+    //    must yield `Id::UNDEF` rather than collapsing to `false`.
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..8usize {
+        ttl.push_str(&format!("ex:s{i} ex:p ex:m{i} .\nex:m{i} ex:w {i} .\n"));
+    }
+    let s = store_ttl(&ttl);
+
+    // Part 1: mixed batched (5 bound keys) + UNDEF fallback row in BIND(EXISTS / NOT EXISTS).
+    for q in [
+        "SELECT ?s ?min ?b { \
+            VALUES (?s ?min) { \
+                (ex:s0 2) (ex:s1 2) (ex:s2 2) (ex:s3 2) (ex:s4 2) \
+                (UNDEF 2) \
+            } \
+            BIND(EXISTS { ?s ex:p ?m . ?m ex:w ?w . FILTER(?w > ?min) } AS ?b) \
+        }",
+        "SELECT ?s ?min ?b { \
+            VALUES (?s ?min) { \
+                (ex:s0 2) (ex:s1 2) (ex:s2 2) (ex:s3 2) (ex:s4 2) \
+                (UNDEF 2) \
+            } \
+            BIND(NOT EXISTS { ?s ex:p ?m . ?m ex:w ?w . FILTER(?w > ?min) } AS ?b) \
+        }",
+    ] {
+        let opt_on = opts_default();
+        let opt_off = QueryOptions {
+            no_cache: true,
+            optimizations: Some(Optimizations {
+                decorrelate_exists: false,
+                ..Optimizations::ALL
+            }),
+            ..Default::default()
+        };
+        let (on, _, _, eb_runs, _) = run_with_mode(s.snapshot(), q, &opt_on, false);
+        let (off, _, _, _, _) = run_with_mode(s.snapshot(), q, &opt_off, false);
+        assert_eq!(format_rows(&on, false), format_rows(&off, false), "{q}");
+        assert!(eb_runs >= 1, "expected mixed BIND EXISTS to batch: {q}");
+    }
+
+    // Part 2: non-resource Error::Invalid inside fallback `eval_exists` (unimplemented
+    // `shortest(...)` path) yields TypeError in `eval` and MUST produce `Id::UNDEF`
+    // in `eval_column_fallback_row` (for both EXISTS and NOT EXISTS), not `false`.
+    let ctx = Ctx::new(s.snapshot());
+    let v_s = ctx.var("s");
+    let bad_path = GraphPattern::Path {
+        subject: TermPattern::Variable(oxrdf::Variable::new_unchecked("s")),
+        path: PropertyPathExpression::Shortest(Box::new(PropertyPathExpression::NamedNode(
+            oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
+        ))),
+        object: TermPattern::Variable(oxrdf::Variable::new_unchecked("o")),
+    };
+    let spec = Arc::new(
+        ExistsSpec::compile_ordinary_with_admission(
+            &ctx,
+            &bad_path,
+            None,
+            ActiveGraph::Default,
+            &FxHashMap::default(),
+            None,
+        )
+        .unwrap(),
+    );
+    let mut table = Table::new(vec![v_s]);
+    table.push_row(&[Id::UNDEF]);
+    let var_map = table.var_map(ctx.nvars());
+
+    let e_pos = Expr::Exists(Arc::clone(&spec));
+    let e_neg = Expr::Not(Box::new(Expr::Exists(spec)));
+    assert_eq!(
+        eval_column_fallback_row(&ctx, &table, &e_pos, 0, &var_map).unwrap(),
+        Id::UNDEF,
+        "BIND(EXISTS ...) error must produce Id::UNDEF"
+    );
+    assert_eq!(
+        eval_column_fallback_row(&ctx, &table, &e_neg, 0, &var_map).unwrap(),
+        Id::UNDEF,
+        "BIND(NOT EXISTS ...) error must produce Id::UNDEF"
+    );
+}
+
+#[test]
+fn lateral_topk_intermediate_max_rows_falls_back_cleanly() {
+    // Regression (Sol P2): 50 outer groups × 10 inner rows = 500 intermediate rows >
+    // max_rows(120), while each per-key group has 10 rows <= 120 and the sliced output
+    // has 50 × 2 = 100 rows <= 120. Must fall back per-key and succeed (matching per-key),
+    // while still refusing when `max_rows` is smaller than the actual output (50 < 100).
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for g in 0..50usize {
+        ttl.push_str(&format!("ex:g{g} a ex:Grp .\n"));
+        for j in 0..10usize {
+            ttl.push_str(&format!(
+                "ex:g{g} ex:item ex:i_{g}_{j} .\nex:i_{g}_{j} ex:v {j} .\n"
+            ));
+        }
+    }
+    let s = store_ttl(&ttl);
+    let q = "SELECT ?g ?i ?v { \
+        ?g a ex:Grp . \
+        LATERAL { SELECT ?g ?i ?v { ?g ex:item ?i . ?i ex:v ?v } ORDER BY DESC(?v) LIMIT 2 } \
+    }";
+
+    let opts_ok = QueryOptions {
+        no_cache: true,
+        max_rows: Some(120),
+        ..Default::default()
+    };
+    let (batched, _, _, _, _) = run_with_mode(s.snapshot(), q, &opts_ok, false);
+    let (per_key, _, _, _, _) = run_with_mode(s.snapshot(), q, &opts_ok, true);
+    assert_eq!(format_rows(&batched, false), format_rows(&per_key, false));
+    assert_eq!(batched.len(), 100);
+
+    // Output itself exceeds `max_rows(50)` -> must still fail cleanly with BudgetExceeded(Rows).
+    let opts_too_small = QueryOptions {
+        no_cache: true,
+        max_rows: Some(50),
+        ..Default::default()
+    };
+    let full = format!("{PREFIXES}{q}");
+    let err = match query(s.snapshot(), &full, &opts_too_small) {
+        Err(e) => e,
+        Ok(r) => panic!("expected BudgetExceeded(Rows), got {} rows", r.len()),
+    };
+    assert!(
+        matches!(
+            err,
+            crate::error::Error::BudgetExceeded(crate::error::Budget {
+                kind: crate::error::BudgetKind::Rows,
+                ..
+            })
+        ),
+        "expected BudgetKind::Rows refusal, got {err:?}"
+    );
+}
+
+#[test]
+fn lateral_high_fanout_group_honors_cancellation() {
+    // Regression (Sol P2): ensure cancellation is checked inside high-fanout pair
+    // expansion and chunk pool grants return cleanly to 0 after completion/cancellation.
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for g in 0..2usize {
+        for tag in 0..100usize {
+            ttl.push_str(&format!("ex:g{g} ex:tag {tag} .\n"));
+        }
+        for item in 0..100usize {
+            ttl.push_str(&format!("ex:g{g} ex:item {item} .\n"));
+        }
+    }
+    let s = store_ttl(&ttl);
+    let pool = QueryPool::new(64 << 20);
+    let q = format!(
+        "{PREFIXES}SELECT ?g ?tag ?item {{ \
+            ?g ex:tag ?tag . \
+            LATERAL {{ SELECT ?g ?item {{ ?g ex:item ?item }} ORDER BY ?item LIMIT 100 }} \
+        }}"
+    );
+    let ok = query(
+        s.snapshot(),
+        &q,
+        &QueryOptions {
+            no_cache: true,
+            pool: Some(Arc::clone(&pool)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ok.len(), 2 * 100 * 100);
+    drop(ok);
+    assert_eq!(
+        pool.granted(),
+        0,
+        "all QueryPool charges must be released cleanly after batched LATERAL finishes"
+    );
+
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let err = match query(
+        s.snapshot(),
+        &q,
+        &QueryOptions {
+            no_cache: true,
+            pool: Some(Arc::clone(&pool)),
+            cancel: Some(cancelled),
+            ..Default::default()
+        },
+    ) {
+        Err(e) => e,
+        Ok(r) => panic!("expected Cancelled, got {} rows", r.len()),
+    };
+    assert!(matches!(err, crate::error::Error::Cancelled), "{err:?}");
+    assert_eq!(
+        pool.granted(),
+        0,
+        "all QueryPool charges must be released cleanly on cancellation"
+    );
+}

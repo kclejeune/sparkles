@@ -30,12 +30,12 @@
 
 use super::ctx::{Charge, Ctx};
 use super::exec::execute_materialized;
-use super::expr::{ExistsSpec, Expr, Row, Val, ebv, eval_charged};
+use super::expr::{ExistsSpec, Expr, Row, Val, ebv, eval, eval_charged};
 use super::lateral::LateralSpec;
 use super::plan::{ActiveGraph, Node, Planner};
 use super::sortkey::{Entry, Screen, SortKey, TopK, cmp_keys, sort_positions};
 use super::table::{Table, VarId};
-use crate::error::{Error, Result};
+use crate::error::{BudgetKind, Error, Result};
 use crate::id::{Id, Tag};
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{Expression, GraphPattern, OrderExpression, PropertyPathExpression};
@@ -132,18 +132,25 @@ fn has_property_functions(ctx: &Ctx, patterns: &[TriplePattern]) -> bool {
     if super::arqpf::has_calls(patterns) || super::propertyext::has_calls(ctx, patterns) {
         return true;
     }
+    let geo_rewrite = super::georewrite::rewrite_enabled(ctx);
     patterns.iter().any(|triple| {
+        if super::patternplan::is_has_predicate(&triple.predicate) {
+            return true;
+        }
         let NamedNodePattern::NamedNode(predicate) = &triple.predicate else {
             return false;
         };
         let iri = predicate.as_str();
         matches!(
             iri,
-            super::textpf::TEXT_QUERY
+            super::arqpf::RDFS_MEMBER
+                | super::textpf::TEXT_QUERY
                 | crate::vector::VECTOR_SEARCH
                 | super::hybrid::HYBRID_SEARCH
                 | super::svcfn::CACHE_LS
+                | super::georewrite::SPATIAL_EQUALS
         ) || crate::geo::SpatialPfKind::from_iri(iri).is_some()
+            || (geo_rewrite && crate::geo::Relation::from_property(iri).is_some())
     })
 }
 
@@ -713,19 +720,33 @@ fn topk_entry_bytes(keys: &[SortKey]) -> u64 {
     fixed.saturating_add(payload)
 }
 
+/// Estimated live heap bytes for `Vec<Vec<usize>>` row-index buckets.
+#[inline]
+fn per_group_index_bytes(per_group: &[Vec<usize>]) -> u64 {
+    let outer = (per_group.len() as u64).saturating_mul(std::mem::size_of::<Vec<usize>>() as u64);
+    let inner: u64 = per_group
+        .iter()
+        .map(|v| (v.capacity() as u64).saturating_mul(std::mem::size_of::<usize>() as u64))
+        .sum();
+    outer.saturating_add(inner).saturating_add(128)
+}
+
 /// Rank rows of `r` per local group using bounded `TopK` heaps of capacity `cap = offset + limit`.
-fn group_topk_rows(
-    ctx: &Ctx,
+/// Returns the per-group kept row indices along with a live `Charge` covering them.
+fn group_topk_rows<'a>(
+    ctx: &'a Ctx,
     r: &Table,
     num_local: usize,
     key_map: &KeyMap,
     key_cols: &[usize],
     order_keys: &[(Expr, bool)],
     (offset, limit): (usize, usize),
-) -> Result<Vec<Vec<usize>>> {
+) -> Result<(Vec<Vec<usize>>, Charge<'a>)> {
     let cap = offset.saturating_add(limit);
     if cap == 0 || r.is_empty() {
-        return Ok(vec![Vec::new(); num_local]);
+        let out = vec![Vec::new(); num_local];
+        let charge = ctx.charge(per_group_index_bytes(&out))?;
+        return Ok((out, charge));
     }
     let asc: Vec<bool> = order_keys.iter().map(|(_, a)| *a).collect();
     let sources: Vec<OrderSource<'_>> = order_keys
@@ -805,24 +826,28 @@ fn group_topk_rows(
         let kept: Vec<usize> = sorted.into_iter().skip(offset).map(|e| e.payload).collect();
         per_group.push(kept);
     }
-    drop(heap_charge);
-    Ok(per_group)
+    let live_bytes = per_group_index_bytes(&per_group);
+    heap_charge.resize(live_bytes)?;
+    Ok((per_group, heap_charge))
 }
 
 /// Group rows of `r` by local group, optionally sorting each group by `order_keys` and
-/// applying `(offset, limit)`.
+/// applying `(offset, limit)`. Returns the per-group kept row indices along with a live
+/// `Charge` that the caller holds until output expansion finishes.
 #[allow(clippy::too_many_arguments)]
-fn group_inner_rows(
-    ctx: &Ctx,
+fn group_inner_rows<'a>(
+    ctx: &'a Ctx,
     r: &Table,
     num_local: usize,
     key_map: &KeyMap,
     key_cols: &[usize],
     order_keys: Option<&[(Expr, bool)]>,
     slice: Option<(usize, Option<usize>)>,
-) -> Result<Vec<Vec<usize>>> {
+) -> Result<(Vec<Vec<usize>>, Charge<'a>)> {
     if r.is_empty() {
-        return Ok(vec![Vec::new(); num_local]);
+        let out = vec![Vec::new(); num_local];
+        let charge = ctx.charge(per_group_index_bytes(&out))?;
+        return Ok((out, charge));
     }
     // Bounded Top-K per group (ORDER BY + LIMIT K [OFFSET M]).
     if let (Some(keys), Some((offset, Some(limit)))) = (order_keys, slice) {
@@ -920,8 +945,9 @@ fn group_inner_rows(
             apply_slice_in_place(bucket, offset, limit);
         }
     }
-    drop(list_charge);
-    Ok(per_group)
+    let live_bytes = per_group_index_bytes(&per_group);
+    list_charge.resize(live_bytes)?;
+    Ok((per_group, list_charge))
 }
 
 fn apply_slice_in_place(bucket: &mut Vec<usize>, offset: usize, limit: Option<usize>) {
@@ -1155,161 +1181,218 @@ pub(super) fn run_lateral(
         // Size chunks cleanly to stay bounded under tight memory pools while still
         // executing typical workloads (e.g. 500 keys) in a single chunk and single plan.
         let chunk_size = choose_lateral_chunk_size(ctx, bucket.len(), mask_vars.len(), shape.slice);
+        let empty_key_table = Arc::new(Table::empty(mask_vars.clone()));
         let mut compiled_node: Option<Node> = None;
 
         for chunk_gids in bucket.chunks(chunk_size) {
             ctx.check()?;
-            let chunk_charge = ctx.charge(0)?;
-            let chunk_keys: Vec<Vec<Id>> = chunk_gids
-                .iter()
-                .map(|&gid| {
-                    mask_spec_indices
-                        .iter()
-                        .map(|&si| groups[gid].full_key[si])
-                        .collect()
-                })
-                .collect();
-            let (key_map, key_table) = KeyMap::build(ctx, &mask_vars, &chunk_keys, &chunk_charge)?;
-
-            let node = match &mut compiled_node {
-                Some(existing) => {
-                    existing.replace_input_table(Arc::clone(&key_table));
-                    existing
-                }
-                None => {
-                    note_lateral_plan();
-                    total_plans += 1;
-                    let planned = planner.plan_with_input_table(
-                        shape.body,
-                        &g_body,
-                        Arc::clone(&key_table),
-                    )?;
-                    compiled_node.insert(planned)
-                }
-            };
-
-            let lease_mark = ctx.plan_lease_count();
-            let _lease_guard = LeaseGuard(ctx, lease_mark);
-            let (input, _) = execute_materialized(ctx, node)?;
-            let r = input.as_table();
-            if !input.has_credit() {
-                chunk_charge.add(r.mem_bytes())?;
-            }
-
-            let per_group = if r.is_empty() {
-                vec![Vec::new(); chunk_gids.len()]
-            } else {
-                let r_key_cols: Vec<usize> = mask_vars
+            let mut row_budget_fallback = false;
+            'chunk: {
+                let chunk_charge = ctx.charge(0)?;
+                let chunk_keys: Vec<Vec<Id>> = chunk_gids
                     .iter()
-                    .map(|&v| {
-                        r.col_of(v).ok_or_else(|| {
-                            Error::invalid("batched LATERAL inner result is missing a key column")
-                        })
+                    .map(|&gid| {
+                        mask_spec_indices
+                            .iter()
+                            .map(|&si| groups[gid].full_key[si])
+                            .collect()
                     })
-                    .collect::<Result<_>>()?;
-                group_inner_rows(
-                    ctx,
-                    r,
-                    chunk_gids.len(),
-                    &key_map,
-                    &r_key_cols,
-                    compiled_order.as_deref(),
-                    shape.slice,
-                )?
-            };
+                    .collect();
+                let (key_map, key_table) =
+                    KeyMap::build(ctx, &mask_vars, &chunk_keys, &chunk_charge)?;
 
-            // Determine visible right columns (respecting sub-select projection).
-            let visible_right = |v: VarId| -> Option<usize> {
-                if let Some(pv) = &shape.proj_vars
-                    && !pv.contains(&v)
-                {
-                    return None;
+                let node = match &mut compiled_node {
+                    Some(existing) => {
+                        existing.replace_input_table(Arc::clone(&key_table));
+                        existing
+                    }
+                    None => {
+                        note_lateral_plan();
+                        total_plans += 1;
+                        let planned = planner.plan_with_input_table(
+                            shape.body,
+                            &g_body,
+                            Arc::clone(&key_table),
+                        )?;
+                        compiled_node.insert(planned)
+                    }
+                };
+                // Always detach `key_table` from `compiled_node` before `chunk_charge`
+                // drops (including on early `?` return) so the `Arc<Table>` allocation is
+                // freed before its `QueryPool` charge expires.
+                let reset_input = InputTableResetGuard(node, Arc::clone(&empty_key_table));
+
+                let lease_mark = ctx.plan_lease_count();
+                let _lease_guard = LeaseGuard(ctx, lease_mark);
+                let input = match execute_materialized(ctx, reset_input.0) {
+                    Ok((input, _)) => input,
+                    Err(Error::BudgetExceeded(b))
+                        if b.kind == BudgetKind::Rows
+                            && chunk_gids.len() > 1
+                            && shape.slice.is_some() =>
+                    {
+                        // Intermediate multi-key chunk exceeded `max_rows` before per-key
+                        // slicing/top-K; release chunk state and fall back per key so
+                        // queries whose per-key intermediates fit `max_rows` still succeed.
+                        row_budget_fallback = true;
+                        break 'chunk;
+                    }
+                    Err(err) => return Err(err),
+                };
+                let r = input.as_table();
+                if !input.has_credit() {
+                    chunk_charge.add(r.mem_bytes())?;
                 }
-                r.col_of(v)
-            };
-            let out_sources: Vec<(Option<usize>, Option<usize>)> = vars
-                .iter()
-                .map(|&v| (l.col_of(v), visible_right(v)))
-                .collect();
-            let shared_checks: Vec<(usize, usize)> = out_sources
-                .iter()
-                .filter_map(|&(lc, rc)| Some((lc?, rc?)))
-                .collect();
 
-            for (local_g, &gid) in chunk_gids.iter().enumerate() {
-                if local_g.is_multiple_of(1024) {
-                    ctx.check()?;
-                }
-                let left_rows = &groups[gid].rows;
-                let right_rows = &per_group[local_g];
-                total_solutions += right_rows.len();
+                // Keep `per_group_charge` before `per_group` so `per_group` drops before
+                // its `QueryPool` charge (even on early `?` unwind).
+                let (per_group_charge, per_group) = if r.is_empty() {
+                    let empty = vec![Vec::new(); chunk_gids.len()];
+                    let charge = ctx.charge(per_group_index_bytes(&empty))?;
+                    (charge, empty)
+                } else {
+                    let r_key_cols: Vec<usize> = mask_vars
+                        .iter()
+                        .map(|&v| {
+                            r.col_of(v).ok_or_else(|| {
+                                Error::invalid(
+                                    "batched LATERAL inner result is missing a key column",
+                                )
+                            })
+                        })
+                        .collect::<Result<_>>()?;
+                    let (pg, c) = group_inner_rows(
+                        ctx,
+                        r,
+                        chunk_gids.len(),
+                        &key_map,
+                        &r_key_cols,
+                        compiled_order.as_deref(),
+                        shape.slice,
+                    )?;
+                    (c, pg)
+                };
 
-                if right_rows.is_empty() {
-                    if shape.inner_optional {
-                        ctx.check_output(out.len() + left_rows.len(), vars.len())?;
-                        for &lr in left_rows {
+                // Determine visible right columns (respecting sub-select projection).
+                let visible_right = |v: VarId| -> Option<usize> {
+                    if let Some(pv) = &shape.proj_vars
+                        && !pv.contains(&v)
+                    {
+                        return None;
+                    }
+                    r.col_of(v)
+                };
+                let out_sources: Vec<(Option<usize>, Option<usize>)> = vars
+                    .iter()
+                    .map(|&v| (l.col_of(v), visible_right(v)))
+                    .collect();
+                let shared_checks: Vec<(usize, usize)> = out_sources
+                    .iter()
+                    .filter_map(|&(lc, rc)| Some((lc?, rc?)))
+                    .collect();
+
+                let mut pair_steps = 0usize;
+                for (local_g, &gid) in chunk_gids.iter().enumerate() {
+                    if local_g.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    let left_rows = &groups[gid].rows;
+                    let right_rows = &per_group[local_g];
+                    total_solutions += right_rows.len();
+
+                    if right_rows.is_empty() {
+                        if shape.inner_optional {
+                            ctx.check_output(out.len() + left_rows.len(), vars.len())?;
+                            for (idx, &lr) in left_rows.iter().enumerate() {
+                                if idx.is_multiple_of(4096) {
+                                    ctx.check()?;
+                                }
+                                for (c, &(lc, _)) in out_sources.iter().enumerate() {
+                                    out.cols[c].push(lc.map_or(Id::UNDEF, |lc| l.cols[lc][lr]));
+                                }
+                                out.len += 1;
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Upper-bound check before pushing pairs for this group.
+                    let max_added = left_rows.len().saturating_mul(right_rows.len());
+                    if max_added <= 1024 {
+                        ctx.check_output(out.len().saturating_add(max_added), vars.len())?;
+                    }
+                    for &lr in left_rows {
+                        let mut matched_any = false;
+                        for &rr in right_rows {
+                            if pair_steps.is_multiple_of(4096) {
+                                ctx.check()?;
+                            }
+                            pair_steps = pair_steps.wrapping_add(1);
+                            let compatible = shared_checks.iter().all(|&(lc, rc)| {
+                                let lv = l.cols[lc][lr];
+                                let rv = r.cols[rc][rr];
+                                lv.is_undef() || rv.is_undef() || lv == rv
+                            });
+                            if !compatible {
+                                continue;
+                            }
+                            if max_added > 1024 && out.len().is_multiple_of(1024) {
+                                ctx.check_output(out.len() + 1, vars.len())?;
+                            }
+                            matched_any = true;
+                            for (c, &(lc, rc)) in out_sources.iter().enumerate() {
+                                let val = match (lc, rc) {
+                                    (Some(lc), Some(rc)) => {
+                                        let lv = l.cols[lc][lr];
+                                        if !lv.is_undef() { lv } else { r.cols[rc][rr] }
+                                    }
+                                    (Some(lc), None) => l.cols[lc][lr],
+                                    (None, Some(rc)) => r.cols[rc][rr],
+                                    (None, None) => Id::UNDEF,
+                                };
+                                out.cols[c].push(val);
+                            }
+                            out.len += 1;
+                        }
+                        if !matched_any && shape.inner_optional {
+                            ctx.check_output(out.len() + 1, vars.len())?;
                             for (c, &(lc, _)) in out_sources.iter().enumerate() {
                                 out.cols[c].push(lc.map_or(Id::UNDEF, |lc| l.cols[lc][lr]));
                             }
                             out.len += 1;
                         }
                     }
-                    continue;
+                    if max_added > 1024 {
+                        ctx.check_output(out.len(), vars.len())?;
+                    }
                 }
 
-                // Upper-bound check before pushing pairs for this group.
-                let max_added = left_rows.len().saturating_mul(right_rows.len());
-                if max_added <= 1024 {
-                    ctx.check_output(out.len().saturating_add(max_added), vars.len())?;
-                }
-                for &lr in left_rows {
-                    let mut matched_any = false;
-                    for &rr in right_rows {
-                        let compatible = shared_checks.iter().all(|&(lc, rc)| {
-                            let lv = l.cols[lc][lr];
-                            let rv = r.cols[rc][rr];
-                            lv.is_undef() || rv.is_undef() || lv == rv
-                        });
-                        if !compatible {
-                            continue;
-                        }
-                        if max_added > 1024 && out.len().is_multiple_of(1024) {
-                            ctx.check_output(out.len() + 1, vars.len())?;
-                        }
-                        matched_any = true;
-                        for (c, &(lc, rc)) in out_sources.iter().enumerate() {
-                            let val = match (lc, rc) {
-                                (Some(lc), Some(rc)) => {
-                                    let lv = l.cols[lc][lr];
-                                    if !lv.is_undef() { lv } else { r.cols[rc][rr] }
-                                }
-                                (Some(lc), None) => l.cols[lc][lr],
-                                (None, Some(rc)) => r.cols[rc][rr],
-                                (None, None) => Id::UNDEF,
-                            };
-                            out.cols[c].push(val);
-                        }
-                        out.len += 1;
-                    }
-                    if !matched_any && shape.inner_optional {
-                        ctx.check_output(out.len() + 1, vars.len())?;
-                        for (c, &(lc, _)) in out_sources.iter().enumerate() {
-                            out.cols[c].push(lc.map_or(Id::UNDEF, |lc| l.cols[lc][lr]));
-                        }
-                        out.len += 1;
-                    }
-                }
-                if max_added > 1024 {
-                    ctx.check_output(out.len(), vars.len())?;
-                }
+                // Drop allocations strictly before their charges.
+                drop(per_group);
+                drop(per_group_charge);
+                drop(input);
+                drop(_lease_guard);
+                drop(reset_input);
+                drop(key_map);
+                drop(key_table);
+                drop(chunk_charge);
             }
 
-            drop(per_group);
-            drop(input);
-            drop(_lease_guard);
-            drop(key_map);
-            drop(key_table);
-            drop(chunk_charge);
+            if row_budget_fallback {
+                for &gid in chunk_gids {
+                    let entry = &groups[gid];
+                    total_solutions += super::lateral::run_group(
+                        ctx,
+                        spec,
+                        l,
+                        &entry.full_key,
+                        &entry.rows,
+                        vars,
+                        &mut out,
+                    )?;
+                    total_plans += 1;
+                }
+            }
         }
     }
 
@@ -1363,12 +1446,18 @@ fn exists_of(e: &Expr) -> Option<(&ExistsSpec, bool)> {
 
 /// Apply remaining top-level `EXISTS` / `NOT EXISTS` filter conjuncts via batched
 /// semi-join execution when eligible (after [`super::exists::apply`] has run).
+///
+/// Never hoists an `EXISTS` ahead of any observable conjunct (such as `se:cacheRm()`,
+/// `RAND()`, or registered extensions), preserving left-to-right side effects.
 pub(super) fn apply_exists(ctx: &Ctx, t: &mut Table, exprs: &[Expr]) -> Result<Option<Vec<Expr>>> {
     if force_per_key()
         || !ctx.opt.decorrelate_exists
         || t.is_empty()
         || super::exists::in_per_row()
         || !exprs.iter().any(|e| exists_of(e).is_some())
+        || exprs
+            .iter()
+            .any(|e| super::exprcache::observable(ctx, e).is_some())
     {
         return Ok(None);
     }
@@ -1389,19 +1478,116 @@ pub(super) fn apply_exists(ctx: &Ctx, t: &mut Table, exprs: &[Expr]) -> Result<O
     Ok(applied.then_some(rest))
 }
 
-/// Compute boolean `Id` column for `BIND(EXISTS { ... } AS ?v)` via batched semi-join.
+/// Evaluate a single fallback row for `BIND(EXISTS ...)` / `BIND(NOT EXISTS ...)`,
+/// preserving `Id::UNDEF` on expression errors while propagating resource/memory refusals.
+fn eval_column_fallback_row(
+    ctx: &Ctx,
+    t: &Table,
+    e: &Expr,
+    row_idx: usize,
+    var_map: &[Option<usize>],
+) -> Result<Id> {
+    let row = Row {
+        table: t,
+        i: row_idx,
+        map: var_map,
+        dec: None,
+        exists: None,
+    };
+    match eval(e, &row, ctx) {
+        Ok(v) => Ok(v.into_id(ctx)),
+        Err(_) => {
+            if ctx.has_memory_failure() {
+                ctx.check()?;
+            }
+            Ok(Id::UNDEF)
+        }
+    }
+}
+
+/// Compute boolean `Id` column for `BIND(EXISTS { ... } AS ?v)` via batched semi-join,
+/// preserving `Id::UNDEF` when any per-row fallback hits an expression error.
 pub(super) fn exists_column(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<Id>>> {
-    Ok(exists_mask(ctx, t, e)?.map(|values| values.into_iter().map(Id::from_bool).collect()))
+    let Some(batch) = eval_exists_batch(ctx, t, e)? else {
+        return Ok(None);
+    };
+    let ExistsBatchResult {
+        _charge,
+        answers,
+        fallback_rows,
+    } = batch;
+    let mut out: Vec<Id> = answers
+        .into_iter()
+        .map(|a| a.map_or(Id::UNDEF, Id::from_bool))
+        .collect();
+    if !fallback_rows.is_empty() {
+        let var_map = t.var_map(ctx.nvars());
+        for (idx, &row_idx) in fallback_rows.iter().enumerate() {
+            if idx.is_multiple_of(4096) {
+                ctx.check()?;
+            }
+            out[row_idx] = eval_column_fallback_row(ctx, t, e, row_idx, &var_map)?;
+        }
+        ctx.check()?;
+    }
+    drop(fallback_rows);
+    drop(_charge);
+    Ok(Some(out))
 }
 
 /// Compute boolean mask for a single `EXISTS` / `NOT EXISTS` expression via batched
 /// semi-join execution. Returns `Ok(None)` to fall back cleanly to per-row evaluation.
 pub(super) fn exists_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<bool>>> {
+    let Some(batch) = eval_exists_batch(ctx, t, e)? else {
+        return Ok(None);
+    };
+    let ExistsBatchResult {
+        _charge,
+        answers,
+        fallback_rows,
+    } = batch;
+    let mut out: Vec<bool> = answers.into_iter().map(|a| a.unwrap_or(false)).collect();
+    if !fallback_rows.is_empty() {
+        let var_map = t.var_map(ctx.nvars());
+        for (idx, &row_idx) in fallback_rows.iter().enumerate() {
+            if idx.is_multiple_of(4096) {
+                ctx.check()?;
+            }
+            let row = Row {
+                table: t,
+                i: row_idx,
+                map: &var_map,
+                dec: None,
+                exists: None,
+            };
+            out[row_idx] = ebv(e, &row, ctx).unwrap_or(false);
+        }
+        ctx.check()?;
+    }
+    drop(fallback_rows);
+    drop(_charge);
+    Ok(Some(out))
+}
+
+struct ExistsBatchResult<'a> {
+    /// Kept first so `answers` and `fallback_rows` drop before their `Charge`.
+    _charge: Charge<'a>,
+    /// `Some(pass)` for batched rows; `None` for rows listed in `fallback_rows`.
+    answers: Vec<Option<bool>>,
+    fallback_rows: Vec<usize>,
+}
+
+fn eval_exists_batch<'a>(
+    ctx: &'a Ctx,
+    t: &Table,
+    e: &Expr,
+) -> Result<Option<ExistsBatchResult<'a>>> {
     if force_per_key()
         || !ctx.opt.decorrelate_exists
         || t.is_empty()
         || super::exists::in_per_row()
         || ctx.calls_extensions
+        || super::exprcache::observable(ctx, e).is_some()
     {
         return Ok(None);
     }
@@ -1543,12 +1729,18 @@ pub(super) fn exists_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<b
         return Ok(None);
     }
 
-    let answer_charge = match ctx.charge((t.len() as u64).saturating_add(128)) {
+    let answer_charge = match ctx.charge(
+        (t.len() as u64)
+            .saturating_mul(
+                std::mem::size_of::<Option<bool>>() as u64 + std::mem::size_of::<usize>() as u64,
+            )
+            .saturating_add(128),
+    ) {
         Ok(c) => c,
         Err(Error::BudgetExceeded(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let mut answers = vec![false; t.len()];
+    let mut answers = vec![None; t.len()];
     let mut fallback_rows: Vec<usize> = Vec::new();
     let mut batched_any = false;
 
@@ -1584,6 +1776,7 @@ pub(super) fn exists_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<b
         };
 
         let chunk_size = DEFAULT_EXISTS_CHUNK_KEYS.min(bucket.len()).max(1);
+        let empty_key_table = Arc::new(Table::empty(mask_vars.clone()));
         let mut compiled_node: Option<Node> = None;
 
         for chunk_gids in bucket.chunks(chunk_size) {
@@ -1641,10 +1834,11 @@ pub(super) fn exists_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<b
                     compiled_node.insert(planned)
                 }
             };
+            let reset_input = InputTableResetGuard(node, Arc::clone(&empty_key_table));
 
             let lease_mark = ctx.plan_lease_count();
             let _lease_guard = LeaseGuard(ctx, lease_mark);
-            let executed = super::depth::guard_exists(|| execute_materialized(ctx, node));
+            let executed = super::depth::guard_exists(|| execute_materialized(ctx, reset_input.0));
             let (input, _) = match executed {
                 Ok(v) => v,
                 Err(Error::BudgetExceeded(_)) => return Ok(None),
@@ -1686,12 +1880,13 @@ pub(super) fn exists_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<b
             for (local_g, &gid) in chunk_gids.iter().enumerate() {
                 let pass = found_local[local_g] != negated;
                 for &row_idx in &groups[gid].rows {
-                    answers[row_idx] = pass;
+                    answers[row_idx] = Some(pass);
                 }
             }
             batched_any = true;
             drop(input);
             drop(_lease_guard);
+            drop(reset_input);
             drop(key_map);
             drop(key_table);
             drop(chunk_charge);
@@ -1703,30 +1898,23 @@ pub(super) fn exists_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<b
     }
     note_exists_batch_run();
 
-    // Evaluate any remaining unbatched rows (e.g. UNDEF mask with < min keys) via standard
-    // `ebv` so error/memo semantics stay identical to `exists::answers`.
-    if !fallback_rows.is_empty() {
-        let var_map = t.var_map(ctx.nvars());
-        for (idx, &row_idx) in fallback_rows.iter().enumerate() {
-            if idx.is_multiple_of(4096) {
-                ctx.check()?;
-            }
-            let row = Row {
-                table: t,
-                i: row_idx,
-                map: &var_map,
-                dec: None,
-                exists: None,
-            };
-            answers[row_idx] = ebv(e, &row, ctx).unwrap_or(false);
-        }
-        ctx.check()?;
-    }
-
     drop(groups);
     drop(group_charge);
-    drop(answer_charge);
-    Ok(Some(answers))
+    Ok(Some(ExistsBatchResult {
+        _charge: answer_charge,
+        answers,
+        fallback_rows,
+    }))
+}
+
+/// Detaches the chunk key `Arc<Table>` from a reused `Node` on drop so the table is
+/// released before its `QueryPool` charge expires (even on early error return).
+struct InputTableResetGuard<'a>(&'a mut Node, Arc<Table>);
+
+impl Drop for InputTableResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.replace_input_table(Arc::clone(&self.1));
+    }
 }
 
 struct LeaseGuard<'a>(&'a Ctx, usize);
