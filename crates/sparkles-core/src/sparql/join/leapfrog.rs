@@ -12,10 +12,9 @@
 //! [`PermTrieCursor`] exposes monotone `seek(u64) -> Option<u64>` over a single atom's
 //! active column by combining block-level galloping, segment-level adaptive decoding
 //! through [`BlockCache`], in-segment galloping ([`super::gallop_to`]), and delta
-//! insertion/deletion merging. [`LeapfrogIter`] intersects `k >= 2` sorted seek
-//! iterators simultaneously with zero intermediate allocation, and [`LeapfrogJoin`]
-//! drives the iterative, resumable multi-level triejoin for both eager execution and
-//! streaming cursors.
+//! insertion/deletion merging. [`LeapfrogJoin`] intersects `k >= 2` atom cursors per
+//! variable elimination level with zero intermediate allocation and drives the iterative,
+//! resumable multi-level triejoin for both eager execution and streaming cursors.
 
 use super::{gallop_to, search};
 use crate::error::Result;
@@ -102,6 +101,7 @@ pub struct MultiwayJoinSpec {
 }
 
 /// A monotone sorted `u64` iterator supporting `O(log d)` galloping seeks.
+#[cfg(test)]
 #[allow(dead_code)]
 pub(crate) trait SortedSeek {
     /// Current key, or `None` if exhausted.
@@ -123,7 +123,7 @@ pub(crate) trait SortedSeek {
 
 /// Generic `k`-way Leapfrog intersection over `k >= 2` sorted seek iterators with zero
 /// intermediate tuple materialization.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) struct LeapfrogIter<I> {
     iters: Vec<I>,
     order: Vec<usize>,
@@ -132,6 +132,7 @@ pub(crate) struct LeapfrogIter<I> {
     steps: usize,
 }
 
+#[cfg(test)]
 #[allow(dead_code)]
 impl<I: SortedSeek> LeapfrogIter<I> {
     /// Construct a leapfrog iterator over `iters` (`iters.len() >= 1`).
@@ -1013,33 +1014,6 @@ impl PermTrieCursor {
             };
             g = g_plus;
         }
-    }
-}
-
-/// Adapter binding a [`PermTrieCursor`] to a `&Snapshot` so it implements [`SortedSeek`]
-/// for direct use with [`LeapfrogIter`].
-#[allow(dead_code)]
-pub(crate) struct BoundTrieCursor<'a> {
-    pub(crate) snap: &'a Snapshot,
-    pub(crate) cursor: PermTrieCursor,
-}
-
-impl SortedSeek for BoundTrieCursor<'_> {
-    #[inline]
-    fn key(&self) -> Option<u64> {
-        self.cursor.key()
-    }
-
-    #[inline]
-    fn seek(&mut self, target: u64, ctx: &Ctx) -> Result<Option<u64>> {
-        let mut pinned = 0u64;
-        let mut noop = |_: u64| Ok(());
-        let mut budget = DecodeBudget {
-            base_bytes: 0,
-            pinned_bytes: &mut pinned,
-            account: &mut noop,
-        };
-        self.cursor.seek_val(self.snap, target, ctx, &mut budget)
     }
 }
 

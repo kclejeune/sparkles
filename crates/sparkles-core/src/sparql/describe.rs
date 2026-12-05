@@ -22,7 +22,7 @@
 use super::ctx::{Charge, Ctx, OutputCredit, OwnedCharge, PlanWarning, RetainedCharge, TermKind};
 use super::plan::GraphFilter;
 use super::table::Table;
-use crate::error::{Error, Result};
+use crate::error::{BudgetKind, Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::Perm;
 use crate::store::Chunk;
@@ -234,6 +234,19 @@ impl<'a> DescriptionCharge<'a> {
         self.bytes = bytes;
         Ok(())
     }
+
+    fn shrink(&mut self, bytes: u64) {
+        debug_assert!(bytes <= self.bytes, "DESCRIBE shrink must not grow");
+        match &mut self.inner {
+            DescriptionChargeKind::Eager(charge) => {
+                let _ = charge.resize(bytes);
+            }
+            DescriptionChargeKind::Cursor(charge) => {
+                let _ = charge.resize(bytes);
+            }
+        }
+        self.bytes = bytes;
+    }
 }
 
 /// The triples of a DESCRIBE, and whether [`DescribeOptions::max_triples`] cut them short.
@@ -355,6 +368,11 @@ struct Describer<'a> {
     /// the graph cursor without any zero-credit release gap.
     out_charge: Option<OwnedCharge>,
     out_bytes: u64,
+    /// Optional per-subject RDF 1.1 statement index scoped to the active `Dir::Out`
+    /// expansion; evicted immediately if a mandatory traversal charge needs its memory.
+    hoisted_rdf11: Option<SubjectReifiers<'a>>,
+    /// Whether `hoisted_rdf11` was evicted under memory pressure for the current subject.
+    hoist_evicted: bool,
 }
 
 /// Where a description reads: the graphs of the dataset and the reification
@@ -583,6 +601,8 @@ pub(super) fn describe_batch(
         transient: 0,
         out_charge: Some(out_charge),
         out_bytes: 0,
+        hoisted_rdf11: None,
+        hoist_evicted: false,
     };
     // the resources this batch added, in the set of described resources
     let added = (state.described.len() - before) as u64 * 48;
@@ -598,8 +618,9 @@ pub(super) fn describe_batch(
     state.linked = std::mem::take(&mut d.linked);
     state.truncated = d.truncated;
     state.emitted = d.emitted.saturating_add(d.out.len() as u64);
-    // The queue may still contain work on truncation or refusal. Free its allocation
-    // before returning its credit. The triples carry their own credit to the cursor.
+    // The queue and any optional hoist index may still contain work on truncation or
+    // refusal. Free their allocations before returning credit.
+    d.hoisted_rdf11 = None;
     drop(std::mem::take(&mut d.queue));
     state.bytes = d.bytes.saturating_sub(d.transient).max(4096);
     let DescriptionCharge { inner, .. } = d.charge;
@@ -654,6 +675,8 @@ pub(super) fn describe<'a>(
         transient: 0,
         out_charge: None,
         out_bytes: 0,
+        hoisted_rdf11: None,
+        hoist_evicted: false,
     };
     d.describe_all(resources, true)?;
     if d.truncated {
@@ -697,10 +720,109 @@ impl<'a> IntoIterator for Quads<'a> {
     }
 }
 
+/// Temporary per-subject index of RDF 1.1 reification statements
+/// (`?r rdf:subject s ; rdf:predicate ?p ; rdf:object ?o`) scoped to one `Dir::Out`
+/// expansion of `s`. Retains every valid `(p, o)` pairing within the same graph for
+/// multi-valued statements and releases its query-memory credit progressively and on drop.
+struct SubjectReifiers<'a> {
+    by_po: FxHashMap<(Id, Id), Vec<(Id, u64)>>,
+    charge: DescriptionCharge<'a>,
+}
+
+impl SubjectReifiers<'_> {
+    /// Remove the candidate `(r, g)` list for `(p, o)` while keeping its credit held on
+    /// `self.charge` until the caller transfers or drops the vector and calls
+    /// [`Self::release_after_consume`].
+    fn take_raw(&mut self, p: Id, o: Id) -> (Vec<(Id, u64)>, u64) {
+        let Some(matches) = self.by_po.remove(&(p, o)) else {
+            return (Vec::new(), 0);
+        };
+        let release_bytes = (matches.len() as u64).saturating_mul(32);
+        (matches, release_bytes)
+    }
+
+    /// Release hoist credit after a previously removed candidate list has been moved into
+    /// `found` (covered by `Describer::charge`) or dropped. When the last pair is consumed,
+    /// the backing hash table is freed and charged at 0 bytes while the empty index stays
+    /// active so remaining triples skip exact scans.
+    fn release_after_consume(&mut self, release_bytes: u64) {
+        if self.by_po.is_empty() {
+            self.by_po = FxHashMap::default();
+            self.charge.shrink(0);
+        } else {
+            let next = self.charge.bytes.saturating_sub(release_bytes).max(256);
+            self.charge.shrink(next);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOIST_PAIR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HOIST_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HOIST_EVICTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DISABLE_HOIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl<'a> Describer<'a> {
+    fn evict_hoisted_rdf11(&mut self) {
+        if self.hoisted_rdf11.take().is_some() {
+            self.hoist_evicted = true;
+            #[cfg(test)]
+            HOIST_EVICTIONS.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    /// Execute a mandatory memory-charging operation; if it hits a query/server memory
+    /// refusal while the optional RDF 1.1 hoist index is retained, drop the hoist index
+    /// to return its credit and retry once.
+    fn with_hoist_eviction<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        if self.hoisted_rdf11.is_none() {
+            return f(self);
+        }
+        let (res, refused) = self.ctx.optional_eval(|| f(self));
+        match res {
+            Ok(v) if !refused => Ok(v),
+            Ok(_) => {
+                self.evict_hoisted_rdf11();
+                f(self)
+            }
+            Err(ref err) if super::ctx::is_memory_refusal(err) => {
+                self.evict_hoisted_rdf11();
+                f(self)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn reserve(&mut self, bytes: u64) -> Result<()> {
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.charge.resize(self.bytes)
+        let next = self.bytes.saturating_add(bytes);
+        self.with_hoist_eviction(|d| {
+            d.charge.resize(next)?;
+            d.bytes = next;
+            Ok(())
+        })
+    }
+
+    /// Decode `(s, p, o)` under a live `Charge<'a>` that stays attached to the returned
+    /// `Option<Triple>` until the caller transfers admission to output credit or drops the
+    /// decoded triple. Returns `(decode_charge, triple)` so `triple` always drops before its
+    /// credit on error or unwind.
+    fn decode_triple_evicting(
+        &mut self,
+        s: Id,
+        p: Id,
+        o: Id,
+    ) -> Result<(Charge<'a>, Option<Triple>)> {
+        self.with_hoist_eviction(|d| {
+            let decode = d.ctx.charge(0)?;
+            let triple = d.decode_triple_checked(s, p, o, &decode)?;
+            Ok((decode, triple))
+        })
+    }
+
+    fn quads_evicting(&mut self, perm: Perm, prefix: &[u64]) -> Result<Quads<'a>> {
+        self.with_hoist_eviction(|d| d.quads(perm, prefix))
     }
 
     fn push(&mut self, node: Id, src: Option<Source>, dir: Dir, level: u32) -> Result<()> {
@@ -789,7 +911,17 @@ impl<'a> Describer<'a> {
                 Dir::Out => Perm::Spo,
                 Dir::In => Perm::Osp,
             };
-            for [s, p, o, g] in self.quads(perm, &[it.node.0])? {
+            let quads = self.quads(perm, &[it.node.0])?;
+            self.hoisted_rdf11 = None;
+            self.hoist_evicted = false;
+            let mut hoist_rdf11 = it.dir == Dir::Out
+                && self.statement.is_some()
+                && self.has_multiple_uncached_triples(&quads, it.src)?;
+            #[cfg(test)]
+            if DISABLE_HOIST.with(std::cell::Cell::get) {
+                hoist_rdf11 = false;
+            }
+            for &[s, p, o, g] in quads.iter() {
                 let srcs: Vec<Source> = match it.src {
                     Some(src) => self.accepts(src, g.0).then_some(src).into_iter().collect(),
                     None => self.sources(g.0).collect(),
@@ -797,6 +929,7 @@ impl<'a> Describer<'a> {
                 for src in srcs {
                     self.emit(s, p, o, src)?;
                     if self.truncated {
+                        self.hoisted_rdf11 = None;
                         return Ok(());
                     }
                     let next = it.level + 1;
@@ -812,6 +945,42 @@ impl<'a> Describer<'a> {
                         _ => {}
                     }
                     if self.reifies.is_some() || self.statement.is_some() {
+                        if hoist_rdf11
+                            && !self.hoist_evicted
+                            && self.hoisted_rdf11.is_none()
+                            && !self.reifiers.contains_key(&(s, p, o))
+                            && !self.at_triple_limit()
+                        {
+                            let (hoist_res, mem_refused) = self
+                                .ctx
+                                .optional_eval(|| self.index_subject_statements(s, &quads));
+                            match hoist_res {
+                                Ok(idx) if !mem_refused => {
+                                    self.hoisted_rdf11 = Some(idx);
+                                    #[cfg(test)]
+                                    HOIST_BUILDS.with(|c| c.set(c.get() + 1));
+                                }
+                                Ok(_) => {
+                                    hoist_rdf11 = false;
+                                }
+                                Err(Error::BudgetExceeded(b))
+                                    if matches!(
+                                        b.kind,
+                                        BudgetKind::Rows
+                                            | BudgetKind::Memory
+                                            | BudgetKind::ServerMemory
+                                    ) =>
+                                {
+                                    // Optional hoisting exceeded row or memory budget;
+                                    // fall back cleanly to exact per-pair probes.
+                                    hoist_rdf11 = false;
+                                }
+                                Err(err) => {
+                                    self.hoisted_rdf11 = None;
+                                    return Err(err);
+                                }
+                            }
+                        }
                         for r in self.reifiers_of(s, p, o, src)? {
                             self.push(r, Some(src), Dir::Out, next)?;
                             if self.opts.mode == DescribeMode::Scbd {
@@ -821,6 +990,7 @@ impl<'a> Describer<'a> {
                     }
                 }
             }
+            self.hoisted_rdf11 = None;
         }
         Ok(())
     }
@@ -874,17 +1044,20 @@ impl<'a> Describer<'a> {
             self.truncated = true;
             return Ok(());
         }
-        let decode = self.ctx.charge(0)?;
-        if let Some(triple) = self.decode_triple_checked(s, p, o, &decode)? {
+        let (decode, triple) = self.decode_triple_evicting(s, p, o)?;
+        if let Some(triple) = triple {
             let payload = described_triple_bytes(self.ctx, &triple)?;
             // Admit both the triple's owned payload and the Vec<Triple> growth slot
             // envelope so `Described::into_output` never exceeds its original admission.
             let slot_envelope = (std::mem::size_of::<Triple>() as u64).saturating_mul(2);
             let bytes = payload.saturating_add(slot_envelope);
-            if let Some(out_charge) = &mut self.out_charge {
+            if self.out_charge.is_some() {
                 let next = self.out_bytes.saturating_add(bytes);
-                out_charge.resize(next)?;
-                self.out_bytes = next;
+                self.with_hoist_eviction(|d| {
+                    d.out_charge.as_mut().unwrap().resize(next)?;
+                    d.out_bytes = next;
+                    Ok(())
+                })?;
             } else {
                 self.reserve(bytes)?;
                 self.transient = self.transient.saturating_add(bytes);
@@ -895,38 +1068,280 @@ impl<'a> Describer<'a> {
         Ok(())
     }
 
+    fn has_multiple_uncached_triples(
+        &self,
+        quads: &[[Id; 4]],
+        item_src: Option<Source>,
+    ) -> Result<bool> {
+        let mut first_po: Option<(Id, Id)> = None;
+        for (idx, &[s, p, o, g]) in quads.iter().enumerate() {
+            if idx.is_multiple_of(4096) {
+                self.ctx.check()?;
+            }
+            let visible = match item_src {
+                Some(src) => self.accepts(src, g.0),
+                None => self.sources(g.0).next().is_some(),
+            };
+            if !visible || self.reifiers.contains_key(&(s, p, o)) {
+                continue;
+            }
+            match first_po {
+                None => first_po = Some((p, o)),
+                Some(prev) if prev != (p, o) => return Ok(true),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn at_triple_limit(&self) -> bool {
+        self.opts
+            .max_triples
+            .is_some_and(|m| self.emitted.saturating_add(self.out.len() as u64) >= m)
+    }
+
+    /// Index RDF 1.1 candidate statements whose `rdf:subject` is `s` once for a
+    /// high-degree subject's `Dir::Out` expansion. `quads` is sorted in `SPO` order
+    /// (`[s, p, o, g]`). Every graph visible to any source of this query is indexed so
+    /// cached entries remain complete across sources, and caller visibility
+    /// (`self.accepts(src, g)`) is verified after lookup.
+    fn index_subject_statements(&self, s: Id, quads: &[[Id; 4]]) -> Result<SubjectReifiers<'a>> {
+        let mut map_bytes = 256u64;
+        let mut map_charge = DescriptionCharge::new(self.ctx, map_bytes)?;
+        let mut by_po: FxHashMap<(Id, Id), Vec<(Id, u64)>> = FxHashMap::default();
+        let Some([rs, rp, ro]) = self.statement else {
+            map_charge.shrink(0);
+            return Ok(SubjectReifiers {
+                by_po,
+                charge: map_charge,
+            });
+        };
+        let stmt_quads = self.quads(Perm::Pos, &[rs.0, s.0])?;
+        if stmt_quads.is_empty() {
+            map_charge.shrink(0);
+            return Ok(SubjectReifiers {
+                by_po,
+                charge: map_charge,
+            });
+        }
+        let mut idx = 0usize;
+        let mut steps = 0usize;
+        while idx < stmt_quads.len() {
+            self.ctx.check()?;
+            let r = stmt_quads[idx][0];
+            // `Perm::Pos` returns rows in `(r, g)` order, so all graphs for `r` are contiguous.
+            let mut r_bytes = 256u64;
+            let mut r_charge = DescriptionCharge::new(self.ctx, r_bytes)?;
+            let mut graphs: Vec<u64> = Vec::new();
+            while idx < stmt_quads.len() && stmt_quads[idx][0] == r {
+                steps = steps.wrapping_add(1);
+                if steps.is_multiple_of(4096) {
+                    self.ctx.check()?;
+                }
+                let g = stmt_quads[idx][3].0;
+                idx += 1;
+                if self.sources(g).next().is_some() {
+                    r_bytes = r_bytes.saturating_add(16);
+                    r_charge.resize(r_bytes)?;
+                    graphs.push(g);
+                }
+            }
+            if graphs.is_empty() {
+                continue;
+            }
+            let pred_quads = self.quads(Perm::Spo, &[r.0, rp.0])?;
+            r_bytes = r_bytes.saturating_add((graphs.len() as u64).saturating_mul(64));
+            r_charge.resize(r_bytes)?;
+            let mut preds_by_g: Vec<Vec<Id>> = vec![Vec::new(); graphs.len()];
+            let mut any_pred = false;
+            for &[_, _, p, g] in pred_quads.iter() {
+                steps = steps.wrapping_add(1);
+                if steps.is_multiple_of(4096) {
+                    self.ctx.check()?;
+                }
+                if let Ok(gi) = graphs.binary_search(&g.0)
+                    && quads.binary_search_by_key(&p.0, |q| q[1].0).is_ok()
+                {
+                    r_bytes = r_bytes.saturating_add(16);
+                    r_charge.resize(r_bytes)?;
+                    preds_by_g[gi].push(p);
+                    any_pred = true;
+                }
+            }
+            drop(pred_quads);
+            if !any_pred {
+                continue;
+            }
+            let obj_quads = self.quads(Perm::Spo, &[r.0, ro.0])?;
+            r_bytes = r_bytes.saturating_add((graphs.len() as u64).saturating_mul(64));
+            r_charge.resize(r_bytes)?;
+            let mut objs_by_g: Vec<Vec<Id>> = vec![Vec::new(); graphs.len()];
+            for &[_, _, o, g] in obj_quads.iter() {
+                steps = steps.wrapping_add(1);
+                if steps.is_multiple_of(4096) {
+                    self.ctx.check()?;
+                }
+                if let Ok(gi) = graphs.binary_search(&g.0)
+                    && !preds_by_g[gi].is_empty()
+                {
+                    r_bytes = r_bytes.saturating_add(16);
+                    r_charge.resize(r_bytes)?;
+                    objs_by_g[gi].push(o);
+                }
+            }
+            drop(obj_quads);
+            for (gi, &g) in graphs.iter().enumerate() {
+                steps = steps.wrapping_add(1);
+                if steps.is_multiple_of(4096) {
+                    self.ctx.check()?;
+                }
+                let preds = &preds_by_g[gi];
+                let objs = &objs_by_g[gi];
+                if preds.is_empty() || objs.is_empty() {
+                    continue;
+                }
+                let cartesian = preds.len().saturating_mul(objs.len());
+                if cartesian <= quads.len() {
+                    for &o in objs {
+                        for &p in preds {
+                            steps = steps.wrapping_add(1);
+                            if steps.is_multiple_of(4096) {
+                                self.ctx.check()?;
+                            }
+                            #[cfg(test)]
+                            HOIST_PAIR_CHECKS.with(|c| c.set(c.get() + 1));
+                            if quads
+                                .binary_search_by_key(&(p.0, o.0), |q| (q[1].0, q[2].0))
+                                .is_ok()
+                            {
+                                let add = if by_po.contains_key(&(p, o)) { 32 } else { 256 };
+                                map_bytes = map_bytes.saturating_add(add);
+                                map_charge.resize(map_bytes)?;
+                                by_po.entry((p, o)).or_default().push((r, g));
+                            }
+                        }
+                    }
+                } else {
+                    // Sparse multi-valued reifier: iterate `s`'s outgoing `(p, o)` pairs
+                    // once instead of the `preds x objs` Cartesian product. Both `preds`
+                    // and `objs` are strictly sorted from `Perm::Spo`.
+                    let mut last_po: Option<(Id, Id)> = None;
+                    let mut last_p: Option<(Id, bool)> = None;
+                    for &[_, p, o, _] in quads {
+                        steps = steps.wrapping_add(1);
+                        if steps.is_multiple_of(4096) {
+                            self.ctx.check()?;
+                        }
+                        if last_po == Some((p, o)) {
+                            continue;
+                        }
+                        last_po = Some((p, o));
+                        #[cfg(test)]
+                        HOIST_PAIR_CHECKS.with(|c| c.set(c.get() + 1));
+                        let p_match = match last_p {
+                            Some((prev_p, matched)) if prev_p == p => matched,
+                            _ => {
+                                let matched = preds.binary_search_by_key(&p.0, |x| x.0).is_ok();
+                                last_p = Some((p, matched));
+                                matched
+                            }
+                        };
+                        if p_match && objs.binary_search_by_key(&o.0, |x| x.0).is_ok() {
+                            let add = if by_po.contains_key(&(p, o)) { 32 } else { 256 };
+                            map_bytes = map_bytes.saturating_add(add);
+                            map_charge.resize(map_bytes)?;
+                            by_po.entry((p, o)).or_default().push((r, g));
+                        }
+                    }
+                }
+            }
+        }
+        if by_po.is_empty() {
+            map_charge.shrink(0);
+        }
+        Ok(SubjectReifiers {
+            by_po,
+            charge: map_charge,
+        })
+    }
+
     /// The reifiers of the triple `s p o` in `src`: RDF 1.2's `?r rdf:reifies <<( s p o )>>`
     /// and RDF 1.1's `?r rdf:subject s ; rdf:predicate p ; rdf:object o`.
     fn reifiers_of(&mut self, s: Id, p: Id, o: Id, src: Source) -> Result<Vec<Id>> {
         if !self.reifiers.contains_key(&(s, p, o)) {
             let mut found: Vec<(Id, u64)> = Vec::new();
             if let Some(reifies) = self.reifies {
-                let decode = self.ctx.charge(0)?;
-                let tt_id = if let Some(triple) = self.decode_triple_checked(s, p, o, &decode)? {
-                    let tt = Term::Triple(Box::new(triple));
-                    self.ctx.snap.lookup_term(&tt)
-                } else {
-                    None
+                let tt_id = {
+                    let (decode, triple) = self.decode_triple_evicting(s, p, o)?;
+                    let tt_id = if let Some(triple) = triple {
+                        let tt = Term::Triple(Box::new(triple));
+                        self.ctx.snap.lookup_term(&tt)
+                    } else {
+                        None
+                    };
+                    drop(decode);
+                    tt_id
                 };
-                drop(decode);
                 if let Some(tt) = tt_id {
-                    for [r, _, _, g] in self.quads(Perm::Pos, &[reifies.0, tt.0])? {
+                    for [r, _, _, g] in self.quads_evicting(Perm::Pos, &[reifies.0, tt.0])? {
                         self.reserve(128)?;
                         found.push((r, g.0));
                     }
                 }
             }
             if let Some([rs, rp, ro]) = self.statement {
-                for [r, _, _, g] in self.quads(Perm::Pos, &[rs.0, s.0])? {
-                    let has = |pred: Id, obj: Id| -> Result<bool> {
-                        Ok(self
-                            .quads(Perm::Spo, &[r.0, pred.0, obj.0])?
-                            .iter()
-                            .any(|q| q[3] == g))
-                    };
-                    if has(rp, p)? && has(ro, o)? {
-                        self.reserve(128)?;
-                        found.push((r, g.0));
+                let mut use_exact_probe = self.hoisted_rdf11.is_none();
+                if !use_exact_probe {
+                    let match_len = self
+                        .hoisted_rdf11
+                        .as_ref()
+                        .and_then(|idx| idx.by_po.get(&(p, o)))
+                        .map_or(0, Vec::len);
+                    if match_len > 0 {
+                        let needed = (match_len as u64).saturating_mul(128);
+                        let next = self.bytes.saturating_add(needed);
+                        // Admit `found` before detaching `matches` from the charged hoist
+                        // index. If the mandatory charge cannot fit while the hoist index
+                        // is live, evict the hoist index (releasing its allocation and
+                        // credit) and fall back cleanly to exact per-pair probes without
+                        // double-reserving.
+                        let (res, refused) = self.ctx.optional_eval(|| self.charge.resize(next));
+                        match res {
+                            Ok(()) if !refused => {
+                                self.bytes = next;
+                                let subj_idx = self.hoisted_rdf11.as_mut().unwrap();
+                                let (matches, release_bytes) = subj_idx.take_raw(p, o);
+                                if found.is_empty() {
+                                    found = matches;
+                                } else {
+                                    found.extend(matches);
+                                }
+                                subj_idx.release_after_consume(release_bytes);
+                            }
+                            Ok(()) => {
+                                self.evict_hoisted_rdf11();
+                                use_exact_probe = true;
+                            }
+                            Err(ref err) if super::ctx::is_memory_refusal(err) => {
+                                self.evict_hoisted_rdf11();
+                                use_exact_probe = true;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                if use_exact_probe {
+                    for [r, _, _, g] in self.quads(Perm::Pos, &[rs.0, s.0])? {
+                        let has = |pred: Id, obj: Id| -> Result<bool> {
+                            Ok(self
+                                .quads(Perm::Spo, &[r.0, pred.0, obj.0])?
+                                .iter()
+                                .any(|q| q[3] == g))
+                        };
+                        if has(rp, p)? && has(ro, o)? {
+                            self.reserve(128)?;
+                            found.push((r, g.0));
+                        }
                     }
                 }
             }
@@ -1028,5 +1443,1207 @@ mod retained_output_tests {
         ));
         assert_eq!(ctx.live_bytes(), baseline);
         assert_eq!(foreign.live_bytes(), other);
+    }
+}
+
+#[cfg(test)]
+mod reification_hoisting_tests {
+    use super::*;
+    use crate::access::{GraphAccess, GraphRule, Graphs};
+    use crate::io::Source as LoadSource;
+    use crate::sparql::{CursorOptions, QueryExecution, QueryOptions, query, query_cursor};
+    use crate::store::{Store, StoreOptions};
+    use oxrdfio::RdfFormat;
+    use std::collections::BTreeSet;
+
+    const EX: &str = "http://example.org/";
+
+    fn load_trig(trig: &str) -> Store {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[LoadSource::from_bytes(
+                trig.as_bytes().to_vec(),
+                RdfFormat::TriG,
+                None,
+            )])
+            .unwrap();
+        store
+    }
+
+    fn eager_describe(store: &Store, q: &str, opts: &QueryOptions) -> BTreeSet<String> {
+        let res = query(store.snapshot(), q, opts).unwrap();
+        res.triples().iter().map(ToString::to_string).collect()
+    }
+
+    fn streamed_describe(store: &Store, q: &str, opts: &QueryOptions) -> BTreeSet<String> {
+        let copts = CursorOptions {
+            batch_rows: 1,
+            ..Default::default()
+        };
+        let QueryExecution::Graph(mut cur) =
+            query_cursor(store.snapshot(), q, opts, &copts).unwrap()
+        else {
+            panic!("expected Graph cursor");
+        };
+        let mut out = BTreeSet::new();
+        while let Some(batch) = cur.next_batch().unwrap() {
+            for quad in batch.quads() {
+                out.insert(
+                    Triple::new(
+                        quad.subject.clone(),
+                        quad.predicate.clone(),
+                        quad.object.clone(),
+                    )
+                    .to_string(),
+                );
+            }
+        }
+        out
+    }
+
+    /// Directly compares `reifiers_of` with hoisted `SubjectReifiers` against the unhoisted
+    /// per-triple lookup across every outgoing triple of `subject_iri` and every visible source.
+    fn assert_hoisted_matches_direct_oracle(
+        store: &Store,
+        subject_iri: &str,
+        opts: &QueryOptions,
+        explicit: bool,
+    ) {
+        let snap = store.snapshot();
+        let mut ctx = Ctx::new(snap.clone());
+        ctx.graphs = opts.graphs.clone();
+        if !opts.default_graph_uris.is_empty() {
+            ctx.dataset.default = Some(
+                opts.default_graph_uris
+                    .iter()
+                    .filter_map(|u| snap.lookup_iri(u))
+                    .collect(),
+            );
+        }
+        if !opts.named_graph_uris.is_empty() {
+            ctx.dataset.named = Some(
+                opts.named_graph_uris
+                    .iter()
+                    .filter_map(|u| snap.lookup_iri(u))
+                    .collect(),
+            );
+        }
+        if let Some(access) = &opts.graphs {
+            crate::sparql::restrict_ctx(&mut ctx, Some(access)).unwrap();
+        }
+        let setup = setup(&ctx, &opts.describe, explicit).unwrap();
+        let make_describer = || Describer {
+            ctx: &ctx,
+            opts: &opts.describe,
+            default: setup.default.clone(),
+            named: setup.named.clone(),
+            inferred: setup.inferred,
+            reifies: setup.reifies,
+            statement: setup.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let s_id = snap.lookup_iri(subject_iri).expect("subject present");
+        let mut d_hoisted = make_describer();
+        let mut d_direct = make_describer();
+        let quads = d_hoisted.quads(Perm::Spo, &[s_id.0]).unwrap();
+        d_hoisted.hoisted_rdf11 = Some(d_hoisted.index_subject_statements(s_id, &quads).unwrap());
+        for &[s, p, o, g] in quads.iter() {
+            let srcs: Vec<Source> = d_hoisted.sources(g.0).collect();
+            for src in srcs {
+                let got = d_hoisted.reifiers_of(s, p, o, src).unwrap();
+                let want = d_direct.reifiers_of(s, p, o, src).unwrap();
+                assert_eq!(
+                    got, want,
+                    "hoisted reifiers mismatch for ({s:?}, {p:?}, {o:?}) in {src:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_valued_rdf11_statements_and_graph_isolation() {
+        let trig = format!(
+            "@prefix ex: <{EX}> .
+             @prefix rdf: <{RDF}> .
+             ex:hub ex:p1 ex:o1, ex:o2, ex:o3 ;
+                    ex:p2 ex:o1, ex:o2 .
+             # Multi-valued statement covering all 4 pairings of (p1, p2) x (o1, o2).
+             ex:mv rdf:subject ex:hub ;
+                   rdf:predicate ex:p1, ex:p2 ;
+                   rdf:object ex:o1, ex:o2 ;
+                   ex:note \"mv-default\" .
+             # Partial multi-valued statement: only (p1, o3) exists on ex:hub.
+             ex:partial rdf:subject ex:hub ;
+                        rdf:predicate ex:p1, ex:p_missing ;
+                        rdf:object ex:o3, ex:o_missing ;
+                        ex:note \"partial-default\" .
+             # Statement with matching subject and predicate but no matching object.
+             ex:nomatch rdf:subject ex:hub ;
+                        rdf:predicate ex:p1 ;
+                        rdf:object ex:o_missing ;
+                        ex:note \"should-not-appear\" .
+             GRAPH ex:g1 {{
+                 ex:hub ex:p1 ex:o1, ex:o2 .
+                 ex:sameId rdf:subject ex:hub ;
+                           rdf:predicate ex:p1 ;
+                           rdf:object ex:o1 ;
+                           ex:note \"same-in-g1\" .
+                 ex:split rdf:subject ex:hub ;
+                          rdf:object ex:o1 ;
+                          ex:note \"split-g1\" .
+             }}
+             GRAPH ex:g2 {{
+                 ex:hub ex:p2 ex:o2 ;
+                        ex:p1 ex:o2 .
+                 ex:sameId rdf:subject ex:hub ;
+                           rdf:predicate ex:p2 ;
+                           rdf:object ex:o2 ;
+                           ex:note \"same-in-g2\" .
+                 ex:split rdf:predicate ex:p1 ;
+                          ex:note \"split-g2\" .
+             }}"
+        );
+        let store = load_trig(&trig);
+        let q = format!("PREFIX ex: <{EX}> DESCRIBE ex:hub");
+        let opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &opts, false);
+        let eager = eager_describe(&store, &q, &opts);
+        let streamed = streamed_describe(&store, &q, &opts);
+        assert_eq!(eager, streamed);
+
+        // Both multi-valued statements appear; non-matching and split-graph statements do not.
+        assert!(eager.iter().any(|t| t.contains("mv-default")));
+        assert!(eager.iter().any(|t| t.contains("partial-default")));
+        assert!(!eager.iter().any(|t| t.contains("should-not-appear")));
+        assert!(!eager.iter().any(|t| t.contains("split-g1")));
+        assert!(!eager.iter().any(|t| t.contains("split-g2")));
+
+        // Per-graph isolation for ex:sameId: FROM g1 gets only g1's annotation, FROM g2 gets only g2's.
+        let opts_g1 = QueryOptions {
+            no_cache: true,
+            default_graph_uris: vec![format!("{EX}g1")],
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &opts_g1, true);
+        let g1_eager = eager_describe(&store, &q, &opts_g1);
+        let g1_streamed = streamed_describe(&store, &q, &opts_g1);
+        assert_eq!(g1_eager, g1_streamed);
+        assert!(g1_eager.iter().any(|t| t.contains("same-in-g1")));
+        assert!(!g1_eager.iter().any(|t| t.contains("same-in-g2")));
+
+        // Even in g1+g2 union default, ex:sameId must NOT cross-pair (p1 from g1, o2 from g2)
+        // when querying a graph containing only (hub, p1, o2).
+        let trig_cross = format!(
+            "@prefix ex: <{EX}> .
+             @prefix rdf: <{RDF}> .
+             GRAPH ex:g1 {{
+                 ex:hub ex:p1 ex:o2 ; ex:p9 ex:o9 .
+                 ex:sameId rdf:subject ex:hub ; rdf:predicate ex:p1 ; rdf:object ex:o1 ;
+                           ex:note \"cross-must-not-match\" .
+             }}
+             GRAPH ex:g2 {{
+                 ex:sameId rdf:subject ex:hub ; rdf:predicate ex:p2 ; rdf:object ex:o2 ;
+                           ex:note \"cross-must-not-match\" .
+             }}"
+        );
+        let store_cross = load_trig(&trig_cross);
+        let opts_union = QueryOptions {
+            no_cache: true,
+            default_graph_uris: vec![format!("{EX}g1"), format!("{EX}g2")],
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store_cross, &format!("{EX}hub"), &opts_union, true);
+        let cross = eager_describe(&store_cross, &q, &opts_union);
+        assert!(!cross.iter().any(|t| t.contains("cross-must-not-match")));
+    }
+
+    #[test]
+    fn high_degree_subject_mixed_rdf11_and_rdf12_parity() {
+        let mut trig = format!("@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n");
+        for i in 0..100 {
+            trig.push_str(&format!("ex:hub ex:p{i} ex:o{i} .\n"));
+            if i % 10 == 0 {
+                trig.push_str(&format!(
+                    "ex:st11_{i} a rdf:Statement ; rdf:subject ex:hub ; rdf:predicate ex:p{i} ; rdf:object ex:o{i} ; ex:tag \"v11-{i}\" .\n"
+                ));
+            }
+            if i % 7 == 0 {
+                trig.push_str(&format!(
+                    "ex:st12_{i} rdf:reifies <<( ex:hub ex:p{i} ex:o{i} )>> ; ex:tag \"v12-{i}\" .\n"
+                ));
+            }
+        }
+        // Multi-valued RDF 1.1 statement spanning several triples on the high-degree hub.
+        trig.push_str(
+            "ex:mvHub rdf:subject ex:hub ; rdf:predicate ex:p3, ex:p4 ; rdf:object ex:o3, ex:o4 ; ex:tag \"mv-hub\" .\n",
+        );
+        // Nested RDF 1.2 reifier of a reifier's triple.
+        trig.push_str(
+            "ex:st12_nested rdf:reifies <<( ex:st12_0 ex:tag \"v12-0\" )>> ; ex:nested \"yes\" .\n",
+        );
+        // High-degree subject with zero rdf:subject statements (empty fast exit).
+        for i in 0..80 {
+            trig.push_str(&format!("ex:hubEmpty ex:p{i} ex:e{i} .\n"));
+        }
+        let store = load_trig(&trig);
+
+        let modes = [
+            DescribeOptions::default(),
+            DescribeOptions {
+                mode: DescribeMode::Scbd,
+                ..Default::default()
+            },
+            DescribeOptions {
+                mode: DescribeMode::Outgoing,
+                ..Default::default()
+            },
+            DescribeOptions {
+                reifiers: false,
+                ..Default::default()
+            },
+            DescribeOptions {
+                max_triples: Some(25),
+                ..Default::default()
+            },
+            DescribeOptions {
+                max_depth: Some(2),
+                ..Default::default()
+            },
+        ];
+
+        for desc_opts in &modes {
+            let opts = QueryOptions {
+                no_cache: true,
+                describe: desc_opts.clone(),
+                ..Default::default()
+            };
+            assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &opts, false);
+            assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hubEmpty"), &opts, false);
+
+            for subj in ["ex:hub", "ex:hubEmpty"] {
+                let q = format!("PREFIX ex: <{EX}> DESCRIBE {subj}");
+                let eager = eager_describe(&store, &q, &opts);
+                let streamed = streamed_describe(&store, &q, &opts);
+                assert_eq!(
+                    eager, streamed,
+                    "eager vs streamed mismatch for {subj} {desc_opts:?}"
+                );
+            }
+        }
+
+        // Verify both RDF 1.1 and RDF 1.2 (including nested and dual-reified triple 0) are present.
+        let cbd_opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        let cbd = eager_describe(
+            &store,
+            &format!("PREFIX ex: <{EX}> DESCRIBE ex:hub"),
+            &cbd_opts,
+        );
+        assert!(cbd.iter().any(|t| t.contains("v11-0")));
+        assert!(cbd.iter().any(|t| t.contains("v12-0")));
+        assert!(cbd.iter().any(|t| t.contains("v11-70")));
+        assert!(cbd.iter().any(|t| t.contains("v12-70")));
+        assert!(cbd.iter().any(|t| t.contains("mv-hub")));
+        assert!(cbd.iter().any(|t| t.contains("yes")));
+    }
+
+    #[test]
+    fn visibility_masks_and_dataset_scoping_do_not_leak_hidden_reifiers() {
+        let trig = format!(
+            "@prefix ex: <{EX}> .
+             @prefix rdf: <{RDF}> .
+             ex:hub ex:p1 ex:o1 ; ex:p2 ex:o2 .
+             ex:stDef rdf:subject ex:hub ; rdf:predicate ex:p1 ; rdf:object ex:o1 ; ex:note \"def-reif\" .
+             GRAPH ex:g1 {{
+                 ex:hub ex:p1 ex:o1 ; ex:p2 ex:o2 .
+                 ex:stG1 rdf:subject ex:hub ; rdf:predicate ex:p1 ; rdf:object ex:o1 ; ex:note \"g1-reif\" .
+             }}
+             GRAPH ex:g2 {{
+                 ex:stG2 rdf:subject ex:hub ; rdf:predicate ex:p2 ; rdf:object ex:o2 ; ex:note \"g2-reif\" .
+             }}
+             GRAPH ex:secret {{
+                 ex:stSecret rdf:subject ex:hub ; rdf:predicate ex:p1, ex:p2 ; rdf:object ex:o1, ex:o2 ; ex:note \"secret-reif\" .
+                 ex:stSecret12 rdf:reifies <<( ex:hub ex:p1 ex:o1 )>> ; ex:note \"secret-12\" .
+             }}"
+        );
+        let store = load_trig(&trig);
+        let q = format!("PREFIX ex: <{EX}> DESCRIBE ex:hub");
+
+        // 1. GraphAccess ACL hiding ex:secret and ex:g2: only default and ex:g1 are visible.
+        let visible_graphs = Graphs::Only(GraphRule::new(["default", &format!("{EX}g1")], &[]));
+        let acl_opts = QueryOptions {
+            no_cache: true,
+            graphs: Some(Arc::new(GraphAccess {
+                read: visible_graphs.clone(),
+                write: visible_graphs,
+                triples: None,
+                views: Default::default(),
+            })),
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &acl_opts, false);
+        let acl_eager = eager_describe(&store, &q, &acl_opts);
+        let acl_streamed = streamed_describe(&store, &q, &acl_opts);
+        assert_eq!(acl_eager, acl_streamed);
+        assert!(acl_eager.iter().any(|t| t.contains("def-reif")));
+        assert!(acl_eager.iter().any(|t| t.contains("g1-reif")));
+        assert!(!acl_eager.iter().any(|t| t.contains("g2-reif")));
+        assert!(!acl_eager.iter().any(|t| t.contains("secret-reif")));
+        assert!(!acl_eager.iter().any(|t| t.contains("secret-12")));
+
+        // 2. Union default graph FROM <ex:g1> FROM <ex:g2>: triple in g1 + RDF 1.1 reifier in g2
+        // share Source::Default, while ex:secret stays hidden.
+        let union_opts = QueryOptions {
+            no_cache: true,
+            default_graph_uris: vec![format!("{EX}g1"), format!("{EX}g2")],
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &union_opts, true);
+        let union_eager = eager_describe(&store, &q, &union_opts);
+        let union_streamed = streamed_describe(&store, &q, &union_opts);
+        assert_eq!(union_eager, union_streamed);
+        assert!(union_eager.iter().any(|t| t.contains("g1-reif")));
+        assert!(union_eager.iter().any(|t| t.contains("g2-reif")));
+        assert!(!union_eager.iter().any(|t| t.contains("def-reif")));
+        assert!(!union_eager.iter().any(|t| t.contains("secret-reif")));
+
+        // 3. FROM NAMED <ex:g1> only: neither default, g2, nor secret leaks.
+        let named_opts = QueryOptions {
+            no_cache: true,
+            named_graph_uris: vec![format!("{EX}g1")],
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}hub"), &named_opts, true);
+        let named_eager = eager_describe(&store, &q, &named_opts);
+        let named_streamed = streamed_describe(&store, &q, &named_opts);
+        assert_eq!(named_eager, named_streamed);
+        assert!(named_eager.iter().any(|t| t.contains("g1-reif")));
+        assert!(!named_eager.iter().any(|t| t.contains("def-reif")));
+        assert!(!named_eager.iter().any(|t| t.contains("g2-reif")));
+        assert!(!named_eager.iter().any(|t| t.contains("secret-reif")));
+    }
+
+    #[test]
+    fn temporary_candidate_statement_map_charges_query_memory() {
+        let mut trig = format!("@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n");
+        for i in 0..64 {
+            trig.push_str(&format!("ex:hub ex:p{i} ex:o{i} .\n"));
+            trig.push_str(&format!(
+                "ex:st{i} rdf:subject ex:hub ; rdf:predicate ex:p{i} ; rdf:object ex:o{i} .\n"
+            ));
+        }
+        let store = load_trig(&trig);
+        let snap = store.snapshot();
+        let s_id = snap.lookup_iri(&format!("{EX}hub")).unwrap();
+        let desc_opts = DescribeOptions::default();
+
+        // 1. Live bytes rise while SubjectReifiers is held and return to baseline on drop.
+        let ctx = Ctx::new(snap.clone());
+        let st = setup(&ctx, &desc_opts, false).unwrap();
+        let d = Describer {
+            ctx: &ctx,
+            opts: &desc_opts,
+            default: st.default.clone(),
+            named: st.named.clone(),
+            inferred: st.inferred,
+            reifies: st.reifies,
+            statement: st.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let quads = d.quads(Perm::Spo, &[s_id.0]).unwrap();
+        let baseline = ctx.live_bytes();
+        let indexed = d.index_subject_statements(s_id, &quads).unwrap();
+        assert_eq!(indexed.by_po.len(), 64);
+        assert!(
+            ctx.live_bytes() > baseline + 8 * 1024,
+            "temporary candidate map must charge query memory (baseline={baseline}, live={})",
+            ctx.live_bytes()
+        );
+        drop(indexed);
+        assert_eq!(ctx.live_bytes(), baseline);
+
+        // 2. Tight memory cap refuses oversized temporary candidate map cleanly.
+        let mut tight = Ctx::new(snap.clone());
+        let st2 = setup(&tight, &desc_opts, false).unwrap();
+        let d_probe = Describer {
+            ctx: &tight,
+            opts: &desc_opts,
+            default: st2.default.clone(),
+            named: st2.named.clone(),
+            inferred: st2.inferred,
+            reifies: st2.reifies,
+            statement: st2.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&tight, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let quads2 = d_probe.quads(Perm::Spo, &[s_id.0]).unwrap();
+        let quads_vec: Vec<[Id; 4]> = quads2.to_vec();
+        drop(quads2);
+        drop(d_probe);
+        tight.mem_limit = tight.live_bytes() + 12 * 1024;
+        let d_tight = Describer {
+            ctx: &tight,
+            opts: &desc_opts,
+            default: st2.default,
+            named: st2.named,
+            inferred: st2.inferred,
+            reifies: st2.reifies,
+            statement: st2.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&tight, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        assert!(matches!(
+            d_tight.index_subject_statements(s_id, &quads_vec),
+            Err(Error::BudgetExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn hoisting_falls_back_to_exact_probes_on_row_and_memory_budget() {
+        // Fixture from review: ex:s has 2 outgoing triples (o1, o2), while ex:r has
+        // rdf:subject ex:s, rdf:predicate ex:p, and 9 rdf:object values. Under
+        // max_rows = Some(8) and max_depth = Some(1), the broad rdf:object scan in
+        // hoisting exceeds max_rows, so DESCRIBE must fall back cleanly to exact
+        // per-pair probes and succeed on both triples.
+        let mut trig = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:p ex:o1, ex:o2 .\n\
+             ex:r rdf:subject ex:s ; rdf:predicate ex:p ; rdf:object ex:o1"
+        );
+        for i in 1..=8 {
+            trig.push_str(&format!(", ex:other{i}"));
+        }
+        trig.push_str(" .\n");
+        let store = load_trig(&trig);
+        let q = format!("PREFIX ex: <{EX}> DESCRIBE ex:s");
+
+        let baseline_opts = QueryOptions {
+            no_cache: true,
+            describe: DescribeOptions {
+                max_depth: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let want = eager_describe(&store, &q, &baseline_opts);
+        assert_eq!(want.len(), 2);
+
+        let row_capped_opts = QueryOptions {
+            max_rows: Some(8),
+            ..baseline_opts.clone()
+        };
+        let got_eager = eager_describe(&store, &q, &row_capped_opts);
+        let got_streamed = streamed_describe(&store, &q, &row_capped_opts);
+        assert_eq!(got_eager, want);
+        assert_eq!(got_streamed, want);
+
+        // Memory-budget fallback: a broad rdf:object scan with 200 values exceeds a tight
+        // memory budget that exact per-pair probes satisfy.
+        let mut mem_trig = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:p ex:o1, ex:o2 .\n\
+             ex:r rdf:subject ex:s ; rdf:predicate ex:p ; rdf:object ex:o1"
+        );
+        for i in 0..200 {
+            mem_trig.push_str(&format!(", ex:filler{i}"));
+        }
+        mem_trig.push_str(" .\n");
+        let mem_store = load_trig(&mem_trig);
+        let snap = mem_store.snapshot();
+        let s_id = snap.lookup_iri(&format!("{EX}s")).unwrap();
+
+        // Measure the exact memory needed by hoisting vs exact probes.
+        let desc_opts = DescribeOptions {
+            max_depth: Some(1),
+            ..Default::default()
+        };
+        let mut tight_ctx = Ctx::new(snap.clone());
+        // 200 obj_quads * 128 bytes = 25.6 KiB > 20 KiB, whereas exact probes need ~12 KiB.
+        tight_ctx.mem_limit = 20 * 1024;
+        let setup_val = setup(&tight_ctx, &desc_opts, false).unwrap();
+        let mut d = Describer {
+            ctx: &tight_ctx,
+            opts: &desc_opts,
+            default: setup_val.default,
+            named: setup_val.named,
+            inferred: setup_val.inferred,
+            reifies: setup_val.reifies,
+            statement: setup_val.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&tight_ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        d.describe_all(vec![s_id], true).unwrap();
+        assert_eq!(
+            d.out.len(),
+            2,
+            "both triples of ex:s must succeed via fallback"
+        );
+        assert!(
+            !tight_ctx.has_memory_failure(),
+            "optional hoisting memory refusal must not latch ctx memory failure"
+        );
+    }
+
+    #[test]
+    fn retained_hoist_index_evicts_before_crowding_out_exact_probe_peak() {
+        // Fixture from review: 1 subject with 256 outgoing triples + 1 reifier matching
+        // all 256 objects, `max_depth = Some(1)`. Set the memory cap to the exact-probe
+        // peak and verify hoisting succeeds AND the entire description completes cleanly.
+        const N: usize = 256;
+        let mut trig = format!("@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n");
+        for i in 0..N {
+            trig.push_str(&format!("ex:s ex:p ex:o{i} .\n"));
+        }
+        trig.push_str("ex:r rdf:subject ex:s ; rdf:predicate ex:p");
+        for i in 0..N {
+            trig.push_str(&format!(" ; rdf:object ex:o{i}"));
+        }
+        trig.push_str(" .\n");
+        let store = load_trig(&trig);
+        let snap = store.snapshot();
+        let s_id = snap.lookup_iri(&format!("{EX}s")).unwrap();
+        let desc_opts = DescribeOptions {
+            max_depth: Some(1),
+            ..Default::default()
+        };
+
+        // 1. Measure the exact-probe peak and baseline triples with hoisting disabled.
+        let exact_ctx = Ctx::new(snap.clone());
+        let exact_st = setup(&exact_ctx, &desc_opts, false).unwrap();
+        let mut exact_d = Describer {
+            ctx: &exact_ctx,
+            opts: &desc_opts,
+            default: exact_st.default,
+            named: exact_st.named,
+            inferred: exact_st.inferred,
+            reifies: exact_st.reifies,
+            statement: exact_st.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&exact_ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        DISABLE_HOIST.with(|f| f.set(true));
+        exact_d.describe_all(vec![s_id], true).unwrap();
+        DISABLE_HOIST.with(|f| f.set(false));
+        let exact_peak = exact_ctx.mem_peak();
+        let want: BTreeSet<String> = exact_d.out.iter().map(ToString::to_string).collect();
+        assert_eq!(want.len(), N);
+
+        // 2. Cap memory at the exact-probe peak with hoisting enabled: hoisting must
+        //    succeed initially, evict cleanly if needed before crowding out later
+        //    mandatory traversal charges, and emit all 256 triples cleanly.
+        let mut capped_ctx = Ctx::new(snap.clone());
+        capped_ctx.mem_limit = exact_peak;
+        let capped_st = setup(&capped_ctx, &desc_opts, false).unwrap();
+        let mut capped_d = Describer {
+            ctx: &capped_ctx,
+            opts: &desc_opts,
+            default: capped_st.default,
+            named: capped_st.named,
+            inferred: capped_st.inferred,
+            reifies: capped_st.reifies,
+            statement: capped_st.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&capped_ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        HOIST_BUILDS.with(|c| c.set(0));
+        HOIST_EVICTIONS.with(|c| c.set(0));
+        capped_d.describe_all(vec![s_id], true).unwrap();
+        assert!(
+            HOIST_BUILDS.with(std::cell::Cell::get) >= 1,
+            "hoisting must succeed under exact-probe peak cap ({exact_peak} bytes)"
+        );
+        assert!(
+            !capped_ctx.has_memory_failure(),
+            "evicting optional hoist index must not latch ctx memory failure"
+        );
+        let got: BTreeSet<String> = capped_d.out.iter().map(ToString::to_string).collect();
+        assert_eq!(got, want);
+
+        // 3. End-to-end eager `query` and streamed `query_cursor` capped at exact-probe peak.
+        let q = format!("PREFIX ex: <{EX}> DESCRIBE ex:s");
+        let base_opts = QueryOptions {
+            no_cache: true,
+            describe: desc_opts.clone(),
+            ..Default::default()
+        };
+        DISABLE_HOIST.with(|f| f.set(true));
+        let exact_query_res = query(snap.clone(), &q, &base_opts).unwrap();
+        DISABLE_HOIST.with(|f| f.set(false));
+        let exact_query_peak = exact_query_res.mem_peak_bytes;
+
+        let capped_query_opts = QueryOptions {
+            max_memory_bytes: Some(exact_query_peak),
+            ..base_opts.clone()
+        };
+        HOIST_BUILDS.with(|c| c.set(0));
+        let eager_got = eager_describe(&store, &q, &capped_query_opts);
+        assert!(
+            HOIST_BUILDS.with(std::cell::Cell::get) >= 1,
+            "end-to-end eager DESCRIBE must build hoist index under exact-probe query peak"
+        );
+        assert_eq!(eager_got, want);
+
+        // Streamed cursor capped at its own exact-probe peak.
+        let copts = CursorOptions {
+            batch_rows: 1,
+            ..Default::default()
+        };
+        DISABLE_HOIST.with(|f| f.set(true));
+        let QueryExecution::Graph(mut exact_cur) =
+            query_cursor(snap, &q, &base_opts, &copts).unwrap()
+        else {
+            panic!("expected Graph cursor");
+        };
+        while exact_cur.next_batch().unwrap().is_some() {}
+        DISABLE_HOIST.with(|f| f.set(false));
+        let exact_streamed_peak = exact_cur.stats().mem_peak_bytes;
+
+        let capped_streamed_opts = QueryOptions {
+            max_memory_bytes: Some(exact_streamed_peak),
+            ..base_opts
+        };
+        HOIST_BUILDS.with(|c| c.set(0));
+        let streamed_got = streamed_describe(&store, &q, &capped_streamed_opts);
+        assert!(
+            HOIST_BUILDS.with(std::cell::Cell::get) >= 1,
+            "end-to-end streamed DESCRIBE must build hoist index under exact-probe cursor peak"
+        );
+        assert_eq!(streamed_got, want);
+    }
+
+    #[test]
+    fn sparse_multi_valued_reifier_uses_linear_pair_checks() {
+        // Subject with D = 200 distinct (p_i, o_i) pairs and one sparse multi-valued
+        // reifier carrying all 200 predicates and all 200 objects (Cartesian product
+        // = 40,000, outgoing pairs = 200).
+        const D: usize = 200;
+        let mut trig = format!("@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n");
+        for i in 0..D {
+            trig.push_str(&format!("ex:sparse ex:p{i} ex:o{i} .\n"));
+        }
+        trig.push_str("ex:rSparse rdf:subject ex:sparse ; ex:tag \"sparse-mv\"");
+        for i in 0..D {
+            trig.push_str(&format!(" ; rdf:predicate ex:p{i} ; rdf:object ex:o{i}"));
+        }
+        trig.push_str(" .\n");
+
+        let store = load_trig(&trig);
+        let snap = store.snapshot();
+        let s_id = snap.lookup_iri(&format!("{EX}sparse")).unwrap();
+        let desc_opts = DescribeOptions::default();
+        let ctx = Ctx::new(snap);
+        let st = setup(&ctx, &desc_opts, false).unwrap();
+        let d = Describer {
+            ctx: &ctx,
+            opts: &desc_opts,
+            default: st.default,
+            named: st.named,
+            inferred: st.inferred,
+            reifies: st.reifies,
+            statement: st.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let quads = d.quads(Perm::Spo, &[s_id.0]).unwrap();
+        assert_eq!(quads.len(), D);
+        HOIST_PAIR_CHECKS.with(|c| c.set(0));
+        let indexed = d.index_subject_statements(s_id, &quads).unwrap();
+        let checks = HOIST_PAIR_CHECKS.with(|c| c.get());
+        assert_eq!(indexed.by_po.len(), D);
+        assert_eq!(
+            checks,
+            D,
+            "sparse multi-valued reifier must inspect outgoing pairs linearly ({D}), not Cartesian ({})",
+            D * D
+        );
+
+        let opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}sparse"), &opts, false);
+        let q = format!("PREFIX ex: <{EX}> DESCRIBE ex:sparse");
+        let eager = eager_describe(&store, &q, &opts);
+        let streamed = streamed_describe(&store, &q, &opts);
+        assert_eq!(eager, streamed);
+        assert!(eager.iter().any(|t| t.contains("sparse-mv")));
+    }
+
+    #[test]
+    fn describe_hoisting_eligibility_and_graph_grouping_poll_cancellation() {
+        use std::sync::atomic::Ordering;
+
+        // 1. `has_multiple_uncached_triples` polls periodically and cancels immediately.
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let desc_opts = DescribeOptions::default();
+        let d = Describer {
+            ctx: &ctx,
+            opts: &desc_opts,
+            default: Some(GraphFilter::Default),
+            named: None,
+            inferred: None,
+            reifies: None,
+            statement: None,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        // 10,000 quads in an invisible named graph force the eligibility scan through all items.
+        let invisible_quads: Vec<[Id; 4]> = (0..10_000u64)
+            .map(|i| [Id(1), Id(10 + i), Id(100_000 + i), Id(999)])
+            .collect();
+        let c0 = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        assert!(
+            !d.has_multiple_uncached_triples(&invisible_quads, None)
+                .unwrap()
+        );
+        let polls = super::super::ctx::CHECKS.with(std::cell::Cell::get) - c0;
+        assert!(
+            polls >= 3,
+            "eligibility pass over 10,000 quads must poll >= 3 times, got {polls}"
+        );
+        ctx.cancel.store(true, Ordering::Relaxed);
+        let c1 = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        assert!(matches!(
+            d.has_multiple_uncached_triples(&invisible_quads, None),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(
+            super::super::ctx::CHECKS.with(std::cell::Cell::get) - c1,
+            1,
+            "cancelled eligibility pass must abort on its first poll"
+        );
+
+        // 2. Same-reifier graph grouping loop AND empty-bucket per-graph join loop in
+        //    `index_subject_statements`: subtract the exact `quads(...)` scan polls so a
+        //    missing inner poll in EITHER loop strictly fails this test.
+        const N_GRAPHS: usize = 9_000;
+        let mut trig = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:p1 ex:o1 ; ex:p2 ex:o2 .\n"
+        );
+        for g in 0..N_GRAPHS {
+            trig.push_str(&format!("GRAPH ex:g{g} {{ ex:r rdf:subject ex:s . }}\n"));
+        }
+        // Only g0 has an `rdf:predicate` matching `ex:s`, and `ex:r` has 0 `rdf:object`
+        // triples, so the per-graph join pass visits all 9,000 empty buckets.
+        trig.push_str("GRAPH ex:g0 { ex:r rdf:predicate ex:p1 . }\n");
+        trig.push_str("ex:dummy rdf:object ex:o1 .\n");
+        let gstore = load_trig(&trig);
+        let gsnap = gstore.snapshot();
+        let s_id = gsnap.lookup_iri(&format!("{EX}s")).unwrap();
+        let r_id = gsnap.lookup_iri(&format!("{EX}r")).unwrap();
+        let gctx = Ctx::new(gsnap);
+        let gst = setup(&gctx, &desc_opts, false).unwrap();
+        let [rs, rp, ro] = gst.statement.unwrap();
+
+        // 2a. Invisible graphs: isolates the same-reifier grouping inner loop (skips pred/obj/join).
+        let gd_invisible = Describer {
+            ctx: &gctx,
+            opts: &desc_opts,
+            default: Some(GraphFilter::Default),
+            named: None,
+            inferred: gst.inferred,
+            reifies: gst.reifies,
+            statement: gst.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&gctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let quads = gd_invisible.quads(Perm::Spo, &[s_id.0]).unwrap();
+        let s0 = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        let _ = gd_invisible.quads(Perm::Pos, &[rs.0, s_id.0]).unwrap();
+        let pos_scan_polls = super::super::ctx::CHECKS.with(std::cell::Cell::get) - s0;
+
+        let t0 = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        let _ = gd_invisible.index_subject_statements(s_id, &quads).unwrap();
+        let invisible_total = super::super::ctx::CHECKS.with(std::cell::Cell::get) - t0;
+        let invisible_inner = invisible_total.saturating_sub(pos_scan_polls);
+        // 1 outer `while` poll + at least 2 inner polls over 9,000 grouped graphs.
+        assert!(
+            invisible_inner >= 3,
+            "same-reifier graph grouping loop must poll internally (total={invisible_total}, scan={pos_scan_polls}, inner={invisible_inner})"
+        );
+
+        // 2b. Visible graphs with 1 predicate in g0 and 0 objects: exercises BOTH the
+        //     grouping inner loop AND the empty-bucket per-graph join loop (9,000 iterations).
+        let gd_visible = Describer {
+            ctx: &gctx,
+            opts: &desc_opts,
+            default: Some(GraphFilter::Default),
+            named: Some(GraphFilter::Named),
+            inferred: gst.inferred,
+            reifies: gst.reifies,
+            statement: gst.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&gctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let s1 = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        let _ = gd_visible.quads(Perm::Pos, &[rs.0, s_id.0]).unwrap();
+        let _ = gd_visible.quads(Perm::Spo, &[r_id.0, rp.0]).unwrap();
+        let _ = gd_visible.quads(Perm::Spo, &[r_id.0, ro.0]).unwrap();
+        let all_scan_polls = super::super::ctx::CHECKS.with(std::cell::Cell::get) - s1;
+
+        let t1 = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        let _ = gd_visible.index_subject_statements(s_id, &quads).unwrap();
+        let visible_total = super::super::ctx::CHECKS.with(std::cell::Cell::get) - t1;
+        let visible_inner = visible_total.saturating_sub(all_scan_polls);
+        // Grouping (9,000 steps) + empty-bucket per-graph join (9,000 steps) = >= 4 inner polls
+        // plus 1 outer `while` poll = >= 5 polls above the raw `quads(...)` scans.
+        assert!(
+            visible_inner >= invisible_inner + 2 && visible_inner >= 5,
+            "per-graph join loop must poll before empty-bucket continue (visible_inner={visible_inner}, invisible_inner={invisible_inner}, scan={all_scan_polls})"
+        );
+
+        gctx.cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            gd_visible.index_subject_statements(s_id, &quads),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn live_credit_covers_decode_and_detached_reifiers_under_pressure() {
+        // 1. `decode_triple_evicting` returns a live `Charge<'_>` covering the decoded
+        //    triple until dropped, preventing any uncharged window during emit or RDF 1.2 lookup.
+        let big = "a".repeat(32 * 1024);
+        let trig_decode = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:big \"{big}\" ; ex:small \"ok\" .\n\
+             ex:r rdf:subject ex:s ; rdf:predicate ex:small ; rdf:object \"ok\" .\n"
+        );
+        let store_decode = load_trig(&trig_decode);
+        let snap_decode = store_decode.snapshot();
+        let s_id = snap_decode.lookup_iri(&format!("{EX}s")).unwrap();
+        let p_big = snap_decode.lookup_iri(&format!("{EX}big")).unwrap();
+        let desc_opts = DescribeOptions::default();
+        let ctx_decode = Ctx::new(snap_decode);
+        let st_decode = setup(&ctx_decode, &desc_opts, false).unwrap();
+        let mut d_decode = Describer {
+            ctx: &ctx_decode,
+            opts: &desc_opts,
+            default: st_decode.default,
+            named: st_decode.named,
+            inferred: st_decode.inferred,
+            reifies: st_decode.reifies,
+            statement: st_decode.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx_decode, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let quads_decode = d_decode.quads(Perm::Spo, &[s_id.0]).unwrap();
+        let o_big = quads_decode
+            .iter()
+            .find(|q| q[1] == p_big)
+            .expect("big literal quad")[2];
+        let baseline = ctx_decode.live_bytes();
+        let (decode_guard, triple) = d_decode.decode_triple_evicting(s_id, p_big, o_big).unwrap();
+        assert!(triple.is_some());
+        assert!(
+            ctx_decode.live_bytes() >= baseline + 32 * 1024,
+            "decoded triple must remain charged while guard is held (baseline={baseline}, live={})",
+            ctx_decode.live_bytes()
+        );
+        drop(triple);
+        drop(decode_guard);
+        assert_eq!(ctx_decode.live_bytes(), baseline);
+
+        // 2. Detached reifier candidate vectors keep hoist credit until consumed/released,
+        //    and if `found`'s mandatory charge cannot fit while the hoist index is live,
+        //    `reifiers_of` evicts the hoist index and falls back cleanly to exact probes.
+        const N_REIF: usize = 64;
+        let mut trig_reif = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:p ex:o1, ex:o2 .\n"
+        );
+        for i in 0..N_REIF {
+            trig_reif.push_str(&format!(
+                "ex:r1_{i} rdf:subject ex:s ; rdf:predicate ex:p ; rdf:object ex:o1 .\n\
+                 ex:r2_{i} rdf:subject ex:s ; rdf:predicate ex:p ; rdf:object ex:o2 .\n"
+            ));
+        }
+        let store_reif = load_trig(&trig_reif);
+        let snap_reif = store_reif.snapshot();
+        let s_reif = snap_reif.lookup_iri(&format!("{EX}s")).unwrap();
+        let p_reif = snap_reif.lookup_iri(&format!("{EX}p")).unwrap();
+        let o1_reif = snap_reif.lookup_iri(&format!("{EX}o1")).unwrap();
+        let o2_reif = snap_reif.lookup_iri(&format!("{EX}o2")).unwrap();
+
+        // 2a. `take_raw` preserves hoist credit while `matches` is live; `release_after_consume` releases it.
+        let ctx_raw = Ctx::new(snap_reif.clone());
+        let st_raw = setup(&ctx_raw, &desc_opts, false).unwrap();
+        let d_raw = Describer {
+            ctx: &ctx_raw,
+            opts: &desc_opts,
+            default: st_raw.default,
+            named: st_raw.named,
+            inferred: st_raw.inferred,
+            reifies: st_raw.reifies,
+            statement: st_raw.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx_raw, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let quads_raw = d_raw.quads(Perm::Spo, &[s_reif.0]).unwrap();
+        let mut idx_raw = d_raw.index_subject_statements(s_reif, &quads_raw).unwrap();
+        let before_take = ctx_raw.live_bytes();
+        let (detached, rel) = idx_raw.take_raw(p_reif, o1_reif);
+        assert_eq!(detached.len(), N_REIF);
+        assert_eq!(
+            ctx_raw.live_bytes(),
+            before_take,
+            "hoist credit must remain live while detached candidate vec is still alive"
+        );
+        drop(detached);
+        idx_raw.release_after_consume(rel);
+        assert!(
+            ctx_raw.live_bytes() < before_take,
+            "credit must shrink after detached candidate vec is consumed/dropped"
+        );
+        let (detached2, rel2) = idx_raw.take_raw(p_reif, o2_reif);
+        assert_eq!(detached2.len(), N_REIF);
+        drop(detached2);
+        idx_raw.release_after_consume(rel2);
+        assert_eq!(idx_raw.charge.bytes, 0);
+
+        // 2b. When `found`'s mandatory charge (128 B) cannot fit alongside the live hoist
+        //     index, `reifiers_of` evicts the hoist index and falls back cleanly to exact
+        //     probes without latching `has_memory_failure()`.
+        let mut trig_evict = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:p ex:o0"
+        );
+        for i in 1..256 {
+            trig_evict.push_str(&format!(", ex:o{i}"));
+        }
+        trig_evict.push_str(" .\nex:r rdf:subject ex:s ; rdf:predicate ex:p");
+        for i in 0..256 {
+            trig_evict.push_str(&format!(" ; rdf:object ex:o{i}"));
+        }
+        trig_evict.push_str(" .\n");
+        let store_evict = load_trig(&trig_evict);
+        let snap_evict = store_evict.snapshot();
+        let s_ev = snap_evict.lookup_iri(&format!("{EX}s")).unwrap();
+        let p_ev = snap_evict.lookup_iri(&format!("{EX}p")).unwrap();
+        let o0_ev = snap_evict.lookup_iri(&format!("{EX}o0")).unwrap();
+        let mut ctx_ev = Ctx::new(snap_evict);
+        ctx_ev.mem_limit = 256 * 1024;
+        let st_ev = setup(&ctx_ev, &desc_opts, false).unwrap();
+        let mut d_ev = Describer {
+            ctx: &ctx_ev,
+            opts: &desc_opts,
+            default: st_ev.default,
+            named: st_ev.named,
+            inferred: st_ev.inferred,
+            reifies: st_ev.reifies,
+            statement: st_ev.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx_ev, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+            hoisted_rdf11: None,
+            hoist_evicted: false,
+        };
+        let quads_ev = d_ev.quads(Perm::Spo, &[s_ev.0]).unwrap();
+        let hoist_ev = d_ev.index_subject_statements(s_ev, &quads_ev).unwrap();
+        drop(quads_ev);
+        assert!(hoist_ev.charge.bytes >= 32 * 1024);
+        d_ev.hoisted_rdf11 = Some(hoist_ev);
+        // Hold pressure so only 64 B of headroom remains (< 128 B needed for `found`),
+        // forcing eviction in `reifiers_of`'s RDF 1.1 branch and clean exact-probe fallback.
+        let headroom = ctx_ev.mem_limit.saturating_sub(ctx_ev.live_bytes());
+        let _pressure = ctx_ev.charge(headroom.saturating_sub(64)).unwrap();
+        HOIST_EVICTIONS.with(|c| c.set(0));
+        let reifs = d_ev
+            .reifiers_of(s_ev, p_ev, o0_ev, Source::Default)
+            .unwrap();
+        assert_eq!(reifs.len(), 1);
+        assert!(d_ev.hoisted_rdf11.is_none());
+        assert!(d_ev.hoist_evicted);
+        assert_eq!(HOIST_EVICTIONS.with(std::cell::Cell::get), 1);
+        assert!(!ctx_ev.has_memory_failure());
     }
 }

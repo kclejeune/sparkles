@@ -14,6 +14,7 @@ use super::bounded::{
 use super::dijkstra::{
     BidiWeightedSearch, dijkstra_core, dijkstra_pair_all_core, dijkstra_pair_core,
 };
+use super::jobs::YenPrefixTrie;
 use super::{
     Algorithm, Bans, BoundedTreeOutcome, Budget, ChargedTree, Cost, DegreeCount, Edge, Found,
     HUB_BYTES, HbMap, Lane, NODE_BYTES, Neighbours, NoopCharge, PathSearchSpec, PatternEdges,
@@ -964,76 +965,132 @@ impl<'a> Engine<'a> {
         };
         let _first_charge = first_charge;
         let first_cost = self.exact_cost(&first, real)?;
-        let mut a: Vec<(Vec<Edge>, Cost)> = vec![(first, first_cost)];
         let mut seen: FxHashSet<Vec<Edge>> = FxHashSet::default();
-        seen.insert(a[0].0.clone());
+        seen.insert(first.clone());
+        let mut trie_charge = self.ctx.charge(0)?;
+        let mut prefix_trie = YenPrefixTrie::default();
+        let mut trie_bytes = prefix_trie.insert_from(self.ctx, 0, &first, &mut trie_charge, 0)?;
+        trie_charge.resize(trie_bytes)?;
+        let mut cur = first;
+        let mut cost = first_cost;
+        let mut dev_idx = 0usize;
+        let mut dev_node = 0usize;
         let mut heap: BinaryHeap<Reverse<(Cost, usize, u64)>> = BinaryHeap::new();
-        let mut cands: FxHashMap<u64, (Vec<Edge>, Cost)> = FxHashMap::default();
+        let mut cands: FxHashMap<u64, (Vec<Edge>, Cost, usize, usize)> = FxHashMap::default();
         let mut seq = 0u64;
+        let mut banned_nodes: FxHashSet<u64> = FxHashSet::default();
+        let mut banned_edges: FxHashSet<Edge> = FxHashSet::default();
         loop {
-            let (cur, cost) = a.last().cloned().unwrap();
-            let real_edges: Vec<Edge> = cur.iter().map(|e| e.map(real)).collect();
+            let mut real_edges = Vec::with_capacity(cur.len());
+            for (idx, e) in cur.iter().enumerate() {
+                if idx.is_multiple_of(4096) {
+                    self.ctx.check()?;
+                }
+                real_edges.push(e.map(real));
+            }
             if !accept(&real_edges, cost)? {
                 return Ok(());
             }
-            let nodes: Vec<u64> = std::iter::once(s).chain(cur.iter().map(|e| e.to)).collect();
-            let track_prefix = self.spec.weighted() && budget.is_some();
-            let mut prefix_cost = Cost::ZERO;
-            let (mut prefix_wmin, mut prefix_wmax) = (f64::INFINITY, 0.0f64);
-            for i in 0..cur.len() {
-                let step_budget = match budget {
-                    Some(m) if m <= i as u32 => break,
-                    Some(m) => Some(m - i as u32),
-                    None => None,
-                };
-                if i > 0 && track_prefix {
-                    let w = self.weight(&cur[i - 1].map(real))?;
-                    if w > 0.0 {
-                        prefix_wmin = prefix_wmin.min(w);
-                        prefix_wmax = prefix_wmax.max(w);
+            if budget.is_none_or(|m| (dev_idx as u32) < m) && dev_idx < cur.len() {
+                let mut nodes = Vec::with_capacity(cur.len().saturating_add(1));
+                nodes.push(s);
+                for (idx, e) in cur.iter().enumerate() {
+                    if idx.is_multiple_of(4096) {
+                        self.ctx.check()?;
                     }
-                    prefix_cost = prefix_cost.add(Cost::of(w));
+                    nodes.push(e.to);
                 }
-                let root = &cur[..i];
-                let mut banned_edges = FxHashSet::default();
-                for (p, _) in &a {
-                    if p.len() > i && p[..i] == *root {
-                        banned_edges.insert(p[i]);
+                let track_prefix = self.spec.weighted() && budget.is_some();
+                let mut prefix_cost = Cost::ZERO;
+                let (mut prefix_wmin, mut prefix_wmax) = (f64::INFINITY, 0.0f64);
+                if track_prefix {
+                    for (idx, edge) in cur[..dev_idx].iter().enumerate() {
+                        if idx.is_multiple_of(4096) {
+                            self.ctx.check()?;
+                        }
+                        let w = self.weight(&edge.map(real))?;
+                        if w > 0.0 {
+                            prefix_wmin = prefix_wmin.min(w);
+                            prefix_wmax = prefix_wmax.max(w);
+                        }
+                        prefix_cost = prefix_cost.add(Cost::of(w));
                     }
                 }
-                let banned_nodes: FxHashSet<u64> = nodes[..i].iter().copied().collect();
-                let prefix = PrefixCost {
-                    cost: prefix_cost,
-                    wmin: prefix_wmin,
-                    wmax: prefix_wmax,
-                    total_max_len: budget.unwrap_or(0),
-                };
-                if let Some((sp, _, sp_charge)) = self.spur(
-                    nodes[i],
-                    tt,
-                    s,
-                    &banned_nodes,
-                    &banned_edges,
-                    step_budget,
-                    prefix,
-                )? {
-                    let mut path = root.to_vec();
-                    path.extend(sp);
-                    if seen.insert(path.clone()) {
-                        let len = path.len();
-                        let c = self.exact_cost(&path, real)?;
-                        cands.insert(seq, (path, c));
-                        heap.push(Reverse((c, len, seq)));
-                        seq += 1;
-                        self.charge.add(len as u64 * 32)?;
+                banned_nodes.clear();
+                for (idx, &nd) in nodes[..dev_idx].iter().enumerate() {
+                    if idx.is_multiple_of(4096) {
+                        self.ctx.check()?;
                     }
-                    drop(sp_charge);
+                    banned_nodes.insert(nd);
+                }
+                let mut trie_node = dev_node;
+                for i in dev_idx..cur.len() {
+                    self.ctx.check()?;
+                    let step_budget = match budget {
+                        Some(m) if m <= i as u32 => break,
+                        Some(m) => Some(m - i as u32),
+                        None => None,
+                    };
+                    if i > dev_idx && track_prefix {
+                        let w = self.weight(&cur[i - 1].map(real))?;
+                        if w > 0.0 {
+                            prefix_wmin = prefix_wmin.min(w);
+                            prefix_wmax = prefix_wmax.max(w);
+                        }
+                        prefix_cost = prefix_cost.add(Cost::of(w));
+                    }
+                    prefix_trie.fill_banned_edges_fx(self.ctx, trie_node, &mut banned_edges)?;
+                    let prefix = PrefixCost {
+                        cost: prefix_cost,
+                        wmin: prefix_wmin,
+                        wmax: prefix_wmax,
+                        total_max_len: budget.unwrap_or(0),
+                    };
+                    if let Some((sp, _, sp_charge)) = self.spur(
+                        nodes[i],
+                        tt,
+                        s,
+                        &banned_nodes,
+                        &banned_edges,
+                        step_budget,
+                        prefix,
+                    )? {
+                        let mut path = cur[..i].to_vec();
+                        path.extend(sp);
+                        if seen.insert(path.clone()) {
+                            let len = path.len();
+                            let c = self.exact_cost(&path, real)?;
+                            cands.insert(seq, (path, c, i, trie_node));
+                            heap.push(Reverse((c, len, seq)));
+                            seq += 1;
+                            self.charge.add(len as u64 * 32)?;
+                        }
+                        drop(sp_charge);
+                    }
+                    if i + 1 < cur.len() {
+                        banned_nodes.insert(nodes[i]);
+                        trie_node = prefix_trie
+                            .child(trie_node, cur[i])
+                            .expect("accepted path edge in prefix trie");
+                    }
                 }
             }
             let Some(Reverse((_, _, id))) = heap.pop() else {
                 return Ok(());
             };
-            a.push(cands.remove(&id).unwrap());
+            let (next_edges, next_cost, next_dev_idx, next_dev_node) = cands.remove(&id).unwrap();
+            trie_bytes = prefix_trie.insert_from(
+                self.ctx,
+                next_dev_node,
+                &next_edges[next_dev_idx..],
+                &mut trie_charge,
+                trie_bytes,
+            )?;
+            trie_charge.resize(trie_bytes)?;
+            cur = next_edges;
+            cost = next_cost;
+            dev_idx = next_dev_idx;
+            dev_node = next_dev_node;
         }
     }
 
@@ -1857,4 +1914,924 @@ pub fn run(
         counters.insert("skippedHubs".into(), eng.skipped_hubs.get().into());
     }
     Ok((out, counters))
+}
+
+#[cfg(test)]
+mod yen_lawler_tests {
+    use super::*;
+    use crate::error::Error;
+    use crate::io::Source;
+    use crate::sparql::pathsearch::{
+        ChargedPatternEdges, DEFAULT_MAX_VISITED, Direction, GraphFilter, PathSearchSpec,
+        RDF_REIFIES, YenJob,
+    };
+    use crate::sparql::{CursorOptions, QueryExecution, QueryOptions, query, query_cursor};
+    use crate::store::{Snapshot, Store, StoreOptions};
+    use oxrdfio::RdfFormat;
+    use std::sync::Arc;
+
+    const EX: &str = "http://example.org/";
+    const PATH_NS: &str = super::super::NS;
+
+    fn load_ttl(ttl: &str) -> Store {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                ttl.as_bytes().to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        store
+    }
+
+    /// Pre-EXT-01 reference Yen implementation (re-explores every prefix `0..cur.len()` and
+    /// scans all accepted paths `a` on every step) used as an exact differential oracle.
+    fn classic_yen_oracle(
+        eng: &Engine<'_>,
+        s: u64,
+        t: u64,
+        limit: usize,
+    ) -> Result<Vec<(Vec<Edge>, Cost)>> {
+        let tt = if s == t { VIRT } else { t };
+        let real = |x: u64| if x == VIRT { s } else { x };
+        let budget = eng.spec.max_len;
+        let none_n = FxHashSet::default();
+        let none_e = FxHashSet::default();
+        let init_prefix = PrefixCost::zero(budget.unwrap_or(0));
+        let Some((first, _, _)) = eng.spur(s, tt, s, &none_n, &none_e, budget, init_prefix)? else {
+            return Ok(Vec::new());
+        };
+        let first_cost = eng.exact_cost(&first, real)?;
+        let mut a: Vec<(Vec<Edge>, Cost)> = vec![(first, first_cost)];
+        let mut seen: FxHashSet<Vec<Edge>> = FxHashSet::default();
+        seen.insert(a[0].0.clone());
+        let mut heap: BinaryHeap<Reverse<(Cost, usize, u64)>> = BinaryHeap::new();
+        let mut cands: FxHashMap<u64, (Vec<Edge>, Cost)> = FxHashMap::default();
+        let mut seq = 0u64;
+        let mut out = Vec::new();
+        loop {
+            let (cur, cost) = a.last().cloned().unwrap();
+            let real_edges: Vec<Edge> = cur.iter().map(|e| e.map(real)).collect();
+            out.push((real_edges, cost));
+            if out.len() >= limit {
+                return Ok(out);
+            }
+            let nodes: Vec<u64> = std::iter::once(s).chain(cur.iter().map(|e| e.to)).collect();
+            let track_prefix = eng.spec.weighted() && budget.is_some();
+            let mut prefix_cost = Cost::ZERO;
+            let (mut prefix_wmin, mut prefix_wmax) = (f64::INFINITY, 0.0f64);
+            for i in 0..cur.len() {
+                let step_budget = match budget {
+                    Some(m) if m <= i as u32 => break,
+                    Some(m) => Some(m - i as u32),
+                    None => None,
+                };
+                if i > 0 && track_prefix {
+                    let w = eng.weight(&cur[i - 1].map(real))?;
+                    if w > 0.0 {
+                        prefix_wmin = prefix_wmin.min(w);
+                        prefix_wmax = prefix_wmax.max(w);
+                    }
+                    prefix_cost = prefix_cost.add(Cost::of(w));
+                }
+                let root = &cur[..i];
+                let mut banned_edges = FxHashSet::default();
+                for (p, _) in &a {
+                    if p.len() > i && p[..i] == *root {
+                        banned_edges.insert(p[i]);
+                    }
+                }
+                let banned_nodes: FxHashSet<u64> = nodes[..i].iter().copied().collect();
+                let prefix = PrefixCost {
+                    cost: prefix_cost,
+                    wmin: prefix_wmin,
+                    wmax: prefix_wmax,
+                    total_max_len: budget.unwrap_or(0),
+                };
+                if let Some((sp, _, _)) = eng.spur(
+                    nodes[i],
+                    tt,
+                    s,
+                    &banned_nodes,
+                    &banned_edges,
+                    step_budget,
+                    prefix,
+                )? {
+                    let mut path = root.to_vec();
+                    path.extend(sp);
+                    if seen.insert(path.clone()) {
+                        let len = path.len();
+                        let c = eng.exact_cost(&path, real)?;
+                        cands.insert(seq, (path, c));
+                        heap.push(Reverse((c, len, seq)));
+                        seq += 1;
+                    }
+                }
+            }
+            let Some(Reverse((_, _, id))) = heap.pop() else {
+                return Ok(out);
+            };
+            a.push(cands.remove(&id).unwrap());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_spec(
+        snap: &Snapshot,
+        alg: Algorithm,
+        s_iri: &str,
+        t_iri: &str,
+        preds: &[(String, Direction)],
+        weight_pred: Option<&str>,
+        min_len: u32,
+        max_len: Option<u32>,
+        k: usize,
+    ) -> PathSearchSpec {
+        let s_id = snap.lookup_iri(s_iri).unwrap();
+        let t_id = snap.lookup_iri(t_iri).unwrap();
+        let pred_ids: Vec<u64> = preds
+            .iter()
+            .filter_map(|(iri, _)| snap.lookup_iri(iri).map(|id| id.0))
+            .collect();
+        let dirs: Vec<Direction> = preds
+            .iter()
+            .filter(|(iri, _)| snap.lookup_iri(iri).is_some())
+            .map(|(_, d)| *d)
+            .collect();
+        PathSearchSpec {
+            algorithm: alg,
+            source: PathEnd::Const(s_id),
+            target: PathEnd::Const(t_id),
+            predicates: Some(pred_ids),
+            directions: dirs,
+            direction: Direction::Forward,
+            exclude: Vec::new(),
+            max_degree: None,
+            edge_pattern: None,
+            min_len,
+            max_len,
+            k,
+            limit: None,
+            max_visited: DEFAULT_MAX_VISITED,
+            weight: weight_pred.map(|w| snap.lookup_iri(w).map(|id| id.0)),
+            default_weight: 1.0,
+            reifies: snap.lookup_iri(RDF_REIFIES).map(|id| id.0),
+            path_index: Some(0),
+            edge_index: Some(1),
+            edge_s: Some(2),
+            edge_p: Some(3),
+            edge_o: Some(4),
+            edge: None,
+            length: Some(5),
+            cost: Some(6),
+            graph: GraphFilter::Default,
+        }
+    }
+
+    /// Asserts exact bit-for-bit equality (same paths, same edges, same tie order, same costs)
+    /// between the pre-EXT-01 classic oracle, eager Lawler `Engine::yen`, and resumable `YenJob`.
+    fn assert_yen_tri_parity(
+        store: &Store,
+        spec: &PathSearchSpec,
+        s_iri: &str,
+        t_iri: &str,
+        limit: usize,
+    ) -> Vec<(Vec<Edge>, Cost)> {
+        let snap = store.snapshot();
+        let ctx = Arc::new(Ctx::new(snap.clone()));
+        let s = snap.lookup_iri(s_iri).unwrap().0;
+        let t = snap.lookup_iri(t_iri).unwrap().0;
+
+        let eng_oracle = Engine::new(&ctx, spec, None).unwrap();
+        let want = classic_yen_oracle(&eng_oracle, s, t, limit).unwrap();
+
+        let eng_lawler = Engine::new(&ctx, spec, None).unwrap();
+        let mut got_eager = Vec::new();
+        eng_lawler
+            .yen(s, t, |edges, cost| {
+                got_eager.push((edges.to_vec(), cost));
+                Ok(got_eager.len() < limit)
+            })
+            .unwrap();
+        assert_eq!(
+            got_eager, want,
+            "eager Lawler Yen diverged from classic Yen oracle"
+        );
+
+        // Verify resumable YenJob matches eager & classic oracle on the filtered result set.
+        let mut charge = super::super::super::ctx::OwnedCharge::new(&ctx, 0).unwrap();
+        let mut search =
+            super::super::SearchContext::open(&ctx, spec, ChargedPatternEdges::new(), &mut charge)
+                .unwrap();
+        let mut job = YenJob::open(spec, &mut search, s, t);
+        let mut got_job = Vec::new();
+        while let Some(found) = job
+            .next_path(&ctx, spec, &mut search, &mut charge, 0)
+            .unwrap()
+        {
+            got_job.push((found.edges, found.len, found.cost));
+        }
+        let mut expected_job = Vec::new();
+        if spec.min_len == 0 && s == t {
+            expected_job.push((Vec::new(), 0usize, 0.0f64));
+        }
+        let mut best: Option<Cost> = None;
+        for (edges, cost) in &want {
+            let len_u32 = edges.len() as u32;
+            match spec.algorithm {
+                Algorithm::AllShortest => {
+                    if spec.min_len == 0 && s == t {
+                        break;
+                    }
+                    if let Some(b) = best
+                        && *cost > b
+                    {
+                        break;
+                    }
+                    if len_u32 < spec.min_len || spec.max_len.is_some_and(|m| len_u32 > m) {
+                        continue;
+                    }
+                    if best.is_none() {
+                        best = Some(*cost);
+                    }
+                    expected_job.push((edges.clone(), edges.len(), cost.hi));
+                }
+                Algorithm::KShortest => {
+                    if expected_job.len() >= spec.k {
+                        break;
+                    }
+                    if len_u32 < spec.min_len || spec.max_len.is_some_and(|m| len_u32 > m) {
+                        continue;
+                    }
+                    expected_job.push((edges.clone(), edges.len(), cost.hi));
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(
+            got_job, expected_job,
+            "resumable YenJob diverged from classic Yen oracle"
+        );
+        want
+    }
+
+    fn run_query_rows_eager(store: &Store, sparql: &str) -> Vec<Vec<String>> {
+        let opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        let res = query(store.snapshot(), sparql, &opts).unwrap();
+        res.test_application_rows()
+            .into_iter()
+            .map(|r| {
+                r.into_iter()
+                    .map(|t| t.map_or_else(|| "UNDEF".into(), |v| v.to_string()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn run_query_rows_cursor(store: &Store, sparql: &str, batch_rows: usize) -> Vec<Vec<String>> {
+        let opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        let copts = CursorOptions {
+            batch_rows,
+            ..Default::default()
+        };
+        let QueryExecution::Select(mut cur) =
+            query_cursor(store.snapshot(), sparql, &opts, &copts).unwrap()
+        else {
+            panic!("expected Select cursor");
+        };
+        let mut out = Vec::new();
+        while let Some(batch) = cur.next_batch().unwrap() {
+            for r in 0..batch.len() {
+                let mut row = Vec::with_capacity(batch.width());
+                for c in 0..batch.width() {
+                    let term = batch.term(r, c).unwrap();
+                    row.push(term.map_or_else(|| "UNDEF".into(), |t| t.as_term().to_string()));
+                }
+                out.push(row);
+            }
+        }
+        out
+    }
+
+    fn assert_simple_path(edges: &[Edge], s: u64, t: u64) {
+        if edges.is_empty() {
+            assert_eq!(s, t);
+            return;
+        }
+        assert_eq!(edges[0].from, s, "path must start at s");
+        assert_eq!(edges.last().unwrap().to, t, "path must end at t");
+        let mut visited: FxHashSet<u64> = FxHashSet::default();
+        visited.insert(s);
+        for (idx, e) in edges.iter().enumerate() {
+            if idx > 0 {
+                assert_eq!(edges[idx - 1].to, e.from, "path edges must connect");
+            }
+            if idx + 1 < edges.len() {
+                assert!(
+                    visited.insert(e.to),
+                    "non-simple path repeated internal vertex {}: {:?}",
+                    e.to,
+                    edges
+                );
+            } else if s != t {
+                assert!(
+                    visited.insert(e.to),
+                    "non-simple path repeated target vertex {}: {:?}",
+                    e.to,
+                    edges
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn yen_deterministic_tie_order_matches_classic_oracle_and_cursor() {
+        // Multi-layer diamond lattice with many tied costs, zero-weight shortcuts, and
+        // equal-cost paths of different hop lengths.
+        let ttl = format!(
+            "@prefix ex: <{EX}> .
+             ex:s ex:e ex:a1 {{| ex:w 1.0 |}} ;
+                  ex:e ex:a2 {{| ex:w 1.0 |}} ;
+                  ex:e ex:a3 {{| ex:w 0.0 |}} .
+             ex:a3 ex:e ex:a1 {{| ex:w 1.0 |}} ;
+                   ex:e ex:a2 {{| ex:w 1.0 |}} .
+             ex:a1 ex:e ex:b1 {{| ex:w 1.0 |}} ;
+                   ex:e ex:b2 {{| ex:w 1.0 |}} ;
+                   ex:e ex:a2 {{| ex:w 0.0 |}} .
+             ex:a2 ex:e ex:b1 {{| ex:w 1.0 |}} ;
+                   ex:e ex:b2 {{| ex:w 1.0 |}} ;
+                   ex:e ex:a1 {{| ex:w 0.0 |}} .
+             ex:b1 ex:e ex:t {{| ex:w 1.0 |}} ;
+                   ex:e ex:b2 {{| ex:w 0.0 |}} .
+             ex:b2 ex:e ex:t {{| ex:w 1.0 |}} ;
+                   ex:e ex:b1 {{| ex:w 0.0 |}} ."
+        );
+        let store = load_ttl(&ttl);
+        let snap = store.snapshot();
+        let s_id = snap.lookup_iri(&format!("{EX}s")).unwrap().0;
+        let t_id = snap.lookup_iri(&format!("{EX}t")).unwrap().0;
+
+        // Weighted kShortest (unbounded and bounded) + weighted allShortest with maxLength.
+        let s_iri = format!("{EX}s");
+        let t_iri = format!("{EX}t");
+        let w_iri = format!("{EX}w");
+        let preds = vec![(format!("{EX}e"), Direction::Forward)];
+        for (alg, max_len, k) in [
+            (Algorithm::KShortest, None, 30),
+            (Algorithm::KShortest, Some(4), 30),
+            (Algorithm::AllShortest, Some(5), 100),
+        ] {
+            let spec = make_spec(
+                &snap,
+                alg,
+                &s_iri,
+                &t_iri,
+                &preds,
+                Some(&w_iri),
+                1,
+                max_len,
+                k,
+            );
+            let paths = assert_yen_tri_parity(&store, &spec, &s_iri, &t_iri, 40);
+            assert!(paths.len() >= 10, "expected rich tie set");
+            for w in paths.windows(2) {
+                assert!(w[0].1 <= w[1].1, "costs must be non-decreasing");
+            }
+            for (edges, _) in &paths {
+                assert_simple_path(edges, s_id, t_id);
+            }
+        }
+
+        // End-to-end SPARQL eager vs resumable cursor (batch_rows=1 and batch_rows=8) exact order.
+        let sparql = format!(
+            "PREFIX ex: <{EX}>
+             PREFIX path: <{PATH_NS}>
+             SELECT ?pi ?ei ?es ?ep ?eo ?len ?cost WHERE {{
+               SERVICE path:search {{
+                 [] path:source ex:s ; path:target ex:t ;
+                    path:predicate ex:e ; path:weight ex:w ;
+                    path:algorithm path:kShortest ; path:k 25 ;
+                    path:pathIndex ?pi ; path:edgeIndex ?ei ;
+                    path:edgeSubject ?es ; path:edgePredicate ?ep ; path:edgeObject ?eo ;
+                    path:length ?len ; path:cost ?cost .
+               }}
+             }}"
+        );
+        let eager = run_query_rows_eager(&store, &sparql);
+        assert_eq!(eager, run_query_rows_cursor(&store, &sparql, 1));
+        assert_eq!(eager, run_query_rows_cursor(&store, &sparql, 8));
+        assert!(!eager.is_empty());
+    }
+
+    #[test]
+    fn yen_parallel_edges_forward_and_bidirectional_match_oracle_and_cursor() {
+        let ttl = format!(
+            "@prefix ex: <{EX}> .
+             ex:s ex:p1 ex:m {{| ex:w 1.0 |}} ;
+                  ex:p2 ex:m {{| ex:w 1.0 |}} ;
+                  ex:p3 ex:m {{| ex:w 2.5 |}} .
+             ex:m ex:p1 ex:s {{| ex:w 1.0 |}} ;
+                  ex:p1 ex:t {{| ex:w 1.0 |}} ;
+                  ex:p2 ex:t {{| ex:w 1.5 |}} ;
+                  ex:p3 ex:t {{| ex:w 1.0 |}} .
+             ex:t ex:p1 ex:m {{| ex:w 1.0 |}} .
+             ex:s ex:p1 ex:n {{| ex:w 1.0 |}} .
+             ex:n ex:p2 ex:m {{| ex:w 0.5 |}} ;
+                  ex:p1 ex:t {{| ex:w 2.0 |}} ;
+                  ex:p2 ex:t {{| ex:w 2.0 |}} ."
+        );
+        let store = load_ttl(&ttl);
+        let snap = store.snapshot();
+        let s_iri = format!("{EX}s");
+        let t_iri = format!("{EX}t");
+        let w_iri = format!("{EX}w");
+
+        // Multi-predicate parallel edges (unweighted + weighted) and bidirectional parallel edges.
+        let pred_sets = [
+            vec![
+                (format!("{EX}p1"), Direction::Forward),
+                (format!("{EX}p2"), Direction::Forward),
+                (format!("{EX}p3"), Direction::Forward),
+            ],
+            vec![
+                (format!("{EX}p1"), Direction::Both),
+                (format!("{EX}p2"), Direction::Forward),
+            ],
+        ];
+        for preds in pred_sets {
+            for weight in [None, Some(w_iri.as_str())] {
+                let spec = make_spec(
+                    &snap,
+                    Algorithm::KShortest,
+                    &s_iri,
+                    &t_iri,
+                    &preds,
+                    weight,
+                    1,
+                    Some(4),
+                    30,
+                );
+                let paths = assert_yen_tri_parity(&store, &spec, &s_iri, &t_iri, 35);
+                assert!(paths.len() >= 6);
+            }
+        }
+
+        let sparql = format!(
+            "PREFIX ex: <{EX}>
+             PREFIX path: <{PATH_NS}>
+             SELECT ?pi ?ei ?es ?ep ?eo ?cost WHERE {{
+               SERVICE path:search {{
+                 [] path:source ex:s ; path:target ex:t ;
+                    path:predicate (ex:p1 path:both) ;
+                    path:predicate ex:p2 ;
+                    path:predicate ex:p3 ;
+                    path:weight ex:w ;
+                    path:algorithm path:kShortest ; path:k 20 ;
+                    path:pathIndex ?pi ; path:edgeIndex ?ei ;
+                    path:edgeSubject ?es ; path:edgePredicate ?ep ; path:edgeObject ?eo ;
+                    path:cost ?cost .
+               }}
+             }}"
+        );
+        let eager = run_query_rows_eager(&store, &sparql);
+        assert_eq!(eager, run_query_rows_cursor(&store, &sparql, 1));
+    }
+
+    #[test]
+    fn yen_start_equals_target_virtual_endpoint_and_simple_cycles() {
+        // Self-loop + multiple overlapping simple cycles + figure-8 chords that must NOT
+        // produce non-simple walks.
+        let ttl = format!(
+            "@prefix ex: <{EX}> .
+             ex:s ex:e ex:s {{| ex:w 3.0 |}} ;
+                  ex:e ex:a {{| ex:w 1.0 |}} ;
+                  ex:e ex:b {{| ex:w 1.0 |}} ;
+                  ex:alt ex:a {{| ex:w 1.0 |}} .
+             ex:a ex:e ex:s {{| ex:w 1.0 |}} ;
+                  ex:e ex:b {{| ex:w 1.0 |}} ;
+                  ex:e ex:c {{| ex:w 0.5 |}} .
+             ex:b ex:e ex:s {{| ex:w 1.0 |}} ;
+                  ex:e ex:a {{| ex:w 1.0 |}} ;
+                  ex:e ex:c {{| ex:w 1.0 |}} .
+             ex:c ex:e ex:s {{| ex:w 1.0 |}} ;
+                  ex:e ex:a {{| ex:w 0.5 |}} ."
+        );
+        let store = load_ttl(&ttl);
+        let snap = store.snapshot();
+        let s_iri = format!("{EX}s");
+        let w_iri = format!("{EX}w");
+        let s_id = snap.lookup_iri(&s_iri).unwrap().0;
+        let preds = vec![
+            (format!("{EX}e"), Direction::Forward),
+            (format!("{EX}alt"), Direction::Forward),
+        ];
+
+        for min_len in [0u32, 1u32] {
+            for max_len in [None, Some(4u32)] {
+                for weight in [None, Some(w_iri.as_str())] {
+                    let spec = make_spec(
+                        &snap,
+                        Algorithm::KShortest,
+                        &s_iri,
+                        &s_iri,
+                        &preds,
+                        weight,
+                        min_len,
+                        max_len,
+                        25,
+                    );
+                    let paths = assert_yen_tri_parity(&store, &spec, &s_iri, &s_iri, 30);
+                    assert!(paths.len() >= 8);
+                    for (edges, _) in &paths {
+                        assert_simple_path(edges, s_id, s_id);
+                    }
+                }
+            }
+        }
+
+        // End-to-end SPARQL eager vs resumable cursor for start == target with minLength 0 & 1.
+        for min_len in [0, 1] {
+            let sparql = format!(
+                "PREFIX ex: <{EX}>
+                 PREFIX path: <{PATH_NS}>
+                 SELECT ?pi ?ei ?es ?ep ?eo ?len ?cost WHERE {{
+                   SERVICE path:search {{
+                     [] path:source ex:s ; path:target ex:s ;
+                        path:predicate ex:e ; path:predicate ex:alt ;
+                        path:weight ex:w ;
+                        path:algorithm path:kShortest ; path:k 15 ;
+                        path:minLength {min_len} ; path:maxLength 4 ;
+                        path:pathIndex ?pi ; path:edgeIndex ?ei ;
+                        path:edgeSubject ?es ; path:edgePredicate ?ep ; path:edgeObject ?eo ;
+                        path:length ?len ; path:cost ?cost .
+                   }}
+                 }}"
+            );
+            let eager = run_query_rows_eager(&store, &sparql);
+            assert_eq!(eager, run_query_rows_cursor(&store, &sparql, 1));
+            assert!(!eager.is_empty());
+        }
+    }
+
+    #[test]
+    fn yen_length_limits_and_exact_weighted_prefix_accumulation() {
+        // Mix of wide-ratio weights (1e-5 to 1e5) and precision-sensitive weights
+        // (1.0 vs 1.000000000001) exercising exact forward PrefixCost accumulation over 0..dev_idx.
+        let ttl = format!(
+            "@prefix ex: <{EX}> .
+             ex:s  ex:e ex:n1 {{| ex:w 100000.0 |}} ;
+                   ex:e ex:m1 {{| ex:w 1.0 |}} .
+             ex:n1 ex:e ex:n2 {{| ex:w 0.00001 |}} ;
+                   ex:e ex:n3 {{| ex:w 0.00002 |}} .
+             ex:n2 ex:e ex:n4 {{| ex:w 0.00001 |}} ;
+                   ex:e ex:t  {{| ex:w 0.00003 |}} .
+             ex:n3 ex:e ex:n4 {{| ex:w 0.00001 |}} ;
+                   ex:e ex:t  {{| ex:w 0.00001 |}} .
+             ex:n4 ex:e ex:t  {{| ex:w 0.00001 |}} .
+             ex:m1 ex:e ex:m2 {{| ex:w 1.000000000001 |}} ;
+                   ex:e ex:m3 {{| ex:w 1.0 |}} .
+             ex:m2 ex:e ex:m4 {{| ex:w 1.0 |}} ;
+                   ex:e ex:t  {{| ex:w 2.0 |}} .
+             ex:m3 ex:e ex:m4 {{| ex:w 1.000000000001 |}} ;
+                   ex:e ex:t  {{| ex:w 2.000000000001 |}} .
+             ex:m4 ex:e ex:t  {{| ex:w 1.0 |}} ;
+                   ex:e ex:m5 {{| ex:w 0.5 |}} .
+             ex:m5 ex:e ex:t  {{| ex:w 0.5 |}} ."
+        );
+        let store = load_ttl(&ttl);
+        let snap = store.snapshot();
+        let s_iri = format!("{EX}s");
+        let t_iri = format!("{EX}t");
+        let w_iri = format!("{EX}w");
+        let preds = vec![(format!("{EX}e"), Direction::Forward)];
+
+        for (alg, min_len, max_len, k) in [
+            (Algorithm::KShortest, 2, Some(4), 25),
+            (Algorithm::KShortest, 3, Some(5), 25),
+            (Algorithm::KShortest, 4, Some(4), 25),
+            (Algorithm::AllShortest, 1, Some(4), 100),
+            (Algorithm::AllShortest, 4, Some(5), 100),
+        ] {
+            let spec = make_spec(
+                &snap,
+                alg,
+                &s_iri,
+                &t_iri,
+                &preds,
+                Some(&w_iri),
+                min_len,
+                max_len,
+                k,
+            );
+            let paths = assert_yen_tri_parity(&store, &spec, &s_iri, &t_iri, 30);
+            assert!(!paths.is_empty());
+        }
+
+        // End-to-end SPARQL eager vs cursor for both kShortest and bounded weighted allShortest.
+        for alg_clause in [
+            "path:algorithm path:kShortest ; path:k 15 ; path:minLength 3 ; path:maxLength 5",
+            "path:algorithm path:allShortest ; path:minLength 1 ; path:maxLength 5",
+        ] {
+            let sparql = format!(
+                "PREFIX ex: <{EX}>
+                 PREFIX path: <{PATH_NS}>
+                 SELECT ?pi ?ei ?es ?ep ?eo ?len ?cost WHERE {{
+                   SERVICE path:search {{
+                     [] path:source ex:s ; path:target ex:t ;
+                        path:predicate ex:e ; path:weight ex:w ;
+                        {alg_clause} ;
+                        path:pathIndex ?pi ; path:edgeIndex ?ei ;
+                        path:edgeSubject ?es ; path:edgePredicate ?ep ; path:edgeObject ?eo ;
+                        path:length ?len ; path:cost ?cost .
+                   }}
+                 }}"
+            );
+            let eager = run_query_rows_eager(&store, &sparql);
+            assert_eq!(eager, run_query_rows_cursor(&store, &sparql, 1));
+            assert!(!eager.is_empty());
+        }
+    }
+
+    #[test]
+    fn yen_ladder_shared_prefixes_and_prefix_trie_memory_charging() {
+        // 8-rung ladder with 2^8 = 256 simple paths sharing long prefixes.
+        let mut ttl = format!("@prefix ex: <{EX}> .\n");
+        for i in 0..8 {
+            let u = if i == 0 {
+                "ex:s".to_string()
+            } else {
+                format!("ex:v{i}")
+            };
+            let v = if i == 7 {
+                "ex:t".to_string()
+            } else {
+                format!("ex:v{}", i + 1)
+            };
+            ttl.push_str(&format!(
+                "{u} ex:e ex:u{i} {{| ex:w 1.0 |}} ; ex:e ex:d{i} {{| ex:w 1.1 |}} .\n"
+            ));
+            ttl.push_str(&format!("ex:u{i} ex:e {v} {{| ex:w 1.0 |}} .\n"));
+            ttl.push_str(&format!("ex:d{i} ex:e {v} {{| ex:w 1.0 |}} .\n"));
+        }
+        let store = load_ttl(&ttl);
+        let snap = store.snapshot();
+        let s_iri = format!("{EX}s");
+        let t_iri = format!("{EX}t");
+        let w_iri = format!("{EX}w");
+        let s_id = snap.lookup_iri(&s_iri).unwrap().0;
+        let t_id = snap.lookup_iri(&t_iri).unwrap().0;
+        let preds = vec![(format!("{EX}e"), Direction::Forward)];
+
+        let spec = make_spec(
+            &snap,
+            Algorithm::KShortest,
+            &s_iri,
+            &t_iri,
+            &preds,
+            Some(&w_iri),
+            1,
+            None,
+            40,
+        );
+        let paths = assert_yen_tri_parity(&store, &spec, &s_iri, &t_iri, 40);
+        assert_eq!(paths.len(), 40);
+        for (edges, _) in &paths {
+            assert_simple_path(edges, s_id, t_id);
+        }
+
+        // Verify YenJob retained_bytes accounts for the prefix trie and enforces tight memory limits.
+        let ctx = Arc::new(Ctx::new(snap.clone()));
+        let mut charge = super::super::super::ctx::OwnedCharge::new(&ctx, 0).unwrap();
+        let mut search =
+            super::super::SearchContext::open(&ctx, &spec, ChargedPatternEdges::new(), &mut charge)
+                .unwrap();
+        let mut job = YenJob::open(&spec, &mut search, s_id, t_id);
+        let mut count = 0usize;
+        while job
+            .next_path(&ctx, &spec, &mut search, &mut charge, 0)
+            .unwrap()
+            .is_some()
+        {
+            count += 1;
+        }
+        assert_eq!(count, 40);
+        let retained_after_40 = job.retained_bytes();
+        assert!(
+            retained_after_40 > 0,
+            "YenJob must retain and charge prefix trie + candidate state"
+        );
+
+        // With a memory cap below retained_after_40, YenJob must refuse cleanly with BudgetExceeded.
+        let mut tight_ctx = Ctx::new(snap);
+        tight_ctx.mem_limit = tight_ctx.live_bytes() + (retained_after_40 / 2).max(1024);
+        let tight_ctx = Arc::new(tight_ctx);
+        let mut tight_charge = super::super::super::ctx::OwnedCharge::new(&tight_ctx, 0).unwrap();
+        let mut tight_search = super::super::SearchContext::open(
+            &tight_ctx,
+            &spec,
+            ChargedPatternEdges::new(),
+            &mut tight_charge,
+        )
+        .unwrap();
+        let mut tight_job = YenJob::open(&spec, &mut tight_search, s_id, t_id);
+        let mut hit_budget = false;
+        loop {
+            match tight_job.next_path(&tight_ctx, &spec, &mut tight_search, &mut tight_charge, 0) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(Error::BudgetExceeded { .. }) => {
+                    hit_budget = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error under tight memory cap: {other}"),
+            }
+        }
+        assert!(hit_budget, "tight memory cap must trigger BudgetExceeded");
+    }
+
+    #[test]
+    fn eager_yen_trie_pre_admits_map_and_high_degree_branch_growth() {
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+
+        // 1. Map and node-vector growth: charge matches retained_bytes exactly across
+        //    hundreds of distinct nodes and captures transient reallocation peaks.
+        let ctx = Ctx::new(snap.clone());
+        let baseline = ctx.live_bytes();
+        let mut trie_charge = ctx.charge(0).unwrap();
+        let mut trie = YenPrefixTrie::default();
+        let mut trie_bytes = 0u64;
+        let chain: Vec<Edge> = (0..512u64)
+            .map(|i| Edge {
+                from: i + 1,
+                to: i + 2,
+                p: 1,
+                rev: false,
+            })
+            .collect();
+        trie_bytes = trie
+            .insert_from(&ctx, 0, &chain, &mut trie_charge, trie_bytes)
+            .unwrap();
+        trie_charge.resize(trie_bytes).unwrap();
+        assert_eq!(trie_bytes, trie.retained_bytes());
+        assert_eq!(ctx.live_bytes(), baseline + trie.retained_bytes());
+        assert!(
+            ctx.mem_peak() > ctx.live_bytes(),
+            "capacity-aware pre-admission must admit old + new buffers during growth (peak={}, live={})",
+            ctx.mem_peak(),
+            ctx.live_bytes()
+        );
+
+        // 2. High-degree branch-vector growth at node 0: exercises `extra_edges` map
+        //    first allocation, branch `Vec<Edge>` first allocation, and repeated doublings.
+        let mut prev_bytes = trie_bytes;
+        for i in 0..512u64 {
+            let branch = [Edge {
+                from: 1,
+                to: 10_000 + i,
+                p: 2 + i,
+                rev: false,
+            }];
+            trie_bytes = trie
+                .insert_from(&ctx, 0, &branch, &mut trie_charge, trie_bytes)
+                .unwrap();
+            trie_charge.resize(trie_bytes).unwrap();
+            assert_eq!(trie_bytes, trie.retained_bytes());
+            assert_eq!(ctx.live_bytes(), baseline + trie_bytes);
+        }
+        assert!(
+            trie_bytes > prev_bytes,
+            "high-degree branch vector growth must increase admitted bytes"
+        );
+        prev_bytes = trie_bytes;
+        drop(trie_charge);
+        assert_eq!(ctx.live_bytes(), baseline);
+
+        // 3. Tight memory limit refuses BEFORE a map or branch-vector growth allocates,
+        //    leaving the trie cleanly bounded.
+        let mut tight = Ctx::new(snap);
+        tight.mem_limit = tight.live_bytes() + (prev_bytes / 3).max(4096);
+        let mut tight_charge = tight.charge(0).unwrap();
+        let mut tight_trie = YenPrefixTrie::default();
+        let mut tight_bytes = 0u64;
+        let mut refused = false;
+        for i in 0..512u64 {
+            let branch = [Edge {
+                from: 1,
+                to: 20_000 + i,
+                p: 3 + i,
+                rev: false,
+            }];
+            match tight_trie.insert_from(&tight, 0, &branch, &mut tight_charge, tight_bytes) {
+                Ok(next) => {
+                    tight_bytes = next;
+                    tight_charge.resize(tight_bytes).unwrap();
+                    assert!(tight.live_bytes() <= tight.mem_limit);
+                }
+                Err(Error::BudgetExceeded(_)) => {
+                    refused = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error during tight trie growth: {other}"),
+            }
+        }
+        assert!(
+            refused,
+            "tight memory cap must refuse eager trie growth before exceeding mem_limit"
+        );
+    }
+
+    #[test]
+    fn eager_yen_trie_insert_and_fill_banned_edges_poll_cancellation() {
+        use std::sync::atomic::Ordering;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+
+        // 1. Long path insertion polls across chunks and aborts immediately when cancelled.
+        let ctx = Ctx::new(snap.clone());
+        let mut charge = ctx.charge(0).unwrap();
+        let mut trie = YenPrefixTrie::default();
+        let long_path: Vec<Edge> = (0..10_000u64)
+            .map(|i| Edge {
+                from: i + 1,
+                to: i + 2,
+                p: 1,
+                rev: false,
+            })
+            .collect();
+        let c0 = super::super::super::ctx::CHECKS.with(Cell::get);
+        let bytes = trie
+            .insert_from(&ctx, 0, &long_path, &mut charge, 0)
+            .unwrap();
+        let insert_polls = super::super::super::ctx::CHECKS.with(Cell::get) - c0;
+        assert!(
+            insert_polls >= 3,
+            "inserting 10,000-edge path into trie must poll >= 3 times, got {insert_polls}"
+        );
+        charge.resize(bytes).unwrap();
+
+        let cancel_ctx = Ctx::new(snap.clone());
+        cancel_ctx.cancel.store(true, Ordering::Relaxed);
+        let mut cancel_charge = cancel_ctx.charge(0).unwrap();
+        let mut cancel_trie = YenPrefixTrie::default();
+        let c1 = super::super::super::ctx::CHECKS.with(Cell::get);
+        assert!(matches!(
+            cancel_trie.insert_from(&cancel_ctx, 0, &long_path, &mut cancel_charge, 0),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(
+            super::super::super::ctx::CHECKS.with(Cell::get) - c1,
+            1,
+            "cancelled trie insertion must abort on the first poll"
+        );
+
+        // 2. High-degree branch node `fill_banned_edges_fx` polls across chunks and aborts
+        //    immediately when cancelled.
+        let bctx = Ctx::new(snap);
+        let mut bcharge = bctx.charge(0).unwrap();
+        let mut btrie = YenPrefixTrie::default();
+        let mut bbytes = 0u64;
+        for i in 0..9_000u64 {
+            let edge = [Edge {
+                from: 1,
+                to: 100 + i,
+                p: 1,
+                rev: false,
+            }];
+            bbytes = btrie
+                .insert_from(&bctx, 0, &edge, &mut bcharge, bbytes)
+                .unwrap();
+        }
+        bcharge.resize(bbytes).unwrap();
+
+        let mut banned = FxHashSet::default();
+        let c2 = super::super::super::ctx::CHECKS.with(Cell::get);
+        btrie.fill_banned_edges_fx(&bctx, 0, &mut banned).unwrap();
+        let fill_polls = super::super::super::ctx::CHECKS.with(Cell::get) - c2;
+        assert_eq!(banned.len(), 9_000);
+        assert!(
+            fill_polls >= 3,
+            "filling 9,000 banned edges must poll >= 3 times, got {fill_polls}"
+        );
+
+        bctx.cancel.store(true, Ordering::Relaxed);
+        let c3 = super::super::super::ctx::CHECKS.with(Cell::get);
+        assert!(matches!(
+            btrie.fill_banned_edges_fx(&bctx, 0, &mut banned),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(
+            super::super::super::ctx::CHECKS.with(Cell::get) - c3,
+            1,
+            "cancelled fill_banned_edges_fx must abort on the first poll"
+        );
+    }
 }
