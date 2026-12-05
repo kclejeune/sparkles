@@ -3597,14 +3597,14 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
     assert_eq!(pool.granted(), 0);
 
     // 6. Real fact-query `ServerMemory` retry while the cache holds a live charge:
-    //    an 8 MiB (2-granule) pool with a 3-component 2-level forest where each component
-    //    holds ~1.5 MiB of facts. Leaves C and B populate ~3.1 MiB into granule 1
-    //    (`pool.granted() == 4 MiB`). After Leaf B finishes, a build hook hogs granule 2
-    //    so 0 free granules remain. Leaf A's ~1.5 MiB fact query pushes the shared grant
-    //    past 4 MiB -> `BudgetExceeded(ServerMemory)` -> `populate_community_facts` clears
-    //    and disables the cache (`pool_refusals >= 1`, `evictions >= 4`), retries Leaf A
-    //    cleanly inside granule 1, finishes all roots uncached, matches uncached output
-    //    exactly, and leaks 0 pool bytes.
+    //    an 8 MiB (2-granule) pool with a 4-component 2-level forest where Leaves D, C, B
+    //    each hold ~750 KiB of facts (staying strictly inside granule 1 without any
+    //    post-query trim; ~2.25 MiB cached) and Leaf A holds ~1.5 MiB. After Leaf B
+    //    finishes, a build hook hogs granule 2 so 0 free granules remain. Leaf A's ~1.5 MiB
+    //    fact query pushes the shared grant past 4 MiB -> `BudgetExceeded(ServerMemory)` ->
+    //    `populate_community_facts` clears and disables the cache (`pool_refusals >= 1`,
+    //    `evictions >= 6`), retries Leaf A cleanly inside granule 1, finishes all roots
+    //    uncached, matches uncached output exactly, and leaks 0 pool bytes.
     {
         use sparkles::sparql::pool::GRANULE;
         use std::sync::Mutex;
@@ -3622,12 +3622,15 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
         let retry_pool = retry_st.catalog.pool().expect("8 MiB query pool").clone();
         let retry_ds = retry_st.attach("retry", DbType::Mem, None).unwrap();
 
-        // 3 components (a, b, c), each with 2 subjects x 6 facts x 130 KiB (~1.56 MiB each).
-        let big = "x".repeat(130 * 1024);
+        // Components b, c, d: 2 subjects x 3 facts x 125 KiB (~750 KiB each, ~2.25 MiB total).
+        // Component a: 2 subjects x 9 facts x 125 KiB (~2.25 MiB), so querying Leaf A while
+        // Leaves D+C+B hold ~2.25 MiB pushes the shared 4 MiB granule past capacity, whereas
+        // retrying Leaf A alone after `clear_and_disable` fits cleanly inside granule 1.
+        let big = "x".repeat(125 * 1024);
         let mut trig = format!("<{ORG}> {{\n");
-        for comp in ["a", "b", "c"] {
+        for (comp, per_subj) in [("a", 9usize), ("b", 3), ("c", 3), ("d", 3)] {
             for s in 0..2 {
-                for j in 0..6 {
+                for j in 0..per_subj {
                     trig.push_str(&format!(
                         "<http://ex/{comp}{s}> <http://ex/blob{j}> \"{comp}{s}-{j}-{big}\" .\n"
                     ));
@@ -3655,28 +3658,35 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
             facts: Vec::new(),
             digests: Vec::new(),
         };
-        // Traversal order is reversed: 5 (Leaf C) -> 4 (Leaf B) -> 3 (Leaf A) -> 2..0 (Roots).
+        // Traversal order is reversed: 7 (Leaf D) -> 6 (Leaf C) -> 5 (Leaf B) -> 4 (Leaf A) -> 3..0 (Roots).
         let template = vec![
             mk_node(
                 "urn:c:root-a",
                 0,
                 None,
-                vec![3],
+                vec![4],
                 vec!["<http://ex/a0>", "<http://ex/a1>"],
             ),
             mk_node(
                 "urn:c:root-b",
                 0,
                 None,
-                vec![4],
+                vec![5],
                 vec!["<http://ex/b0>", "<http://ex/b1>"],
             ),
             mk_node(
                 "urn:c:root-c",
                 0,
                 None,
-                vec![5],
+                vec![6],
                 vec!["<http://ex/c0>", "<http://ex/c1>"],
+            ),
+            mk_node(
+                "urn:c:root-d",
+                0,
+                None,
+                vec![7],
+                vec!["<http://ex/d0>", "<http://ex/d1>"],
             ),
             mk_node(
                 "urn:c:leaf-a",
@@ -3698,6 +3708,13 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
                 Some(2),
                 vec![],
                 vec!["<http://ex/c0>", "<http://ex/c1>"],
+            ),
+            mk_node(
+                "urn:c:leaf-d",
+                1,
+                Some(3),
+                vec![],
+                vec!["<http://ex/d0>", "<http://ex/d1>"],
             ),
         ];
 
@@ -3735,9 +3752,9 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
             .unwrap();
         assert_eq!(retry_pool.granted(), 0);
 
-        // After Leaf C and Leaf B both cache into granule 1 (~3.1 MiB), hog granule 2 so
-        // Leaf A's fact query fails with `BudgetExceeded(ServerMemory)` and triggers
-        // `cache.clear_and_disable()` + uncached retry.
+        // After Leaves D, C, B cache ~2.25 MiB inside granule 1 (without trimming), hog
+        // granule 2 so Leaf A's ~1.5 MiB fact query fails with `BudgetExceeded(ServerMemory)`
+        // and triggers `cache.clear_and_disable()` + uncached retry.
         let step_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let held_hog = Arc::new(Mutex::new(None));
         let step_cb = step_counter.clone();
@@ -3746,11 +3763,11 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
         let _hook = set_build_hook(move |point, name| {
             if point == BuildHookPoint::PrepareAfterCommunity && name == "retry" {
                 let done = step_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                if done == 2 {
+                if done == 3 {
                     assert_eq!(
                         pool_cb.granted(),
                         GRANULE,
-                        "Leaf C + Leaf B cache should occupy exactly one 4 MiB granule"
+                        "Leaves D + C + B cache should stay strictly inside one 4 MiB granule"
                     );
                     let g = pool_cb
                         .try_grant(GRANULE)
@@ -3760,7 +3777,7 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
             }
         });
 
-        let mut retry_nodes = template;
+        let mut retry_nodes = template.clone();
         let mut retry_stats = SubjectFactStats::default();
         retry_run
             .populate_community_facts(
@@ -3795,8 +3812,8 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
             "expected real ServerMemory fact-query retry refusal: {retry_stats:?}"
         );
         assert!(
-            retry_stats.evictions >= 4,
-            "expected clear_and_disable to evict the 4 cached leaf subjects: {retry_stats:?}"
+            retry_stats.evictions >= 6,
+            "expected clear_and_disable to evict the 6 cached leaf subjects: {retry_stats:?}"
         );
         assert_eq!(
             retry_stats.query_chunks,
@@ -3814,6 +3831,60 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
             "only the external hog granule may remain granted after populate_community_facts"
         );
         drop(held_hog.lock().unwrap().take());
+        drop(_hook);
+        assert_eq!(retry_pool.granted(), 0);
+
+        // 7. R3-2 inactive-cache regression with a competing pool request between
+        //    communities: ordinary fact reads must NOT trim the shared snapshot grant's
+        //    headroom back to 0 between communities, so a competing caller cannot steal
+        //    the prepare run's held granule before the next community executes.
+        let inactive_step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let competitor_hog = Arc::new(Mutex::new(None));
+        let competing_full_blocked = Arc::new(AtomicBool::new(false));
+        let step_cb2 = inactive_step.clone();
+        let hog_cb2 = competitor_hog.clone();
+        let blocked_cb2 = competing_full_blocked.clone();
+        let pool_cb2 = retry_pool.clone();
+        let _inactive_hook = set_build_hook(move |point, name| {
+            if point == BuildHookPoint::PrepareAfterCommunity && name == "retry" {
+                let done = step_cb2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if done == 1 {
+                    assert_eq!(
+                        pool_cb2.granted(),
+                        GRANULE,
+                        "ordinary inactive fact read must preserve its shared grant granule"
+                    );
+                    if pool_cb2.try_grant(2 * GRANULE).is_none() {
+                        blocked_cb2.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let g = pool_cb2
+                        .try_grant(GRANULE)
+                        .expect("competitor takes only the remaining free granule");
+                    *hog_cb2.lock().unwrap() = Some(g);
+                }
+            }
+        });
+
+        let mut inactive_nodes = vec![template[7].clone(), template[6].clone()];
+        retry_run
+            .populate_community_facts(
+                &view,
+                &opts,
+                &graphs,
+                None,
+                &mut None,
+                &mut inactive_nodes,
+                Some(0),
+                None,
+            )
+            .unwrap();
+        assert!(
+            competing_full_blocked.load(std::sync::atomic::Ordering::SeqCst),
+            "competing full-pool request must not steal prepare's preserved granule"
+        );
+        assert_eq!(retry_pool.granted(), GRANULE);
+        drop(competitor_hog.lock().unwrap().take());
+        drop(_inactive_hook);
         assert_eq!(retry_pool.granted(), 0);
     }
 }
@@ -5130,17 +5201,14 @@ fn prepare_preserves_400_member_chunk_boundaries_under_row_budget() {
     );
     let ds = st.attach("org", DbType::Mem, None).unwrap();
 
-    // 800 members (`m000..m799`, exactly two 400-member chunks):
+    // 800 members (`m000..m799`, two exact 400-member chunks):
     //   - original chunk 0 (`m000..m399`): 200 cached leaf members (`m000..m199`, 0 facts)
     //     + 200 folded misses (`m200..m399`, 3 facts each = 600 facts)
     //   - original chunk 1 (`m400..m799`): 200 cached leaf members (`m400..m599`, 0 facts)
     //     + 200 folded misses (`m600..m799`, 3 facts each = 600 facts)
-    // Compacting the 400 misses (`m200..m399` + `m600..m799`) across chunks yields a
-    // 400-member `VALUES ?s` query (same cardinality as an original chunk) matching twice
-    // as many facts (1,200 vs 600), so its `rows_produced` strictly exceeds any single
-    // chunk under every join plan. Setting `max_rows_produced` strictly between them makes
-    // both uncached and chunk-preserving reused paths succeed while cross-chunk compaction
-    // fails with `RowsProduced`.
+    // Warm the snapshot's index block cache once so `keyprobe` uses the same index-lookup
+    // plan for both single-chunk and compacted queries (`400 + 5 * matched_facts`: 3,400
+    // for a single chunk vs 6,400 for the compacted 400-miss query).
     let mut trig = format!("<{ORG}> {{\n");
     for i in 200..400 {
         for j in 0..3 {
@@ -5233,6 +5301,8 @@ fn prepare_preserves_400_member_chunk_boundaries_under_row_budget() {
             .unwrap();
         work.load(std::sync::atomic::Ordering::Relaxed)
     };
+    // Warm snapshot block cache so single-chunk and compacted queries use the same plan.
+    let _ = measure_work(&all_members[..CHUNK]);
     let chunk0_work = measure_work(&all_members[..CHUNK]);
     let chunk1_work = measure_work(&all_members[CHUNK..]);
     let single_chunk_max = chunk0_work.max(chunk1_work);
@@ -5247,7 +5317,7 @@ fn prepare_preserves_400_member_chunk_boundaries_under_row_budget() {
         ..Default::default()
     };
 
-    // Confirm compacting the 400 misses from both chunks into one query fails
+    // Confirm compacting the 400 misses across original chunks into one query fails
     // `max_rows_produced` (proving chunk-boundary preservation is load-bearing here).
     let compacted_err = run_ctx
         .facts_of(&view, &opts, &graphs, &compacted_misses, None)
@@ -5572,5 +5642,73 @@ fn subject_fact_cache_cancels_during_schedule_sort_scan_and_eviction() {
         pool.granted(),
         0,
         "dropping cache after cancelled eviction must release 100% of pool grants"
+    );
+
+    // 4. R3-1 many short sub-stride (1-entry) reclamation callbacks share the persistent
+    //    `reclaim_polls` counter, so repeated 1-entry `shrink_to` / `shrink_above_step`
+    //    callbacks still trigger cancellation within `PREPARE_CANCEL_STRIDE` steps and
+    //    repay 100% of the live `PoolGrant` on drop.
+    {
+        let grant = Arc::new(pool.empty_grant());
+        let mut cache = SubjectFactCache::new(Some(grant.clone()), true);
+        let n_entries = PREPARE_CANCEL_STRIDE + 100;
+        assert!(cache.init_slots_for_test(n_entries, 4));
+        let ok = || Ok(());
+        for i in 0..n_entries {
+            cache
+                .admit_id(
+                    i as u32,
+                    vec![Fact {
+                        s: format!("<http://ex/sub{i:04}>"),
+                        p: "<http://ex/p>".into(),
+                        o: "\"v\"".into(),
+                        reifier: None,
+                    }],
+                    2,
+                    16 << 20,
+                    &ok,
+                )
+                .unwrap();
+        }
+        assert!(pool.granted() > 0);
+
+        let cancel_now = || Err(RunError::Cancelled);
+        let mut callbacks = 0usize;
+        let mut cancelled = false;
+        while cache.live_entries > 0 {
+            callbacks += 1;
+            let one_less = cache.used_bytes().saturating_sub(1);
+            let res = if callbacks.is_multiple_of(2) {
+                cache.shrink_above_step(one_less, 0, &cancel_now)
+            } else {
+                cache.shrink_to(one_less, &cancel_now)
+            };
+            if let Err(RunError::Cancelled) = res {
+                cancelled = true;
+                break;
+            }
+            res.unwrap();
+            assert!(
+                callbacks <= PREPARE_CANCEL_STRIDE,
+                "many 1-entry reclamation callbacks skipped cancellation past stride"
+            );
+        }
+        assert!(
+            cancelled,
+            "sub-stride reclamation callbacks must cancel before draining all entries"
+        );
+        assert!(
+            cache.live_entries > 0 && cache.live_entries < n_entries,
+            "expected partial progress before sub-stride cancellation, remaining={}",
+            cache.live_entries
+        );
+        assert_eq!(grant.used(), cache.used_bytes());
+        drop(cache);
+        drop(grant);
+    }
+    assert_eq!(
+        pool.granted(),
+        0,
+        "dropping cache after sub-stride cancellation must repay 100% of pool grants"
     );
 }

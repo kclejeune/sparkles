@@ -564,6 +564,9 @@ struct SubjectFactCache {
     schedule_bytes: u64,
     payload_bytes: u64,
     used_bytes: u64,
+    /// Persistent monotonic counter across all reclamation callbacks so many short
+    /// sub-stride `shrink_above_step` / `shrink_to` calls cannot skip cancellation.
+    reclaim_polls: usize,
     grant: Option<Arc<sparkles::sparql::pool::PoolGrant>>,
     owns_grant: bool,
     disabled: bool,
@@ -582,6 +585,7 @@ impl SubjectFactCache {
             schedule_bytes: 0,
             payload_bytes: 0,
             used_bytes: 0,
+            reclaim_polls: 0,
             grant,
             owns_grant,
             disabled: false,
@@ -831,13 +835,22 @@ impl SubjectFactCache {
         self.used_bytes
     }
 
-    /// Return any spare pool granules held by an owned grant back to the shared `QueryPool`.
-    fn trim_grant(&self) {
-        if self.owns_grant
-            && let Some(grant) = &self.grant
-        {
-            grant.trim_to_used();
+    fn poll_reclaim_cancel(
+        &mut self,
+        evicted: bool,
+        check_cancel: &dyn Fn() -> Result<(), RunError>,
+    ) -> Result<(), RunError> {
+        self.reclaim_polls = self.reclaim_polls.wrapping_add(1);
+        if self.reclaim_polls.is_multiple_of(PREPARE_CANCEL_STRIDE) {
+            if evicted
+                && self.owns_grant
+                && let Some(grant) = &self.grant
+            {
+                grant.trim_to_used();
+            }
+            check_cancel()?;
         }
+        Ok(())
     }
 
     fn release_bytes(&mut self, bytes: u64) {
@@ -921,32 +934,23 @@ impl SubjectFactCache {
     }
 
     /// Evict furthest-future entries until `used_bytes <= limit`, leaving entries needed
-    /// at or before `min_step` intact and polling cancellation every `PREPARE_CANCEL_STRIDE`
-    /// evictions.
+    /// at or before `min_step` intact and polling cancellation via the persistent
+    /// `reclaim_polls` stride counter across callbacks.
     fn shrink_above_step(
         &mut self,
         limit: u64,
         min_step: usize,
         check_cancel: &dyn Fn() -> Result<(), RunError>,
     ) -> Result<(), RunError> {
+        self.poll_reclaim_cancel(false, check_cancel)?;
         let mut evicted = false;
-        let mut evict_steps = 0usize;
         while self.used_bytes > limit
             && self
                 .eviction
                 .last()
                 .is_some_and(|&(step, _)| step > min_step)
         {
-            evict_steps += 1;
-            if evict_steps.is_multiple_of(PREPARE_CANCEL_STRIDE) {
-                if evicted
-                    && self.owns_grant
-                    && let Some(grant) = &self.grant
-                {
-                    grant.trim_to_used();
-                }
-                check_cancel()?;
-            }
+            self.poll_reclaim_cancel(evicted, check_cancel)?;
             if !self.evict_furthest() {
                 break;
             }
@@ -962,26 +966,17 @@ impl SubjectFactCache {
     }
 
     /// Evict furthest-future entries (then schedule and slot array if still over `limit`)
-    /// until `used_bytes <= limit`, polling cancellation every `PREPARE_CANCEL_STRIDE`
-    /// evictions.
+    /// until `used_bytes <= limit`, polling cancellation via the persistent `reclaim_polls`
+    /// stride counter across callbacks.
     fn shrink_to(
         &mut self,
         limit: u64,
         check_cancel: &dyn Fn() -> Result<(), RunError>,
     ) -> Result<(), RunError> {
+        self.poll_reclaim_cancel(false, check_cancel)?;
         let mut evicted = false;
-        let mut evict_steps = 0usize;
         while self.used_bytes > limit {
-            evict_steps += 1;
-            if evict_steps.is_multiple_of(PREPARE_CANCEL_STRIDE) {
-                if evicted
-                    && self.owns_grant
-                    && let Some(grant) = &self.grant
-                {
-                    grant.trim_to_used();
-                }
-                check_cancel()?;
-            }
+            self.poll_reclaim_cancel(evicted, check_cancel)?;
             if !self.evict_furthest() {
                 break;
             }
@@ -2158,7 +2153,6 @@ impl Run<'_> {
                     )
                     .map_err(run_error)?
                 };
-                cache.trim_grant();
                 let facts: Vec<Fact> = match ev.as_mut() {
                     None => read.into_iter().map(|(f, _)| f).collect(),
                     Some(e) => {
@@ -2250,7 +2244,6 @@ impl Run<'_> {
                     Err(e) => return Err(run_error(e)),
                 }
             };
-            cache.trim_grant();
             let mut hit_evicted = false;
             let mut filtered: Vec<Fact> = match ev.as_mut() {
                 None => read.into_iter().map(|(f, _)| f).collect(),
@@ -2345,7 +2338,6 @@ impl Run<'_> {
                         }
                         Err(e) => return Err(run_error(e)),
                     };
-                    cache.trim_grant();
                     match ev.as_mut() {
                         None => filtered.extend(extra_read.into_iter().map(|(f, _)| f)),
                         Some(e) => {
