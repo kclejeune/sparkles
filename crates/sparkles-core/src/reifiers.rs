@@ -696,9 +696,9 @@ impl ReifierFile {
         ]
     }
 
-    /// Iterate all `(reifier_id, triple_term_id)` pairs in `graph` matching `hash`.
-    pub fn lookup(&self, graph: Id, hash: u64) -> LookupIter<'_> {
-        let target = (graph.0, hash);
+    #[inline]
+    fn lower_bound(&self, graph: u64, hash: u64) -> u64 {
+        let target = (graph, hash);
         let (mut lo, mut hi) = (0u64, self.entries);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -709,6 +709,44 @@ impl ReifierFile {
                 hi = mid;
             }
         }
+        lo
+    }
+
+    /// Index of the first entry in `graph` with `term_hash >= hash`, or [`Self::entries`]
+    /// if no such entry exists.
+    #[inline]
+    pub(crate) fn lower_bound_index(&self, graph: Id, hash: u64) -> u64 {
+        self.lower_bound(graph.0, hash)
+    }
+
+    /// Count all `(reifier_id, triple_term_id)` entries in `graph` matching `hash`
+    /// using binary search without allocating.
+    pub fn count(&self, graph: Id, hash: u64) -> u64 {
+        let lo = self.lower_bound(graph.0, hash);
+        if lo >= self.entries {
+            return 0;
+        }
+        let e = self.entry(lo);
+        if e[0] != graph.0 || e[1] != hash {
+            return 0;
+        }
+        let target = (graph.0, hash);
+        let (mut l, mut r) = (lo + 1, self.entries);
+        while l < r {
+            let mid = l + (r - l) / 2;
+            let em = self.entry(mid);
+            if (em[0], em[1]) <= target {
+                l = mid + 1;
+            } else {
+                r = mid;
+            }
+        }
+        l - lo
+    }
+
+    /// Iterate all `(reifier_id, triple_term_id)` pairs in `graph` matching `hash`.
+    pub fn lookup(&self, graph: Id, hash: u64) -> LookupIter<'_> {
+        let lo = self.lower_bound(graph.0, hash);
         LookupIter {
             file: self,
             graph: graph.0,
@@ -1298,5 +1336,46 @@ mod tests {
         let loaded = Loaded::open(dir.path(), Some(&info), 2);
         assert!(loaded.file.is_none() && !loaded.is_indexed());
         assert!(loaded.missing.as_deref().unwrap().contains("checksum"));
+    }
+
+    #[test]
+    fn reifier_file_count_matches_lookup_across_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = vec![
+            [1, 10, 100, 1000],
+            [1, 20, 101, 1001],
+            [1, 20, 102, 1001],
+            [1, 20, 103, 1002],
+            [2, 20, 101, 1001],
+            [2, 99, 104, 1003],
+            [2, 99, 105, 1004],
+        ];
+        write_sorted(dir.path(), rows.len() as u64, |emit| {
+            for &r in &rows {
+                emit(r)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let file = ReifierFile::open(dir.path()).unwrap().unwrap();
+        for (g, h, expected) in [
+            (0, 10, 0),
+            (1, 5, 0),
+            (1, 10, 1),
+            (1, 15, 0),
+            (1, 20, 3),
+            (1, 99, 0),
+            (2, 10, 0),
+            (2, 20, 1),
+            (2, 99, 2),
+            (3, 99, 0),
+        ] {
+            assert_eq!(file.count(Id(g), h), expected, "g={g} h={h}");
+            assert_eq!(
+                file.lookup(Id(g), h).count() as u64,
+                expected,
+                "lookup g={g} h={h}"
+            );
+        }
     }
 }

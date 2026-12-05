@@ -3156,7 +3156,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
                 seen_patterns,
                 seen_view_patterns,
             )),
-            Expr::In(a, list) => list.iter().fold(
+            Expr::In(a, list, _) => list.iter().fold(
                 expr_extra_bytes(
                     a,
                     charge_node,
@@ -3426,6 +3426,13 @@ enum State {
         /// The reader's decoded storage, which it keeps between pulls.
         charge: OwnedCharge,
     },
+    /// Selective `rdf:reifies` triple-term scan streaming over `reifiers.bin` and
+    /// `Delta::reifiers_ins` without materializing the candidate range.
+    ReifierScan {
+        spec: Box<super::plan::ReifierScanSpec>,
+        reader: exec::ReifierScanReader,
+        base_desc: String,
+    },
     /// Worst-case optimal Leapfrog Triejoin over sorted permutation tries, streaming
     /// batches directly with zero intermediate tuple materialization.
     MultiwayJoin {
@@ -3551,7 +3558,7 @@ fn load_eager(
     vars: &[VarId],
     order: &[VarId],
 ) -> Result<Buffer> {
-    if ctx.graphs.is_some() {
+    if ctx.should_redact_plan() {
         info.redact();
     }
     info.time_ms = current.time_ms;
@@ -3745,7 +3752,7 @@ fn planned_graph_cursor(ctx: &Ctx, mut node: &Node) -> Result<CursorPlan> {
     // Termination can add a fidelity marker without another allocation decision.
     held.grow_by(size_of::<super::PlanFidelity>() as u64)?;
     let mut operator = exec::graph_diagnostics::leaf(ctx, node, &mut held, None)?;
-    if ctx.graphs.is_some() {
+    if ctx.should_redact_plan() {
         operator.redact();
     }
     let mut children = crate::access::PreparationBuffer::new(preparation)?;
@@ -3802,6 +3809,7 @@ fn supported(kind: &Kind) -> bool {
             | Kind::Extend(..)
             | Kind::CountFilterScan { .. }
             | Kind::PatternScan(_)
+            | Kind::ReifierScan(_)
             | Kind::MultiwayJoin(_)
     )
 }
@@ -4001,7 +4009,7 @@ fn output_order(
         Kind::Values(table) => table.sorted.clone(),
         Kind::SharedValues(table) => table.sorted.clone(),
         // Pairs come in subject order and each subject's predicates in order.
-        Kind::PatternScan(_) | Kind::MultiwayJoin(_) => node.sorted.clone(),
+        Kind::PatternScan(_) | Kind::ReifierScan(_) | Kind::MultiwayJoin(_) => node.sorted.clone(),
         Kind::Path { .. } if walk::eligible(node) => walk::order(node),
         // Keys come in index order, one row each.
         Kind::GroupCountScan { key, .. } => vec![*key],
@@ -4216,7 +4224,7 @@ impl Operator {
             // the table the scan reads, as the eager plan names it
             info.description = format!("{} {}", info.description, spec.uses.note());
         }
-        if ctx.graphs.is_some() {
+        if ctx.should_redact_plan() {
             info.redact();
         }
         info.actual_rows = 0;
@@ -4642,6 +4650,11 @@ impl Operator {
                     spec: spec.clone(),
                     charge: OwnedCharge::new(ctx, 0)?,
                 },
+                Kind::ReifierScan(spec) => State::ReifierScan {
+                    reader: exec::ReifierScanReader::new(spec),
+                    spec: spec.clone(),
+                    base_desc: info.description.clone(),
+                },
                 Kind::MultiwayJoin(spec) => {
                     let base_bytes = super::join::leapfrog::LeapfrogJoin::estimated_state_bytes(
                         &ctx.snap, spec, true,
@@ -4756,7 +4769,7 @@ impl Operator {
         shape.sorted.clone_from(&child.order);
         node.children = vec![shape];
         let mut info = exec::describe_node(ctx, &node);
-        if ctx.graphs.is_some() {
+        if ctx.should_redact_plan() {
             info.redact();
         }
         info.actual_rows = 0;
@@ -4905,7 +4918,7 @@ impl Operator {
         }
         let described = |node: &Node| {
             let mut d = exec::describe(ctx, node);
-            if ctx.graphs.is_some() {
+            if ctx.should_redact_plan() {
                 d.redact();
             }
             d.children
@@ -4921,7 +4934,7 @@ impl Operator {
                 .collect(),
             State::SpatialKnn(knn) => {
                 let mut d = exec::describe(ctx, knn.template());
-                if ctx.graphs.is_some() {
+                if ctx.should_redact_plan() {
                     d.redact();
                 }
                 vec![eager(d, "template run per candidate batch", false)]
@@ -5035,10 +5048,14 @@ impl Operator {
         if self.info.counters.is_some() {
             plan.operator.counters.clone_from(&self.info.counters);
         }
-        // An expanding, whole-input, or fallback-switching kernel notes its runs in its description.
+        // An expanding, whole-input, reifier-scan, or fallback-switching kernel notes its runs in its description.
         if matches!(
             self.state,
-            State::Expand(_) | State::Whole(_) | State::VectorOrder(_) | State::IndexTopK(_)
+            State::Expand(_)
+                | State::Whole(_)
+                | State::VectorOrder(_)
+                | State::IndexTopK(_)
+                | State::ReifierScan { .. }
         ) && plan.operator.description != self.info.description
         {
             plan.operator.description.clone_from(&self.info.description);
@@ -5324,7 +5341,7 @@ impl Operator {
             let batch = match &mut self.state {
                 State::Scalar(node) => {
                     let (mut output, mut info) = exec::execute_owned(ctx, node)?;
-                    if ctx.graphs.is_some() {
+                    if ctx.should_redact_plan() {
                         info.redact();
                     }
                     // the scans a count over key runs read itself
@@ -5441,7 +5458,7 @@ impl Operator {
                         self.info.description = description;
                     }
                     // A graph view's plan tells nothing a kernel saw of other graphs.
-                    if ctx.graphs.is_some() {
+                    if ctx.should_redact_plan() {
                         self.info.redact();
                     }
                     self.done = whole.done();
@@ -5455,7 +5472,7 @@ impl Operator {
                     if let Some(description) = expand.description() {
                         self.info.description = description;
                     }
-                    if ctx.graphs.is_some() {
+                    if ctx.should_redact_plan() {
                         self.info.redact();
                     }
                     let input = self.children.last().is_none_or(|c| c.done);
@@ -5537,6 +5554,20 @@ impl Operator {
                         cap,
                         &mut |bytes| charge.resize(bytes),
                     )?;
+                    b.reconcile()?;
+                    Some(b)
+                }
+                State::ReifierScan {
+                    spec,
+                    reader,
+                    base_desc,
+                } => {
+                    let mut b = Buffer::new(ctx, &self.vars, cap)?;
+                    self.done = reader.fill_batch(ctx, spec, &self.vars, &mut b.table, cap)?;
+                    if !ctx.should_redact_plan() {
+                        self.info.description =
+                            format!("{base_desc} [probed {} reifier candidates]", reader.probed);
+                    }
                     b.reconcile()?;
                     Some(b)
                 }

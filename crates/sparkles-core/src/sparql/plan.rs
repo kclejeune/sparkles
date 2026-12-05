@@ -661,8 +661,33 @@ pub enum Kind {
     PatternCount(Box<super::patternplan::PatternCountSpec>),
     /// `spk:hasPredicate` read from the predicate patterns
     PatternScan(Box<super::patternplan::PatternScanSpec>),
+    /// Selective `rdf:reifies` triple-term scan via `reifiers.bin` and `Delta::reifiers_ins`
+    ReifierScan(Box<ReifierScanSpec>),
     /// Worst-case optimal multiway Leapfrog Triejoin over sorted permutation tries
     MultiwayJoin(Box<super::join::leapfrog::MultiwayJoinSpec>),
+}
+
+/// Selective pushdown of an asserted `rdf:reifies` triple pattern paired with a
+/// top-level constant IRI endpoint inside its triple term, probing `reifiers.bin`
+/// and `Delta::reifiers_ins` in a single known graph.
+#[derive(Clone, Debug)]
+pub struct ReifierScanSpec {
+    /// Known graph to probe (`Id::DEFAULT_GRAPH` for the default graph, or a named graph).
+    pub graph: Id,
+    /// Store id of `rdf:reifies`.
+    pub reifies: Id,
+    /// Reifier subject term (outer triple pattern subject): variable or constant.
+    pub reifier: PathEnd,
+    /// Triple-term component patterns `[subject, predicate, object]`.
+    pub parts: [PathEnd; 3],
+    /// Exact expected IRI strings for any constant IRI components in `parts`
+    /// `[subject, predicate, object]`, verified directly on decoded triple terms
+    /// before interning components into query-local storage.
+    pub expected_iris: [Option<Arc<str>>; 3],
+    /// 64-bit `reifiers::term_hash` of the selected top-level IRI endpoint to probe.
+    pub probe_hash: u64,
+    /// Source triple pattern for `PlanRefs` / EXPLAIN diagnostics.
+    pub src: Option<Arc<PlanPattern>>,
 }
 
 #[derive(Clone)]
@@ -857,6 +882,7 @@ impl Node {
             Kind::AlgoCall(_) => "AlgoCall",
             Kind::PatternCount(_) => "PatternCount",
             Kind::PatternScan(_) => "PatternScan",
+            Kind::ReifierScan(_) => "ReifierScan",
             Kind::MultiwayJoin(_) => "MultiwayJoin",
         }
     }
@@ -3806,6 +3832,284 @@ impl<'a> Planner<'a> {
         n
     }
 
+    /// Fuse eligible `(reifier, rdf:reifies, <<( s p o )>>)` triple patterns in a single
+    /// known graph with a selective top-level constant IRI endpoint into [`Kind::ReifierScan`],
+    /// probing `reifiers.bin` and `Delta::reifiers_ins` directly instead of scanning all
+    /// reified triples and unpacking every candidate.
+    fn fuse_reifier_scans(
+        &self,
+        triples: &mut PlanningVec<Triple>,
+        unpacks: &mut PlanningVec<UnpackItem>,
+        paths: &PlanningVec<PathItem>,
+        nodes: &mut PlanningVec<Node>,
+        filters: &[Expr],
+    ) -> Result<()> {
+        if unpacks.is_empty()
+            || self.ctx.local_facts
+            || !self.ctx.snap.generation.reifiers.is_indexed()
+        {
+            return Ok(());
+        }
+        let check_controls = || -> Result<()> {
+            self.ctx.check()?;
+            if let Some(held) = self.branch_payload.borrow().as_ref() {
+                held.preparation().check()?;
+            }
+            Ok(())
+        };
+        check_controls()?;
+        let Some(reifies_id) = self.ctx.snap.lookup_key(crate::reifiers::RDF_REIFIES_KEY) else {
+            return Ok(());
+        };
+        let snap = &self.ctx.snap;
+
+        let mut ti = 0usize;
+        while ti < triples.len() {
+            check_controls()?;
+            let t = &triples[ti];
+            if t.t[1] != PT::C(reifies_id) {
+                ti += 1;
+                continue;
+            }
+            let PT::V(t_var) = t.t[2] else {
+                ti += 1;
+                continue;
+            };
+            if t.t[0] == PT::V(t_var) {
+                ti += 1;
+                continue;
+            }
+            if let PT::C(sid) = t.t[0]
+                && self.ctx.unknown_const(sid)
+            {
+                ti += 1;
+                continue;
+            }
+            let Some(ui) = unpacks.iter().position(|u| u.t == t_var) else {
+                ti += 1;
+                continue;
+            };
+            // Ensure `t_var` is consumed solely by this unpack item.
+            let used_elsewhere = triples.iter().enumerate().any(|(j, other)| {
+                (j != ti && other.t.contains(&PT::V(t_var)))
+                    || matches!(other.graph, ActiveGraph::Var(g) if g == t_var)
+            }) || paths.iter().any(|p| {
+                p.s == PT::V(t_var)
+                    || p.o == PT::V(t_var)
+                    || matches!(p.graph, ActiveGraph::Var(g) if g == t_var)
+            }) || nodes.iter().any(|n| n.vars.contains(&t_var))
+                || unpacks.iter().enumerate().any(|(j, other)| {
+                    (j != ui && other.t == t_var) || other.parts.contains(&PT::V(t_var))
+                })
+                || filters.iter().any(|f| {
+                    f.visit_vars(&mut |v| if v == t_var { Err(()) } else { Ok(()) })
+                        .is_err()
+                });
+            if used_elsewhere {
+                ti += 1;
+                continue;
+            }
+            let Some((gf, None)) = self.graph_filter(&t.graph)? else {
+                ti += 1;
+                continue;
+            };
+            let graph = match gf {
+                GraphFilter::One(g) => Id(g),
+                GraphFilter::Default => Id::DEFAULT_GRAPH,
+                _ => {
+                    ti += 1;
+                    continue;
+                }
+            };
+            let u = &unpacks[ui];
+
+            // Probe eligibility and selectivity using checked key access and controlled
+            // hashing before allocating any `Arc<str>`, variable vector, or description.
+            let probe_endpoint = |pt: PT| -> Result<Option<(u64, u64, usize)>> {
+                let PT::C(id) = pt else {
+                    return Ok(None);
+                };
+                self.ctx.with_checked_iri_bytes(id, |iri| {
+                    let hash = crate::reifiers::term_hash_controlled(iri, check_controls)?;
+                    let base = snap
+                        .generation
+                        .reifiers
+                        .file
+                        .as_ref()
+                        .map_or(0, |f| f.count(graph, hash));
+                    let delta =
+                        snap.delta.reifiers_ins.count_range(
+                            [graph.0, hash, 0, 0]..=[graph.0, hash, u64::MAX, u64::MAX],
+                        ) as u64;
+                    Ok((hash, base.saturating_add(delta), iri.len()))
+                })
+            };
+            let probe_s = probe_endpoint(u.parts[0])?;
+            let probe_o = probe_endpoint(u.parts[2])?;
+            let (probe_hash, candidates) = match (probe_s, probe_o) {
+                (Some((hs, cs, _)), Some((ho, co, _))) => {
+                    if co < cs {
+                        (ho, co)
+                    } else {
+                        (hs, cs)
+                    }
+                }
+                (Some((hs, cs, _)), None) => (hs, cs),
+                (None, Some((ho, co, _))) => (ho, co),
+                (None, None) => {
+                    ti += 1;
+                    continue;
+                }
+            };
+
+            let count_prefix = |perm: Perm, prefix: &[u64]| -> Result<u64> {
+                if let Some(held) = self.branch_payload.borrow().as_ref() {
+                    let (n, _) = snap.count_prepared_with_work(perm, prefix, held.preparation())?;
+                    Ok(n)
+                } else {
+                    snap.count(perm, prefix)
+                }
+            };
+            let selective = match t.t[0] {
+                PT::C(sid) => {
+                    let scan_est = count_prefix(Perm::Gspo, &[graph.0, sid.0, reifies_id.0])?;
+                    (candidates == 0 && scan_est > 0) || candidates.saturating_mul(2) < scan_est
+                }
+                PT::V(_) => {
+                    if candidates == 0 || candidates <= 64 {
+                        true
+                    } else {
+                        let g_count = count_prefix(Perm::Gspo, &[graph.0])?;
+                        let p_count = match snap.predicate_count(Perm::Pso, &[reifies_id.0]) {
+                            Some(n) => n,
+                            None => count_prefix(Perm::Pso, &[reifies_id.0])?,
+                        };
+                        let scan_est = g_count.min(p_count);
+                        candidates.saturating_mul(2) <= scan_est
+                    }
+                }
+            };
+            if !selective {
+                ti += 1;
+                continue;
+            }
+
+            let iri_p_len = match u.parts[1] {
+                PT::C(id) => self.ctx.with_checked_iri_bytes(id, |iri| Ok(iri.len()))?,
+                PT::V(_) => None,
+            };
+            let arc_header = 2 * size_of::<usize>();
+            let mut iri_bytes = 0usize;
+            for len in [probe_s.map(|x| x.2), iri_p_len, probe_o.map(|x| x.2)]
+                .into_iter()
+                .flatten()
+            {
+                iri_bytes = iri_bytes
+                    .checked_add(arc_header)
+                    .and_then(|n| n.checked_add(len))
+                    .ok_or_else(|| self.ctx.memory_exceeded(u64::MAX))?;
+            }
+            let mut var_buf = [0u32; 4];
+            let mut var_len = 0usize;
+            for pt in [t.t[0], u.parts[0], u.parts[1], u.parts[2]] {
+                if let PT::V(v) = pt
+                    && !var_buf[..var_len].contains(&v)
+                {
+                    var_buf[var_len] = v;
+                    var_len += 1;
+                }
+            }
+
+            // Admit the spec, expected IRI strings (including Arc headers), and exact
+            // node metadata storage before constructing any of them.
+            self.admit_payload(|layout| {
+                layout.slots::<ReifierScanSpec>(1)?;
+                layout.add(iri_bytes)?;
+                layout.slots::<VarId>(var_len * 2)?;
+                layout.map::<VarId, f64>(var_len)
+            })?;
+            let desc = self.reifier_scan_desc(t.t[0], u.parts)?;
+
+            let materialize_iri = |pt: PT| -> Result<Option<Arc<str>>> {
+                let PT::C(id) = pt else {
+                    return Ok(None);
+                };
+                self.ctx.with_checked_iri_bytes(id, |iri| {
+                    let s = std::str::from_utf8(iri)
+                        .map_err(|_| Error::Corrupt("invalid UTF-8 IRI in vocabulary".into()))?;
+                    Ok(Arc::<str>::from(s))
+                })
+            };
+            let expected_iris = [
+                if probe_s.is_some() {
+                    materialize_iri(u.parts[0])?
+                } else {
+                    None
+                },
+                if iri_p_len.is_some() {
+                    materialize_iri(u.parts[1])?
+                } else {
+                    None
+                },
+                if probe_o.is_some() {
+                    materialize_iri(u.parts[2])?
+                } else {
+                    None
+                },
+            ];
+
+            let to_end = |pt: PT| match pt {
+                PT::C(id) => PathEnd::Const(id),
+                PT::V(v) => PathEnd::Var(v),
+            };
+            let reifier = to_end(t.t[0]);
+            let parts = u.parts.map(to_end);
+            let mut vars = Vec::with_capacity(var_len);
+            vars.extend_from_slice(&var_buf[..var_len]);
+            let spec = ReifierScanSpec {
+                graph,
+                reifies: reifies_id,
+                reifier,
+                parts,
+                expected_iris,
+                probe_hash,
+                src: t.src.clone(),
+            };
+            let est = candidates as f64;
+            let node = Node::leaf(Kind::ReifierScan(Box::new(spec)), vars, est, desc);
+            nodes.push(node)?;
+            triples.remove(ti);
+            unpacks.remove(ui);
+        }
+        Ok(())
+    }
+
+    fn reifier_scan_desc(&self, reifier: PT, parts: [PT; 3]) -> Result<String> {
+        let mut active = self.branch_payload.borrow_mut();
+        let Some(held) = active.as_mut() else {
+            return Ok(format!(
+                "{} rdf:reifies <<( {} {} {} )>>",
+                self.pt_str(&reifier),
+                self.pt_str(&parts[0]),
+                self.pt_str(&parts[1]),
+                self.pt_str(&parts[2]),
+            ));
+        };
+        let preparation = held.preparation().clone();
+        let mut text = PreparationText::new(&preparation)?;
+        self.write_checked_plan_term(&mut text, &preparation, reifier)?;
+        text.push_str(" rdf:reifies <<( ")?;
+        self.write_checked_plan_term(&mut text, &preparation, parts[0])?;
+        text.push_str(" ")?;
+        self.write_checked_plan_term(&mut text, &preparation, parts[1])?;
+        text.push_str(" ")?;
+        self.write_checked_plan_term(&mut text, &preparation, parts[2])?;
+        text.push_str(" )>>")?;
+        let (desc, desc_credit) = text.finish()?;
+        held.merge(desc_credit);
+        Ok(desc)
+    }
+
     /// `GRAPH ?g { P }` can bind ?g as a scan column when P is a plain join group that
     /// does not mention ?g itself.
     fn simple_graph_group(&self, name: &NamedNodePattern, inner: &GraphPattern) -> bool {
@@ -4679,6 +4983,11 @@ impl<'a> Planner<'a> {
                 binds.push((v, c))?;
             }
         }
+
+        // Selective reifier index pushdown: fuse an explicit asserted `rdf:reifies`
+        // pattern in a single known graph with its top-level constant-IRI triple-term
+        // unpack into a direct `reifiers.bin` / `Delta::reifiers_ins` probe.
+        self.fuse_reifier_scans(&mut triples, &mut unpacks, &paths, &mut nodes, &filters)?;
 
         // A FILTER of the group tests the join of all its elements. It can run earlier, on
         // part of the join, when each of its variables has its final value there. A
@@ -5584,8 +5893,11 @@ impl<'a> Planner<'a> {
                         .iter()
                         .map(|n| Expr::Const(self.ctx.intern_term(&Term::NamedNode(n.clone()))))
                         .collect();
-                    let filters =
-                        vec![Expr::Not(Box::new(Expr::In(Box::new(Expr::Var(pv)), list)))];
+                    let filters = vec![Expr::Not(Box::new(Expr::in_expr(
+                        self.ctx,
+                        Box::new(Expr::Var(pv)),
+                        list,
+                    )))];
                     if let Some(built) = built {
                         self.retain_planning(built);
                     }
@@ -8760,7 +9072,7 @@ fn substitute(e: &mut Expr, v: VarId, c: Id) -> Result<()> {
             substitute(b, v, c)?;
         }
         Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => substitute(a, v, c)?,
-        Expr::In(a, l) => {
+        Expr::In(a, l, _) => {
             substitute(a, v, c)?;
             for e in l {
                 substitute(e, v, c)?;
@@ -9427,5 +9739,328 @@ impl Planner<'_> {
             acc = self.place_filters(join(acc, p, self.ctx), filters)?;
         }
         Ok(acc)
+    }
+}
+
+#[cfg(test)]
+mod reifier_checked_planning_tests {
+    use super::*;
+    use crate::access::Preparation;
+    use crate::reifiers::RDF_REIFIES;
+    use crate::sparql::QueryOptions;
+    use crate::sparql::update::update;
+    use crate::store::{Store, StoreOptions};
+    use crate::task::Control;
+    use oxrdf::NamedNode;
+
+    #[test]
+    fn checked_reifier_fusion_admits_before_allocating_and_avoids_copy_when_rejected() {
+        let store = Store::in_memory(StoreOptions::default());
+        let long_iri = format!("urn:long-endpoint:{}", "x".repeat(128 << 10));
+        let mut ins = String::from("INSERT DATA {\n");
+        for i in 0..20 {
+            ins.push_str(&format!(
+                "  <urn:c_{i}> <{RDF_REIFIES}> <<( <{long_iri}> <urn:p> <urn:o_{i}> )>> .\n"
+            ));
+        }
+        ins.push('}');
+        update(&store, &ins, &QueryOptions::default()).unwrap();
+
+        let make_inputs = |planner: &Planner<'_>, ctx: &Ctx, reifier: PT| {
+            let reifies_id =
+                ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(RDF_REIFIES)));
+            let long_id =
+                ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(long_iri.clone())));
+            let t_var = ctx.var(" tt");
+            let p_var = ctx.var("p");
+            let o_var = ctx.var("o");
+            let mut triples = planner.planning_vec::<Triple>().unwrap();
+            triples
+                .push(Triple {
+                    t: [reifier, PT::C(reifies_id), PT::V(t_var)],
+                    graph: ActiveGraph::Default,
+                    src: None,
+                })
+                .unwrap();
+            let mut unpacks = planner.planning_vec::<UnpackItem>().unwrap();
+            unpacks
+                .push(UnpackItem {
+                    t: t_var,
+                    parts: [PT::C(long_id), PT::V(p_var), PT::V(o_var)],
+                })
+                .unwrap();
+            let paths = planner.planning_vec::<PathItem>().unwrap();
+            let nodes = planner.planning_vec::<Node>().unwrap();
+            (triples, unpacks, paths, nodes)
+        };
+
+        // Case 1 (rejected after count): constant reifier `<urn:c_0>` has scan_est=1 while
+        // the 128 KiB endpoint has 20 candidates, so selectivity declines. Under a tight
+        // 64 KiB Preparation budget, checked fusion must succeed without copying the
+        // 128 KiB IRI or consuming additional Preparation credit.
+        let prep_rej = Preparation::new(Control::none(), 64 << 10).unwrap();
+        let base_rej = prep_rej.inner_used();
+        let mut ctx_rej = Ctx::new(store.snapshot());
+        ctx_rej.source_preparation = Some(prep_rej.clone());
+        let c0_id = ctx_rej.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:c_0")));
+        let planner_rej = Planner::new(&ctx_rej);
+        planner_rej
+            .branch_payload
+            .replace(Some(prep_rej.reserve(0).unwrap()));
+        let (mut triples_rej, mut unpacks_rej, paths_rej, mut nodes_rej) =
+            make_inputs(&planner_rej, &ctx_rej, PT::C(c0_id));
+        let used_before_rej = prep_rej.inner_used();
+        let (res_rej, largest_rej) = {
+            let mut result = None;
+            let largest = crate::test_alloc::record_largest(|| {
+                result = Some(planner_rej.fuse_reifier_scans(
+                    &mut triples_rej,
+                    &mut unpacks_rej,
+                    &paths_rej,
+                    &mut nodes_rej,
+                    &[],
+                ));
+            });
+            (result.unwrap(), largest)
+        };
+        res_rej.expect("rejected fusion should decline cleanly under tight cap");
+        assert!(nodes_rej.is_empty());
+        assert_eq!(triples_rej.len(), 1);
+        assert_eq!(unpacks_rej.len(), 1);
+        assert_eq!(
+            prep_rej.inner_used(),
+            used_before_rej,
+            "declined fusion must not retain Preparation credit"
+        );
+        assert!(
+            largest_rej < (64 << 10),
+            "rejected reifier fusion allocated {largest_rej} bytes before declining"
+        );
+        drop((triples_rej, unpacks_rej, paths_rej, nodes_rej));
+        planner_rej.branch_payload.replace(None);
+        assert_eq!(prep_rej.inner_used(), base_rej);
+
+        // Case 2 (accepted after count, tight 64 KiB Preparation cap): variable reifier `?c`
+        // selects ReifierScan, which must refuse in `admit_payload` BEFORE copying the
+        // 128 KiB IRI into an `Arc<str>` or description string.
+        let prep_acc = Preparation::new(Control::none(), 64 << 10).unwrap();
+        let base_acc = prep_acc.inner_used();
+        let mut ctx_acc = Ctx::new(store.snapshot());
+        ctx_acc.source_preparation = Some(prep_acc.clone());
+        let c_var = ctx_acc.var("c");
+        let planner_acc = Planner::new(&ctx_acc);
+        planner_acc
+            .branch_payload
+            .replace(Some(prep_acc.reserve(0).unwrap()));
+        let (mut triples_acc, mut unpacks_acc, paths_acc, mut nodes_acc) =
+            make_inputs(&planner_acc, &ctx_acc, PT::V(c_var));
+        let (res_acc, largest_acc) = {
+            let mut result = None;
+            let largest = crate::test_alloc::record_largest(|| {
+                result = Some(planner_acc.fuse_reifier_scans(
+                    &mut triples_acc,
+                    &mut unpacks_acc,
+                    &paths_acc,
+                    &mut nodes_acc,
+                    &[],
+                ));
+            });
+            (result.unwrap(), largest)
+        };
+        assert!(
+            matches!(res_acc, Err(Error::BudgetExceeded(_))),
+            "expected BudgetExceeded before allocating 128 KiB ReifierScan payload, got {res_acc:?}"
+        );
+        assert!(
+            largest_acc < (64 << 10),
+            "accepted reifier fusion allocated {largest_acc} bytes before refusing"
+        );
+        drop((triples_acc, unpacks_acc, paths_acc, nodes_acc));
+        planner_acc.branch_payload.replace(None);
+        assert_eq!(prep_acc.inner_used(), base_acc);
+
+        // Case 3 (accepted under generous Preparation cap): verify both expected_iris and
+        // description are charged to Preparation and released when dropped.
+        let prep_ok = Preparation::new(Control::none(), 1 << 20).unwrap();
+        let base_ok = prep_ok.inner_used();
+        let mut ctx_ok = Ctx::new(store.snapshot());
+        ctx_ok.source_preparation = Some(prep_ok.clone());
+        let c_var_ok = ctx_ok.var("c");
+        let planner_ok = Planner::new(&ctx_ok);
+        planner_ok
+            .branch_payload
+            .replace(Some(prep_ok.reserve(0).unwrap()));
+        let (mut triples_ok, mut unpacks_ok, paths_ok, mut nodes_ok) =
+            make_inputs(&planner_ok, &ctx_ok, PT::V(c_var_ok));
+        planner_ok
+            .fuse_reifier_scans(
+                &mut triples_ok,
+                &mut unpacks_ok,
+                &paths_ok,
+                &mut nodes_ok,
+                &[],
+            )
+            .expect("generous cap must admit ReifierScan");
+        assert_eq!(nodes_ok.len(), 1);
+        assert_eq!(nodes_ok[0].operator(), "ReifierScan");
+        assert!(
+            prep_ok.inner_used() >= base_ok + (256 << 10),
+            "Preparation must charge both 128 KiB Arc<str> and 128 KiB desc, got {}",
+            prep_ok.inner_used()
+        );
+        drop((triples_ok, unpacks_ok, paths_ok, nodes_ok));
+        planner_ok.branch_payload.replace(None);
+        assert_eq!(prep_ok.inner_used(), base_ok);
+
+        // Case 4 (full checked planner end-to-end via plan_admitted_for_test):
+        let q_full =
+            format!("SELECT ?c ?p ?o WHERE {{ ?c <{RDF_REIFIES}> <<( <urn:o_0> ?p ?o )>> }}");
+        let parsed_full = super::super::parse_query(&q_full, None, &[]).unwrap();
+        let gp_full = match &parsed_full {
+            spargebra::Query::Select { pattern, .. } => pattern,
+            _ => unreachable!(),
+        };
+        let prep_full = Preparation::new(Control::none(), 256 << 10).unwrap();
+        let mut ctx_full = Ctx::new(store.snapshot());
+        ctx_full.source_preparation = Some(prep_full.clone());
+        let mut planner_full = Planner::new(&ctx_full);
+        let plan_full = planner_full
+            .plan_admitted_for_test(gp_full, &prep_full)
+            .expect("full checked planning of selective reifier scan must succeed");
+        fn has_reifier_scan(n: &Node) -> bool {
+            n.operator() == "ReifierScan" || n.children.iter().any(has_reifier_scan)
+        }
+        assert!(has_reifier_scan(&plan_full));
+    }
+
+    #[test]
+    fn checked_reifier_fusion_counts_cold_partial_base_range_under_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let long_iri = format!("urn:cold-long-endpoint:{}", "x".repeat(128 << 10));
+        let mut ins = String::from("INSERT DATA {\n");
+        // Insert noise triples before and after `<urn:c_0>` in the default graph so the
+        // GSPO lookup for `(default_graph, <urn:c_0>, rdf:reifies)` hits a partial base block.
+        for i in 0..300 {
+            ins.push_str(&format!("  <urn:a_{i:04}> <urn:noise> <urn:v_{i:04}> .\n"));
+        }
+        for i in 0..20 {
+            ins.push_str(&format!(
+                "  <urn:c_{i}> <{RDF_REIFIES}> <<( <{long_iri}> <urn:p> <urn:o_{i}> )>> .\n"
+            ));
+        }
+        for i in 0..300 {
+            ins.push_str(&format!("  <urn:z_{i:04}> <urn:noise> <urn:v_{i:04}> .\n"));
+        }
+        ins.push('}');
+        update(&store, &ins, &QueryOptions::default()).unwrap();
+        store.compact().unwrap();
+        drop(store);
+
+        let setup = |dir_path: &std::path::Path, cap: u64| {
+            let cold = Store::open(dir_path, StoreOptions::default()).unwrap();
+            let snap = cold.snapshot();
+            assert!(snap.generation.reifiers.file.is_some());
+            let prep = Preparation::new(Control::none(), cap).unwrap();
+            let mut ctx = Ctx::new(snap);
+            ctx.source_preparation = Some(prep.clone());
+            let reifies_id =
+                ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(RDF_REIFIES)));
+            let long_id =
+                ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(long_iri.clone())));
+            let c0_id = ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:c_0")));
+            let t_var = ctx.var(" tt");
+            let p_var = ctx.var("p");
+            let o_var = ctx.var("o");
+            (
+                cold, prep, ctx, reifies_id, long_id, c0_id, t_var, p_var, o_var,
+            )
+        };
+
+        // 1. Cold partial base range under a 64 KiB cap (smaller than 128 KiB `<long_iri>`):
+        //    prepared count succeeds within budget, selectivity declines without copying
+        //    `<long_iri>`, and transient count scratch is released.
+        {
+            let (_cold, prep, ctx, reifies_id, long_id, c0_id, t_var, p_var, o_var) =
+                setup(dir.path(), 64 << 10);
+            let planner = Planner::new(&ctx);
+            planner
+                .branch_payload
+                .replace(Some(prep.reserve(0).unwrap()));
+            let mut triples = planner.planning_vec::<Triple>().unwrap();
+            triples
+                .push(Triple {
+                    t: [PT::C(c0_id), PT::C(reifies_id), PT::V(t_var)],
+                    graph: ActiveGraph::Default,
+                    src: None,
+                })
+                .unwrap();
+            let mut unpacks = planner.planning_vec::<UnpackItem>().unwrap();
+            unpacks
+                .push(UnpackItem {
+                    t: t_var,
+                    parts: [PT::C(long_id), PT::V(p_var), PT::V(o_var)],
+                })
+                .unwrap();
+            let paths = planner.planning_vec::<PathItem>().unwrap();
+            let mut nodes = planner.planning_vec::<Node>().unwrap();
+            let used_before = prep.inner_used();
+            let (res, largest) = {
+                let mut out = None;
+                let max_alloc = crate::test_alloc::record_largest(|| {
+                    out = Some(planner.fuse_reifier_scans(
+                        &mut triples,
+                        &mut unpacks,
+                        &paths,
+                        &mut nodes,
+                        &[],
+                    ));
+                });
+                (out.unwrap(), max_alloc)
+            };
+            res.expect("cold partial base range decline should succeed within 64 KiB cap");
+            assert!(nodes.is_empty());
+            assert_eq!(prep.inner_used(), used_before);
+            assert!(
+                largest < (64 << 10),
+                "cold partial base decline allocated {largest} bytes"
+            );
+        }
+
+        // 2. Cold partial base range with only 32 bytes of Preparation headroom left:
+        //    must refuse with BudgetExceeded during the prepared count rather than doing
+        //    an unlimited cold edge-block decode.
+        {
+            let (_cold, prep, ctx, reifies_id, long_id, c0_id, t_var, p_var, o_var) =
+                setup(dir.path(), 64 << 10);
+            let planner = Planner::new(&ctx);
+            planner
+                .branch_payload
+                .replace(Some(prep.reserve(0).unwrap()));
+            let mut triples = planner.planning_vec::<Triple>().unwrap();
+            triples
+                .push(Triple {
+                    t: [PT::C(c0_id), PT::C(reifies_id), PT::V(t_var)],
+                    graph: ActiveGraph::Default,
+                    src: None,
+                })
+                .unwrap();
+            let mut unpacks = planner.planning_vec::<UnpackItem>().unwrap();
+            unpacks
+                .push(UnpackItem {
+                    t: t_var,
+                    parts: [PT::C(long_id), PT::V(p_var), PT::V(o_var)],
+                })
+                .unwrap();
+            let paths = planner.planning_vec::<PathItem>().unwrap();
+            let mut nodes = planner.planning_vec::<Node>().unwrap();
+            let _pin = prep.reserve(prep.room().saturating_sub(32)).unwrap();
+            let res =
+                planner.fuse_reifier_scans(&mut triples, &mut unpacks, &paths, &mut nodes, &[]);
+            assert!(
+                matches!(res, Err(Error::BudgetExceeded(_))),
+                "expected BudgetExceeded on cold partial base count with 32 B headroom, got {res:?}"
+            );
+        }
     }
 }

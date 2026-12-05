@@ -92,6 +92,7 @@ mod query_properties;
 mod rdfs_extension_calls;
 mod rdfs_jena;
 mod reasoning_admission;
+mod reifiers_and_in_hash;
 mod replication;
 mod retained_native_json;
 mod retained_position_replay;

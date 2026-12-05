@@ -338,6 +338,19 @@ pub(super) fn reads_ahead(ctx: &Ctx, node: &Node) -> bool {
     matches!(node.kind, Kind::Filter(_))
         && !ctx.calls_extensions
         && plain(node, &mut MAX_NODES.clone())
+        && !contains_reifier_scan(node, &mut MAX_NODES.clone())
+}
+
+/// A `ReifierScan` decodes arbitrarily large triple terms per candidate row, so a FILTER
+/// above it must honor its consumer's exact demand rather than scaling read-ahead batches
+/// on row-count heuristics alone.
+fn contains_reifier_scan(node: &Node, left: &mut usize) -> bool {
+    if *left == 0 {
+        return true;
+    }
+    *left -= 1;
+    matches!(node.kind, Kind::ReifierScan(_))
+        || node.children.iter().any(|c| contains_reifier_scan(c, left))
 }
 
 /// Whether a branch holds only operators whose order of evaluation nothing observes:
@@ -355,6 +368,7 @@ fn plain(node: &Node, left: &mut usize) -> bool {
         | Kind::GraphNames(_)
         | Kind::Empty
         | Kind::PatternScan(_)
+        | Kind::ReifierScan(_)
         | Kind::MultiwayJoin(_)
         | Kind::Join { .. }
         | Kind::Union
@@ -399,7 +413,7 @@ fn effect_free(expr: &Expr, left: &mut usize) -> bool {
         | Expr::Cmp(a, b, _)
         | Expr::Arith(a, b, _) => effect_free(a, left) && effect_free(b, left),
         Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => effect_free(a, left),
-        Expr::In(a, list) => effect_free(a, left) && list.iter().all(|e| effect_free(e, left)),
+        Expr::In(a, list, _) => effect_free(a, left) && list.iter().all(|e| effect_free(e, left)),
         Expr::If(a, b, c) => effect_free(a, left) && effect_free(b, left) && effect_free(c, left),
     }
 }
@@ -434,6 +448,7 @@ fn first_cost(node: &Node, want: f64, left: &mut usize) -> f64 {
         Kind::Scan(_)
         | Kind::RangeScan(..)
         | Kind::PatternScan(_)
+        | Kind::ReifierScan(_)
         | Kind::MultiwayJoin(_)
         | Kind::Values(_)
         | Kind::SharedValues(_)

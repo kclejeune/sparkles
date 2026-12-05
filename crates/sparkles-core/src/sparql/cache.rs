@@ -350,7 +350,7 @@ fn timeless(e: &Expr) -> bool {
         | Expr::Cmp(a, b, _)
         | Expr::Arith(a, b, _) => timeless(a) && timeless(b),
         Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => timeless(a),
-        Expr::In(a, l) => timeless(a) && l.iter().all(timeless),
+        Expr::In(a, l, _) => timeless(a) && l.iter().all(timeless),
         Expr::If(a, b, c) => timeless(a) && timeless(b) && timeless(c),
         Expr::Exists(_) => false,
         Expr::Const(_) | Expr::Lit(..) | Expr::Var(_) | Expr::Bound(_) => true,
@@ -777,6 +777,20 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
             for a in &spec.atoms {
                 let _ = write!(s, "{:?}{:?}{:?}{:?};", a.perm, a.prefix, a.cols, a.graph);
             }
+            true
+        }
+        Kind::ReifierScan(spec) => {
+            let has_local = std::iter::once(&spec.reifier)
+                .chain(spec.parts.iter())
+                .any(|p| matches!(p, super::plan::PathEnd::Const(id) if id.tag() == Tag::Local));
+            if has_local {
+                return false;
+            }
+            let _ = write!(
+                s,
+                "rs:{:?}:{:?}:{:?}:{:?}:{:x}",
+                spec.graph, spec.reifies, spec.reifier, spec.parts, spec.probe_hash
+            );
             true
         }
         Kind::Lateral(l) => {

@@ -2478,6 +2478,21 @@ impl Ctx {
         Ok(Some(owner))
     }
 
+    /// Reserve `bytes` as a releasable [`QueryMemoryLease`] tied to this query's memory
+    /// ledger, working identically both before and after [`Self::attach_owner`].
+    pub(crate) fn memory_lease(&self, bytes: u64) -> Result<QueryMemoryLease> {
+        self.check()?;
+        let ledger = self.memory();
+        let owner = ledger.owner(self.grant())?;
+        ledger.reserve(&owner, self.mem_limit, bytes, false)?;
+        Ok(QueryMemoryLease {
+            ledger: ledger.clone(),
+            owner,
+            bytes,
+            service: None,
+        })
+    }
+
     /// Charge `bytes` of state that outlives the call that builds it, such as a cache
     /// that belongs to the plan, in both accounting modes. The charge holds a weak owner,
     /// which avoids a plan and context reference cycle. A context that was never shared
@@ -3709,6 +3724,179 @@ impl Ctx {
     /// unless query-time reasoning derived facts with such terms.
     pub fn unknown_const(&self, id: Id) -> bool {
         id.tag() == Tag::Local && !self.local_facts
+    }
+
+    /// Whether plan diagnostics (estimates, counters, and raw candidate counts) must be
+    /// redacted because the query runs over a graph-restricted or pre-masked snapshot.
+    #[inline]
+    pub(super) fn should_redact_plan(&self) -> bool {
+        self.graphs.is_some() || self.snap.mask.is_some()
+    }
+
+    /// Look up an IRI's canonical `Id` in the requested vocabulary tiers without inserting
+    /// a new local entry or rebuilding sibling base vocabulary entries. Callers must only
+    /// pass `check_delta = true` when `iri.len() + 1 <= PREPARED_PROBE_BYTES` so delta
+    /// lookups stay on the indexed O(1) hash path and never traverse `dvocab` linearly.
+    pub(super) fn lookup_existing_iri_checked(
+        &self,
+        iri: &str,
+        check_base: bool,
+        check_delta: bool,
+        check_local: bool,
+    ) -> Result<Option<Id>> {
+        self.check()?;
+        if !check_base && !check_delta && !check_local {
+            return Ok(None);
+        }
+        let lookup_key_charged = |key: &[u8]| -> Result<Option<Id>> {
+            if check_base
+                && let Ok(i) = self
+                    .snap
+                    .generation
+                    .vocab
+                    .find_exact_controlled(key, |_| self.check())?
+            {
+                return Ok(Some(Id::vocab(i)));
+            }
+            if check_delta {
+                debug_assert!(key.len() <= crate::vocab::PREPARED_PROBE_BYTES);
+                if let Some(i) =
+                    self.snap
+                        .generation
+                        .dvocab
+                        .find_prepared(key, self.snap.dvocab_len, || self.check())?
+                {
+                    return Ok(Some(Id::delta(i)));
+                }
+            }
+            if check_local && let Some(i) = self.local.read().find(key) {
+                return Ok(Some(Id::local(i)));
+            }
+            Ok(None)
+        };
+
+        let len = iri
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
+        if len <= 256 {
+            let mut buf = [0u8; 256];
+            buf[0] = b'<';
+            buf[1..len].copy_from_slice(iri.as_bytes());
+            return lookup_key_charged(&buf[..len]);
+        }
+        let _scratch = self.charge(len as u64)?;
+        let mut key = Vec::new();
+        key.try_reserve_exact(len)
+            .map_err(|_| self.memory_exceeded(len as u64))?;
+        key.push(b'<');
+        key.extend_from_slice(iri.as_bytes());
+        lookup_key_charged(&key)
+    }
+
+    /// Check whether a stored IRI `Id` equals the exact string `iri`, without interning
+    /// into `ctx.local`, decoding an owned value, rebuilding sibling base vocabulary
+    /// entries, or scanning the delta vocabulary linearly.
+    pub(super) fn iri_id_matches_checked(&self, id: Id, iri: &str) -> Result<bool> {
+        self.check()?;
+        match id.tag() {
+            Tag::Delta => {
+                if id.payload() >= self.snap.dvocab_len {
+                    return Ok(false);
+                }
+                let expected = iri.as_bytes();
+                let mut matched = false;
+                self.snap.generation.dvocab.with(|vocab| -> Result<()> {
+                    let Some(key) = vocab.get(id.payload()) else {
+                        return Ok(());
+                    };
+                    if key.first() != Some(&b'<') || key.len() - 1 != expected.len() {
+                        return Ok(());
+                    }
+                    for (a, b) in key[1..].chunks(64 << 10).zip(expected.chunks(64 << 10)) {
+                        self.check()?;
+                        if a != b {
+                            return Ok(());
+                        }
+                    }
+                    matched = true;
+                    Ok(())
+                })?;
+                Ok(matched)
+            }
+            Tag::Local => {
+                let expected = iri.as_bytes();
+                let local = self.local.read();
+                let Some(key) = local.get(id.payload()) else {
+                    return Ok(false);
+                };
+                if key.first() != Some(&b'<') || key.len() - 1 != expected.len() {
+                    return Ok(false);
+                }
+                for (a, b) in key[1..].chunks(64 << 10).zip(expected.chunks(64 << 10)) {
+                    self.check()?;
+                    if a != b {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Tag::Vocab => {
+                let found = self.lookup_existing_iri_checked(iri, true, false, false)?;
+                Ok(found == Some(id))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Inspect the UTF-8 IRI bytes of `id` (without its leading `'<'` vocabulary tag)
+    /// under live request controls and charged vocabulary reconstruction scratch, without
+    /// allocating an owned `Term` or `String`. Returns `Ok(None)` if `id` is not an IRI.
+    pub(super) fn with_checked_iri_bytes<R>(
+        &self,
+        id: Id,
+        mut f: impl FnMut(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.check()?;
+        if self.kind(id) != TermKind::Iri {
+            return Ok(None);
+        }
+        match id.tag() {
+            Tag::Local => {
+                let local = self.local.read();
+                let Some(key) = local.get(id.payload()) else {
+                    return Ok(None);
+                };
+                if key.first() != Some(&b'<') {
+                    return Ok(None);
+                }
+                f(&key[1..]).map(Some)
+            }
+            Tag::Delta => {
+                if id.payload() >= self.snap.dvocab_len {
+                    return Ok(None);
+                }
+                self.snap.generation.dvocab.with(|vocab| {
+                    let Some(key) = vocab.get(id.payload()) else {
+                        return Ok(None);
+                    };
+                    if key.first() != Some(&b'<') {
+                        return Ok(None);
+                    }
+                    f(&key[1..]).map(Some)
+                })
+            }
+            Tag::Vocab => self
+                .with_controlled_vocab_key(id.payload(), |key| {
+                    if key.first() == Some(&b'<') {
+                        f(&key[1..]).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .map(Option::flatten),
+            _ => Ok(None),
+        }
     }
 
     /// Fallible variant of [`Ctx::intern_key`] that returns memory refusals without

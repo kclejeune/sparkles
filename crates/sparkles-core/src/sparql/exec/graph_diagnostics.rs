@@ -129,6 +129,7 @@ fn refs(ctx: &Ctx, node: &Node, held: &mut Reservation) -> Result<Option<Box<Pla
         Kind::Path { spec, .. } => pattern(spec.src.as_ref())?,
         Kind::PatternCount(spec) => pattern(spec.src.as_ref())?,
         Kind::PatternScan(spec) => pattern(spec.src.as_ref())?,
+        Kind::ReifierScan(spec) => pattern(spec.src.as_ref())?,
         Kind::MultiwayJoin(spec) => {
             for atom in &spec.atoms {
                 pattern(atom.src.as_ref())?;
@@ -248,5 +249,36 @@ pub(super) fn pending(ctx: &Ctx, node: &Node, preparation: &Preparation) -> Resu
         held.grow_by(size_of::<PlanFidelity>() as u64)?;
     }
     info.fidelity_mut().skipped = Some(reason);
+    Ok(info)
+}
+
+fn mark_prepared_skipped(info: &mut PlanInfo, why: &str) -> Result<()> {
+    let held = &mut Arc::get_mut(info.prepared_diagnostics.as_mut().expect("prepared plan"))
+        .expect("fresh plan has one owner")
+        .0;
+    held.preparation()
+        .stage("marking checked graph node skipped")?;
+    let reason = text(held, |out| out.write_str(why))?;
+    if info.fidelity.is_none() {
+        held.grow_by(size_of::<PlanFidelity>() as u64)?;
+    }
+    info.fidelity_mut().skipped = Some(reason);
+    info.actual_rows = -1;
+    info.time_ms = 0.0;
+    for child in &mut info.children {
+        mark_prepared_skipped(child, why)?;
+    }
+    Ok(())
+}
+
+/// A checked graph diagnostic tree whose every node is admitted and marked skipped for `why`.
+pub(super) fn skipped_tree(
+    ctx: &Ctx,
+    node: &Node,
+    why: &str,
+    preparation: &Preparation,
+) -> Result<PlanInfo> {
+    let mut info = tree(ctx, node, preparation)?;
+    mark_prepared_skipped(&mut info, why)?;
     Ok(info)
 }

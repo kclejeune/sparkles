@@ -2497,6 +2497,134 @@ fn checked_graph_r12_keeps_ordered_branch_diagnostics_for_limit() {
 }
 
 #[test]
+fn checked_graph_r12_eager_limit_zero_admits_and_refuses_skipped_diagnostics() {
+    use std::sync::atomic::AtomicUsize;
+
+    fn eager_group(plan: &PlanInfo) -> Option<&PlanInfo> {
+        if plan.operator == "GraphBranches" {
+            Some(plan)
+        } else {
+            plan.children.iter().find_map(eager_group)
+        }
+    }
+
+    let store = checked_graph_fixture(16);
+    let q = "SELECT ?g ?v WHERE { GRAPH ?g { VALUES ?v { 1 } } } LIMIT 0";
+
+    // 1. Generous cap: returns 0 rows and attaches admitted skipped diagnostics for all 16
+    //    named-graph branches, releasing all diagnostic credit when the result drops.
+    let prep_ok = Preparation::new(Control::none(), 2 << 20).unwrap();
+    let view_ok = GraphAccess::all()
+        .masked_controlled(&store.snapshot(), &prep_ok)
+        .unwrap();
+    let before_ok = prep_ok.inner_used();
+    let res_ok = query_prepared_source(view_ok.read_source(), q, &opts()).unwrap();
+    assert_eq!(res_ok.len(), 0);
+    let group = eager_group(res_ok.plan()).expect("GraphBranches in LIMIT 0 plan");
+    assert_eq!(group.children.len(), 16);
+    for child in &group.children {
+        assert_eq!(child.actual_rows, -1);
+        assert_eq!(child.fidelity().skipped.as_deref(), Some("LIMIT 0"));
+        assert!(child.prepared_diagnostics.is_some());
+    }
+    let diag_live = prep_ok.inner_used();
+    assert!(
+        diag_live > before_ok,
+        "skipped checked diagnostics must retain Preparation credit while live"
+    );
+    drop(res_ok);
+    assert_eq!(
+        prep_ok.inner_used(),
+        before_ok,
+        "dropping LIMIT 0 result must release skipped diagnostic credit"
+    );
+
+    // 2. Cap that admits planning of all 16 branches but refuses skipped diagnostic storage
+    //    after planning: must return BudgetExceeded and release all credit.
+    let plan_only_bytes = {
+        let prep_measure = Preparation::new(Control::none(), 2 << 20).unwrap();
+        let view = GraphAccess::all()
+            .masked_controlled(&store.snapshot(), &prep_measure)
+            .unwrap();
+        let parsed = parse_query(q, None, &[]).unwrap();
+        let Query::Select { pattern, .. } = &parsed else {
+            unreachable!();
+        };
+        let mut ctx = Ctx::new(view.read_source().query_input().0.clone());
+        ctx.source_preparation = Some(prep_measure.clone());
+        ctx.read_source = Some(view.read_source());
+        let mut planner = plan::Planner::new(&ctx);
+        let _node = planner
+            .plan(pattern, &plan::ActiveGraph::Default, Vec::new())
+            .unwrap();
+        prep_measure.test_peak()
+    };
+    let diag_cost = diag_live.saturating_sub(before_ok);
+    assert!(
+        diag_cost > 512,
+        "expected substantial diagnostic storage across 16 graphs, got {diag_cost}"
+    );
+    let tight_cap = plan_only_bytes.saturating_add(diag_cost / 4);
+    let prep_tight = Preparation::new(Control::none(), tight_cap).unwrap();
+    let view_tight = GraphAccess::all()
+        .masked_controlled(&store.snapshot(), &prep_tight)
+        .unwrap();
+    let before_tight = prep_tight.inner_used();
+    let parsed_tight = parse_query(q, None, &[]).unwrap();
+    let source_tight = view_tight.read_source();
+    let snap_tight = source_tight.query_input().0.clone();
+    let prepared_tight = prepare_query_input(
+        snap_tight,
+        &parsed_tight,
+        &opts(),
+        None,
+        None,
+        Some(source_tight),
+    )
+    .unwrap();
+    let failure = execute_prepared(&parsed_tight, &opts(), 0.0, 0.0, prepared_tight)
+        .err()
+        .expect("expected BudgetExceeded when skipped diagnostics exceed tight cap");
+    assert!(
+        matches!(failure.error, Error::BudgetExceeded(_)),
+        "expected BudgetExceeded when skipped diagnostics exceed cap {tight_cap}, got {:?}",
+        failure.error
+    );
+    // Refused LIMIT 0 diagnostics must not allocate an unchecked failure header or skip tree.
+    assert!(
+        failure.plan.is_none(),
+        "refused LIMIT 0 failure path must omit uncharged failure plan: {:?}",
+        failure.plan
+    );
+    drop(failure);
+    assert_eq!(prep_tight.inner_used(), before_tight);
+
+    // 3. Cancellation while marking skipped checked graph diagnostics must propagate
+    //    Err(Error::Cancelled) and release all Preparation credit.
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop = flag.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let mut control = Control::with_cancel(flag);
+    control.progress = crate::task::Progress::new(move |_, message| {
+        if message == "marking checked graph node skipped"
+            && seen.fetch_add(1, Ordering::Relaxed) + 1 == 2
+        {
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
+    let prep_cancel = Preparation::new(control, 2 << 20).unwrap();
+    let view_cancel = GraphAccess::all()
+        .masked_controlled(&store.snapshot(), &prep_cancel)
+        .unwrap();
+    let before_cancel = prep_cancel.inner_used();
+    let res_cancel = query_prepared_source(view_cancel.read_source(), q, &opts());
+    assert!(matches!(res_cancel, Err(Error::Cancelled)));
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+    assert_eq!(prep_cancel.inner_used(), before_cancel);
+}
+
+#[test]
 fn checked_graph_r12_matches_ordinary_group_answers() {
     let store = checked_graph_fixture(2);
     for group in [

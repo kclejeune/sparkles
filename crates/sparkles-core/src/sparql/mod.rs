@@ -2254,7 +2254,7 @@ fn execute_prepared_parts(
         plan = a.wrap(plan);
     }
     plan.warnings = ctx.warnings();
-    if ctx.graphs.is_some() {
+    if ctx.should_redact_plan() {
         plan.redact();
     }
     let mut result = ResultParts {
@@ -2459,7 +2459,7 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
             info.time_ms = 0.0;
         }
         info.warnings = ctx.warnings();
-        if ctx.graphs.is_some() {
+        if ctx.should_redact_plan() {
             info.redact();
         }
         Ok((parsed.to_sse(), info))
