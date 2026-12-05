@@ -905,7 +905,7 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
             | Kind::LeftJoin { .. }
             | Kind::KeyedLeftJoin { .. }
             | Kind::KeyedJoin { .. }
-            | Kind::Minus
+            | Kind::Minus { .. }
             | Kind::HalfJoin { .. }
                 if n.children.len() == 2 =>
             {
@@ -943,7 +943,7 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
         | Kind::LeftJoin { .. }
         | Kind::KeyedLeftJoin { .. }
         | Kind::KeyedJoin { .. }
-        | Kind::Minus
+        | Kind::Minus { .. }
         | Kind::HalfJoin { .. }
         | Kind::PatternCount(_)
         | Kind::PatternScan(_)
@@ -1715,10 +1715,12 @@ fn run_node<'ctx>(
             let r = child(1, infos)?;
             keyed_join(ctx, &l, &r, expr, (*left, *right), false, &mut note)?
         }
-        Kind::Minus => {
+        Kind::Minus { scope } => {
             let l = child(0, infos)?;
             let r = child(1, infos)?;
-            join_or_spill(ctx, n, l, r, &mut note, |l, r, note| minus(ctx, l, r, note))?
+            join_or_spill(ctx, n, l, r, &mut note, |l, r, note| {
+                minus(ctx, l, r, *scope, note)
+            })?
         }
         Kind::HalfJoin { anti } => {
             let l = child(0, infos)?;
@@ -5203,6 +5205,7 @@ impl EagerIndex<'_> {
             index: self.index.as_ref(),
             probe_keys: self.probe_keys.as_deref(),
             equality: None,
+            minus_skip: None,
         }
     }
 }
@@ -6389,6 +6392,7 @@ fn keyed_join(
         index: None,
         probe_keys: None,
         equality: Some((lc, &index)),
+        minus_skip: None,
     };
     let (li, rj, candidates) = hash_condition(ctx, &join, &lay, expr)?;
     *note = Some(format!(
@@ -6619,15 +6623,34 @@ fn kept_rows(ctx: &Ctx, l: &Table, keep: &[bool]) -> Result<Table> {
     Ok(t)
 }
 
-fn minus(ctx: &Ctx, l: &Table, r: &Table, note: &mut Option<String>) -> Result<Table> {
+fn minus(
+    ctx: &Ctx,
+    l: &Table,
+    r: &Table,
+    scope: Option<VarId>,
+    note: &mut Option<String>,
+) -> Result<Table> {
     let lay = layout(l, r);
-    if lay.shared.is_empty() || r.is_empty() {
+    let minus_skip = scope.and_then(|gv| lay.shared.iter().position(|&(lc, _)| l.vars[lc] == gv));
+    let has_user_shared = lay
+        .shared
+        .iter()
+        .enumerate()
+        .any(|(i, _)| Some(i) != minus_skip);
+    if !has_user_shared || r.is_empty() {
         return Ok(l.clone());
     }
     // One shared variable that neither side leaves unbound: compatibility is equality
     // of the key, so a merge of two sorted sides or the hash kernel decides each row.
     let anti = match lay.shared[..] {
-        [(lc, rc)] if ctx.opt.anti_join && !has_undef(l, lc) && !has_undef(r, rc) => Some((lc, rc)),
+        [(lc, rc)]
+            if minus_skip.is_none()
+                && ctx.opt.anti_join
+                && !has_undef(l, lc)
+                && !has_undef(r, rc) =>
+        {
+            Some((lc, rc))
+        }
         _ => None,
     };
     let keep = match anti {
@@ -6640,7 +6663,8 @@ fn minus(ctx: &Ctx, l: &Table, r: &Table, note: &mut Option<String>) -> Result<T
         }
         _ => {
             let index = hash_index(ctx, l, r, &lay.shared, &mut None)?;
-            let join = index.join(Mode::Minus, l, r, &lay.shared);
+            let mut join = index.join(Mode::Minus, l, r, &lay.shared);
+            join.minus_skip = minus_skip;
             if let Some((lc, _)) = anti {
                 *note = Some(format!(
                     "[anti-join on ?{} by hash]",

@@ -512,7 +512,13 @@ pub enum Kind {
         right: VarId,
         ripple: bool,
     },
-    Minus,
+    /// `MINUS`: removes left rows compatible with a right row sharing a bound user
+    /// variable. When `scope` is `Some(gv)`, `gv` is an implicit active-graph partition
+    /// column that must match on both sides but does not count toward SPARQL's shared
+    /// user-variable domain intersection check.
+    Minus {
+        scope: Option<VarId>,
+    },
     /// ARQ's SEMIJOIN (`anti`: ANTIJOIN): the rows of child 0 compatible with a row of
     /// child 1 (with none)
     HalfJoin {
@@ -746,7 +752,7 @@ impl Node {
         n
     }
 
-    fn unary(kind: Kind, child: Node, desc: String) -> Node {
+    pub(super) fn unary(kind: Kind, child: Node, desc: String) -> Node {
         Node {
             kind,
             vars: child.vars.clone(),
@@ -833,7 +839,7 @@ impl Node {
             } => "CartesianProduct",
             Kind::LeftJoin { .. } | Kind::KeyedLeftJoin { .. } => "OptionalJoin",
             Kind::KeyedJoin { .. } => "KeyedJoin",
-            Kind::Minus => "Minus",
+            Kind::Minus { .. } => "Minus",
             Kind::HalfJoin { anti: false } => "SemiJoin",
             Kind::HalfJoin { anti: true } => "AntiJoin",
             Kind::Union => "Union",
@@ -1035,7 +1041,7 @@ pub struct Planner<'a> {
     pub subst: FxHashMap<VarId, Id>,
     /// Optional raw-`Id` input table injected into base join groups by
     /// [`Planner::plan_with_input_table`], shared across branches via `Arc`.
-    input_table: Option<Arc<Table>>,
+    pub(super) input_table: Option<Arc<Table>>,
     /// The variables of `subst` that a sub-select hides unless it projects them: a
     /// `LATERAL`'s substitutions, where a variable a sub-select does not project is a
     /// different variable. Initial bindings and EXISTS substitute everywhere.
@@ -1908,16 +1914,18 @@ impl<'a> Planner<'a> {
                 if l.is_empty() {
                     return Ok(l);
                 }
-                let shared: Vec<VarId> = l
+                let scope = match g {
+                    ActiveGraph::Var(gv) if l.vars.contains(gv) && r.vars.contains(gv) => Some(*gv),
+                    _ => None,
+                };
+                let has_user_shared = l
                     .vars
                     .iter()
-                    .filter(|v| r.vars.contains(v))
-                    .copied()
-                    .collect();
-                if r.is_empty() || shared.is_empty() {
+                    .any(|v| Some(*v) != scope && r.vars.contains(v));
+                if r.is_empty() || !has_user_shared {
                     return Ok(l);
                 }
-                let mut n = Node::unary(Kind::Minus, l, "MINUS".into());
+                let mut n = Node::unary(Kind::Minus { scope }, l, "MINUS".into());
                 n.cost += r.cost + r.est;
                 n.children.push(r);
                 Ok(n)
@@ -2239,7 +2247,14 @@ impl<'a> Planner<'a> {
                 let child = self.plan(inner, g, Vec::new());
                 self.property_inputs.extend(hidden_inputs);
                 self.subst.extend(hidden);
-                let n = self.project_for_branch(child?, vars)?;
+                let child = child?;
+                if let ActiveGraph::Var(gv) = g
+                    && child.vars.contains(gv)
+                    && !vars.contains(gv)
+                {
+                    vars.push(*gv);
+                }
+                let n = self.project_for_branch(child, vars)?;
                 self.apply_filters(n, filters)
             }
             GP::Reduced { inner }
@@ -2865,6 +2880,12 @@ impl<'a> Planner<'a> {
                 }
                 if self.ctx.source_preparation.is_some() {
                     items.push(Item::Node(self.prepare_graph_branches(inner, v)?))?;
+                    return Ok(());
+                }
+                if let Some(node) =
+                    super::graph_group::try_plan_graph_group(self, inner, gv.as_str(), v)?
+                {
+                    items.push(Item::Node(node))?;
                     return Ok(());
                 }
                 let accept = |gid: &Id| {
@@ -9006,7 +9027,7 @@ fn flatten_alt<'g>(p: &'g PropertyPathExpression, out: &mut Vec<&'g PropertyPath
     }
 }
 
-fn has_exists(e: &Expression) -> bool {
+pub(super) fn has_exists(e: &Expression) -> bool {
     let mut found = false;
     fn walk(e: &Expression, f: &mut bool) {
         use Expression as E;

@@ -42,7 +42,7 @@ pub(super) fn eligible_key(
         // MINUS and semi and anti joins compare the left row with the right input on
         // their shared variables. With one shared variable that both inputs bind on
         // every row, that comparison is equality of the key.
-        Kind::Minus | Kind::HalfJoin { .. } => {
+        Kind::Minus { scope: None } | Kind::HalfJoin { .. } => {
             let mut shared = left.vars.iter().filter(|v| right.vars.contains(v));
             let key = shared.next().copied()?;
             (shared.next().is_none() && first(0) == Some(key)).then_some(key)
@@ -810,7 +810,7 @@ impl Merge {
             spooled_runs: 0,
             optional: matches!(node.kind, Kind::LeftJoin { .. }),
             filter: match node.kind {
-                Kind::Minus => Some(false),
+                Kind::Minus { .. } => Some(false),
                 Kind::HalfJoin { anti } => Some(!anti),
                 _ => None,
             },
@@ -3374,7 +3374,7 @@ mod tests {
             vec![5, 25],
         ];
         let kinds = [
-            Kind::Minus,
+            Kind::Minus { scope: None },
             Kind::HalfJoin { anti: false },
             Kind::HalfJoin { anti: true },
         ];
@@ -4614,7 +4614,7 @@ mod tests {
         let right_rows: Vec<Vec<i64>> = (0..2048i64).step_by(2).map(|k| vec![k]).collect();
         for (kind, min_scratch) in [
             (Kind::HalfJoin { anti: false }, 2048u64 * 5 + 64),
-            (Kind::Minus, 2048u64 + 64),
+            (Kind::Minus { scope: None }, 2048u64 + 64),
         ] {
             let ctx = context(1 << 20);
             let mut node = join(values(vec![0, 1], &left_rows), values(vec![0], &right_rows));

@@ -1582,7 +1582,7 @@ mod tests {
 
     fn binary(kind: Kind, left: Node, right: Node) -> Node {
         let mut vars = left.vars.clone();
-        if !matches!(kind, Kind::HalfJoin { .. } | Kind::Minus) {
+        if !matches!(kind, Kind::HalfJoin { .. } | Kind::Minus { .. }) {
             for &var in &right.vars {
                 if !vars.contains(&var) {
                     vars.push(var);
@@ -1871,7 +1871,7 @@ mod tests {
             Kind::LeftJoin { expr: None },
             Kind::HalfJoin { anti: false },
             Kind::HalfJoin { anti: true },
-            Kind::Minus,
+            Kind::Minus { scope: None },
         ];
         // Under the larger budget the unbound build rows fit in memory but not in a chunk.
         // Under the smaller one they outgrow memory. One build row in ten unbound fills a
@@ -2091,7 +2091,7 @@ mod tests {
             },
             Kind::HalfJoin { anti: false },
             Kind::HalfJoin { anti: true },
-            Kind::Minus,
+            Kind::Minus { scope: None },
         ];
         let mut spilled = 0;
         let mut cases = 0;

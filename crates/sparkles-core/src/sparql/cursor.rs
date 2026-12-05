@@ -3957,7 +3957,7 @@ pub(super) fn value_ordered(node: &Node) -> bool {
         | Kind::Unfold { .. }
         | Kind::Unpack { .. }
         | Kind::HalfJoin { .. }
-        | Kind::Minus
+        | Kind::Minus { .. }
         | Kind::LeftJoin { .. }
         | Kind::KeyedLeftJoin { .. }
         | Kind::KeyedJoin { .. }
@@ -3992,7 +3992,7 @@ fn output_order(
         _ if binary::eligible(node) => {
             let probe = binary::probe_side(node);
             let mut order = child(probe);
-            if !matches!(node.kind, Kind::HalfJoin { .. } | Kind::Minus) {
+            if !matches!(node.kind, Kind::HalfJoin { .. } | Kind::Minus { .. }) {
                 // Filling an unbound input value can move the row out of order.
                 let side = &node.children[probe];
                 let other = &node.children[1 - probe];

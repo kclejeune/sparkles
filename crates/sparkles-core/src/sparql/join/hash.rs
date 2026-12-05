@@ -408,6 +408,10 @@ pub(crate) struct Join<'a> {
     pub probe_keys: Option<&'a [Id]>,
     /// A keyed join's equality: the probe column and the index of the build values.
     pub equality: Option<(usize, &'a EqualityIndex)>,
+    /// Index in `shared` of an implicit active-graph partition column for scoped `MINUS`.
+    /// That column must still agree on both sides, but does not count as a shared user
+    /// variable in SPARQL's `MINUS` domain-intersection check.
+    pub minus_skip: Option<usize>,
 }
 
 impl Join<'_> {
@@ -429,8 +433,10 @@ impl Join<'_> {
         });
         agree
             && (self.mode != Mode::Minus
-                || self.shared.iter().any(|&(pc, bc)| {
-                    !probe.cols[pc][p].is_undef() && !build.cols[bc][b].is_undef()
+                || self.shared.iter().enumerate().any(|(idx, &(pc, bc))| {
+                    Some(idx) != self.minus_skip
+                        && !probe.cols[pc][p].is_undef()
+                        && !build.cols[bc][b].is_undef()
                 }))
     }
 
@@ -687,6 +693,7 @@ impl Join<'_> {
         let tests = self.checks() || self.mode == Mode::Minus;
         let simple = !tests
             || (self.mode == Mode::Minus
+                && self.minus_skip.is_none()
                 && self.shared.len() == 1
                 && self.index.is_some_and(|i| i.unbound.is_empty()));
         let limit = lp.len().saturating_add(room);

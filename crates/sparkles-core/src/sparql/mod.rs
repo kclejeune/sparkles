@@ -33,6 +33,7 @@ mod fnlib;
 pub mod geojoin;
 pub mod geopf;
 pub mod georewrite;
+mod graph_group;
 #[doc(hidden)]
 pub mod group;
 pub mod history_svc;
@@ -5485,6 +5486,8 @@ mod depth_tests;
 mod exists_tests;
 #[cfg(test)]
 mod exprcache_tests;
+#[cfg(test)]
+mod graph_group_tests;
 #[cfg(test)]
 mod group_tests;
 #[cfg(test)]

@@ -29,7 +29,7 @@ pub(super) fn eligible(node: &Node) -> bool {
             node.kind,
             Kind::Join { .. }
                 | Kind::HalfJoin { .. }
-                | Kind::Minus
+                | Kind::Minus { .. }
                 | Kind::LeftJoin { .. }
                 | Kind::KeyedLeftJoin { .. }
                 | Kind::KeyedJoin { .. }
@@ -88,6 +88,9 @@ pub(super) struct Binary {
     pub(super) build_est: f64,
     /// The partitioned join, once the build input has spilled.
     pub(super) spill: Option<Box<JoinSpill>>,
+    /// Index in `shared` of an implicit active-graph column excluded from `MINUS`
+    /// user-variable domain intersection checks.
+    pub(super) minus_skip: Option<usize>,
     _charge: Option<RetainedCharge>,
 }
 
@@ -99,7 +102,7 @@ impl Binary {
             Kind::LeftJoin { .. } | Kind::KeyedLeftJoin { .. } => Mode::Optional,
             Kind::HalfJoin { anti: false } => Mode::Semi,
             Kind::HalfJoin { anti: true } => Mode::Anti,
-            Kind::Minus => Mode::Minus,
+            Kind::Minus { .. } => Mode::Minus,
             _ => Mode::Inner,
         };
         let probe_side = probe_side(node);
@@ -136,6 +139,12 @@ impl Binary {
                 .zip(build.vars.iter().position(|v| v == right)),
             _ => None,
         };
+        let minus_skip = match &node.kind {
+            Kind::Minus { scope: Some(gv) } => {
+                shared.iter().position(|&(p, _)| probe.vars[p] == *gv)
+            }
+            _ => None,
+        };
         Ok(Self {
             mode,
             probe_side,
@@ -157,6 +166,7 @@ impl Binary {
             build_vars: build.vars.clone(),
             build_est: build.est,
             spill: None,
+            minus_skip,
             _charge: charge,
         })
     }
@@ -344,6 +354,7 @@ impl Binary {
                 .equality
                 .map(|(p, _)| p)
                 .zip(self.equality_index.as_ref()),
+            minus_skip: self.minus_skip,
         }
     }
 
