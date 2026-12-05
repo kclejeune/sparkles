@@ -2158,22 +2158,24 @@ fn compare_states_streaming(
         let mut a_to_b_delta: Vec<Key> = Vec::new();
         let mut a_to_b_delta_cap = 0usize;
         let mut u2_exact_tail_used = false;
+        let mut u2_stage_has_base = false;
         let mut u2_delta_probe_mode = false;
         let mut u2_base_probe_mode = false;
         let mut read = 0u64;
 
         let stage_or_probe_u2 = |k_b: Key,
                                  other_staged_len: usize,
-                                 from_base: bool,
+                                 from_physical_base: bool,
                                  a_to_b_delta: &mut Vec<Key>,
                                  a_to_b_delta_cap: &mut usize,
                                  u2_exact_tail_used: &mut bool,
+                                 u2_stage_has_base: &mut bool,
                                  u2_delta_probe_mode: &mut bool,
                                  u2_base_probe_mode: &mut bool,
                                  keys_b: &mut Keys<'_>,
                                  net: &mut Net<'_>|
          -> Result<()> {
-            let already_probing = if from_base {
+            let already_probing = if from_physical_base {
                 *u2_base_probe_mode
             } else {
                 *u2_delta_probe_mode || *u2_base_probe_mode
@@ -2184,14 +2186,26 @@ fn compare_states_streaming(
                     true
                 } else {
                     match push_admitted_key(a_to_b_delta, a_to_b_delta_cap, k_b, stage_limit, net) {
-                        Ok(()) => false,
+                        Ok(()) => {
+                            if from_physical_base {
+                                *u2_stage_has_base = true;
+                            }
+                            false
+                        }
                         Err(ref e) if is_memory_budget_err(e) => {
-                            // Only base-to-delta rows (whose reverse probe needs a physical-base
-                            // SPO `Preparation`) try the one-time 1-key exact tail; delta-to-delta
-                            // rows probe the overlays directly without spending stage credit.
-                            if from_base && !*u2_exact_tail_used {
+                            // Only physical-base rows (whose reverse probe needs a physical
+                            // SPO `Preparation`) try the one-time 1-key exact tail; overlay
+                            // rows (`a.delta.ins`, whether delta-ID or base-ID) probe the
+                            // overlays directly without spending stage credit.
+                            if from_physical_base && !*u2_exact_tail_used {
                                 *u2_exact_tail_used = true;
-                                !try_push_one_exact_key(a_to_b_delta, a_to_b_delta_cap, k_b, net)?
+                                if try_push_one_exact_key(a_to_b_delta, a_to_b_delta_cap, k_b, net)?
+                                {
+                                    *u2_stage_has_base = true;
+                                    false
+                                } else {
+                                    true
+                                }
                             } else {
                                 true
                             }
@@ -2200,15 +2214,16 @@ fn compare_states_streaming(
                     }
                 };
                 if spill {
-                    // Scope overlay-only spills from the prepass to `u2_delta_probe_mode`
-                    // so later base-reachable target additions never trigger an unnecessary
-                    // physical source SPO `Preparation` unless base-to-delta rows actually
-                    // spilled (`u2_base_probe_mode`).
-                    if from_base {
+                    // Scope overlay-only spills to `u2_delta_probe_mode` so later
+                    // base-reachable target additions never trigger an unnecessary physical
+                    // source SPO `Preparation` unless a physical-base row actually spilled
+                    // (`u2_base_probe_mode`).
+                    if from_physical_base || *u2_stage_has_base {
                         *u2_base_probe_mode = true;
                     } else {
                         *u2_delta_probe_mode = true;
                     }
+                    *u2_stage_has_base = false;
                     opts.check()?;
                     for (idx, staged) in a_to_b_delta.drain(..).enumerate() {
                         if idx & 0xFF == 0 {
@@ -2291,6 +2306,7 @@ fn compare_states_streaming(
                     &mut a_to_b_delta,
                     &mut a_to_b_delta_cap,
                     &mut u2_exact_tail_used,
+                    &mut u2_stage_has_base,
                     &mut u2_delta_probe_mode,
                     &mut u2_base_probe_mode,
                     &mut keys_b,
@@ -2554,14 +2570,16 @@ fn compare_states_streaming(
                             continue;
                         }
                         if target_has_delta {
-                            // Base-to-delta: target tag is `Tag::Delta`, breaking monotonicity.
+                            // Base-to-delta (or base-ID overlay-to-delta when `from_ins`):
+                            // target tag is `Tag::Delta`, breaking monotonicity.
                             stage_or_probe_u2(
                                 k_b,
                                 u1_staged_len,
-                                true,
+                                !from_ins,
                                 &mut a_to_b_delta,
                                 &mut a_to_b_delta_cap,
                                 &mut u2_exact_tail_used,
+                                &mut u2_stage_has_base,
                                 &mut u2_delta_probe_mode,
                                 &mut u2_base_probe_mode,
                                 keys_b,
@@ -2750,10 +2768,10 @@ fn compare_states_streaming(
                     }
                 }
             } else {
-                // All live base-to-delta rows are in `a_to_b_delta`. If `u2_delta_probe_mode`
-                // spilled prepass delta-to-delta rows, check only `a.delta.ins` for
-                // source `Tag::Delta` matches without ever opening a physical SPO
-                // `Preparation` for base-reachable target additions.
+                // All live physical-base-to-delta rows are in `a_to_b_delta`. If
+                // `u2_delta_probe_mode` spilled overlay rows (`a.delta.ins`, whether
+                // delta-ID or post-compaction base-ID), check `a.delta.ins` directly
+                // without ever opening a physical SPO `Preparation`.
                 let emit_u2_b_only = |kb: Key,
                                       keys_b: &mut Keys<'_>,
                                       reverse: &mut ReverseTranslator<'_>,
@@ -2762,7 +2780,6 @@ fn compare_states_streaming(
                     if u2_delta_probe_mode {
                         opts.check()?;
                         if let Some(ka) = reverse.translate_key(&kb, net)?
-                            && has_delta_slot(&ka)
                             && a.delta.ins[gspo].contains(&ka)
                             && !(has_a_dels && a.delta.del[gspo].contains(&ka))
                         {
@@ -8566,5 +8583,267 @@ mod tests {
             hits_before,
             "Universe 2 overlay-only fallback must never decode physical source Perm::Spo"
         );
+
+        // (2h) Round 6 Finding 1: after a prepass delta-to-delta refusal sets
+        //      `u2_delta_probe_mode`, a post-compaction base-ID overlay row (`from_ins == true`,
+        //      all base IDs) before a mandatory source-only removal must stay on the overlay
+        //      membership path instead of restarting staging or consuming 32 bytes for a 1-key
+        //      exact tail that would starve the mandatory removal.
+        let u2o_dir = tempfile::tempdir().unwrap();
+        let u2o_store = open_diff_store(&u2o_dir.path().join("db"));
+        crate::sparql::update::update(
+            &u2o_store,
+            "INSERT DATA { \
+               <urn:u:a> <urn:u:ap> 0 . \
+               <urn:u:b> <urn:u:bp> 1 . \
+               <urn:u:z> <urn:u:zp> 1 . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        u2o_store.compact().unwrap();
+        // Delete `<urn:u:b> <urn:u:bp> 1`, insert `<urn:u:b> <urn:u:bp> 2` (base-ID overlay
+        // row ordering BEFORE `<urn:u:z> <urn:u:zp> 1` in GSPO!), and insert a short
+        // delta-to-delta match `<urn:u:ds> <urn:u:dp> 1`.
+        crate::sparql::update::update(
+            &u2o_store,
+            "DELETE DATA { <urn:u:b> <urn:u:bp> 1 . }; \
+             INSERT DATA { \
+               <urn:u:b> <urn:u:bp> 2 . \
+               <urn:u:ds> <urn:u:dp> 1 . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sa_u2o = u2o_store.snapshot();
+        assert_eq!(sa_u2o.lookup_iri("urn:u:b").unwrap().tag(), Tag::Vocab);
+        assert_eq!(sa_u2o.lookup_iri("urn:u:bp").unwrap().tag(), Tag::Vocab);
+        assert_eq!(sa_u2o.lookup_iri("urn:u:ds").unwrap().tag(), Tag::Delta);
+
+        // Delete the two matches and the source-only row, compact, then re-insert only the
+        // two matches in Gen 2's target overlay.
+        crate::sparql::update::update(
+            &u2o_store,
+            "DELETE DATA { \
+               <urn:u:b> <urn:u:bp> 2 . \
+               <urn:u:ds> <urn:u:dp> 1 . \
+               <urn:u:z> <urn:u:zp> 1 . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        u2o_store.compact().unwrap();
+        crate::sparql::update::update(
+            &u2o_store,
+            "INSERT DATA { \
+               <urn:u:b> <urn:u:bp> 2 . \
+               <urn:u:ds> <urn:u:dp> 1 . \
+             }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sb_u2o = u2o_store.snapshot();
+        assert_eq!(sb_u2o.lookup_iri("urn:u:bp").unwrap().tag(), Tag::Delta);
+        assert_eq!(sb_u2o.lookup_iri("urn:u:ds").unwrap().tag(), Tag::Delta);
+
+        // Measure the exact total bytes required for the source-only removal when 64-key
+        // staging is refused, then freeze the opaque cap with ZERO spare bytes beyond that
+        // mandatory removal (strictly < 2,048 bytes past staging).
+        let u2o_measure_used = std::cell::Cell::new(0u64);
+        let u2o_measure_at_stage = std::cell::Cell::new(0u64);
+        let u2o_measure_refused_64 = std::cell::Cell::new(false);
+        let u2o_measure_admit = |bytes: u64| {
+            if !u2o_measure_refused_64.get() && bytes == 64 * size_of::<Key>() as u64 {
+                u2o_measure_at_stage.set(u2o_measure_used.get());
+                u2o_measure_refused_64.set(true);
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 0,
+                    requested: 0,
+                }));
+            }
+            u2o_measure_used.set(u2o_measure_used.get().saturating_add(bytes));
+            Ok(())
+        };
+        let mut net_u2o_measure = Net {
+            admission: Some(&u2o_measure_admit),
+            map: FxHashMap::default(),
+            opts: &base_opts,
+            readable: FxHashMap::default(),
+        };
+        compare_states_streaming(&sa_u2o, &sb_u2o, &[], &[], &mut net_u2o_measure).unwrap();
+        assert!(u2o_measure_refused_64.get());
+        assert_eq!(net_u2o_measure.map.len(), 1);
+        let u2o_exact_cap = u2o_measure_used.get();
+        assert!(
+            u2o_exact_cap < u2o_measure_at_stage.get() + 64 * (size_of::<Key>() as u64),
+            "mandatory removal allowance must stay below 64-key staging chunk"
+        );
+
+        let u2o_used = std::cell::Cell::new(0u64);
+        let u2o_refused_64 = std::cell::Cell::new(0usize);
+        let u2o_one_key_attempts = std::cell::Cell::new(0usize);
+        let u2o_admit = |bytes: u64| {
+            if u2o_refused_64.get() > 0 && bytes == size_of::<Key>() as u64 {
+                u2o_one_key_attempts.set(u2o_one_key_attempts.get() + 1);
+            }
+            let next = u2o_used.get().saturating_add(bytes);
+            if next > u2o_exact_cap {
+                if bytes == 64 * size_of::<Key>() as u64 {
+                    u2o_refused_64.set(u2o_refused_64.get() + 1);
+                }
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 0,
+                    requested: 0,
+                }));
+            }
+            u2o_used.set(next);
+            Ok(())
+        };
+        let mut net_u2o = Net {
+            admission: Some(&u2o_admit),
+            map: FxHashMap::default(),
+            opts: &base_opts,
+            readable: FxHashMap::default(),
+        };
+        compare_states_streaming(&sa_u2o, &sb_u2o, &[], &[], &mut net_u2o).expect(
+            "base-ID overlay match after u2_delta_probe_mode must not spend removal credit",
+        );
+        assert_eq!(u2o_refused_64.get(), 1);
+        assert_eq!(u2o_one_key_attempts.get(), 0);
+        assert_eq!(u2o_used.get(), u2o_exact_cap);
+        let (_, expected_u2o) = run_diff_fn(&sa_u2o, &sb_u2o, &base_opts, false).unwrap();
+        let actual_u2o: Vec<(QuadKey, bool)> = net_u2o.map.into_iter().collect();
+        assert_eq!(actual_u2o, expected_u2o);
+
+        // (2i) Round 6 Finding 2: exercise the large-spill physical-probe memory-refusal retry
+        //      and exact prefix replay directly. With 258 source delta-to-base rows (257 staged
+        //      keys = 8,224 bytes): Row 0 is a real removal in the replayed prefix, rows 1..=120
+        //      match in the physical base (121 base rows -> workspace + Preparation = 7,572 bytes),
+        //      and rows 121..=257 match in the overlay. Pass 1 strips 136 overlay matches, leaving
+        //      121 > 65 staged keys. Chunk 1 pops 65 keys (leaving 56 keys trapped, freeing 6,432
+        //      bytes), so the first cold SPO probe needs 7,572 - 6,432 = 1,140 bytes > the
+        //      ~774-byte removal allowance and is REFUSED, triggering the full-stage drop (freeing
+        //      all 8,224 >= 7,572 bytes), chunk retry, and 56-row prefix replay that emits Row 0!
+        let r258_dir = tempfile::tempdir().unwrap();
+        let r258_store = open_diff_store(&r258_dir.path().join("db"));
+        crate::sparql::update::update(
+            &r258_store,
+            "INSERT DATA { <urn:r:a> <urn:r:ap> 0 . }",
+            &Default::default(),
+        )
+        .unwrap();
+        r258_store.compact().unwrap();
+        let mut r258_ins = String::from("INSERT DATA { ");
+        for i in 0..258usize {
+            r258_ins.push_str(&format!("<urn:r:s> <urn:r:p> {i} . "));
+        }
+        r258_ins.push('}');
+        crate::sparql::update::update(&r258_store, &r258_ins, &Default::default()).unwrap();
+        let sa_r258 = r258_store.snapshot();
+        assert_eq!(sa_r258.lookup_iri("urn:r:s").unwrap().tag(), Tag::Delta);
+
+        let mut r258_del = String::from("DELETE DATA { <urn:r:s> <urn:r:p> 0 . ");
+        let mut r258_reins = String::from("INSERT DATA { ");
+        for i in 121..258usize {
+            r258_del.push_str(&format!("<urn:r:s> <urn:r:p> {i} . "));
+            r258_reins.push_str(&format!("<urn:r:s> <urn:r:p> {i} . "));
+        }
+        r258_del.push('}');
+        r258_reins.push('}');
+        crate::sparql::update::update(&r258_store, &r258_del, &Default::default()).unwrap();
+        r258_store.compact().unwrap();
+        crate::sparql::update::update(&r258_store, &r258_reins, &Default::default()).unwrap();
+        let mut sb_r258 = (*r258_store.snapshot()).clone();
+        sb_r258.cache = Arc::new(crate::index::BlockCache::new(64 << 20));
+        assert_eq!(sb_r258.perm(Perm::Spo).rows, 121);
+        assert_eq!(sb_r258.delta.inserts(), 137);
+
+        // Compute the exact budget needed for the single Row 0 removal (`keys_b` + `net.toggle`).
+        let r258_removal_cost = {
+            let removal_used = std::cell::Cell::new(0u64);
+            let removal_admit = |bytes: u64| {
+                removal_used.set(removal_used.get().saturating_add(bytes));
+                Ok(())
+            };
+            let mut kb_tmp =
+                Keys::with_controls(&sb_r258.generation, Some(&removal_admit), &base_opts);
+            let mut n_tmp = Net {
+                admission: Some(&removal_admit),
+                map: FxHashMap::default(),
+                opts: &base_opts,
+                readable: FxHashMap::default(),
+            };
+            let row0_q = [
+                sb_r258.lookup_iri("urn:r:s").unwrap(),
+                sb_r258.lookup_iri("urn:r:p").unwrap(),
+                crate::id::inline_id(&oxrdf::Term::Literal(oxrdf::Literal::from(0i64))).unwrap(),
+                Id::DEFAULT_GRAPH,
+            ];
+            let qk = kb_tmp.quad(&row0_q).unwrap();
+            n_tmp.toggle(qk, false).unwrap();
+            removal_used.get()
+        };
+        // Sanity check: chunk 1 frees 6,432 bytes, SPO needs 7,572 bytes (short by 1,140),
+        // so `removal_cost` MUST be < 1,140 to guarantee Chunk 1's first cold probe is refused!
+        assert!(
+            r258_removal_cost < 1_140,
+            "expected single removal cost ({r258_removal_cost}) < 1,140-byte chunk-1 probe shortfall"
+        );
+
+        let r258_cap = std::cell::Cell::new(None::<u64>);
+        let r258_used = std::cell::Cell::new(0u64);
+        let r258_refused_first_probe = std::cell::Cell::new(false);
+        let r258_one_key_attempts = std::cell::Cell::new(0usize);
+        let r258_admit = |bytes: u64| {
+            if r258_cap.get().is_none() {
+                r258_used.set(r258_used.get().saturating_add(bytes));
+                // Stage grows 0->64 (+64), 64->128 (+64), 128->256 (+128 = 4,096 bytes).
+                if bytes == 128 * size_of::<Key>() as u64 {
+                    // Freeze opaque cap at +1 Key + exact Row 0 removal cost beyond 256 keys!
+                    r258_cap.set(Some(
+                        r258_used.get() + size_of::<Key>() as u64 + r258_removal_cost,
+                    ));
+                }
+                return Ok(());
+            }
+            if bytes == size_of::<Key>() as u64 {
+                r258_one_key_attempts.set(r258_one_key_attempts.get() + 1);
+            }
+            let next = r258_used.get().saturating_add(bytes);
+            if r258_cap.get().is_some_and(|cap| next > cap) {
+                // Chunk 1's first cold SPO probe asks for 7,572 - 6,432 = 1,140 bytes!
+                if bytes > r258_removal_cost && bytes < 64 * size_of::<Key>() as u64 {
+                    r258_refused_first_probe.set(true);
+                }
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 0,
+                    requested: 0,
+                }));
+            }
+            r258_used.set(next);
+            Ok(())
+        };
+        let mut net_r258 = Net {
+            admission: Some(&r258_admit),
+            map: FxHashMap::default(),
+            opts: &base_opts,
+            readable: FxHashMap::default(),
+        };
+        compare_states_streaming(&sa_r258, &sb_r258, &[], &[], &mut net_r258).expect(
+            "257-key large spill must refuse chunk-1 probe, drop stage, retry, and replay Row 0",
+        );
+        assert!(
+            r258_refused_first_probe.get(),
+            "chunk 1 physical SPO probe must have been refused before dropping remaining 56 staged keys"
+        );
+        assert_eq!(r258_one_key_attempts.get(), 1);
+        assert!(sb_r258.cache.hits() > 0);
+        let (_, expected_r258) = run_diff_fn(&sa_r258, &sb_r258, &base_opts, false).unwrap();
+        let actual_r258: Vec<(QuadKey, bool)> = net_r258.map.into_iter().collect();
+        assert_eq!(actual_r258.len(), 1);
+        assert_eq!(actual_r258, expected_r258);
     }
 }
