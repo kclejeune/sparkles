@@ -1258,8 +1258,8 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
     )];
     let u = format!("INSERT DATA {{ <urn:big:delta> <urn:p> \"d_{big_delta}\" }}");
 
-    // 1. Tight binding compaction budget (6 MiB > 3.52 MiB fixed FSST preflight + ~1 MiB FSST
-    // training) passes vocabulary preflight and fails specifically inside FSST batch admission
+    // 1. Tight binding compaction budget (9 MiB > ~3.5 MiB fixed FSST preflight + ~4.5 MiB FSST
+    // training) passes vocabulary preflight and training, then fails inside FSST batch admission
     // when input + simultaneous flush output exceeds the binding limit.
     let tight = Store::open(
         &tight_root,
@@ -1276,12 +1276,22 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
     .unwrap();
     tight.load(&src).unwrap();
     upd(&tight, &u);
+    let tight_trained = Arc::new(AtomicBool::new(false));
+    tight.set_failpoint(
+        "streaming-full-after-fsst-train",
+        Some(Arc::new({
+            let tight_trained = tight_trained.clone();
+            move |_| {
+                tight_trained.store(true, Ordering::SeqCst);
+            }
+        })),
+    );
     let tight_msgs: Arc<Mutex<Vec<String>>> = Default::default();
     let err = tight
         .compact_with(&CompactOptions {
             partial: Some(PartialMode::Off),
             threads: Some(1),
-            max_memory_bytes: Some(6 << 20),
+            max_memory_bytes: Some(9 << 20),
             progress: Some(Arc::new({
                 let tight_msgs = tight_msgs.clone();
                 move |m: &str| tight_msgs.lock().push(m.to_string())
@@ -1289,7 +1299,12 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
             ..Default::default()
         })
         .unwrap_err();
+    tight.set_failpoint("streaming-full-after-fsst-train", None);
     let collected = tight_msgs.lock().clone();
+    assert!(
+        tight_trained.load(Ordering::SeqCst),
+        "expected tight FSST test to pass FSST training before batch refusal"
+    );
     assert!(
         matches!(err, sparkles_core::Error::BudgetExceeded(_)),
         "tight FSST binding budget must return BudgetExceeded, got {err}"
@@ -1327,6 +1342,7 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
     let rs = s
         .compact_with(&CompactOptions {
             partial: Some(PartialMode::Off),
+            threads: Some(2),
             max_memory_bytes: Some(32 << 20),
             progress: Some(Arc::new({
                 let msgs = msgs.clone();
@@ -1358,8 +1374,12 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         assert_eq!(read_perm_keys(&dir_s, perm), read_perm_keys(&dir_r, perm));
     }
 
-    // 3. Mid-stream FSST batch flush (>64 MiB of suffixes across >FC_BLOCK keys) under a binding
-    // compaction budget completes cleanly via streaming and passes `sparkles check`.
+    // 3. Mid-stream FSST batch flush (>64 MiB of suffixes across >FC_BLOCK keys):
+    //    - Refusing arm (96 MiB): passes preflight and FSST training, then refuses specifically
+    //      when the mid-stream FSST batch-flush overlap exceeds the binding limit, leaving
+    //      on-disk `CURRENT` intact.
+    //    - Adjacent passing arm (512 MiB) on the same store: completes cleanly via streaming
+    //      and passes `sparkles check`.
     let flush_store = Store::open(
         &flush_root,
         StoreOptions {
@@ -1388,12 +1408,70 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         )])
         .unwrap();
     upd(&flush_store, "INSERT DATA { <urn:f99> <urn:p> \"tail\" }");
+
+    let before_current = std::fs::read_to_string(flush_root.join("CURRENT")).unwrap();
+    let flush_trained = Arc::new(AtomicBool::new(false));
+    flush_store.set_failpoint(
+        "streaming-full-after-fsst-train",
+        Some(Arc::new({
+            let flush_trained = flush_trained.clone();
+            move |_| {
+                flush_trained.store(true, Ordering::SeqCst);
+            }
+        })),
+    );
+    let refuse_msgs: Arc<Mutex<Vec<String>>> = Default::default();
+    let err = flush_store
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            threads: Some(2),
+            max_memory_bytes: Some(96 << 20),
+            progress: Some(Arc::new({
+                let refuse_msgs = refuse_msgs.clone();
+                move |m: &str| refuse_msgs.lock().push(m.to_string())
+            })),
+            ..Default::default()
+        })
+        .unwrap_err();
+    flush_store.set_failpoint("streaming-full-after-fsst-train", None);
+    let refused_collected = refuse_msgs.lock().clone();
+    assert!(
+        flush_trained.load(Ordering::SeqCst),
+        "mid-stream FSST flush refusal must pass training first"
+    );
+    match err {
+        sparkles_core::Error::BudgetExceeded(b) => {
+            assert_eq!(b.limit, 96 << 20);
+            assert!(
+                b.requested > 96 << 20,
+                "expected mid-stream FSST batch refusal >96 MiB, got {b:?}"
+            );
+        }
+        other => panic!("expected BudgetExceeded at mid-stream FSST batch flush, got {other}"),
+    }
+    assert!(
+        refused_collected
+            .iter()
+            .any(|m| m.starts_with("streaming full compaction: merging vocabulary")),
+        "expected refusal after entering vocabulary merge, saw {refused_collected:?}"
+    );
+    assert!(
+        !refused_collected
+            .iter()
+            .any(|m| m == "streaming full compaction: complete"),
+        "refused mid-stream FSST flush must not emit completion, saw {refused_collected:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(flush_root.join("CURRENT")).unwrap(),
+        before_current
+    );
+
     let flush_msgs: Arc<Mutex<Vec<String>>> = Default::default();
     let rep = flush_store
         .compact_with(&CompactOptions {
             partial: Some(PartialMode::Off),
             threads: Some(2),
-            max_memory_bytes: Some(256 << 20),
+            max_memory_bytes: Some(512 << 20),
             progress: Some(Arc::new({
                 let flush_msgs = flush_msgs.clone();
                 move |m: &str| flush_msgs.lock().push(m.to_string())

@@ -574,7 +574,8 @@ pub struct CompactOptions {
     /// streaming remapped path (for differential tests and measurements)
     #[doc(hidden)]
     pub force_reference_full: bool,
-    /// binding working-set memory ceiling in bytes for compaction admission
+    /// binding working-set memory ceiling in bytes for full-rebuild compaction admission
+    /// (partial compaction does not enforce this ceiling)
     #[doc(hidden)]
     pub max_memory_bytes: Option<u64>,
 }
@@ -1765,7 +1766,6 @@ impl Store {
         }
         let peer_stop = Arc::new(AtomicBool::new(false));
         let interrupt = self.compaction_interrupt_with_stop(o, dir, Some(peer_stop.clone()));
-        let has_binding_memory = o.max_memory_bytes.is_some() || self.private_memory.is_some();
         if !o.force_reference_full {
             match streaming_full::try_build(
                 self, snap, dir, next_bnode, o, &bopts, &peer_stop, &interrupt,
@@ -1778,18 +1778,6 @@ impl Store {
                     );
                     streaming_full::cleanup_dir_except_marker(dir)?;
                     peer_stop.store(false, Ordering::Release);
-                    if has_binding_memory {
-                        let limit = o.max_memory_bytes.unwrap_or_else(|| {
-                            self.private_memory
-                                .as_ref()
-                                .map_or(0, |pm| pm.lock().reserved())
-                        });
-                        return Err(Error::BudgetExceeded(crate::error::Budget {
-                            kind: crate::error::BudgetKind::Memory,
-                            limit,
-                            requested: limit.saturating_add(1),
-                        }));
-                    }
                 }
             }
         }
@@ -1805,6 +1793,18 @@ impl Store {
         bopts: crate::builder::BuildOptions,
         interrupt: crate::builder::InterruptFn,
     ) -> Result<IndexMeta> {
+        if o.max_memory_bytes.is_some() || self.private_memory.is_some() {
+            let limit = o.max_memory_bytes.unwrap_or_else(|| {
+                self.private_memory
+                    .as_ref()
+                    .map_or(0, |pm| pm.lock().reserved())
+            });
+            return Err(Error::BudgetExceeded(crate::error::Budget {
+                kind: crate::error::BudgetKind::Memory,
+                limit,
+                requested: limit.saturating_add(1),
+            }));
+        }
         let mut builder = Builder::new(dir, bopts)?.with_interrupt(interrupt.clone());
         if let Some(p) = &o.progress {
             builder = builder.with_progress(p.clone());
@@ -1997,8 +1997,9 @@ mod streaming_full {
     const FSST_WRITER_ENTS_BYTES: u64 = (FC_BLOCK * 4096 * 8) as u64;
     /// Maximum buffered suffix bytes before FSST [`VocabWriter`] flushes a batch.
     const FSST_WRITER_BATCH_CAP: usize = 64 << 20;
-    /// Conservative training table/histogram scratch during `fsst::Encoder::train`.
-    const FSST_TRAIN_SCRATCH_BYTES: u64 = 512 << 10;
+    /// Conservative training scratch for `fsst-rs` 0.6.0 (`512 × 512` `usize` counters = 2 MiB +
+    /// `65,536 × 16 B` candidate heap = 1 MiB + symbol/hash tables ≈ 4 MiB total).
+    const FSST_TRAIN_SCRATCH_BYTES: u64 = 4 << 20;
     /// Sparse vocabulary index stride (`FC_BLOCK * IDX_BLOCKS` = `16 * 64`).
     const VOCAB_SPARSE_STRIDE: u64 = (FC_BLOCK * 64) as u64;
     /// Fixed `BufWriter` footprint of [`PermWriter`] (`1 MiB` data + `64 KiB` seg).
@@ -2546,6 +2547,15 @@ mod streaming_full {
     }
 
     #[inline]
+    fn round_pow2(n: u64) -> u64 {
+        if n == 0 {
+            0
+        } else {
+            n.checked_next_power_of_two().unwrap_or(u64::MAX)
+        }
+    }
+
+    #[inline]
     fn bit_is_set(bits: &[u64], id: usize) -> bool {
         (bits[id >> 6] >> (id & 63)) & 1 != 0
     }
@@ -2823,6 +2833,29 @@ mod streaming_full {
                 self.classes.push((c, n));
             }
             self.charset_done()
+        }
+
+        /// Conservative temporary scratch allocated during [`Self::finish`] (char-set ranking,
+        /// predicate stats/map, and graph list copies).
+        fn finalization_scratch_bytes(&self) -> u64 {
+            match self.perm {
+                Perm::Spo => (self.charsets.len() as u64)
+                    .saturating_mul(std::mem::size_of::<crate::builder::CharSet>() as u64)
+                    .saturating_add((self.cs_rest.items.len() as u64).saturating_mul(24)),
+                Perm::Pso => (self.out.len() as u64)
+                    .saturating_mul(std::mem::size_of::<PredicateStat>() as u64),
+                Perm::Pos => {
+                    if self.out.is_empty() {
+                        0
+                    } else {
+                        sparkles_budget::sizes::table_bytes_for::<(u64, u64)>(
+                            sparkles_budget::sizes::table_capacity(self.out.len()),
+                        ) as u64
+                    }
+                }
+                Perm::Gspo => (self.out.len() as u64).saturating_mul(16),
+                _ => 0,
+            }
         }
 
         fn finish(
@@ -3380,8 +3413,11 @@ mod streaming_full {
             let spo = g.perm(Perm::Spo);
             let max_spo_rows = spo.blocks.iter().map(|b| b.rows as u64).max().unwrap_or(0);
             let mut spo_decode_guard = AdmitGuard::new(&mem);
-            // Decoded 4-column block (32 B/row) plus per-thread LZ4/varint decode scratch (10 B/row).
-            if let Err(abort) = spo_decode_guard.try_admit(max_spo_rows.saturating_mul(42)) {
+            // Decoded 4-column block (32 B/row) plus rounded per-thread LZ4/varint decode scratch.
+            let spo_decode_bytes = max_spo_rows
+                .saturating_mul(32)
+                .saturating_add(round_pow2(max_spo_rows.saturating_mul(10)));
+            if let Err(abort) = spo_decode_guard.try_admit(spo_decode_bytes) {
                 return abort.into_outcome("memory budget exceeded by SPO liveness decode buffer");
             }
             let mut del = snap.delta.del[Perm::Spo.index()].iter().peekable();
@@ -3592,20 +3628,29 @@ mod streaming_full {
             .max()
             .unwrap_or(0);
         let writer_block_rows = est_rows.min(crate::index::BLOCK_ROWS as u64);
-        let writer_buf_bytes = writer_block_rows.saturating_mul(32);
-        // Up to 10 B/row zig-zag delta varints in `scratch` + up to 11 B/row LZ4 output in `enc`
-        // + segment length tables.
-        let writer_encode_bytes = writer_block_rows.saturating_mul(21).saturating_add(4 << 10);
+        // Four output columns grow via Vec doubling up to `next_power_of_two` capacity.
+        let writer_buf_bytes = round_pow2(writer_block_rows).saturating_mul(32);
+        // Rounded zig-zag delta varint `scratch` (10 B/row) + rounded LZ4 column `enc` (11 B/row)
+        // + simultaneous per-segment LZ4 frame allocation overlap + segment length tables.
+        let writer_scratch_cap = round_pow2(writer_block_rows.saturating_mul(10));
+        let writer_enc_cap = round_pow2(writer_block_rows.saturating_mul(11));
+        let writer_frame_overlap = round_pow2(
+            writer_block_rows
+                .min(crate::index::SEG_ROWS as u64)
+                .saturating_mul(11),
+        );
+        let writer_encode_bytes = writer_scratch_cap
+            .saturating_add(writer_enc_cap)
+            .saturating_add(writer_frame_overlap)
+            .saturating_add(4 << 10);
         let raw_meta_bytes = est_rows
             .div_ceil(crate::index::BLOCK_ROWS as u64)
             .saturating_mul(crate::index::META_BYTES as u64);
-        let perm_meta_bytes = if raw_meta_bytes == 0 {
-            0
-        } else {
-            raw_meta_bytes.next_power_of_two()
-        };
-        // Decoded 4-column block (32 B/row) plus per-thread LZ4/varint decode scratch (10 B/row).
-        let decode_block_bytes = max_base_block_rows.saturating_mul(42);
+        let perm_meta_bytes = round_pow2(raw_meta_bytes);
+        // Decoded 4-column block (32 B/row) plus rounded thread-local LZ4/varint decode scratch.
+        let decode_block_bytes = max_base_block_rows
+            .saturating_mul(32)
+            .saturating_add(round_pow2(max_base_block_rows.saturating_mul(10)));
         let one_perm_worker_bytes = PERM_WRITER_FIXED_BYTES
             .saturating_add(writer_buf_bytes)
             .saturating_add(writer_encode_bytes)
@@ -3692,7 +3737,9 @@ mod streaming_full {
                     Err(MergeAbort::Error(e)) => return Err(e),
                     Err(MergeAbort::NonMonotonic(why)) => return Ok(Outcome::Fallback(why)),
                 };
-                VocabWriter::create_fsst(dir, enc)?
+                let writer = VocabWriter::create_fsst(dir, enc)?;
+                store.failpoint("streaming-full-after-fsst-train");
+                writer
             }
         };
 
@@ -3714,6 +3761,7 @@ mod streaming_full {
             is_fsst: bool,
             threads: u64,
             pushed: u64,
+            sparse_total_bytes: u64,
             fsst_ents_in_batch: usize,
             fsst_cur_batch_bytes: usize,
             fsst_bytes_cap: usize,
@@ -3723,8 +3771,10 @@ mod streaming_full {
 
         let mut push_state = VocabPushState {
             is_fsst: codec == VocabCodec::Fsst,
-            threads: bopts.threads.max(1) as u64,
+            // `VocabWriter::flush_fsst` runs on the active Rayon pool (global or `build_pool`).
+            threads: rayon::current_num_threads().max(1) as u64,
             pushed: 0,
+            sparse_total_bytes: 0,
             fsst_ents_in_batch: 0,
             fsst_cur_batch_bytes: 0,
             fsst_bytes_cap: 0,
@@ -3757,6 +3807,7 @@ mod streaming_full {
                 vocab_writer_guard.try_admit(sparse_bytes).map_err(|f| {
                     f.into_merge_abort("memory budget exceeded by vocabulary sparse index")
                 })?;
+                st.sparse_total_bytes = st.sparse_total_bytes.saturating_add(sparse_bytes);
             }
             if st.is_fsst {
                 let shared = if (st.pushed as usize).is_multiple_of(FC_BLOCK) {
@@ -3776,19 +3827,20 @@ mod streaming_full {
                 let n_blocks = next_ents.div_ceil(FC_BLOCK) as u64;
                 let max_suffix = st.fsst_max_suffix.max(suffix_len as u64);
                 // Conservative FSST flush-overlap bound: input `f.bytes` (plus Vec doubling
-                // overlap on growth) + simultaneous encoded `blocks` output + per-block floor +
-                // varint headers + per-thread `codes` scratch.
+                // overlap on growth) + rounded encoded `blocks` output + per-block floor +
+                // varint headers + 2x worst-case escaped `codes` buffer per active Rayon thread.
                 let growth_overlap = if next_cap > st.fsst_bytes_cap {
                     st.fsst_bytes_cap as u64
                 } else {
                     0
                 };
-                let output_est = (next_bytes as u64)
+                let rounded_output_bytes = round_pow2(next_bytes as u64);
+                let output_est = rounded_output_bytes
                     .saturating_add(
                         n_blocks.saturating_mul(1024 + std::mem::size_of::<Vec<u8>>() as u64),
                     )
                     .saturating_add((next_ents as u64).saturating_mul(16))
-                    .saturating_add(max_suffix.saturating_mul(st.threads));
+                    .saturating_add(max_suffix.saturating_mul(2).saturating_mul(st.threads));
                 let want_fsst_batch = (next_cap as u64)
                     .saturating_add(growth_overlap)
                     .saturating_add(output_est);
@@ -4006,6 +4058,12 @@ mod streaming_full {
         drop(live_base);
         drop(bitset_guard);
 
+        // Account for the serialized copy of `vocab.idx` built in `VocabWriter::finish`.
+        let sparse_total_bytes = push_state.sparse_total_bytes;
+        if let Err(abort) = vocab_writer_guard.try_admit(sparse_total_bytes) {
+            return abort
+                .into_outcome("memory budget exceeded serializing vocabulary sparse index");
+        }
         let terms = vw.finish()?;
         drop(vocab_writer_guard);
         interrupt()?;
@@ -4041,6 +4099,13 @@ mod streaming_full {
         drop(delta_remap_guard);
 
         let fsst = codec == VocabCodec::Fsst;
+        let mut new_vocab_guard = AdmitGuard::new(&mem);
+        let new_vocab_heap_bytes = sparse_total_bytes
+            .saturating_add(vocab_num_meta_bytes)
+            .saturating_add(if fsst { 64 << 10 } else { 16 << 10 });
+        if let Err(abort) = new_vocab_guard.try_admit(new_vocab_heap_bytes) {
+            return abort.into_outcome("memory budget exceeded opening rebuilt vocabulary");
+        }
         let new_vocab = Vocab::open_codec(dir, fsst)?;
         let rdf_type = new_vocab
             .find(&crate::id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
@@ -4060,7 +4125,10 @@ mod streaming_full {
         let mut pattern_guard = AdmitGuard::new(&mem);
         let mut pattern_budget = 0usize;
         if bopts.patterns {
-            if let Err(abort) = pattern_guard.try_admit(spo_pattern_fixed_bytes) {
+            let per_subject_sets_est = round_pow2(est_rows.min(4096).saturating_mul(16));
+            if let Err(abort) = pattern_guard
+                .try_admit(spo_pattern_fixed_bytes.saturating_add(per_subject_sets_est))
+            {
                 return abort.into_outcome("memory budget exceeded by pattern collector writer");
             }
             let max_possible_pattern_bytes = est_rows.saturating_mul(80).max(4096);
@@ -4161,10 +4229,13 @@ mod streaming_full {
         let mut rows = 0u64;
         let mut patterns = None;
         for (perm, col, n) in built {
-            if let Some(col) = col
-                && let Some(p) = col.finish(&mut stats, &mut stats_guard)
-            {
-                patterns = Some(p);
+            if let Some(col) = col {
+                let mut fin_guard = AdmitGuard::new(&mem);
+                fin_guard.try_admit_binding_only(col.finalization_scratch_bytes())?;
+                if let Some(p) = col.finish(&mut stats, &mut stats_guard) {
+                    patterns = Some(p);
+                }
+                drop(fin_guard);
             }
             if perm == Perm::Spo {
                 rows = n;
@@ -4184,19 +4255,23 @@ mod streaming_full {
                 p("streaming full compaction: counting node sets");
             }
             // Sketch width matches `correlations::node_sets_seen`: `((rows*2)/4).clamp(2^10, 2^20)`,
-            // 4 rows of `AtomicU64` (up to 32 MiB), plus per-thread SPO/OPS block decode scratch.
+            // 4 rows of `AtomicU64` (up to 32 MiB), plus conservative per-thread SPO/OPS block
+            // decode scratch and node-set map/result working space.
             let sketch_width = ((rows.saturating_mul(2) / 4) as usize)
                 .clamp(1 << 10, 1 << 20)
                 .next_power_of_two();
             let sketch_bytes = (sketch_width as u64).saturating_mul(4 * 8);
-            let row_block_bytes = rows
-                .min(crate::index::BLOCK_ROWS as u64)
-                .saturating_mul(42)
+            let block_rows_clamped = rows.min(crate::index::BLOCK_ROWS as u64);
+            let row_block_bytes = block_rows_clamped
+                .saturating_mul(32)
+                .saturating_add(round_pow2(block_rows_clamped.saturating_mul(10)))
                 .saturating_mul(2);
+            let est_node_sets_map = rows.min(bopts.node_sets_seen as u64).saturating_mul(64);
             let mut node_sets_threads = bopts.threads.max(1);
             let mut node_sets_guard = AdmitGuard::new(&mem);
             loop {
                 let want = sketch_bytes
+                    .saturating_add(est_node_sets_map)
                     .saturating_add((node_sets_threads as u64).saturating_mul(row_block_bytes));
                 match node_sets_guard.try_admit_binding_only(want) {
                     Ok(()) => break,
@@ -4213,7 +4288,18 @@ mod streaming_full {
                 bopts.node_sets_seen,
                 &|| interrupt(),
             )?;
+            let node_retained_bytes: u64 = sets
+                .iter()
+                .map(|cs| {
+                    (std::mem::size_of::<crate::builder::CharSet>() as u64)
+                        .saturating_add((cs.preds.capacity() as u64).saturating_mul(8))
+                        .saturating_add((cs.triples.capacity() as u64).saturating_mul(8))
+                })
+                .sum::<u64>()
+                .saturating_add(rest.heap_bytes());
             drop(node_sets_guard);
+            // Retain credit for `c.node_sets` and `c.node_rest` so `stats_json_guard` covers them.
+            stats_guard.try_admit_binding_only(node_retained_bytes)?;
             c.node_sets = sets;
             c.node_rest = rest;
         }
@@ -4224,7 +4310,11 @@ mod streaming_full {
                 if let Some(pr) = &o.progress {
                     pr("streaming full compaction: writing predicate patterns");
                 }
-                pattern_guard.try_admit_binding_only(PATTERN_FINISH_WRITER_BYTES)?;
+                // Cover output `PatternWriter` + `BufReader` plus `sets`, `renumber`, and `order`
+                // reorder arrays allocated in `PatternCollector::finish`.
+                pattern_guard.try_admit_binding_only(
+                    PATTERN_FINISH_WRITER_BYTES.saturating_add(pattern_budget as u64),
+                )?;
                 let info = p.finish(dir)?;
                 drop(pattern_guard);
                 info
@@ -4240,8 +4330,10 @@ mod streaming_full {
             if let Some(pr) = &o.progress {
                 pr("streaming full compaction: writing reifier index");
             }
-            let reifier_bytes = rows
-                .min(REIFIER_SORT_CHUNK_ENTRIES)
+            // Each reified triple term with IRI subject and IRI object emits up to 2 x 32 B keys,
+            // accumulated in a Vec growing by power-of-two doubling up to `REIFIER_SORT_CHUNK_ENTRIES`.
+            let max_reifier_keys = rows.saturating_mul(2).min(REIFIER_SORT_CHUNK_ENTRIES);
+            let reifier_bytes = round_pow2(max_reifier_keys)
                 .saturating_mul(32)
                 .saturating_add(1 << 20);
             let mut reifier_guard = AdmitGuard::new(&mem);
@@ -4254,6 +4346,7 @@ mod streaming_full {
             crate::reifiers::ReifierInfo::empty()
         };
         drop(new_vocab);
+        drop(new_vocab_guard);
 
         let features: Vec<String> = match codec {
             VocabCodec::Front => Vec::new(),
@@ -4739,7 +4832,43 @@ mod tests {
             "private_memory + tight heuristic must return BudgetExceeded, got {err}"
         );
 
-        // 3. Persistent store with `StoreOptions::max_memory_bytes` (documented as an in-memory
+        // 3. `force_reference_full: true` must NOT bypass binding compaction limits (either
+        // `CompactOptions::max_memory_bytes` or `private_memory`).
+        let msgs: Arc<Mutex<Vec<String>>> = Default::default();
+        let err = mixed
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                force_reference_full: true,
+                max_memory_bytes: Some(32 << 20),
+                progress: Some(Arc::new({
+                    let msgs = msgs.clone();
+                    move |m: &str| msgs.lock().push(m.to_string())
+                })),
+                ..Default::default()
+            })
+            .unwrap_err();
+        let collected = msgs.lock().clone();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "force_reference_full with max_memory_bytes must return BudgetExceeded, got {err}"
+        );
+        assert!(
+            collected.is_empty(),
+            "force_reference_full with binding limit must not start Builder, saw {collected:?}"
+        );
+        let err = priv_store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                force_reference_full: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "force_reference_full with private_memory must return BudgetExceeded, got {err}"
+        );
+
+        // 4. Persistent store with `StoreOptions::max_memory_bytes` (documented as an in-memory
         // commit data-size ceiling) and no explicit compaction limit must still compact normally.
         let persist_root = dir.path().join("persist-store-opt");
         let persist = Store::open(
@@ -4844,14 +4973,15 @@ mod tests {
             other => panic!("expected BudgetExceeded at permutation worker admission, got {other}"),
         }
 
-        // 2. Under a 6 MiB binding budget with 7 threads requested, one worker (~4.1 MiB) fits
-        // while multiple concurrent workers do not; concurrency clamps and streaming succeeds.
+        // 2. Under a 7 MiB binding budget with 7 threads requested, one worker (~4.6 MiB) and
+        // Step 5 node-sets (~6.1 MiB) fit while two concurrent workers (~9.2 MiB) do not;
+        // concurrency clamps and streaming succeeds.
         let msgs: Arc<Mutex<Vec<String>>> = Default::default();
         let rep = store
             .compact_with(&CompactOptions {
                 partial: Some(PartialMode::Off),
                 threads: Some(7),
-                max_memory_bytes: Some(6 << 20),
+                max_memory_bytes: Some(7 << 20),
                 progress: Some(Arc::new({
                     let msgs = msgs.clone();
                     move |m: &str| msgs.lock().push(m.to_string())
@@ -4914,19 +5044,35 @@ mod tests {
         std::fs::write(gen_dir.join("data.bin"), vec![0u8; 100 << 10]).unwrap();
         let store = Store::open(&db, StoreOptions::default()).unwrap();
         let peer_stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
         let interrupt = store.compaction_interrupt_with_stop(
             &CompactOptions {
                 io_bytes_per_sec: Some(1),
+                cancel: Some(cancel.clone()),
                 ..Default::default()
             },
             &gen_dir,
             Some(peer_stop.clone()),
         );
+        let (tx, rx) = std::sync::mpsc::channel();
         let t0 = Instant::now();
-        let handle = std::thread::spawn(move || interrupt());
+        let handle = std::thread::spawn(move || {
+            let res = interrupt();
+            let _ = tx.send(res);
+        });
         std::thread::sleep(Duration::from_millis(60));
         peer_stop.store(true, Ordering::Release);
-        let res = handle.join().unwrap();
+        let res = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                // Unblock the worker thread via `cancel` so a regression fails cleanly instead
+                // of hanging the test runner.
+                cancel.store(true, Ordering::SeqCst);
+                let _ = handle.join();
+                panic!("peer_stop failed to wake write-rate pacing within 2s");
+            }
+        };
+        handle.join().unwrap();
         let elapsed = t0.elapsed();
         assert!(
             res.is_ok(),
