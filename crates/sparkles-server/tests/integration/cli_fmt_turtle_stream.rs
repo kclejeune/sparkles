@@ -5,42 +5,20 @@
 //! `prune-prefixes`); sorting and `--diff` keep the limit; errors, refused output and a
 //! statement over the limit leave files alone and no temporary file behind.
 
-use std::io::Write;
+use crate::common::{self, read_file as read, stderr, stdout, write_file as write};
+
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::time::{Duration, SystemTime};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
-
-/// `sparkles fmt ARGS` in `dir`, with stdin and environment variables.
+/// `sparkles fmt ARGS` in `dir`, with stdin, isolated `TMPDIR`, and environment variables.
 fn fmt_env(dir: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, &str)]) -> Output {
-    let mut c = Command::new(BIN);
-    c.arg("fmt")
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", dir)
-        .env("XDG_CONFIG_HOME", dir.join(".config"))
-        .env("TMPDIR", dir.join("tmp"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut c = common::cli_isolated_in(dir);
+    c.arg("fmt").args(args).env("TMPDIR", dir.join("tmp"));
     for (k, v) in env {
         c.env(k, v);
     }
-    let mut child = c.spawn().unwrap();
-    let mut input = child.stdin.take().unwrap();
-    // a run that does not read stdin may close it early
-    let _ = input.write_all(stdin.unwrap_or("").as_bytes());
-    drop(input);
-    child.wait_with_output().unwrap()
-}
-
-fn stdout(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
+    common::run_with_stdin_allow_broken_pipe(&mut c, stdin.unwrap_or("").as_bytes())
 }
 
 /// Run and expect exit status `code`.
@@ -53,27 +31,13 @@ fn expect_env(
     code: i32,
 ) -> Output {
     let o = fmt_env(dir, args, stdin, env);
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        stdout(&o),
-        stderr(&o)
-    );
+    common::assert_exit_code(&o, code, args);
     o
 }
 
 #[track_caller]
 fn expect(dir: &Path, args: &[&str], stdin: Option<&str>, code: i32) -> Output {
     expect_env(dir, args, stdin, &[], code)
-}
-
-fn write(dir: &Path, rel: &str, text: &str) {
-    std::fs::write(dir.join(rel), text).unwrap();
-}
-
-fn read(dir: &Path, rel: &str) -> String {
-    std::fs::read_to_string(dir.join(rel)).unwrap()
 }
 
 /// The files in `dir` but the temporary directory.

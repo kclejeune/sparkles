@@ -1,30 +1,19 @@
 //! `sparkles infer` updates the previous materialization incrementally, run as the real
 //! binary: each run is a new process, so the closure comes from the database.
 
-use std::process::{Command, Output};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
+use crate::common::{self, stderr};
+use std::process::Output;
 
 #[track_caller]
 fn expect(args: &[&str], code: i32) -> Output {
-    let o = Command::new(BIN)
-        .args(args)
-        .env_remove("RUST_BACKTRACE")
-        .env_remove("RUST_LIB_BACKTRACE")
-        .output()
-        .unwrap();
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
-    o
-}
-
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
+    common::expect_exit(
+        common::cli()
+            .args(args)
+            .env_remove("RUST_BACKTRACE")
+            .env_remove("RUST_LIB_BACKTRACE"),
+        code,
+        args,
+    )
 }
 
 #[test]

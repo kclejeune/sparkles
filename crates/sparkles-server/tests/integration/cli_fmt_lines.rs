@@ -3,14 +3,14 @@
 //! that spills, `--canonicalize`, `--diff` in memory under `--max-bytes`, errors, and the
 //! endpoint on a running server.
 
-use crate::common;
+use crate::common::{
+    self, expect_fmt_allow_broken_pipe as expect, expect_fmt_env_allow_broken_pipe as expect_env,
+    read_file as read, stderr, stdout, write_file as write,
+};
 
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 
 /// The N-Quads example of the formatter's documentation, and its outputs.
 const L1: &str = "# export 2026-09-30\n\
@@ -29,71 +29,6 @@ const L1_SORTED: &str = "# export 2026-09-30\n\n\
 _:x <http://example.org/p> <http://example.org/o> .\n";
 /// A syntax error at 2:24 (the object is missing).
 const BAD: &str = "<http://e/s> <http://e/p> <http://e/o> .\n<http://e/s> <http://e/p> .\n";
-
-/// `sparkles fmt ARGS` in `dir`, with stdin and environment variables.
-fn fmt_env(dir: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, &Path)]) -> Output {
-    let mut c = Command::new(BIN);
-    c.arg("fmt")
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", dir)
-        .env("XDG_CONFIG_HOME", dir.join(".config"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in env {
-        c.env(k, v);
-    }
-    let mut child = c.spawn().unwrap();
-    let mut input = child.stdin.take().unwrap();
-    // a run that does not read stdin may close it early
-    let _ = input.write_all(stdin.unwrap_or("").as_bytes());
-    drop(input);
-    child.wait_with_output().unwrap()
-}
-
-fn stdout(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
-/// Run and expect exit status `code`.
-#[track_caller]
-fn expect(dir: &Path, args: &[&str], stdin: Option<&str>, code: i32) -> Output {
-    expect_env(dir, args, stdin, &[], code)
-}
-
-#[track_caller]
-fn expect_env(
-    dir: &Path,
-    args: &[&str],
-    stdin: Option<&str>,
-    env: &[(&str, &Path)],
-    code: i32,
-) -> Output {
-    let o = fmt_env(dir, args, stdin, env);
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        stdout(&o),
-        stderr(&o)
-    );
-    o
-}
-
-fn write(dir: &Path, rel: &str, text: &str) {
-    let p = dir.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, text).unwrap();
-}
-
-fn read(dir: &Path, rel: &str) -> String {
-    std::fs::read_to_string(dir.join(rel)).unwrap()
-}
 
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)

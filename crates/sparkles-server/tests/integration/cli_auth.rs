@@ -2,17 +2,15 @@
 //! helpers, `auth login` (device and browser), status, tokens, logout, and the remote
 //! `query`, `update` and `load`.
 
-use crate::common;
+use crate::common::{self, stderr, stdout};
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
-
 fn sparkles(home: &Path) -> Command {
-    let mut c = Command::new(BIN);
+    let mut c = common::cli();
     c.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env_remove("SPARKLES_SERVER")
@@ -27,14 +25,6 @@ fn sparkles(home: &Path) -> Command {
 
 fn run(c: &mut Command) -> Output {
     c.output().unwrap()
-}
-
-fn stdout(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
 fn hash_password(home: &Path, pw: &str) -> String {

@@ -3,10 +3,10 @@
 //! nonconformant associations on stderr), `--status` and `sparkles stats`, and the
 //! flags of the other language.
 
-use std::path::Path;
-use std::process::{Command, Output};
+use crate::common::{self, stderr as err, stdout as out};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
+use std::path::Path;
+use std::process::Output;
 
 const DATA: &str = r#"@prefix ex: <http://ex.org/> . @prefix foaf: <http://xmlns.com/foaf/0.1/> .
 ex:alice a ex:Person ; foaf:name "Alice" ; foaf:age 30 ; foaf:knows ex:bob .
@@ -23,21 +23,12 @@ ex:Person EXTRA a { a [ex:Person] ; foaf:name xsd:string ;
 const MAP: &str = "{FOCUS a ex:Person}@ex:Person";
 
 fn sparkles(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
+    common::cli_in(dir)
         .args(args)
-        .current_dir(dir)
         .env_remove("RUST_BACKTRACE")
         .env_remove("RUST_LIB_BACKTRACE")
         .output()
         .unwrap()
-}
-
-fn out(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
 fn enable(dir: &Path, extra: &[&str]) -> Output {

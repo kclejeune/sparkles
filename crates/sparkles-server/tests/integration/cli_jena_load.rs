@@ -3,17 +3,16 @@
 //! path that does not exist, so a copy written there would fail the load. A malformed
 //! file fails with its name, the syntax and a position.
 
+use crate::common;
 use std::path::Path;
-use std::process::{Command, Output};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
+use std::process::Output;
 
 const DATA: &str = "<http://ex.org/a> <http://ex.org/p> \"one\" .\n\
     <http://ex.org/a> <http://ex.org/p> \"deux\"@fr .\n\
     <http://ex.org/b> <http://ex.org/q> <http://ex.org/a> .\n";
 
 fn run(tmp: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
+    common::cli()
         .env("TMPDIR", tmp.join("no-such-temp-dir"))
         .env("RUST_LOG", "error")
         .args(args)
@@ -24,13 +23,7 @@ fn run(tmp: &Path, args: &[&str]) -> Output {
 #[track_caller]
 fn expect(tmp: &Path, args: &[&str], code: i32) -> Output {
     let o = run(tmp, args);
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
+    common::assert_exit_code(&o, code, args);
     o
 }
 

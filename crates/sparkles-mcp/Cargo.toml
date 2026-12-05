@@ -58,7 +58,7 @@ libc.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 sparkles = { workspace = true, features = ["failpoints"] }
 sparkles-runtime = { workspace = true, features = ["failpoints"] }
-argon2 = "0.6"
+sparkles-http = { workspace = true, features = ["test-support"] }
 tower.workspace = true
 reqwest = { workspace = true, features = ["http2"] }
 tempfile.workspace = true

@@ -6,70 +6,18 @@
 //! "formatted" inputs are the formatter's own output, so these tests hold whatever the
 //! formatting rules print.
 
-use crate::common;
+use crate::common::{
+    self, expect_fmt as expect, read_file as read, stderr, stdout, write_file as write,
+};
 
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 
 const QUERY: &str = "PREFIX ex: <http://example.org/>\nSELECT ?s WHERE { ?s ex:p ?o }\n";
 const BOM: &str = "\u{feff}";
 /// A syntax error at 3:14.
 const BAD: &str = "SELECT ?s\nWHERE {\n  BIND(10 AS 2)\n}\n";
-
-/// `sparkles fmt ARGS` in `dir`, with stdin, and the home and config directories (the
-/// global gitignore) inside it.
-fn fmt_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
-    let mut c = Command::new(BIN);
-    c.arg("fmt")
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", dir)
-        .env("XDG_CONFIG_HOME", dir.join(".config"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = c.spawn().unwrap();
-    let mut input = child.stdin.take().unwrap();
-    input.write_all(stdin.unwrap_or("").as_bytes()).unwrap();
-    drop(input);
-    child.wait_with_output().unwrap()
-}
-
-fn stdout(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
-/// Run and expect exit status `code`.
-#[track_caller]
-fn expect(dir: &Path, args: &[&str], stdin: Option<&str>, code: i32) -> Output {
-    let o = fmt_in(dir, args, stdin);
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        stdout(&o),
-        stderr(&o)
-    );
-    o
-}
-
-fn write(dir: &Path, rel: &str, text: &str) {
-    let p = dir.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, text).unwrap();
-}
-
-fn read(dir: &Path, rel: &str) -> String {
-    std::fs::read_to_string(dir.join(rel)).unwrap()
-}
 
 /// The formatter's output for `text` (a SPARQL document).
 fn formatted(text: &str) -> String {
@@ -657,10 +605,9 @@ fn refused_output_is_never_written() {
     let unformatted = format!("{BOM}{QUERY}");
     write(dir, "x.rq", &unformatted);
     let run = |args: &[&str]| {
-        Command::new(BIN)
+        common::cli_in(dir)
             .arg("fmt")
             .args(args)
-            .current_dir(dir)
             .env("SPARKLES_FMT_FAULT", "drop-token")
             .output()
             .unwrap()

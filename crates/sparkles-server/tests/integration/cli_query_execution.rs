@@ -4,23 +4,15 @@
 //! what an eager one prints down to the final newline, and a remote query that the server
 //! cuts off after its response has started fails instead of looking complete.
 
+use crate::common;
 #[cfg(feature = "auth")]
 use std::io::{Read, Write};
-use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 const SELECT: &str = "SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY ?s";
 
 #[track_caller]
 fn run(args: &[&str]) -> String {
-    let o = Command::new(BIN).args(args).output().unwrap();
-    assert!(
-        o.status.success(),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
-    String::from_utf8_lossy(&o.stdout).into_owned()
+    common::stdout(&common::expect_ok(common::cli().args(args), args))
 }
 
 #[test]
@@ -101,7 +93,7 @@ fn a_remote_answer_cut_off_after_it_started_fails_the_command() {
         // the connection closes without the terminating chunk
         String::from_utf8_lossy(&request).into_owned()
     });
-    let o = Command::new(BIN)
+    let o = common::cli()
         .args([
             "query",
             "--server",

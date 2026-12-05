@@ -2,21 +2,13 @@
 //! defaults, as a server and the library do: RDFS on read from the database's
 //! `rdfs.json`, and the materialized inferences as part of the default graph.
 
-use std::process::Command;
+use crate::common;
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 const ASK: &str = "ASK { <urn:s> a <urn:parent> }";
 
 #[track_caller]
 fn run(args: &[&str]) -> String {
-    let o = Command::new(BIN).args(args).output().unwrap();
-    assert!(
-        o.status.success(),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
-    String::from_utf8_lossy(&o.stdout).into_owned()
+    common::stdout(&common::expect_ok(common::cli().args(args), args))
 }
 
 #[track_caller]
@@ -95,7 +87,7 @@ fn ask_with(db: &str, extra: &[&str]) -> Result<bool, String> {
     let mut args = vec!["query", "--loc", db, "--results", "json"];
     args.extend_from_slice(extra);
     args.push(ASK);
-    let o = Command::new(BIN).args(&args).output().unwrap();
+    let o = common::cli().args(&args).output().unwrap();
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).into_owned());
     }

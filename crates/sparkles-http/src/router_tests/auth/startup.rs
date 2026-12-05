@@ -40,6 +40,7 @@ datasets = {{ bad = "read", slow = "read" }}
         state,
         app,
         fixture,
+        ..
     } = s;
     drop(app);
     drop(state);
@@ -71,13 +72,7 @@ datasets = {{ bad = "read", slow = "read" }}
         assert!(t0.elapsed() < Duration::from_secs(30), "bad never failed");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let s = AuthServer {
-        dir,
-        config,
-        state: st.clone(),
-        app: app.clone(),
-        fixture,
-    };
+    let s = AuthServer::from_parts(dir, config, st.clone(), app.clone(), fixture, open_state);
     (s, st, app, opening)
 }
 

@@ -45,13 +45,7 @@ fn limited_behind(f: Fixture, flags: &[&str], proxies: &[&str]) -> AuthServer {
     }
     st.set_phase(sparkles_runtime::obs::Phase::Ready);
     let app = router(st.clone());
-    AuthServer {
-        dir,
-        config,
-        state: st,
-        app,
-        fixture: f,
-    }
+    AuthServer::from_parts(dir, config, st, app, f, open_state)
 }
 
 fn from(ip: &str) -> Peer {

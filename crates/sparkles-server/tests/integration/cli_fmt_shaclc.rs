@@ -1,42 +1,12 @@
 //! `sparkles fmt` on SHACL Compact Syntax, run as the real binary: extension detection,
 //! `--language`, `--check` exit codes and the errors with their positions.
 
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
+use crate::common::{run_fmt as fmt_in, stderr, stdout};
 
 const DOC: &str = "prefix ex: <http://example.org/>\nshape   ex:S -> ex:C {ex:p IRI [1..1].}\n";
 
 const FORMATTED: &str =
     "PREFIX ex: <http://example.org/>\n\nshape ex:S -> ex:C {\n  ex:p IRI [1..1] .\n}\n";
-
-fn fmt_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
-    let mut child = Command::new(BIN)
-        .arg("fmt")
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", dir)
-        .env("XDG_CONFIG_HOME", dir.join(".config"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    input.write_all(stdin.unwrap_or("").as_bytes()).unwrap();
-    drop(input);
-    child.wait_with_output().unwrap()
-}
-
-fn stdout(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
 
 #[test]
 fn formats_by_extension_and_by_flag() {

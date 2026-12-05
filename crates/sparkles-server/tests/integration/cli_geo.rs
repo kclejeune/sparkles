@@ -1,11 +1,10 @@
 //! `sparkles geo-index`: enable, status, reconfigure, rebuild and disable a database's
 //! spatial index, run as the real binary; `sparkles check` and `clone` with `geo.json`.
 
+use crate::common;
 use serde_json::Value as J;
 use std::path::Path;
-use std::process::{Command, Output};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
+use std::process::Output;
 
 const FIXTURE: &str = r#"
 @prefix ex: <http://example.org/> .
@@ -18,15 +17,7 @@ ex:gX geo:asWKT "POINT(1)"^^geo:wktLiteral .
 
 #[track_caller]
 fn expect(args: &[&str], code: i32) -> Output {
-    let o = Command::new(BIN).args(args).output().unwrap();
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
-    o
+    common::expect_exit(common::cli().args(args), code, args)
 }
 
 #[cfg_attr(not(feature = "geo"), allow(dead_code))]

@@ -2,15 +2,13 @@
 //! next to the backup-repository subcommands, including both repository management
 //! spellings, run as the real binary against repositories in temporary directories.
 
-use super::common;
+use super::common::{self, stderr, stdout};
 
 use serde_json::Value as J;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 
 #[cfg(all(
     feature = "backup-encryption",
@@ -545,7 +543,7 @@ fn encrypted_cli_resolves_env_credential_command_and_refuses_dataset_keys() {
 }
 
 fn sparkles(home: &Path) -> Command {
-    let mut c = Command::new(BIN);
+    let mut c = common::cli();
     c.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_CACHE_HOME", home.join("cache"))
@@ -566,25 +564,11 @@ fn run(args: &[&str]) -> Output {
     run_in(home.path(), args)
 }
 
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
-fn stdout(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
 /// Run and expect exit status `code`.
 #[track_caller]
 fn expect(home: &Path, args: &[&str], code: i32) -> Output {
     let o = run_in(home, args);
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        stdout(&o),
-        stderr(&o)
-    );
+    common::assert_exit_code(&o, code, args);
     o
 }
 

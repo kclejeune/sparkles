@@ -7,38 +7,16 @@
 
 #[cfg(feature = "auth")]
 use crate::common;
+use crate::common::{BIN, run_in as sparkles, stderr as err, stdout as out};
 
 use std::path::Path;
 use std::process::{Command, Output};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
-
-fn sparkles(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap()
-}
-
+#[track_caller]
 fn expect(dir: &Path, args: &[&str], code: i32) -> Output {
     let o = sparkles(dir, args);
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "sparkles {args:?}\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
+    crate::common::assert_exit_code(&o, code, args);
     o
-}
-
-fn out(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
 const YARRRML: &str = r#"prefixes:
