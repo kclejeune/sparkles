@@ -3,13 +3,46 @@
 //! row costs its bytes and one mark and no per-write check. Their bytes equal those of
 //! sparesults, which stays the oracle of the tests.
 
+use super::cache::{FormatCache, TermFormatter};
 use super::rowout::Explicit;
-use super::source::RowView;
+use super::source::{CellView, RowView};
 use crate::sparql::ctx::{Charge, Ctx, OwnedCharge};
 use oxrdf::vocab::xsd;
 use oxrdf::{BaseDirection, TermRef};
 use std::io::{self, Result, Write};
 use std::sync::Arc;
+
+struct TsvFmt;
+impl TermFormatter for TsvFmt {
+    #[inline]
+    fn write_term(out: &mut impl Write, term: TermRef<'_>) -> Result<()> {
+        tsv_term(out, term)
+    }
+}
+
+struct CsvFmt;
+impl TermFormatter for CsvFmt {
+    #[inline]
+    fn write_term(out: &mut impl Write, term: TermRef<'_>) -> Result<()> {
+        csv_term(out, term)
+    }
+}
+
+struct JsonFmt;
+impl TermFormatter for JsonFmt {
+    #[inline]
+    fn write_term(out: &mut impl Write, term: TermRef<'_>) -> Result<()> {
+        json_term(out, term)
+    }
+}
+
+struct XmlFmt;
+impl TermFormatter for XmlFmt {
+    #[inline]
+    fn write_term(out: &mut impl Write, term: TermRef<'_>) -> Result<()> {
+        xml_term(out, term)
+    }
+}
 
 #[allow(dead_code)]
 enum KeyCharge<'a> {
@@ -24,9 +57,38 @@ const TABS: &[u8; 32] = b"\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t
 const COMMAS: &[u8; 32] = b",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,";
 
 /// SPARQL 1.1 Query Results TSV, as sparesults writes it with SPARQL 1.2 terms.
-pub(super) struct Tsv;
+pub(super) struct Tsv<'a> {
+    cache: FormatCache<'a>,
+}
 
-impl Tsv {
+impl<'a> Tsv<'a> {
+    #[cfg(test)]
+    pub(super) fn new(ctx: Option<&'a Ctx>) -> Self {
+        Self {
+            cache: FormatCache::new_borrowed(ctx),
+        }
+    }
+
+    pub(super) fn with_cache(cache: FormatCache<'a>) -> Self {
+        Self { cache }
+    }
+
+    pub(super) fn new_owned(ctx: &Arc<Ctx>) -> Tsv<'static> {
+        Tsv {
+            cache: FormatCache::new_owned(ctx),
+        }
+    }
+
+    #[inline]
+    pub(super) fn cache(&self) -> &FormatCache<'a> {
+        &self.cache
+    }
+
+    #[inline]
+    pub(super) fn cache_mut(&mut self) -> &mut FormatCache<'a> {
+        &mut self.cache
+    }
+
     /// The header line, `?` and each name separated by tabs.
     pub(super) fn header(out: &mut Explicit<'_, '_>, variables: &[String]) -> Result<()> {
         out.begin_piece();
@@ -43,16 +105,22 @@ impl Tsv {
 
     /// One row of `width` cells, an unbound cell empty. The row's start and end are the
     /// caller's to mark.
-    pub(super) fn row(out: &mut Explicit<'_, '_>, row: RowView<'_>, width: usize) -> Result<()> {
-        Self::write_row(out, &row, width)
+    pub(super) fn row(
+        &mut self,
+        out: &mut Explicit<'_, '_>,
+        row: RowView<'_>,
+        width: usize,
+    ) -> Result<()> {
+        self.write_row(out, &row, width)
     }
 
     /// Check the exact row size without allocating or writing any of its output.
-    pub(super) fn row_fits(row: &RowView<'_>, width: usize, remaining: u64) -> bool {
-        Self::write_row(&mut SizeLimit::new(remaining), row, width).is_ok()
+    pub(super) fn row_fits(&self, row: &RowView<'_>, width: usize, remaining: u64) -> bool {
+        self.write_row_readonly(&mut SizeLimit::new(remaining), row, width)
+            .is_ok()
     }
 
-    fn write_row(out: &mut impl Write, row: &RowView<'_>, width: usize) -> Result<()> {
+    fn write_row(&mut self, out: &mut impl Write, row: &RowView<'_>, width: usize) -> Result<()> {
         match row {
             RowView::Dense(terms) => {
                 for (c, term) in terms.iter().enumerate() {
@@ -74,6 +142,60 @@ impl Tsv {
                 }
                 separators_to(out, TABS, &mut tabs, width.saturating_sub(1))?;
             }
+            RowView::Cells(cells) => {
+                let mut tabs = 0;
+                for (c, cell) in *cells {
+                    separators_to(out, TABS, &mut tabs, *c)?;
+                    match cell {
+                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
+                        CellView::Term { id, term } => {
+                            self.cache
+                                .write_term::<TsvFmt>(out, *id, term.as_ref().as_ref())?;
+                        }
+                    }
+                }
+                separators_to(out, TABS, &mut tabs, width.saturating_sub(1))?;
+            }
+        }
+        out.write_all(b"\n")
+    }
+
+    fn write_row_readonly(
+        &self,
+        out: &mut impl Write,
+        row: &RowView<'_>,
+        width: usize,
+    ) -> Result<()> {
+        match row {
+            RowView::Dense(terms) => {
+                for (c, term) in terms.iter().enumerate() {
+                    if c > 0 {
+                        out.write_all(b"\t")?;
+                    }
+                    if let Some(term) = term {
+                        tsv_term(out, term.as_ref())?;
+                    }
+                }
+            }
+            RowView::Sparse(terms) => {
+                let mut tabs = 0;
+                for (c, term) in *terms {
+                    separators_to(out, TABS, &mut tabs, *c)?;
+                    tsv_term(out, term.as_ref().as_ref())?;
+                }
+                separators_to(out, TABS, &mut tabs, width.saturating_sub(1))?;
+            }
+            RowView::Cells(cells) => {
+                let mut tabs = 0;
+                for (c, cell) in *cells {
+                    separators_to(out, TABS, &mut tabs, *c)?;
+                    match cell {
+                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
+                        CellView::Term { term, .. } => tsv_term(out, term.as_ref().as_ref())?,
+                    }
+                }
+                separators_to(out, TABS, &mut tabs, width.saturating_sub(1))?;
+            }
         }
         out.write_all(b"\n")
     }
@@ -82,9 +204,38 @@ impl Tsv {
 /// SPARQL 1.1 Query Results CSV, as sparesults writes it with SPARQL 1.2 terms: IRIs and
 /// lexical forms without their datatypes or languages, a lexical form quoted when it holds
 /// a quote, comma, line feed or carriage return, and lines ended by CRLF.
-pub(super) struct Csv;
+pub(super) struct Csv<'a> {
+    cache: FormatCache<'a>,
+}
 
-impl Csv {
+impl<'a> Csv<'a> {
+    #[cfg(test)]
+    pub(super) fn new(ctx: Option<&'a Ctx>) -> Self {
+        Self {
+            cache: FormatCache::new_borrowed(ctx),
+        }
+    }
+
+    pub(super) fn with_cache(cache: FormatCache<'a>) -> Self {
+        Self { cache }
+    }
+
+    pub(super) fn new_owned(ctx: &Arc<Ctx>) -> Csv<'static> {
+        Csv {
+            cache: FormatCache::new_owned(ctx),
+        }
+    }
+
+    #[inline]
+    pub(super) fn cache(&self) -> &FormatCache<'a> {
+        &self.cache
+    }
+
+    #[inline]
+    pub(super) fn cache_mut(&mut self) -> &mut FormatCache<'a> {
+        &mut self.cache
+    }
+
     /// The header line, the names separated by commas.
     pub(super) fn header(out: &mut Explicit<'_, '_>, variables: &[String]) -> Result<()> {
         out.begin_piece();
@@ -99,16 +250,22 @@ impl Csv {
     }
 
     /// One row of `width` cells, an unbound cell empty.
-    pub(super) fn row(out: &mut Explicit<'_, '_>, row: RowView<'_>, width: usize) -> Result<()> {
-        Self::write_row(out, &row, width)
+    pub(super) fn row(
+        &mut self,
+        out: &mut Explicit<'_, '_>,
+        row: RowView<'_>,
+        width: usize,
+    ) -> Result<()> {
+        self.write_row(out, &row, width)
     }
 
     /// Check the exact row size without allocating or writing any of its output.
-    pub(super) fn row_fits(row: &RowView<'_>, width: usize, remaining: u64) -> bool {
-        Self::write_row(&mut SizeLimit::new(remaining), row, width).is_ok()
+    pub(super) fn row_fits(&self, row: &RowView<'_>, width: usize, remaining: u64) -> bool {
+        self.write_row_readonly(&mut SizeLimit::new(remaining), row, width)
+            .is_ok()
     }
 
-    fn write_row(out: &mut impl Write, row: &RowView<'_>, width: usize) -> Result<()> {
+    fn write_row(&mut self, out: &mut impl Write, row: &RowView<'_>, width: usize) -> Result<()> {
         match row {
             RowView::Dense(terms) => {
                 for (c, term) in terms.iter().enumerate() {
@@ -128,6 +285,60 @@ impl Csv {
                 }
                 separators_to(out, COMMAS, &mut commas, width.saturating_sub(1))?;
             }
+            RowView::Cells(cells) => {
+                let mut commas = 0;
+                for (c, cell) in *cells {
+                    separators_to(out, COMMAS, &mut commas, *c)?;
+                    match cell {
+                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
+                        CellView::Term { id, term } => {
+                            self.cache
+                                .write_term::<CsvFmt>(out, *id, term.as_ref().as_ref())?;
+                        }
+                    }
+                }
+                separators_to(out, COMMAS, &mut commas, width.saturating_sub(1))?;
+            }
+        }
+        out.write_all(b"\r\n")
+    }
+
+    fn write_row_readonly(
+        &self,
+        out: &mut impl Write,
+        row: &RowView<'_>,
+        width: usize,
+    ) -> Result<()> {
+        match row {
+            RowView::Dense(terms) => {
+                for (c, term) in terms.iter().enumerate() {
+                    if c > 0 {
+                        out.write_all(b",")?;
+                    }
+                    if let Some(term) = term {
+                        csv_term(out, term.as_ref())?;
+                    }
+                }
+            }
+            RowView::Sparse(terms) => {
+                let mut commas = 0;
+                for (c, term) in *terms {
+                    separators_to(out, COMMAS, &mut commas, *c)?;
+                    csv_term(out, term.as_ref().as_ref())?;
+                }
+                separators_to(out, COMMAS, &mut commas, width.saturating_sub(1))?;
+            }
+            RowView::Cells(cells) => {
+                let mut commas = 0;
+                for (c, cell) in *cells {
+                    separators_to(out, COMMAS, &mut commas, *c)?;
+                    match cell {
+                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
+                        CellView::Term { term, .. } => csv_term(out, term.as_ref().as_ref())?,
+                    }
+                }
+                separators_to(out, COMMAS, &mut commas, width.saturating_sub(1))?;
+            }
         }
         out.write_all(b"\r\n")
     }
@@ -143,6 +354,8 @@ pub(super) struct Json<'a> {
     keys: Box<[Box<[u8]>]>,
     /// no row has been written, so the next one starts without a comma
     first: bool,
+    /// bounded per-format escaped representation cache keyed by internal Id
+    cache: FormatCache<'a>,
     /// the reservation for `keys`, declared after them so that they drop first
     _charge: Option<KeyCharge<'a>>,
 }
@@ -150,14 +363,23 @@ pub(super) struct Json<'a> {
 impl<'a> Json<'a> {
     /// The keys of `variables`, charged to `ctx` before they are allocated. Each key and
     /// the table of keys are allocated once at their exact size and never grow.
+    #[cfg(test)]
     pub(super) fn new(ctx: Option<&'a Ctx>, variables: &[String]) -> crate::error::Result<Self> {
+        Self::new_with_cache(ctx, variables, FormatCache::new_borrowed(ctx))
+    }
+
+    pub(super) fn new_with_cache(
+        ctx: Option<&'a Ctx>,
+        variables: &[String],
+        cache: FormatCache<'a>,
+    ) -> crate::error::Result<Self> {
         let charge = ctx
             .map(|ctx| {
                 ctx.charge(Self::charged(variables))
                     .map(KeyCharge::Borrowed)
             })
             .transpose()?;
-        Ok(Self::from_charge(charge, variables))
+        Ok(Self::from_charge(charge, variables, cache))
     }
 
     /// An owned encoder whose reservation is charged to `ctx`, so it can move across
@@ -167,10 +389,18 @@ impl<'a> Json<'a> {
         variables: &[String],
     ) -> crate::error::Result<Json<'static>> {
         let charge = OwnedCharge::new(ctx, Self::charged(variables))?;
-        Ok(Json::from_charge(Some(KeyCharge::Owned(charge)), variables))
+        Ok(Json::from_charge(
+            Some(KeyCharge::Owned(charge)),
+            variables,
+            FormatCache::new_owned(ctx),
+        ))
     }
 
-    fn from_charge(charge: Option<KeyCharge<'a>>, variables: &[String]) -> Self {
+    fn from_charge(
+        charge: Option<KeyCharge<'a>>,
+        variables: &[String],
+        cache: FormatCache<'a>,
+    ) -> Self {
         let keys = variables
             .iter()
             .map(|v| {
@@ -185,8 +415,19 @@ impl<'a> Json<'a> {
         Json {
             keys,
             first: true,
+            cache,
             _charge: charge,
         }
+    }
+
+    #[inline]
+    pub(super) fn cache(&self) -> &FormatCache<'a> {
+        &self.cache
+    }
+
+    #[inline]
+    pub(super) fn cache_mut(&mut self) -> &mut FormatCache<'a> {
+        &mut self.cache
     }
 
     /// The bytes [`Json::new`] charges for the keys of `variables`: each key's bytes and
@@ -218,13 +459,15 @@ impl<'a> Json<'a> {
         row: RowView<'_>,
         _width: usize,
     ) -> Result<()> {
-        let first = std::mem::take(&mut self.first);
-        self.write_row(out, &row, first)
+        let first = self.first;
+        self.write_row(out, &row, first)?;
+        self.first = false;
+        Ok(())
     }
 
     /// Check the exact row size without allocating or writing any of its output.
     pub(super) fn row_fits(&self, row: &RowView<'_>, remaining: u64) -> bool {
-        self.write_row(&mut SizeLimit::new(remaining), row, self.first)
+        self.write_row_readonly(&mut SizeLimit::new(remaining), row, self.first)
             .is_ok()
     }
 
@@ -234,7 +477,7 @@ impl<'a> Json<'a> {
         self.keys[column].len()
     }
 
-    fn write_row(&self, out: &mut impl Write, row: &RowView<'_>, first: bool) -> Result<()> {
+    fn write_row(&mut self, out: &mut impl Write, row: &RowView<'_>, first: bool) -> Result<()> {
         out.write_all(if first { b"{" } else { b",{" })?;
         let mut comma = false;
         match row {
@@ -248,6 +491,58 @@ impl<'a> Json<'a> {
             RowView::Sparse(terms) => {
                 for (c, term) in *terms {
                     self.cell(out, &mut comma, *c, term.as_ref().as_ref())?;
+                }
+            }
+            RowView::Cells(cells) => {
+                for (c, cell) in *cells {
+                    if std::mem::replace(&mut comma, true) {
+                        out.write_all(b",")?;
+                    }
+                    out.write_all(&self.keys[*c])?;
+                    match cell {
+                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
+                        CellView::Term { id, term } => {
+                            self.cache
+                                .write_term::<JsonFmt>(out, *id, term.as_ref().as_ref())?;
+                        }
+                    }
+                }
+            }
+        }
+        out.write_all(b"}")
+    }
+
+    fn write_row_readonly(
+        &self,
+        out: &mut impl Write,
+        row: &RowView<'_>,
+        first: bool,
+    ) -> Result<()> {
+        out.write_all(if first { b"{" } else { b",{" })?;
+        let mut comma = false;
+        match row {
+            RowView::Dense(terms) => {
+                for (c, term) in terms.iter().enumerate() {
+                    if let Some(term) = term {
+                        self.cell(out, &mut comma, c, term.as_ref())?;
+                    }
+                }
+            }
+            RowView::Sparse(terms) => {
+                for (c, term) in *terms {
+                    self.cell(out, &mut comma, *c, term.as_ref().as_ref())?;
+                }
+            }
+            RowView::Cells(cells) => {
+                for (c, cell) in *cells {
+                    if std::mem::replace(&mut comma, true) {
+                        out.write_all(b",")?;
+                    }
+                    out.write_all(&self.keys[*c])?;
+                    match cell {
+                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
+                        CellView::Term { term, .. } => json_term(out, term.as_ref().as_ref())?,
+                    }
                 }
             }
         }
@@ -571,6 +866,8 @@ pub(super) struct Xml<'a> {
     /// each variable's opening binding tag, `<binding name="name">`, escaped once, so that
     /// a cell copies its tag with one lookup
     tags: Box<[Box<[u8]>]>,
+    /// bounded per-format escaped representation cache keyed by internal Id
+    cache: FormatCache<'a>,
     /// the reservation for `tags`, declared after them so that they drop first
     _charge: Option<KeyCharge<'a>>,
 }
@@ -581,14 +878,23 @@ const BINDING_CLOSE: &[u8] = b"\">";
 impl<'a> Xml<'a> {
     /// The binding tags of `variables`, charged to `ctx` before they are allocated. Each
     /// tag and the table of tags are allocated once at their exact size and never grow.
+    #[cfg(test)]
     pub(super) fn new(ctx: Option<&'a Ctx>, variables: &[String]) -> crate::error::Result<Self> {
+        Self::new_with_cache(ctx, variables, FormatCache::new_borrowed(ctx))
+    }
+
+    pub(super) fn new_with_cache(
+        ctx: Option<&'a Ctx>,
+        variables: &[String],
+        cache: FormatCache<'a>,
+    ) -> crate::error::Result<Self> {
         let charge = ctx
             .map(|ctx| {
                 ctx.charge(Self::charged(variables))
                     .map(KeyCharge::Borrowed)
             })
             .transpose()?;
-        Ok(Self::from_charge(charge, variables))
+        Ok(Self::from_charge(charge, variables, cache))
     }
 
     /// An owned encoder whose reservation is charged to `ctx`, so it can move across
@@ -598,10 +904,18 @@ impl<'a> Xml<'a> {
         variables: &[String],
     ) -> crate::error::Result<Xml<'static>> {
         let charge = OwnedCharge::new(ctx, Self::charged(variables))?;
-        Ok(Xml::from_charge(Some(KeyCharge::Owned(charge)), variables))
+        Ok(Xml::from_charge(
+            Some(KeyCharge::Owned(charge)),
+            variables,
+            FormatCache::new_owned(ctx),
+        ))
     }
 
-    fn from_charge(charge: Option<KeyCharge<'a>>, variables: &[String]) -> Self {
+    fn from_charge(
+        charge: Option<KeyCharge<'a>>,
+        variables: &[String],
+        cache: FormatCache<'a>,
+    ) -> Self {
         let tags = variables
             .iter()
             .map(|v| {
@@ -615,8 +929,19 @@ impl<'a> Xml<'a> {
             .collect();
         Xml {
             tags,
+            cache,
             _charge: charge,
         }
+    }
+
+    #[inline]
+    pub(super) fn cache(&self) -> &FormatCache<'a> {
+        &self.cache
+    }
+
+    #[inline]
+    pub(super) fn cache_mut(&mut self) -> &mut FormatCache<'a> {
+        &mut self.cache
     }
 
     fn tag_len(name: &str) -> usize {
@@ -645,7 +970,7 @@ impl<'a> Xml<'a> {
 
     /// One solution, the bound cells in column order.
     pub(super) fn row(
-        &self,
+        &mut self,
         out: &mut Explicit<'_, '_>,
         row: RowView<'_>,
         _width: usize,
@@ -655,7 +980,8 @@ impl<'a> Xml<'a> {
 
     /// Check the exact row size without allocating or writing any of its output.
     pub(super) fn row_fits(&self, row: &RowView<'_>, remaining: u64) -> bool {
-        self.write_row(&mut SizeLimit::new(remaining), row).is_ok()
+        self.write_row_readonly(&mut SizeLimit::new(remaining), row)
+            .is_ok()
     }
 
     /// The pre-escaped opening tag bytes (`<binding name="name">`) for `column`.
@@ -664,7 +990,7 @@ impl<'a> Xml<'a> {
         self.tags[column].len()
     }
 
-    fn write_row(&self, out: &mut impl Write, row: &RowView<'_>) -> Result<()> {
+    fn write_row(&mut self, out: &mut impl Write, row: &RowView<'_>) -> Result<()> {
         out.write_all(b"<result>")?;
         match row {
             RowView::Dense(terms) => {
@@ -677,6 +1003,48 @@ impl<'a> Xml<'a> {
             RowView::Sparse(terms) => {
                 for (c, term) in *terms {
                     self.cell(out, *c, term.as_ref().as_ref())?;
+                }
+            }
+            RowView::Cells(cells) => {
+                for (c, cell) in *cells {
+                    out.write_all(&self.tags[*c])?;
+                    match cell {
+                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
+                        CellView::Term { id, term } => {
+                            self.cache
+                                .write_term::<XmlFmt>(out, *id, term.as_ref().as_ref())?;
+                        }
+                    }
+                    out.write_all(b"</binding>")?;
+                }
+            }
+        }
+        out.write_all(b"</result>")
+    }
+
+    fn write_row_readonly(&self, out: &mut impl Write, row: &RowView<'_>) -> Result<()> {
+        out.write_all(b"<result>")?;
+        match row {
+            RowView::Dense(terms) => {
+                for (c, term) in terms.iter().enumerate() {
+                    if let Some(term) = term {
+                        self.cell(out, c, term.as_ref())?;
+                    }
+                }
+            }
+            RowView::Sparse(terms) => {
+                for (c, term) in *terms {
+                    self.cell(out, *c, term.as_ref().as_ref())?;
+                }
+            }
+            RowView::Cells(cells) => {
+                for (c, cell) in *cells {
+                    out.write_all(&self.tags[*c])?;
+                    match cell {
+                        CellView::Cached(span) => out.write_all(self.cache.slice(*span))?,
+                        CellView::Term { term, .. } => xml_term(out, term.as_ref().as_ref())?,
+                    }
+                    out.write_all(b"</binding>")?;
                 }
             }
         }

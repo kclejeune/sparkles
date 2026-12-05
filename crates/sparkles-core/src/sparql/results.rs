@@ -258,6 +258,7 @@ impl<W: Write> Write for LimitedWriter<W> {
     }
 }
 
+mod cache;
 mod encode;
 mod rowout;
 mod session;
@@ -979,6 +980,69 @@ impl<'a> ChunkRow<'a> {
 impl Drop for ChunkRow<'_> {
     fn drop(&mut self) {
         super::depth::with_stack(self.depth, || self.terms.clear());
+    }
+}
+
+struct ChunkCachedRow<'a> {
+    cells: Vec<(usize, source::CellView<'a>)>,
+    depth: usize,
+    _credit: super::ctx::Charge<'a>,
+}
+impl<'a> ChunkCachedRow<'a> {
+    fn decode(
+        r: &'a QueryResult,
+        decoded: &'a Decoded,
+        index: usize,
+        cache: &cache::FormatCache<'_>,
+    ) -> Result<Self> {
+        let ctx = &r.inner.ctx;
+        if !decoded._credit.belongs_to(ctx) {
+            return Err(Error::invalid("bulk row belongs to another query account"));
+        }
+        ctx.check()?;
+        let width = r.inner.table.width();
+        let credit = ctx.charge(chunk_bytes::<(usize, source::CellView<'a>)>(ctx, width)?)?;
+        #[cfg(test)]
+        {
+            use crate::algo::memory::probe;
+            probe::at(probe::Point::Allocation("chunk-row", width));
+            if probe::fails("chunk-row") {
+                return Err(Error::invalid("injected chunk row allocation failure"));
+            }
+        }
+        let mut cells = Vec::new();
+        cells
+            .try_reserve_exact(width)
+            .map_err(|_| Error::invalid("chunk row allocation failed"))?;
+        if cells.capacity() != width {
+            return Err(Error::invalid("chunk row capacity exceeds admission"));
+        }
+        let mut row = Self {
+            cells,
+            depth: 0,
+            _credit: credit,
+        };
+        for (c, column) in r.inner.table.cols.iter().enumerate() {
+            let id = column[index];
+            if id.is_undef() {
+                continue;
+            }
+            if let Some(span) = cache.get_span(id) {
+                row.cells.push((c, source::CellView::Cached(span)));
+            } else if let Some(term) = decoded.term(r, c, index, id, &row._credit)? {
+                row.depth = row
+                    .depth
+                    .max(crate::sparql::output::term_depth(term.as_ref()));
+                row.cells.push((c, source::CellView::Term { id, term }));
+            }
+        }
+        ctx.check()?;
+        Ok(row)
+    }
+}
+impl Drop for ChunkCachedRow<'_> {
+    fn drop(&mut self) {
+        super::depth::with_stack(self.depth, || self.cells.clear());
     }
 }
 
@@ -1817,3 +1881,6 @@ mod output_boundary_tests;
 
 #[cfg(test)]
 mod chunk_ownership_tests;
+
+#[cfg(test)]
+mod cache_tests;

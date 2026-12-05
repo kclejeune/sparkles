@@ -671,7 +671,7 @@ impl QueryBatch {
         self.inner.ctx.decoded_bytes(self.id(row, column))
     }
 
-    fn id(&self, row: usize, column: usize) -> Id {
+    pub(super) fn id(&self, row: usize, column: usize) -> Id {
         match &self.inner.buffer {
             BatchBuffer::Owned(buffer) => buffer.table.get(row, column),
             BatchBuffer::Shared(batch) => {
@@ -830,7 +830,7 @@ impl<'a> DecodedBatch<'a> {
         self.cache
     }
 
-    fn cached(&self, row: usize, column: usize) -> Option<&Term> {
+    pub(super) fn cached(&self, row: usize, column: usize) -> Option<&Term> {
         self.cache
             .terms
             .get(self.cache.slots[column * self.batch.len() + row] as usize)

@@ -907,11 +907,14 @@ fn caller_unwind_packet(completed_cells: bool) {
         0
     };
     // The output writer's buffer is charged while it is live. Its 8 KiB hold 1,024 rows
-    // of this answer's short rows, whose ends grew its marks to 1,024 entries.
+    // of this answer's short rows, whose ends grew its marks to 1,024 entries. The TSV
+    // encoder's per-format escaped-term cache holds one cached entry while `encoded`
+    // unwinds, and drops it once the scope returns.
     let writer = OUTPUT_BUFFER as u64 + 1024 * MARK_BYTES;
+    let format_cache = super::cache::FormatCache::single_entry_charged_bytes();
     assert_eq!(
         during_unwind,
-        baseline + 4096 + 4096 + returned_cells + writer,
+        baseline + 4096 + 4096 + returned_cells + writer + format_cache,
         "packet contribution returned before actual scope join; completed_cells={completed_cells}"
     );
 }

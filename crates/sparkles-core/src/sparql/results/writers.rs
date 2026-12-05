@@ -1,11 +1,12 @@
 //! One writer per result format family over the sources of [`super::source`], and the
 //! entry that every caller writes a result through.
 
+use super::cache::FormatCache;
 use super::encode::{Csv, Json, Tsv, Xml};
 use super::rowout::Explicit;
 use super::source::{
-    BatchVisitor, CursorGraph, CursorSolutions, EagerGraph, EagerMode, EagerSolutions, GraphSource,
-    NativeGraphLayout, RowBatch, RowView, SolutionSource, Statement, StatementVisitor,
+    BatchVisitor, CellView, CursorGraph, CursorSolutions, EagerGraph, EagerMode, EagerSolutions,
+    GraphSource, NativeGraphLayout, RowBatch, RowView, SolutionSource, Statement, StatementVisitor,
 };
 use super::{
     NativeJsonMetadata, NativeTerm, RowCount, RowOut, Shared, SolutionsFormat, io, json,
@@ -295,49 +296,151 @@ fn select<S: SolutionSource>(
         }
         return Ok(());
     }
+    let cache = if source.known_rows(send).is_none_or(|n| n > 1) {
+        FormatCache::new_borrowed(out.ctx())
+    } else {
+        FormatCache::disabled()
+    };
     match fmt {
-        SolutionsFormat::Tsv => encoded(source, out, send, Tsv::header, Tsv::row, None),
-        SolutionsFormat::Csv => encoded(source, out, send, Csv::header, Csv::row, None),
+        SolutionsFormat::Tsv => {
+            encoded(source, out, send, Tsv::header, Tsv::with_cache(cache), None)
+        }
+        SolutionsFormat::Csv => {
+            encoded(source, out, send, Csv::header, Csv::with_cache(cache), None)
+        }
         SolutionsFormat::Json => {
-            let mut json = Json::new(out.ctx(), source.variables())?;
-            encoded(
-                source,
-                out,
-                send,
-                Json::header,
-                |out: &mut Explicit<'_, '_>, row: RowView<'_>, width| json.row(out, row, width),
-                Some(Json::footer),
-            )
+            let json = Json::new_with_cache(out.ctx(), source.variables(), cache)?;
+            encoded(source, out, send, Json::header, json, Some(Json::footer))
         }
         SolutionsFormat::Xml => {
-            let xml = Xml::new(out.ctx(), source.variables())?;
-            encoded(
-                source,
-                out,
-                send,
-                Xml::header,
-                |out: &mut Explicit<'_, '_>, row: RowView<'_>, width| xml.row(out, row, width),
-                Some(Xml::footer),
-            )
+            let xml = Xml::new_with_cache(out.ctx(), source.variables(), cache)?;
+            encoded(source, out, send, Xml::header, xml, Some(Xml::footer))
         }
         SolutionsFormat::Sparkles => unreachable!("the native document has its own writer"),
     }
 }
 
+trait RowEncoder {
+    fn cache(&self) -> &FormatCache<'_>;
+    fn release_cache(&mut self) -> bool;
+    fn row(
+        &mut self,
+        out: &mut Explicit<'_, '_>,
+        row: RowView<'_>,
+        width: usize,
+    ) -> std::io::Result<()>;
+}
+
+impl RowEncoder for Tsv<'_> {
+    #[inline]
+    fn cache(&self) -> &FormatCache<'_> {
+        Tsv::cache(self)
+    }
+
+    #[inline]
+    fn release_cache(&mut self) -> bool {
+        Tsv::cache_mut(self).release_and_disable()
+    }
+
+    #[inline]
+    fn row(
+        &mut self,
+        out: &mut Explicit<'_, '_>,
+        row: RowView<'_>,
+        width: usize,
+    ) -> std::io::Result<()> {
+        Tsv::row(self, out, row, width)
+    }
+}
+
+impl RowEncoder for Csv<'_> {
+    #[inline]
+    fn cache(&self) -> &FormatCache<'_> {
+        Csv::cache(self)
+    }
+
+    #[inline]
+    fn release_cache(&mut self) -> bool {
+        Csv::cache_mut(self).release_and_disable()
+    }
+
+    #[inline]
+    fn row(
+        &mut self,
+        out: &mut Explicit<'_, '_>,
+        row: RowView<'_>,
+        width: usize,
+    ) -> std::io::Result<()> {
+        Csv::row(self, out, row, width)
+    }
+}
+
+impl RowEncoder for Json<'_> {
+    #[inline]
+    fn cache(&self) -> &FormatCache<'_> {
+        Json::cache(self)
+    }
+
+    #[inline]
+    fn release_cache(&mut self) -> bool {
+        Json::cache_mut(self).release_and_disable()
+    }
+
+    #[inline]
+    fn row(
+        &mut self,
+        out: &mut Explicit<'_, '_>,
+        row: RowView<'_>,
+        width: usize,
+    ) -> std::io::Result<()> {
+        Json::row(self, out, row, width)
+    }
+}
+
+impl RowEncoder for Xml<'_> {
+    #[inline]
+    fn cache(&self) -> &FormatCache<'_> {
+        Xml::cache(self)
+    }
+
+    #[inline]
+    fn release_cache(&mut self) -> bool {
+        Xml::cache_mut(self).release_and_disable()
+    }
+
+    #[inline]
+    fn row(
+        &mut self,
+        out: &mut Explicit<'_, '_>,
+        row: RowView<'_>,
+        width: usize,
+    ) -> std::io::Result<()> {
+        Xml::row(self, out, row, width)
+    }
+}
+
+#[inline]
+fn is_memory_budget(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::BudgetExceeded(crate::error::Budget {
+            kind: crate::error::BudgetKind::Memory,
+            ..
+        })
+    )
+}
+
 /// A SELECT in a format the engine encodes, its header, its rows, each marked in the
-/// explicit mode, and its footer. The row encoder is a function item or a closure, so each
+/// explicit mode, and its footer. The row encoder is monomorphized per format so each
 /// format compiles its own loop.
-fn encoded<S: SolutionSource, R>(
+fn encoded<S: SolutionSource, E: RowEncoder>(
     source: &mut S,
     out: &mut RowOut<'_>,
     send: Option<usize>,
     header: fn(&mut Explicit<'_, '_>, &[String]) -> std::io::Result<()>,
-    row: R,
+    encoder: E,
     footer: Option<fn(&mut Explicit<'_, '_>) -> std::io::Result<()>>,
-) -> Result<()>
-where
-    R: FnMut(&mut Explicit<'_, '_>, RowView<'_>, usize) -> std::io::Result<()>,
-{
+) -> Result<()> {
     let width = source.variables().len();
     let mut out = Explicit::new(out);
     header(&mut out, source.variables()).map_err(io)?;
@@ -345,7 +448,7 @@ where
         out,
         width,
         flush: S::FLUSH_FIRST,
-        row,
+        encoder,
     };
     source.drive(send, &mut rows)?;
     if let Some(footer) = footer {
@@ -355,24 +458,51 @@ where
 }
 
 /// The rows of a format the engine encodes, each marked in the explicit mode.
-struct EncodedRows<'o, 'a, R> {
+struct EncodedRows<'o, 'a, E> {
     out: Explicit<'o, 'a>,
     width: usize,
     /// flush after the first batch
     flush: bool,
-    row: R,
+    encoder: E,
 }
 
-impl<R> BatchVisitor for EncodedRows<'_, '_, R>
-where
-    R: FnMut(&mut Explicit<'_, '_>, RowView<'_>, usize) -> std::io::Result<()>,
-{
+impl<E: RowEncoder> BatchVisitor for EncodedRows<'_, '_, E> {
     fn batch<B: RowBatch>(&mut self, batch: &mut B) -> Result<()> {
         for i in 0..batch.len() {
-            let row = batch.row(i)?;
-            self.out.begin_row()?;
-            (self.row)(&mut self.out, row, self.width).map_err(io)?;
-            self.out.end_row(1).map_err(io)?;
+            let mut retried = false;
+            loop {
+                let row = match batch.row_cached(i, self.encoder.cache()) {
+                    Ok(row) => row,
+                    Err(error)
+                        if !retried && is_memory_budget(&error) && self.encoder.release_cache() =>
+                    {
+                        retried = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Err(error) = self.out.begin_row() {
+                    drop(row);
+                    if !retried && is_memory_budget(&error) && self.encoder.release_cache() {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if let Err(err) = self.encoder.row(&mut self.out, row, self.width) {
+                    if !retried
+                        && self.encoder.cache().has_charge()
+                        && self.out.recover_memory_refusal()
+                    {
+                        self.encoder.release_cache();
+                        retried = true;
+                        continue;
+                    }
+                    return Err(io(err));
+                }
+                self.out.end_row(1).map_err(io)?;
+                break;
+            }
         }
         if std::mem::take(&mut self.flush) {
             self.out.flush().map_err(io)?;
@@ -422,6 +552,22 @@ impl BatchVisitor for ThriftRows<'_, '_> {
                         self.width,
                         (0..self.width)
                             .map(|c| bound.next_if(|(col, _)| *col == c).map(|(_, t)| t.as_ref())),
+                    )
+                }
+                RowView::Cells(cells) => {
+                    let mut bound = cells.iter().peekable();
+                    self.out.row_cells(
+                        self.width,
+                        (0..self.width).map(|c| {
+                            bound
+                                .next_if(|(col, _)| *col == c)
+                                .map(|(_, cell)| match cell {
+                                    CellView::Term { term, .. } => term.as_ref(),
+                                    CellView::Cached(_) => {
+                                        unreachable!("Thrift does not use FormatCache")
+                                    }
+                                })
+                        }),
                     )
                 }
             }
@@ -507,6 +653,26 @@ impl BatchVisitor for NativeRows<'_, '_> {
                         let term = bound
                             .next_if(|(col, _)| *col == c)
                             .map(|(_, t)| NativeTerm(t.as_ref().as_ref()));
+                        json(&mut *out, &term)?;
+                    }
+                }
+                RowView::Cells(cells) => {
+                    let mut bound = cells.iter().peekable();
+                    for c in 0..self.width {
+                        if c > 0 {
+                            out.write_all(b",")?;
+                        }
+                        let term =
+                            bound
+                                .next_if(|(col, _)| *col == c)
+                                .map(|(_, cell)| match cell {
+                                    CellView::Term { term, .. } => {
+                                        NativeTerm(term.as_ref().as_ref())
+                                    }
+                                    CellView::Cached(_) => {
+                                        unreachable!("Native JSON does not use FormatCache")
+                                    }
+                                });
                         json(&mut *out, &term)?;
                     }
                 }
@@ -834,4 +1000,116 @@ impl StatementVisitor for NativeGraphRows<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Test-only SELECT writer exposing `FormatCache` limits and inspection of cached IDs
+/// right before the encoder drops, so differential tests compare cached vs uncached
+/// serialization through the exact production `EagerSolutions` and `CursorSolutions`
+/// drivers.
+#[cfg(test)]
+pub(super) fn write_select_with_limits(
+    source: Source<'_>,
+    fmt: SolutionsFormat,
+    limits: Option<super::cache::CacheLimits>,
+    probe_ids: &[crate::id::Id],
+    writer: &mut dyn Write,
+) -> Result<(super::cache::CacheStats, Vec<bool>)> {
+    fn run<S: SolutionSource>(
+        source: &mut S,
+        fmt: SolutionsFormat,
+        limits: Option<super::cache::CacheLimits>,
+        probe_ids: &[crate::id::Id],
+        out: &mut RowOut<'_>,
+    ) -> Result<(super::cache::CacheStats, Vec<bool>)> {
+        source.start()?;
+        let cache = match limits {
+            Some(limits) => FormatCache::with_limits_borrowed(out.ctx(), limits),
+            None => FormatCache::disabled(),
+        };
+        let width = source.variables().len();
+        let mut explicit = Explicit::new(out);
+        let inspect = |c: &FormatCache<'_>| {
+            (
+                c.stats(),
+                probe_ids.iter().map(|&id| c.contains_id(id)).collect(),
+            )
+        };
+        match fmt {
+            SolutionsFormat::Tsv => {
+                Tsv::header(&mut explicit, source.variables()).map_err(io)?;
+                let mut rows = EncodedRows {
+                    out: explicit,
+                    width,
+                    flush: S::FLUSH_FIRST,
+                    encoder: Tsv::with_cache(cache),
+                };
+                source.drive(None, &mut rows)?;
+                Ok(inspect(rows.encoder.cache()))
+            }
+            SolutionsFormat::Csv => {
+                Csv::header(&mut explicit, source.variables()).map_err(io)?;
+                let mut rows = EncodedRows {
+                    out: explicit,
+                    width,
+                    flush: S::FLUSH_FIRST,
+                    encoder: Csv::with_cache(cache),
+                };
+                source.drive(None, &mut rows)?;
+                Ok(inspect(rows.encoder.cache()))
+            }
+            SolutionsFormat::Json => {
+                let json = Json::new_with_cache(explicit.ctx(), source.variables(), cache)?;
+                Json::header(&mut explicit, source.variables()).map_err(io)?;
+                let mut rows = EncodedRows {
+                    out: explicit,
+                    width,
+                    flush: S::FLUSH_FIRST,
+                    encoder: json,
+                };
+                source.drive(None, &mut rows)?;
+                Json::footer(&mut rows.out).map_err(io)?;
+                Ok(inspect(rows.encoder.cache()))
+            }
+            SolutionsFormat::Xml => {
+                let xml = Xml::new_with_cache(explicit.ctx(), source.variables(), cache)?;
+                Xml::header(&mut explicit, source.variables()).map_err(io)?;
+                let mut rows = EncodedRows {
+                    out: explicit,
+                    width,
+                    flush: S::FLUSH_FIRST,
+                    encoder: xml,
+                };
+                source.drive(None, &mut rows)?;
+                Xml::footer(&mut rows.out).map_err(io)?;
+                Ok(inspect(rows.encoder.cache()))
+            }
+            SolutionsFormat::Sparkles => unreachable!("native JSON uses its own writer"),
+        }
+    }
+
+    let rows = RowCount::new();
+    let mut result_info = None;
+    match source {
+        Source::Result(r) => {
+            let mut src = EagerSolutions {
+                r,
+                mode: EagerMode::Chunks,
+            };
+            let ctx = src.ctx();
+            write_buffered(writer, &rows, Some(ctx), &mut |out, _| {
+                result_info = Some(run(&mut src, fmt, limits, probe_ids, out)?);
+                Ok(())
+            })?;
+        }
+        Source::Select(cursor) => {
+            let mut src = CursorSolutions { cursor };
+            let ctx = src.ctx();
+            write_buffered(writer, &rows, Some(ctx), &mut |out, _| {
+                result_info = Some(run(&mut src, fmt, limits, probe_ids, out)?);
+                Ok(())
+            })?;
+        }
+        Source::Graph(_) => unreachable!("SELECT sources only"),
+    }
+    Ok(result_info.expect("result info captured"))
 }

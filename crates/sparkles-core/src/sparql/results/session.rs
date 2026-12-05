@@ -1,12 +1,13 @@
 //! Resumable cursor writers that can drain a query in place up to a byte threshold and
 //! move across threads to a streaming producer if the body grows past it (item 534).
 
+use super::cache::FormatCache;
 use super::encode::{Csv, Json, SizeLimit, Tsv, Xml, json_escape_len};
 use super::rowout::{
     Explicit, FIRST_MARKS, LEDGER_MARK_BYTES, MARK_BYTES, OUTPUT_BUFFER, write_buffered_counted,
 };
 use super::source::{
-    CursorCharge, CursorRows, RowBatch, RowView, write_graph_cursor_native_trailer,
+    CellView, CursorCharge, CursorRows, RowBatch, RowView, write_graph_cursor_native_trailer,
     write_select_cursor_native_trailer,
 };
 use super::{
@@ -156,8 +157,8 @@ enum SelectState {
         started: Instant,
         initial_exec: f64,
     },
-    Tsv,
-    Csv,
+    Tsv(Tsv<'static>),
+    Csv(Csv<'static>),
     Json(Json<'static>),
     Xml(Xml<'static>),
     Thrift,
@@ -166,6 +167,48 @@ enum SelectState {
         started: Instant,
         initial_exec: f64,
     },
+}
+
+impl SelectState {
+    fn cache(&self) -> Option<&FormatCache<'static>> {
+        match self {
+            SelectState::Tsv(enc) => Some(enc.cache()),
+            SelectState::Csv(enc) => Some(enc.cache()),
+            SelectState::Json(enc) => Some(enc.cache()),
+            SelectState::Xml(enc) => Some(enc.cache()),
+            SelectState::Pending { .. } | SelectState::Thrift | SelectState::Native { .. } => None,
+        }
+    }
+
+    fn cache_mut(&mut self) -> Option<&mut FormatCache<'static>> {
+        match self {
+            SelectState::Tsv(enc) => Some(enc.cache_mut()),
+            SelectState::Csv(enc) => Some(enc.cache_mut()),
+            SelectState::Json(enc) => Some(enc.cache_mut()),
+            SelectState::Xml(enc) => Some(enc.cache_mut()),
+            SelectState::Pending { .. } | SelectState::Thrift | SelectState::Native { .. } => None,
+        }
+    }
+
+    fn has_cache_charge(&self) -> bool {
+        self.cache().is_some_and(FormatCache::has_charge)
+    }
+
+    fn release_cache(&mut self) -> bool {
+        self.cache_mut()
+            .is_some_and(FormatCache::release_and_disable)
+    }
+}
+
+#[inline]
+fn is_memory_budget(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::BudgetExceeded(crate::error::Budget {
+            kind: crate::error::BudgetKind::Memory,
+            ..
+        })
+    )
 }
 
 /// Resumable writer for a `SELECT` cursor.
@@ -219,8 +262,8 @@ impl SelectWriter {
         };
         let ctx = self.cursor.output_ctx();
         self.state = match format {
-            Format::Solutions(SolutionsFormat::Tsv) => SelectState::Tsv,
-            Format::Solutions(SolutionsFormat::Csv) => SelectState::Csv,
+            Format::Solutions(SolutionsFormat::Tsv) => SelectState::Tsv(Tsv::new_owned(&ctx)),
+            Format::Solutions(SolutionsFormat::Csv) => SelectState::Csv(Csv::new_owned(&ctx)),
             Format::Solutions(SolutionsFormat::Json) => {
                 SelectState::Json(Json::new_owned(&ctx, self.cursor.variables())?)
             }
@@ -265,6 +308,7 @@ impl SelectWriter {
         };
         let mut paused = false;
         let result = write_buffered_counted(writer, &count, Some(ctx), &mut |out, _| {
+            self.cursor.check()?;
             self.write_header_if_needed(out)?;
             if self
                 .emitted_bytes
@@ -349,6 +393,7 @@ impl SelectWriter {
             None => RowCount::new(),
         };
         let result = write_buffered_counted(writer, &count, Some(ctx), &mut |out, _| {
+            self.cursor.check()?;
             self.write_header_if_needed(out)?;
             if !self.rows_done {
                 let mut row_charge = RowCharge::default();
@@ -361,17 +406,34 @@ impl SelectWriter {
                 }) = self.pending.take()
                 {
                     let decoded = cache.map(|c| DecodedBatch::new(&batch, c));
-                    let mut rows = CursorRows::new(
+                    let mut rows = match CursorRows::new(
                         &self.cursor,
                         &batch,
                         decoded.as_ref(),
                         &mut row_charge,
                         end_row,
-                    )?;
+                    ) {
+                        Ok(rows) => rows,
+                        Err(error) if is_memory_budget(&error) && self.state.release_cache() => {
+                            CursorRows::new(
+                                &self.cursor,
+                                &batch,
+                                decoded.as_ref(),
+                                &mut row_charge,
+                                end_row,
+                            )?
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let mut explicit = Explicit::new(&mut *out);
                     for i in next_row..end_row {
-                        let row = rows.row(i)?;
-                        write_select_row(&mut self.state, &mut explicit, row, width)?;
+                        write_batch_select_row(
+                            &mut self.state,
+                            &mut rows,
+                            i,
+                            &mut explicit,
+                            width,
+                        )?;
                         self.remaining -= 1;
                     }
                     drop(rows);
@@ -386,12 +448,36 @@ impl SelectWriter {
                         self.cursor
                             .for_each_decoded(send_left, |cursor, batch, decoded| {
                                 let len = batch.len().min(left);
-                                let mut rows =
-                                    CursorRows::new(cursor, batch, decoded, &mut row_charge, len)?;
+                                let mut rows = match CursorRows::new(
+                                    cursor,
+                                    batch,
+                                    decoded,
+                                    &mut row_charge,
+                                    len,
+                                ) {
+                                    Ok(rows) => rows,
+                                    Err(error)
+                                        if is_memory_budget(&error) && state.release_cache() =>
+                                    {
+                                        CursorRows::new(
+                                            cursor,
+                                            batch,
+                                            decoded,
+                                            &mut row_charge,
+                                            len,
+                                        )?
+                                    }
+                                    Err(error) => return Err(error),
+                                };
                                 let mut explicit = Explicit::new(&mut *out);
                                 for i in 0..len {
-                                    let row = rows.row(i)?;
-                                    write_select_row(state, &mut explicit, row, width)?;
+                                    write_batch_select_row(
+                                        state,
+                                        &mut rows,
+                                        i,
+                                        &mut explicit,
+                                        width,
+                                    )?;
                                 }
                                 left -= len;
                                 Ok(())
@@ -430,11 +516,11 @@ impl SelectWriter {
         let vars = self.cursor.variables();
         match &self.state {
             SelectState::Pending { .. } => unreachable!("select writer initialized"),
-            SelectState::Tsv => {
+            SelectState::Tsv(_) => {
                 let mut explicit = Explicit::new(out);
                 Tsv::header(&mut explicit, vars).map_err(io)?;
             }
-            SelectState::Csv => {
+            SelectState::Csv(_) => {
                 let mut explicit = Explicit::new(out);
                 Csv::header(&mut explicit, vars).map_err(io)?;
             }
@@ -482,26 +568,62 @@ impl SelectWriter {
         let width = self.cursor.variables().len();
         let decoded = cache.map(|c| DecodedBatch::new(&batch, c));
         let mut rows =
-            CursorRows::new(&self.cursor, &batch, decoded.as_ref(), row_charge, end_row)?;
+            match CursorRows::new(&self.cursor, &batch, decoded.as_ref(), row_charge, end_row) {
+                Ok(rows) => rows,
+                Err(error) if is_memory_budget(&error) && self.state.release_cache() => {
+                    CursorRows::new(&self.cursor, &batch, decoded.as_ref(), row_charge, end_row)?
+                }
+                Err(error) => return Err(error),
+            };
         let mut explicit = Explicit::new(&mut *out);
         for i in next_row..end_row {
-            let row = rows.row(i)?;
-            let current = self
-                .emitted_bytes
-                .saturating_add(explicit.written_and_buffered());
-            let available = limit_bytes.saturating_sub(current);
-            if !select_row_fits(&self.state, &row, width, available) {
-                drop(rows);
-                let cache = decoded.map(DecodedBatch::into_cache);
-                self.pending = Some(PendingSelectBatch {
-                    cache,
-                    batch,
-                    next_row: i,
-                    end_row,
-                });
-                return Ok(true);
+            let mut retried = false;
+            loop {
+                let row = match self.state.cache() {
+                    Some(cache) => match rows.row_cached(i, cache) {
+                        Ok(row) => row,
+                        Err(error)
+                            if !retried
+                                && is_memory_budget(&error)
+                                && self.state.release_cache() =>
+                        {
+                            retried = true;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    },
+                    None => rows.row(i)?,
+                };
+                let current = self
+                    .emitted_bytes
+                    .saturating_add(explicit.written_and_buffered());
+                let available = limit_bytes.saturating_sub(current);
+                if !select_row_fits(&self.state, &row, width, available) {
+                    drop(rows);
+                    let cache = decoded.map(DecodedBatch::into_cache);
+                    self.pending = Some(PendingSelectBatch {
+                        cache,
+                        batch,
+                        next_row: i,
+                        end_row,
+                    });
+                    return Ok(true);
+                }
+                match write_select_row(&mut self.state, &mut explicit, row, width) {
+                    Ok(()) => break,
+                    Err(error)
+                        if !retried
+                            && self.state.has_cache_charge()
+                            && (is_memory_budget(&error) || explicit.recover_memory_refusal()) =>
+                    {
+                        let _ = explicit.recover_memory_refusal();
+                        self.state.release_cache();
+                        retried = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            write_select_row(&mut self.state, &mut explicit, row, width)?;
             self.remaining -= 1;
             if self
                 .emitted_bytes
@@ -530,7 +652,7 @@ impl SelectWriter {
     fn write_footer(&mut self, out: &mut RowOut<'_>) -> Result<()> {
         match &self.state {
             SelectState::Pending { .. } => unreachable!("select writer initialized"),
-            SelectState::Tsv | SelectState::Csv => Ok(()),
+            SelectState::Tsv(_) | SelectState::Csv(_) => Ok(()),
             SelectState::Json(_) => {
                 let mut explicit = Explicit::new(out);
                 Json::footer(&mut explicit).map_err(io)
@@ -661,12 +783,12 @@ fn term_ref_size_bounds(
 fn select_row_size_bounds(state: &SelectState, row: &RowView<'_>, width: usize) -> (u64, u64) {
     let (meta, escape_factor, base_max) = match state {
         SelectState::Pending { .. } => unreachable!("select writer initialized"),
-        SelectState::Tsv => (
+        SelectState::Tsv(_) => (
             LiteralMetaMode::NonTurtleShorthand,
             2u64,
             (width as u64).saturating_add(1),
         ),
-        SelectState::Csv => (LiteralMetaMode::None, 2, (width as u64).saturating_add(2)),
+        SelectState::Csv(_) => (LiteralMetaMode::None, 2, (width as u64).saturating_add(2)),
         SelectState::Json(_) => (LiteralMetaMode::All, 6, 3),
         SelectState::Xml(_) => (LiteralMetaMode::All, 6, 17),
         SelectState::Thrift => (
@@ -707,6 +829,18 @@ fn select_row_size_bounds(state: &SelectState, row: &RowView<'_>, width: usize) 
                 max = max.saturating_add(t_max).saturating_add(cell_overhead(*c));
             }
         }
+        RowView::Cells(cells) => {
+            for (c, cell) in *cells {
+                let (t_min, t_max) = match cell {
+                    CellView::Cached(span) => (span.len as u64, span.len as u64),
+                    CellView::Term { term, .. } => {
+                        term_ref_size_bounds(term.as_ref().as_ref(), meta, escape_factor, 0)
+                    }
+                };
+                min = min.saturating_add(t_min);
+                max = max.saturating_add(t_max).saturating_add(cell_overhead(*c));
+            }
+        }
     }
     (min, max)
 }
@@ -725,8 +859,8 @@ fn select_row_fits(state: &SelectState, row: &RowView<'_>, width: usize, availab
     }
     match state {
         SelectState::Pending { .. } => unreachable!("select writer initialized"),
-        SelectState::Tsv => Tsv::row_fits(row, width, available),
-        SelectState::Csv => Csv::row_fits(row, width, available),
+        SelectState::Tsv(enc) => enc.row_fits(row, width, available),
+        SelectState::Csv(enc) => enc.row_fits(row, width, available),
         SelectState::Json(enc) => enc.row_fits(row, available),
         SelectState::Xml(enc) => enc.row_fits(row, available),
         SelectState::Thrift => write_thrift_row(&mut SizeLimit::new(available), row, width).is_ok(),
@@ -738,9 +872,10 @@ fn select_row_fits(state: &SelectState, row: &RowView<'_>, width: usize, availab
 
 fn select_footer_min_bytes(state: &SelectState) -> u64 {
     match state {
-        SelectState::Pending { .. } | SelectState::Tsv | SelectState::Csv | SelectState::Thrift => {
-            0
-        }
+        SelectState::Pending { .. }
+        | SelectState::Tsv(_)
+        | SelectState::Csv(_)
+        | SelectState::Thrift => 0,
         SelectState::Json(_) => 3,
         SelectState::Xml(_) => 19,
         SelectState::Native { .. } => 10,
@@ -756,6 +891,20 @@ fn write_thrift_row(out: &mut impl Write, row: &RowView<'_>, width: usize) -> st
             thrift.row_cells(
                 width,
                 (0..width).map(|c| bound.next_if(|(col, _)| *col == c).map(|(_, t)| t.as_ref())),
+            )
+        }
+        RowView::Cells(cells) => {
+            let mut bound = cells.iter().peekable();
+            thrift.row_cells(
+                width,
+                (0..width).map(|c| {
+                    bound
+                        .next_if(|(col, _)| *col == c)
+                        .map(|(_, cell)| match cell {
+                            CellView::Term { term, .. } => term.as_ref(),
+                            CellView::Cached(_) => unreachable!("Thrift does not use FormatCache"),
+                        })
+                }),
             )
         }
     }
@@ -792,9 +941,61 @@ fn write_native_select_row(
                 json(&mut *out, &term)?;
             }
         }
+        RowView::Cells(cells) => {
+            let mut bound = cells.iter().peekable();
+            for c in 0..width {
+                if c > 0 {
+                    out.write_all(b",")?;
+                }
+                let term = bound
+                    .next_if(|(col, _)| *col == c)
+                    .map(|(_, cell)| match cell {
+                        CellView::Term { term, .. } => NativeTerm(term.as_ref().as_ref()),
+                        CellView::Cached(_) => unreachable!("Native JSON does not use FormatCache"),
+                    });
+                json(&mut *out, &term)?;
+            }
+        }
     }
     out.write_all(b"]")?;
     Ok(())
+}
+
+fn write_batch_select_row(
+    state: &mut SelectState,
+    rows: &mut CursorRows<'_>,
+    i: usize,
+    out: &mut Explicit<'_, '_>,
+    width: usize,
+) -> Result<()> {
+    let mut retried = false;
+    loop {
+        let row = match state.cache() {
+            Some(cache) => match rows.row_cached(i, cache) {
+                Ok(row) => row,
+                Err(error) if !retried && is_memory_budget(&error) && state.release_cache() => {
+                    retried = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
+            None => rows.row(i)?,
+        };
+        match write_select_row(state, out, row, width) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if !retried
+                    && state.has_cache_charge()
+                    && (is_memory_budget(&error) || out.recover_memory_refusal()) =>
+            {
+                let _ = out.recover_memory_refusal();
+                state.release_cache();
+                retried = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn write_select_row(
@@ -806,8 +1007,8 @@ fn write_select_row(
     out.begin_row()?;
     match state {
         SelectState::Pending { .. } => unreachable!("select writer initialized"),
-        SelectState::Tsv => Tsv::row(out, row, width).map_err(io)?,
-        SelectState::Csv => Csv::row(out, row, width).map_err(io)?,
+        SelectState::Tsv(enc) => enc.row(out, row, width).map_err(io)?,
+        SelectState::Csv(enc) => enc.row(out, row, width).map_err(io)?,
         SelectState::Json(enc) => enc.row(out, row, width).map_err(io)?,
         SelectState::Xml(enc) => enc.row(out, row, width).map_err(io)?,
         SelectState::Thrift => write_thrift_row(out, &row, width).map_err(io)?,
