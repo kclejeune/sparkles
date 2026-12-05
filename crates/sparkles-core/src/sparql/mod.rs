@@ -2980,6 +2980,17 @@ const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x100_0000_01b3;
 const CONSTRUCT_KEY_CHUNK_BYTES: usize = 4096;
 const MAX_INLINE_DICT_KEY_BYTES: usize = 512;
+const CANONICAL_NAN_DOUBLE_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+#[inline]
+fn canonical_inline_id(id: Id) -> Id {
+    if id.tag() == crate::id::Tag::Double && id.as_f64().is_nan() {
+        Id::from_f64(f64::from_bits(CANONICAL_NAN_DOUBLE_BITS))
+            .expect("canonical quiet NaN double is inlineable")
+    } else {
+        id
+    }
+}
 
 #[inline]
 fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
@@ -3237,7 +3248,7 @@ fn try_inline_dict_literal(ctx: &Ctx, id: Id) -> Result<Option<Id>> {
     } else {
         None
     };
-    Ok(crate::id::inline_literal(lex, dt))
+    Ok(crate::id::inline_literal(lex, dt).map(canonical_inline_id))
 }
 
 fn inline_literal_scratch_bytes(l: &oxrdf::Literal) -> usize {
@@ -3857,7 +3868,7 @@ impl ConstructState {
                 None
             };
             if let Some(id) = crate::id::inline_literal(l.value(), l.datatype().as_str()) {
-                return Ok(ConstructId::from_id(id));
+                return Ok(ConstructId::from_id(canonical_inline_id(id)));
             }
         }
         if let Some(id) = lookup_const_in_snap(ctx, term)? {
@@ -4179,7 +4190,7 @@ impl ConstructState {
                 return Ok(ConstructId::from_id(id));
             }
             crate::id::Tag::Local => {}
-            _ => return Ok(ConstructId::from_id(id)),
+            _ => return Ok(ConstructId::from_id(canonical_inline_id(id))),
         }
         let kind = ctx.kind(id);
         if kind == ctx::TermKind::Literal
@@ -4361,7 +4372,7 @@ impl ConstructState {
                             None
                         };
                         if let Some(inline) = crate::id::inline_literal(lex, dt) {
-                            return Ok(ConstructId::from_id(inline));
+                            return Ok(ConstructId::from_id(canonical_inline_id(inline)));
                         }
                     }
                     if let Some(snap_id) = ctx.snap.lookup_key_controlled(
@@ -4915,11 +4926,24 @@ fn const_terms_equal_checked(ctx: &Ctx, a: ConstTerm<'_>, b: ConstTerm<'_>) -> R
             bytes_eq_checked(ctx, x.as_str().as_bytes(), y.as_str().as_bytes())
         }
         (ConstTerm::Lit(x), ConstTerm::Lit(y)) => {
-            if x.datatype() != y.datatype()
-                || x.language() != y.language()
-                || x.direction() != y.direction()
-            {
+            if x.direction() != y.direction() {
                 return Ok(false);
+            }
+            if !bytes_eq_checked(
+                ctx,
+                x.datatype().as_str().as_bytes(),
+                y.datatype().as_str().as_bytes(),
+            )? {
+                return Ok(false);
+            }
+            match (x.language(), y.language()) {
+                (Some(lx), Some(ly)) => {
+                    if !bytes_eq_checked(ctx, lx.as_bytes(), ly.as_bytes())? {
+                        return Ok(false);
+                    }
+                }
+                (None, None) => {}
+                _ => return Ok(false),
             }
             bytes_eq_checked(ctx, x.value().as_bytes(), y.value().as_bytes())
         }

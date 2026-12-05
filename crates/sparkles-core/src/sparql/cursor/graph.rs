@@ -1482,8 +1482,10 @@ mod construct_id_dedup_tests {
         drop(cursor);
         assert_eq!(cursor_ctx.live_bytes(), 0);
 
-        // Exact set-resize admission boundary: open succeeds, emits batches until `seen` is full,
-        // then refuses the next `seen` table resize BEFORE allocating, fuses cursor, and releases all charges.
+        // Exact set-resize admission boundary: open succeeds, emits batches until `seen` is full
+        // while unread WHERE input stays live, then refuses specifically at `seen`'s table resize
+        // admission BEFORE allocating or decoding, fuses cursor, and releases charges on `finish`
+        // while the cursor is still alive.
         let unique_q = "CONSTRUCT { ?d <urn:out> ?d } WHERE { ?d <urn:ref> ?u }";
         let limit = 1 << 20;
         let mut cursor = graph_cursor(
@@ -1494,7 +1496,7 @@ mod construct_id_dedup_tests {
                 ..Default::default()
             },
             &CursorOptions {
-                batch_rows: 1,
+                batch_rows: 32,
                 ..Default::default()
             },
         )
@@ -1503,16 +1505,22 @@ mod construct_id_dedup_tests {
         let mut emitted = 0usize;
         while cursor.seen.is_empty() || cursor.seen.len() < cursor.seen.capacity() {
             let batch = cursor
-                .next_batch()
+                .next_at_most(1)
                 .unwrap()
                 .expect("must emit before seen resize boundary");
             emitted += batch.len();
         }
         assert!(emitted >= 1, "must emit at least one batch before refusal");
+        assert!(
+            cursor.input.as_ref().is_some_and(|b| cursor.row < b.len()),
+            "unread WHERE input must stay live at the seen resize boundary"
+        );
         let full_cap = cursor.seen.capacity();
         let full_len = cursor.seen.len();
         assert_eq!(full_len, full_cap);
-        // Next resize of `seen` needs the replacement table allocation (8 buckets of ConstructQuadKey).
+        assert!(cursor.seen_storage > 0);
+        assert!(cursor.seen_charge.bytes() > cursor.base_bytes);
+        // Next resize of `seen` needs the replacement table allocation (ConstructQuadKey buckets).
         let next_buckets = if full_cap + 1 < 8 {
             8usize
         } else {
@@ -1530,16 +1538,51 @@ mod construct_id_dedup_tests {
             .and_then(|avail| avail.checked_sub(remaining_allowed))
             .expect("headroom for boundary hold");
         let hold = ctx.charge(hold_bytes).unwrap();
+        let live_before_refusal = ctx.live_bytes();
+        let decode_hits = Arc::new(AtomicUsize::new(0));
+        let observed_decode = decode_hits.clone();
+        let decode_hook = crate::algo::memory::probe::install(
+            move |point| {
+                if let crate::algo::memory::probe::Point::Allocation("construct-decode", 1) = point
+                {
+                    observed_decode.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            None,
+        );
         let err = cursor
-            .next_batch()
+            .next_at_most(1)
             .err()
             .expect("seen resize past budget must refuse");
+        drop(decode_hook);
+        assert_eq!(
+            decode_hits.load(Ordering::Relaxed),
+            0,
+            "refusal must occur at seen-set admission before decoding candidate terms"
+        );
         assert!(
-            matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory),
-            "expected Memory budget refusal, got {err:?}"
+            matches!(
+                err,
+                Error::BudgetExceeded(b)
+                    if b.kind == BudgetKind::Memory
+                        && b.limit == limit
+                        && b.requested == limit + 1
+            ),
+            "expected exact 1-byte-over Memory budget refusal from seen-set admission, got {err:?}"
         );
         assert_eq!(cursor.status(), CursorStatus::Failed);
         assert_eq!(cursor.seen.len(), 0, "finish must clear seen on failure");
+        assert_eq!(cursor.seen_storage, 0, "finish must reset seen_storage");
+        assert!(cursor.input.is_none(), "finish must drop live WHERE input");
+        assert_eq!(
+            cursor.seen_charge.bytes(),
+            cursor.base_bytes,
+            "finish must release seen_charge back to base_bytes while cursor is still alive"
+        );
+        assert!(
+            ctx.live_bytes() < live_before_refusal,
+            "finish must release live bytes while cursor is still alive"
+        );
         assert!(cursor.next_batch().unwrap().is_none());
         drop(hold);
         drop(cursor);
@@ -1691,6 +1734,141 @@ mod construct_id_dedup_tests {
     }
 
     #[test]
+    fn construct_nan_payloads_and_dict_nan_dedup_identically() {
+        use crate::id::Tag;
+        use oxrdf::vocab::xsd;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let s = txn
+            .intern(&NamedNode::new_unchecked("urn:s").into())
+            .unwrap();
+        let p_dict = txn
+            .intern(&NamedNode::new_unchecked("urn:p_dict").into())
+            .unwrap();
+        let p_custom = txn
+            .intern(&NamedNode::new_unchecked("urn:p_custom").into())
+            .unwrap();
+        let p_neg = txn
+            .intern(&NamedNode::new_unchecked("urn:p_neg").into())
+            .unwrap();
+        let p_stored_t = txn
+            .intern(&NamedNode::new_unchecked("urn:p_stored_t").into())
+            .unwrap();
+
+        let nan_lit = oxrdf::Literal::new_typed_literal("NaN", xsd::DOUBLE);
+        let raw_nan_key = crate::id::term_key(&Term::Literal(nan_lit.clone()));
+        let dict_nan = txn.intern_key(&raw_nan_key).unwrap();
+        assert_eq!(dict_nan.tag(), Tag::Delta);
+
+        let custom_nan = Id::from_f64(f64::from_bits(0x7ff8_0000_0000_0010))
+            .expect("custom quiet NaN payload is inlineable");
+        let neg_nan = Id::from_f64(f64::from_bits(0xfff8_0000_0000_0020))
+            .expect("negative NaN payload is inlineable");
+        assert_eq!(custom_nan.tag(), Tag::Double);
+        assert_eq!(neg_nan.tag(), Tag::Double);
+        assert_ne!(custom_nan, Id::from_f64(f64::NAN).unwrap());
+        assert_ne!(custom_nan, neg_nan);
+
+        let stored_triple = txn
+            .intern(&Term::Triple(Box::new(oxrdf::Triple::new(
+                NamedNode::new_unchecked("urn:s"),
+                NamedNode::new_unchecked("urn:p"),
+                nan_lit,
+            ))))
+            .unwrap();
+
+        txn.insert([s, p_dict, dict_nan, Id::DEFAULT_GRAPH])
+            .unwrap();
+        txn.insert([s, p_custom, custom_nan, Id::DEFAULT_GRAPH])
+            .unwrap();
+        txn.insert([s, p_neg, neg_nan, Id::DEFAULT_GRAPH]).unwrap();
+        txn.insert([s, p_stored_t, stored_triple, Id::DEFAULT_GRAPH])
+            .unwrap();
+        txn.commit().unwrap();
+
+        let queries = [
+            // Dictionary-stored "NaN"^^xsd:double first, then non-canonical inline NaN payloads
+            // and template constant, both top-level and inside nested RDF 1.2 triple templates.
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+            CONSTRUCT {
+                <urn:s> <urn:eq> ?dict .
+                <urn:s> <urn:eq> ?custom .
+                <urn:s> <urn:eq> ?neg .
+                <urn:s> <urn:eq> \"NaN\"^^xsd:double .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?dict )>> .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?custom )>> .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?neg )>> .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> \"NaN\"^^xsd:double )>> .
+                <urn:box> <urn:t> ?stored_t .
+                <urn:box> <urn:t> ?local_t .
+            } WHERE {
+                <urn:s> <urn:p_dict> ?dict .
+                <urn:s> <urn:p_custom> ?custom .
+                <urn:s> <urn:p_neg> ?neg .
+                <urn:s> <urn:p_stored_t> ?stored_t .
+                VALUES ?dup { 1 2 3 }
+                BIND(TRIPLE(<urn:s>, <urn:p>, ?custom) AS ?local_t)
+            }",
+            // Reverse order: non-canonical inline NaN payload first, then constant & dictionary NaN.
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+            CONSTRUCT {
+                <urn:s> <urn:eq> ?custom .
+                <urn:s> <urn:eq> ?neg .
+                <urn:s> <urn:eq> \"NaN\"^^xsd:double .
+                <urn:s> <urn:eq> ?dict .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?custom )>> .
+                <urn:box> <urn:t> ?local_t .
+                <urn:box> <urn:t> ?stored_t .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> \"NaN\"^^xsd:double )>> .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?dict )>> .
+            } WHERE {
+                <urn:s> <urn:p_dict> ?dict .
+                <urn:s> <urn:p_custom> ?custom .
+                <urn:s> <urn:p_neg> ?neg .
+                <urn:s> <urn:p_stored_t> ?stored_t .
+                VALUES ?dup { 1 2 3 }
+                BIND(TRIPLE(<urn:s>, <urn:p>, ?custom) AS ?local_t)
+            }",
+        ];
+        for q in queries {
+            assert_matches_reference(store.snapshot(), q);
+        }
+        // Verify row limits count only the 2 deduplicated unique triples (1 top-level + 1 nested),
+        // not the 20 candidate instantiations across 2 WHERE solutions.
+        let capped_q = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+            CONSTRUCT {
+                <urn:s> <urn:eq> ?dict .
+                <urn:s> <urn:eq> ?custom .
+                <urn:s> <urn:eq> ?neg .
+                <urn:s> <urn:eq> \"NaN\"^^xsd:double .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?dict )>> .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?custom )>> .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?neg )>> .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> \"NaN\"^^xsd:double )>> .
+                <urn:box> <urn:t> ?stored_t .
+                <urn:box> <urn:t> ?local_t .
+            } WHERE {
+                <urn:s> <urn:p_dict> ?dict .
+                <urn:s> <urn:p_custom> ?custom .
+                <urn:s> <urn:p_neg> ?neg .
+                <urn:s> <urn:p_stored_t> ?stored_t .
+                VALUES ?dup { 1 2 }
+                BIND(TRIPLE(<urn:s>, <urn:p>, ?custom) AS ?local_t)
+            }";
+        let eager = query(
+            store.snapshot(),
+            capped_q,
+            &QueryOptions {
+                max_rows: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(eager.triples().len(), 2);
+    }
+
+    #[test]
     fn construct_template_blank_node_refuses_before_bnode_for_allocation() {
         use crate::algo::memory::probe;
 
@@ -1817,18 +1995,24 @@ mod construct_id_dedup_tests {
                 <urn:box> <urn:rej1> <<( ?local_iri <urn:p> ?missing )>> .
                 ?bad_subj <urn:rej2> <<( ?local_iri <urn:p> ?local_lit )>> .
                 GRAPH ?local_iri {{ ?bad_subj <urn:rej3> ?local_lit }}
+                ?last_s <urn:done> <urn:ok> .
             }} WHERE {{
                 ?r <urn:n> ?n .
                 BIND(IRI(CONCAT(\"urn:dyn:\", STR(?n))) AS ?local_iri)
                 BIND(CONCAT(\"{}\", STR(?n)) AS ?local_lit)
                 BIND(\"not_a_subject\" AS ?bad_subj)
-            }}",
+                BIND(IF(?n = 199, ?r, ?missing) AS ?last_s)
+            }} ORDER BY ?n",
             "m".repeat(200)
         );
+        let pool = crate::sparql::pool::QueryPool::new(16 << 20);
         let mut cursor = graph_cursor(
             store.snapshot(),
             &q,
-            &QueryOptions::default(),
+            &QueryOptions {
+                pool: Some(pool.clone()),
+                ..Default::default()
+            },
             &CursorOptions {
                 batch_rows: 1,
                 ..Default::default()
@@ -1838,11 +2022,22 @@ mod construct_id_dedup_tests {
         let batch = cursor
             .next_batch()
             .unwrap()
-            .expect("single constant triple emitted");
+            .expect("single constant triple emitted on first row");
         assert_eq!(batch.len(), 1);
+        assert_eq!(cursor.status(), CursorStatus::Open);
         let charge_after_first = cursor.seen_charge.bytes();
         assert_eq!(cursor.dedup.retained_alias_entries(), 0);
-        assert!(cursor.next_batch().unwrap().is_none());
+        let last_batch = cursor
+            .next_batch()
+            .unwrap()
+            .expect("final distinct triple emitted on deterministically last row");
+        assert_eq!(last_batch.len(), 1);
+        assert_eq!(
+            cursor.status(),
+            CursorStatus::Open,
+            "cursor must still be open when inspecting retained alias state"
+        );
+        assert_eq!(cursor.seen.len(), 2);
         assert_eq!(
             cursor.dedup.retained_alias_entries(),
             0,
@@ -1852,6 +2047,12 @@ mod construct_id_dedup_tests {
             cursor.seen_charge.bytes() <= charge_after_first,
             "discarded rows must not grow retained seen_charge"
         );
+        drop(batch);
+        drop(last_batch);
+        assert!(cursor.next_batch().unwrap().is_none());
+        assert_eq!(cursor.status(), CursorStatus::Complete);
+        drop(cursor);
+        assert_eq!(pool.granted(), 0);
     }
 
     #[test]
@@ -1864,8 +2065,14 @@ mod construct_id_dedup_tests {
                 None,
             )])
             .unwrap();
-        // Build a 16-level nested triple pattern whose leaf is an inline subnormal xsd:double.
-        let mut expr = String::from("\"5e-324\"^^<http://www.w3.org/2001/XMLSchema#double>");
+        // Build a 16-level nested triple pattern whose leaf is an inline subnormal xsd:double
+        // (`f64::from_bits(0x10)` has zero low 4 bits, so it encodes inline as `Tag::Double`).
+        let subnormal_lex = oxsdatatypes::Double::from(f64::from_bits(0x10)).to_string();
+        let inline_id =
+            crate::id::inline_literal(&subnormal_lex, oxrdf::vocab::xsd::DOUBLE.as_str())
+                .expect("f64::from_bits(0x10) must encode inline");
+        assert_eq!(inline_id.tag(), crate::id::Tag::Double);
+        let mut expr = format!("\"{subnormal_lex}\"^^<http://www.w3.org/2001/XMLSchema#double>");
         for depth in 0..16 {
             expr = format!("<<( <urn:n{depth}> <urn:p> {expr} )>>");
         }
@@ -1899,9 +2106,9 @@ mod construct_id_dedup_tests {
         )
         .unwrap();
         let cursor_ctx = cursor.output_ctx();
-        // Leave only 16 KiB above open cursor baseline (well below 16 * 1024 * 2 dead-leaf peak).
+        // Leave only 20 KiB above open cursor baseline (well below 16 * 1024 * 2 dead-leaf peak).
         let hold = cursor_ctx
-            .charge(limit - cursor_ctx.live_bytes() - (16 << 10))
+            .charge(limit - cursor_ctx.live_bytes() - (20 << 10))
             .unwrap();
         let mut count = 0;
         while let Some(batch) = cursor.next_batch().unwrap() {
@@ -2014,6 +2221,83 @@ mod construct_id_dedup_tests {
                 );
                 assert_eq!(pool.granted(), 0);
             }
+        }
+    }
+
+    #[test]
+    fn construct_const_terms_equal_cancels_mid_long_datatype_and_lang() {
+        use crate::algo::memory::probe;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let big_dt = format!("urn:dt:{}", "d".repeat(32 << 10));
+        let big_lang = format!("en-x{}", "-aaaa".repeat(7000));
+        // Duplicate template literals with identical >32 KiB datatype IRI / language tag force
+        // `const_terms_equal_checked` during template compilation; cancelling mid-comparison must
+        // stop after polling only a few 4 KiB chunks.
+        let queries = [
+            format!(
+                "CONSTRUCT {{ <urn:s> <urn:p1> \"v\"^^<{big_dt}> . <urn:s> <urn:p2> \"v\"^^<{big_dt}> }} WHERE {{ VALUES ?x {{ 1 }} }}"
+            ),
+            format!(
+                "CONSTRUCT {{ <urn:s> <urn:p1> \"v\"@{big_lang} . <urn:s> <urn:p2> \"v\"@{big_lang} }} WHERE {{ VALUES ?x {{ 1 }} }}"
+            ),
+        ];
+        for q in queries {
+            // Measure total chunk checkpoints for the uncancelled query; the final ~10 chunks
+            // belong to `const_terms_equal_checked` comparing the >32 KiB datatype/language tag
+            // (followed by 1 chunk for `"v"`). Cancelling 4 chunks before the end interrupts
+            // directly inside `const_terms_equal_checked`.
+            let total = Arc::new(AtomicUsize::new(0));
+            let t_count = total.clone();
+            let measure_hook = probe::install(
+                move |point| {
+                    if let probe::Point::Allocation("construct-key-chunk", 1) = point {
+                        t_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+                None,
+            );
+            let ok = query(store.snapshot(), &q, &QueryOptions::default()).unwrap();
+            drop(measure_hook);
+            assert_eq!(ok.triples().len(), 2);
+            let total_chunks = total.load(Ordering::Relaxed);
+            assert!(
+                total_chunks >= 30,
+                "expected chunked hashing + const_terms_equal_checked polls, got {total_chunks}"
+            );
+
+            let cancel_at = total_chunks - 4;
+            let pool = crate::sparql::pool::QueryPool::new(16 << 20);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let chunks = Arc::new(AtomicUsize::new(0));
+            let c_flag = cancel.clone();
+            let c_count = chunks.clone();
+            let hook = probe::install(
+                move |point| {
+                    if let probe::Point::Allocation("construct-key-chunk", 1) = point
+                        && c_count.fetch_add(1, Ordering::Relaxed) + 1 == cancel_at
+                    {
+                        c_flag.store(true, Ordering::Relaxed);
+                    }
+                },
+                None,
+            );
+            let res = query(
+                store.snapshot(),
+                &q,
+                &QueryOptions {
+                    cancel: Some(cancel.clone()),
+                    pool: Some(pool.clone()),
+                    ..Default::default()
+                },
+            );
+            drop(hook);
+            assert!(
+                matches!(res, Err(Error::Cancelled)),
+                "expected cancellation mid-const-equality"
+            );
+            assert_eq!(chunks.load(Ordering::Relaxed), cancel_at);
+            assert_eq!(pool.granted(), 0);
         }
     }
 }
