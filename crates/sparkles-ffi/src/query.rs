@@ -6,6 +6,7 @@ use crate::labels::Labels;
 use crate::read::Batch;
 use oxrdf::Term;
 use parking_lot::Mutex;
+use sparkles::prepared::{inspect_sse, promote_graph_bindings};
 use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
 use sparkles::store::Snapshot;
 use std::collections::HashSet;
@@ -36,335 +37,6 @@ impl Drop for NanosGuard<'_> {
 
 type ParsedExecutor =
     Arc<dyn Fn(Arc<Snapshot>, &QueryOptions) -> sparkles::Result<QueryResult> + Send + Sync>;
-
-struct QueryMetadata {
-    kind: FfiQueryKind,
-    variables: Vec<String>,
-    parameters: Vec<String>,
-}
-
-fn inspect_sse(sse: &str, original: &str) -> QueryMetadata {
-    let tokens = tokenize_sse(sse);
-    let mut parameters = Vec::new();
-    let mut seen_params = HashSet::new();
-    for tok in &tokens {
-        if let SseTok::Var(name) = tok
-            && seen_params.insert(name.clone())
-        {
-            parameters.push(name.clone());
-        }
-    }
-
-    let (kind, mut variables) = inspect_outer_form(&tokens);
-    if kind == FfiQueryKind::Select && is_outer_select_star(original) && variables.len() > 1 {
-        reorder_select_star(original, &mut variables);
-    }
-
-    QueryMetadata {
-        kind,
-        variables,
-        parameters,
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum SseTok {
-    LParen,
-    RParen,
-    Var(String),
-    Atom(String),
-}
-
-fn tokenize_sse(sse: &str) -> Vec<SseTok> {
-    let mut out = Vec::new();
-    let mut chars = sse.char_indices().peekable();
-    while let Some((idx, ch)) = chars.next() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        match ch {
-            '(' => out.push(SseTok::LParen),
-            ')' => out.push(SseTok::RParen),
-            '<' => {
-                let rest = &sse[idx..];
-                let op_len = if out.last() == Some(&SseTok::LParen) {
-                    if rest.starts_with("<=")
-                        && rest[2..]
-                            .starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')')
-                    {
-                        Some(2)
-                    } else if rest[1..]
-                        .starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')')
-                    {
-                        Some(1)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(len) = op_len {
-                    if len == 2 {
-                        chars.next();
-                    }
-                    out.push(SseTok::Atom(sse[idx..idx + len].to_owned()));
-                } else {
-                    let mut end = idx + ch.len_utf8();
-                    for (j, c) in chars.by_ref() {
-                        end = j + c.len_utf8();
-                        if c == '>' {
-                            break;
-                        }
-                    }
-                    out.push(SseTok::Atom(sse[idx..end].to_owned()));
-                }
-            }
-            '"' => {
-                let mut end = idx + ch.len_utf8();
-                let mut escaped = false;
-                for (j, c) in chars.by_ref() {
-                    end = j + c.len_utf8();
-                    if escaped {
-                        escaped = false;
-                        continue;
-                    }
-                    if c == '\\' {
-                        escaped = true;
-                        continue;
-                    }
-                    if c == '"' {
-                        break;
-                    }
-                }
-                while let Some(&(_, next)) = chars.peek() {
-                    if next.is_whitespace() || next == '(' || next == ')' {
-                        break;
-                    }
-                    if next == '<' {
-                        for (j, c) in chars.by_ref() {
-                            end = j + c.len_utf8();
-                            if c == '>' {
-                                break;
-                            }
-                        }
-                    } else if let Some((j, c)) = chars.next() {
-                        end = j + c.len_utf8();
-                    }
-                }
-                out.push(SseTok::Atom(sse[idx..end].to_owned()));
-            }
-            '?' => {
-                let start = idx + ch.len_utf8();
-                let mut end = start;
-                while let Some(&(j, next)) = chars.peek() {
-                    if next.is_whitespace() || next == '(' || next == ')' {
-                        break;
-                    }
-                    end = j + next.len_utf8();
-                    chars.next();
-                }
-                if end > start {
-                    out.push(SseTok::Var(sse[start..end].to_owned()));
-                } else {
-                    out.push(SseTok::Atom("?".to_owned()));
-                }
-            }
-            _ => {
-                let mut end = idx + ch.len_utf8();
-                while let Some(&(j, next)) = chars.peek() {
-                    if next.is_whitespace() || next == '(' || next == ')' {
-                        break;
-                    }
-                    end = j + next.len_utf8();
-                    chars.next();
-                }
-                out.push(SseTok::Atom(sse[idx..end].to_owned()));
-            }
-        }
-    }
-    out
-}
-
-fn skip_sexp(tokens: &[SseTok], pos: usize) -> usize {
-    match tokens.get(pos) {
-        None => pos,
-        Some(SseTok::LParen) => {
-            let mut depth = 1usize;
-            let mut i = pos + 1;
-            while i < tokens.len() && depth > 0 {
-                match tokens[i] {
-                    SseTok::LParen => depth += 1,
-                    SseTok::RParen => depth -= 1,
-                    _ => {}
-                }
-                i += 1;
-            }
-            i
-        }
-        Some(_) => pos + 1,
-    }
-}
-
-fn inspect_outer_form(tokens: &[SseTok]) -> (FfiQueryKind, Vec<String>) {
-    let mut pos = 0usize;
-    loop {
-        if tokens.get(pos) != Some(&SseTok::LParen) {
-            break;
-        }
-        match tokens.get(pos + 1) {
-            Some(SseTok::Atom(head)) if head == "base" => {
-                pos = skip_sexp(tokens, pos + 2);
-            }
-            Some(SseTok::Atom(head)) if head == "dataset" => {
-                pos = skip_sexp(tokens, pos + 2);
-            }
-            _ => break,
-        }
-    }
-
-    if tokens.get(pos) != Some(&SseTok::LParen) {
-        return (FfiQueryKind::Select, Vec::new());
-    }
-    match tokens.get(pos + 1) {
-        Some(SseTok::Atom(head)) if head == "construct" => {
-            return (FfiQueryKind::Construct, Vec::new());
-        }
-        Some(SseTok::Atom(head)) if head == "describe" => {
-            return (FfiQueryKind::Describe, Vec::new());
-        }
-        Some(SseTok::Atom(head)) if head == "ask" => return (FfiQueryKind::Ask, Vec::new()),
-        _ => {}
-    }
-
-    loop {
-        if tokens.get(pos) != Some(&SseTok::LParen) {
-            return (FfiQueryKind::Select, Vec::new());
-        }
-        match tokens.get(pos + 1) {
-            Some(SseTok::Atom(head)) if head == "project" => {
-                let mut vars = Vec::new();
-                if tokens.get(pos + 2) == Some(&SseTok::LParen) {
-                    let mut i = pos + 3;
-                    while i < tokens.len() && tokens[i] != SseTok::RParen {
-                        if let SseTok::Var(name) = &tokens[i] {
-                            vars.push(name.clone());
-                        }
-                        i += 1;
-                    }
-                }
-                return (FfiQueryKind::Select, vars);
-            }
-            Some(SseTok::Atom(head)) if head == "distinct" || head == "reduced" => {
-                pos += 2;
-            }
-            Some(SseTok::Atom(head)) if head == "slice" => {
-                let after_start = skip_sexp(tokens, pos + 2);
-                pos = skip_sexp(tokens, after_start);
-            }
-            Some(SseTok::Atom(head)) if head == "order" => {
-                pos = skip_sexp(tokens, pos + 2);
-            }
-            _ => return (FfiQueryKind::Select, Vec::new()),
-        }
-    }
-}
-
-fn is_outer_select_star(original: &str) -> bool {
-    let mut rest = skip_ws_and_comments(original);
-    loop {
-        if let Some(after) = strip_keyword(rest, "BASE") {
-            let after = skip_ws_and_comments(after);
-            rest = skip_ws_and_comments(skip_iri(after));
-        } else if let Some(after) = strip_keyword(rest, "PREFIX") {
-            let after = skip_ws_and_comments(after);
-            let Some(colon) = after.find(':') else {
-                return false;
-            };
-            let after_colon = skip_ws_and_comments(&after[colon + 1..]);
-            rest = skip_ws_and_comments(skip_iri(after_colon));
-        } else {
-            break;
-        }
-    }
-    let Some(after_select) = strip_keyword(rest, "SELECT") else {
-        return false;
-    };
-    let mut after = skip_ws_and_comments(after_select);
-    if let Some(a) = strip_keyword(after, "DISTINCT") {
-        after = skip_ws_and_comments(a);
-    } else if let Some(a) = strip_keyword(after, "REDUCED") {
-        after = skip_ws_and_comments(a);
-    }
-    after.starts_with('*')
-}
-
-fn skip_ws_and_comments(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if s.starts_with('#') {
-            match s.find('\n') {
-                Some(nl) => s = &s[nl + 1..],
-                None => return "",
-            }
-        } else {
-            return s;
-        }
-    }
-}
-
-fn skip_iri(s: &str) -> &str {
-    if let Some(rest) = s.strip_prefix('<')
-        && let Some(end) = rest.find('>')
-    {
-        return &rest[end + 1..];
-    }
-    s
-}
-
-fn strip_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    let head = s.get(..kw.len())?;
-    if !head.eq_ignore_ascii_case(kw) {
-        return None;
-    }
-    let rest = &s[kw.len()..];
-    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
-        return None;
-    }
-    Some(rest)
-}
-
-fn reorder_select_star(original: &str, vars: &mut [String]) {
-    let pos = |v: &str| {
-        [format!("?{v}"), format!("${v}")]
-            .iter()
-            .filter_map(|pat| {
-                original
-                    .match_indices(pat.as_str())
-                    .find(|(i, _)| {
-                        !original[i + pat.len()..]
-                            .starts_with(|c: char| c.is_alphanumeric() || c == '_')
-                    })
-                    .map(|(i, _)| i)
-            })
-            .min()
-            .unwrap_or(usize::MAX)
-    };
-    vars.sort_by_cached_key(|v| pos(v));
-}
-
-fn promote_graph_bindings(opts: &QueryOptions) -> QueryOptions {
-    let mut out = opts.clone();
-    let mut kept = Vec::new();
-    for (name, term) in std::mem::take(&mut out.initial_bindings) {
-        if matches!(term, Term::NamedNode(_) | Term::Literal(_)) {
-            out.list_bindings.push((name, vec![term]));
-        } else {
-            kept.push((name, term));
-        }
-    }
-    out.initial_bindings = kept;
-    out
-}
 
 pub use sparkles::reasoning::INFERRED_GRAPH;
 
@@ -452,6 +124,17 @@ pub enum FfiQueryKind {
     Ask,
     Construct,
     Describe,
+}
+
+impl From<QueryKind> for FfiQueryKind {
+    fn from(kind: QueryKind) -> Self {
+        match kind {
+            QueryKind::Select => Self::Select,
+            QueryKind::Ask => Self::Ask,
+            QueryKind::Construct => Self::Construct,
+            QueryKind::Describe => Self::Describe,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, uniffi::Record)]
@@ -597,12 +280,7 @@ impl FfiQuery {
             exec_ms: t.exec_ms,
             total_ms: t.total_ms,
         };
-        let kind = match r.kind {
-            QueryKind::Select => FfiQueryKind::Select,
-            QueryKind::Ask => FfiQueryKind::Ask,
-            QueryKind::Construct => FfiQueryKind::Construct,
-            QueryKind::Describe => FfiQueryKind::Describe,
-        };
+        let kind = FfiQueryKind::from(r.kind);
         let variables = r.variables().to_vec();
         let boolean = r.boolean;
         let rows = match r.kind {
@@ -786,7 +464,8 @@ impl FfiQuery {
                 Some(FfiQueryKind::Construct | FfiQueryKind::Describe)
             ) && !self.opts.initial_bindings.is_empty()
             {
-                let promoted = promote_graph_bindings(&self.opts);
+                let mut promoted = self.opts.clone();
+                promote_graph_bindings(&mut promoted);
                 sparkles::sparql::query(self.snap.clone(), &self.text, &promoted)?
             } else {
                 let mut res = executor(self.snap.clone(), &self.opts)?;
@@ -998,7 +677,7 @@ impl FfiPlan {
             ds: Arc::downgrade(&ds),
             text,
             base_opts,
-            kind: meta.kind,
+            kind: meta.kind.into(),
             variables: meta.variables,
             parameters: meta.parameters,
             parameter_set,

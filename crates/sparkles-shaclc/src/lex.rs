@@ -8,6 +8,10 @@
 //! The two functions share one scanner, so they cannot disagree about where a token ends.
 
 use crate::SyntaxError;
+use crate::w3c_lex::{
+    is_hex_char, is_iriref_disallowed_char, is_pn_chars, is_pn_chars_base, is_pn_local_char,
+    is_pn_local_esc_char, is_pn_local_start,
+};
 
 /// A token. Bare words are keywords, parameter names, node kinds and booleans; which
 /// one is decided by the parser from the position.
@@ -176,30 +180,6 @@ struct Lexer {
     col: usize,
 }
 
-fn is_pn_chars_base(c: char) -> bool {
-    matches!(c,
-        'A'..='Z' | 'a'..='z'
-        | '\u{00C0}'..='\u{00D6}' | '\u{00D8}'..='\u{00F6}' | '\u{00F8}'..='\u{02FF}'
-        | '\u{0370}'..='\u{037D}' | '\u{037F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
-        | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
-        | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
-}
-
-fn is_pn_chars_u(c: char) -> bool {
-    is_pn_chars_base(c) || c == '_'
-}
-
-fn is_pn_chars(c: char) -> bool {
-    is_pn_chars_u(c)
-        || c == '-'
-        || c.is_ascii_digit()
-        || c == '\u{00B7}'
-        || ('\u{0300}'..='\u{036F}').contains(&c)
-        || ('\u{203F}'..='\u{2040}').contains(&c)
-}
-
-const LOCAL_ESCAPES: &str = "_~.-!$&'()*+,;=/?#@%";
-
 impl Lexer {
     fn new(text: &str) -> Lexer {
         let body = text.trim_start_matches('\u{feff}');
@@ -364,8 +344,8 @@ impl Lexer {
         let mut dots = 0usize;
         let mut first = true;
         while let Some(c) = self.peek(0) {
-            let ok_first = is_pn_chars_u(c) || c == ':' || c.is_ascii_digit();
-            let ok_rest = is_pn_chars(c) || c == ':';
+            let ok_first = is_pn_local_start(c);
+            let ok_rest = is_pn_local_char(c);
             if (first && ok_first) || (!first && ok_rest) {
                 // a dot before this character is part of the name
                 out.extend(std::iter::repeat_n('.', dots));
@@ -374,9 +354,7 @@ impl Lexer {
                 self.bump();
             } else if c == '%' {
                 let (a, b) = (self.peek(1), self.peek(2));
-                if !(a.is_some_and(|a| a.is_ascii_hexdigit())
-                    && b.is_some_and(|b| b.is_ascii_hexdigit()))
-                {
+                if !(a.is_some_and(is_hex_char) && b.is_some_and(is_hex_char)) {
                     return Err(self.err("invalid % escape in a prefixed name"));
                 }
                 out.extend(std::iter::repeat_n('.', dots));
@@ -387,7 +365,7 @@ impl Lexer {
             } else if c == '\\' {
                 let e = self.peek(1);
                 match e {
-                    Some(e) if LOCAL_ESCAPES.contains(e) => {
+                    Some(e) if is_pn_local_esc_char(e) => {
                         out.extend(std::iter::repeat_n('.', dots));
                         dots = 0;
                         self.bump();
@@ -403,8 +381,7 @@ impl Lexer {
                     k += 1;
                 }
                 let next = self.peek(k);
-                let continues =
-                    next.is_some_and(|n| is_pn_chars(n) || n == ':' || n == '%' || n == '\\');
+                let continues = next.is_some_and(|n| is_pn_local_char(n) || n == '%' || n == '\\');
                 if !continues {
                     break;
                 }
@@ -498,7 +475,7 @@ impl Lexer {
                     Some('U') => out.push(self.hex(8)?),
                     _ => return Err(self.err("invalid escape in an IRI reference")),
                 },
-                c if c <= ' ' || "<\"{}|^`".contains(c) => {
+                c if is_iriref_disallowed_char(c) => {
                     return Err(self.err(format!("invalid character {c:?} in an IRI reference")));
                 }
                 c => out.push(c),
