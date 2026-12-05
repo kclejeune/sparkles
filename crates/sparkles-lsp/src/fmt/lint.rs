@@ -7,14 +7,13 @@
 //! Exit status: 0 without an error-level finding, 1 with one (or with a warning under
 //! `--strict`), 2 when a file, flag or config file cannot be used.
 
-use super::{config, parse_language, parse_size, report, walk};
+use super::{exit_run, parse_language, parse_size, report, walk};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use rayon::prelude::*;
 use serde_json::{Value as J, json};
 use sparkles_fmt::lint::{self, Diagnostic, LintOptions};
 use sparkles_fmt::{Detection, Language};
-use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -88,17 +87,7 @@ const EXTENSIONS: [&str; 10] = [
 
 /// Run `sparkles lint`.
 pub fn run(args: LintArgs) -> Result<()> {
-    let code = match run_inner(&args) {
-        Ok(code) => code,
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            2
-        }
-    };
-    if code != 0 {
-        std::process::exit(code);
-    }
-    Ok(())
+    exit_run(run_inner(&args))
 }
 
 /// One document.
@@ -137,46 +126,16 @@ fn run_inner(args: &LintArgs) -> Result<i32> {
     if let Err(e) = args.options_over(LintOptions::default()) {
         bail!(e);
     }
-    let cwd = std::env::current_dir().context("the current directory")?;
-    let mut configs = match (&args.config, args.no_config) {
-        (_, true) => config::Source::None,
-        (Some(path), _) => {
-            let c = config::Config::load(path, path);
-            if let Err(e) = &c.lint {
-                eprintln!("{e}");
-                return Ok(2);
-            }
-            config::Source::Fixed(Arc::new(c))
-        }
-        (None, false) => config::Source::Discover {
-            cwd: cwd.clone(),
-            cache: HashMap::new(),
-        },
-    };
-    let ignores = match walk::Ignores::load(&cwd, &args.ignore_path) {
-        Ok(i) => Arc::new(i),
-        Err(e) => {
-            eprintln!("{e}");
-            return Ok(2);
-        }
+    let mut batch = match walk::BatchDiscovery::open(
+        args.config.as_deref(),
+        args.no_config,
+        &args.ignore_path,
+        |c| &c.lint,
+    )? {
+        Ok(b) => b,
+        Err(code) => return Ok(code),
     };
     let mut errors = 0;
-    let mut broken = HashSet::new();
-    let mut options_in = |dir: &Path| -> Result<Arc<LintOptions>, ()> {
-        let base = match configs.for_dir(dir) {
-            None => LintOptions::default(),
-            Some(c) => match &c.lint {
-                Ok(o) => o.clone(),
-                Err(e) => {
-                    if broken.insert(c.path.clone()) {
-                        eprintln!("{e}");
-                    }
-                    return Err(());
-                }
-            },
-        };
-        args.options_over(base).map(Arc::new).map_err(|_| ())
-    };
     let mut jobs = Vec::new();
     if args.paths.is_empty() {
         let mut bytes = Vec::new();
@@ -188,52 +147,40 @@ fn run_inner(args: &LintArgs) -> Result<i32> {
             bail!("stdin is larger than --max-bytes");
         }
         let text = String::from_utf8(bytes).context("reading stdin: not UTF-8 text")?;
-        let abs = args
-            .stdin_filepath
-            .as_deref()
-            .map(|p| walk::absolute(&cwd, p));
-        if abs.as_deref().is_some_and(|a| ignores.ignored(a, false)) {
+        let stdin = batch.stdin_target(args.stdin_filepath.as_deref());
+        if stdin.ignored {
             if args.fix {
                 print!("{text}");
             }
             return Ok(0);
         }
-        let dir = abs
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(&cwd)
-            .to_path_buf();
+        let opts = batch
+            .options_in(&stdin.dir, |c| &c.lint, |b| args.options_over(b).ok())
+            .ok_or(());
         jobs.push(Job {
-            name: args
-                .stdin_filepath
-                .as_deref()
-                .map_or_else(|| "<stdin>".to_string(), |p| p.display().to_string()),
+            name: stdin.name,
             file: None,
             lang_path: args.stdin_filepath.clone(),
             text: Some(text),
-            opts: options_in(&dir),
+            opts,
         });
     } else {
-        let (inputs, walk_errors) = walk::collect_with(
+        let (files, walk_errors) = batch.collect_files(
             &args.paths,
-            &cwd,
-            &ignores,
             walk_takes,
             ("lint", "linted"),
             &EXTENSIONS,
+            |c| &c.lint,
+            |b| args.options_over(b).ok(),
         );
-        for e in &walk_errors {
-            eprintln!("{e}");
-        }
-        errors += walk_errors.len();
-        for input in inputs {
-            let dir = input.abs.parent().unwrap_or(&cwd).to_path_buf();
+        errors += walk_errors;
+        for f in files {
             jobs.push(Job {
-                name: input.path.display().to_string(),
-                lang_path: Some(input.path.clone()),
-                file: Some(input.path),
+                name: f.name,
+                lang_path: Some(f.path.clone()),
+                file: Some(f.path),
                 text: None,
-                opts: options_in(&dir),
+                opts: f.options.ok_or(()),
             });
         }
     }

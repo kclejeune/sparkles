@@ -15,8 +15,8 @@
 //! as a missing one. The caller's credential is checked again right before the commit
 //! publishes, as for `POST /{ds}/claims`.
 
-use super::claims::{CallerFence, digest, principal_iri};
-use super::{bad, named, policy};
+use super::claims::{CallerFence, principal_iri};
+use super::{bad, field_err, named, policy};
 use crate::auth::Principal;
 use crate::http::{AdminBody, ApiResult, err};
 use crate::state::AppState;
@@ -26,7 +26,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::Deserialize;
 use serde_json::{Value as J, json};
-use sparkles::evidence::{Changed, DecisionInput, Disposition, ReviewOptions, WithdrawalInput};
+use sparkles::evidence::wire::{self, DecisionJson, WithdrawalJson};
+use sparkles::evidence::{DecisionInput, ReviewOptions, WithdrawalInput};
 use sparkles::task::Control;
 use std::sync::Arc;
 
@@ -50,16 +51,6 @@ struct ReviewRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DecisionJson {
-    key: String,
-    target: String,
-    target_digest: String,
-    disposition: String,
-    supersedes: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WithdrawRequest {
     if_head: Option<u64>,
     idempotency_key: Option<String>,
@@ -67,14 +58,6 @@ struct WithdrawRequest {
     dry_run: bool,
     message: Option<String>,
     withdrawals: Vec<WithdrawalJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WithdrawalJson {
-    key: String,
-    target: String,
-    target_digest: String,
 }
 
 fn invalid(what: &str, e: impl std::fmt::Display) -> crate::http::ApiError {
@@ -85,33 +68,10 @@ fn invalid(what: &str, e: impl std::fmt::Display) -> crate::http::ApiError {
     )
 }
 
-fn key_of(field: String, key: &str) -> ApiResult<String> {
-    if key.is_empty() || key.len() > 256 {
-        return Err(bad(field, "a key has 1 to 256 bytes"));
-    }
-    Ok(key.to_string())
-}
-
 fn decisions(r: &[DecisionJson]) -> ApiResult<Vec<DecisionInput>> {
     let mut out = Vec::with_capacity(r.len());
     for (i, d) in r.iter().enumerate() {
-        let at = format!("decisions[{i}]");
-        out.push(DecisionInput {
-            key: key_of(format!("{at}.key"), &d.key)?,
-            target: named(&format!("{at}.target"), &d.target)?,
-            target_digest: digest(&format!("{at}.targetDigest"), &d.target_digest)?,
-            disposition: Disposition::from_name(&d.disposition).ok_or_else(|| {
-                bad(
-                    format!("{at}.disposition"),
-                    "use accepted, rejected or needsEvidence",
-                )
-            })?,
-            supersedes: d
-                .supersedes
-                .as_deref()
-                .map(|s| named(&format!("{at}.supersedes"), s))
-                .transpose()?,
-        });
+        out.push(wire::parse_decision(&format!("decisions[{i}]"), d).map_err(field_err)?);
     }
     Ok(out)
 }
@@ -119,59 +79,9 @@ fn decisions(r: &[DecisionJson]) -> ApiResult<Vec<DecisionInput>> {
 fn withdrawals(r: &[WithdrawalJson]) -> ApiResult<Vec<WithdrawalInput>> {
     let mut out = Vec::with_capacity(r.len());
     for (i, w) in r.iter().enumerate() {
-        let at = format!("withdrawals[{i}]");
-        out.push(WithdrawalInput {
-            key: key_of(format!("{at}.key"), &w.key)?,
-            target: named(&format!("{at}.target"), &w.target)?,
-            target_digest: digest(&format!("{at}.targetDigest"), &w.target_digest)?,
-        });
+        out.push(wire::parse_withdrawal(&format!("withdrawals[{i}]"), w).map_err(field_err)?);
     }
     Ok(out)
-}
-
-fn changed_json(c: &Changed) -> J {
-    let change = |v: &[sparkles::evidence::ProjectionChange]| -> J {
-        v.iter()
-            .map(|c| json!({"output": c.output.as_str(), "triple": c.triple.to_string()}))
-            .collect::<Vec<_>>()
-            .into()
-    };
-    let names = |v: &[oxrdf::NamedNode]| -> J {
-        v.iter()
-            .map(|n| J::from(n.as_str()))
-            .collect::<Vec<_>>()
-            .into()
-    };
-    let mut out = json!({
-        "supportsAdded": names(&c.supports_added),
-        "supportsEnded": names(&c.supports_ended),
-        "inserted": change(&c.inserted),
-        "removed": change(&c.removed),
-    });
-    if let Some(m) = &c.map {
-        out["map"] = json!({
-            "policy": m.policy.as_str(),
-            "revision": m.revision.as_str(),
-            "number": m.number,
-            "previous": m.previous.as_ref().map(|p| p.as_str()),
-            "decisionsAdded": names(&m.decisions_added),
-            "decisionsEnded": names(&m.decisions_ended),
-            "entities": names(&m.entities),
-        });
-    }
-    out
-}
-
-fn preview_json(out: &mut J, preview: Option<&sparkles::preview::Preview>) {
-    if let Some(preview) = preview {
-        let commit = preview.receipt_commit();
-        out["dryRun"] = json!({
-            "wouldCommit": matches!(preview.outcome(), sparkles::preview::Outcome::Commit),
-            "inserted": commit.inserted,
-            "deleted": commit.deleted,
-            "error": preview.error(),
-        });
-    }
 }
 
 /// The datasets, options and controls a typed operation on `{ds}` runs with.
@@ -300,26 +210,7 @@ pub(super) fn review_now(
         &mut read,
         &prepared.control,
     )?;
-    let mut out = json!({
-        "operation": reviewed.operation.as_str(),
-        "committed": reviewed.committed,
-        "replayed": reviewed.replayed,
-        "commit": reviewed.commit,
-        "branchId": reviewed.branch,
-        "decisions": reviewed.decisions.iter().map(|d| json!({
-            "key": d.key,
-            "iri": d.iri.as_str(),
-            "target": d.target.as_str(),
-            "disposition": d.disposition.name(),
-            "supersedes": d.supersedes.as_ref().map(|s| s.as_str()),
-            "support": d.support.as_ref().map(|s| s.as_str()),
-            "notProjected": d.not_projected,
-            "conflicts": d.conflicts.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
-        "changed": changed_json(&reviewed.changed),
-        "mapRevision": reviewed.map_revision.as_ref().map(|m| m.as_str()),
-    });
-    preview_json(&mut out, reviewed.preview.as_deref());
+    let out = wire::review_response_json(&reviewed);
     prepared.fence.check_uncommitted(reviewed.committed)?;
     Ok(out)
 }
@@ -369,21 +260,7 @@ pub(super) fn withdraw_now(
         &mut read,
         &prepared.control,
     )?;
-    let mut out = json!({
-        "operation": withdrawn.operation.as_str(),
-        "committed": withdrawn.committed,
-        "replayed": withdrawn.replayed,
-        "commit": withdrawn.commit,
-        "branchId": withdrawn.branch,
-        "withdrawals": withdrawn.withdrawals.iter().map(|w| json!({
-            "key": w.key,
-            "iri": w.iri.as_ref().map(|s| s.as_str()),
-            "target": w.target.as_str(),
-            "existing": w.existing,
-        })).collect::<Vec<_>>(),
-        "changed": changed_json(&withdrawn.changed),
-    });
-    preview_json(&mut out, withdrawn.preview.as_deref());
+    let out = wire::withdraw_response_json(&withdrawn);
     prepared.fence.check_uncommitted(withdrawn.committed)?;
     Ok(out)
 }
@@ -466,9 +343,9 @@ pub(super) fn rebuild_identities_now(
         "number": rebuilt.number,
         "previous": rebuilt.previous.as_ref().map(|p| p.as_str()),
         "boundary": rebuilt.boundary.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
-        "changed": changed_json(&rebuilt.changed),
+        "changed": wire::changed_json(&rebuilt.changed),
     });
-    preview_json(&mut out, rebuilt.preview.as_deref());
+    wire::preview_json(&mut out, rebuilt.preview.as_deref());
     prepared.fence.check_uncommitted(rebuilt.committed)?;
     Ok(out)
 }
@@ -538,22 +415,7 @@ pub(super) fn identities_now(
         opts.graphs.clone(),
         &control,
     )?;
-    fn names(v: &[oxrdf::NamedNode]) -> Vec<&str> {
-        v.iter().map(|n| n.as_str()).collect()
-    }
-    Ok(json!({
-        "policy": resolved.policy.as_str(),
-        "revision": resolved.revision.as_ref().map(|r| r.as_str()),
-        "number": resolved.number,
-        "commit": resolved.commit,
-        "entities": resolved.entities.iter().map(|e| json!({
-            "entity": e.entity.as_str(),
-            "representative": e.representative.as_str(),
-            "members": names(&e.members),
-            "membersComplete": e.members_complete,
-            "decisions": names(&e.decisions),
-        })).collect::<Vec<_>>(),
-    }))
+    Ok(wire::resolved_entities_json(&resolved))
 }
 
 #[derive(Deserialize)]
@@ -1013,5 +875,28 @@ impl ReadCache {
             .entry((ds.dataset_id(), b.to_string()))
             .or_insert_with(|| policy(st, p, ds, b))
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_review_and_withdraw_envelopes_reject_binding_only_keys() {
+        for key in ["branch", "principal", "author"] {
+            let review_body = format!(
+                r#"{{"policy":"p","policyVersion":1,"ifHead":0,"decisions":[],"{key}":"v"}}"#
+            );
+            assert!(
+                serde_json::from_str::<ReviewRequest>(&review_body).is_err(),
+                "HTTP ReviewRequest must reject binding-only key `{key}`"
+            );
+            let withdraw_body = format!(r#"{{"withdrawals":[],"{key}":"v"}}"#);
+            assert!(
+                serde_json::from_str::<WithdrawRequest>(&withdraw_body).is_err(),
+                "HTTP WithdrawRequest must reject binding-only key `{key}`"
+            );
+        }
     }
 }

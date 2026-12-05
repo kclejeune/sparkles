@@ -14,7 +14,7 @@
 //! before the commit publishes, under the authority registry's fence, so a revocation
 //! is ordered before that check or after the commit.
 
-use super::{StoredFactJson, bad, kind_name, named, parse_triple, policy, stored_fact_ref};
+use super::{bad, field_err, named, parse_triple, policy, stored_fact_ref};
 use crate::auth::Principal;
 use crate::http::{AdminBody, ApiResult, err};
 use crate::state::AppState;
@@ -23,7 +23,11 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use oxrdf::{Literal, NamedNode, Term};
 use serde::Deserialize;
-use serde_json::{Value as J, json};
+use serde_json::Value as J;
+use sparkles::evidence::wire::{
+    self, AssessmentJson, ClaimJson, ConfidenceJson, ContentJson, EvidenceRefJson, IdentityJson,
+    LinkJson, MethodJson, PassageJson, RefJson, RenditionJson, RevisionJson, ValidityJson, XSD,
+};
 use sparkles::evidence::{
     AssessmentInput, ClaimInput, ClaimKind, Confidence, ConfidenceFacets, EvidenceInput,
     EvidenceLinkInput, EvidenceRefInput, EvidenceRefTarget, EvidenceRelation, IdentityInput,
@@ -39,8 +43,6 @@ type St = State<Arc<AppState>>;
 /// The most bytes a proposal body holds: the 16 MiB of decoded input of spec C25 §8 and
 /// the JSON and base64 framing around it.
 const MAX_CLAIMS_BYTES: usize = 24 << 20;
-
-const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -60,7 +62,7 @@ struct ClaimsRequest {
     #[serde(default)]
     passages: Vec<PassageJson>,
     #[serde(default)]
-    references: Vec<ReferenceJson>,
+    references: Vec<EvidenceRefJson>,
     #[serde(default)]
     claims: Vec<ClaimJson>,
     #[serde(default)]
@@ -71,263 +73,30 @@ struct ClaimsRequest {
     identities: Vec<IdentityJson>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct IdentityJson {
-    key: String,
-    occurrence_key: String,
-    entities: Vec<String>,
-    /// `possibleMatch` or `distinctEntities`
-    relation: String,
-    preferred_entity: Option<String>,
-    author: String,
-    method: Option<MethodJson>,
-}
-
-/// A record of the batch (`{"key"}`) or an existing record (`{"iri"}`).
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RefJson {
-    key: Option<String>,
-    iri: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct MethodJson {
-    method: String,
-    version: String,
-}
-
-/// Exactly one of the retained `text` (UTF-8), the retained `base64` bytes, or the
-/// `digest` of content that is not retained.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ContentJson {
-    text: Option<String>,
-    base64: Option<String>,
-    digest: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RevisionJson {
-    key: String,
-    source: String,
-    source_key: String,
-    upstream_version: Option<String>,
-    content: ContentJson,
-    expected_digest: Option<String>,
-    #[serde(default)]
-    locators: Vec<String>,
-    /// N-Triples terms
-    #[serde(default)]
-    reported_rights: Vec<String>,
-    published_at: Option<String>,
-    reported_available_at: Option<String>,
-    #[serde(default)]
-    upstream_revisions: Vec<RefJson>,
-    #[serde(default)]
-    families: Vec<String>,
-    was_revision_of: Option<RefJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RenditionJson {
-    key: String,
-    revision: RefJson,
-    occurrence_key: String,
-    conversion: MethodJson,
-    media_type: String,
-    language: Option<String>,
-    content: ContentJson,
-    expected_digest: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PassageJson {
-    key: String,
-    revision: RefJson,
-    rendition: RefJson,
-    occurrence_key: String,
-    start: u64,
-    end: u64,
-    text_digest: String,
-    quote: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ReferenceJson {
-    key: String,
-    occurrence_key: String,
-    /// the stored-fact form of `POST /{ds}/claims/resolve`
-    stored_fact: Option<StoredFactJson>,
-    passage: Option<PassageRefJson>,
-    structured: Option<StructuredJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PassageRefJson {
-    revision: RefJson,
-    rendition: RefJson,
-    passage: RefJson,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StructuredJson {
-    revision: RefJson,
-    pointer: String,
-    method: MethodJson,
-    value_digest: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ConfidenceJson {
-    scale: String,
-    /// an N-Triples literal, or a decimal such as `0.8`
-    value: String,
-    evaluator: String,
-    method: Option<MethodJson>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FacetsJson {
-    source: Option<ConfidenceJson>,
-    extraction: Option<ConfidenceJson>,
-    analyst: Option<ConfidenceJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ClaimJson {
-    key: String,
-    occurrence_key: String,
-    revision: RefJson,
-    /// one N-Triples 1.2 triple without its final `.`
-    proposition: String,
-    kind: String,
-    polarity: String,
-    author: String,
-    /// predicate IRI to N-Triples terms
-    #[serde(default)]
-    scope: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    confidence: FacetsJson,
-    /// The C27 validity record (spec C27 §4.4).
-    validity: Option<ValidityJson>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ValidityJson {
-    start: BoundaryJson,
-    end: BoundaryJson,
-    normalization: NormalizationJson,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BoundaryJson {
-    /// `known`, `unknown` or `unbounded`
-    kind: String,
-    earliest: Option<String>,
-    latest: Option<String>,
-    precision: Option<String>,
-    source_value: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct NormalizationJson {
-    status: String,
-    method: String,
-    method_version: String,
-    calendar: String,
-    timezone_policy: Option<String>,
-    tzdb_version: Option<String>,
-    /// `earlier` or `later`
-    fold_choice: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct LinkJson {
-    key: String,
-    occurrence_key: String,
-    target: RefJson,
-    evidence: RefJson,
-    relation: String,
-    author: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AssessmentJson {
-    key: String,
-    occurrence_key: String,
-    target: RefJson,
-    /// an N-Triples term
-    conclusion: String,
-    method: MethodJson,
-    configuration_digest: String,
-    evaluated_at: String,
-    evaluator: String,
-    confidence: Option<ConfidenceJson>,
-    #[serde(default)]
-    scope: BTreeMap<String, Vec<String>>,
-    /// the records the evaluation consumed
-    #[serde(default)]
-    inputs: Vec<RefJson>,
-}
-
 fn record_key(field: &str, value: &str) -> ApiResult<RecordKey> {
-    if value.len() > 256 {
-        return Err(bad(field.to_string(), "a key has 1 to 256 bytes"));
-    }
-    RecordKey::new(value).map_err(|e| bad(field.to_string(), e))
+    wire::record_key(field, value).map_err(field_err)
 }
 
-pub(super) fn digest(field: &str, value: &str) -> ApiResult<Sha256Digest> {
-    value.parse().map_err(|e| bad(field.to_string(), e))
+fn digest(field: &str, value: &str) -> ApiResult<Sha256Digest> {
+    wire::digest(field, value).map_err(field_err)
 }
 
 fn reference(field: &str, r: &RefJson) -> ApiResult<RecordRef> {
-    match (&r.key, &r.iri) {
-        (Some(k), None) => Ok(RecordRef::Local(record_key(&format!("{field}.key"), k)?)),
-        (None, Some(i)) => Ok(RecordRef::Existing(named(&format!("{field}.iri"), i)?)),
-        _ => Err(bad(
-            field.to_string(),
-            "a record reference has exactly one of key and iri",
-        )),
-    }
+    wire::reference(field, r).map_err(field_err)
 }
 
 fn method(field: &str, m: &MethodJson) -> ApiResult<MethodRef> {
-    Ok(MethodRef {
-        method: named(&format!("{field}.method"), &m.method)?,
-        version: record_key(&format!("{field}.version"), &m.version)?,
-    })
+    wire::method_ref(field, m).map_err(field_err)
 }
 
 /// One N-Triples term.
 fn term(field: &str, text: &str) -> ApiResult<Term> {
-    Ok(parse_triple(
-        field,
-        &format!("<urn:x-sparkles:s> <urn:x-sparkles:p> {text}"),
-    )?
-    .object)
+    wire::parse_term(field, text).map_err(field_err)
 }
 
 fn date_time(field: &str, value: &str) -> Literal {
     let _ = field;
-    Literal::new_typed_literal(value, NamedNode::new_unchecked(format!("{XSD}dateTime")))
+    wire::date_time(value)
 }
 
 /// Exactly one of a revision's retained bytes, retained text or metadata-only digest.
@@ -396,141 +165,20 @@ fn confidence(field: &str, c: &ConfidenceJson) -> ApiResult<Confidence> {
     })
 }
 
-/// A malformed validity record: `400 invalid-proposal` with the field's path.
-fn invalid(field: String, why: impl std::fmt::Display) -> crate::http::ApiError {
-    crate::http::err_code(
-        StatusCode::BAD_REQUEST,
-        "invalid-proposal",
-        format!("{field}: {why}"),
-    )
-}
-
 fn validity(at: &str, v: &ValidityJson) -> ApiResult<sparkles::evidence::ValidityInput> {
-    use sparkles::evidence::{FoldChoice, NormalizationInput, NormalizationStatus};
-    let n = &v.normalization;
-    let at_n = format!("{at}.normalization");
-    let status = match n.status.as_str() {
-        "normalized" => NormalizationStatus::Normalized,
-        "unresolved" => NormalizationStatus::Unresolved,
-        "unsupportedCalendar" => NormalizationStatus::UnsupportedCalendar,
-        "unsupportedPrecision" => NormalizationStatus::UnsupportedPrecision,
-        "indeterminateOrder" => NormalizationStatus::IndeterminateOrder,
-        "nonexistentLocalTime" => NormalizationStatus::NonexistentLocalTime,
-        _ => {
-            return Err(invalid(
-                format!("{at_n}.status"),
-                "status is normalized, unresolved, unsupportedCalendar, unsupportedPrecision, indeterminateOrder or nonexistentLocalTime",
-            ));
-        }
-    };
-    let fold_choice = match n.fold_choice.as_deref() {
-        None => None,
-        Some("earlier") => Some(FoldChoice::Earlier),
-        Some("later") => Some(FoldChoice::Later),
-        Some(_) => {
-            return Err(invalid(
-                format!("{at_n}.foldChoice"),
-                "foldChoice is earlier or later",
-            ));
-        }
-    };
-    Ok(sparkles::evidence::ValidityInput {
-        start: boundary(&format!("{at}.start"), &v.start)?,
-        end: boundary(&format!("{at}.end"), &v.end)?,
-        normalization: NormalizationInput {
-            status,
-            method: named(&format!("{at_n}.method"), &n.method)?,
-            method_version: n.method_version.clone(),
-            calendar: named(&format!("{at_n}.calendar"), &n.calendar)?,
-            timezone_policy: n.timezone_policy.clone(),
-            tzdb_version: n.tzdb_version.clone(),
-            fold_choice,
-        },
-    })
-}
-
-fn boundary(at: &str, b: &BoundaryJson) -> ApiResult<sparkles::evidence::BoundaryInput> {
-    use sparkles::evidence::BoundaryInput;
-    let finite = b.earliest.is_some() || b.latest.is_some() || b.precision.is_some();
-    Ok(match b.kind.as_str() {
-        "known" => {
-            let (Some(earliest), Some(latest), Some(precision), Some(source_value)) =
-                (&b.earliest, &b.latest, &b.precision, &b.source_value)
-            else {
-                return Err(invalid(
-                    at.to_string(),
-                    "a known boundary has earliest, latest, precision and sourceValue",
-                ));
-            };
-            BoundaryInput::Known {
-                earliest: date_time(&format!("{at}.earliest"), earliest),
-                latest: date_time(&format!("{at}.latest"), latest),
-                precision: named(&format!("{at}.precision"), precision)?,
-                source_value: source_value.clone(),
-            }
-        }
-        "unknown" | "unbounded" if finite => {
-            return Err(invalid(
-                at.to_string(),
-                "an unknown or unbounded boundary has no earliest, latest or precision",
-            ));
-        }
-        "unknown" => BoundaryInput::Unknown {
-            source_value: b.source_value.clone(),
-        },
-        "unbounded" => BoundaryInput::Unbounded {
-            source_value: b.source_value.clone(),
-        },
-        _ => {
-            return Err(invalid(
-                format!("{at}.kind"),
-                "kind is known, unknown or unbounded",
-            ));
-        }
-    })
+    wire::parse_validity(at, v).map_err(field_err)
 }
 
 fn kind(field: &str, value: &str) -> ApiResult<ClaimKind> {
-    Ok(match value {
-        "reported" => ClaimKind::Reported,
-        "observation" => ClaimKind::Observation,
-        "hypothesis" => ClaimKind::Hypothesis,
-        "preference" => ClaimKind::Preference,
-        _ => {
-            return Err(bad(
-                field.to_string(),
-                "kind is reported, observation, hypothesis or preference",
-            ));
-        }
-    })
+    wire::parse_claim_kind(field, value).map_err(field_err)
 }
 
 fn polarity(field: &str, value: &str) -> ApiResult<Polarity> {
-    Ok(match value {
-        "positive" => Polarity::Positive,
-        "negative" => Polarity::Negative,
-        "uncertain" => Polarity::Uncertain,
-        _ => {
-            return Err(bad(
-                field.to_string(),
-                "polarity is positive, negative or uncertain",
-            ));
-        }
-    })
+    wire::parse_polarity(field, value).map_err(field_err)
 }
 
 fn relation(field: &str, value: &str) -> ApiResult<EvidenceRelation> {
-    Ok(match value {
-        "supports" => EvidenceRelation::Supports,
-        "contradicts" => EvidenceRelation::Contradicts,
-        "mentions" => EvidenceRelation::Mentions,
-        _ => {
-            return Err(bad(
-                field.to_string(),
-                "relation is supports, contradicts or mentions",
-            ));
-        }
-    })
+    wire::parse_relation(field, value).map_err(field_err)
 }
 
 fn input_of(r: ClaimsRequest) -> ApiResult<(EvidenceInput, Request)> {
@@ -911,14 +559,7 @@ impl sparkles::evidence::AuthorityFence for CallerFence {
 }
 
 pub fn record_json(r: &sparkles::evidence::ProposedRecord) -> J {
-    json!({
-        "key": r.key,
-        "kind": kind_name(r.kind),
-        "iri": r.iri.as_str(),
-        "graph": r.graph.as_str(),
-        "recordDigest": r.digest.to_string(),
-        "existing": r.existing,
-    })
+    wire::record_json(r)
 }
 
 /// The caller's authority and drift fence, for a proposal made outside `POST /{ds}/claims`.
@@ -1067,25 +708,41 @@ pub(super) fn propose_now(
         }
         e => e.into(),
     })?;
-    let mut out = json!({
-        "operation": proposed.operation.as_str(),
-        "committed": proposed.committed,
-        "replayed": proposed.replayed,
-        "commit": proposed.commit,
-        "branchId": proposed.branch,
-        "firstAvailableAt": proposed.first_available_at,
-        "hold": proposed.hold,
-        "records": proposed.records.iter().map(record_json).collect::<Vec<_>>(),
-    });
-    if let Some(preview) = &proposed.preview {
-        let commit = preview.receipt_commit();
-        out["dryRun"] = json!({
-            "wouldCommit": matches!(preview.outcome(), sparkles::preview::Outcome::Commit),
-            "inserted": commit.inserted,
-            "deleted": commit.deleted,
-            "error": preview.error(),
-        });
-    }
+    let out = wire::propose_response_json(&proposed);
     fence.check_uncommitted(proposed.committed)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_claims_envelope_rejects_binding_only_keys_and_string_u64() {
+        for key in ["branch", "principal", "author"] {
+            let body = format!(r#"{{"{key}": "val"}}"#);
+            assert!(
+                serde_json::from_str::<ClaimsRequest>(&body).is_err(),
+                "HTTP ClaimsRequest must reject binding-only key `{key}`"
+            );
+        }
+        // HTTP passage start/end require strict JSON integers, not BigInt strings.
+        let string_start = r#"{"passages":[{"key":"p1","revision":{"key":"r1"},"rendition":{"key":"d1"},"occurrenceKey":"o1","start":"0","end":5,"textDigest":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#;
+        assert!(serde_json::from_str::<ClaimsRequest>(string_start).is_err());
+
+        // Validity status error maps to `invalid-proposal`, while bad IRI maps to `invalid-reference`.
+        let bad_status: ValidityJson = serde_json::from_str(
+            r#"{"start":{"kind":"unknown"},"end":{"kind":"unbounded"},"normalization":{"status":"bogus","method":"http://example.org/m","methodVersion":"1","calendar":"http://example.org/c"}}"#,
+        )
+        .unwrap();
+        let err = validity("claims[0].validity", &bad_status).unwrap_err();
+        assert_eq!(err.audit_code(), "invalid-proposal");
+
+        let bad_iri: ValidityJson = serde_json::from_str(
+            r#"{"start":{"kind":"unknown"},"end":{"kind":"unbounded"},"normalization":{"status":"normalized","method":"not an iri","methodVersion":"1","calendar":"http://example.org/c"}}"#,
+        )
+        .unwrap();
+        let err = validity("claims[0].validity", &bad_iri).unwrap_err();
+        assert_eq!(err.audit_code(), "invalid-reference");
+    }
 }

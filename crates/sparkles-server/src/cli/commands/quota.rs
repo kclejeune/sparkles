@@ -1,7 +1,7 @@
 //! `sparkles quota`: the storage quota of a persistent dataset, on a local database
 //! directory or on a server: print it, set it, or go back to the server's default.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::Args;
 use serde_json::Value as J;
 use sparkles::store::StoreOptions;
@@ -53,29 +53,20 @@ fn local(loc: &std::path::Path, a: &QuotaArgs, opts: StoreOptions) -> Result<J> 
     Ok(serde_json::to_value(status)?)
 }
 
-#[cfg(feature = "auth")]
 fn remote(a: &QuotaArgs) -> Result<J> {
-    use crate::remote::{JsonBody, Remote};
-    use serde_json::json;
-    let Some(ds) = a.dataset.as_deref() else {
-        bail!("--dataset NAME is required with --server");
+    let (method, body) = match (a.max_mb, a.default) {
+        (Some(mb), _) => ("PUT", Some(serde_json::json!({ "maxMb": mb }))),
+        (None, true) => ("DELETE", None),
+        (None, false) => ("GET", None),
     };
-    let r = Remote::open(a.server.as_deref(), a.insecure_http)?;
-    let path = format!("/$/quota/{ds}");
-    let req = match (a.max_mb, a.default) {
-        (Some(mb), _) => r
-            .req(reqwest::Method::PUT, &path)
-            .header("content-type", "application/json")
-            .body(json!({ "maxMb": mb }).to_string()),
-        (None, true) => r.req(reqwest::Method::DELETE, &path),
-        (None, false) => r.req(reqwest::Method::GET, &path),
-    };
-    r.check(req.send(), Some(ds))?.json_value()
-}
-
-#[cfg(not(feature = "auth"))]
-fn remote(_: &QuotaArgs) -> Result<J> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
+    crate::cli::common::remote_dataset_json(
+        a.server.as_deref(),
+        a.dataset.as_deref(),
+        a.insecure_http,
+        method,
+        |ds| format!("/$/quota/{ds}"),
+        body.as_ref(),
+    )
 }
 
 fn print(status: &J, format: &str) -> Result<()> {

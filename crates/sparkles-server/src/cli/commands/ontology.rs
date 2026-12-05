@@ -1508,122 +1508,78 @@ fn check_file(f: &Path, read: &Read, check: &CheckRequest) -> Result<J> {
     ))
 }
 
-#[cfg(feature = "auth")]
-fn remote(at: &Target) -> Result<(crate::remote::Remote, String)> {
-    let Some(ds) = at.dataset.as_deref() else {
-        bail!("--dataset NAME is required with --server");
-    };
-    Ok((
-        crate::remote::Remote::open(at.server.as_deref(), at.insecure_http)?,
-        ds.to_string(),
-    ))
-}
-
-#[cfg(feature = "auth")]
 fn remote_text_with_inferences(
     at: &Target,
     path: &str,
     query: &[(String, String)],
 ) -> Result<(String, Option<String>)> {
-    let (r, ds) = remote(at)?;
-    let enc = |v: &str| {
-        percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string()
-    };
-    let q: Vec<String> = query
-        .iter()
-        .map(|(k, v)| format!("{k}={}", enc(v)))
-        .collect();
-    let req = r.req(
-        reqwest::Method::GET,
-        &format!("/$/ontology/{ds}{path}?{}", q.join("&")),
-    );
-    let resp = r.check(req.send(), Some(&ds))?;
-    let inf = resp
-        .headers()
-        .get("sparkles-inferences")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    Ok((resp.text()?, inf))
+    let q = crate::cli::common::encode_query_pairs(query);
+    crate::cli::common::remote_dataset_text(
+        at.server.as_deref(),
+        at.dataset.as_deref(),
+        at.insecure_http,
+        "GET",
+        |ds| format!("/$/ontology/{ds}{path}?{q}"),
+        None,
+        Some("sparkles-inferences"),
+    )
 }
 
-#[cfg(feature = "auth")]
-fn remote_text(at: &Target, path: &str, query: &[(String, String)]) -> Result<String> {
-    Ok(remote_text_with_inferences(at, path, query)?.0)
-}
-
-#[cfg(feature = "auth")]
 fn remote_prefixes(at: &Target) -> Result<std::collections::BTreeMap<String, String>> {
-    use crate::remote::JsonBody;
-    let (r, ds) = remote(at)?;
-    let req = r.req(reqwest::Method::GET, &format!("/$/prefixes/{ds}"));
-    let j = r.check(req.send(), Some(&ds))?.json_value()?;
-    let map = j["prefixes"].as_object().ok_or_else(|| {
-        anyhow::anyhow!("invalid /$/prefixes/{ds} response: missing prefixes object")
-    })?;
-    Ok(map
-        .iter()
-        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-        .collect())
+    #[cfg(not(feature = "auth"))]
+    {
+        let _ = at;
+        Ok(std::collections::BTreeMap::new())
+    }
+    #[cfg(feature = "auth")]
+    {
+        let j = crate::cli::common::remote_dataset_json(
+            at.server.as_deref(),
+            at.dataset.as_deref(),
+            at.insecure_http,
+            "GET",
+            |ds| format!("/$/prefixes/{ds}"),
+            None,
+        )?;
+        let ds = at.dataset.as_deref().unwrap_or_default();
+        let map = j["prefixes"].as_object().ok_or_else(|| {
+            anyhow::anyhow!("invalid /$/prefixes/{ds} response: missing prefixes object")
+        })?;
+        Ok(map
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect())
+    }
 }
 
-#[cfg(feature = "auth")]
 fn remote_get(at: &Target, path: &str, query: &[(String, String)]) -> Result<J> {
-    Ok(serde_json::from_str(&remote_text(at, path, query)?)?)
+    Ok(serde_json::from_str(
+        &remote_text_with_inferences(at, path, query)?.0,
+    )?)
 }
 
-#[cfg(feature = "auth")]
 fn remote_post(at: &Target, path: &str, body: &J) -> Result<J> {
-    use crate::remote::JsonBody;
-    let (r, ds) = remote(at)?;
-    let req = r
-        .req(reqwest::Method::POST, &format!("/$/ontology/{ds}{path}"))
-        .header("content-type", "application/json")
-        .body(body.to_string());
-    r.check(req.send(), Some(&ds))?.json_value()
+    crate::cli::common::remote_dataset_json(
+        at.server.as_deref(),
+        at.dataset.as_deref(),
+        at.insecure_http,
+        "POST",
+        |ds| format!("/$/ontology/{ds}{path}"),
+        Some(body),
+    )
 }
 
-#[cfg(feature = "auth")]
 fn remote_post_text(at: &Target, path: &str, body: &J) -> Result<String> {
-    let (r, ds) = remote(at)?;
-    let req = r
-        .req(reqwest::Method::POST, &format!("/$/ontology/{ds}{path}"))
-        .header("content-type", "application/json")
-        .body(body.to_string());
-    Ok(r.check(req.send(), Some(&ds))?.text()?)
-}
-
-#[cfg(not(feature = "auth"))]
-fn remote_post_text(_: &Target, _: &str, _: &J) -> Result<String> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
-}
-
-#[cfg(not(feature = "auth"))]
-fn remote_text_with_inferences(
-    _: &Target,
-    _: &str,
-    _: &[(String, String)],
-) -> Result<(String, Option<String>)> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
-}
-
-#[cfg(not(feature = "auth"))]
-fn remote_text(_: &Target, _: &str, _: &[(String, String)]) -> Result<String> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
-}
-
-#[cfg(not(feature = "auth"))]
-fn remote_prefixes(_: &Target) -> Result<std::collections::BTreeMap<String, String>> {
-    Ok(std::collections::BTreeMap::new())
-}
-
-#[cfg(not(feature = "auth"))]
-fn remote_get(_: &Target, _: &str, _: &[(String, String)]) -> Result<J> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
-}
-
-#[cfg(not(feature = "auth"))]
-fn remote_post(_: &Target, _: &str, _: &J) -> Result<J> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
+    Ok(crate::cli::common::remote_dataset_text(
+        at.server.as_deref(),
+        at.dataset.as_deref(),
+        at.insecure_http,
+        "POST",
+        |ds| format!("/$/ontology/{ds}{path}"),
+        Some(body),
+        None,
+    )?
+    .0)
 }
 
 fn format_inferences_header(hdr: Option<&str>) -> String {

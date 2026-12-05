@@ -19,7 +19,7 @@ use clap::Args;
 use rayon::prelude::*;
 use sparkles_fmt::options::{self, OptionError, Value};
 use sparkles_fmt::{Detection, FormatError, Language, LinesConfig, Options, Warning};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -315,9 +315,9 @@ impl Outcome {
     }
 }
 
-/// Run `sparkles fmt`, exiting with 1 (changes found) or 2 (errors) as Prettier does.
-pub fn run(args: FmtArgs) -> Result<()> {
-    let code = match run_inner(&args) {
+/// Exit with a command's status code, printing any top-level error and exiting 2.
+pub(crate) fn exit_run(result: Result<i32>) -> Result<()> {
+    let code = match result {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -330,6 +330,11 @@ pub fn run(args: FmtArgs) -> Result<()> {
     Ok(())
 }
 
+/// Run `sparkles fmt`, exiting with 1 (changes found) or 2 (errors) as Prettier does.
+pub fn run(args: FmtArgs) -> Result<()> {
+    exit_run(run_inner(&args))
+}
+
 fn run_inner(args: &FmtArgs) -> Result<i32> {
     // the flags alone, so a bad one stops the run before any file
     args.options_over(Options::default())
@@ -338,52 +343,19 @@ fn run_inner(args: &FmtArgs) -> Result<i32> {
         bail!("--write needs file paths");
     }
     let mode = Mode::of(args);
-    let cwd = std::env::current_dir().context("the current directory")?;
-    let mut configs = match (&args.config, args.no_config) {
-        (_, true) => config::Source::None,
-        (Some(path), _) => {
-            let c = config::Config::load(path, path);
-            if let Err(e) = &c.options {
-                eprintln!("{e}");
-                return Ok(2);
-            }
-            config::Source::Fixed(Arc::new(c))
-        }
-        (None, false) => config::Source::Discover {
-            cwd: cwd.clone(),
-            cache: HashMap::new(),
-        },
-    };
-    let ignores = match walk::Ignores::load(&cwd, &args.ignore_path) {
-        Ok(i) => Arc::new(i),
-        Err(e) => {
-            eprintln!("{e}");
-            return Ok(2);
-        }
+    let mut batch = match walk::BatchDiscovery::open(
+        args.config.as_deref(),
+        args.no_config,
+        &args.ignore_path,
+        |c| &c.options,
+    )? {
+        Ok(b) => b,
+        Err(code) => return Ok(code),
     };
     if matches!(mode, Mode::Check { .. }) {
         eprintln!("Checking formatting...");
     }
     let mut errors = 0;
-    let mut broken = HashSet::new();
-    // the options of a file in `dir`; a broken config file is reported once, and every
-    // file under it fails
-    let mut options_in = |dir: &Path| -> Option<Arc<Options>> {
-        let base = match configs.for_dir(dir) {
-            None => Options::default(),
-            Some(c) => match &c.options {
-                Ok(o) => o.clone(),
-                Err(e) => {
-                    if broken.insert(c.path.clone()) {
-                        eprintln!("{e}");
-                    }
-                    return None;
-                }
-            },
-        };
-        // the flags passed the same checks over the defaults above
-        args.options_over(base).ok().map(Arc::new)
-    };
     let mut jobs = Vec::new();
     if args.paths.is_empty() {
         // N-Triples and N-Quads named by --language or --stdin-filepath stream; anything
@@ -405,43 +377,36 @@ fn run_inner(args: &FmtArgs) -> Result<i32> {
                 }
             }
         };
-        let abs = args
-            .stdin_filepath
-            .as_deref()
-            .map(|p| walk::absolute(&cwd, p));
-        let dir = abs
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(&cwd)
-            .to_path_buf();
+        let stdin = batch.stdin_target(args.stdin_filepath.as_deref());
+        let options = batch.options_in(&stdin.dir, |c| &c.options, |b| args.options_over(b).ok());
         jobs.push(Job {
-            name: args
-                .stdin_filepath
-                .as_deref()
-                .map_or_else(|| "<stdin>".to_string(), |p| p.display().to_string()),
+            name: stdin.name,
             file: None,
             lang_path: args.stdin_filepath.clone(),
             text,
             head,
-            ignored: abs.is_some_and(|a| ignores.ignored(&a, false)),
-            options: options_in(&dir),
+            ignored: stdin.ignored,
+            options,
         });
     } else {
-        let (inputs, walk_errors) = walk::collect(&args.paths, &cwd, &ignores);
-        for e in &walk_errors {
-            eprintln!("{e}");
-        }
-        errors += walk_errors.len();
-        for input in inputs {
-            let dir = input.abs.parent().unwrap_or(&cwd).to_path_buf();
+        let (files, walk_errors) = batch.collect_files(
+            &args.paths,
+            walk::walk_takes,
+            ("format", "formatted"),
+            &walk::EXTENSIONS,
+            |c| &c.options,
+            |b| args.options_over(b).ok(),
+        );
+        errors += walk_errors;
+        for f in files {
             jobs.push(Job {
-                name: input.path.display().to_string(),
-                lang_path: Some(input.path.clone()),
-                file: Some(input.path),
+                name: f.name,
+                lang_path: Some(f.path.clone()),
+                file: Some(f.path),
                 text: None,
                 head: None,
                 ignored: false,
-                options: options_in(&dir),
+                options: f.options,
             });
         }
     }

@@ -214,8 +214,171 @@ pub(crate) fn remote_dataset(server: Option<&str>, dataset: Option<&str>) -> Res
 }
 
 #[cfg(not(feature = "auth"))]
-pub(crate) fn no_remote<T>(_: &str, _: bool) -> Result<T> {
+pub(crate) fn remote_unavailable<T>() -> Result<T> {
     bail!("--server: built without the remote client (cargo feature \"auth\")")
+}
+
+#[cfg(not(feature = "auth"))]
+pub(crate) fn no_remote<T>(_: &str, _: bool) -> Result<T> {
+    remote_unavailable()
+}
+
+/// Percent-encode a single path segment or query value for remote CLI endpoints.
+#[cfg(any(feature = "auth", feature = "ontology"))]
+pub(crate) fn percent_encode(v: &str) -> String {
+    percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+/// Encode `(key, value)` query pairs using `NON_ALPHANUMERIC` percent-encoding.
+#[cfg(feature = "ontology")]
+pub(crate) fn encode_query_pairs(query: &[(String, String)]) -> String {
+    query
+        .iter()
+        .map(|(k, v)| format!("{k}={}", percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Open a remote client and require `--dataset NAME`.
+#[cfg(feature = "auth")]
+pub(crate) fn open_remote_dataset<'a>(
+    server: Option<&str>,
+    dataset: Option<&'a str>,
+    insecure_http: bool,
+) -> Result<(crate::remote::Remote, &'a str)> {
+    let ds = dataset.context("--dataset NAME is required with --server")?;
+    let r = crate::remote::Remote::open(server, insecure_http)?;
+    Ok((r, ds))
+}
+
+/// Send an HTTP request with an optional JSON body and check status through `Remote::check`.
+#[cfg(feature = "auth")]
+pub(crate) fn send_remote_request(
+    r: &crate::remote::Remote,
+    method: reqwest::Method,
+    path: &str,
+    dataset: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Result<reqwest::blocking::Response> {
+    let mut req = r.req(method, path);
+    if let Some(b) = body {
+        req = req
+            .header("content-type", "application/json")
+            .body(b.to_string());
+    }
+    r.check(req.send(), dataset)
+}
+
+/// Send an HTTP request with an optional JSON body, check status, and parse a JSON body.
+#[cfg(feature = "auth")]
+pub(crate) fn send_remote_json(
+    r: &crate::remote::Remote,
+    method: reqwest::Method,
+    path: &str,
+    dataset: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value> {
+    use crate::remote::JsonBody;
+    send_remote_request(r, method, path, dataset, body)?.json_value()
+}
+
+/// Open a remote client for `server`/`dataset` and send a request, returning the checked
+/// response.
+#[cfg(feature = "auth")]
+fn remote_dataset_request(
+    server: Option<&str>,
+    dataset: Option<&str>,
+    insecure_http: bool,
+    method: &str,
+    path_fn: impl FnOnce(&str) -> String,
+    body: Option<&serde_json::Value>,
+) -> Result<reqwest::blocking::Response> {
+    let method = reqwest::Method::from_bytes(method.as_bytes())?;
+    let (r, ds) = open_remote_dataset(server, dataset, insecure_http)?;
+    let path = path_fn(ds);
+    send_remote_request(&r, method, &path, Some(ds), body)
+}
+
+/// Open a remote client for `server`/`dataset` and send a JSON request, or refuse cleanly
+/// when compiled without the `auth` feature.
+pub(crate) fn remote_dataset_json(
+    server: Option<&str>,
+    dataset: Option<&str>,
+    insecure_http: bool,
+    method: &str,
+    path_fn: impl FnOnce(&str) -> String,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value> {
+    #[cfg(feature = "auth")]
+    {
+        use crate::remote::JsonBody;
+        remote_dataset_request(server, dataset, insecure_http, method, path_fn, body)?.json_value()
+    }
+    #[cfg(not(feature = "auth"))]
+    {
+        let _ = (server, dataset, insecure_http, method, path_fn, body);
+        remote_unavailable()
+    }
+}
+
+/// Open a remote client for `server`/`dataset`, send a request whose response is text,
+/// and optionally extract one response header.
+#[cfg(feature = "ontology")]
+pub(crate) fn remote_dataset_text(
+    server: Option<&str>,
+    dataset: Option<&str>,
+    insecure_http: bool,
+    method: &str,
+    path_fn: impl FnOnce(&str) -> String,
+    body: Option<&serde_json::Value>,
+    header: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    #[cfg(feature = "auth")]
+    {
+        let resp = remote_dataset_request(server, dataset, insecure_http, method, path_fn, body)?;
+        let hdr = header.and_then(|name| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        });
+        Ok((resp.text()?, hdr))
+    }
+    #[cfg(not(feature = "auth"))]
+    {
+        let _ = (
+            server,
+            dataset,
+            insecure_http,
+            method,
+            path_fn,
+            body,
+            header,
+        );
+        remote_unavailable()
+    }
+}
+
+/// Open a remote client for `server`/`dataset` and send a request whose response body is
+/// ignored (such as a 204 No Content `DELETE`).
+pub(crate) fn remote_dataset_empty(
+    server: Option<&str>,
+    dataset: Option<&str>,
+    insecure_http: bool,
+    method: &str,
+    path_fn: impl FnOnce(&str) -> String,
+    body: Option<&serde_json::Value>,
+) -> Result<()> {
+    #[cfg(feature = "auth")]
+    {
+        remote_dataset_request(server, dataset, insecure_http, method, path_fn, body)?;
+        Ok(())
+    }
+    #[cfg(not(feature = "auth"))]
+    {
+        let _ = (server, dataset, insecure_http, method, path_fn, body);
+        remote_unavailable()
+    }
 }
 
 /// The dataset of an existing database directory, set up as the server sets it up

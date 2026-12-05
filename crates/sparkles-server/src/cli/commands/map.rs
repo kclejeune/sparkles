@@ -758,9 +758,7 @@ fn remote(target: &Target, _f: impl FnOnce(&(), &str) -> Result<()>) -> Result<(
 }
 
 #[cfg(feature = "auth")]
-fn enc(s: &str) -> String {
-    percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
-}
+use crate::cli::common::percent_encode as enc;
 
 #[cfg(feature = "auth")]
 fn remote_put(
@@ -848,13 +846,12 @@ fn remote_list(_: &(), _: &str) -> Result<()> {
 
 #[cfg(feature = "auth")]
 fn remote_delete(r: &crate::remote::Remote, ds: &str, name: &str) -> Result<()> {
-    r.check(
-        r.req(
-            reqwest::Method::DELETE,
-            &format!("/$/mappings/{}/{}", enc(ds), enc(name)),
-        )
-        .send(),
+    crate::cli::common::send_remote_request(
+        r,
+        reqwest::Method::DELETE,
+        &format!("/$/mappings/{}/{}", enc(ds), enc(name)),
         Some(ds),
+        None,
     )?;
     println!("deleted {name}");
     Ok(())

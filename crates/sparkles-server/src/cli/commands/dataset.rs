@@ -283,13 +283,8 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
             )
         }
     };
-    let mut req = remote.req(method, &path);
-    if let Some(body) = body {
-        req = req
-            .header("content-type", "application/json")
-            .body(body.to_string());
-    }
-    let response = remote.check(req.send(), dataset)?;
+    let response =
+        crate::cli::common::send_remote_request(&remote, method, &path, dataset, body.as_ref())?;
     if let DatasetCmd::Delete { name, .. } = cmd {
         return Ok(json!({"deleted": name}));
     }
@@ -297,12 +292,13 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
     if matches!(cmd, DatasetCmd::Clone { .. }) {
         let id = value["id"].as_str().context("clone task id")?.to_string();
         loop {
-            value = remote
-                .check(
-                    remote.req(Method::GET, &format!("/$/tasks/{id}")).send(),
-                    dataset,
-                )?
-                .json_value()?;
+            value = crate::cli::common::send_remote_json(
+                &remote,
+                Method::GET,
+                &format!("/$/tasks/{id}"),
+                dataset,
+                None,
+            )?;
             match value["state"].as_str() {
                 Some("done") => break,
                 Some("failed" | "cancelled" | "superseded") => {
@@ -316,19 +312,18 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
     | DatasetCmd::Clone { name, .. }
     | DatasetCmd::Rename { new_name: name, .. } = cmd
     {
-        return remote
-            .check(
-                remote
-                    .req(Method::GET, &format!("/$/datasets/{name}"))
-                    .send(),
-                Some(name),
-            )?
-            .json_value();
+        return crate::cli::common::send_remote_json(
+            &remote,
+            Method::GET,
+            &format!("/$/datasets/{name}"),
+            Some(name),
+            None,
+        );
     }
     Ok(value)
 }
 
 #[cfg(not(feature = "auth"))]
 fn remote(_: &DatasetCmd) -> Result<J> {
-    bail!("--server: built without the remote client (cargo feature \"auth\")")
+    crate::cli::common::remote_unavailable()
 }
