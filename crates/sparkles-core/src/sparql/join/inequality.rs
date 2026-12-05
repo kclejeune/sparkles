@@ -288,6 +288,7 @@ pub(crate) fn node_observable(ctx: &Ctx, node: &Node) -> bool {
     }
     let own = match &node.kind {
         Kind::Service { .. }
+        | Kind::BoundService(_)
         | Kind::ViewRead(_)
         | Kind::AlgoCall(_)
         | Kind::PathSearch(_)

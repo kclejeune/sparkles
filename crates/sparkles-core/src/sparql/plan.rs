@@ -631,7 +631,12 @@ pub enum Kind {
         cache: super::enhancer::CacheMode,
         /// what a cached request keys its entry by (with the `cache` option)
         key: Option<Box<super::svccache::ServiceKey>>,
+        /// eligibility metadata for automatic bound-join `VALUES` pushdown
+        bound: Option<Box<super::bound_service::BoundTemplate>>,
     },
+    /// Automatic federated bound join pushing left-side keys via chunked `VALUES`
+    /// into a constant-endpoint `SERVICE`; child 0 is the left input.
+    BoundService(Box<super::bound_service::BoundServiceSpec>),
     /// full-text search (`text:query`)
     TextSearch(Box<TextSpec>),
     /// exact vector similarity search (`spk:vectorSearch`)
@@ -887,6 +892,7 @@ impl Node {
             Kind::PropertyFn(_) => "PropertyFunction",
             Kind::RegisteredProperty(_) => "RegisteredPropertyFunction",
             Kind::Service { .. } => "Service",
+            Kind::BoundService(_) => "BoundService",
             Kind::TextSearch(_) => "TextSearch",
             Kind::VectorSearch(_) => "VectorSearch",
             Kind::HybridSearch(_) => "HybridSearch",
@@ -1870,7 +1876,17 @@ impl<'a> Planner<'a> {
                     .as_ref()
                     .map(|e| self.compile_in_branch(e, g))
                     .transpose()?;
-                let n = self.plan_left_join(l, r, expr)?;
+                let n = if self.ctx.source_preparation.is_none() {
+                    match super::bound_service::try_plan_left_join(self.ctx, l, r, expr) {
+                        Ok(bound) => bound,
+                        Err(fallback) => {
+                            let (l, r, expr) = *fallback;
+                            self.plan_left_join(l, r, expr)?
+                        }
+                    }
+                } else {
+                    self.plan_left_join(l, r, expr)?
+                };
                 self.apply_filters(n, top)
             }
             GP::Union { .. } => {
@@ -2419,6 +2435,7 @@ impl<'a> Planner<'a> {
             } => {
                 // Jena's service enhancer: options in front of the IRI, and the dataset
                 // itself
+                let mut plain_const_endpoint = None;
                 let (inner, silent, cache, endpoint) =
                     match super::enhancer::effective(name, inner, *silent)? {
                         Some(e) => match e.target {
@@ -2433,15 +2450,22 @@ impl<'a> Planner<'a> {
                                 PathEnd::Const(self.ctx.intern_term(&Term::NamedNode(url))),
                             ),
                         },
-                        None => (
-                            &**inner,
-                            *silent,
-                            super::enhancer::CacheMode::None,
-                            match self.named_pattern(name) {
-                                PT::C(id) => PathEnd::Const(id),
-                                PT::V(v) => PathEnd::Var(v),
-                            },
-                        ),
+                        None => {
+                            if self.ctx.source_preparation.is_none()
+                                && let NamedNodePattern::NamedNode(url) = name
+                            {
+                                plain_const_endpoint = Some(url.clone());
+                            }
+                            (
+                                &**inner,
+                                *silent,
+                                super::enhancer::CacheMode::None,
+                                match self.named_pattern(name) {
+                                    PT::C(id) => PathEnd::Const(id),
+                                    PT::V(v) => PathEnd::Var(v),
+                                },
+                            )
+                        }
                     };
                 // the constants in force (initial bindings, the row of an EXISTS or a
                 // LATERAL) are sent as values
@@ -2479,6 +2503,9 @@ impl<'a> Planner<'a> {
                         slice,
                     })
                 });
+                let bound = plain_const_endpoint
+                    .as_ref()
+                    .and_then(|url| super::bound_service::template(self.ctx, url, &sent, &vars));
                 drop(sent);
                 drop(subst);
                 drop(subst_credit);
@@ -2489,6 +2516,7 @@ impl<'a> Planner<'a> {
                         silent,
                         cache,
                         key,
+                        bound,
                     },
                     vars,
                     1000.0,
@@ -5114,6 +5142,8 @@ impl<'a> Planner<'a> {
                 leaves.push(vec![node]);
             }
         }
+        let mut bound_services =
+            super::bound_service::extract_bound_services(self.ctx, &mut leaves);
         // A deferred FILTER whose variables only the join's leaves bind is settled once
         // the components that hold them are planned, since a component holds every leaf
         // that shares a variable with it. The join of the components can then still key
@@ -5125,6 +5155,7 @@ impl<'a> Planner<'a> {
                     .iter()
                     .any(|u| u.t == v || u.parts.contains(&PT::V(v)))
                 || dependent.iter().any(|n| n.vars.contains(&v))
+                || bound_services.iter().any(|n| n.vars.contains(&v))
         };
         let mut settled;
         let late;
@@ -5173,6 +5204,13 @@ impl<'a> Planner<'a> {
             let more = settled.len();
             self.grow_filters(&mut filters, more, 7, |f| f.append(&mut settled))?
         };
+
+        // attach extracted SERVICE leaves before paths, unpacks and dependent operators
+        // so downstream operators see every variable the SERVICE binds
+        while !bound_services.is_empty() {
+            result = super::bound_service::attach_next_join(self.ctx, result, &mut bound_services);
+            result = self.place_retained(result, &mut filters, true)?;
+        }
 
         // attach property paths, preferring those whose endpoint is already bound
         while !paths.is_empty() {

@@ -88,6 +88,7 @@ pub(super) fn form(node: &Node) -> Option<Form> {
         | Kind::SpatialKnnJoin(_)
         | Kind::Path { .. }
         | Kind::Lateral(_)
+        | Kind::BoundService(_)
             if !node.children.is_empty() =>
         {
             return Some(Form::WholeInput);

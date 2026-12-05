@@ -604,6 +604,7 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
     let _ = write!(s, "({} [{}] {{{}}}", n.operator(), n.desc, names(&n.vars));
     let ok = match &n.kind {
         Kind::Service { .. }
+        | Kind::BoundService(_)
         | Kind::VectorSearch(_)
         | Kind::HybridSearch(_)
         | Kind::GraphNames(_)

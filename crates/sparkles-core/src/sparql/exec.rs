@@ -2154,6 +2154,7 @@ fn run_node<'ctx>(
             silent,
             cache,
             key,
+            ..
         } => match service(ctx, endpoint, query, &n.vars, *cache, key.as_deref()) {
             Ok(t) => t,
             // SILENT hides failures of the remote service, not a refusal or a spent
@@ -2162,6 +2163,13 @@ fn run_node<'ctx>(
             Err(_) if *silent => Table::unit(),
             Err(e) => return Err(e),
         },
+        Kind::BoundService(spec) => {
+            let l = child(0, infos)?;
+            let (t, st) = super::bound_service::execute(ctx, spec, &l, &n.vars)?;
+            note = Some(st.note());
+            counters = Some(st.counters());
+            t
+        }
     };
     if !matches!(
         n.kind,
