@@ -3426,6 +3426,13 @@ enum State {
         /// The reader's decoded storage, which it keeps between pulls.
         charge: OwnedCharge,
     },
+    /// Selective `rdf:reifies` triple-term scan streaming over `reifiers.bin` and
+    /// `Delta::reifiers_ins` without materializing the candidate range.
+    ReifierScan {
+        spec: Box<super::plan::ReifierScanSpec>,
+        reader: exec::ReifierScanReader,
+        base_desc: String,
+    },
     /// Worst-case optimal Leapfrog Triejoin over sorted permutation tries, streaming
     /// batches directly with zero intermediate tuple materialization.
     MultiwayJoin {
@@ -3802,6 +3809,7 @@ fn supported(kind: &Kind) -> bool {
             | Kind::Extend(..)
             | Kind::CountFilterScan { .. }
             | Kind::PatternScan(_)
+            | Kind::ReifierScan(_)
             | Kind::MultiwayJoin(_)
     )
 }
@@ -4001,7 +4009,7 @@ fn output_order(
         Kind::Values(table) => table.sorted.clone(),
         Kind::SharedValues(table) => table.sorted.clone(),
         // Pairs come in subject order and each subject's predicates in order.
-        Kind::PatternScan(_) | Kind::MultiwayJoin(_) => node.sorted.clone(),
+        Kind::PatternScan(_) | Kind::ReifierScan(_) | Kind::MultiwayJoin(_) => node.sorted.clone(),
         Kind::Path { .. } if walk::eligible(node) => walk::order(node),
         // Keys come in index order, one row each.
         Kind::GroupCountScan { key, .. } => vec![*key],
@@ -4642,6 +4650,11 @@ impl Operator {
                     spec: spec.clone(),
                     charge: OwnedCharge::new(ctx, 0)?,
                 },
+                Kind::ReifierScan(spec) => State::ReifierScan {
+                    reader: exec::ReifierScanReader::new(spec),
+                    spec: spec.clone(),
+                    base_desc: info.description.clone(),
+                },
                 Kind::MultiwayJoin(spec) => {
                     let base_bytes = super::join::leapfrog::LeapfrogJoin::estimated_state_bytes(
                         &ctx.snap, spec, true,
@@ -5035,10 +5048,14 @@ impl Operator {
         if self.info.counters.is_some() {
             plan.operator.counters.clone_from(&self.info.counters);
         }
-        // An expanding, whole-input, or fallback-switching kernel notes its runs in its description.
+        // An expanding, whole-input, reifier-scan, or fallback-switching kernel notes its runs in its description.
         if matches!(
             self.state,
-            State::Expand(_) | State::Whole(_) | State::VectorOrder(_) | State::IndexTopK(_)
+            State::Expand(_)
+                | State::Whole(_)
+                | State::VectorOrder(_)
+                | State::IndexTopK(_)
+                | State::ReifierScan { .. }
         ) && plan.operator.description != self.info.description
         {
             plan.operator.description.clone_from(&self.info.description);
@@ -5537,6 +5554,18 @@ impl Operator {
                         cap,
                         &mut |bytes| charge.resize(bytes),
                     )?;
+                    b.reconcile()?;
+                    Some(b)
+                }
+                State::ReifierScan {
+                    spec,
+                    reader,
+                    base_desc,
+                } => {
+                    let mut b = Buffer::new(ctx, &self.vars, cap)?;
+                    self.done = reader.fill_batch(ctx, spec, &self.vars, &mut b.table, cap)?;
+                    self.info.description =
+                        format!("{base_desc} [probed {} reifier candidates]", reader.probed);
                     b.reconcile()?;
                     Some(b)
                 }

@@ -798,8 +798,9 @@ impl<'a> Layout<'a> {
             Kind::PatternScan(_) => self.slots::<super::patternplan::PatternScanSpec>(1),
             Kind::ReifierScan(spec) => {
                 self.slots::<super::plan::ReifierScanSpec>(1)?;
+                let header = 2 * size_of::<usize>();
                 for iri in spec.expected_iris.iter().flatten() {
-                    self.add(iri.len())?;
+                    self.add(header.saturating_add(iri.len()))?;
                 }
                 Ok(())
             }

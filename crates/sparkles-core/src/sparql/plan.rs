@@ -3850,6 +3850,14 @@ impl<'a> Planner<'a> {
         {
             return Ok(());
         }
+        let check_controls = || -> Result<()> {
+            self.ctx.check()?;
+            if let Some(held) = self.branch_payload.borrow().as_ref() {
+                held.preparation().check()?;
+            }
+            Ok(())
+        };
+        check_controls()?;
         let Some(reifies_id) = self.ctx.snap.lookup_key(crate::reifiers::RDF_REIFIES_KEY) else {
             return Ok(());
         };
@@ -3857,6 +3865,7 @@ impl<'a> Planner<'a> {
 
         let mut ti = 0usize;
         while ti < triples.len() {
+            check_controls()?;
             let t = &triples[ti];
             if t.t[1] != PT::C(reifies_id) {
                 ti += 1;
@@ -3913,48 +3922,45 @@ impl<'a> Planner<'a> {
                 }
             };
             let u = &unpacks[ui];
-            let const_iri = |pt: PT| -> Option<Arc<str>> {
-                let PT::C(id) = pt else {
-                    return None;
-                };
-                match self.ctx.plan_term(id) {
-                    Some(Term::NamedNode(n)) => Some(Arc::from(n.as_str())),
-                    _ => None,
-                }
-            };
-            let iri_s = const_iri(u.parts[0]);
-            let iri_p = const_iri(u.parts[1]);
-            let iri_o = const_iri(u.parts[2]);
 
-            let probe_for = |iri: &Arc<str>| -> (u64, u64) {
-                let hash = crate::reifiers::term_hash(iri.as_bytes());
-                let base = snap
-                    .generation
-                    .reifiers
-                    .file
-                    .as_ref()
-                    .map_or(0, |f| f.count(graph, hash));
-                let delta = snap
-                    .delta
-                    .reifiers_ins
-                    .count_range([graph.0, hash, 0, 0]..=[graph.0, hash, u64::MAX, u64::MAX])
-                    as u64;
-                (hash, base.saturating_add(delta))
+            // Probe eligibility and selectivity using checked key access and controlled
+            // hashing before allocating any `Arc<str>`, variable vector, or description.
+            let probe_endpoint = |pt: PT| -> Result<Option<(u64, u64, usize)>> {
+                let PT::C(id) = pt else {
+                    return Ok(None);
+                };
+                self.ctx.with_checked_iri_bytes(id, |iri| {
+                    let hash = crate::reifiers::term_hash_controlled(iri, check_controls)?;
+                    let base = snap
+                        .generation
+                        .reifiers
+                        .file
+                        .as_ref()
+                        .map_or(0, |f| f.count(graph, hash));
+                    let delta =
+                        snap.delta.reifiers_ins.count_range(
+                            [graph.0, hash, 0, 0]..=[graph.0, hash, u64::MAX, u64::MAX],
+                        ) as u64;
+                    Ok((hash, base.saturating_add(delta), iri.len()))
+                })
             };
-            let chosen = match (&iri_s, &iri_o) {
-                (Some(s), Some(o)) => {
-                    let ps = probe_for(s);
-                    let po = probe_for(o);
-                    if po.1 < ps.1 { po } else { ps }
+            let probe_s = probe_endpoint(u.parts[0])?;
+            let probe_o = probe_endpoint(u.parts[2])?;
+            let (probe_hash, candidates) = match (probe_s, probe_o) {
+                (Some((hs, cs, _)), Some((ho, co, _))) => {
+                    if co < cs {
+                        (ho, co)
+                    } else {
+                        (hs, cs)
+                    }
                 }
-                (Some(s), None) => probe_for(s),
-                (None, Some(o)) => probe_for(o),
+                (Some((hs, cs, _)), None) => (hs, cs),
+                (None, Some((ho, co, _))) => (ho, co),
                 (None, None) => {
                     ti += 1;
                     continue;
                 }
             };
-            let (probe_hash, candidates) = chosen;
 
             let selective = match t.t[0] {
                 PT::C(sid) => {
@@ -3981,36 +3987,78 @@ impl<'a> Planner<'a> {
                 continue;
             }
 
+            let iri_p_len = match u.parts[1] {
+                PT::C(id) => self.ctx.with_checked_iri_bytes(id, |iri| Ok(iri.len()))?,
+                PT::V(_) => None,
+            };
+            let arc_header = 2 * size_of::<usize>();
+            let mut iri_bytes = 0usize;
+            for len in [probe_s.map(|x| x.2), iri_p_len, probe_o.map(|x| x.2)]
+                .into_iter()
+                .flatten()
+            {
+                iri_bytes = iri_bytes
+                    .checked_add(arc_header)
+                    .and_then(|n| n.checked_add(len))
+                    .ok_or_else(|| self.ctx.memory_exceeded(u64::MAX))?;
+            }
+            let mut var_buf = [0u32; 4];
+            let mut var_len = 0usize;
+            for pt in [t.t[0], u.parts[0], u.parts[1], u.parts[2]] {
+                if let PT::V(v) = pt
+                    && !var_buf[..var_len].contains(&v)
+                {
+                    var_buf[var_len] = v;
+                    var_len += 1;
+                }
+            }
+
+            // Admit the spec, expected IRI strings (including Arc headers), and exact
+            // node metadata storage before constructing any of them.
+            self.admit_payload(|layout| {
+                layout.slots::<ReifierScanSpec>(1)?;
+                layout.add(iri_bytes)?;
+                layout.slots::<VarId>(var_len * 2)?;
+                layout.map::<VarId, f64>(var_len)
+            })?;
+            let desc = self.reifier_scan_desc(t.t[0], u.parts)?;
+
+            let materialize_iri = |pt: PT| -> Result<Option<Arc<str>>> {
+                let PT::C(id) = pt else {
+                    return Ok(None);
+                };
+                self.ctx.with_checked_iri_bytes(id, |iri| {
+                    let s = std::str::from_utf8(iri)
+                        .map_err(|_| Error::Corrupt("invalid UTF-8 IRI in vocabulary".into()))?;
+                    Ok(Arc::<str>::from(s))
+                })
+            };
+            let expected_iris = [
+                if probe_s.is_some() {
+                    materialize_iri(u.parts[0])?
+                } else {
+                    None
+                },
+                if iri_p_len.is_some() {
+                    materialize_iri(u.parts[1])?
+                } else {
+                    None
+                },
+                if probe_o.is_some() {
+                    materialize_iri(u.parts[2])?
+                } else {
+                    None
+                },
+            ];
+
             let to_end = |pt: PT| match pt {
                 PT::C(id) => PathEnd::Const(id),
                 PT::V(v) => PathEnd::Var(v),
             };
             let reifier = to_end(t.t[0]);
             let parts = u.parts.map(to_end);
-            let mut vars = Vec::with_capacity(4);
-            for pt in [t.t[0], u.parts[0], u.parts[1], u.parts[2]] {
-                if let PT::V(v) = pt
-                    && !vars.contains(&v)
-                {
-                    vars.push(v);
-                }
-            }
-            let expected_iris = [iri_s, iri_p, iri_o];
-            let desc = format!(
-                "{} rdf:reifies <<( {} {} {} )>>",
-                self.pt_str(&t.t[0]),
-                self.pt_str(&u.parts[0]),
-                self.pt_str(&u.parts[1]),
-                self.pt_str(&u.parts[2]),
-            );
-            let iri_bytes: usize = expected_iris.iter().flatten().map(|s| s.len()).sum();
-            self.admit_payload(|layout| {
-                layout.slots::<ReifierScanSpec>(1)?;
-                layout.add(iri_bytes)?;
-                layout.slots::<VarId>(vars.len() * 2)?;
-                layout.map::<VarId, f64>(vars.len())?;
-                layout.add(desc.len())
-            })?;
+            let mut vars = Vec::with_capacity(var_len);
+            vars.extend_from_slice(&var_buf[..var_len]);
             let spec = ReifierScanSpec {
                 graph,
                 reifies: reifies_id,
@@ -4027,6 +4075,32 @@ impl<'a> Planner<'a> {
             unpacks.remove(ui);
         }
         Ok(())
+    }
+
+    fn reifier_scan_desc(&self, reifier: PT, parts: [PT; 3]) -> Result<String> {
+        let mut active = self.branch_payload.borrow_mut();
+        let Some(held) = active.as_mut() else {
+            return Ok(format!(
+                "{} rdf:reifies <<( {} {} {} )>>",
+                self.pt_str(&reifier),
+                self.pt_str(&parts[0]),
+                self.pt_str(&parts[1]),
+                self.pt_str(&parts[2]),
+            ));
+        };
+        let preparation = held.preparation().clone();
+        let mut text = PreparationText::new(&preparation)?;
+        self.write_checked_plan_term(&mut text, &preparation, reifier)?;
+        text.push_str(" rdf:reifies <<( ")?;
+        self.write_checked_plan_term(&mut text, &preparation, parts[0])?;
+        text.push_str(" ")?;
+        self.write_checked_plan_term(&mut text, &preparation, parts[1])?;
+        text.push_str(" ")?;
+        self.write_checked_plan_term(&mut text, &preparation, parts[2])?;
+        text.push_str(" )>>")?;
+        let (desc, desc_credit) = text.finish()?;
+        held.merge(desc_credit);
+        Ok(desc)
     }
 
     /// `GRAPH ?g { P }` can bind ?g as a scan column when P is a plain join group that
@@ -9658,5 +9732,197 @@ impl Planner<'_> {
             acc = self.place_filters(join(acc, p, self.ctx), filters)?;
         }
         Ok(acc)
+    }
+}
+
+#[cfg(test)]
+mod reifier_checked_planning_tests {
+    use super::*;
+    use crate::access::Preparation;
+    use crate::reifiers::RDF_REIFIES;
+    use crate::sparql::QueryOptions;
+    use crate::sparql::update::update;
+    use crate::store::{Store, StoreOptions};
+    use crate::task::Control;
+    use oxrdf::NamedNode;
+
+    #[test]
+    fn checked_reifier_fusion_admits_before_allocating_and_avoids_copy_when_rejected() {
+        let store = Store::in_memory(StoreOptions::default());
+        let long_iri = format!("urn:long-endpoint:{}", "x".repeat(128 << 10));
+        let mut ins = String::from("INSERT DATA {\n");
+        for i in 0..20 {
+            ins.push_str(&format!(
+                "  <urn:c_{i}> <{RDF_REIFIES}> <<( <{long_iri}> <urn:p> <urn:o_{i}> )>> .\n"
+            ));
+        }
+        ins.push('}');
+        update(&store, &ins, &QueryOptions::default()).unwrap();
+
+        let make_inputs = |planner: &Planner<'_>, ctx: &Ctx, reifier: PT| {
+            let reifies_id =
+                ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(RDF_REIFIES)));
+            let long_id =
+                ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(long_iri.clone())));
+            let t_var = ctx.var(" tt");
+            let p_var = ctx.var("p");
+            let o_var = ctx.var("o");
+            let mut triples = planner.planning_vec::<Triple>().unwrap();
+            triples
+                .push(Triple {
+                    t: [reifier, PT::C(reifies_id), PT::V(t_var)],
+                    graph: ActiveGraph::Default,
+                    src: None,
+                })
+                .unwrap();
+            let mut unpacks = planner.planning_vec::<UnpackItem>().unwrap();
+            unpacks
+                .push(UnpackItem {
+                    t: t_var,
+                    parts: [PT::C(long_id), PT::V(p_var), PT::V(o_var)],
+                })
+                .unwrap();
+            let paths = planner.planning_vec::<PathItem>().unwrap();
+            let nodes = planner.planning_vec::<Node>().unwrap();
+            (triples, unpacks, paths, nodes)
+        };
+
+        // Case 1 (rejected after count): constant reifier `<urn:c_0>` has scan_est=1 while
+        // the 128 KiB endpoint has 20 candidates, so selectivity declines. Under a tight
+        // 64 KiB Preparation budget, checked fusion must succeed without copying the
+        // 128 KiB IRI or consuming additional Preparation credit.
+        let prep_rej = Preparation::new(Control::none(), 64 << 10).unwrap();
+        let base_rej = prep_rej.inner_used();
+        let mut ctx_rej = Ctx::new(store.snapshot());
+        ctx_rej.source_preparation = Some(prep_rej.clone());
+        let c0_id = ctx_rej.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:c_0")));
+        let planner_rej = Planner::new(&ctx_rej);
+        planner_rej
+            .branch_payload
+            .replace(Some(prep_rej.reserve(0).unwrap()));
+        let (mut triples_rej, mut unpacks_rej, paths_rej, mut nodes_rej) =
+            make_inputs(&planner_rej, &ctx_rej, PT::C(c0_id));
+        let used_before_rej = prep_rej.inner_used();
+        let (res_rej, largest_rej) = {
+            let mut result = None;
+            let largest = crate::test_alloc::record_largest(|| {
+                result = Some(planner_rej.fuse_reifier_scans(
+                    &mut triples_rej,
+                    &mut unpacks_rej,
+                    &paths_rej,
+                    &mut nodes_rej,
+                    &[],
+                ));
+            });
+            (result.unwrap(), largest)
+        };
+        res_rej.expect("rejected fusion should decline cleanly under tight cap");
+        assert!(nodes_rej.is_empty());
+        assert_eq!(triples_rej.len(), 1);
+        assert_eq!(unpacks_rej.len(), 1);
+        assert_eq!(
+            prep_rej.inner_used(),
+            used_before_rej,
+            "declined fusion must not retain Preparation credit"
+        );
+        assert!(
+            largest_rej < (64 << 10),
+            "rejected reifier fusion allocated {largest_rej} bytes before declining"
+        );
+        drop((triples_rej, unpacks_rej, paths_rej, nodes_rej));
+        planner_rej.branch_payload.replace(None);
+        assert_eq!(prep_rej.inner_used(), base_rej);
+
+        // Case 2 (accepted after count, tight 64 KiB Preparation cap): variable reifier `?c`
+        // selects ReifierScan, which must refuse in `admit_payload` BEFORE copying the
+        // 128 KiB IRI into an `Arc<str>` or description string.
+        let prep_acc = Preparation::new(Control::none(), 64 << 10).unwrap();
+        let base_acc = prep_acc.inner_used();
+        let mut ctx_acc = Ctx::new(store.snapshot());
+        ctx_acc.source_preparation = Some(prep_acc.clone());
+        let c_var = ctx_acc.var("c");
+        let planner_acc = Planner::new(&ctx_acc);
+        planner_acc
+            .branch_payload
+            .replace(Some(prep_acc.reserve(0).unwrap()));
+        let (mut triples_acc, mut unpacks_acc, paths_acc, mut nodes_acc) =
+            make_inputs(&planner_acc, &ctx_acc, PT::V(c_var));
+        let (res_acc, largest_acc) = {
+            let mut result = None;
+            let largest = crate::test_alloc::record_largest(|| {
+                result = Some(planner_acc.fuse_reifier_scans(
+                    &mut triples_acc,
+                    &mut unpacks_acc,
+                    &paths_acc,
+                    &mut nodes_acc,
+                    &[],
+                ));
+            });
+            (result.unwrap(), largest)
+        };
+        assert!(
+            matches!(res_acc, Err(Error::BudgetExceeded(_))),
+            "expected BudgetExceeded before allocating 128 KiB ReifierScan payload, got {res_acc:?}"
+        );
+        assert!(
+            largest_acc < (64 << 10),
+            "accepted reifier fusion allocated {largest_acc} bytes before refusing"
+        );
+        drop((triples_acc, unpacks_acc, paths_acc, nodes_acc));
+        planner_acc.branch_payload.replace(None);
+        assert_eq!(prep_acc.inner_used(), base_acc);
+
+        // Case 3 (accepted under generous Preparation cap): verify both expected_iris and
+        // description are charged to Preparation and released when dropped.
+        let prep_ok = Preparation::new(Control::none(), 1 << 20).unwrap();
+        let base_ok = prep_ok.inner_used();
+        let mut ctx_ok = Ctx::new(store.snapshot());
+        ctx_ok.source_preparation = Some(prep_ok.clone());
+        let c_var_ok = ctx_ok.var("c");
+        let planner_ok = Planner::new(&ctx_ok);
+        planner_ok
+            .branch_payload
+            .replace(Some(prep_ok.reserve(0).unwrap()));
+        let (mut triples_ok, mut unpacks_ok, paths_ok, mut nodes_ok) =
+            make_inputs(&planner_ok, &ctx_ok, PT::V(c_var_ok));
+        planner_ok
+            .fuse_reifier_scans(
+                &mut triples_ok,
+                &mut unpacks_ok,
+                &paths_ok,
+                &mut nodes_ok,
+                &[],
+            )
+            .expect("generous cap must admit ReifierScan");
+        assert_eq!(nodes_ok.len(), 1);
+        assert_eq!(nodes_ok[0].operator(), "ReifierScan");
+        assert!(
+            prep_ok.inner_used() >= base_ok + (256 << 10),
+            "Preparation must charge both 128 KiB Arc<str> and 128 KiB desc, got {}",
+            prep_ok.inner_used()
+        );
+        drop((triples_ok, unpacks_ok, paths_ok, nodes_ok));
+        planner_ok.branch_payload.replace(None);
+        assert_eq!(prep_ok.inner_used(), base_ok);
+
+        // Case 4 (full checked planner end-to-end via plan_admitted_for_test):
+        let q_full =
+            format!("SELECT ?c ?p ?o WHERE {{ ?c <{RDF_REIFIES}> <<( <urn:o_0> ?p ?o )>> }}");
+        let parsed_full = super::super::parse_query(&q_full, None, &[]).unwrap();
+        let gp_full = match &parsed_full {
+            spargebra::Query::Select { pattern, .. } => pattern,
+            _ => unreachable!(),
+        };
+        let prep_full = Preparation::new(Control::none(), 256 << 10).unwrap();
+        let mut ctx_full = Ctx::new(store.snapshot());
+        ctx_full.source_preparation = Some(prep_full.clone());
+        let mut planner_full = Planner::new(&ctx_full);
+        let plan_full = planner_full
+            .plan_admitted_for_test(gp_full, &prep_full)
+            .expect("full checked planning of selective reifier scan must succeed");
+        fn has_reifier_scan(n: &Node) -> bool {
+            n.operator() == "ReifierScan" || n.children.iter().any(has_reifier_scan)
+        }
+        assert!(has_reifier_scan(&plan_full));
     }
 }

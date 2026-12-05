@@ -6,8 +6,9 @@ use oxrdf::Term;
 use sparkles_core::access::triples::{Caller, Limits, Protection, Rule, TripleRules};
 use sparkles_core::access::{GraphAccess, Graphs};
 use sparkles_core::reifiers::RDF_REIFIES;
+use sparkles_core::sparql::cursor::{CursorOptions, FallbackPolicy};
 use sparkles_core::sparql::update::update;
-use sparkles_core::sparql::{QueryOptions, query};
+use sparkles_core::sparql::{QueryOptions, query, select_cursor};
 use sparkles_core::store::{Snapshot, Store, StoreOptions};
 use std::sync::Arc;
 
@@ -394,6 +395,228 @@ fn ext05_selective_reifiers_pushdown_base_delta_positions_and_repeated_vars() {
     assert_eq!(after_missing, before_missing);
 }
 
+#[test]
+fn ext05_reifier_scan_streams_incrementally_under_both_cursor_policies_and_bounds_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+
+    // 200 noise reifiers + 10 base target reifiers in <urn:g1>.
+    let mut base_ins = String::from("INSERT DATA { GRAPH <urn:g1> {\n");
+    for i in 0..200 {
+        base_ins.push_str(&format!(
+            "  <urn:noise_{i:03}> <{RDF_REIFIES}> <<( <urn:bg_{i:03}> <urn:p> <urn:o_{i:03}> )>> .\n"
+        ));
+    }
+    for i in 0..10 {
+        base_ins.push_str(&format!(
+            "  <urn:base_{i:02}> <{RDF_REIFIES}> <<( <urn:rare> <urn:p> <urn:val_{i:02}> )>> .\n"
+        ));
+    }
+    base_ins.push_str("} }");
+    update(&store, &base_ins, &QueryOptions::default()).unwrap();
+    store.compact().unwrap();
+    assert!(store.snapshot().generation.reifiers.file.is_some());
+
+    // 10 delta target reifiers in <urn:g1>.
+    let mut delta_ins = String::from("INSERT DATA { GRAPH <urn:g1> {\n");
+    for i in 10..20 {
+        delta_ins.push_str(&format!(
+            "  <urn:delta_{i:02}> <{RDF_REIFIES}> <<( <urn:rare> <urn:p> <urn:val_{i:02}> )>> .\n"
+        ));
+    }
+    delta_ins.push_str("} }");
+    update(&store, &delta_ins, &QueryOptions::default()).unwrap();
+
+    let snap = store.snapshot();
+    let q_all = format!(
+        "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> }} }}"
+    );
+    let q_limit1 = format!("{q_all} LIMIT 1");
+    let q_filter_limit1 = format!(
+        "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> FILTER(?o = <urn:val_02>) }} }} LIMIT 1"
+    );
+
+    let (expected_all, _) = sorted_rows(snap.clone(), &q_all, &QueryOptions::default());
+    assert_eq!(expected_all.len(), 20);
+
+    for fallback in [
+        FallbackPolicy::RejectMaterialization,
+        FallbackPolicy::AllowMaterialization,
+    ] {
+        // 1. Full streaming across small batches spans base -> delta seamlessly.
+        let mut cursor = select_cursor(
+            snap.clone(),
+            &q_all,
+            &QueryOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+            &CursorOptions {
+                batch_rows: 3,
+                fallback,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("full cursor failed under {fallback:?}: {e}"));
+        let mut got = Vec::new();
+        let mut batches = 0usize;
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            batches += 1;
+            for i in 0..batch.len() {
+                let row = batch.row(i).unwrap();
+                got.push(
+                    row.values()
+                        .iter()
+                        .map(|c| c.as_ref().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+            }
+        }
+        got.sort();
+        assert_eq!(got, expected_all, "fallback={fallback:?}");
+        assert!(batches >= 7, "expected incremental batches, got {batches}");
+        let full_plan = format!("{:?}", cursor.plan());
+        assert!(plan_uses_reifier_scan(&full_plan), "plan: {full_plan}");
+
+        // 2. LIMIT 1 stops after probing exactly 1 candidate (never materializing all 20).
+        for batch_rows in [1, 64] {
+            let mut lim_cursor = select_cursor(
+                snap.clone(),
+                &q_limit1,
+                &QueryOptions {
+                    no_cache: true,
+                    ..Default::default()
+                },
+                &CursorOptions {
+                    batch_rows,
+                    fallback,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("LIMIT 1 cursor failed under {fallback:?}: {e}"));
+            let mut lim_rows = Vec::new();
+            while let Some(batch) = lim_cursor.next_batch().unwrap() {
+                for i in 0..batch.len() {
+                    lim_rows.push(batch.row(i).unwrap().values().to_vec());
+                }
+            }
+            assert_eq!(lim_rows.len(), 1);
+            let lim_plan = format!("{:?}", lim_cursor.plan());
+            assert!(plan_uses_reifier_scan(&lim_plan), "plan: {lim_plan}");
+            assert!(
+                lim_plan.contains("[probed 1 reifier candidates]"),
+                "LIMIT 1 under {fallback:?} (batch={batch_rows}) must probe only 1 candidate: {lim_plan}"
+            );
+        }
+
+        // 3. FILTER over ReifierScan + LIMIT 1 streams under RejectMaterialization and stops early.
+        let mut filt_cursor = select_cursor(
+            snap.clone(),
+            &q_filter_limit1,
+            &QueryOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+            &CursorOptions {
+                batch_rows: 1,
+                fallback,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("FILTER+LIMIT 1 cursor failed under {fallback:?}: {e}"));
+        let mut filt_rows = Vec::new();
+        while let Some(batch) = filt_cursor.next_batch().unwrap() {
+            for i in 0..batch.len() {
+                filt_rows.push(batch.row(i).unwrap().values().to_vec());
+            }
+        }
+        assert_eq!(filt_rows.len(), 1);
+        assert!(format!("{filt_rows:?}").contains("urn:val_02"));
+        let filt_plan = format!("{:?}", filt_cursor.plan());
+        assert!(plan_uses_reifier_scan(&filt_plan), "plan: {filt_plan}");
+        assert!(
+            !filt_plan.contains("[probed 20 reifier candidates]"),
+            "FILTER+LIMIT 1 should stop before visiting all 20 candidates: {filt_plan}"
+        );
+    }
+}
+
+#[test]
+fn ext05_eager_limit_stops_before_decoding_costly_trailing_candidates_and_limit_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+
+    // First candidate (lowest reifier id) is tiny; trailing candidates carry huge 256 KiB
+    // literals inside their triple terms.
+    let big = "Z".repeat(256 << 10);
+    let mut ins = String::from("INSERT DATA { GRAPH <urn:g1> {\n");
+    ins.push_str(&format!(
+        "  <urn:c_00> <{RDF_REIFIES}> <<( <urn:rare> <urn:p> \"tiny\" )>> .\n"
+    ));
+    for i in 1..=5 {
+        ins.push_str(&format!(
+            "  <urn:c_{i:02}> <{RDF_REIFIES}> <<( <urn:rare> <urn:p> \"{big}\" )>> .\n"
+        ));
+    }
+    ins.push_str("} }");
+    update(&store, &ins, &QueryOptions::default()).unwrap();
+    store.compact().unwrap();
+
+    // Reopen cold so no block cache entries are warm (also exercises cold base lookup!).
+    drop(store);
+    let cold_store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let snap = cold_store.snapshot();
+    assert!(snap.generation.reifiers.file.is_some());
+
+    // Tight 256 KiB cap admits the tiny first match (and cold base lookup without reading
+    // full spo.bin blocks), while decoding any trailing 256 KiB triple term would require
+    // > 2 MiB (8x checked_decode_bytes) and fail with BudgetExceeded.
+    let tight = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(256 << 10),
+        ..Default::default()
+    };
+    let q_lim1 = format!(
+        "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> }} }} LIMIT 1"
+    );
+    let res = query(snap.clone(), &q_lim1, &tight)
+        .expect("LIMIT 1 must stop before decoding trailing 256 KiB candidates");
+    let rows: Vec<_> = res.rows().unwrap().into_iter().collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].values()[0].as_ref().unwrap().to_string(),
+        "<urn:c_00>"
+    );
+    let plan = format!("{:?}", res.plan());
+    assert!(plan_uses_reifier_scan(&plan), "plan: {plan}");
+    assert!(
+        plan.contains("[probed 1 reifier candidates]"),
+        "expected exactly 1 candidate probed on LIMIT 1, got: {plan}"
+    );
+    assert!(
+        plan.contains("[stopped early]"),
+        "expected incomplete/stopped-early marker when trailing candidates remain: {plan}"
+    );
+    assert!(
+        res.mem_peak_bytes <= (256 << 10),
+        "cold base peak {} exceeded 256 KiB cap",
+        res.mem_peak_bytes
+    );
+
+    // LIMIT 0 must return 0 rows without touching any candidate.
+    let q_lim0 = format!(
+        "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> }} }} LIMIT 0"
+    );
+    let res0 = query(snap, &q_lim0, &tight).unwrap();
+    assert_eq!(res0.len(), 0);
+    let plan0 = format!("{:?}", res0.plan());
+    assert!(
+        !plan0.contains("[probed 1 reifier candidates]"),
+        "LIMIT 0 must not process candidates: {plan0}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // EXT-10: Hash-indexed constant all-IRI IN / NOT IN evaluation
 // ---------------------------------------------------------------------------
@@ -624,4 +847,66 @@ fn ext10_500_iri_in_and_not_in_filter_bind_three_valued_and_fallbacks() {
         Err(sparkles_core::Error::BudgetExceeded(_)) => {}
         Err(other) => panic!("unexpected error under tight budget: {other}"),
     }
+
+    // 6. End-to-end BIND with a long computed IRI under a tight cap that admits the
+    //    16-element IriInSet and the computed IRI itself, but refuses the optional
+    //    64 KiB vocab probe key copy: both IN and NOT IN must fall back to scalar
+    //    comparison and bind exact booleans (false / true), never UNBOUND or BudgetExceeded.
+    let big_tail = "a".repeat(64 << 10);
+    update(
+        &store,
+        &format!("INSERT DATA {{ <urn:holder> <urn:big> \"{big_tail}\" . }}"),
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let snap2 = store.snapshot();
+    let list_16 = (0..16)
+        .map(|i| format!("<urn:iri_{i}>"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let base_cmp_q = "SELECT ?ok WHERE { <urn:holder> <urn:big> ?s . BIND(IRI(CONCAT(\"urn:long-miss:\", ?s)) = <urn:iri_0> AS ?ok) }";
+    let base_peak = query(snap2.clone(), base_cmp_q, &opts)
+        .unwrap()
+        .mem_peak_bytes;
+    let probe_tight = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(base_peak + (8 << 10)),
+        ..Default::default()
+    };
+    let bind_in_q = format!(
+        "SELECT ?r WHERE {{ <urn:holder> <urn:big> ?s . BIND(IRI(CONCAT(\"urn:long-miss:\", ?s)) IN ({list_16}) AS ?r) }}"
+    );
+    let bind_not_in_q = format!(
+        "SELECT ?r WHERE {{ <urn:holder> <urn:big> ?s . BIND(IRI(CONCAT(\"urn:long-miss:\", ?s)) NOT IN ({list_16}) AS ?r) }}"
+    );
+    let in_rows: Vec<_> = query(snap2.clone(), &bind_in_q, &probe_tight)
+        .expect("BIND IN must fall back to scalar when optional probe scratch is refused")
+        .rows()
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(in_rows.len(), 1);
+    assert_eq!(
+        in_rows[0].values()[0]
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        f,
+        "BIND IN must evaluate to false, not UNBOUND"
+    );
+    let not_in_rows: Vec<_> = query(snap2, &bind_not_in_q, &probe_tight)
+        .expect("BIND NOT IN must fall back to scalar when optional probe scratch is refused")
+        .rows()
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(not_in_rows.len(), 1);
+    assert_eq!(
+        not_in_rows[0].values()[0]
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        t,
+        "BIND NOT IN must evaluate to true, not UNBOUND"
+    );
 }

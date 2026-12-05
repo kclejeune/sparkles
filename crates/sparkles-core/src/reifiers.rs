@@ -712,6 +712,13 @@ impl ReifierFile {
         lo
     }
 
+    /// Index of the first entry in `graph` with `term_hash >= hash`, or [`Self::entries`]
+    /// if no such entry exists.
+    #[inline]
+    pub(crate) fn lower_bound_index(&self, graph: Id, hash: u64) -> u64 {
+        self.lower_bound(graph.0, hash)
+    }
+
     /// Count all `(reifier_id, triple_term_id)` entries in `graph` matching `hash`
     /// using binary search without allocating.
     pub fn count(&self, graph: Id, hash: u64) -> u64 {

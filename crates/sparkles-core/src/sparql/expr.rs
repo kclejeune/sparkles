@@ -55,6 +55,8 @@ enum BackingCredit {
     None,
     Reservation(Reservation),
     Retained(super::ctx::RetainedCharge),
+    #[allow(dead_code)] // RAII lease held for Drop
+    Lease(super::query_memory::QueryMemoryLease),
 }
 
 struct OrdinaryPattern {
@@ -568,7 +570,9 @@ impl ExistsSpec {
                             .map_or(BackingCredit::None, BackingCredit::Retained),
                         None => BackingCredit::None,
                     },
-                    BackingCredit::None | BackingCredit::Reservation(_) => BackingCredit::None,
+                    BackingCredit::None
+                    | BackingCredit::Reservation(_)
+                    | BackingCredit::Lease(_) => BackingCredit::None,
                 };
                 let mut vars = Vec::with_capacity(self.vars.len());
                 vars.extend_from_slice(&self.vars);
@@ -715,7 +719,10 @@ impl IriInSet {
         if ctx.check().is_err() {
             return None;
         }
-        for e in list {
+        for (i, e) in list.iter().enumerate() {
+            if i.is_multiple_of(1024) && ctx.check().is_err() {
+                return None;
+            }
             match e {
                 Expr::Const(id) if !id.is_undef() && ctx.kind(*id) == TermKind::Iri => {}
                 _ => return None,
@@ -728,14 +735,11 @@ impl IriInSet {
                 Err(_) => return None,
             }
         } else {
-            match ctx.retained_charge(bytes) {
-                Ok(Some(charge)) => BackingCredit::Retained(charge),
-                Ok(None) => {
-                    if ctx.try_retain_bytes(bytes).is_err() {
-                        return None;
-                    }
-                    BackingCredit::None
-                }
+            // Releasable ledger lease ties credit strictly to the `Arc<IriInSet>`
+            // lifetime both before and after `ctx.attach_owner()`, and releases on
+            // `try_reserve` failure.
+            match ctx.memory_lease(bytes) {
+                Ok(lease) => BackingCredit::Lease(lease),
                 Err(_) => return None,
             }
         };
@@ -743,7 +747,10 @@ impl IriInSet {
         if ids.try_reserve(list.len()).is_err() {
             return None;
         }
-        for e in list {
+        for (i, e) in list.iter().enumerate() {
+            if i.is_multiple_of(1024) && ctx.check().is_err() {
+                return None;
+            }
             if let Expr::Const(id) = e {
                 ids.insert(*id);
             }
@@ -1538,17 +1545,19 @@ pub(super) fn eval_charged<'c>(
                     {
                         return Ok(ChargedVal::uncharged(b(set.contains(*id))));
                     }
-                    Val::V(Value::Iri(iri)) => {
-                        let matched = match ctx.lookup_existing_iri(iri) {
-                            Ok(Some(id)) => set.contains(id),
-                            Ok(None) => false,
-                            Err(error) => {
-                                ctx.fail_memory(&error);
-                                return Err(TypeError);
-                            }
-                        };
-                        return Ok(ChargedVal::uncharged(b(matched)));
-                    }
+                    Val::V(Value::Iri(iri)) => match ctx.lookup_existing_iri_checked(iri) {
+                        Ok(Some(id)) => return Ok(ChargedVal::uncharged(b(set.contains(id)))),
+                        Ok(None) => return Ok(ChargedVal::uncharged(b(false))),
+                        Err(crate::Error::BudgetExceeded(_)) => {
+                            // Optional probe scratch was refused by the query budget;
+                            // fall through to exact scalar comparison without latching
+                            // a fatal memory failure.
+                        }
+                        Err(error) => {
+                            ctx.fail_memory(&error);
+                            return Err(TypeError);
+                        }
+                    },
                     _ => {
                         // Non-IRI input (literal, blank node, triple term, etc.):
                         // fall back to exact scalar evaluation.
@@ -4961,5 +4970,127 @@ mod exists_admission_tests {
         );
         let res = eval(&tight_in, &empty_row, &tight).unwrap().into_id(&tight);
         assert_eq!(res, Id::from_bool(true));
+    }
+
+    #[test]
+    fn iri_in_set_releases_live_charge_on_drop_before_and_after_attach_owner() {
+        use crate::store::{Store, StoreOptions};
+
+        let store = Store::in_memory(StoreOptions::default());
+        let make_list = |ctx: &Ctx| -> Vec<Expr> {
+            (0..500)
+                .map(|i| {
+                    Expr::Const(ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(
+                        format!("urn:release:{i}"),
+                    ))))
+                })
+                .collect()
+        };
+
+        // 1. Pre-attachment (eager / initial Auto planning before `ctx.attach_owner()`).
+        let unattached = Ctx::new(store.snapshot());
+        let list_unattached = make_list(&unattached);
+        let before_unattached = unattached.live_bytes();
+        let expr_unattached = Expr::in_expr(
+            &unattached,
+            Box::new(Expr::Var(unattached.var("x"))),
+            list_unattached,
+        );
+        let expected_bytes = match &expr_unattached {
+            Expr::In(_, _, Some(set)) => set.bytes(),
+            _ => panic!("expected compiled IriInSet before attach_owner"),
+        };
+        assert_eq!(
+            unattached.live_bytes(),
+            before_unattached + expected_bytes,
+            "pre-attachment IriInSet must charge live bytes"
+        );
+        drop(expr_unattached);
+        assert_eq!(
+            unattached.live_bytes(),
+            before_unattached,
+            "dropping pre-attachment IriInSet must release its live charge"
+        );
+
+        // 2. Post-attachment (shared cursor / runtime EXISTS planning).
+        let attached = Arc::new(Ctx::new(store.snapshot()));
+        attached.attach_owner();
+        let list_attached = make_list(&attached);
+        let before_attached = attached.live_bytes();
+        let expr_attached = Expr::in_expr(
+            &attached,
+            Box::new(Expr::Var(attached.var("x"))),
+            list_attached,
+        );
+        let expected_bytes_attached = match &expr_attached {
+            Expr::In(_, _, Some(set)) => set.bytes(),
+            _ => panic!("expected compiled IriInSet after attach_owner"),
+        };
+        assert_eq!(
+            attached.live_bytes(),
+            before_attached + expected_bytes_attached,
+            "attached IriInSet must charge live bytes"
+        );
+        drop(expr_attached);
+        assert_eq!(
+            attached.live_bytes(),
+            before_attached,
+            "dropping attached IriInSet must release its live charge"
+        );
+    }
+
+    #[test]
+    fn computed_long_iri_in_and_not_in_fall_back_to_scalar_when_probe_scratch_refused() {
+        use crate::store::{Store, StoreOptions};
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        let list: Vec<Expr> =
+            (0..16)
+                .map(|i| {
+                    Expr::Const(ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(
+                        format!("urn:short:{i}"),
+                    ))))
+                })
+                .collect();
+        // Long computed IRI (> 4 KiB) whose optional key-copy scratch exceeds the tight cap
+        // below, while the scalar loop compares the already-computed `Value::Iri` string
+        // directly against the short RHS IRIs without copying the long LHS.
+        let long_iri: Arc<str> = format!("urn:long-miss:{}", "a".repeat(8192)).into();
+        let lhs = Expr::Call(
+            Func::Builtin(Function::Iri),
+            vec![Expr::Lit(Id::UNDEF, Value::Str(long_iri))],
+        );
+        let hashed_in = Expr::in_expr(&ctx, Box::new(lhs.clone()), list.clone());
+        assert!(matches!(&hashed_in, Expr::In(_, _, Some(_))));
+        let scalar_in = Expr::In(Box::new(lhs), list, None);
+        let hashed_not_in = Expr::Not(Box::new(hashed_in.clone()));
+        let scalar_not_in = Expr::Not(Box::new(scalar_in.clone()));
+
+        // Allow LHS evaluation and short RHS decodes, but refuse the 8 KiB probe key copy.
+        ctx.mem_limit = ctx.live_bytes().saturating_add(4096);
+
+        let empty_table = Table::unit();
+        let row = Row {
+            table: &empty_table,
+            i: 0,
+            map: &[],
+            dec: None,
+            exists: None,
+        };
+        let h_in = eval(&hashed_in, &row, &ctx).unwrap().into_id(&ctx);
+        let s_in = eval(&scalar_in, &row, &ctx).unwrap().into_id(&ctx);
+        assert_eq!(h_in, Id::from_bool(false));
+        assert_eq!(h_in, s_in);
+        assert!(
+            !ctx.has_memory_failure(),
+            "optional probe scratch refusal must not latch fatal memory failure"
+        );
+
+        let h_not = eval(&hashed_not_in, &row, &ctx).unwrap().into_id(&ctx);
+        let s_not = eval(&scalar_not_in, &row, &ctx).unwrap().into_id(&ctx);
+        assert_eq!(h_not, Id::from_bool(true));
+        assert_eq!(h_not, s_not);
+        assert!(!ctx.has_memory_failure());
     }
 }

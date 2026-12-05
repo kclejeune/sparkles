@@ -5360,6 +5360,340 @@ pub(super) fn join_count(ctx: &Ctx, l: &Table, r: &Table, merge: bool) -> Result
     Ok(join_pairs(ctx, l, r, &lay, merge, &mut None)?.0.len() as u64)
 }
 
+/// Resumable streaming reader over `reifiers.bin` and `Delta::reifiers_ins` for
+/// [`Kind::ReifierScan`], shared by eager execution ([`reifier_scan_limited`]) and
+/// native pull cursors (`State::ReifierScan`).
+pub(super) struct ReifierScanReader {
+    base_pos: Option<u64>,
+    base_done: bool,
+    delta_next: Key,
+    delta_done: bool,
+    pub(super) probed: u64,
+}
+
+impl ReifierScanReader {
+    pub(super) fn new(spec: &ReifierScanSpec) -> Self {
+        Self {
+            base_pos: None,
+            base_done: false,
+            delta_next: [spec.graph.0, spec.probe_hash, 0, 0],
+            delta_done: false,
+            probed: 0,
+        }
+    }
+
+    fn is_exhausted(&mut self, ctx: &Ctx, spec: &ReifierScanSpec) -> bool {
+        if !self.base_done {
+            if let Some(file) = &ctx.snap.generation.reifiers.file {
+                let pos = *self
+                    .base_pos
+                    .get_or_insert_with(|| file.lower_bound_index(spec.graph, spec.probe_hash));
+                if pos < file.entries() {
+                    let e = file.entry(pos);
+                    if e[0] == spec.graph.0 && e[1] == spec.probe_hash {
+                        return false;
+                    }
+                }
+            }
+            self.base_done = true;
+        }
+        if !self.delta_done {
+            let hi = [spec.graph.0, spec.probe_hash, u64::MAX, u64::MAX];
+            if ctx
+                .snap
+                .delta
+                .reifiers_ins
+                .range(self.delta_next..=hi)
+                .next()
+                .is_some()
+            {
+                return false;
+            }
+            self.delta_done = true;
+        }
+        true
+    }
+
+    fn next_candidate(&mut self, ctx: &Ctx, spec: &ReifierScanSpec) -> Option<(Id, Id, bool)> {
+        if !self.base_done {
+            if let Some(file) = &ctx.snap.generation.reifiers.file {
+                let pos = *self
+                    .base_pos
+                    .get_or_insert_with(|| file.lower_bound_index(spec.graph, spec.probe_hash));
+                if pos < file.entries() {
+                    let e = file.entry(pos);
+                    if e[0] == spec.graph.0 && e[1] == spec.probe_hash {
+                        let next_pos = pos + 1;
+                        self.base_pos = Some(next_pos);
+                        if next_pos >= file.entries() {
+                            self.base_done = true;
+                        } else {
+                            let next = file.entry(next_pos);
+                            if next[0] != spec.graph.0 || next[1] != spec.probe_hash {
+                                self.base_done = true;
+                            }
+                        }
+                        return Some((Id(e[2]), Id(e[3]), true));
+                    }
+                }
+            }
+            self.base_done = true;
+        }
+        if !self.delta_done {
+            let hi = [spec.graph.0, spec.probe_hash, u64::MAX, u64::MAX];
+            let mut iter = ctx.snap.delta.reifiers_ins.range(self.delta_next..=hi);
+            if let Some(&k) = iter.next() {
+                match iter.next() {
+                    Some(&next_k) => self.delta_next = next_k,
+                    None => self.delta_done = true,
+                }
+                return Some((Id(k[2]), Id(k[3]), false));
+            }
+            self.delta_done = true;
+        }
+        None
+    }
+
+    /// Fill up to `limit` matching rows (unlimited when `limit` is `None`), returning
+    /// `true` iff both `reifiers.bin` and `Delta::reifiers_ins` ranges are exhausted.
+    ///
+    /// Stops immediately once `limit` rows have been emitted without decoding or
+    /// interning any further candidate, and checks `limit == Some(0)` before touching
+    /// any candidate.
+    fn fill_into(
+        &mut self,
+        ctx: &Ctx,
+        spec: &ReifierScanSpec,
+        vars: &[VarId],
+        limit: Option<usize>,
+        mut emit: impl FnMut(&[Id]) -> Result<()>,
+    ) -> Result<bool> {
+        if limit == Some(0) {
+            return Ok(self.is_exhausted(ctx, spec));
+        }
+        let spo = Perm::Spo.index();
+        let col_for = |pe: &PathEnd| -> Option<usize> {
+            match pe {
+                PathEnd::Var(v) => vars.iter().position(|x| *x == *v),
+                PathEnd::Const(_) => None,
+            }
+        };
+        let ends = [
+            &spec.reifier,
+            &spec.parts[0],
+            &spec.parts[1],
+            &spec.parts[2],
+        ];
+        let cols = [
+            col_for(ends[0]),
+            col_for(ends[1]),
+            col_for(ends[2]),
+            col_for(ends[3]),
+        ];
+        // Precompute intra-triple repeated-variable relationships so mismatches are
+        // rejected on the decoded triple term before interning anything into `ctx.local`.
+        let eq_sp = matches!((&spec.parts[0], &spec.parts[1]), (PathEnd::Var(a), PathEnd::Var(b)) if a == b);
+        let eq_po = matches!((&spec.parts[1], &spec.parts[2]), (PathEnd::Var(a), PathEnd::Var(b)) if a == b);
+        let eq_so = matches!((&spec.parts[0], &spec.parts[2]), (PathEnd::Var(a), PathEnd::Var(b)) if a == b);
+        let reifier_eq_part = match spec.reifier {
+            PathEnd::Var(vr) => [
+                matches!(spec.parts[0], PathEnd::Var(v) if v == vr),
+                matches!(spec.parts[1], PathEnd::Var(v) if v == vr),
+                matches!(spec.parts[2], PathEnd::Var(v) if v == vr),
+            ],
+            PathEnd::Const(_) => [false; 3],
+        };
+        let mut row_buf = [Id::UNDEF; 4];
+        let row = &mut row_buf[..vars.len()];
+        let mut emitted = 0usize;
+
+        while let Some((s, tt, is_base)) = self.next_candidate(ctx, spec) {
+            if self.probed.is_multiple_of(256) {
+                ctx.check()?;
+            }
+            self.probed += 1;
+            if let PathEnd::Const(expected_s) = spec.reifier
+                && s != expected_s
+            {
+                continue;
+            }
+            let key = [s.0, spec.reifies.0, tt.0, spec.graph.0];
+            if is_base {
+                // `reifiers.bin` is immutable per generation, built directly from base
+                // `Perm::Pos` `rdf:reifies` quads, and verified against `meta.json` and
+                // its full-file SHA-256 footer before `Loaded::is_indexed()` is enabled.
+                // Base deletions and legacy/controlled triple-level ACL masks all record
+                // hidden base quads in `Delta::del[Perm::Spo]`, making this check
+                // authoritative without an unbounded cold `spo.bin` block decode.
+                if ctx.snap.delta.del[spo].contains(&key) {
+                    continue;
+                }
+            } else if !ctx.snap.delta.ins[spo].contains(&key) {
+                continue;
+            }
+
+            let decode = ctx.charge(0)?;
+            let Some(oxrdf::Term::Triple(tr)) = ctx.term_checked_into(tt, &decode)? else {
+                continue;
+            };
+            // Verify exact constant IRIs, endpoint positions, and repeated-variable
+            // equalities on the decoded triple term before interning anything into
+            // query-local storage so rejected candidates never retain local terms.
+            if let Some(expected_s) = &spec.expected_iris[0]
+                && !matches!(
+                    &tr.subject,
+                    oxrdf::NamedOrBlankNode::NamedNode(n) if n.as_str() == expected_s.as_ref()
+                )
+            {
+                continue;
+            }
+            if let Some(expected_p) = &spec.expected_iris[1]
+                && tr.predicate.as_str() != expected_p.as_ref()
+            {
+                continue;
+            }
+            if let Some(expected_o) = &spec.expected_iris[2]
+                && !matches!(
+                    &tr.object,
+                    oxrdf::Term::NamedNode(n) if n.as_str() == expected_o.as_ref()
+                )
+            {
+                continue;
+            }
+            if eq_sp
+                && !matches!(
+                    &tr.subject,
+                    oxrdf::NamedOrBlankNode::NamedNode(n) if n == &tr.predicate
+                )
+            {
+                continue;
+            }
+            if eq_po
+                && !matches!(
+                    &tr.object,
+                    oxrdf::Term::NamedNode(n) if n == &tr.predicate
+                )
+            {
+                continue;
+            }
+            if eq_so {
+                let same = match (&tr.subject, &tr.object) {
+                    (oxrdf::NamedOrBlankNode::NamedNode(a), oxrdf::Term::NamedNode(b)) => a == b,
+                    (oxrdf::NamedOrBlankNode::BlankNode(a), oxrdf::Term::BlankNode(b)) => a == b,
+                    _ => false,
+                };
+                if !same {
+                    continue;
+                }
+            }
+            // Check repeated-variable equality against the stored reifier `s` without
+            // interning non-matching terms into `ctx.local`.
+            let matches_reifier_node = |node: &oxrdf::NamedOrBlankNode| -> Result<bool> {
+                match node {
+                    oxrdf::NamedOrBlankNode::BlankNode(b) => Ok(s.tag() == crate::id::Tag::BNode
+                        && crate::id::parse_bnode_payload(b.as_str()) == Some(s.payload())),
+                    oxrdf::NamedOrBlankNode::NamedNode(n) => {
+                        Ok(ctx.lookup_existing_iri_checked(n.as_str())? == Some(s))
+                    }
+                }
+            };
+            if reifier_eq_part[0] && !matches_reifier_node(&tr.subject)? {
+                continue;
+            }
+            if reifier_eq_part[1]
+                && ctx.lookup_existing_iri_checked(tr.predicate.as_str())? != Some(s)
+            {
+                continue;
+            }
+            if reifier_eq_part[2] {
+                let ok = match &tr.object {
+                    oxrdf::Term::NamedNode(n) => {
+                        ctx.lookup_existing_iri_checked(n.as_str())? == Some(s)
+                    }
+                    oxrdf::Term::BlankNode(b) => {
+                        s.tag() == crate::id::Tag::BNode
+                            && crate::id::parse_bnode_payload(b.as_str()) == Some(s.payload())
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    continue;
+                }
+            }
+
+            let comp_s = match (&spec.parts[0], &spec.expected_iris[0]) {
+                (PathEnd::Const(k), Some(_)) => *k,
+                _ if reifier_eq_part[0] => s,
+                _ => ctx.try_intern_term(&tr.subject.clone().into())?,
+            };
+            let comp_p = match (&spec.parts[1], &spec.expected_iris[1]) {
+                (PathEnd::Const(k), Some(_)) => *k,
+                _ if reifier_eq_part[1] => s,
+                _ => ctx.try_intern_term(&oxrdf::Term::NamedNode(tr.predicate.clone()))?,
+            };
+            let comp_o = match (&spec.parts[2], &spec.expected_iris[2]) {
+                (PathEnd::Const(k), Some(_)) => *k,
+                _ if reifier_eq_part[2] => s,
+                _ => ctx.try_intern_term(&tr.object)?,
+            };
+            drop(tr);
+            drop(decode);
+            ctx.check()?;
+
+            row.fill(Id::UNDEF);
+            let vals = [s, comp_s, comp_p, comp_o];
+            let mut ok = true;
+            for idx in 0..4 {
+                match ends[idx] {
+                    PathEnd::Const(k) => {
+                        if vals[idx] != *k {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    PathEnd::Var(_) => {
+                        let col = cols[idx].unwrap();
+                        if row[col].is_undef() {
+                            row[col] = vals[idx];
+                        } else if row[col] != vals[idx] {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            emit(row)?;
+            emitted += 1;
+            if let Some(lim) = limit
+                && emitted >= lim
+            {
+                return Ok(self.is_exhausted(ctx, spec));
+            }
+        }
+        ctx.check()?;
+        Ok(true)
+    }
+
+    /// Fill up to `cap` rows into a pre-charged cursor batch [`Table`], returning `true`
+    /// when the reader has exhausted both `reifiers.bin` and `Delta::reifiers_ins`.
+    pub(super) fn fill_batch(
+        &mut self,
+        ctx: &Ctx,
+        spec: &ReifierScanSpec,
+        vars: &[VarId],
+        table: &mut Table,
+        cap: usize,
+    ) -> Result<bool> {
+        self.fill_into(ctx, spec, vars, Some(cap), |row| {
+            table.push_row(row);
+            Ok(())
+        })
+    }
+}
+
 /// Selective `rdf:reifies` scan over `reifiers.bin` and `Delta::reifiers_ins` in a
 /// single known graph, verifying visibility, exact endpoint position and IRI after
 /// hashing, predicate, non-IRI constants, and repeated-variable equalities while
@@ -5371,149 +5705,15 @@ fn reifier_scan_limited<'ctx>(
     limit: Option<usize>,
 ) -> Result<(Materialized<'ctx>, bool, u64)> {
     let mut out = Materialized::empty_fast(ctx, vars, &[])?;
-    let spo = Perm::Spo.index();
-    let col_for = |pe: &PathEnd| -> Option<usize> {
-        match pe {
-            PathEnd::Var(v) => vars.iter().position(|x| *x == *v),
-            PathEnd::Const(_) => None,
-        }
-    };
-    let ends = [
-        &spec.reifier,
-        &spec.parts[0],
-        &spec.parts[1],
-        &spec.parts[2],
-    ];
-    let cols = [
-        col_for(ends[0]),
-        col_for(ends[1]),
-        col_for(ends[2]),
-        col_for(ends[3]),
-    ];
-    let mut row_buf = [Id::UNDEF; 4];
-    let row = &mut row_buf[..vars.len()];
-    let mut probed = 0u64;
-
-    let mut process = |s: Id, tt: Id, is_base: bool| -> Result<bool> {
-        if probed.is_multiple_of(256) {
-            ctx.check()?;
-        }
-        probed += 1;
-        if let PathEnd::Const(expected_s) = spec.reifier
-            && s != expected_s
-        {
-            return Ok(true);
-        }
-        let key = [s.0, spec.reifies.0, tt.0, spec.graph.0];
-        if is_base {
-            if ctx.snap.delta.del[spo].contains(&key) {
-                return Ok(true);
-            }
-            if !ctx.snap.perm(Perm::Spo).contains(&ctx.snap.cache, &key)? {
-                return Ok(true);
-            }
-        } else if !ctx.snap.delta.ins[spo].contains(&key) {
-            return Ok(true);
-        }
-
-        let decode = ctx.charge(0)?;
-        let Some(oxrdf::Term::Triple(tr)) = ctx.term_checked_into(tt, &decode)? else {
-            return Ok(true);
-        };
-        // Verify exact constant IRIs and endpoint positions before interning anything
-        // into query-local storage so hash collisions and wrong-position matches never
-        // retain decoded terms.
-        if let Some(expected_s) = &spec.expected_iris[0]
-            && !matches!(
-                &tr.subject,
-                oxrdf::NamedOrBlankNode::NamedNode(n) if n.as_str() == expected_s.as_ref()
-            )
-        {
-            return Ok(true);
-        }
-        if let Some(expected_p) = &spec.expected_iris[1]
-            && tr.predicate.as_str() != expected_p.as_ref()
-        {
-            return Ok(true);
-        }
-        if let Some(expected_o) = &spec.expected_iris[2]
-            && !matches!(
-                &tr.object,
-                oxrdf::Term::NamedNode(n) if n.as_str() == expected_o.as_ref()
-            )
-        {
-            return Ok(true);
-        }
-
-        let comp_s = match (&spec.parts[0], &spec.expected_iris[0]) {
-            (PathEnd::Const(k), Some(_)) => *k,
-            _ => ctx.try_intern_term(&tr.subject.clone().into())?,
-        };
-        let comp_p = match (&spec.parts[1], &spec.expected_iris[1]) {
-            (PathEnd::Const(k), Some(_)) => *k,
-            _ => ctx.try_intern_term(&oxrdf::Term::NamedNode(tr.predicate.clone()))?,
-        };
-        let comp_o = match (&spec.parts[2], &spec.expected_iris[2]) {
-            (PathEnd::Const(k), Some(_)) => *k,
-            _ => ctx.try_intern_term(&tr.object)?,
-        };
-        drop(tr);
-        drop(decode);
-        ctx.check()?;
-
-        row.fill(Id::UNDEF);
-        let vals = [s, comp_s, comp_p, comp_o];
-        for idx in 0..4 {
-            match ends[idx] {
-                PathEnd::Const(k) => {
-                    if vals[idx] != *k {
-                        return Ok(true);
-                    }
-                }
-                PathEnd::Var(_) => {
-                    let col = cols[idx].unwrap();
-                    if row[col].is_undef() {
-                        row[col] = vals[idx];
-                    } else if row[col] != vals[idx] {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-        if let Some(lim) = limit
-            && out.table.len >= lim
-        {
-            return Ok(false);
-        }
+    let mut reader = ReifierScanReader::new(spec);
+    let complete = reader.fill_into(ctx, spec, vars, limit, |row| {
         let next_len = out.table.len + 1;
         ctx.check_output_rows(next_len)?;
         out.reserve_rows(ctx, next_len)?;
         out.table.push_row(row);
-        Ok(true)
-    };
-
-    let mut truncated = false;
-    if let Some(file) = &ctx.snap.generation.reifiers.file {
-        for (s, tt) in file.lookup(spec.graph, spec.probe_hash) {
-            if !process(s, tt, true)? {
-                truncated = true;
-                break;
-            }
-        }
-    }
-    if !truncated {
-        for key in ctx.snap.delta.reifiers_ins.range(
-            [spec.graph.0, spec.probe_hash, 0, 0]
-                ..=[spec.graph.0, spec.probe_hash, u64::MAX, u64::MAX],
-        ) {
-            if !process(Id(key[2]), Id(key[3]), false)? {
-                truncated = true;
-                break;
-            }
-        }
-    }
-    ctx.check()?;
-    Ok((out, !truncated, probed))
+        Ok(())
+    })?;
+    Ok((out, complete, reader.probed))
 }
 
 /// Decompose RDF 1.2 triple terms: rows whose `t` is not a triple term, or whose

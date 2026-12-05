@@ -2478,6 +2478,21 @@ impl Ctx {
         Ok(Some(owner))
     }
 
+    /// Reserve `bytes` as a releasable [`QueryMemoryLease`] tied to this query's memory
+    /// ledger, working identically both before and after [`Self::attach_owner`].
+    pub(crate) fn memory_lease(&self, bytes: u64) -> Result<QueryMemoryLease> {
+        self.check()?;
+        let ledger = self.memory();
+        let owner = ledger.owner(self.grant())?;
+        ledger.reserve(&owner, self.mem_limit, bytes, false)?;
+        Ok(QueryMemoryLease {
+            ledger: ledger.clone(),
+            owner,
+            bytes,
+            service: None,
+        })
+    }
+
     /// Charge `bytes` of state that outlives the call that builds it, such as a cache
     /// that belongs to the plan, in both accounting modes. The charge holds a weak owner,
     /// which avoids a plan and context reference cycle. A context that was never shared
@@ -3712,9 +3727,34 @@ impl Ctx {
     }
 
     /// Look up an IRI's canonical `Id` in the snapshot or query-local vocabulary without
-    /// inserting a new local entry. Uses a stack buffer for short IRIs and charges scratch
-    /// memory for long IRIs.
-    pub(super) fn lookup_existing_iri(&self, iri: &str) -> Result<Option<Id>> {
+    /// inserting a new local entry, charging both base vocabulary reconstruction scratch
+    /// and (for IRIs over 255 bytes) key buffer scratch against this query's memory budget.
+    pub(super) fn lookup_existing_iri_checked(&self, iri: &str) -> Result<Option<Id>> {
+        self.check()?;
+        let lookup_key_charged = |key: &[u8]| -> Result<Option<Id>> {
+            let vocab_scratch = self.charge(0)?;
+            if let Ok(i) = self.snap.generation.vocab.find_with_checked(key, |need| {
+                let bytes = u64::try_from(need)
+                    .ok()
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
+                vocab_scratch.resize(bytes)
+            })? {
+                return Ok(Some(Id::vocab(i)));
+            }
+            drop(vocab_scratch);
+            if let Some(i) = self
+                .snap
+                .generation
+                .dvocab
+                .find(key)
+                .filter(|&i| i < self.snap.dvocab_len)
+            {
+                return Ok(Some(Id::delta(i)));
+            }
+            Ok(self.local.read().find(key).map(Id::local))
+        };
+
         let len = iri
             .len()
             .checked_add(1)
@@ -3723,11 +3763,7 @@ impl Ctx {
             let mut buf = [0u8; 256];
             buf[0] = b'<';
             buf[1..len].copy_from_slice(iri.as_bytes());
-            let key = &buf[..len];
-            if let Some(id) = self.snap.lookup_key(key) {
-                return Ok(Some(id));
-            }
-            return Ok(self.local.read().find(key).map(Id::local));
+            return lookup_key_charged(&buf[..len]);
         }
         let _scratch = self.charge(len as u64)?;
         let mut key = Vec::new();
@@ -3735,10 +3771,57 @@ impl Ctx {
             .map_err(|_| self.memory_exceeded(len as u64))?;
         key.push(b'<');
         key.extend_from_slice(iri.as_bytes());
-        if let Some(id) = self.snap.lookup_key(&key) {
-            return Ok(Some(id));
+        lookup_key_charged(&key)
+    }
+
+    /// Inspect the UTF-8 IRI bytes of `id` (without its leading `'<'` vocabulary tag)
+    /// under live request controls and charged vocabulary reconstruction scratch, without
+    /// allocating an owned `Term` or `String`. Returns `Ok(None)` if `id` is not an IRI.
+    pub(super) fn with_checked_iri_bytes<R>(
+        &self,
+        id: Id,
+        mut f: impl FnMut(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.check()?;
+        if self.kind(id) != TermKind::Iri {
+            return Ok(None);
         }
-        Ok(self.local.read().find(&key).map(Id::local))
+        match id.tag() {
+            Tag::Local => {
+                let local = self.local.read();
+                let Some(key) = local.get(id.payload()) else {
+                    return Ok(None);
+                };
+                if key.first() != Some(&b'<') {
+                    return Ok(None);
+                }
+                f(&key[1..]).map(Some)
+            }
+            Tag::Delta => {
+                if id.payload() >= self.snap.dvocab_len {
+                    return Ok(None);
+                }
+                self.snap.generation.dvocab.with(|vocab| {
+                    let Some(key) = vocab.get(id.payload()) else {
+                        return Ok(None);
+                    };
+                    if key.first() != Some(&b'<') {
+                        return Ok(None);
+                    }
+                    f(&key[1..]).map(Some)
+                })
+            }
+            Tag::Vocab => self
+                .with_controlled_vocab_key(id.payload(), |key| {
+                    if key.first() == Some(&b'<') {
+                        f(&key[1..]).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .map(Option::flatten),
+            _ => Ok(None),
+        }
     }
 
     /// Fallible variant of [`Ctx::intern_key`] that returns memory refusals without
