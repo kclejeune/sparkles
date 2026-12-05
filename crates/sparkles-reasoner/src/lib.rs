@@ -754,15 +754,10 @@ fn default_geometries_controlled(
     let (has, default) = geo_ids_controlled(terms, &mut check)?;
     let mut held = Held::new(budget);
     let mut refused = None;
-    let mut stopped = None;
     // feature → its only geometry (`None` once it has a second)
     let mut one: FxHashMap<u64, Option<u64>> = FxHashMap::default();
     let entry = size_of::<(u64, Option<u64>)>();
-    base.for_each(None, Some(has), None, |t| {
-        if let Err(e) = check() {
-            stopped = Some(e);
-            return false;
-        }
+    base.for_each_metered(None, Some(has), None, &mut |_| check(), |t| {
         if !one.contains_key(&t[0])
             && let Err(e) = room_for_key(&mut held, one.capacity(), one.len(), entry)
         {
@@ -778,16 +773,9 @@ fn default_geometries_controlled(
             .or_insert(Some(t[2]));
         true
     })?;
-    if let Some(e) = stopped.take() {
-        return Err(e);
-    }
     let mut with_default: FxHashSet<u64> = FxHashSet::default();
     if refused.is_none() {
-        base.for_each(None, Some(default), None, |t| {
-            if let Err(e) = check() {
-                stopped = Some(e);
-                return false;
-            }
+        base.for_each_metered(None, Some(default), None, &mut |_| check(), |t| {
             if one.contains_key(&t[0])
                 && !with_default.contains(&t[0])
                 && let Err(e) = room_for_key(
@@ -805,9 +793,6 @@ fn default_geometries_controlled(
             }
             true
         })?;
-    }
-    if let Some(e) = stopped {
-        return Err(e);
     }
     if let Some(e) = refused {
         return Err(e
@@ -1272,25 +1257,17 @@ fn default_geometry_changes_controlled(
         check()?;
         facts.clear();
         let mut refused = None;
-        let mut stopped = None;
         for p in [has, default] {
-            if refused.is_some() || stopped.is_some() {
+            if refused.is_some() {
                 break;
             }
-            base.for_each(Some(f), Some(p), None, |t| {
-                if let Err(e) = check() {
-                    stopped = Some(e);
-                    return false;
-                }
+            base.for_each_metered(Some(f), Some(p), None, &mut |_| check(), |t| {
                 if let Err(e) = push_admitted(&mut facts, t, &mut scratch_held, CTX) {
                     refused = Some(e);
                     return false;
                 }
                 true
             })?;
-        }
-        if let Some(e) = stopped {
-            return Err(e);
         }
         if let Some(e) = refused {
             return Err(e.into());
@@ -1301,7 +1278,12 @@ fn default_geometry_changes_controlled(
                 facts.retain(|t| !added_set.contains(t));
             }
             let mut cur = removed_head.get(&f).copied().unwrap_or(usize::MAX);
+            let mut replay_ticks = 0usize;
             while cur != usize::MAX {
+                if replay_ticks & 0x3FF == 0 {
+                    check()?;
+                }
+                replay_ticks += 1;
                 push_admitted(&mut facts, removed_triples[cur], &mut scratch_held, CTX)?;
                 cur = removed_next[cur];
             }
@@ -6948,6 +6930,44 @@ mod default_geometry_changes_tests {
                 .rel(default.0)
                 .map(|r| (r.subj.runs().len(), r.obj.runs().len()))
         };
+        let all_probe_pairs: Vec<(u64, u64)> = pre_pairs
+            .iter()
+            .chain(withdrawn_pairs.iter())
+            .copied()
+            .collect();
+        type OrderProbes = (Vec<Vec<[u64; 3]>>, Vec<Vec<[u64; 3]>>);
+        let probe_subj_and_obj = |c: &incremental::Closure| -> OrderProbes {
+            let hi = c.graph.len();
+            let subj_hits = all_probe_pairs
+                .iter()
+                .map(|&(f, _)| {
+                    let mut v: Vec<[u64; 3]> = c
+                        .graph
+                        .cands(Some(f), Some(default.0), None, 0, hi)
+                        .iter()
+                        .filter(|&id| c.graph.alive(id))
+                        .map(|id| c.graph.triple(id))
+                        .collect();
+                    v.sort_unstable();
+                    v
+                })
+                .collect();
+            let obj_hits = all_probe_pairs
+                .iter()
+                .map(|&(_, g)| {
+                    let mut v: Vec<[u64; 3]> = c
+                        .graph
+                        .cands(None, Some(default.0), Some(g), 0, hi)
+                        .iter()
+                        .filter(|&id| c.graph.alive(id))
+                        .map(|id| c.graph.triple(id))
+                        .collect();
+                    v.sort_unstable();
+                    v
+                })
+                .collect();
+            (subj_hits, obj_hits)
+        };
 
         // Probe exact peak with a small-step budget and capture the clean reference outcome.
         let probe_budget = Budget::new(Some(1 << 20));
@@ -6964,6 +6984,7 @@ mod default_geometry_changes_tests {
         )
         .unwrap();
         let peak_delta = probe_budget.peak() - base_used;
+        let fresh_probes = probe_subj_and_obj(&probe_closure);
         let fresh_outcome = (
             fresh_touched,
             snap_defaults(&probe_closure),
@@ -6977,15 +6998,19 @@ mod default_geometry_changes_tests {
         drop(probe_closure);
         assert_eq!(probe_budget.used(), 0);
 
-        // Place the tight limit strictly below the order-indexing peak (by ~2 KiB) so
-        // staging, defaults rebuild, cancel indexes, rows, and shard replacements all
-        // succeed and refusal fires inside derived-batch order indexing (`prepare_batch`).
-        let order_margin = N * size_of::<u32>();
+        // Pin the exact `rel_obj` order-index admission boundary inside `prepare_batch`:
+        // `rel_subj` retains `run_bytes` after releasing `sort_bytes(N)`, so `rel_obj`'s
+        // peak is `run_bytes` above `rel_subj`'s peak. Placing the limit `run_bytes / 2`
+        // below the full peak admits all row/shard/bitmap/defaults/cancel staging AND the
+        // complete `rel_subj` run, then refuses specifically on `rel_obj` order indexing.
+        let run_bytes = tier::run::Run::bytes_for(N);
+        let sort_bytes = tier::compact::sort_bytes(N);
         assert!(
-            peak_delta > order_margin * 2,
-            "expected substantial batch indexing peak (peak_delta={peak_delta})"
+            peak_delta > run_bytes * 2 + sort_bytes,
+            "expected peak_delta ({peak_delta}) > 2 * run_bytes ({}) + sort_bytes ({sort_bytes})",
+            run_bytes * 2
         );
-        let tight_limit = base_used + peak_delta - order_margin;
+        let tight_limit = base_used + peak_delta - (run_bytes / 2);
         let tight_budget = Budget::new(Some(tight_limit));
         let mut closure = make_warm_closure(&tight_budget);
         let used_before = tight_budget.used();
@@ -6995,6 +7020,7 @@ mod default_geometry_changes_tests {
         let graph_heap_before = closure.graph.heap_bytes();
         let rel_runs_before = rel_run_counts(&closure);
         let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+        let probes_before = probe_subj_and_obj(&closure);
         let mut ch = make_changes();
         let added_before = ch.base_added.clone();
         let removed_before = ch.base_removed.clone();
@@ -7007,7 +7033,7 @@ mod default_geometry_changes_tests {
             &tight_budget,
             &ReasonOptions::default(),
         )
-        .expect_err("tight budget inside derived-batch indexing must refuse");
+        .expect_err("tight budget at rel_obj order-index boundary must refuse");
         let mem_err = err
             .downcast_ref::<MemoryLimitExceeded>()
             .unwrap_or_else(|| panic!("expected MemoryLimitExceeded, got: {err:#}"));
@@ -7017,28 +7043,33 @@ mod default_geometry_changes_tests {
                 .contains("reconciling the GeoSPARQL default geometries"),
             "unexpected error context: {mem_err}"
         );
-        // Confirm execution progressed into derived-batch preparation/indexing before refusing.
+        // Confirm execution completed `rel_subj` order indexing and refused specifically
+        // at the `rel_obj` order-index admission boundary (above `peak_delta - run_bytes`,
+        // allowing for step-credit rounding difference between 1 MiB and tight budgets).
+        let rel_subj_floor = used_before + peak_delta - run_bytes;
         assert!(
-            tight_budget.peak() > used_before + peak_delta / 2,
-            "refusal should occur deep in derived-batch indexing (peak={}, used_before={}, peak_delta={})",
-            tight_budget.peak(),
-            used_before,
-            peak_delta
+            tight_budget.peak() >= rel_subj_floor.saturating_sub(512)
+                && tight_budget.peak() <= tight_limit
+                && tight_limit - tight_budget.peak() < run_bytes,
+            "expected refusal pinned at rel_obj order indexing (peak={}, rel_subj_floor={rel_subj_floor}, tight_limit={tight_limit}, run_bytes={run_bytes})",
+            tight_budget.peak()
         );
 
-        // Full atomicity check: live graph, runs, flags, defaults, and change vectors are untouched.
+        // Full atomicity check: live graph, runs, subject/object probes, flags, defaults,
+        // and change vectors are completely untouched.
         assert_eq!(snap_defaults(&closure), defaults_before);
         assert_eq!(closure.graph.len(), graph_len_before);
         assert_eq!(closure.graph.live(), graph_live_before);
         assert_eq!(closure.graph.heap_bytes(), graph_heap_before);
         assert_eq!(rel_run_counts(&closure), rel_runs_before);
         assert_eq!(closure.live().collect::<Vec<_>>(), live_before);
+        assert_eq!(probe_subj_and_obj(&closure), probes_before);
         assert_eq!(ch.base_added, added_before);
         assert_eq!(ch.base_removed, removed_before);
         drop(base);
 
         // Retry the SAME closure and change vectors on a sufficient budget and verify
-        // bit-for-bit identical output to a fresh run.
+        // bit-for-bit identical output and subject/object probe parity with the fresh run.
         let retry_budget = Budget::new(Some(1 << 20));
         closure.set_budget(&retry_budget).unwrap();
         assert_eq!(tight_budget.used(), 0, "no budget leak on refusal");
@@ -7061,6 +7092,47 @@ mod default_geometry_changes_tests {
             rel_run_counts(&closure),
         );
         assert_eq!(retry_outcome, fresh_outcome);
+        assert_eq!(probe_subj_and_obj(&closure), fresh_probes);
+        // Spot-check that killed pre-defaults are absent and restored defaults are present
+        // in both subject and object order probes.
+        for &(f, g) in &pre_pairs[..KILL_COUNT] {
+            assert!(
+                closure
+                    .graph
+                    .cands(Some(f), Some(default.0), None, 0, closure.graph.len())
+                    .iter()
+                    .all(|id| !closure.graph.alive(id))
+            );
+            assert!(
+                closure
+                    .graph
+                    .cands(None, Some(default.0), Some(g), 0, closure.graph.len())
+                    .iter()
+                    .all(|id| !closure.graph.alive(id))
+            );
+        }
+        for &(f, g) in &withdrawn_pairs {
+            assert_eq!(
+                closure
+                    .graph
+                    .cands(Some(f), Some(default.0), None, 0, closure.graph.len())
+                    .iter()
+                    .filter(|&id| closure.graph.alive(id))
+                    .map(|id| closure.graph.triple(id))
+                    .collect::<Vec<_>>(),
+                vec![[f, default.0, g]]
+            );
+            assert_eq!(
+                closure
+                    .graph
+                    .cands(None, Some(default.0), Some(g), 0, closure.graph.len())
+                    .iter()
+                    .filter(|&id| closure.graph.alive(id))
+                    .map(|id| closure.graph.triple(id))
+                    .collect::<Vec<_>>(),
+                vec![[f, default.0, g]]
+            );
+        }
         drop(retry_th);
         drop(retry_base);
         drop(closure);
@@ -7255,6 +7327,333 @@ mod default_geometry_changes_tests {
             assert_eq!(closure.live().collect::<Vec<_>>(), live_before);
             assert_eq!(ch.base_added, added_before);
             assert_eq!(ch.base_removed, removed_before);
+            drop(base);
+            drop(closure);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn default_geometry_changes_shard_tombstone_reuse_preserves_physical_accounting() {
+        // Reproduces hashbrown tombstone reuse across a 16/32 bucket sizing boundary:
+        // on a 32-bucket shard (nominal cap 28), inserting 27 entries leaves growth_left = 1,
+        // and killing 14 tombstone-producing entries drives `len = 13, capacity = 14` while
+        // keeping all 32 buckets physically allocated (`allocation_size()` unchanged).
+        // A non-grown `commit_batch` insert reusing a deleted slot bumps `capacity()` from
+        // 14 to 15 without reallocating; physical allocation tracking must not underflow.
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let (has, default) = geo_preds(&mut txn);
+        let dummy_p = intern(&mut txn, "http://ex.org/tomb_shard/p").0;
+
+        let mut shard0_seed: Vec<[u64; 3]> = Vec::new();
+        let mut shard0_candidates: Vec<(u64, u64)> = Vec::new();
+        let mut idx = 0usize;
+        while shard0_seed.len() < 256 || shard0_candidates.len() < 64 {
+            let s = intern(&mut txn, &format!("http://ex.org/tomb_shard/s/{idx}")).0;
+            let o = intern(&mut txn, &format!("http://ex.org/tomb_shard/o/{idx}")).0;
+            idx += 1;
+            let t_dummy = [s, dummy_p, o];
+            if shard0_seed.len() < 256 && graph::Graph::shard_of(&t_dummy) == 0 {
+                shard0_seed.push(t_dummy);
+            }
+            let t_def = [s, default.0, o];
+            if shard0_candidates.len() < 64 && graph::Graph::shard_of(&t_def) == 0 {
+                shard0_candidates.push((s, o));
+            }
+        }
+        // Populate `hasGeometry` for the candidate features so withdrawing their explicit
+        // default makes them synthetic defaults entering `closure.graph` via `to_add`.
+        for &(f, g) in &shard0_candidates {
+            txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let snap = store.snapshot();
+        let alloc_32 = sparkles_budget::sizes::table_bytes_for::<u32>(28);
+        assert_eq!(sparkles_budget::sizes::buckets(28), 32);
+        assert_eq!(sparkles_budget::sizes::buckets(14), 16);
+        assert_eq!(sparkles_budget::sizes::buckets(15), 32);
+
+        // Pick a candidate whose insertion into a 13-live / cap-14 (`growth_left == 1`)
+        // 32-bucket shard reuses a DELETED tombstone slot (so `capacity()` jumps 14 -> 15
+        // without reallocating).
+        let mut found_boundary_jump = false;
+        for &(cand_f, cand_g) in &shard0_candidates {
+            let budget = Budget::new(Some(1 << 20));
+            let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+            let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+            let mut graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
+            // Fill shard 0 to 27 live entries (32 buckets, growth_left = 1, capacity = 28).
+            graph
+                .try_add_batch(shard0_seed[..27].iter().copied())
+                .unwrap();
+            let (len, cap, alloc) = graph.index_shard_stats(0);
+            assert_eq!(len, 27);
+            assert_eq!(cap, 28);
+            assert_eq!(alloc, alloc_32);
+
+            // Churn shard 0 while keeping `growth_left == 1` (`len == cap - 1`) until
+            // tombstones drive `len == 13, capacity == 14` with all 32 buckets live.
+            let mut live_seed: Vec<usize> = (0..27).collect();
+            let mut next_seed = 27usize;
+            let mut cursor = 0usize;
+            while cursor < live_seed.len() && next_seed < shard0_seed.len() {
+                let (cur_len, cur_cap, cur_alloc) = graph.index_shard_stats(0);
+                assert_eq!(cur_alloc, alloc_32);
+                if cur_cap == 14 && cur_len == 13 {
+                    break;
+                }
+                let kill_idx = live_seed[cursor];
+                cursor += 1;
+                graph.kill(&shard0_seed[kill_idx]).unwrap();
+                while next_seed < shard0_seed.len() {
+                    let (l, c, a) = graph.index_shard_stats(0);
+                    assert_eq!(a, alloc_32);
+                    if c - l <= 1 {
+                        break;
+                    }
+                    graph.try_add_batch([shard0_seed[next_seed]]).unwrap();
+                    live_seed.push(next_seed);
+                    next_seed += 1;
+                }
+            }
+            let (len_before, cap_before, alloc_before) = graph.index_shard_stats(0);
+            assert_eq!(
+                (len_before, cap_before, alloc_before),
+                (13, 14, alloc_32),
+                "expected 32-bucket shard with 13 live entries and capacity 14 (growth_left=1)"
+            );
+
+            let mut closure = incremental::Closure::new(graph, terms).unwrap();
+            closure.defaults = Some(incremental::Defaults::new(default.0, FxHashMap::default()));
+            closure.put_lookups(lookups::Lookups::new(&budget, 0));
+            closure.settle().unwrap();
+            let base = closure.graph.base_arc().unwrap();
+            let mut ch = maintain::Changes {
+                base_removed: vec![[cand_f, default.0, cand_g]],
+                ..Default::default()
+            };
+            let (touched, th) = default_geometry_changes(
+                &base,
+                &mut closure,
+                &mut ch,
+                &budget,
+                &ReasonOptions::default(),
+            )
+            .expect("tombstone reuse across 14->15 capacity boundary must not underflow");
+            assert_eq!(touched, vec![[cand_f, default.0, cand_g]]);
+            let (len_after, cap_after, alloc_after) = closure.graph.index_shard_stats(0);
+            assert_eq!(len_after, 14);
+            assert_eq!(alloc_after, alloc_32);
+            closure.try_settle().unwrap();
+            drop(th);
+            drop(base);
+            drop(closure);
+            assert_eq!(budget.used(), 0);
+            if cap_after == 15 {
+                found_boundary_jump = true;
+                break;
+            }
+        }
+        assert!(
+            found_boundary_jump,
+            "expected at least one shard-0 candidate to reuse a tombstone and bump capacity 14 -> 15"
+        );
+    }
+
+    #[test]
+    fn default_geometry_changes_cancellation_polls_filtered_scan_and_large_preparation() {
+        // 1. Filtered-out scan: thousands of rows in an excluded named graph must still
+        //    poll cancellation via `Base::for_each_metered` before the callback runs.
+        {
+            const EXCLUDED_ROWS: usize = 3_500;
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, _default) = geo_preds(&mut txn);
+            let included = intern(&mut txn, "http://ex.org/cancel_in");
+            let excluded = intern(&mut txn, "http://ex.org/cancel_excl");
+            for i in 0..EXCLUDED_ROWS {
+                let f = intern(&mut txn, &format!("http://ex.org/excl_f/{i}"));
+                let g = intern(&mut txn, &format!("http://ex.org/excl_g/{i}"));
+                txn.insert([f, has, g, excluded]).unwrap();
+            }
+            let f_in = intern(&mut txn, "http://ex.org/incl_f");
+            let g_in = intern(&mut txn, "http://ex.org/incl_g");
+            txn.insert([f_in, has, g_in, included]).unwrap();
+            txn.commit().unwrap();
+
+            let snap = store.snapshot();
+            let budget = Budget::new(Some(4 << 20));
+            let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+            let base = facts::Base::new(snap.clone(), &[included]).unwrap();
+
+            // Confirm metered scanning over the excluded graph triggers multiple polls (> 3
+            // for 3,500 rows with METER_BATCH = 1,024) even though only 1 row is visible.
+            let mut metered_polls = 0usize;
+            let (_got, gh) = default_geometries_controlled(&base, &terms, &budget, || {
+                metered_polls += 1;
+                Ok(())
+            })
+            .unwrap();
+            drop(gh);
+            assert!(
+                metered_polls >= 6,
+                "expected raw-row metered polls across excluded graph, got {metered_polls}"
+            );
+
+            // Cancel mid-way through the filtered-out scan in restored `default_geometry_changes_controlled`.
+            let graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
+            let mut closure = incremental::Closure::new(graph, terms).unwrap();
+            closure.defaults = None;
+            closure.put_lookups(lookups::Lookups::new(&budget, 0));
+            closure.settle().unwrap();
+            let base_arc = closure.graph.base_arc().unwrap();
+            let mut ch = maintain::Changes {
+                base_added: vec![[f_in.0, has.0, g_in.0]],
+                ..Default::default()
+            };
+            let used_before = budget.used();
+            let added_before = ch.base_added.clone();
+            let mut polls = 0usize;
+            let err = default_geometry_changes_controlled(
+                &base_arc,
+                &mut closure,
+                &mut ch,
+                &budget,
+                || {
+                    polls += 1;
+                    // Entry + geo_ids + feature probes + first few metered raw-row ticks
+                    // inside the restored `default_geometries_controlled` scan.
+                    if polls >= 9 {
+                        anyhow::bail!("reasoning cancelled");
+                    }
+                    Ok(())
+                },
+            )
+            .expect_err("filtered-out scan must abort on cancellation");
+            assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+            assert!(closure.defaults.is_none());
+            assert_eq!(ch.base_added, added_before);
+            assert_eq!(budget.used(), used_before);
+            drop(base_arc);
+            drop(closure);
+            assert_eq!(budget.used(), 0);
+        }
+
+        // 2. Large preparation stage: shard copy + order sort/merge (`compact::sorted_controlled`
+        //    and `compact::merged_controlled`) poll cancellation mid-preparation without
+        //    mutating live graph state, and retry identically.
+        {
+            const BATCH: usize = 1_500;
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let mut pairs = Vec::with_capacity(BATCH);
+            for i in 0..BATCH {
+                let f = intern(&mut txn, &format!("http://ex.org/large_prep_f/{i}")).0;
+                let g = intern(&mut txn, &format!("http://ex.org/large_prep_g/{i}")).0;
+                txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
+                pairs.push((f, g));
+            }
+            // Seed two existing runs below the compaction floor so `prepare_batch` also
+            // exercises `compact::merged_controlled` during preparation.
+            let mut seed_runs = Vec::with_capacity(600);
+            for i in 0..600 {
+                let f = intern(&mut txn, &format!("http://ex.org/large_seed_f/{i}")).0;
+                let g = intern(&mut txn, &format!("http://ex.org/large_seed_g/{i}")).0;
+                seed_runs.push([f, default.0, g]);
+            }
+            txn.commit().unwrap();
+            let snap = store.snapshot();
+
+            let make_large_closure = |budget: &Arc<Budget>| {
+                let terms = Terms::new_in(snap.clone(), budget).unwrap();
+                let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+                let mut graph = graph::Graph::with_base_in(Arc::new(base), budget).unwrap();
+                // Two runs + floor = u32::MAX triggers `Order::compaction` during `prepare_batch`.
+                graph
+                    .try_add_batch(seed_runs[..300].iter().copied())
+                    .unwrap();
+                graph
+                    .try_add_batch(seed_runs[300..].iter().copied())
+                    .unwrap();
+                graph.set_compaction_floor(u32::MAX);
+                let mut closure = incremental::Closure::new(graph, terms).unwrap();
+                closure.defaults =
+                    Some(incremental::Defaults::new(default.0, FxHashMap::default()));
+                closure.put_lookups(lookups::Lookups::new(budget, 0));
+                closure.settle().unwrap();
+                closure
+            };
+            let make_ch = || maintain::Changes {
+                base_removed: pairs.iter().map(|&(f, g)| [f, default.0, g]).collect(),
+                ..Default::default()
+            };
+
+            let ref_budget = Budget::new(Some(8 << 20));
+            let mut ref_closure = make_large_closure(&ref_budget);
+            let ref_base = ref_closure.graph.base_arc().unwrap();
+            let mut ref_ch = make_ch();
+            let mut total_polls = 0usize;
+            let (ref_touched, ref_th) = default_geometry_changes_controlled(
+                &ref_base,
+                &mut ref_closure,
+                &mut ref_ch,
+                &ref_budget,
+                || {
+                    total_polls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let ref_live: Vec<([u64; 3], bool)> = ref_closure.live().collect();
+            drop(ref_th);
+            drop(ref_base);
+            drop(ref_closure);
+            assert_eq!(ref_budget.used(), 0);
+
+            // Cancel deep inside `prepare_batch` (last 10% of polls, inside order merge/sort).
+            let cancel_at = total_polls - (total_polls / 10).max(2);
+            let budget = Budget::new(Some(8 << 20));
+            let mut closure = make_large_closure(&budget);
+            let base = closure.graph.base_arc().unwrap();
+            let mut ch = make_ch();
+            let used_before = budget.used();
+            let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+            let len_before = closure.graph.len();
+            let heap_before = closure.graph.heap_bytes();
+            let removed_before = ch.base_removed.clone();
+
+            let mut polls = 0usize;
+            let err =
+                default_geometry_changes_controlled(&base, &mut closure, &mut ch, &budget, || {
+                    polls += 1;
+                    if polls >= cancel_at {
+                        anyhow::bail!("reasoning cancelled");
+                    }
+                    Ok(())
+                })
+                .expect_err("cancellation inside large prepare_batch must abort");
+            assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+            assert_eq!(polls, cancel_at);
+            assert_eq!(closure.graph.len(), len_before);
+            assert_eq!(closure.graph.heap_bytes(), heap_before);
+            assert_eq!(closure.live().collect::<Vec<_>>(), live_before);
+            assert_eq!(ch.base_removed, removed_before);
+            assert_eq!(budget.used(), used_before);
+
+            let (retry_touched, retry_th) = default_geometry_changes(
+                &base,
+                &mut closure,
+                &mut ch,
+                &budget,
+                &ReasonOptions::default(),
+            )
+            .expect("retry after large-preparation cancellation must succeed");
+            assert_eq!(retry_touched, ref_touched);
+            assert_eq!(closure.live().collect::<Vec<_>>(), ref_live);
+            drop(retry_th);
             drop(base);
             drop(closure);
             assert_eq!(budget.used(), 0);

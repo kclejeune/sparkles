@@ -1227,7 +1227,7 @@ fn prepare_order_update(
         commit_held
             .try_grow(run_max_bytes)
             .map_err(|e| e.with_context(ctx.into()))?;
-        let run = compact::merged(runs, existing_key, keep);
+        let run = compact::merged_controlled(runs, existing_key, keep, check)?;
         let run_actual_bytes = run.heap_bytes();
         if run_max_bytes > run_actual_bytes {
             commit_held.shrink(run_max_bytes - run_actual_bytes);
@@ -1238,7 +1238,7 @@ fn prepare_order_update(
             scratch_held
                 .try_grow(gone_bytes)
                 .map_err(|e| e.with_context(ctx.into()))?;
-            let gone = compact::dropped_keys(runs, existing_key, keep, dropped);
+            let gone = compact::dropped_keys_controlled(runs, existing_key, keep, dropped, check)?;
             let still_held = |k: u64| {
                 run.holds(k, existing_key)
                     || order.runs()[..which.start]
@@ -1248,7 +1248,15 @@ fn prepare_order_update(
                         .iter()
                         .any(|r| r.holds(k, existing_key))
             };
-            let fresh_ghosts = gone.iter().filter(|&&k| !still_held(k)).count();
+            let mut fresh_ghosts = 0usize;
+            for (i, &k) in gone.iter().enumerate() {
+                if i & 0x3FF == 0 {
+                    check()?;
+                }
+                if !still_held(k) {
+                    fresh_ghosts += 1;
+                }
+            }
             let merged_ghosts = if fresh_ghosts > 0 {
                 let cap_len = order.ghosts().len() + fresh_ghosts;
                 commit_held
@@ -1257,7 +1265,12 @@ fn prepare_order_update(
                 let mut all_ghosts = Vec::with_capacity(cap_len);
                 let mut new_iter = gone.iter().copied().filter(|&k| !still_held(k)).peekable();
                 let mut old_iter = order.ghosts().iter().copied().peekable();
+                let mut merge_ticks = 0usize;
                 loop {
+                    if merge_ticks & 0x3FF == 0 {
+                        check()?;
+                    }
+                    merge_ticks += 1;
                     let k = match (old_iter.peek(), new_iter.peek()) {
                         (Some(&a), Some(&b)) if a < b => old_iter.next(),
                         (Some(&a), Some(&b)) if b < a => new_iter.next(),
@@ -1302,24 +1315,34 @@ fn prepare_order_update(
         .try_grow(Run::bytes_for(n))
         .map_err(|e| e.with_context(ctx.into()))?;
     let (run, fresh) = match (existing, &compact) {
-        (None, _) => compact::sorted(new_ids, new_key, true, &|_| true),
-        (Some(order), None) => compact::sorted(new_ids, new_key, order.is_new(), &|k| {
-            !order.holds(k, existing_key)
-        }),
+        (None, _) => compact::sorted_controlled(new_ids, new_key, true, &|_| true, check)?,
+        (Some(order), None) => compact::sorted_controlled(
+            new_ids,
+            new_key,
+            order.is_new(),
+            &|k| !order.holds(k, existing_key),
+            check,
+        )?,
         (Some(order), Some(pc)) => {
             let ghosts = pc.new_ghosts.as_deref().unwrap_or(order.ghosts());
             let is_new =
                 pc.run.len() == 0 && order.runs().len() == pc.which.len() && ghosts.is_empty();
-            compact::sorted(new_ids, new_key, is_new, &|k| {
-                !(pc.run.holds(k, existing_key)
-                    || order.runs()[..pc.which.start]
-                        .iter()
-                        .any(|r| r.holds(k, existing_key))
-                    || order.runs()[pc.which.end..]
-                        .iter()
-                        .any(|r| r.holds(k, existing_key))
-                    || ghosts.binary_search(&k).is_ok())
-            })
+            compact::sorted_controlled(
+                new_ids,
+                new_key,
+                is_new,
+                &|k| {
+                    !(pc.run.holds(k, existing_key)
+                        || order.runs()[..pc.which.start]
+                            .iter()
+                            .any(|r| r.holds(k, existing_key))
+                        || order.runs()[pc.which.end..]
+                            .iter()
+                            .any(|r| r.holds(k, existing_key))
+                        || ghosts.binary_search(&k).is_ok())
+                },
+                check,
+            )?
         }
     };
     scratch_held.shrink(sort_scratch);
