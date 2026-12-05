@@ -31,7 +31,7 @@ use sparkles_core::sparql::output::{OutputBudget, OutputReservation};
 use sparkles_core::store::Snapshot;
 use sparkles_core::validation::DataGraph;
 use sparkles_core::{Budget as Exceeded, BudgetKind};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -156,105 +156,188 @@ struct CachedNeigh {
 
 static NEXT_NEIGH_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Number of nested `NeighCache` pins tracked inline per thread with zero heap allocation.
-const INLINE_PIN_SLOTS: usize = 16;
-
-struct LocalPinStack {
-    slots: [u64; INLINE_PIN_SLOTS],
-    len: usize,
-    overflow: usize,
-}
-
-impl LocalPinStack {
-    const fn new() -> Self {
-        Self {
-            slots: [0; INLINE_PIN_SLOTS],
-            len: 0,
-            overflow: 0,
-        }
-    }
-
-    fn push(&mut self, cache_id: u64) -> bool {
-        if self.len < INLINE_PIN_SLOTS {
-            self.slots[self.len] = cache_id;
-            self.len += 1;
-            true
-        } else {
-            self.overflow = self.overflow.saturating_add(1);
-            false
-        }
-    }
-
-    fn pop(&mut self, cache_id: u64, in_slots: bool) {
-        if in_slots {
-            if let Some(pos) = self.slots[..self.len]
-                .iter()
-                .rposition(|&id| id == cache_id)
-            {
-                self.len -= 1;
-                self.slots[pos] = self.slots[self.len];
-            }
-        } else {
-            self.overflow = self.overflow.saturating_sub(1);
-        }
-    }
-
-    fn has(&self, cache_id: u64) -> bool {
-        self.overflow > 0 || self.slots[..self.len].contains(&cache_id)
-    }
-
-    #[cfg(test)]
-    fn total_depth(&self) -> usize {
-        self.len + self.overflow
-    }
+/// Intrusive stack-frame node recording one borrowed `Arc<CachedNeigh>` on the current
+/// thread. Never moved once linked into `LOCAL_PIN_HEAD`, immutable after creation, and
+/// unlinked via `with_local_pin`'s drop guard before the stack frame exits.
+struct LocalPinNode {
+    cache_id: u64,
+    prev: *const LocalPinNode,
 }
 
 thread_local! {
-    /// Zero-allocation, cache-scoped stack of borrowed `Arc<CachedNeigh>` pins currently
-    /// held on this thread's stack inside `Env::shape`.
-    static LOCAL_CACHE_PINS: RefCell<LocalPinStack> = const { RefCell::new(LocalPinStack::new()) };
+    /// Head of the current thread's intrusive stack of active `LocalPinNode`s
+    /// (zero heap allocations, exact per-`cache_id` identity at arbitrary nesting depth).
+    static LOCAL_PIN_HEAD: Cell<*const LocalPinNode> = const { Cell::new(std::ptr::null()) };
 }
 
-#[inline]
-fn has_local_pin(cache_id: u64) -> bool {
-    LOCAL_CACHE_PINS.with(|pins| pins.borrow().has(cache_id))
+fn pin_list_contains(mut head: *const LocalPinNode, cache_id: u64) -> bool {
+    while !head.is_null() {
+        // SAFETY: Every `LocalPinNode` reachable from `LOCAL_PIN_HEAD` (or from a live
+        // `WaitNode::pin_head` while `WAIT_GRAPH` is locked) lives on an active stack
+        // frame and is immutable until after its drop guard unlinks it.
+        let node = unsafe { &*head };
+        if node.cache_id == cache_id {
+            return true;
+        }
+        head = node.prev;
+    }
+    false
 }
 
 #[cfg(test)]
-#[inline]
+fn has_local_pin(cache_id: u64) -> bool {
+    pin_list_contains(LOCAL_PIN_HEAD.with(Cell::get), cache_id)
+}
+
+#[cfg(test)]
 fn local_pin_depth() -> usize {
-    LOCAL_CACHE_PINS.with(|pins| pins.borrow().total_depth())
+    let mut head = LOCAL_PIN_HEAD.with(Cell::get);
+    let mut depth = 0usize;
+    while !head.is_null() {
+        // SAFETY: `LOCAL_PIN_HEAD` only points to live stack-allocated `LocalPinNode`s.
+        let node = unsafe { &*head };
+        depth += 1;
+        head = node.prev;
+    }
+    depth
 }
 
-/// Panic-safe, zero-allocation RAII guard registering a borrowed `Arc<CachedNeigh>` for
-/// `cache_id` on the current thread so reentrant `Read` callbacks on the same cache never
-/// wait on pins held by the same thread or by peer threads in a wait cycle, while
-/// independent caches remain free to wait cooperatively for their own peers.
-struct LocalPinGuard {
-    cache_id: u64,
-    in_slots: bool,
-    entry: Option<Arc<CachedNeigh>>,
+/// Run `f` with `cache_id` linked onto the current thread's stack-allocated pin list.
+/// Guarantees zero heap allocation, no moves after linking, and panic-safe unlinking
+/// before the stack node goes out of scope.
+fn with_local_pin<R>(cache_id: u64, f: impl FnOnce() -> R) -> R {
+    struct UnlinkGuard {
+        prev: *const LocalPinNode,
+    }
+    impl Drop for UnlinkGuard {
+        fn drop(&mut self) {
+            LOCAL_PIN_HEAD.with(|head| head.set(self.prev));
+        }
+    }
+    let prev = LOCAL_PIN_HEAD.with(Cell::get);
+    let node = LocalPinNode { cache_id, prev };
+    let node_ptr: *const LocalPinNode = &node;
+    LOCAL_PIN_HEAD.with(|head| head.set(node_ptr));
+    // Declared AFTER `node` so `_unlink` always restores `LOCAL_PIN_HEAD` before `node` drops.
+    let _unlink = UnlinkGuard { prev };
+    f()
 }
 
-impl LocalPinGuard {
-    fn new(cache_id: u64, entry: Arc<CachedNeigh>) -> Self {
-        let in_slots = LOCAL_CACHE_PINS.with(|pins| pins.borrow_mut().push(cache_id));
-        Self {
-            cache_id,
-            in_slots,
-            entry: Some(entry),
+/// Stack-allocated node representing one thread blocked in `wait_for_reader_release`
+/// waiting for `waiting_for` while holding the `LocalPinNode` chain rooted at `pin_head`.
+/// Linked into `WAIT_GRAPH` only on the cold memory-pressure wait path and unlinked before
+/// the stack frame exits.
+struct WaitNode {
+    waiting_for: u64,
+    pin_head: *const LocalPinNode,
+    next: Cell<*const WaitNode>,
+    visit_epoch: Cell<u64>,
+    bfs_next: Cell<*const WaitNode>,
+}
+
+/// Process-global intrusive wait-for graph protected by `WAIT_GRAPH` mutex (touched only
+/// on the cold memory-pressure wait path, zero heap allocation). Detects both same-cache
+/// self-cycles and arbitrary N-thread cross-cache wait cycles.
+struct WaitGraph {
+    head: *const WaitNode,
+    epoch: u64,
+}
+
+// SAFETY: `WaitGraph` is only ever accessed while holding `WAIT_GRAPH`, and every
+// `WaitNode` plus its thread's immutable `LocalPinNode` chain remains live on its owner
+// thread's stack until the owner removes it under `WAIT_GRAPH`.
+unsafe impl Send for WaitGraph {}
+
+static WAIT_GRAPH: Mutex<WaitGraph> = Mutex::new(WaitGraph {
+    head: std::ptr::null(),
+    epoch: 0,
+});
+
+impl WaitGraph {
+    fn unlink(&mut self, target: *const WaitNode) {
+        if std::ptr::eq(self.head, target) {
+            // SAFETY: `target` is live on the caller's stack while `WAIT_GRAPH` is locked.
+            self.head = unsafe { (*target).next.get() };
+            return;
+        }
+        let mut cur = self.head;
+        while !cur.is_null() {
+            // SAFETY: Every linked `WaitNode` is live on its owner's stack under `WAIT_GRAPH`.
+            let next = unsafe { (*cur).next.get() };
+            if std::ptr::eq(next, target) {
+                let after = unsafe { (*target).next.get() };
+                unsafe { (*cur).next.set(after) };
+                return;
+            }
+            cur = next;
         }
     }
 
-    fn data(&self) -> &CachedNeighData {
-        &self.entry.as_ref().expect("local pin live").data
-    }
-}
+    /// Would adding a wait edge from a thread holding `caller_pins` to `target_cache`
+    /// form a directed wait-for cycle with currently blocked threads?
+    fn would_deadlock(&mut self, target_cache: u64, caller_pins: *const LocalPinNode) -> bool {
+        if pin_list_contains(caller_pins, target_cache) {
+            return true;
+        }
+        if caller_pins.is_null() {
+            // A thread holding no pins cannot close any cycle in the wait-for graph.
+            return false;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+        }
+        let epoch = self.epoch;
+        let mut stack_head: *const WaitNode = std::ptr::null();
 
-impl Drop for LocalPinGuard {
-    fn drop(&mut self) {
-        LOCAL_CACHE_PINS.with(|pins| pins.borrow_mut().pop(self.cache_id, self.in_slots));
-        drop(self.entry.take());
+        let mut cur = self.head;
+        while !cur.is_null() {
+            // SAFETY: Every linked `WaitNode` and its `pin_head` are live under `WAIT_GRAPH`.
+            let node = unsafe { &*cur };
+            if pin_list_contains(node.pin_head, target_cache) {
+                node.visit_epoch.set(epoch);
+                node.bfs_next.set(stack_head);
+                stack_head = cur;
+            }
+            cur = node.next.get();
+        }
+
+        while !stack_head.is_null() {
+            // SAFETY: `stack_head` is a live `WaitNode` protected by `WAIT_GRAPH`.
+            let popped = unsafe { &*stack_head };
+            stack_head = popped.bfs_next.get();
+            let next_cache = popped.waiting_for;
+            if pin_list_contains(caller_pins, next_cache) {
+                return true;
+            }
+            let mut scan = self.head;
+            while !scan.is_null() {
+                let candidate = unsafe { &*scan };
+                if candidate.visit_epoch.get() != epoch
+                    && pin_list_contains(candidate.pin_head, next_cache)
+                {
+                    candidate.visit_epoch.set(epoch);
+                    candidate.bfs_next.set(stack_head);
+                    stack_head = scan;
+                }
+                scan = candidate.next.get();
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn contains_cache(&self, cache_id: u64) -> bool {
+        let mut cur = self.head;
+        while !cur.is_null() {
+            // SAFETY: Every linked `WaitNode` is live on its owner's stack under `WAIT_GRAPH`.
+            let node = unsafe { &*cur };
+            if node.waiting_for == cache_id || pin_list_contains(node.pin_head, cache_id) {
+                return true;
+            }
+            cur = node.next.get();
+        }
+        false
     }
 }
 
@@ -797,6 +880,49 @@ impl NeighCache {
         limits: &Limits,
         memory: &OutputBudget,
     ) -> sparkles_core::Result<bool> {
+        limits.check()?;
+        memory.check()?;
+        // Fast check under `drain.mu` before touching the global wait-graph mutex.
+        {
+            let _g = self.drain.mu.lock();
+            if self.drain.generation() != gen_before {
+                return Ok(true);
+            }
+            if self.live_payload_bytes.load(Ordering::Acquire) == 0 {
+                return Ok(false);
+            }
+        }
+        let caller_pins = LOCAL_PIN_HEAD.with(Cell::get);
+        let wait_node = WaitNode {
+            waiting_for: self.id,
+            pin_head: caller_pins,
+            next: Cell::new(std::ptr::null()),
+            visit_epoch: Cell::new(0),
+            bfs_next: Cell::new(std::ptr::null()),
+        };
+        let wait_ptr: *const WaitNode = &wait_node;
+        {
+            let mut graph = WAIT_GRAPH.lock();
+            if graph.would_deadlock(self.id, caller_pins) {
+                // Waiting on `self.id` while holding `caller_pins` would form a self-cycle
+                // or cross-cache wait cycle with currently blocked threads. Return
+                // immediately so this call unwinds and releases its pins.
+                return Ok(false);
+            }
+            wait_node.next.set(graph.head);
+            graph.head = wait_ptr;
+        }
+        struct WaitUnlinkGuard {
+            node: *const WaitNode,
+        }
+        impl Drop for WaitUnlinkGuard {
+            fn drop(&mut self) {
+                WAIT_GRAPH.lock().unlink(self.node);
+            }
+        }
+        // Declared AFTER `wait_node` so it always unlinks before `wait_node` leaves the stack.
+        let _unlink = WaitUnlinkGuard { node: wait_ptr };
+
         loop {
             limits.check()?;
             memory.check()?;
@@ -804,13 +930,7 @@ impl NeighCache {
             if self.drain.generation() != gen_before {
                 return Ok(true);
             }
-            if has_local_pin(self.id) || self.live_payload_bytes.load(Ordering::Acquire) == 0 {
-                // Either all pinned cache payloads on this cache have drained, or this
-                // thread already holds a borrowed pin on THIS cache (e.g. a reentrant
-                // `Read` callback calling `env.term()`). Never wait on peer pins of the
-                // same cache that may be waiting on ours; return immediately so this call
-                // unwinds and releases our pin. Pins held on unrelated caches do not
-                // suppress cooperative waiting here.
+            if self.live_payload_bytes.load(Ordering::Acquire) == 0 {
                 return Ok(false);
             }
             #[cfg(test)]
@@ -1398,7 +1518,7 @@ impl<'a> Env<'a> {
         let fetched = if let Some(entry) = self.neigh_cache.get(key) {
             match &entry.data {
                 CachedNeighData::FailFast => return Ok(Tri::False),
-                CachedNeighData::Ok(_) => Some(LocalPinGuard::new(self.neigh_cache.id(), entry)),
+                CachedNeighData::Ok(_) => Some(entry),
             }
         } else {
             let outcome = neigh::fetch(self.data, &self.plan, node, sid, &mut w.neigh)?;
@@ -1410,15 +1530,14 @@ impl<'a> Env<'a> {
             None
         };
         let mut cache_gen = self.neigh_cache.reclaim_generation();
-        let matched = {
-            let neigh = match &fetched {
-                Some(pin) => match pin.data() {
-                    CachedNeighData::Ok(n) => n,
-                    CachedNeighData::FailFast => unreachable!(),
-                },
-                None => &w.neigh,
-            };
-            self.match_shape(shape, flat_each_of, neigh, read, &mut w.cx)
+        let matched = match &fetched {
+            Some(entry) => match &entry.data {
+                CachedNeighData::Ok(n) => with_local_pin(self.neigh_cache.id(), || {
+                    self.match_shape(shape, flat_each_of, n, read, &mut w.cx)
+                }),
+                CachedNeighData::FailFast => unreachable!(),
+            },
+            None => self.match_shape(shape, flat_each_of, &w.neigh, read, &mut w.cx),
         };
         match matched {
             Err(err) if is_memory_budget_error(&err) => {
@@ -3932,37 +4051,88 @@ mod tests {
         let _hold_b = root_b.budget().reserve(free_b - 3000).unwrap();
 
         let env_b_ref = &env_b;
+        let node_a_id = iri_id(&snap, "nodeA");
+        let target_id = iri_id(&snap, "target");
         let b_outcome: RefCell<Option<anyhow::Result<Tri>>> = RefCell::new(None);
-        let a_still_pinned_after_b = std::cell::Cell::new(false);
+        let a_still_pinned_after_b = Cell::new(false);
+        const NESTED_A_DEPTH: usize = 20;
+
+        #[allow(clippy::too_many_arguments)]
+        fn nested_eval_a(
+            depth: usize,
+            env_a: &Env<'_>,
+            env_b: &Env<'_>,
+            snap: &Arc<Snapshot>,
+            outer_a_se: SeId,
+            target_se: SeId,
+            node_a: Id,
+            target_id: Id,
+            b_outcome: &RefCell<Option<anyhow::Result<Tri>>>,
+            a_still_pinned_after_b: &Cell<bool>,
+        ) -> anyhow::Result<Tri> {
+            let mut w_a = Worker::new(&env_a.registry, snap);
+            let read_a = |_: Id, _: PairKind| {
+                if b_outcome.borrow().is_none() {
+                    if depth < NESTED_A_DEPTH {
+                        let r = nested_eval_a(
+                            depth + 1,
+                            env_a,
+                            env_b,
+                            snap,
+                            outer_a_se,
+                            target_se,
+                            node_a,
+                            target_id,
+                            b_outcome,
+                            a_still_pinned_after_b,
+                        );
+                        assert_eq!(r.unwrap(), Tri::True);
+                    } else {
+                        assert_eq!(local_pin_depth(), NESTED_A_DEPTH);
+                        assert!(has_local_pin(env_a.neigh_cache.id()));
+                        assert!(!has_local_pin(env_b.neigh_cache.id()));
+                        assert!(env_a.neigh_cache.live_payload_bytes() > 0);
+                        let mut w_b = Worker::new(&env_b.registry, snap);
+                        let allow_all = |_: Id, _: PairKind| Tri::True;
+                        let res = env_b.eval(target_se, target_id, &allow_all, &mut w_b);
+                        a_still_pinned_after_b.set(
+                            local_pin_depth() == NESTED_A_DEPTH
+                                && has_local_pin(env_a.neigh_cache.id())
+                                && env_a.neigh_cache.live_payload_bytes() > 0,
+                        );
+                        *b_outcome.borrow_mut() = Some(res);
+                    }
+                }
+                Tri::True
+            };
+            env_a.eval(outer_a_se, node_a, &read_a, &mut w_a)
+        }
+
         let env_a_eval = std::thread::scope(|scope| {
             let peer = scope.spawn(move || {
                 let start = Instant::now();
                 while env_b_ref.neigh_cache.wait_entries() == 0 {
                     assert!(
                         start.elapsed() < Duration::from_secs(5),
-                        "timed out waiting for Env B to register cooperative wait while Env A is pinned"
+                        "timed out waiting for Env B to register cooperative wait while 20 Env A pins are live"
                     );
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 drop(reader_b);
             });
 
-            let read_a = |_: Id, _: PairKind| {
-                if b_outcome.borrow().is_none() {
-                    assert!(has_local_pin(env_a.neigh_cache.id()));
-                    assert!(!has_local_pin(env_b.neigh_cache.id()));
-                    assert!(env_a.neigh_cache.live_payload_bytes() > 0);
-                    let mut w_b = Worker::new(&env_b.registry, &snap);
-                    let res = env_b.eval(target_se, iri_id(&snap, "target"), &allow_all, &mut w_b);
-                    a_still_pinned_after_b.set(
-                        has_local_pin(env_a.neigh_cache.id())
-                            && env_a.neigh_cache.live_payload_bytes() > 0,
-                    );
-                    *b_outcome.borrow_mut() = Some(res);
-                }
-                Tri::True
-            };
-            let eval_a = env_a.eval(outer_a_se, iri_id(&snap, "nodeA"), &read_a, &mut w_a);
+            let eval_a = nested_eval_a(
+                1,
+                &env_a,
+                &env_b,
+                &snap,
+                outer_a_se,
+                target_se,
+                node_a_id,
+                target_id,
+                &b_outcome,
+                &a_still_pinned_after_b,
+            );
             peer.join().expect("B peer thread panicked");
             eval_a
         });
@@ -3970,7 +4140,7 @@ mod tests {
         assert_eq!(env_a_eval.unwrap(), Tri::True);
         assert!(
             a_still_pinned_after_b.get(),
-            "Env A's pin must remain live while Env B waits and succeeds"
+            "all 20 nested Env A pins must remain live while Env B waits and succeeds"
         );
         assert_eq!(
             b_outcome
@@ -3978,11 +4148,198 @@ mod tests {
                 .expect("callback must run Env B")
                 .unwrap(),
             Tri::True,
-            "Env B must wait cooperatively for its peer and succeed"
+            "Env B must wait cooperatively for its peer and succeed even past 16 nested A pins"
         );
         assert!(env_b.neigh_cache.wait_entries() > 0);
         assert_eq!(env_b.neigh_cache.live_bytes(), 0);
         assert_eq!(local_pin_depth(), 0);
+    }
+
+    #[test]
+    fn two_thread_cross_cache_reentrant_term_breaks_deadlock_without_timeout() {
+        // Round 9 P2 #2: two threads hold warm cache pins on separate environments A and B
+        // with independent OutputRoots and NO deadline/timeout. Synchronize their `Read`
+        // callbacks so A's callback calls `B.term()` while B's calls `A.term()`. The
+        // global wait-graph must detect the two-cache cycle immediately so one thread
+        // breaks the cycle with `BudgetExceeded(Memory)`, releases its pin, and wakes the
+        // other thread's `term()` to succeed without relying on any timeout.
+        let mut ttl = String::new();
+        for node in ["nodeA", "nodeB"] {
+            ttl.push_str(&format!("ex:{node}"));
+            for i in 1..=200 {
+                if i == 1 {
+                    ttl.push_str(&format!(" ex:p ex:v{i}"));
+                } else {
+                    ttl.push_str(&format!(" , ex:v{i}"));
+                }
+            }
+            ttl.push_str(" .\n");
+        }
+        ttl.push_str("ex:v1 ex:tag 1 .\n");
+        let snap = make_store(&ttl);
+        let schema = make_schema(
+            "ex:S { ex:p @ex:Ref {1,250} }\n\
+             ex:Ref { ex:tag xsd:integer {1,1} }",
+        );
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 64 * 1024;
+        // Explicitly NO timeout and NO deadline: completion must come purely from
+        // wait-graph cycle detection, never from a timeout.
+        let opts = ValidateOptions {
+            parallel: true,
+            timeout: None,
+            deadline: None,
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let root_a = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env_a = Env::from_compiled(&schema, &snap, &data, Vec::new(), &opts, &root_a);
+        let root_b = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env_b = Env::from_compiled(&schema, &snap, &data, Vec::new(), &opts, &root_b);
+        assert_ne!(env_a.neigh_cache.id(), env_b.neigh_cache.id());
+
+        let s_se = schema.ir().pairs[schema.label(&format!("{EX}S")).unwrap().index()].se;
+        let node_a = iri_id(&snap, "nodeA");
+        let node_b = iri_id(&snap, "nodeB");
+        let allow_all = |_: Id, _: PairKind| Tri::True;
+
+        // Warm A with `ex:nodeA` (~1.7 KiB) and B with `ex:nodeB` (~1.7 KiB).
+        let mut w_warm_a = Worker::new(&env_a.registry, &snap);
+        assert_eq!(
+            env_a.eval(s_se, node_a, &allow_all, &mut w_warm_a).unwrap(),
+            Tri::True
+        );
+        assert_eq!(env_a.neigh_cache.entry_count(), 1);
+        let mut w_warm_b = Worker::new(&env_b.registry, &snap);
+        assert_eq!(
+            env_b.eval(s_se, node_b, &allow_all, &mut w_warm_b).unwrap(),
+            Tri::True
+        );
+        assert_eq!(env_b.neigh_cache.entry_count(), 1);
+
+        // Two-stage panic-safe rendezvous:
+        // 1. Both threads take their warm cache hits and enter `Read` holding their pins.
+        // 2. Coordinator drops both shard tables and drains both budgets to < 32 B so
+        //    each cross-cache `term()` (~160 B) cannot fit until the peer drops its pin
+        //    (~1.7 KiB), then releases both threads simultaneously.
+        let (a_pinned_tx, a_pinned_rx) = std::sync::mpsc::channel::<()>();
+        let (b_pinned_tx, b_pinned_rx) = std::sync::mpsc::channel::<()>();
+        let (go_a_tx, go_a_rx) = std::sync::mpsc::channel::<()>();
+        let (go_b_tx, go_b_rx) = std::sync::mpsc::channel::<()>();
+
+        let env_a_ref = &env_a;
+        let env_b_ref = &env_b;
+        let snap_ref = &snap;
+
+        let (res_a, res_b) = std::thread::scope(|scope| {
+            let h_a = scope.spawn(move || {
+                let ran = Cell::new(false);
+                let tx = RefCell::new(Some(a_pinned_tx));
+                let term_res: RefCell<Option<sparkles_core::Result<_>>> = RefCell::new(None);
+                let read_a = |v: Id, _: PairKind| {
+                    if !ran.replace(true) {
+                        if let Some(t) = tx.borrow_mut().take() {
+                            let _ = t.send(());
+                        }
+                        if go_a_rx.recv().is_ok() {
+                            *term_res.borrow_mut() = Some(env_b_ref.term(v));
+                        }
+                    }
+                    Tri::True
+                };
+                let mut w = Worker::new(&env_a_ref.registry, snap_ref);
+                let eval_res = env_a_ref.eval(s_se, node_a, &read_a, &mut w);
+                (eval_res, term_res.into_inner(), local_pin_depth())
+            });
+
+            let h_b = scope.spawn(move || {
+                let ran = Cell::new(false);
+                let tx = RefCell::new(Some(b_pinned_tx));
+                let term_res: RefCell<Option<sparkles_core::Result<_>>> = RefCell::new(None);
+                let read_b = |v: Id, _: PairKind| {
+                    if !ran.replace(true) {
+                        if let Some(t) = tx.borrow_mut().take() {
+                            let _ = t.send(());
+                        }
+                        if go_b_rx.recv().is_ok() {
+                            *term_res.borrow_mut() = Some(env_a_ref.term(v));
+                        }
+                    }
+                    Tri::True
+                };
+                let mut w = Worker::new(&env_b_ref.registry, snap_ref);
+                let eval_res = env_b_ref.eval(s_se, node_b, &read_b, &mut w);
+                (eval_res, term_res.into_inner(), local_pin_depth())
+            });
+
+            assert!(a_pinned_rx.recv().is_ok(), "thread A failed before pinning");
+            assert!(b_pinned_rx.recv().is_ok(), "thread B failed before pinning");
+            // Drop both shard tables so ONLY each thread's pinned ~1.7 KiB payload remains
+            // live on its cache, then drain spare headroom on both roots to < 32 B.
+            assert!(env_a.neigh_cache.reclaim_since(0));
+            assert!(env_b.neigh_cache.reclaim_since(0));
+            assert!(env_a.neigh_cache.live_payload_bytes() >= 1500);
+            assert!(env_b.neigh_cache.live_payload_bytes() >= 1500);
+            let mut drain_a = Vec::new();
+            let mut drain_b = Vec::new();
+            let mut step = 32 * 1024u64;
+            while step >= 32 {
+                while let Ok(r) = root_a.budget().reserve(step) {
+                    drain_a.push(r);
+                }
+                while let Ok(r) = root_b.budget().reserve(step) {
+                    drain_b.push(r);
+                }
+                step /= 2;
+            }
+            let _ = go_a_tx.send(());
+            let _ = go_b_tx.send(());
+            drop(go_a_tx);
+            drop(go_b_tx);
+
+            let res_a = h_a.join().expect("thread A panicked");
+            let res_b = h_b.join().expect("thread B panicked");
+            drop(drain_a);
+            drop(drain_b);
+            (res_a, res_b)
+        });
+
+        let (eval_a, term_a, depth_a) = res_a;
+        let (eval_b, term_b, depth_b) = res_b;
+        assert_eq!(eval_a.unwrap(), Tri::True);
+        assert_eq!(eval_b.unwrap(), Tri::True);
+        assert_eq!(depth_a, 0);
+        assert_eq!(depth_b, 0);
+        let term_a = term_a.expect("thread A must invoke B.term()");
+        let term_b = term_b.expect("thread B must invoke A.term()");
+        let ok_count = usize::from(term_a.is_ok()) + usize::from(term_b.is_ok());
+        let mem_err_count = [&term_a, &term_b]
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Err(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+                )
+            })
+            .count();
+        // One thread breaks the two-cache cycle with `BudgetExceeded(Memory)`, unwinds,
+        // and drops its pin; the other thread wakes, retries, and decodes cleanly.
+        assert_eq!(
+            (ok_count, mem_err_count),
+            (1, 1),
+            "expected one thread to break the cycle with Memory and the other to succeed: A={term_a:?}, B={term_b:?}"
+        );
+        assert_eq!(env_a.neigh_cache.live_bytes(), 0);
+        assert_eq!(env_b.neigh_cache.live_bytes(), 0);
+        assert!(
+            !WAIT_GRAPH.lock().contains_cache(env_a.neigh_cache.id())
+                && !WAIT_GRAPH.lock().contains_cache(env_b.neigh_cache.id()),
+            "wait graph must unlink both Env A and Env B nodes on return"
+        );
     }
 
     #[test]
