@@ -3,6 +3,7 @@
 //! that are exempt from the limit, the degree in a masked view, and random graphs checked
 //! against paths enumerated here by brute force, in one graph and over several graphs.
 
+use crate::common::rdf::store_of;
 use sparkles_core::access::{Caller, GraphAccess, Graphs, Limits, Protection, Rule, TripleRules};
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::exec::PlanInfo;
@@ -17,16 +18,6 @@ const PREFIXES: &str = "PREFIX ex: <http://ex/> PREFIX path: <urn:x-sparkles:pat
 fn load(s: &Store, text: String, format: RdfFormat) {
     s.load(&[Source::from_bytes(text.into_bytes(), format, None)])
         .unwrap();
-}
-
-fn store_of(ttl: &str) -> Store {
-    let s = Store::in_memory(StoreOptions::default());
-    load(
-        &s,
-        format!("@prefix ex: <http://ex/> .\n{ttl}"),
-        RdfFormat::Turtle,
-    );
-    s
 }
 
 fn short(t: &Option<oxrdf::Term>) -> String {
@@ -67,14 +58,7 @@ fn rows(s: &Store, q: &str) -> Vec<BTreeMap<String, String>> {
 }
 
 fn error(s: &Store, q: &str) -> String {
-    match query(
-        s.snapshot(),
-        &format!("{PREFIXES}{q}"),
-        &QueryOptions::default(),
-    ) {
-        Ok(_) => panic!("{q}: expected an error"),
-        Err(e) => e.to_string(),
-    }
+    crate::common::rdf::error(s, PREFIXES, q)
 }
 
 fn find<'a>(p: &'a PlanInfo, op: &str) -> Option<&'a PlanInfo> {

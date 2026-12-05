@@ -7,58 +7,17 @@
 //! (statements, comments, blank lines, pragmas, `VERSION` lines, both line breaks)
 //! format to fixpoints that keep their quads and comments.
 
+mod common;
+
+use common::{Counting, FailingReader, FailingWriter};
 use proptest::prelude::*;
 use sparkles_fmt::check::{comments, graph};
 use sparkles_fmt::lex::LexMode;
 use sparkles_fmt::lines::format_stream_chunked;
 use sparkles_fmt::{FormatError, Language, LinesConfig, Options, format, format_lines};
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-
-// ------------------------------------------------------------- the allocator ------
-
-/// The system allocator, counting the bytes in use and their peak.
-struct Counting;
-
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn grew(by: usize) {
-    let now = CURRENT.fetch_add(by, Ordering::Relaxed) + by;
-    PEAK.fetch_max(now, Ordering::Relaxed);
-}
-
-// SAFETY: delegates every operation to `System` with the caller's exact layout and pointer,
-// updating only atomic counters without re-entering the allocator.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            grew(layout.size());
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`ptr` from `System` with `layout`).
-        unsafe { System.dealloc(ptr, layout) };
-        CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`ptr` from `System` with `layout`).
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
-        if !p.is_null() {
-            CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
-            grew(new_size);
-        }
-        p
-    }
-}
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
@@ -239,33 +198,6 @@ fn sorting_spills_past_its_budget_and_cleans_up() {
     std::fs::remove_dir_all(&parent).unwrap();
 }
 
-/// A reader of `text` that, after `fail_after` bytes, observes spill files and fails.
-struct Interrupted<'a> {
-    text: &'a [u8],
-    at: usize,
-    fail_after: usize,
-    parent: &'a Path,
-    saw_spills: bool,
-}
-
-impl Read for Interrupted<'_> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.at >= self.fail_after {
-            self.saw_spills = entries(self.parent) > 0;
-            return Err(io::Error::other("the connection went away"));
-        }
-        let end = self
-            .text
-            .len()
-            .min(self.at + out.len())
-            .min(self.fail_after);
-        let n = end - self.at;
-        out[..n].copy_from_slice(&self.text[self.at..end]);
-        self.at = end;
-        Ok(n)
-    }
-}
-
 /// Wait past the deadline after the formatter has created real spill files.
 /// Small chunks let this observation happen after only a short input prefix.
 struct DeadlineAfterSpill<'a> {
@@ -301,22 +233,21 @@ fn spill_files_go_on_errors_and_cancellation() {
     let half = text.len() / 2;
 
     // the reader fails half way
-    let mut r = Interrupted {
-        text: text.as_bytes(),
-        at: 0,
-        fail_after: half,
-        parent: &parent,
-        saw_spills: false,
-    };
+    let mut saw_spills = false;
     let e = format_lines(
-        BufReader::new(&mut r),
+        BufReader::new(FailingReader::with_hook(
+            text.as_bytes(),
+            half,
+            "the connection went away",
+            || saw_spills = entries(&parent) > 0,
+        )),
         io::sink(),
         Language::NTriples,
         &o,
         &cfg,
     );
     assert!(e.is_err());
-    assert!(r.saw_spills, "nothing spilled before the failure");
+    assert!(saw_spills, "nothing spilled before the failure");
     assert_eq!(entries(&parent), 0, "spill files left after a read error");
 
     // Expire after the first spill, without first parsing half the large input.
@@ -349,16 +280,16 @@ fn spill_files_go_on_errors_and_cancellation() {
     assert_eq!(entries(&parent), 0, "spill files left after a timeout");
 
     // the output fails (sorted output is written once the input is read)
-    struct Broken;
-    impl Write for Broken {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::BrokenPipe.into())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    assert!(format_lines(text.as_bytes(), Broken, Language::NTriples, &o, &cfg).is_err());
+    assert!(
+        format_lines(
+            text.as_bytes(),
+            FailingWriter::from_kind(io::ErrorKind::BrokenPipe),
+            Language::NTriples,
+            &o,
+            &cfg
+        )
+        .is_err()
+    );
     assert_eq!(entries(&parent), 0, "spill files left after a write error");
 
     // a syntax error at the very end
@@ -504,19 +435,14 @@ fn memory_child() {
     }
     const LINES: u64 = 400_000;
     let measure = |o: &Options, cfg: &LinesConfig| {
-        let base = CURRENT.load(Ordering::Relaxed);
-        PEAK.store(base, Ordering::Relaxed);
-        let reader = BufReader::new(Generated::new(LINES));
-        let stats = format_lines(reader, io::sink(), Language::NTriples, o, cfg).unwrap();
+        let (stats, peak) = common::measure_peak(|| {
+            let reader = BufReader::new(Generated::new(LINES));
+            format_lines(reader, io::sink(), Language::NTriples, o, cfg).unwrap()
+        });
         assert_eq!(stats.statements, LINES / 10 * 9);
-        PEAK.load(Ordering::Relaxed) - base
+        peak
     };
-    let mut input = 0usize;
-    let mut g = Generated::new(LINES);
-    let mut buf = [0u8; 1 << 16];
-    while let Ok(n @ 1..) = g.read(&mut buf) {
-        input += n;
-    }
+    let input = common::read_len(Generated::new(LINES));
     let parent = spill_parent("memory");
     let cfg = LinesConfig {
         spill_dir: parent.clone(),
@@ -541,26 +467,5 @@ fn memory_child() {
 
 #[test]
 fn memory_stays_bounded() {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "memory_child",
-            "--exact",
-            "--include-ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(MEMORY_CHILD, "1")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{stdout}\n{stderr}");
-    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
-    eprintln!(
-        "{}",
-        stderr
-            .lines()
-            .find(|l| l.starts_with("input"))
-            .unwrap_or("")
-    );
+    common::run_memory_child(MEMORY_CHILD);
 }
