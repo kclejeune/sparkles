@@ -2094,6 +2094,36 @@ mod imp {
             q: &[Id; 4],
             build: bool,
         ) -> Option<Doc> {
+            self.document_inner::<fn(usize) -> bool>(snap, f, cfg, q, build, None)
+        }
+
+        /// Decode and materialize a document for bulk parallel indexing, calling
+        /// `admit(estimated_doc_bytes)` before allocating `TantivyDocument`. Returning
+        /// `false` from `admit` stops without allocating the document.
+        fn document_budgeted(
+            &mut self,
+            snap: &Snapshot,
+            f: &Fields,
+            cfg: &TextConfig,
+            q: &[Id; 4],
+            admit: impl FnMut(usize) -> bool,
+        ) -> Option<TantivyDocument> {
+            self.document_inner(snap, f, cfg, q, true, Some(admit))
+                .and_then(|d| d.doc)
+        }
+
+        fn document_inner<A>(
+            &mut self,
+            snap: &Snapshot,
+            f: &Fields,
+            cfg: &TextConfig,
+            q: &[Id; 4],
+            build: bool,
+            mut admit: Option<A>,
+        ) -> Option<Doc>
+        where
+            A: FnMut(usize) -> bool,
+        {
             if !matches!(q[2].tag(), Tag::Vocab | Tag::Delta) {
                 return None;
             }
@@ -2156,23 +2186,44 @@ mod imp {
                     doc: Some(TantivyDocument::default()),
                 });
             }
+            let lang_lower = lang.map(str::to_ascii_lowercase);
+            let prefix = super::truncate_text(lex, cfg.max_text_bytes);
+            let stemmed = lang_lower.as_deref().and_then(|t| f.stemmed_for(t));
             let mut d = TantivyDocument::default();
+            if let Some(admit) = admit.as_mut() {
+                let payload_est = 16usize
+                    .saturating_add(s.len())
+                    .saturating_add(p.len())
+                    .saturating_add(o.len())
+                    .saturating_add(g.len())
+                    .saturating_add(
+                        lang_lower
+                            .as_deref()
+                            .map_or(0, |t| t.len().saturating_mul(2).saturating_add(16)),
+                    )
+                    .saturating_add(prefix.len())
+                    .saturating_add(if stemmed.is_some() { prefix.len() } else { 0 })
+                    .saturating_add(128);
+                let doc_est = std::mem::size_of::<TantivyDocument>().saturating_add(payload_est);
+                if !admit(doc_est) {
+                    return None;
+                }
+                d.node_data.reserve_exact(payload_est);
+            }
             d.add_bytes(f.key, &key);
             d.add_bytes(f.s, &s);
             d.add_text(f.p, p);
             d.add_bytes(f.o, &o);
             d.add_text(f.g, g);
-            let lang_lower = lang.map(str::to_ascii_lowercase);
             if let Some(tag) = lang_lower.as_deref() {
                 if let Some((primary, _)) = tag.split_once('-') {
                     d.add_text(f.lang, primary);
                 }
                 d.add_text(f.lang, tag);
             }
-            let prefix = super::truncate_text(lex, cfg.max_text_bytes);
             d.add_text(f.text, prefix);
             // a language with an analyzer: the stemmed text too
-            if let Some((field, _)) = lang_lower.as_deref().and_then(|t| f.stemmed_for(t)) {
+            if let Some((field, _)) = stemmed {
                 d.add_text(field, prefix);
             }
             Some(Doc {
@@ -3033,6 +3084,9 @@ mod imp {
         max_inflight_bytes: usize,
         /// Soft byte cap per streamed sub-batch part emitted by a worker.
         part_max_bytes: usize,
+        /// Test hook: inject a producer panic when decoding the given batch sequence.
+        #[cfg(test)]
+        panic_worker_on_seq: Option<u64>,
     }
 
     impl BulkBuildLimits {
@@ -3045,6 +3099,8 @@ mod imp {
                     max_inflight_batches: 1,
                     max_inflight_bytes: BULK_MIN_INFLIGHT_BYTES,
                     part_max_bytes: BULK_PART_MAX_BYTES,
+                    #[cfg(test)]
+                    panic_worker_on_seq: None,
                 };
             }
             let producer_workers = threads.min(BULK_MAX_PRODUCER_WORKERS);
@@ -3061,6 +3117,8 @@ mod imp {
                 max_inflight_batches,
                 max_inflight_bytes,
                 part_max_bytes,
+                #[cfg(test)]
+                panic_worker_on_seq: None,
             }
         }
     }
@@ -3101,6 +3159,8 @@ mod imp {
         inflight_bytes: usize,
         /// Head-of-line batch sequence number that the submitter is consuming.
         next_seq: u64,
+        /// Batch sequence number whose part is currently being submitted, if any.
+        submitting_seq: Option<u64>,
         /// Decoded sub-batch parts per `seq`, in emit order (one worker owns each `seq`).
         ready: FxHashMap<u64, std::collections::VecDeque<ReadyPart>>,
         /// Set when cancellation, writer failure, or a worker/scanner error stops the build.
@@ -3135,6 +3195,7 @@ mod imp {
                     inflight_batches: 0,
                     inflight_bytes: 0,
                     next_seq: 0,
+                    submitting_seq: None,
                     ready: FxHashMap::default(),
                     aborted: false,
                     error: None,
@@ -3173,6 +3234,7 @@ mod imp {
                 let work = std::mem::take(&mut st.work);
                 let ready = std::mem::take(&mut st.ready);
                 st.inflight_bytes = 0;
+                st.submitting_seq = None;
                 self.work_cv.notify_all();
                 self.ready_cv.notify_all();
                 self.space_cv.notify_all();
@@ -3273,26 +3335,17 @@ mod imp {
             }
         }
 
-        fn pop_work(&self) -> Option<(WorkBatch, usize)> {
-            let reserve = self.reserve_unit();
+        fn pop_work(&self) -> Option<WorkBatch> {
             let mut st = self.state.lock();
             loop {
                 if st.aborted {
                     return None;
                 }
                 if let Some(front) = st.work.front() {
-                    if front.seq == st.next_seq {
-                        let batch = st.work.pop_front().unwrap();
-                        return Some((batch, 0));
-                    }
-                    if st.inflight_bytes.saturating_add(reserve) <= self.limits.max_inflight_bytes {
-                        let batch = st.work.pop_front().unwrap();
-                        st.inflight_bytes = st.inflight_bytes.saturating_add(reserve);
-                        #[cfg(test)]
-                        {
-                            st.peak_inflight_bytes = st.peak_inflight_bytes.max(st.inflight_bytes);
-                        }
-                        return Some((batch, reserve));
+                    if front.seq == st.next_seq
+                        || st.inflight_bytes < self.limits.max_inflight_bytes
+                    {
+                        return st.work.pop_front();
                     }
                     self.work_cv.wait(&mut st);
                     continue;
@@ -3304,24 +3357,54 @@ mod imp {
             }
         }
 
-        fn reserve_next_part(&self, seq: u64) -> Option<usize> {
-            let reserve = self.reserve_unit();
+        /// Reserve `need` bytes for `seq` before materializing a document. Caller must
+        /// have flushed any buffered documents (`docs.is_empty()`) before calling when
+        /// `need > current_reserved`.
+        ///
+        /// Non-head workers block until `inflight_bytes + extra <= max_inflight_bytes`,
+        /// releasing any held reservation while waiting. The head-of-line worker
+        /// (`seq == next_seq`) may proceed once no earlier part of `seq` is still queued
+        /// or submitting (`!head_in_flight`), ensuring deadlock-free progress for a single
+        /// oversized document while keeping non-head workers locked out until it drains.
+        fn acquire_bytes(
+            &self,
+            seq: u64,
+            mut current_reserved: usize,
+            need: usize,
+        ) -> Option<usize> {
+            if need <= current_reserved {
+                return Some(current_reserved);
+            }
             let mut st = self.state.lock();
             loop {
                 if st.aborted {
                     return None;
                 }
-                let head_has_pending_parts = st.ready.get(&seq).is_some_and(|q| !q.is_empty());
-                if seq == st.next_seq && !head_has_pending_parts {
-                    return Some(0);
-                }
-                if st.inflight_bytes.saturating_add(reserve) <= self.limits.max_inflight_bytes {
-                    st.inflight_bytes = st.inflight_bytes.saturating_add(reserve);
+                let extra = need - current_reserved;
+                if st.inflight_bytes.saturating_add(extra) <= self.limits.max_inflight_bytes {
+                    st.inflight_bytes = st.inflight_bytes.saturating_add(extra);
                     #[cfg(test)]
                     {
                         st.peak_inflight_bytes = st.peak_inflight_bytes.max(st.inflight_bytes);
                     }
-                    return Some(reserve);
+                    return Some(need);
+                }
+
+                let head_in_flight = st.submitting_seq == Some(seq)
+                    || st.ready.get(&seq).is_some_and(|q| !q.is_empty());
+                if seq == st.next_seq && !head_in_flight {
+                    st.inflight_bytes = st.inflight_bytes.saturating_add(extra);
+                    #[cfg(test)]
+                    {
+                        st.peak_inflight_bytes = st.peak_inflight_bytes.max(st.inflight_bytes);
+                    }
+                    return Some(need);
+                }
+
+                if current_reserved > 0 {
+                    st.inflight_bytes = st.inflight_bytes.saturating_sub(current_reserved);
+                    current_reserved = 0;
+                    self.work_cv.notify_all();
                 }
                 self.work_cv.wait(&mut st);
             }
@@ -3368,23 +3451,55 @@ mod imp {
             config: &TextConfig,
             memo_max: usize,
         ) {
-            let mut guard = AbortOnDrop {
-                pipeline: self,
-                armed: true,
-                panic_msg: Some("full-text document producer panicked"),
-            };
             let mut terms = Terms::with_memo_max(memo_max);
-            while let Some((batch, mut reserved)) = self.pop_work() {
+            while let Some(batch) = self.pop_work() {
+                #[cfg(test)]
+                if self.limits.panic_worker_on_seq == Some(batch.seq) {
+                    panic!("injected producer panic on seq {}", batch.seq);
+                }
                 let mut docs = Vec::new();
                 let mut part_bytes = 0usize;
+                let mut reserved = 0usize;
                 let last_idx = batch.quads.len().saturating_sub(1);
                 for (i, q) in batch.quads.iter().enumerate() {
                     if i & 63 == 0 && self.is_aborted() {
-                        guard.armed = false;
                         return;
                     }
-                    if let Some(Doc { doc: Some(d), .. }) = terms.document(snap, fields, config, q)
-                    {
+                    let mut aborted = false;
+                    let doc = terms.document_budgeted(snap, fields, config, q, |est| {
+                        if part_bytes.saturating_add(est) <= reserved {
+                            return true;
+                        }
+                        if !docs.is_empty() {
+                            if !self.push_part(
+                                batch.seq,
+                                false,
+                                std::mem::take(&mut docs),
+                                part_bytes,
+                                reserved,
+                            ) {
+                                aborted = true;
+                                return false;
+                            }
+                            part_bytes = 0;
+                            reserved = 0;
+                        }
+                        let need = est.max(self.reserve_unit());
+                        match self.acquire_bytes(batch.seq, reserved, need) {
+                            Some(r) => {
+                                reserved = r;
+                                true
+                            }
+                            None => {
+                                aborted = true;
+                                false
+                            }
+                        }
+                    });
+                    if aborted {
+                        return;
+                    }
+                    if let Some(d) = doc {
                         let bytes = doc_bytes(&d);
                         docs.push(d);
                         part_bytes = part_bytes.saturating_add(bytes);
@@ -3396,43 +3511,28 @@ mod imp {
                                 part_bytes,
                                 reserved,
                             ) {
-                                guard.armed = false;
                                 return;
                             }
                             part_bytes = 0;
-                            reserved = match self.reserve_next_part(batch.seq) {
-                                Some(r) => r,
-                                None => {
-                                    guard.armed = false;
-                                    return;
-                                }
-                            };
+                            reserved = 0;
                         }
                     }
                 }
                 if !self.push_part(batch.seq, true, docs, part_bytes, reserved) {
-                    guard.armed = false;
                     return;
                 }
             }
-            guard.armed = false;
         }
 
         fn submitter_loop<S>(&self, mut submit: S)
         where
             S: FnMut(TantivyDocument) -> Result<()>,
         {
-            let mut guard = AbortOnDrop {
-                pipeline: self,
-                armed: true,
-                panic_msg: Some("full-text document submitter panicked"),
-            };
             loop {
                 let part = {
                     let mut st = self.state.lock();
                     loop {
                         if st.aborted {
-                            guard.armed = false;
                             return;
                         }
                         let next = st.next_seq;
@@ -3442,10 +3542,10 @@ mod imp {
                             if part.is_last {
                                 st.ready.remove(&next);
                             }
+                            st.submitting_seq = Some(next);
                             break part;
                         }
                         if st.scanner_done && st.inflight_batches == 0 {
-                            guard.armed = false;
                             return;
                         }
                         self.ready_cv.wait(&mut st);
@@ -3455,12 +3555,10 @@ mod imp {
                 let mut submitted = 0u64;
                 for (i, d) in part.docs.into_iter().enumerate() {
                     if i & 63 == 0 && self.is_aborted() {
-                        guard.armed = false;
                         return;
                     }
                     if let Err(e) = submit(d) {
                         self.abort(Some(e));
-                        guard.armed = false;
                         return;
                     }
                     submitted += 1;
@@ -3469,11 +3567,11 @@ mod imp {
                 {
                     let mut st = self.state.lock();
                     if st.aborted {
-                        guard.armed = false;
                         return;
                     }
                     st.docs_submitted += submitted;
                     st.inflight_bytes = st.inflight_bytes.saturating_sub(part.bytes);
+                    st.submitting_seq = None;
                     if part.is_last {
                         st.next_seq += 1;
                         st.inflight_batches -= 1;
@@ -3482,6 +3580,16 @@ mod imp {
                     self.work_cv.notify_all();
                 }
             }
+        }
+    }
+
+    fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic".to_string()
         }
     }
 
@@ -3588,7 +3696,16 @@ mod imp {
                         let spawned = std::thread::Builder::new()
                             .name("sparkles-text-prod".into())
                             .spawn_scoped(scope, move || {
-                                p.worker_loop(snap, fields, config, memo_max);
+                                if let Err(payload) =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        p.worker_loop(snap, fields, config, memo_max);
+                                    }))
+                                {
+                                    p.abort(Some(text_err(format!(
+                                        "document producer panicked: {}",
+                                        panic_payload_message(payload)
+                                    ))));
+                                }
                             });
                         if spawned.is_ok() {
                             spawned_workers += 1;
@@ -3602,8 +3719,17 @@ mod imp {
                         std::thread::Builder::new()
                             .name("sparkles-text-sub".into())
                             .spawn_scoped(scope, move || {
-                                let sub = slot.lock().take().expect("submitter present");
-                                p.submitter_loop(sub);
+                                if let Err(payload) =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        let sub = slot.lock().take().expect("submitter present");
+                                        p.submitter_loop(sub);
+                                    }))
+                                {
+                                    p.abort(Some(text_err(format!(
+                                        "document submitter panicked: {}",
+                                        panic_payload_message(payload)
+                                    ))));
+                                }
                             })
                             .is_ok()
                     } else {
@@ -6345,6 +6471,7 @@ mod imp {
                         max_inflight_batches: 8,
                         max_inflight_bytes: 2 << 20,
                         part_max_bytes: 128 << 10,
+                        panic_worker_on_seq: None,
                     },
                     &|| Ok(()),
                     |d| {
@@ -6543,6 +6670,7 @@ mod imp {
                 max_inflight_batches: 8,
                 max_inflight_bytes: 2 << 20,
                 part_max_bytes: 128 << 10,
+                panic_worker_on_seq: None,
             });
             for q in unlimited_queries
                 .into_iter()
@@ -6600,6 +6728,7 @@ mod imp {
                 max_inflight_batches: 4,
                 max_inflight_bytes: 256 << 10,
                 part_max_bytes: 64 << 10,
+                panic_worker_on_seq: None,
             };
             let mut par_docs = Vec::new();
             let mut stats = BulkBuildStats::default();
@@ -6755,6 +6884,7 @@ mod imp {
                 max_inflight_batches: 4,
                 max_inflight_bytes: 512 << 10,
                 part_max_bytes: 64 << 10,
+                panic_worker_on_seq: None,
             };
 
             // (a) Early cancellation on small-corpus path spawns zero threads.
@@ -6846,6 +6976,7 @@ mod imp {
                     max_inflight_batches: 16,
                     max_inflight_bytes: 2 << 20,
                     part_max_bytes: 64 << 10,
+                    panic_worker_on_seq: None,
                 },
                 &|| {
                     if drain_cancel.load(Ordering::Acquire) {
@@ -6905,6 +7036,229 @@ mod imp {
                 }
             });
             assert!(matches!(res_build, Err(Error::Cancelled)));
+        }
+
+        #[test]
+        fn bulk_build_bounds_inflight_bytes_for_oversized_multi_mib_literals() {
+            use oxrdf::{GraphName, Literal, NamedNode, Quad};
+
+            // 1. Pure oversized workload: 12 literals of ~2 MiB each (~24 MiB total)
+            //    against a 512 KiB in-flight cap with 4 workers. Non-head workers must
+            //    block before materializing a multi-MiB TantivyDocument so at most one
+            //    head-of-line oversized document is ever in flight at once.
+            let store = crate::store::Store::in_memory(Default::default());
+            let pred = NamedNode::new_unchecked("http://example.org/huge");
+            let big_body = "x".repeat(2 << 20);
+            let mut quads = Vec::with_capacity(12);
+            for i in 0..12usize {
+                let s = NamedNode::new_unchecked(format!("http://example.org/huge/{i:02}"));
+                let lit = Literal::from(format!("huge_{i:02} {big_body}"));
+                quads.push(Quad::new(s, pred.clone(), lit, GraphName::DefaultGraph));
+            }
+            build_test_store_quads(&store, quads);
+            let snap = store.snapshot();
+            let config = TextConfig::default();
+            let (_, fields) = schema(&config);
+
+            let mut seq_docs = Vec::new();
+            let mut single_doc_bytes = 0usize;
+            populate_writer(
+                &snap,
+                &fields,
+                &config,
+                BulkBuildLimits::for_build(1, 64 << 20),
+                &|| Ok(()),
+                |d| {
+                    single_doc_bytes = single_doc_bytes.max(doc_bytes(&d));
+                    seq_docs.push(d.node_data);
+                    Ok(())
+                },
+                None,
+            )
+            .unwrap();
+            assert!(single_doc_bytes > (2 << 20));
+
+            let limits = BulkBuildLimits {
+                producer_workers: 4,
+                batch_quads: 2,
+                small_corpus_quads: 2,
+                max_inflight_batches: 6,
+                max_inflight_bytes: 512 << 10,
+                part_max_bytes: 128 << 10,
+                panic_worker_on_seq: None,
+            };
+            let mut par_docs = Vec::new();
+            let mut stats = BulkBuildStats::default();
+            let count = populate_writer(
+                &snap,
+                &fields,
+                &config,
+                limits,
+                &|| Ok(()),
+                |d| {
+                    // Slow submitter forces all 4 workers to race on oversized docs.
+                    std::thread::sleep(Duration::from_millis(5));
+                    par_docs.push(d.node_data);
+                    Ok(())
+                },
+                Some(&mut stats),
+            )
+            .unwrap();
+
+            assert!(stats.used_parallel);
+            assert_eq!(stats.workers_spawned, 4);
+            assert_eq!(count, 12);
+            assert_eq!(par_docs, seq_docs);
+            // Strictly at most one oversized head-of-line document in flight (plus small
+            // per-doc framing margin), never 4x concurrent multi-MiB documents.
+            let pure_upper = single_doc_bytes + (64 << 10);
+            assert!(
+                stats.peak_inflight_bytes <= pure_upper,
+                "peak_inflight_bytes {} exceeded single-oversized-doc bound {pure_upper} (single_doc_bytes={single_doc_bytes})",
+                stats.peak_inflight_bytes
+            );
+
+            // 2. Mixed workload: small non-head batches can fill `st.ready` up to
+            //    `max_inflight_bytes` while head-of-line encounters multi-MiB literals.
+            //    Must make deadlock-free progress and stay within `cap + single_doc_bytes`.
+            let mixed_store = crate::store::Store::in_memory(Default::default());
+            let mut mixed_quads = Vec::new();
+            for i in 0..80usize {
+                let s = NamedNode::new_unchecked(format!("http://example.org/mix/{i:03}"));
+                let lit = if i % 20 == 1 {
+                    Literal::from(format!("aaa_huge_{i:03} {big_body}"))
+                } else {
+                    Literal::from(format!("zzz_small_{i:03} {}", "word ".repeat(80)))
+                };
+                mixed_quads.push(Quad::new(s, pred.clone(), lit, GraphName::DefaultGraph));
+            }
+            build_test_store_quads(&mixed_store, mixed_quads);
+            let mixed_snap = mixed_store.snapshot();
+
+            let mut mixed_seq = Vec::new();
+            populate_writer(
+                &mixed_snap,
+                &fields,
+                &config,
+                BulkBuildLimits::for_build(1, 64 << 20),
+                &|| Ok(()),
+                |d| {
+                    mixed_seq.push(d.node_data);
+                    Ok(())
+                },
+                None,
+            )
+            .unwrap();
+
+            let mixed_limits = BulkBuildLimits {
+                producer_workers: 4,
+                batch_quads: 8,
+                small_corpus_quads: 8,
+                max_inflight_batches: 8,
+                max_inflight_bytes: 512 << 10,
+                part_max_bytes: 128 << 10,
+                panic_worker_on_seq: None,
+            };
+            let mut mixed_par = Vec::new();
+            let mut mixed_stats = BulkBuildStats::default();
+            let mixed_count = populate_writer(
+                &mixed_snap,
+                &fields,
+                &config,
+                mixed_limits,
+                &|| Ok(()),
+                |d| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    mixed_par.push(d.node_data);
+                    Ok(())
+                },
+                Some(&mut mixed_stats),
+            )
+            .unwrap();
+
+            assert!(mixed_stats.used_parallel);
+            assert_eq!(mixed_count, 80);
+            assert_eq!(mixed_par, mixed_seq);
+            let mixed_upper = mixed_limits.max_inflight_bytes + single_doc_bytes + (64 << 10);
+            assert!(
+                mixed_stats.peak_inflight_bytes <= mixed_upper,
+                "mixed peak_inflight_bytes {} exceeded bound {mixed_upper}",
+                mixed_stats.peak_inflight_bytes
+            );
+        }
+
+        #[test]
+        fn bulk_build_child_panics_return_error_cleanly() {
+            let store = crate::store::Store::in_memory(Default::default());
+            build_test_store_quads(&store, rich_bulk_corpus(1_200));
+            let snap = store.snapshot();
+            let config = TextConfig::default();
+            let (_, fields) = schema(&config);
+
+            // (a) Submitter panic is caught and returned as Err without escaping thread::scope.
+            let mut seen = 0usize;
+            let res_sub = populate_writer(
+                &snap,
+                &fields,
+                &config,
+                BulkBuildLimits {
+                    producer_workers: 4,
+                    batch_quads: 64,
+                    small_corpus_quads: 128,
+                    max_inflight_batches: 8,
+                    max_inflight_bytes: 1 << 20,
+                    part_max_bytes: 64 << 10,
+                    panic_worker_on_seq: None,
+                },
+                &|| Ok(()),
+                move |_| {
+                    seen += 1;
+                    if seen == 100 {
+                        panic!("injected submitter panic");
+                    }
+                    Ok(())
+                },
+                None,
+            );
+            match res_sub {
+                Err(Error::Invalid(msg)) => {
+                    assert!(
+                        msg.contains("document submitter panicked")
+                            && msg.contains("injected submitter panic"),
+                        "unexpected submitter panic error: {msg}"
+                    );
+                }
+                other => panic!("expected submitter panic error, got {other:?}"),
+            }
+
+            // (b) Producer worker panic is caught and returned as Err without escaping thread::scope.
+            let res_prod = populate_writer(
+                &snap,
+                &fields,
+                &config,
+                BulkBuildLimits {
+                    producer_workers: 4,
+                    batch_quads: 64,
+                    small_corpus_quads: 128,
+                    max_inflight_batches: 8,
+                    max_inflight_bytes: 1 << 20,
+                    part_max_bytes: 64 << 10,
+                    panic_worker_on_seq: Some(2),
+                },
+                &|| Ok(()),
+                |_| Ok(()),
+                None,
+            );
+            match res_prod {
+                Err(Error::Invalid(msg)) => {
+                    assert!(
+                        msg.contains("document producer panicked")
+                            && msg.contains("injected producer panic on seq 2"),
+                        "unexpected producer panic error: {msg}"
+                    );
+                }
+                other => panic!("expected producer panic error, got {other:?}"),
+            }
         }
     }
 }
