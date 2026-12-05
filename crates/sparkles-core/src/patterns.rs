@@ -523,6 +523,10 @@ impl PatternCollector {
         }
     }
 
+    pub(crate) fn is_skipped(&self) -> bool {
+        self.skipped.is_some()
+    }
+
     fn give_up(&mut self, why: String) {
         tracing::warn!(target: "sparkles::builder", "predicate patterns not built: {why}");
         self.skipped = Some(why);
@@ -540,6 +544,9 @@ impl PatternCollector {
         }
         if self.cur != Some(k[0]) {
             self.subject_done();
+            if self.skipped.is_some() {
+                return;
+            }
             self.cur = Some(k[0]);
         }
         let set = &mut self.sets[usize::from(!Scope::Default.accepts(k[3]))];
@@ -571,7 +578,7 @@ impl PatternCollector {
         Some(id)
     }
 
-    fn subject_done(&mut self) {
+    pub(crate) fn subject_done(&mut self) {
         let Some(s) = self.cur.take() else {
             return;
         };

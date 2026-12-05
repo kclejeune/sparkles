@@ -570,6 +570,14 @@ pub struct CompactOptions {
     /// was built with the generation (for measurements)
     #[doc(hidden)]
     pub geo_at_switch: bool,
+    /// force full compaction through the reference bulk-builder path instead of the
+    /// streaming remapped path (for differential tests and measurements)
+    #[doc(hidden)]
+    pub force_reference_full: bool,
+    /// binding working-set memory ceiling in bytes for full-rebuild compaction admission
+    /// (partial compaction does not enforce this ceiling)
+    #[doc(hidden)]
+    pub max_memory_bytes: Option<u64>,
 }
 
 /// What a compaction did.
@@ -1756,7 +1764,89 @@ impl Store {
         if let Some(t) = o.threads {
             bopts.threads = t.max(1);
         }
-        let interrupt = self.compaction_interrupt(o, dir);
+        let peer_stop = Arc::new(AtomicBool::new(false));
+        #[cfg(any(test, feature = "failpoints"))]
+        let (pos_pacing_state, on_pacing_enter) = {
+            if self
+                .failpoints
+                .lock()
+                .contains_key("streaming-full-pos-pacing-enter")
+            {
+                let state = Arc::new((
+                    Mutex::new(streaming_full::PosPacingState::default()),
+                    parking_lot::Condvar::new(),
+                ));
+                let state_cb = state.clone();
+                let hook: Arc<dyn Fn(Instant) + Send + Sync> =
+                    Arc::new(move |deadline: Instant| {
+                        if streaming_full::current_perm() == Some(Perm::Pos)
+                            && deadline.saturating_duration_since(Instant::now())
+                                > Duration::from_secs(3)
+                        {
+                            let mut st = state_cb.0.lock();
+                            if st.armed {
+                                st.entered_deadline = Some(deadline);
+                                state_cb.1.notify_all();
+                            }
+                        }
+                    });
+                (Some(state), Some(hook))
+            } else {
+                (None, None)
+            }
+        };
+        #[cfg(not(any(test, feature = "failpoints")))]
+        let on_pacing_enter = None;
+        let interrupt =
+            self.compaction_interrupt_with_hooks(o, dir, Some(peer_stop.clone()), on_pacing_enter);
+        if !o.force_reference_full {
+            match streaming_full::try_build(
+                self,
+                snap,
+                dir,
+                next_bnode,
+                o,
+                &bopts,
+                &peer_stop,
+                &interrupt,
+                #[cfg(any(test, feature = "failpoints"))]
+                pos_pacing_state.as_deref(),
+            )? {
+                streaming_full::Outcome::Built(meta) => return Ok(meta),
+                streaming_full::Outcome::Fallback(reason) => {
+                    tracing::debug!(
+                        target: "sparkles::store::compaction",
+                        "streaming full compaction falling back to reference builder: {reason}"
+                    );
+                    streaming_full::cleanup_dir_except_marker(dir)?;
+                    peer_stop.store(false, Ordering::Release);
+                }
+            }
+        }
+        self.build_compacted_reference(snap, dir, o, bopts, interrupt)
+    }
+
+    /// Reference full-compaction path through [`Builder`] and [`write_snapshot`].
+    fn build_compacted_reference(
+        &self,
+        snap: &Snapshot,
+        dir: &Path,
+        o: &CompactOptions,
+        bopts: crate::builder::BuildOptions,
+        interrupt: crate::builder::InterruptFn,
+    ) -> Result<IndexMeta> {
+        if o.max_memory_bytes.is_some() || self.private_memory.is_some() {
+            let limit = o.max_memory_bytes.unwrap_or_else(|| {
+                self.private_memory
+                    .as_ref()
+                    .map_or(0, |pm| pm.lock().reserved())
+            });
+            return Err(Error::BudgetExceeded(crate::error::Budget {
+                kind: crate::error::BudgetKind::Memory,
+                limit,
+                requested: limit.saturating_add(1),
+            }));
+        }
         let mut builder = Builder::new(dir, bopts)?.with_interrupt(interrupt.clone());
         if let Some(p) = &o.progress {
             builder = builder.with_progress(p.clone());
@@ -1780,6 +1870,28 @@ impl Store {
     /// What stops or paces a compaction's build: its cancel flag, the free-space reserve,
     /// and its write rate.
     fn compaction_interrupt(&self, o: &CompactOptions, dir: &Path) -> crate::builder::InterruptFn {
+        self.compaction_interrupt_with_stop(o, dir, None)
+    }
+
+    /// Variant of [`Self::compaction_interrupt`] that also breaks out of write-rate pacing
+    /// early (returning `Ok(())`, distinct from [`Error::Cancelled`]) when a sibling worker
+    /// sets `peer_stop`.
+    fn compaction_interrupt_with_stop(
+        &self,
+        o: &CompactOptions,
+        dir: &Path,
+        peer_stop: Option<Arc<AtomicBool>>,
+    ) -> crate::builder::InterruptFn {
+        self.compaction_interrupt_with_hooks(o, dir, peer_stop, None)
+    }
+
+    fn compaction_interrupt_with_hooks(
+        &self,
+        o: &CompactOptions,
+        dir: &Path,
+        peer_stop: Option<Arc<AtomicBool>>,
+        on_pacing_enter: Option<Arc<dyn Fn(Instant) + Send + Sync>>,
+    ) -> crate::builder::InterruptFn {
         let cancel = o.cancel.clone();
         let reserve = self.root.as_ref().and(self.opts.min_free_disk_bytes);
         let rate = o.io_bytes_per_sec.filter(|r| *r > 0);
@@ -1796,11 +1908,30 @@ impl Store {
             if let Some(rate) = rate {
                 // ahead of the rate: wait until the bytes written so far are due
                 let due = Duration::from_secs_f64(dir_size(&dir) as f64 / rate as f64);
+                let deadline = start + due;
+                let mut notified = false;
                 while start.elapsed() < due {
+                    if !notified {
+                        notified = true;
+                        if let Some(hook) = &on_pacing_enter {
+                            hook(deadline);
+                        }
+                    }
                     if stop() {
                         return Err(Error::Cancelled);
                     }
-                    std::thread::sleep((due - start.elapsed()).min(Duration::from_millis(100)));
+                    if peer_stop
+                        .as_ref()
+                        .is_some_and(|p| p.load(Ordering::Acquire))
+                    {
+                        return Ok(());
+                    }
+                    let slice = if peer_stop.is_some() {
+                        Duration::from_millis(25)
+                    } else {
+                        Duration::from_millis(100)
+                    };
+                    std::thread::sleep((due - start.elapsed()).min(slice));
                 }
             }
             Ok(())
@@ -1871,6 +2002,2949 @@ pub(crate) fn read_settings(root: &Path) -> Result<CompactionSettings> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CompactionSettings::default()),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Streaming remapped full compaction (EXT-16).
+///
+/// Full compaction must build a fresh base vocabulary whenever the delta adds terms,
+/// changes the vocabulary codec, or otherwise cannot take the partial-compaction path.
+/// Because the old base vocabulary's ids are assigned in strict key order, merging the
+/// surviving base vocabulary with the sorted live delta terms produces a strictly
+/// monotonic remapping on surviving base vocabulary ids, while inline values, blank
+/// nodes, and `Id::DEFAULT_GRAPH` retain their tag and payload verbatim.
+///
+/// That monotonicity preserves the lexicographic order of every surviving base key across
+/// all seven permutations (`Perm::ALL`). Instead of decoding every base quad back to raw
+/// term keys and re-sorting the entire dataset through [`Builder`], this module subtracts
+/// tombstones in old id order, streams and remaps each base permutation in place, merges
+/// the separately sorted remapped delta inserts, and rebuilds statistics, correlations,
+/// predicate patterns, reifier index, and generation metadata for the exact same
+/// snapshot. Whenever any tag, ordering, or memory-admission invariant fails to hold, it
+/// cleans up partial outputs and falls back cleanly to [`Store::build_compacted_reference`].
+mod streaming_full {
+    use super::*;
+    use crate::builder::correlations::{self, RestTally};
+    use crate::builder::{
+        BuildOptions, FEATURE_FSST_VOCAB, FORMAT_VERSION, INTERRUPT_EVERY, IndexMeta, InterruptFn,
+        MAX_CHARSETS, PredicateStat, Stats, VocabCodec, class_item, now_rfc3339,
+    };
+    use crate::index::PermWriter;
+    use crate::vocab::{FC_BLOCK, Vocab, VocabWriter, fsst};
+    use rayon::prelude::*;
+    use rustc_hash::{FxHashMap, FxHashSet};
+    use std::cmp::Reverse;
+
+    /// Distinct characteristic sets counted while streaming SPO, matching `builder.rs`.
+    const MAX_CHARSETS_SEEN: usize = 1 << 20;
+    /// Blocks sampled per key kind for FSST table training.
+    const FSST_TRAIN_BLOCKS: usize = 64;
+    /// Live base vocab ids decoded per chunk during the vocabulary merge.
+    const VOCAB_CHUNK_IDS: usize = 4096;
+    /// Delta vocab ids resolved per read-lock chunk.
+    const DELTA_KEY_CHUNK: usize = 4096;
+    /// Maximum delta key payload bytes resolved while holding `dvocab`'s read lock once.
+    const DELTA_KEY_CHUNK_BYTES: u64 = 4 << 20;
+    /// Poll `interrupt` during vocab merge every this many emitted keys or key bytes.
+    const VOCAB_POLL_KEYS: u64 = 1024;
+    const VOCAB_POLL_BYTES: u64 = 1 << 20;
+    /// Poll `interrupt` inside checked in-place sorts every this many sift steps.
+    const SORT_POLL_EVERY: u64 = 4096;
+    /// Fixed `BufWriter` and scratch footprint of [`VocabWriter`] (`1 MiB` data + `8 KiB`
+    /// offsets + `2 * 1 MiB` `NumWriter` kinds/values buffers + `256 B` initial `buf`).
+    const VOCAB_WRITER_FIXED_BYTES: u64 = (3 << 20) + (8 << 10) + 256;
+    /// Fixed entry buffer footprint of FSST [`VocabWriter`] (`FC_BLOCK * 4096 * 8 = 512 KiB`).
+    const FSST_WRITER_ENTS_BYTES: u64 = (FC_BLOCK * 4096 * 8) as u64;
+    /// Maximum buffered suffix bytes before FSST [`VocabWriter`] flushes a batch.
+    const FSST_WRITER_BATCH_CAP: usize = 64 << 20;
+    /// Conservative training scratch for `fsst-rs` 0.6.0 (`512 × 512` `usize` counters = 2 MiB +
+    /// `65,536 × 16 B` candidate heap = 1 MiB + symbol/hash tables ≈ 4 MiB total).
+    const FSST_TRAIN_SCRATCH_BYTES: u64 = 4 << 20;
+    /// Sparse vocabulary index stride (`FC_BLOCK * IDX_BLOCKS` = `16 * 64`).
+    const VOCAB_SPARSE_STRIDE: u64 = (FC_BLOCK * 64) as u64;
+    /// Fixed `BufWriter` footprint of [`PermWriter`] (`1 MiB` data + `64 KiB` seg).
+    const PERM_WRITER_FIXED_BYTES: u64 = (1 << 20) + (64 << 10);
+    /// Heap hash table allocated by `lz4_flex` block compression (`8 KiB` U16 / `16 KiB` U32).
+    const LZ4_HASH_TABLE_BYTES: u64 = 16 << 10;
+    /// Fixed `BufWriter` footprint of [`crate::patterns::PatternCollector`].
+    const PATTERN_WRITER_FIXED_BYTES: u64 = 1 << 20;
+    /// Output writer + reader buffers used during [`crate::patterns::PatternCollector::finish`].
+    const PATTERN_FINISH_WRITER_BYTES: u64 = (1 << 20) + (64 << 10);
+    /// Maximum entries held in `reifiers::build`'s in-memory sort chunk (`1 << 20` keys).
+    const REIFIER_SORT_CHUNK_ENTRIES: u64 = 1 << 20;
+
+    /// Progress line emitted only after streaming full compaction completes, cleans up
+    /// scratch files, and syncs the generation directory.
+    pub(super) const STREAMING_FULL_COMPLETE: &str = "streaming full compaction: complete";
+
+    const DEAD_U32: u32 = u32::MAX;
+    const DEAD_U64: u64 = u64::MAX;
+
+    pub(super) enum Outcome {
+        Built(IndexMeta),
+        Fallback(&'static str),
+    }
+
+    enum MergeAbort {
+        Error(Error),
+        NonMonotonic(&'static str),
+    }
+
+    enum PermStreamResult<'a> {
+        Done(Perm, Option<Box<StreamingStatsCollector<'a>>>, u64),
+        Fallback(&'static str),
+        PeerStopped,
+    }
+
+    enum PermSortAbort {
+        Error(Error),
+        PeerStopped,
+    }
+
+    enum AdmitFailure {
+        /// Only the non-binding `sort_mem_quads * 32` heuristic ceiling was exceeded.
+        HeuristicFallback,
+        /// A binding memory limit (`max_memory_bytes` or `private_memory`) refused admission.
+        Binding(Error),
+    }
+
+    impl AdmitFailure {
+        fn into_outcome(self, reason: &'static str) -> Result<Outcome> {
+            match self {
+                AdmitFailure::HeuristicFallback => Ok(Outcome::Fallback(reason)),
+                AdmitFailure::Binding(e) => Err(e),
+            }
+        }
+
+        fn into_merge_abort(self, reason: &'static str) -> MergeAbort {
+            match self {
+                AdmitFailure::HeuristicFallback => MergeAbort::NonMonotonic(reason),
+                AdmitFailure::Binding(e) => MergeAbort::Error(e),
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    #[derive(Default)]
+    pub(super) struct PosPacingState {
+        pub(super) armed: bool,
+        pub(super) entered_deadline: Option<Instant>,
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    static POS_PACING_DEADLINES: std::sync::LazyLock<Mutex<FxHashMap<usize, Instant>>> =
+        std::sync::LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
+    #[cfg(any(test, feature = "failpoints"))]
+    fn record_pos_pacing_deadline(store: &Store, deadline: Instant) {
+        POS_PACING_DEADLINES
+            .lock()
+            .insert(store as *const Store as usize, deadline);
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    impl Store {
+        #[doc(hidden)]
+        pub fn take_streaming_pacing_deadline(&self) -> Option<Instant> {
+            POS_PACING_DEADLINES
+                .lock()
+                .remove(&(self as *const Store as usize))
+        }
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    std::thread_local! {
+        static CURRENT_PERM: std::cell::Cell<Option<Perm>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    pub(super) fn current_perm() -> Option<Perm> {
+        CURRENT_PERM.with(|c| c.get())
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    struct PermScopeGuard(Option<Perm>);
+
+    #[cfg(any(test, feature = "failpoints"))]
+    impl PermScopeGuard {
+        fn enter(perm: Perm) -> Self {
+            let prev = CURRENT_PERM.with(|c| c.replace(Some(perm)));
+            Self(prev)
+        }
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    impl Drop for PermScopeGuard {
+        fn drop(&mut self) {
+            CURRENT_PERM.with(|c| c.set(self.0));
+        }
+    }
+
+    /// Peak heap bytes of an insert-only hashbrown table holding `entries` elements of `T`,
+    /// covering the final table plus the previous half-size table live during its final rehash.
+    fn hash_table_peak_bytes<T>(entries: usize) -> u64 {
+        if entries == 0 {
+            return 0;
+        }
+        let cap = sparkles_budget::sizes::table_capacity(entries);
+        let nominal = sparkles_budget::sizes::table_bytes_for::<T>(cap) as u64;
+        nominal.saturating_add(nominal / 2)
+    }
+
+    /// Peak heap bytes of a hashbrown table subject to deletions/evictions holding up to
+    /// `entries` live elements of `T`, covering tombstone-driven bucket doubling (`old` nominal
+    /// table + `2x` reallocated table).
+    fn hash_table_tombstone_peak_bytes<T>(entries: usize) -> u64 {
+        if entries == 0 {
+            return 0;
+        }
+        let cap = sparkles_budget::sizes::table_capacity(entries);
+        let nominal = sparkles_budget::sizes::table_bytes_for::<T>(cap) as u64;
+        let doubled = sparkles_budget::sizes::table_bytes_for::<T>(cap.saturating_mul(2)) as u64;
+        nominal.saturating_add(doubled)
+    }
+
+    /// Exact unsigned LEB128 varint length of `v` (matching `vocab::write_varint`).
+    #[inline]
+    fn varint_len(mut v: u64) -> usize {
+        let mut n = 1usize;
+        while v >= 0x80 {
+            v >>= 7;
+            n += 1;
+        }
+        n
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    fn take_failpoint(store: &Store, name: &'static str) -> bool {
+        let hook = store.failpoints.lock().get(name).cloned();
+        if let Some(h) = hook {
+            h(store);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(not(any(test, feature = "failpoints")))]
+    fn take_failpoint(_store: &Store, _name: &'static str) -> bool {
+        false
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    fn get_failpoint(store: &Store, name: &'static str) -> Option<super::backup::Failpoint> {
+        store.failpoints.lock().get(name).cloned()
+    }
+
+    /// Verify that no temporary scratch files (`*.tmp` or `tmp`) remain in the generation
+    /// root before publishing, removing any stragglers with checked error propagation.
+    pub(super) fn verify_no_root_scratch_files(dir: &Path) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let is_scratch = name == "tmp" || name.to_str().is_some_and(|s| s.ends_with(".tmp"));
+            if !is_scratch {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let res = if file_type.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            match res {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the temporary scratch directory on explicit completion or best-effort drop.
+    struct TmpDirGuard(Option<PathBuf>);
+
+    impl TmpDirGuard {
+        fn new(path: PathBuf) -> Self {
+            Self(Some(path))
+        }
+
+        /// Remove the scratch directory and surface any I/O error other than `NotFound`.
+        fn remove_checked(mut self) -> Result<()> {
+            if let Some(path) = self.0.take() {
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+
+    /// Remove everything streaming compaction wrote inside `dir` except `BUILDING_FILE`,
+    /// so a fallback to [`Builder`] starts from a clean generation directory.
+    pub(super) fn cleanup_dir_except_marker(dir: &Path) -> Result<()> {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in rd {
+            let entry = entry?;
+            if entry.file_name() == BUILDING_FILE {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let res = if file_type.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            match res {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a raw 4-bit tag passes through full compaction unchanged (same tag and
+    /// same 60-bit payload).
+    #[inline]
+    pub(super) const fn is_unchanged_base_tag(tag_bits: u64) -> bool {
+        tag_bits == Tag::Special as u64
+            || tag_bits == Tag::Bool as u64
+            || tag_bits == Tag::Int as u64
+            || tag_bits == Tag::Double as u64
+            || tag_bits == Tag::BNode as u64
+            || tag_bits == Tag::Decimal as u64
+            || tag_bits == Tag::DateTime as u64
+            || tag_bits == Tag::Date as u64
+    }
+
+    /// Compact `old_vocab_id -> new_vocab_id` table.
+    pub(super) enum RemapTable {
+        U32(Vec<u32>),
+        U64(Vec<u64>),
+    }
+
+    impl RemapTable {
+        pub(super) fn new(len: usize, use_u32: bool) -> Self {
+            if use_u32 {
+                RemapTable::U32(vec![DEAD_U32; len])
+            } else {
+                RemapTable::U64(vec![DEAD_U64; len])
+            }
+        }
+
+        #[inline]
+        pub(super) fn set(&mut self, old: usize, new_id: u64) {
+            match self {
+                RemapTable::U32(v) => v[old] = new_id as u32,
+                RemapTable::U64(v) => v[old] = new_id,
+            }
+        }
+
+        #[inline]
+        pub(super) fn get(&self, old: usize) -> Option<u64> {
+            match self {
+                RemapTable::U32(v) => v
+                    .get(old)
+                    .copied()
+                    .filter(|&x| x != DEAD_U32)
+                    .map(u64::from),
+                RemapTable::U64(v) => v.get(old).copied().filter(|&x| x != DEAD_U64),
+            }
+        }
+
+        /// Verify that every live base vocabulary id maps to a valid 60-bit payload in
+        /// strictly increasing order.
+        pub(super) fn is_strictly_monotonic_for(&self, live_bits: &[u64], len: usize) -> bool {
+            let mut prev: Option<u64> = None;
+            for (w_idx, &word) in live_bits.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let old = w_idx * 64 + bit;
+                    if old >= len {
+                        return false;
+                    }
+                    let Some(new_id) = self.get(old) else {
+                        return false;
+                    };
+                    if new_id > crate::id::PAYLOAD_MASK {
+                        return false;
+                    }
+                    if prev.is_some_and(|p| new_id <= p) {
+                        return false;
+                    }
+                    prev = Some(new_id);
+                }
+            }
+            true
+        }
+
+        /// Translate one id from a surviving base quad; returns `None` for any unmapped
+        /// or non-monotonic tag.
+        #[inline]
+        pub(super) fn remap_base_id(&self, raw: u64) -> Option<u64> {
+            let tag_bits = raw >> crate::id::PAYLOAD_BITS;
+            if tag_bits == Tag::Vocab as u64 {
+                let new_payload = self.get((raw & crate::id::PAYLOAD_MASK) as usize)?;
+                (new_payload <= crate::id::PAYLOAD_MASK).then(|| Id::vocab(new_payload).0)
+            } else if is_unchanged_base_tag(tag_bits) {
+                Some(raw)
+            } else {
+                None
+            }
+        }
+
+        #[inline]
+        pub(super) fn remap_base_key(&self, k: Key) -> Option<Key> {
+            Some([
+                self.remap_base_id(k[0])?,
+                self.remap_base_id(k[1])?,
+                self.remap_base_id(k[2])?,
+                self.remap_base_id(k[3])?,
+            ])
+        }
+
+        #[inline]
+        fn remap_delta_id(&self, delta_remap: &FxHashMap<u64, u64>, raw: u64) -> Option<u64> {
+            let tag_bits = raw >> crate::id::PAYLOAD_BITS;
+            if tag_bits == Tag::Vocab as u64 {
+                let new_payload = self.get((raw & crate::id::PAYLOAD_MASK) as usize)?;
+                (new_payload <= crate::id::PAYLOAD_MASK).then(|| Id::vocab(new_payload).0)
+            } else if tag_bits == Tag::Delta as u64 {
+                let new_payload = *delta_remap.get(&(raw & crate::id::PAYLOAD_MASK))?;
+                (new_payload <= crate::id::PAYLOAD_MASK).then(|| Id::vocab(new_payload).0)
+            } else if is_unchanged_base_tag(tag_bits) {
+                Some(raw)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Memory admission tracker for streaming compaction working sets.
+    ///
+    /// Separates the non-binding heuristic ceiling (`sort_mem_quads * 32`, which may fall
+    /// back to `Builder`) from binding limits (`store.opts.max_memory_bytes` and
+    /// `store.private_memory`, whose refusals return `Error::BudgetExceeded`).
+    struct StreamingMemory {
+        heuristic_limit: u64,
+        binding_limit: Option<u64>,
+        used: u64,
+        lease: Option<sparkles_budget::MemoryLease>,
+    }
+
+    impl StreamingMemory {
+        fn new(
+            heuristic_limit: u64,
+            binding_limit: Option<u64>,
+            private_memory: Option<&Mutex<sparkles_budget::LiveCredit>>,
+        ) -> Result<Self> {
+            let lease = match private_memory {
+                Some(pm) => Some(
+                    pm.lock()
+                        .parent()
+                        .reserve(0)
+                        .map_err(crate::access::preparation::parent_error)?,
+                ),
+                None => None,
+            };
+            Ok(StreamingMemory {
+                heuristic_limit,
+                binding_limit,
+                used: 0,
+                lease,
+            })
+        }
+
+        fn has_binding(&self) -> bool {
+            self.binding_limit.is_some() || self.lease.is_some()
+        }
+
+        fn effective_limit(&self) -> u64 {
+            self.binding_limit
+                .map_or(self.heuristic_limit, |b| self.heuristic_limit.min(b))
+        }
+
+        fn available(&self) -> u64 {
+            self.effective_limit().saturating_sub(self.used)
+        }
+
+        fn try_admit(&mut self, bytes: u64) -> std::result::Result<(), AdmitFailure> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            let Some(next) = self.used.checked_add(bytes) else {
+                if let Some(limit) = self.binding_limit {
+                    return Err(AdmitFailure::Binding(Error::BudgetExceeded(
+                        crate::error::Budget {
+                            kind: crate::error::BudgetKind::Memory,
+                            limit,
+                            requested: u64::MAX,
+                        },
+                    )));
+                }
+                if let Some(lease) = &mut self.lease
+                    && let Err(e) = lease.try_grow(bytes)
+                {
+                    return Err(AdmitFailure::Binding(
+                        crate::access::preparation::parent_error(e),
+                    ));
+                }
+                return Err(AdmitFailure::HeuristicFallback);
+            };
+            if let Some(limit) = self.binding_limit
+                && next > limit
+            {
+                return Err(AdmitFailure::Binding(Error::BudgetExceeded(
+                    crate::error::Budget {
+                        kind: crate::error::BudgetKind::Memory,
+                        limit,
+                        requested: next,
+                    },
+                )));
+            }
+            if let Some(lease) = &mut self.lease {
+                lease.try_grow(bytes).map_err(|e| {
+                    AdmitFailure::Binding(crate::access::preparation::parent_error(e))
+                })?;
+            }
+            if next > self.heuristic_limit {
+                if let Some(lease) = &mut self.lease {
+                    let _ = lease.shrink(bytes);
+                }
+                return Err(AdmitFailure::HeuristicFallback);
+            }
+            self.used = next;
+            Ok(())
+        }
+
+        fn release(&mut self, bytes: u64) {
+            let drop_bytes = bytes.min(self.used);
+            self.used -= drop_bytes;
+            if let Some(lease) = &mut self.lease {
+                let _ = lease.shrink(drop_bytes);
+            }
+        }
+
+        /// Charge `bytes` against binding memory limits only (`CompactOptions::max_memory_bytes`
+        /// and `private_memory`), returning `Ok(false)` when no binding limit is active.
+        fn try_admit_binding_only(&mut self, bytes: u64) -> Result<bool> {
+            if bytes == 0 || !self.has_binding() {
+                return Ok(false);
+            }
+            let Some(next) = self.used.checked_add(bytes) else {
+                if let Some(limit) = self.binding_limit {
+                    return Err(Error::BudgetExceeded(crate::error::Budget {
+                        kind: crate::error::BudgetKind::Memory,
+                        limit,
+                        requested: u64::MAX,
+                    }));
+                }
+                if let Some(lease) = &mut self.lease {
+                    lease
+                        .try_grow(bytes)
+                        .map_err(crate::access::preparation::parent_error)?;
+                }
+                return Ok(false);
+            };
+            if let Some(limit) = self.binding_limit
+                && next > limit
+            {
+                return Err(Error::BudgetExceeded(crate::error::Budget {
+                    kind: crate::error::BudgetKind::Memory,
+                    limit,
+                    requested: next,
+                }));
+            }
+            if let Some(lease) = &mut self.lease {
+                lease
+                    .try_grow(bytes)
+                    .map_err(crate::access::preparation::parent_error)?;
+            }
+            self.used = next;
+            Ok(true)
+        }
+    }
+
+    /// RAII guard that releases admitted bytes back to [`StreamingMemory`] on drop.
+    struct AdmitGuard<'a> {
+        mem: &'a Mutex<StreamingMemory>,
+        bytes: u64,
+    }
+
+    impl<'a> AdmitGuard<'a> {
+        fn new(mem: &'a Mutex<StreamingMemory>) -> Self {
+            Self { mem, bytes: 0 }
+        }
+
+        fn try_admit(&mut self, bytes: u64) -> std::result::Result<(), AdmitFailure> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            self.mem.lock().try_admit(bytes)?;
+            self.bytes = self.bytes.saturating_add(bytes);
+            Ok(())
+        }
+
+        fn try_admit_binding_only(&mut self, bytes: u64) -> Result<()> {
+            if self.mem.lock().try_admit_binding_only(bytes)? {
+                self.bytes = self.bytes.saturating_add(bytes);
+            }
+            Ok(())
+        }
+
+        fn transfer_to(&mut self, dst: &mut AdmitGuard<'a>) {
+            let moved = std::mem::take(&mut self.bytes);
+            dst.bytes = dst.bytes.saturating_add(moved);
+        }
+
+        fn release_some(&mut self, bytes: u64) {
+            let drop_bytes = bytes.min(self.bytes);
+            if drop_bytes > 0 {
+                self.mem.lock().release(drop_bytes);
+                self.bytes -= drop_bytes;
+            }
+        }
+
+        fn release_all(&mut self) {
+            let all = std::mem::take(&mut self.bytes);
+            if all > 0 {
+                self.mem.lock().release(all);
+            }
+        }
+    }
+
+    impl Drop for AdmitGuard<'_> {
+        fn drop(&mut self) {
+            self.release_all();
+        }
+    }
+
+    /// Pre-admit `Vec<T>` growth (both old and new buffers live during reallocation) before
+    /// reserving capacity.
+    fn admit_vec_grow<T>(
+        vec: &mut Vec<T>,
+        cap_bytes: &mut u64,
+        admitted: &mut AdmitGuard<'_>,
+        add: usize,
+    ) -> std::result::Result<(), AdmitFailure> {
+        let old_cap = vec.capacity();
+        let len = vec.len();
+        if len.saturating_add(add) <= old_cap {
+            return Ok(());
+        }
+        let elem = std::mem::size_of::<T>();
+        let next_cap = sparkles_budget::sizes::vec_grown(old_cap, len, add, elem);
+        let next_bytes = (next_cap as u64).saturating_mul(elem as u64);
+        admitted.try_admit(next_bytes)?;
+        vec.reserve(add);
+        let old_bytes = *cap_bytes;
+        *cap_bytes = next_bytes;
+        admitted.release_some(old_bytes);
+        Ok(())
+    }
+
+    /// Checked in-place sort polling `interrupt` every [`SORT_POLL_EVERY`] sift steps.
+    fn sort_checked_interrupted<T: Ord>(values: &mut [T], interrupt: &InterruptFn) -> Result<()> {
+        let mut steps = 0u64;
+        sparkles_budget::sort_checked(values, || {
+            steps += 1;
+            if steps.is_multiple_of(SORT_POLL_EVERY) {
+                interrupt()?;
+            }
+            Ok(())
+        })
+    }
+
+    #[inline]
+    fn poll_vocab_work(
+        keys: &mut u64,
+        bytes: &mut u64,
+        key_len: usize,
+        interrupt: &InterruptFn,
+    ) -> std::result::Result<(), MergeAbort> {
+        *keys += 1;
+        *bytes = bytes.saturating_add(key_len as u64);
+        if *keys >= VOCAB_POLL_KEYS || *bytes >= VOCAB_POLL_BYTES {
+            *keys = 0;
+            *bytes = 0;
+            interrupt().map_err(MergeAbort::Error)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn round_pow2(n: u64) -> u64 {
+        if n == 0 {
+            0
+        } else {
+            n.checked_next_power_of_two().unwrap_or(u64::MAX)
+        }
+    }
+
+    #[inline]
+    fn bit_is_set(bits: &[u64], id: usize) -> bool {
+        (bits[id >> 6] >> (id & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn set_bit(bits: &mut [u64], id: usize) {
+        bits[id >> 6] |= 1u64 << (id & 63);
+    }
+
+    fn has_stats(perm: Perm) -> bool {
+        matches!(
+            perm,
+            Perm::Spo | Perm::Osp | Perm::Pso | Perm::Pos | Perm::Gspo
+        )
+    }
+
+    /// Collects planner statistics while a permutation is streamed in sorted order,
+    /// matching `builder::StatsCollector`, while charging dynamic growth to `mem`.
+    struct StreamingStatsCollector<'a> {
+        perm: Perm,
+        rdf_type: Option<u64>,
+        prev: Option<Key>,
+        distinct0: u64,
+        runs: bool,
+        run_count: u64,
+        run_distinct1: u64,
+        out: Vec<(u64, u64, u64)>,
+        out_cap_bytes: u64,
+        classes: Vec<(u64, u64)>,
+        classes_cap_bytes: u64,
+        class_cur: Option<(u64, u64, u64)>,
+        cs_cur: Vec<(u64, u64)>,
+        cs_cur_cap_bytes: u64,
+        cs_classes: Vec<(u64, u64)>,
+        cs_classes_cap_bytes: u64,
+        cs_preds: Vec<u64>,
+        cs_preds_cap_bytes: u64,
+        cs_counts: Vec<u64>,
+        cs_counts_cap_bytes: u64,
+        charsets: FxHashMap<Box<[u64]>, (u64, Vec<u64>)>,
+        charsets_table_bytes: u64,
+        cs_others: u64,
+        cs_rest: RestTally,
+        cs_rest_table_bytes: u64,
+        patterns: Option<crate::patterns::PatternCollector>,
+        pat_set_len: [usize; 2],
+        pat_set_cap: [usize; 2],
+        pat_last_p: [Option<u64>; 2],
+        admitted: AdmitGuard<'a>,
+    }
+
+    impl<'a> StreamingStatsCollector<'a> {
+        fn new(perm: Perm, rdf_type: Option<u64>, mem: &'a Mutex<StreamingMemory>) -> Self {
+            StreamingStatsCollector {
+                perm,
+                rdf_type,
+                prev: None,
+                distinct0: 0,
+                runs: matches!(perm, Perm::Pso | Perm::Pos | Perm::Gspo),
+                run_count: 0,
+                run_distinct1: 0,
+                out: Vec::new(),
+                out_cap_bytes: 0,
+                classes: Vec::new(),
+                classes_cap_bytes: 0,
+                class_cur: None,
+                cs_cur: Vec::new(),
+                cs_cur_cap_bytes: 0,
+                cs_classes: Vec::new(),
+                cs_classes_cap_bytes: 0,
+                cs_preds: Vec::new(),
+                cs_preds_cap_bytes: 0,
+                cs_counts: Vec::new(),
+                cs_counts_cap_bytes: 0,
+                charsets: FxHashMap::default(),
+                charsets_table_bytes: 0,
+                cs_others: 0,
+                cs_rest: Default::default(),
+                cs_rest_table_bytes: 0,
+                patterns: None,
+                pat_set_len: [0, 0],
+                pat_set_cap: [0, 0],
+                pat_last_p: [None, None],
+                admitted: AdmitGuard::new(mem),
+            }
+        }
+
+        fn charset_done(&mut self) -> std::result::Result<(), AdmitFailure> {
+            if self.cs_cur.is_empty() {
+                return Ok(());
+            }
+            if !self.cs_classes.is_empty() {
+                admit_vec_grow(
+                    &mut self.cs_cur,
+                    &mut self.cs_cur_cap_bytes,
+                    &mut self.admitted,
+                    self.cs_classes.len(),
+                )?;
+                self.cs_cur.append(&mut self.cs_classes);
+            }
+            self.cs_preds.clear();
+            admit_vec_grow(
+                &mut self.cs_preds,
+                &mut self.cs_preds_cap_bytes,
+                &mut self.admitted,
+                self.cs_cur.len(),
+            )?;
+            self.cs_preds.extend(self.cs_cur.iter().map(|&(p, _)| p));
+            let room = self.charsets.len() < MAX_CHARSETS_SEEN;
+            match self.charsets.get_mut(&self.cs_preds[..]) {
+                Some((n, t)) => {
+                    *n += 1;
+                    for (x, &(_, c)) in t.iter_mut().zip(&self.cs_cur) {
+                        *x += c;
+                    }
+                }
+                None if room => {
+                    let entry_payload_bytes = (self.cs_preds.len() as u64).saturating_mul(16);
+                    self.admitted.try_admit(entry_payload_bytes)?;
+                    let old_cap = self.charsets.capacity();
+                    if self.charsets.len() == old_cap {
+                        let next_cap =
+                            sparkles_budget::sizes::table_grown(old_cap, self.charsets.len(), 1);
+                        let next_table_bytes = sparkles_budget::sizes::table_bytes_for::<(
+                            Box<[u64]>,
+                            (u64, Vec<u64>),
+                        )>(next_cap) as u64;
+                        self.admitted.try_admit(next_table_bytes)?;
+                        self.charsets.reserve(1);
+                        let old_table_bytes = self.charsets_table_bytes;
+                        self.charsets_table_bytes = next_table_bytes;
+                        self.admitted.release_some(old_table_bytes);
+                    }
+                    self.charsets.insert(
+                        self.cs_preds.clone().into_boxed_slice(),
+                        (1, self.cs_cur.iter().map(|&(_, c)| c).collect()),
+                    );
+                }
+                None => {
+                    self.cs_others += 1;
+                    self.cs_counts.clear();
+                    admit_vec_grow(
+                        &mut self.cs_counts,
+                        &mut self.cs_counts_cap_bytes,
+                        &mut self.admitted,
+                        self.cs_cur.len(),
+                    )?;
+                    self.cs_counts.extend(self.cs_cur.iter().map(|&(_, c)| c));
+                    let new_items = self
+                        .cs_preds
+                        .iter()
+                        .filter(|p| !self.cs_rest.items.contains_key(*p))
+                        .count();
+                    let old_cap = self.cs_rest.items.capacity();
+                    if self.cs_rest.items.len().saturating_add(new_items) > old_cap {
+                        let next_cap = sparkles_budget::sizes::table_grown(
+                            old_cap,
+                            self.cs_rest.items.len(),
+                            new_items,
+                        );
+                        let next_table_bytes =
+                            sparkles_budget::sizes::table_bytes_for::<(u64, (i64, i64))>(next_cap)
+                                as u64;
+                        self.admitted.try_admit(next_table_bytes)?;
+                        self.cs_rest.items.reserve(new_items);
+                        let old_table_bytes = self.cs_rest_table_bytes;
+                        self.cs_rest_table_bytes = next_table_bytes;
+                        self.admitted.release_some(old_table_bytes);
+                    }
+                    self.cs_rest.add(1, &self.cs_preds, &self.cs_counts, 1);
+                }
+            }
+            self.cs_cur.clear();
+            Ok(())
+        }
+
+        #[inline]
+        fn push(&mut self, k: &Key) -> std::result::Result<(), AdmitFailure> {
+            let new0 = self.prev.is_none_or(|p| p[0] != k[0]);
+            if new0 {
+                if let Some(p) = self.prev
+                    && self.runs
+                {
+                    admit_vec_grow(
+                        &mut self.out,
+                        &mut self.out_cap_bytes,
+                        &mut self.admitted,
+                        1,
+                    )?;
+                    self.out.push((p[0], self.run_count, self.run_distinct1));
+                }
+                self.distinct0 += 1;
+                self.run_count = 0;
+                self.run_distinct1 = 0;
+            }
+            if new0 || self.prev.is_some_and(|p| p[1] != k[1]) {
+                self.run_distinct1 += 1;
+            }
+            self.run_count += 1;
+            if self.perm == Perm::Spo {
+                if let Some(p) = &mut self.patterns {
+                    if new0 && !p.is_skipped() {
+                        // Finish the previous subject first so if `pattern_bytes` trips `give_up`,
+                        // we skip admitting even an unallocated scope's initial 32-byte growth.
+                        p.subject_done();
+                        self.pat_set_len = [0, 0];
+                        self.pat_last_p = [None, None];
+                    }
+                    if !p.is_skipped() {
+                        let t = usize::from(k[3] != Id::DEFAULT_GRAPH.0);
+                        let will_push = self.pat_last_p[t] != Some(k[1]);
+                        let old_cap = self.pat_set_cap[t];
+                        let len = self.pat_set_len[t];
+                        let mut grew: Option<(usize, u64)> = None;
+                        if will_push && len == old_cap {
+                            let next_cap = sparkles_budget::sizes::vec_grown(old_cap, len, 1, 8);
+                            let next_bytes = (next_cap as u64).saturating_mul(8);
+                            self.admitted.try_admit(next_bytes)?;
+                            grew = Some((next_cap, (old_cap as u64).saturating_mul(8)));
+                        }
+                        p.push(k);
+                        if let Some((next_cap, old_bytes)) = grew {
+                            self.pat_set_cap[t] = next_cap;
+                            self.admitted.release_some(old_bytes);
+                        }
+                        if will_push {
+                            self.pat_set_len[t] += 1;
+                            self.pat_last_p[t] = Some(k[1]);
+                        }
+                    }
+                }
+                if new0 {
+                    self.charset_done()?;
+                }
+                match self.cs_cur.last_mut() {
+                    Some((p, c)) if *p == k[1] => *c += 1,
+                    _ => {
+                        admit_vec_grow(
+                            &mut self.cs_cur,
+                            &mut self.cs_cur_cap_bytes,
+                            &mut self.admitted,
+                            1,
+                        )?;
+                        self.cs_cur.push((k[1], 1));
+                    }
+                }
+                if Some(k[1]) == self.rdf_type
+                    && let Some(item) = class_item(k[2])
+                {
+                    match self.cs_classes.last_mut() {
+                        Some((x, c)) if *x == item => *c += 1,
+                        _ => {
+                            admit_vec_grow(
+                                &mut self.cs_classes,
+                                &mut self.cs_classes_cap_bytes,
+                                &mut self.admitted,
+                                1,
+                            )?;
+                            self.cs_classes.push((item, 1));
+                        }
+                    }
+                }
+            }
+            if self.perm == Perm::Pos && Some(k[0]) == self.rdf_type {
+                match &mut self.class_cur {
+                    Some((c, n, last)) if *c == k[1] => {
+                        if *last != k[2] {
+                            *n += 1;
+                            *last = k[2];
+                        }
+                    }
+                    cur => {
+                        if let Some((c, n, _)) = cur.take() {
+                            admit_vec_grow(
+                                &mut self.classes,
+                                &mut self.classes_cap_bytes,
+                                &mut self.admitted,
+                                1,
+                            )?;
+                            self.classes.push((c, n));
+                        }
+                        *cur = Some((k[1], 1, k[2]));
+                    }
+                }
+            }
+            self.prev = Some(*k);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::result::Result<(), AdmitFailure> {
+            if let Some(p) = self.prev.take()
+                && self.runs
+            {
+                admit_vec_grow(
+                    &mut self.out,
+                    &mut self.out_cap_bytes,
+                    &mut self.admitted,
+                    1,
+                )?;
+                self.out.push((p[0], self.run_count, self.run_distinct1));
+            }
+            if let Some((c, n, _)) = self.class_cur.take() {
+                admit_vec_grow(
+                    &mut self.classes,
+                    &mut self.classes_cap_bytes,
+                    &mut self.admitted,
+                    1,
+                )?;
+                self.classes.push((c, n));
+            }
+            self.charset_done()
+        }
+
+        /// Conservative `(transient_scratch, retained_delta)` allocated during [`Self::finish`].
+        ///
+        /// `transient_scratch` covers temporary buffers dropped when `finish` returns;
+        /// `retained_delta` covers additional retained capacity kept inside `Stats` until
+        /// serialization finishes (such as 32 B `PredicateStat` records vs 24 B tuples, unshrunk
+        /// `keep_top` `Vec<CharSet>` capacity, and finalized `subject_rest` items).
+        fn finalization_bytes(&self) -> (u64, u64) {
+            match self.perm {
+                Perm::Spo => {
+                    let charset_vec_bytes = (self.charsets.len() as u64)
+                        .saturating_mul(std::mem::size_of::<crate::builder::CharSet>() as u64);
+                    // Zero-allocation upper bound on distinct items `keep_top` can evict into
+                    // `cs_rest`: bounded by both total widths and `evict_count * max_width`.
+                    let evict_new_items: usize = if self.charsets.len() > MAX_CHARSETS {
+                        let evict_count = self.charsets.len() - MAX_CHARSETS;
+                        let mut sum_widths = 0usize;
+                        let mut max_width = 0usize;
+                        for preds in self.charsets.keys() {
+                            let w = preds.len();
+                            sum_widths = sum_widths.saturating_add(w);
+                            max_width = max_width.max(w);
+                        }
+                        sum_widths.min(evict_count.saturating_mul(max_width))
+                    } else {
+                        0
+                    };
+                    let old_rest_cap = self.cs_rest.items.capacity();
+                    let next_rest_cap = sparkles_budget::sizes::table_grown(
+                        old_rest_cap,
+                        self.cs_rest.items.len(),
+                        evict_new_items,
+                    );
+                    let rest_map_grow = if next_rest_cap > old_rest_cap {
+                        sparkles_budget::sizes::table_bytes_for::<(u64, (i64, i64))>(next_rest_cap)
+                            as u64
+                    } else {
+                        0
+                    };
+                    let total_rest_items = (self.cs_rest.items.len() + evict_new_items) as u64;
+                    // `RestTally::finish` collects via `filter().collect()` (Vec doubling).
+                    let rest_vec_cap = round_pow2(total_rest_items).saturating_mul(24);
+                    let transient = rest_map_grow.saturating_add(rest_vec_cap.saturating_mul(2));
+                    let retained = charset_vec_bytes.saturating_add(rest_vec_cap);
+                    (transient, retained)
+                }
+                Perm::Pso => {
+                    let n = self.out.len() as u64;
+                    let in_bytes = n.saturating_mul(std::mem::size_of::<(u64, u64, u64)>() as u64);
+                    let out_bytes = n.saturating_mul(std::mem::size_of::<PredicateStat>() as u64);
+                    (in_bytes, out_bytes.saturating_sub(in_bytes))
+                }
+                Perm::Pos => {
+                    let map_bytes = if self.out.is_empty() {
+                        0
+                    } else {
+                        sparkles_budget::sizes::table_bytes_for::<(u64, u64)>(
+                            sparkles_budget::sizes::table_capacity(self.out.len()),
+                        ) as u64
+                    };
+                    (map_bytes, 0)
+                }
+                Perm::Gspo => ((self.out.len() as u64).saturating_mul(16), 0),
+                _ => (0, 0),
+            }
+        }
+
+        fn finish(
+            mut self,
+            stats: &mut Stats,
+            stats_guard: &mut AdmitGuard<'a>,
+        ) -> Option<crate::patterns::PatternCollector> {
+            match self.perm {
+                Perm::Spo => {
+                    stats.distinct_subjects = self.distinct0;
+                    let mut rest = std::mem::take(&mut self.cs_rest);
+                    let sets = correlations::keep_top(
+                        std::mem::take(&mut self.charsets),
+                        MAX_CHARSETS,
+                        &mut rest,
+                    );
+                    stats.charsets = sets;
+                    stats.charset_others = rest.n as u64;
+                    debug_assert!(rest.n as u64 >= self.cs_others);
+                    stats.correlations = correlations::CorrelationSlot::Present(Box::new(
+                        correlations::Correlations {
+                            version: correlations::VERSION,
+                            subject_rest: rest.finish(),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                Perm::Osp => stats.distinct_objects = self.distinct0,
+                Perm::Pso => {
+                    stats.distinct_predicates = self.distinct0;
+                    stats.predicates = self
+                        .out
+                        .iter()
+                        .map(|&(p, count, ds)| PredicateStat {
+                            p,
+                            count,
+                            distinct_subjects: ds,
+                            distinct_objects: 0,
+                        })
+                        .collect();
+                }
+                Perm::Pos => {
+                    let m: FxHashMap<u64, u64> = self.out.iter().map(|&(p, _, d)| (p, d)).collect();
+                    for ps in &mut stats.predicates {
+                        ps.distinct_objects = m.get(&ps.p).copied().unwrap_or(0);
+                    }
+                    self.classes.sort_by_key(|&(_, n)| Reverse(n));
+                    stats.classes = self.classes;
+                }
+                Perm::Gspo => {
+                    stats.graphs = self.out.iter().map(|&(g, n, _)| (g, n)).collect();
+                }
+                _ => {}
+            }
+            // Keep collector memory credit live in `stats_guard` while `stats` is retained.
+            self.admitted.transfer_to(stats_guard);
+            self.patterns.take()
+        }
+    }
+
+    /// Train an FSST encoder on bounded suffix samples of the live base vocabulary and
+    /// live delta keys, charging all sample, prefix, and decoder scratch to `mem`.
+    fn train_fsst_encoder(
+        vocab: &Vocab,
+        live_base: &[u64],
+        base_vocab_len: usize,
+        delta_entries: &[(Vec<u8>, u64)],
+        mem: &Mutex<StreamingMemory>,
+        interrupt: &InterruptFn,
+    ) -> std::result::Result<fsst::Encoder, MergeAbort> {
+        let mut scratch_guard = AdmitGuard::new(mem);
+        let ids_cap = FSST_TRAIN_BLOCKS * FC_BLOCK;
+        let ids_bytes = (ids_cap as u64).saturating_mul(8);
+        scratch_guard
+            .try_admit(ids_bytes)
+            .map_err(|f| f.into_merge_abort("memory budget exceeded training FSST encoder"))?;
+        let mut ids = Vec::with_capacity(ids_cap);
+
+        let mut samples: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+        let mut samples_cap_bytes = [0u64; 2];
+        let mut sample_bytes = [0usize; 2];
+        let split = (vocab.first_triple() as usize).min(base_vocab_len);
+        let ranges = [(0usize, split, 0usize), (split, base_vocab_len, 1usize)];
+        for (lo, hi, kind) in ranges {
+            interrupt().map_err(MergeAbort::Error)?;
+            if lo >= hi {
+                continue;
+            }
+            let first_blk = lo / FC_BLOCK;
+            let end_blk = hi.div_ceil(FC_BLOCK);
+            let n_blks = end_blk.saturating_sub(first_blk);
+            let step = n_blks.div_ceil(FSST_TRAIN_BLOCKS).max(1);
+            ids.clear();
+            let mut blk = first_blk;
+            while blk < end_blk {
+                let b_lo = (blk * FC_BLOCK).max(lo);
+                let b_hi = ((blk + 1) * FC_BLOCK).min(hi);
+                for id in b_lo..b_hi {
+                    if bit_is_set(live_base, id) {
+                        ids.push(id as u64);
+                    }
+                }
+                blk += step;
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            let mut prev: Vec<u8> = Vec::new();
+            let mut prev_cap_bytes = 0u64;
+            let mut count_in_group = 0usize;
+            let mut decoder_guard = AdmitGuard::new(mem);
+            let mut decoder_admitted = 0u64;
+            vocab.get_sorted_checked(
+                &ids,
+                |new_cap| -> std::result::Result<(), MergeAbort> {
+                    let target = new_cap as u64;
+                    if target > decoder_admitted {
+                        // Model simultaneous old + new buffer overlap while Vec reallocates.
+                        decoder_guard.try_admit(target).map_err(|f| {
+                            f.into_merge_abort(
+                                "memory budget exceeded decoding vocabulary for FSST training",
+                            )
+                        })?;
+                        let old = decoder_admitted;
+                        decoder_admitted = target;
+                        decoder_guard.release_some(old);
+                    }
+                    Ok(())
+                },
+                |_, key| -> std::result::Result<(), MergeAbort> {
+                    if sample_bytes[kind] >= fsst::TRAIN_BYTES {
+                        return Ok(());
+                    }
+                    if usize::from(!fsst::is_first_kind(key)) != kind {
+                        return Ok(());
+                    }
+                    if count_in_group > 0 && !prev.is_empty() {
+                        let shared = prev.iter().zip(key).take_while(|(a, b)| a == b).count();
+                        let suffix = &key[shared..];
+                        let rem = fsst::TRAIN_BYTES.saturating_sub(sample_bytes[kind]);
+                        let take = suffix.len().min(rem);
+                        if take > 0 {
+                            admit_vec_grow(
+                                &mut samples[kind],
+                                &mut samples_cap_bytes[kind],
+                                &mut scratch_guard,
+                                1,
+                            )
+                            .map_err(|f| {
+                                f.into_merge_abort("memory budget exceeded collecting FSST samples")
+                            })?;
+                            scratch_guard.try_admit(take as u64).map_err(|f| {
+                                f.into_merge_abort("memory budget exceeded collecting FSST samples")
+                            })?;
+                            let mut copy = Vec::with_capacity(take);
+                            copy.extend_from_slice(&suffix[..take]);
+                            sample_bytes[kind] += take;
+                            samples[kind].push(copy);
+                        }
+                    }
+                    let prev_take = key.len().min(fsst::TRAIN_BYTES);
+                    prev.clear();
+                    admit_vec_grow(
+                        &mut prev,
+                        &mut prev_cap_bytes,
+                        &mut scratch_guard,
+                        prev_take,
+                    )
+                    .map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded collecting FSST samples")
+                    })?;
+                    prev.extend_from_slice(&key[..prev_take]);
+                    count_in_group = (count_in_group + 1) % FC_BLOCK;
+                    Ok(())
+                },
+            )?;
+            drop(prev);
+            scratch_guard.release_some(prev_cap_bytes);
+            drop(decoder_guard);
+        }
+        drop(ids);
+        scratch_guard.release_some(ids_bytes);
+
+        // Top up from sorted live delta keys when the base sample was small.
+        let mut prev_delta: [Option<&[u8]>; 2] = [None, None];
+        for (i, (key, _)) in delta_entries.iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                interrupt().map_err(MergeAbort::Error)?;
+            }
+            let kind = usize::from(!fsst::is_first_kind(key));
+            if sample_bytes[kind] >= fsst::TRAIN_BYTES {
+                continue;
+            }
+            if let Some(prev) = prev_delta[kind] {
+                let shared = prev
+                    .iter()
+                    .zip(key.as_slice())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let suffix = &key[shared..];
+                let rem = fsst::TRAIN_BYTES.saturating_sub(sample_bytes[kind]);
+                let take = suffix.len().min(rem);
+                if take > 0 {
+                    admit_vec_grow(
+                        &mut samples[kind],
+                        &mut samples_cap_bytes[kind],
+                        &mut scratch_guard,
+                        1,
+                    )
+                    .map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded collecting FSST samples")
+                    })?;
+                    scratch_guard.try_admit(take as u64).map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded collecting FSST samples")
+                    })?;
+                    let mut copy = Vec::with_capacity(take);
+                    copy.extend_from_slice(&suffix[..take]);
+                    sample_bytes[kind] += take;
+                    samples[kind].push(copy);
+                }
+            }
+            prev_delta[kind] = Some(key.as_slice());
+        }
+        let ref_size = std::mem::size_of::<&[u8]>() as u64;
+        let slice_vec_bytes =
+            ((samples[0].len() + samples[1].len()) as u64).saturating_mul(ref_size);
+        // `fsst::Encoder::train` collects a second filtered `Vec<&[u8]>` per corpus via
+        // `Iterator::filter().collect()`, which grows by doubling (up to 2x `round_pow2` overlap).
+        let filtered_ref_bytes = (round_pow2(samples[0].len() as u64)
+            .saturating_add(round_pow2(samples[1].len() as u64)))
+        .saturating_mul(ref_size)
+        .saturating_mul(2);
+        scratch_guard
+            .try_admit(
+                slice_vec_bytes
+                    .saturating_add(filtered_ref_bytes)
+                    .saturating_add(FSST_TRAIN_SCRATCH_BYTES),
+            )
+            .map_err(|f| f.into_merge_abort("memory budget exceeded training FSST encoder"))?;
+        let s0: Vec<&[u8]> = samples[0].iter().map(Vec::as_slice).collect();
+        let s1: Vec<&[u8]> = samples[1].iter().map(Vec::as_slice).collect();
+        Ok(fsst::Encoder::train([&s0, &s1]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_remap_perm<'a>(
+        store: &Store,
+        dir: &Path,
+        tmp: &Path,
+        g: &Generation,
+        perm: Perm,
+        del: &KeySet,
+        base_remap: &RemapTable,
+        delta_ins_quads: &[[u64; 4]],
+        rdf_type: Option<u64>,
+        bopts: &BuildOptions,
+        pattern_budget: usize,
+        mem: &'a Mutex<StreamingMemory>,
+        peer_stop: &AtomicBool,
+        interrupt: &InterruptFn,
+        #[cfg(any(test, feature = "failpoints"))] pos_pacing_state: Option<&(
+            Mutex<PosPacingState>,
+            parking_lot::Condvar,
+        )>,
+    ) -> Result<PermStreamResult<'a>> {
+        #[cfg(any(test, feature = "failpoints"))]
+        let _perm_scope = PermScopeGuard::enter(perm);
+        let check_stop = || -> Result<bool> {
+            if peer_stop.load(Ordering::Acquire) {
+                return Ok(true);
+            }
+            if let Err(e) = interrupt() {
+                peer_stop.store(true, Ordering::Release);
+                return Err(e);
+            }
+            if peer_stop.load(Ordering::Acquire) {
+                return Ok(true);
+            }
+            Ok(false)
+        };
+
+        if check_stop()? {
+            return Ok(PermStreamResult::PeerStopped);
+        }
+        let mut ins_keys: Vec<Key> = Vec::with_capacity(delta_ins_quads.len());
+        if !delta_ins_quads.is_empty() {
+            let order = perm.order();
+            for (i, q) in delta_ins_quads.iter().enumerate() {
+                if i.is_multiple_of(INTERRUPT_EVERY as usize) && check_stop()? {
+                    return Ok(PermStreamResult::PeerStopped);
+                }
+                ins_keys.push([q[order[0]], q[order[1]], q[order[2]], q[order[3]]]);
+            }
+            let mut steps = 0u64;
+            match sparkles_budget::sort_checked(&mut ins_keys, || {
+                steps += 1;
+                if steps.is_multiple_of(SORT_POLL_EVERY) {
+                    if peer_stop.load(Ordering::Acquire) {
+                        return Err(PermSortAbort::PeerStopped);
+                    }
+                    interrupt().map_err(PermSortAbort::Error)?;
+                    if peer_stop.load(Ordering::Acquire) {
+                        return Err(PermSortAbort::PeerStopped);
+                    }
+                }
+                Ok(())
+            }) {
+                Ok(()) => {}
+                Err(PermSortAbort::PeerStopped) => return Ok(PermStreamResult::PeerStopped),
+                Err(PermSortAbort::Error(e)) => {
+                    peer_stop.store(true, Ordering::Release);
+                    return Err(e);
+                }
+            }
+            ins_keys.dedup();
+            if check_stop()? {
+                return Ok(PermStreamResult::PeerStopped);
+            }
+        }
+        let mut w = match PermWriter::create(dir, perm) {
+            Ok(w) => w,
+            Err(e) => {
+                peer_stop.store(true, Ordering::Release);
+                return Err(e);
+            }
+        };
+        if perm == Perm::Pso {
+            #[cfg(any(test, feature = "failpoints"))]
+            if let Some((lock, cv)) = pos_pacing_state {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut st = lock.lock();
+                while st.entered_deadline.is_none() {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    cv.wait_for(&mut st, deadline - now);
+                }
+                let entered_deadline = st.entered_deadline;
+                drop(st);
+                if let Some(d) = entered_deadline {
+                    record_pos_pacing_deadline(store, d);
+                    store.failpoint("streaming-full-pos-pacing-enter");
+                }
+            }
+            if take_failpoint(store, "streaming-full-mid-perm-io-error") {
+                peer_stop.store(true, Ordering::Release);
+                return Err(Error::Io(std::io::Error::other(
+                    "injected mid-permutation io error",
+                )));
+            }
+        }
+        let mut col = has_stats(perm).then(|| {
+            let mut c = StreamingStatsCollector::new(perm, rdf_type, mem);
+            if perm == Perm::Spo && bopts.patterns {
+                c.patterns = Some(crate::patterns::PatternCollector::new(tmp, pattern_budget));
+            }
+            c
+        });
+        let idx = g.perm(perm);
+        let mut del_iter = del.iter().peekable();
+        let mut ins_i = 0usize;
+        let mut prev_base: Option<Key> = None;
+        let mut last_emitted: Option<Key> = None;
+        let mut emitted_since_poll = 0u64;
+
+        enum EmitAbort {
+            Error(Error),
+            Fallback(&'static str),
+        }
+
+        let mut emit = |k: Key,
+                        w: &mut PermWriter,
+                        col: &mut Option<StreamingStatsCollector<'a>>|
+         -> std::result::Result<(), EmitAbort> {
+            if last_emitted == Some(k) {
+                return Ok(());
+            }
+            debug_assert!(
+                last_emitted.is_none_or(|l| l < k),
+                "merged keys out of order"
+            );
+            last_emitted = Some(k);
+            if let Some(c) = col.as_mut() {
+                c.push(&k).map_err(|f| match f {
+                    AdmitFailure::HeuristicFallback => {
+                        EmitAbort::Fallback("memory budget exceeded collecting permutation stats")
+                    }
+                    AdmitFailure::Binding(e) => EmitAbort::Error(e),
+                })?;
+            }
+            w.push(k).map_err(EmitAbort::Error)
+        };
+
+        macro_rules! try_emit {
+            ($k:expr) => {
+                match emit($k, &mut w, &mut col) {
+                    Ok(()) => {}
+                    Err(EmitAbort::Error(e)) => {
+                        peer_stop.store(true, Ordering::Release);
+                        return Err(e);
+                    }
+                    Err(EmitAbort::Fallback(why)) => {
+                        peer_stop.store(true, Ordering::Release);
+                        return Ok(PermStreamResult::Fallback(why));
+                    }
+                }
+            };
+        }
+
+        if perm == Perm::Pos {
+            store.failpoint("streaming-full-before-pos-loop");
+            #[cfg(any(test, feature = "failpoints"))]
+            if let Some((lock, _)) = pos_pacing_state {
+                lock.lock().armed = true;
+            }
+        }
+        for b in 0..idx.blocks.len() {
+            if b.is_multiple_of(16) && check_stop()? {
+                return Ok(PermStreamResult::PeerStopped);
+            }
+            let block = match idx.decode_block(b) {
+                Ok(block) => block,
+                Err(e) => {
+                    peer_stop.store(true, Ordering::Release);
+                    return Err(e);
+                }
+            };
+            let n = block.len();
+            let c0 = &block.cols[0][..n];
+            let c1 = &block.cols[1][..n];
+            let c2 = &block.cols[2][..n];
+            let c3 = &block.cols[3][..n];
+            let block_last = idx.blocks[b].last;
+            let has_dels_in_block = del_iter.peek().is_some_and(|d| **d <= block_last);
+            if !has_dels_in_block {
+                for i in 0..n {
+                    let old_k = [c0[i], c1[i], c2[i], c3[i]];
+                    let Some(new_k) = base_remap.remap_base_key(old_k) else {
+                        peer_stop.store(true, Ordering::Release);
+                        return Ok(PermStreamResult::Fallback(
+                            "base permutation holds an unmapped or non-monotonic id",
+                        ));
+                    };
+                    if prev_base.is_some_and(|p| new_k <= p) {
+                        peer_stop.store(true, Ordering::Release);
+                        return Ok(PermStreamResult::Fallback(
+                            "remapped base permutation is not strictly increasing",
+                        ));
+                    }
+                    prev_base = Some(new_k);
+                    while ins_i < ins_keys.len() && ins_keys[ins_i] < new_k {
+                        try_emit!(ins_keys[ins_i]);
+                        ins_i += 1;
+                        emitted_since_poll += 1;
+                        if emitted_since_poll.is_multiple_of(INTERRUPT_EVERY) && check_stop()? {
+                            return Ok(PermStreamResult::PeerStopped);
+                        }
+                    }
+                    if ins_i < ins_keys.len() && ins_keys[ins_i] == new_k {
+                        ins_i += 1;
+                    }
+                    try_emit!(new_k);
+                }
+            } else {
+                for i in 0..n {
+                    let old_k = [c0[i], c1[i], c2[i], c3[i]];
+                    if let Some(d) = del_iter.peek() {
+                        if **d < old_k {
+                            peer_stop.store(true, Ordering::Release);
+                            return Err(Error::Corrupt(format!(
+                                "{}: deleted key {d:?} is not in block {b}",
+                                perm.name()
+                            )));
+                        }
+                        if **d == old_k {
+                            del_iter.next();
+                            continue;
+                        }
+                    }
+                    let Some(new_k) = base_remap.remap_base_key(old_k) else {
+                        peer_stop.store(true, Ordering::Release);
+                        return Ok(PermStreamResult::Fallback(
+                            "base permutation holds an unmapped or non-monotonic id",
+                        ));
+                    };
+                    if prev_base.is_some_and(|p| new_k <= p) {
+                        peer_stop.store(true, Ordering::Release);
+                        return Ok(PermStreamResult::Fallback(
+                            "remapped base permutation is not strictly increasing",
+                        ));
+                    }
+                    prev_base = Some(new_k);
+                    while ins_i < ins_keys.len() && ins_keys[ins_i] < new_k {
+                        try_emit!(ins_keys[ins_i]);
+                        ins_i += 1;
+                        emitted_since_poll += 1;
+                        if emitted_since_poll.is_multiple_of(INTERRUPT_EVERY) && check_stop()? {
+                            return Ok(PermStreamResult::PeerStopped);
+                        }
+                    }
+                    if ins_i < ins_keys.len() && ins_keys[ins_i] == new_k {
+                        ins_i += 1;
+                    }
+                    try_emit!(new_k);
+                }
+                if let Some(d) = del_iter.peek().filter(|d| ***d <= block_last) {
+                    peer_stop.store(true, Ordering::Release);
+                    return Err(Error::Corrupt(format!(
+                        "{}: deleted key {d:?} is not in block {b}",
+                        perm.name()
+                    )));
+                }
+            }
+        }
+        if del_iter.peek().is_some() {
+            peer_stop.store(true, Ordering::Release);
+            return Err(Error::Corrupt(format!(
+                "{}: deleted keys past the last block",
+                perm.name()
+            )));
+        }
+        while ins_i < ins_keys.len() {
+            if emitted_since_poll.is_multiple_of(INTERRUPT_EVERY) && check_stop()? {
+                return Ok(PermStreamResult::PeerStopped);
+            }
+            try_emit!(ins_keys[ins_i]);
+            ins_i += 1;
+            emitted_since_poll += 1;
+        }
+        if let Some(c) = col.as_mut() {
+            match c.flush() {
+                Ok(()) => {}
+                Err(AdmitFailure::HeuristicFallback) => {
+                    peer_stop.store(true, Ordering::Release);
+                    return Ok(PermStreamResult::Fallback(
+                        "memory budget exceeded finalizing permutation stats",
+                    ));
+                }
+                Err(AdmitFailure::Binding(e)) => {
+                    peer_stop.store(true, Ordering::Release);
+                    return Err(e);
+                }
+            }
+        }
+        let rows = match w.finish(dir, perm) {
+            Ok(rows) => rows,
+            Err(e) => {
+                peer_stop.store(true, Ordering::Release);
+                return Err(e);
+            }
+        };
+        if perm == Perm::Spo {
+            store.failpoint("streaming-full-after-spo-finish");
+        }
+        Ok(PermStreamResult::Done(perm, col.map(Box::new), rows))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_build(
+        store: &Store,
+        snap: &Snapshot,
+        dir: &Path,
+        next_bnode: u64,
+        o: &CompactOptions,
+        bopts: &BuildOptions,
+        peer_stop: &AtomicBool,
+        interrupt: &InterruptFn,
+        #[cfg(any(test, feature = "failpoints"))] pos_pacing_state: Option<&(
+            Mutex<PosPacingState>,
+            parking_lot::Condvar,
+        )>,
+    ) -> Result<Outcome> {
+        interrupt()?;
+        if snap.mask.is_some() {
+            return Ok(Outcome::Fallback("snapshot carries a visibility mask"));
+        }
+        let g = &snap.generation;
+        let Ok(base_vocab_len) = usize::try_from(g.vocab.len()) else {
+            return Ok(Outcome::Fallback("base vocabulary length exceeds usize"));
+        };
+        if g.vocab.len() > crate::id::PAYLOAD_MASK {
+            return Ok(Outcome::Fallback("base vocabulary exceeds 60-bit payload"));
+        }
+
+        let heuristic_limit = (bopts.sort_mem_quads as u64).saturating_mul(32);
+        let mem = Mutex::new(StreamingMemory::new(
+            heuristic_limit,
+            o.max_memory_bytes,
+            store.private_memory.as_ref(),
+        )?);
+        if g.perm(Perm::Spo).blocks.is_empty() && !mem.lock().has_binding() {
+            return Ok(Outcome::Fallback("base generation has no blocks to remap"));
+        }
+
+        // ---- 1. Liveness scan (tombstones subtracted before translation) & tag proof ----
+        let bitset_words = base_vocab_len.div_ceil(64);
+        let bitset_bytes = (bitset_words as u64).saturating_mul(8);
+        let mut bitset_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = bitset_guard.try_admit(bitset_bytes) {
+            return abort.into_outcome("memory budget exceeded by base vocabulary liveness bitset");
+        }
+        let mut live_base = vec![0u64; bitset_words];
+        let mut surviving_base_quads = 0u64;
+        {
+            let spo = g.perm(Perm::Spo);
+            let max_spo_rows = spo.blocks.iter().map(|b| b.rows as u64).max().unwrap_or(0);
+            let mut spo_decode_guard = AdmitGuard::new(&mem);
+            // Decoded 4-column block (32 B/row) plus 3x non-pow2 growth bound on thread-local
+            // LZ4/varint decode scratch (`10 B/row`).
+            let spo_decode_bytes = max_spo_rows
+                .saturating_mul(32)
+                .saturating_add(max_spo_rows.saturating_mul(10).saturating_mul(3));
+            if let Err(abort) = spo_decode_guard.try_admit(spo_decode_bytes) {
+                return abort.into_outcome("memory budget exceeded by SPO liveness decode buffer");
+            }
+            let mut del = snap.delta.del[Perm::Spo.index()].iter().peekable();
+            for b in 0..spo.blocks.len() {
+                if b.is_multiple_of(16) {
+                    interrupt()?;
+                }
+                let block = spo.decode_block(b)?;
+                let n = block.len();
+                let c0 = &block.cols[0][..n];
+                let c1 = &block.cols[1][..n];
+                let c2 = &block.cols[2][..n];
+                let c3 = &block.cols[3][..n];
+                let block_last = spo.blocks[b].last;
+                let has_dels = del.peek().is_some_and(|d| **d <= block_last);
+                for i in 0..n {
+                    let k = [c0[i], c1[i], c2[i], c3[i]];
+                    if has_dels && let Some(d) = del.peek() {
+                        if **d < k {
+                            return Err(Error::Corrupt(format!(
+                                "spo: deleted key {d:?} is not in block {b}"
+                            )));
+                        }
+                        if **d == k {
+                            del.next();
+                            continue;
+                        }
+                    }
+                    surviving_base_quads += 1;
+                    for raw in k {
+                        let tag_bits = raw >> crate::id::PAYLOAD_BITS;
+                        if tag_bits == Tag::Vocab as u64 {
+                            let payload = (raw & crate::id::PAYLOAD_MASK) as usize;
+                            if payload >= base_vocab_len {
+                                return Err(Error::Corrupt(format!("dangling id {:?}", Id(raw))));
+                            }
+                            set_bit(&mut live_base, payload);
+                        } else if !is_unchanged_base_tag(tag_bits) {
+                            return Ok(Outcome::Fallback(
+                                "base permutation contains a non-monotonic or unsupported tag",
+                            ));
+                        }
+                    }
+                }
+                if has_dels && let Some(d) = del.peek().filter(|d| ***d <= block_last) {
+                    return Err(Error::Corrupt(format!(
+                        "spo: deleted key {d:?} is not in block {b}"
+                    )));
+                }
+            }
+            if del.peek().is_some() {
+                return Err(Error::Corrupt(
+                    "spo: deleted keys past the last block".into(),
+                ));
+            }
+        }
+
+        // Collect live vocab & delta ids referenced by delta inserts, pre-admitting table
+        // growth BEFORE reallocating `live_delta_set`.
+        let delta_ins_spo = &snap.delta.ins[Perm::Spo.index()];
+        let delta_ins_count = delta_ins_spo.len() as u64;
+        let mut live_delta_set: FxHashSet<u64> = FxHashSet::default();
+        let mut delta_set_guard = AdmitGuard::new(&mem);
+        let mut delta_set_cap_bytes = 0u64;
+        for (i, k) in delta_ins_spo.iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                interrupt()?;
+            }
+            for &raw in k {
+                let tag_bits = raw >> crate::id::PAYLOAD_BITS;
+                if tag_bits == Tag::Vocab as u64 {
+                    let payload = (raw & crate::id::PAYLOAD_MASK) as usize;
+                    if payload >= base_vocab_len {
+                        return Err(Error::Corrupt(format!("dangling id {:?}", Id(raw))));
+                    }
+                    set_bit(&mut live_base, payload);
+                } else if tag_bits == Tag::Delta as u64 {
+                    let payload = raw & crate::id::PAYLOAD_MASK;
+                    if payload >= snap.dvocab_len {
+                        return Err(Error::Corrupt(format!("dangling id {:?}", Id(raw))));
+                    }
+                    if !live_delta_set.contains(&payload) {
+                        let old_cap = live_delta_set.capacity();
+                        if live_delta_set.len() == old_cap {
+                            let next_cap = sparkles_budget::sizes::table_grown(
+                                old_cap,
+                                live_delta_set.len(),
+                                1,
+                            );
+                            let next_bytes =
+                                sparkles_budget::sizes::table_bytes_for::<u64>(next_cap) as u64;
+                            if let Err(abort) = delta_set_guard.try_admit(next_bytes) {
+                                return abort.into_outcome(
+                                    "memory budget exceeded collecting live delta terms",
+                                );
+                            }
+                            live_delta_set.reserve(1);
+                            delta_set_guard.release_some(delta_set_cap_bytes);
+                            delta_set_cap_bytes = next_bytes;
+                        }
+                        live_delta_set.insert(payload);
+                    }
+                } else if !is_unchanged_base_tag(tag_bits) {
+                    return Ok(Outcome::Fallback(
+                        "delta insert contains an unsupported tag",
+                    ));
+                }
+            }
+        }
+
+        // Pre-admit `live_delta_ids` while `live_delta_set` is still resident, then drain and
+        // release the hash set.
+        let live_delta_count = live_delta_set.len() as u64;
+        let ids_bytes = live_delta_count.saturating_mul(8);
+        let mut live_delta_ids_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = live_delta_ids_guard.try_admit(ids_bytes) {
+            return abort.into_outcome("memory budget exceeded by live delta id list");
+        }
+        let mut live_delta_ids: Vec<u64> = Vec::with_capacity(live_delta_set.len());
+        live_delta_ids.extend(live_delta_set);
+        drop(delta_set_guard);
+        sort_checked_interrupted(&mut live_delta_ids, interrupt)?;
+
+        // Resolve live delta keys in chunks bounded by both key count and payload bytes,
+        // pre-admitting each key's bytes BEFORE copying it out of `dvocab`.
+        let entry_overhead = std::mem::size_of::<(Vec<u8>, u64)>() as u64;
+        let mut delta_entries_guard = AdmitGuard::new(&mem);
+        if let Err(abort) =
+            delta_entries_guard.try_admit(live_delta_count.saturating_mul(entry_overhead))
+        {
+            return abort.into_outcome("memory budget exceeded by live delta entries");
+        }
+        let mut delta_entries: Vec<(Vec<u8>, u64)> = Vec::with_capacity(live_delta_ids.len());
+        let mut resolve_idx = 0usize;
+        while resolve_idx < live_delta_ids.len() {
+            interrupt()?;
+            enum ResolveStop {
+                Done,
+                EmptyKey,
+                Admit(AdmitFailure),
+                Error(Error),
+            }
+            let stop = g.dvocab.with(|d| {
+                let mut chunk_count = 0usize;
+                let mut chunk_bytes = 0u64;
+                while resolve_idx < live_delta_ids.len() {
+                    let did = live_delta_ids[resolve_idx];
+                    let Some(key) = d.get(did) else {
+                        return ResolveStop::Error(Error::Corrupt(format!(
+                            "dangling id {:?}",
+                            Id::delta(did)
+                        )));
+                    };
+                    if key.is_empty() {
+                        return ResolveStop::EmptyKey;
+                    }
+                    let klen = key.len() as u64;
+                    if let Err(abort) = delta_entries_guard.try_admit(klen) {
+                        return ResolveStop::Admit(abort);
+                    }
+                    let mut copy = Vec::with_capacity(key.len());
+                    copy.extend_from_slice(key);
+                    delta_entries.push((copy, did));
+                    resolve_idx += 1;
+                    chunk_count += 1;
+                    chunk_bytes = chunk_bytes.saturating_add(klen);
+                    if chunk_count >= DELTA_KEY_CHUNK || chunk_bytes >= DELTA_KEY_CHUNK_BYTES {
+                        break;
+                    }
+                }
+                ResolveStop::Done
+            });
+            match stop {
+                ResolveStop::Done => {}
+                ResolveStop::EmptyKey => {
+                    return Ok(Outcome::Fallback("delta vocabulary contains an empty key"));
+                }
+                ResolveStop::Admit(abort) => {
+                    return abort.into_outcome("memory budget exceeded by live delta key bytes");
+                }
+                ResolveStop::Error(e) => return Err(e),
+            }
+        }
+        drop(live_delta_ids);
+        drop(live_delta_ids_guard);
+        sort_checked_interrupted(&mut delta_entries, interrupt)?;
+
+        // Pre-check memory admission for remap tables, vocabulary writer, and at least one
+        // permutation worker BEFORE creating any files in `dir`.
+        let live_base_count: u64 = live_base.iter().map(|w| u64::from(w.count_ones())).sum();
+        let max_new_terms = live_base_count.saturating_add(live_delta_count);
+        let use_u32 = max_new_terms < u64::from(DEAD_U32);
+        let base_remap_bytes = (base_vocab_len as u64).saturating_mul(if use_u32 { 4 } else { 8 });
+        let delta_remap_bytes = if live_delta_count == 0 {
+            0
+        } else {
+            sparkles_budget::sizes::table_bytes_for::<(u64, u64)>(
+                sparkles_budget::sizes::table_capacity(live_delta_count as usize),
+            ) as u64
+        };
+        let delta_ins_quads_bytes = delta_ins_count.saturating_mul(32);
+        let one_perm_delta_bytes = delta_ins_count.saturating_mul(32);
+
+        let est_rows = surviving_base_quads.saturating_add(delta_ins_count);
+        let max_base_block_rows = Perm::ALL
+            .iter()
+            .flat_map(|&p| g.perm(p).blocks.iter().map(|b| b.rows as u64))
+            .max()
+            .unwrap_or(0);
+        let writer_block_rows = est_rows.min(crate::index::BLOCK_ROWS as u64);
+        // Four output columns grow via Vec doubling (1.5x peak during reallocation).
+        let writer_buf_bytes = round_pow2(writer_block_rows).saturating_mul(48);
+        // Exact worst-case LZ4 frame size (`get_maximum_output_size(seg_rows * 10) + 4`),
+        // pinned LZ4 heap hash table (`LZ4_HASH_TABLE_BYTES`), and 3x non-pow2 growth bounds
+        // for `scratch`, accumulated `enc`, and `lens` vectors.
+        let seg_rows = writer_block_rows.min(crate::index::SEG_ROWS as u64) as usize;
+        let seg_max_varints = seg_rows.saturating_mul(10);
+        let seg_max_frame = if seg_rows == 0 {
+            0
+        } else {
+            (lz4_flex::block::get_maximum_output_size(seg_max_varints) + 4) as u64
+        };
+        let n_segs = writer_block_rows.div_ceil(crate::index::SEG_ROWS as u64);
+        let total_enc_len = n_segs.saturating_mul(seg_max_frame);
+        let writer_encode_bytes = (seg_max_varints as u64)
+            .saturating_mul(3)
+            .saturating_add(total_enc_len.saturating_mul(3))
+            .saturating_add(seg_max_frame)
+            .saturating_add(LZ4_HASH_TABLE_BYTES)
+            .saturating_add(n_segs.saturating_mul(16).saturating_mul(3));
+        let raw_meta_bytes = est_rows
+            .div_ceil(crate::index::BLOCK_ROWS as u64)
+            .saturating_mul(crate::index::META_BYTES as u64);
+        let perm_meta_bytes = raw_meta_bytes.saturating_mul(3);
+        // Decoded 4-column block (32 B/row) plus 3x non-pow2 growth bound on thread-local
+        // LZ4/varint decode scratch (`10 B/row`).
+        let decode_block_bytes = max_base_block_rows
+            .saturating_mul(32)
+            .saturating_add(max_base_block_rows.saturating_mul(10).saturating_mul(3));
+        let one_perm_worker_bytes = PERM_WRITER_FIXED_BYTES
+            .saturating_add(writer_buf_bytes)
+            .saturating_add(writer_encode_bytes)
+            .saturating_add(perm_meta_bytes)
+            .saturating_add(decode_block_bytes)
+            .saturating_add(one_perm_delta_bytes);
+        let spo_pattern_fixed_bytes = if bopts.patterns {
+            PATTERN_WRITER_FIXED_BYTES
+        } else {
+            0
+        };
+
+        let mut base_remap_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = base_remap_guard.try_admit(base_remap_bytes) {
+            return abort.into_outcome("memory budget exceeded by vocabulary remap table");
+        }
+        let mut delta_remap_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = delta_remap_guard.try_admit(delta_remap_bytes) {
+            return abort.into_outcome("memory budget exceeded by delta vocabulary remap table");
+        }
+
+        let codec = bopts.vocab_codec.unwrap_or_default();
+        let vocab_num_meta_bytes = max_new_terms.div_ceil(FC_BLOCK as u64).saturating_mul(16);
+        let vocab_writer_fixed_bytes = VOCAB_WRITER_FIXED_BYTES
+            .saturating_add(vocab_num_meta_bytes)
+            .saturating_add(if codec == VocabCodec::Fsst {
+                FSST_WRITER_ENTS_BYTES
+            } else {
+                0
+            });
+        let id_chunk_bytes = (VOCAB_CHUNK_IDS as u64).saturating_mul(8);
+        let mut vocab_writer_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = vocab_writer_guard.try_admit(vocab_writer_fixed_bytes) {
+            return abort.into_outcome("memory budget exceeded by vocabulary writer buffers");
+        }
+        let mut id_chunk_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = id_chunk_guard.try_admit(id_chunk_bytes) {
+            return abort.into_outcome("memory budget exceeded by vocabulary chunk buffer");
+        }
+
+        // Verify that the minimum permutation phase footprint (base remap + translated delta
+        // inserts + 1 permutation worker + SPO pattern BufWriter) fits before creating files.
+        let perm_phase_min = base_remap_bytes
+            .saturating_add(delta_ins_quads_bytes)
+            .saturating_add(one_perm_worker_bytes)
+            .saturating_add(spo_pattern_fixed_bytes);
+        {
+            let mut m = mem.lock();
+            if perm_phase_min > m.used {
+                let probe = perm_phase_min - m.used;
+                if let Err(abort) = m.try_admit(probe) {
+                    return abort
+                        .into_outcome("memory budget exceeded by permutation worker working set");
+                }
+                m.release(probe);
+            }
+        }
+
+        // ---- 2. Merge live base vocab with sorted live delta keys ----
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join("tmp");
+        std::fs::create_dir_all(&tmp)?;
+        let tmp_guard = TmpDirGuard::new(tmp.clone());
+
+        if let Some(p) = &o.progress {
+            p(&format!(
+                "streaming full compaction: merging vocabulary ({surviving_base_quads} base quads, {delta_ins_count} delta inserts)"
+            ));
+        }
+        interrupt()?;
+
+        let mut vw = match codec {
+            VocabCodec::Front => VocabWriter::create(dir)?,
+            VocabCodec::Fsst => {
+                let enc = match train_fsst_encoder(
+                    &g.vocab,
+                    &live_base,
+                    base_vocab_len,
+                    &delta_entries,
+                    &mem,
+                    interrupt,
+                ) {
+                    Ok(enc) => enc,
+                    Err(MergeAbort::Error(e)) => return Err(e),
+                    Err(MergeAbort::NonMonotonic(why)) => return Ok(Outcome::Fallback(why)),
+                };
+                let writer = VocabWriter::create_fsst(dir, enc)?;
+                store.failpoint("streaming-full-after-fsst-train");
+                writer
+            }
+        };
+
+        let mut base_remap = RemapTable::new(base_vocab_len, use_u32);
+        let mut delta_remap: FxHashMap<u64, u64> =
+            FxHashMap::with_capacity_and_hasher(live_delta_count as usize, Default::default());
+        let mut di = 0usize;
+        let mut prev_key: Vec<u8> = Vec::new();
+        let mut vocab_scratch_guard = AdmitGuard::new(&mem);
+        let mut has_emitted = false;
+        let mut prev_base_new_id: Option<u64> = None;
+        let mut vocab_work_keys = 0u64;
+        let mut vocab_work_bytes = 0u64;
+        #[cfg(any(test, feature = "failpoints"))]
+        let lower_delta_hook = get_failpoint(store, "streaming-full-after-lower-delta-vocab");
+        #[cfg(any(test, feature = "failpoints"))]
+        let fsst_key_hook = get_failpoint(store, "streaming-full-after-fsst-key");
+        #[cfg(any(test, feature = "failpoints"))]
+        let fsst_batch_refused_hook = get_failpoint(store, "streaming-full-fsst-batch-refused");
+        #[cfg(any(test, feature = "failpoints"))]
+        let fsst_flush_refused_hook = get_failpoint(store, "streaming-full-fsst-flush-refused");
+        #[cfg(any(test, feature = "failpoints"))]
+        let fsst_mid_flush_hook = get_failpoint(store, "streaming-full-after-fsst-mid-flush");
+
+        struct VocabPushState {
+            is_fsst: bool,
+            threads: u64,
+            pushed: u64,
+            max_vocab_key_bytes: u64,
+            // Exact admitted bytes currently held in `vocab_scratch_guard` for each live
+            // scratch buffer (settled against `.capacity()`, `vw.prev_capacity()`, `vw.buf_capacity()`).
+            prev_key_admitted: u64,
+            vw_prev_admitted: u64,
+            vw_buf_admitted: u64,
+            sparse_vec_cap: usize,
+            sparse_vec_cap_bytes: u64,
+            sparse_vec_pending_release: u64,
+            sparse_entries: u64,
+            sparse_keys_bytes: u64,
+            fsst_ents_in_batch: usize,
+            fsst_cur_batch_bytes: usize,
+            fsst_bytes_cap: usize,
+            fsst_finished_blocks_cap: u64,
+            fsst_cur_block_bytes: usize,
+            fsst_max_block_cap: u64,
+            fsst_max_suffix: u64,
+            fsst_batch_admitted: u64,
+        }
+
+        let mut push_state = VocabPushState {
+            is_fsst: codec == VocabCodec::Fsst,
+            // `VocabWriter::flush_fsst` runs on the active Rayon pool (global or `build_pool`).
+            threads: rayon::current_num_threads().max(1) as u64,
+            pushed: 0,
+            max_vocab_key_bytes: 0,
+            prev_key_admitted: 0,
+            vw_prev_admitted: 0,
+            vw_buf_admitted: 0,
+            sparse_vec_cap: 0,
+            sparse_vec_cap_bytes: 0,
+            sparse_vec_pending_release: 0,
+            sparse_entries: 0,
+            sparse_keys_bytes: 0,
+            fsst_ents_in_batch: 0,
+            fsst_cur_batch_bytes: 0,
+            fsst_bytes_cap: 0,
+            fsst_finished_blocks_cap: 0,
+            fsst_cur_block_bytes: 0,
+            fsst_max_block_cap: 1024,
+            fsst_max_suffix: 0,
+            fsst_batch_admitted: 0,
+        };
+
+        let push_vocab_key = |key: &[u8],
+                              vw: &mut VocabWriter,
+                              prev_key: &mut Vec<u8>,
+                              vocab_scratch_guard: &mut AdmitGuard<'_>,
+                              vocab_writer_guard: &mut AdmitGuard<'_>,
+                              st: &mut VocabPushState|
+         -> std::result::Result<u64, MergeAbort> {
+            st.max_vocab_key_bytes = st.max_vocab_key_bytes.max(key.len() as u64);
+            let cur_buf_cap = vw.buf_capacity();
+            // Skip scanning the shared prefix in Front-coded mode when even the uncompressed key
+            // plus both worst-case varints (<= 20 B) already fits inside `vw.buf`.
+            let need_shared = st.is_fsst || key.len().saturating_add(20) > cur_buf_cap;
+            let shared = if !need_shared || (st.pushed as usize).is_multiple_of(FC_BLOCK) {
+                0
+            } else {
+                prev_key.iter().zip(key).take_while(|(a, b)| a == b).count()
+            };
+            let suffix_len = key.len().saturating_sub(shared);
+            // Pre-admit physical Vec capacity growth (with simultaneous old+new reallocation
+            // overlap) directly from the live capacities of `prev_key`, `vw.prev`, and `vw.buf`.
+            let cur_prev_key_cap = prev_key.capacity();
+            let mut prev_key_pre_admit = 0u64;
+            if key.len() > cur_prev_key_cap {
+                let next_cap = sparkles_budget::sizes::vec_grown(cur_prev_key_cap, 0, key.len(), 1);
+                prev_key_pre_admit = next_cap as u64;
+                vocab_scratch_guard
+                    .try_admit(prev_key_pre_admit)
+                    .map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded by vocabulary key scratch")
+                    })?;
+            }
+            let cur_vw_prev_cap = vw.prev_capacity();
+            let mut vw_prev_pre_admit = 0u64;
+            if key.len() > cur_vw_prev_cap {
+                let next_cap = sparkles_budget::sizes::vec_grown(cur_vw_prev_cap, 0, key.len(), 1);
+                vw_prev_pre_admit = next_cap as u64;
+                vocab_scratch_guard
+                    .try_admit(vw_prev_pre_admit)
+                    .map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded by vocabulary key scratch")
+                    })?;
+            }
+            let mut vw_buf_pre_admit = 0u64;
+            if !st.is_fsst && need_shared {
+                // `VocabWriter::push` clears `buf`, writes varint(shared) + varint(suffix_len)
+                // byte-by-byte, then extends with the exact suffix (`&key[shared..]`).
+                let varints_len = varint_len(shared as u64) + varint_len(suffix_len as u64);
+                let cap1 = sparkles_budget::sizes::vec_grown(cur_buf_cap, 0, varints_len, 1);
+                let cap2 = sparkles_budget::sizes::vec_grown(cap1, varints_len, suffix_len, 1);
+                if cap2 > cur_buf_cap {
+                    // Cover `old + cap2` (or `cap1 + cap2` when both steps reallocate).
+                    vw_buf_pre_admit = if cap1 > cur_buf_cap && cap2 > cap1 {
+                        (cap1 as u64).saturating_add(cap2 as u64)
+                    } else {
+                        cap2 as u64
+                    };
+                    vocab_scratch_guard
+                        .try_admit(vw_buf_pre_admit)
+                        .map_err(|f| {
+                            f.into_merge_abort("memory budget exceeded by vocabulary key scratch")
+                        })?;
+                }
+            }
+            // Account for physical `Vec` capacity + owned key bytes in `VocabWriter::sparse`.
+            // Old capacity is held in `sparse_vec_pending_release` until after the actual push
+            // completes (`vw.push` for Front-coded; `flush_fsst` for FSST).
+            if st.pushed.is_multiple_of(VOCAB_SPARSE_STRIDE) {
+                let len = st.sparse_entries as usize;
+                let elem = std::mem::size_of::<(u64, Vec<u8>)>();
+                if len == st.sparse_vec_cap {
+                    let next_cap =
+                        sparkles_budget::sizes::vec_grown(st.sparse_vec_cap, len, 1, elem);
+                    let next_bytes = (next_cap as u64).saturating_mul(elem as u64);
+                    vocab_writer_guard.try_admit(next_bytes).map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded by vocabulary sparse index")
+                    })?;
+                    st.sparse_vec_pending_release = st
+                        .sparse_vec_pending_release
+                        .saturating_add(st.sparse_vec_cap_bytes);
+                    st.sparse_vec_cap = next_cap;
+                    st.sparse_vec_cap_bytes = next_bytes;
+                }
+                vocab_writer_guard
+                    .try_admit(key.len() as u64)
+                    .map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded by vocabulary sparse index")
+                    })?;
+                st.sparse_entries += 1;
+                st.sparse_keys_bytes = st.sparse_keys_bytes.saturating_add(key.len() as u64);
+            }
+            if st.is_fsst {
+                let next_bytes = st.fsst_cur_batch_bytes.saturating_add(suffix_len);
+                let next_cap = sparkles_budget::sizes::vec_grown(
+                    st.fsst_bytes_cap,
+                    st.fsst_cur_batch_bytes,
+                    suffix_len,
+                    1,
+                );
+                let next_ents = st.fsst_ents_in_batch + 1;
+                let n_blocks = next_ents.div_ceil(FC_BLOCK) as u64;
+                let key_wire = suffix_len.saturating_add(20);
+                let next_block_bytes = st.fsst_cur_block_bytes.saturating_add(key_wire);
+                // Any sequence of `write_varint` + `extend_from_slice` on a `Vec::with_capacity(1024)`
+                // satisfies `cap <= max(1024, 2 * len)` unconditionally (even when varints and
+                // suffix trigger back-to-back doublings or FSST compresses earlier entries).
+                let next_block_cap = (next_block_bytes as u64).saturating_mul(2).max(1024);
+                let max_block_cap = st.fsst_max_block_cap.max(next_block_cap);
+                let max_suffix = st.fsst_max_suffix.max(suffix_len as u64);
+                let triggers_mid_flush = next_ents == FC_BLOCK * 4096
+                    || (next_bytes >= FSST_WRITER_BATCH_CAP && next_ents.is_multiple_of(FC_BLOCK));
+                // Conservative FSST flush-overlap bound:
+                // - input `f.bytes` capacity + Vec doubling overlap on growth
+                // - sum of per-block `out: Vec<u8>` capacity upper bounds + `blocks` spine
+                // - simultaneous `out` reallocation overlap across active Rayon threads
+                // - both encoder buffers per active Rayon thread (`c` temporary <= 2x suffix +
+                //   retained `codes` vec <= 2x suffix = 4x suffix per thread).
+                let growth_overlap = if next_cap > st.fsst_bytes_cap {
+                    st.fsst_bytes_cap as u64
+                } else {
+                    0
+                };
+                let blocks_out_cap = st
+                    .fsst_finished_blocks_cap
+                    .saturating_add(next_block_cap)
+                    .saturating_add(n_blocks.saturating_mul(std::mem::size_of::<Vec<u8>>() as u64));
+                let output_est = blocks_out_cap
+                    .saturating_add(max_block_cap.saturating_mul(st.threads))
+                    .saturating_add(max_suffix.saturating_mul(4).saturating_mul(st.threads));
+                let want_fsst_batch = (next_cap as u64)
+                    .saturating_add(growth_overlap)
+                    .saturating_add(output_est);
+                if want_fsst_batch > st.fsst_batch_admitted {
+                    let grow = want_fsst_batch - st.fsst_batch_admitted;
+                    vocab_writer_guard.try_admit(grow).map_err(|f| {
+                        #[cfg(any(test, feature = "failpoints"))]
+                        if let Some(hook) = &fsst_batch_refused_hook {
+                            hook(store);
+                        }
+                        #[cfg(any(test, feature = "failpoints"))]
+                        if triggers_mid_flush && let Some(hook) = &fsst_flush_refused_hook {
+                            hook(store);
+                        }
+                        f.into_merge_abort("memory budget exceeded by FSST vocabulary batch")
+                    })?;
+                    st.fsst_batch_admitted = want_fsst_batch;
+                }
+                st.fsst_bytes_cap = next_cap;
+                st.fsst_cur_batch_bytes = next_bytes;
+                st.fsst_ents_in_batch = next_ents;
+                st.fsst_max_suffix = max_suffix;
+                st.fsst_max_block_cap = max_block_cap;
+                if next_ents.is_multiple_of(FC_BLOCK) {
+                    st.fsst_finished_blocks_cap =
+                        st.fsst_finished_blocks_cap.saturating_add(next_block_cap);
+                    st.fsst_cur_block_bytes = 0;
+                } else {
+                    st.fsst_cur_block_bytes = next_block_bytes;
+                }
+                if triggers_mid_flush {
+                    st.fsst_ents_in_batch = 0;
+                    st.fsst_cur_batch_bytes = 0;
+                    st.fsst_finished_blocks_cap = 0;
+                    st.fsst_cur_block_bytes = 0;
+                    st.fsst_max_block_cap = 1024;
+                    st.fsst_max_suffix = 0;
+                }
+            }
+            st.pushed += 1;
+            let flushes_before = vw.fsst_flushes();
+            let new_id = vw.push(key).map_err(MergeAbort::Error)?;
+            let did_mid_flush = vw.fsst_flushes() > flushes_before;
+            // Settle scratch guard against the writer's actual post-push capacities.
+            let vw_prev_held = st.vw_prev_admitted.saturating_add(vw_prev_pre_admit);
+            let actual_vw_prev = vw.prev_capacity() as u64;
+            if vw_prev_held > actual_vw_prev {
+                vocab_scratch_guard.release_some(vw_prev_held - actual_vw_prev);
+            }
+            st.vw_prev_admitted = actual_vw_prev.min(vw_prev_held);
+            if !st.is_fsst {
+                let vw_buf_held = st.vw_buf_admitted.saturating_add(vw_buf_pre_admit);
+                let actual_vw_buf = vw.buf_capacity() as u64;
+                if vw_buf_held > actual_vw_buf {
+                    vocab_scratch_guard.release_some(vw_buf_held - actual_vw_buf);
+                }
+                st.vw_buf_admitted = actual_vw_buf.min(vw_buf_held);
+            }
+            // Release superseded `sparse` backing capacity only after the push or actual
+            // `VocabWriter::flush_fsst()` that reallocated it has returned.
+            if (!st.is_fsst || did_mid_flush) && st.sparse_vec_pending_release > 0 {
+                vocab_writer_guard.release_some(st.sparse_vec_pending_release);
+                st.sparse_vec_pending_release = 0;
+            }
+            #[cfg(any(test, feature = "failpoints"))]
+            if st.is_fsst {
+                if let Some(hook) = &fsst_key_hook {
+                    hook(store);
+                }
+                if did_mid_flush && let Some(hook) = &fsst_mid_flush_hook {
+                    hook(store);
+                }
+            }
+            if new_id > crate::id::PAYLOAD_MASK {
+                return Err(MergeAbort::NonMonotonic(
+                    "vocabulary exceeded 60-bit payload",
+                ));
+            }
+            prev_key.clear();
+            prev_key.extend_from_slice(key);
+            let prev_key_held = st.prev_key_admitted.saturating_add(prev_key_pre_admit);
+            let actual_prev_key = prev_key.capacity() as u64;
+            if prev_key_held > actual_prev_key {
+                vocab_scratch_guard.release_some(prev_key_held - actual_prev_key);
+            }
+            st.prev_key_admitted = actual_prev_key.min(prev_key_held);
+            Ok(new_id)
+        };
+
+        let emit_delta = |delta_entries: &[(Vec<u8>, u64)],
+                          di: &mut usize,
+                          vw: &mut VocabWriter,
+                          delta_remap: &mut FxHashMap<u64, u64>,
+                          prev_key: &mut Vec<u8>,
+                          vocab_scratch_guard: &mut AdmitGuard<'_>,
+                          vocab_writer_guard: &mut AdmitGuard<'_>,
+                          push_state: &mut VocabPushState,
+                          has_emitted: &mut bool,
+                          vocab_work_keys: &mut u64,
+                          vocab_work_bytes: &mut u64|
+         -> std::result::Result<(), MergeAbort> {
+            let key = &delta_entries[*di].0;
+            if *has_emitted && key.as_slice() <= prev_key.as_slice() {
+                return Err(MergeAbort::NonMonotonic(
+                    "delta vocabulary keys are not strictly increasing",
+                ));
+            }
+            let new_id = push_vocab_key(
+                key,
+                vw,
+                prev_key,
+                vocab_scratch_guard,
+                vocab_writer_guard,
+                push_state,
+            )?;
+            *has_emitted = true;
+            while *di < delta_entries.len()
+                && delta_entries[*di].0.as_slice() == prev_key.as_slice()
+            {
+                delta_remap.insert(delta_entries[*di].1, new_id);
+                *di += 1;
+            }
+            poll_vocab_work(vocab_work_keys, vocab_work_bytes, prev_key.len(), interrupt)
+        };
+
+        let mut id_chunk: Vec<u64> = Vec::with_capacity(VOCAB_CHUNK_IDS);
+        let mut process_chunk = |chunk: &[u64]| -> Result<Option<&'static str>> {
+            interrupt()?;
+            let mut decoder_guard = AdmitGuard::new(&mem);
+            let mut decoder_admitted = 0u64;
+            let res = g.vocab.get_sorted_checked(
+                chunk,
+                |new_cap| -> std::result::Result<(), MergeAbort> {
+                    let target = new_cap as u64;
+                    if target > decoder_admitted {
+                        // Model simultaneous old + new buffer overlap while Vec reallocates.
+                        decoder_guard.try_admit(target).map_err(|f| {
+                            f.into_merge_abort("memory budget exceeded decoding base vocabulary")
+                        })?;
+                        let old = decoder_admitted;
+                        decoder_admitted = target;
+                        decoder_guard.release_some(old);
+                    }
+                    Ok(())
+                },
+                |old_id, base_key| -> std::result::Result<(), MergeAbort> {
+                    if base_key.is_empty() {
+                        return Err(MergeAbort::NonMonotonic("empty base vocabulary key"));
+                    }
+                    while di < delta_entries.len() && delta_entries[di].0.as_slice() < base_key {
+                        emit_delta(
+                            &delta_entries,
+                            &mut di,
+                            &mut vw,
+                            &mut delta_remap,
+                            &mut prev_key,
+                            &mut vocab_scratch_guard,
+                            &mut vocab_writer_guard,
+                            &mut push_state,
+                            &mut has_emitted,
+                            &mut vocab_work_keys,
+                            &mut vocab_work_bytes,
+                        )?;
+                        #[cfg(any(test, feature = "failpoints"))]
+                        if let Some(hook) = &lower_delta_hook {
+                            hook(store);
+                        }
+                    }
+                    if has_emitted && base_key <= prev_key.as_slice() {
+                        return Err(MergeAbort::NonMonotonic(
+                            "base vocabulary keys are not strictly increasing",
+                        ));
+                    }
+                    let new_id = push_vocab_key(
+                        base_key,
+                        &mut vw,
+                        &mut prev_key,
+                        &mut vocab_scratch_guard,
+                        &mut vocab_writer_guard,
+                        &mut push_state,
+                    )?;
+                    if prev_base_new_id.is_some_and(|prev| new_id <= prev) {
+                        return Err(MergeAbort::NonMonotonic(
+                            "base vocabulary remapping is not strictly monotonic",
+                        ));
+                    }
+                    prev_base_new_id = Some(new_id);
+                    base_remap.set(old_id as usize, new_id);
+                    has_emitted = true;
+                    while di < delta_entries.len() && delta_entries[di].0.as_slice() == base_key {
+                        delta_remap.insert(delta_entries[di].1, new_id);
+                        di += 1;
+                    }
+                    poll_vocab_work(
+                        &mut vocab_work_keys,
+                        &mut vocab_work_bytes,
+                        base_key.len(),
+                        interrupt,
+                    )
+                },
+            );
+            drop(decoder_guard);
+            match res {
+                Ok(()) => Ok(None),
+                Err(MergeAbort::Error(e)) => Err(e),
+                Err(MergeAbort::NonMonotonic(why)) => Ok(Some(why)),
+            }
+        };
+
+        for (w_idx, &word) in live_base.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let id = w_idx * 64 + bit;
+                if id < base_vocab_len {
+                    id_chunk.push(id as u64);
+                    if id_chunk.len() == VOCAB_CHUNK_IDS {
+                        if let Some(why) = process_chunk(&id_chunk)? {
+                            return Ok(Outcome::Fallback(why));
+                        }
+                        id_chunk.clear();
+                    }
+                }
+            }
+        }
+        if !id_chunk.is_empty()
+            && let Some(why) = process_chunk(&id_chunk)?
+        {
+            return Ok(Outcome::Fallback(why));
+        }
+        drop(id_chunk);
+        drop(id_chunk_guard);
+
+        while di < delta_entries.len() {
+            match emit_delta(
+                &delta_entries,
+                &mut di,
+                &mut vw,
+                &mut delta_remap,
+                &mut prev_key,
+                &mut vocab_scratch_guard,
+                &mut vocab_writer_guard,
+                &mut push_state,
+                &mut has_emitted,
+                &mut vocab_work_keys,
+                &mut vocab_work_bytes,
+            ) {
+                Ok(()) => {}
+                Err(MergeAbort::Error(e)) => return Err(e),
+                Err(MergeAbort::NonMonotonic(why)) => return Ok(Outcome::Fallback(why)),
+            }
+        }
+        drop(prev_key);
+        vocab_scratch_guard.release_some(push_state.prev_key_admitted);
+        drop(delta_entries);
+        drop(delta_entries_guard);
+
+        if !base_remap.is_strictly_monotonic_for(&live_base, base_vocab_len) {
+            return Ok(Outcome::Fallback(
+                "base vocabulary remapping failed monotonicity verification",
+            ));
+        }
+        drop(live_base);
+        drop(bitset_guard);
+
+        // Account for the serialized copy of `vocab.idx` built in `VocabWriter::finish`,
+        // keeping `vocab_scratch_guard` alive until `vw.finish()` drops `VocabWriter::prev`/`buf`.
+        let max_vocab_key_bytes = push_state.max_vocab_key_bytes;
+        let sparse_entries = push_state.sparse_entries;
+        let sparse_keys_bytes = push_state.sparse_keys_bytes;
+        let sparse_wire_bytes = 24u64
+            .saturating_add(sparse_entries.saturating_mul(12))
+            .saturating_add(sparse_keys_bytes);
+        if let Err(abort) = vocab_writer_guard.try_admit(sparse_wire_bytes) {
+            return abort
+                .into_outcome("memory budget exceeded serializing vocabulary sparse index");
+        }
+        let terms = vw.finish()?;
+        drop(vocab_scratch_guard);
+        drop(vocab_writer_guard);
+        interrupt()?;
+        if take_failpoint(store, "streaming-full-force-late-fallback") {
+            return Ok(Outcome::Fallback("injected late fallback"));
+        }
+
+        // ---- 3. Translate delta insert quads once into new ids ----
+        let mut delta_ins_quads_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = delta_ins_quads_guard.try_admit(delta_ins_quads_bytes) {
+            return abort.into_outcome("memory budget exceeded by translated delta inserts");
+        }
+        let mut delta_ins_quads: Vec<[u64; 4]> = Vec::with_capacity(delta_ins_count as usize);
+        for (i, k) in delta_ins_spo.iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                interrupt()?;
+            }
+            let Some(s) = base_remap.remap_delta_id(&delta_remap, k[0]) else {
+                return Ok(Outcome::Fallback("unmapped delta insert subject"));
+            };
+            let Some(p) = base_remap.remap_delta_id(&delta_remap, k[1]) else {
+                return Ok(Outcome::Fallback("unmapped delta insert predicate"));
+            };
+            let Some(obj) = base_remap.remap_delta_id(&delta_remap, k[2]) else {
+                return Ok(Outcome::Fallback("unmapped delta insert object"));
+            };
+            let Some(gr) = base_remap.remap_delta_id(&delta_remap, k[3]) else {
+                return Ok(Outcome::Fallback("unmapped delta insert graph"));
+            };
+            delta_ins_quads.push([s, p, obj, gr]);
+        }
+        drop(delta_remap);
+        drop(delta_remap_guard);
+
+        let fsst = codec == VocabCodec::Fsst;
+        let mut new_vocab_guard = AdmitGuard::new(&mem);
+        let idx_wire_bytes = std::fs::metadata(dir.join("vocab.idx"))
+            .map(|m| m.len())
+            .unwrap_or(sparse_wire_bytes);
+        let decoded_sparse_peak = round_pow2(sparse_keys_bytes)
+            .saturating_mul(2)
+            .saturating_add(sparse_entries.saturating_mul(12))
+            .saturating_add(sparse_entries.div_ceil(64).saturating_mul(8))
+            .saturating_add(64 << 10)
+            .saturating_add(vocab_num_meta_bytes)
+            .saturating_add(if fsst { 64 << 10 } else { 0 });
+        let vocab_open_peak = idx_wire_bytes.saturating_add(decoded_sparse_peak);
+        if let Err(abort) = new_vocab_guard.try_admit(vocab_open_peak) {
+            return abort.into_outcome("memory budget exceeded opening rebuilt vocabulary");
+        }
+        let new_vocab = if mem.lock().has_binding() {
+            let hist_opts = crate::history::HistoryOptions {
+                cancel: o.cancel.clone(),
+                deadline: None,
+            };
+            let mut cold_budget = super::cold::ColdBudget::new(crate::history::ReadLimit {
+                options: &hist_opts,
+                memory: Some(vocab_open_peak),
+                held: 0,
+            })?;
+            let loaded = Vocab::open_with(dir, fsst, &mut cold_budget)?;
+            // Release transient wire-file and decode-growth overhead, keeping exact live charge.
+            let retain = loaded.charge.min(vocab_open_peak);
+            new_vocab_guard.release_some(vocab_open_peak.saturating_sub(retain));
+            loaded.value
+        } else {
+            let v = Vocab::open_codec(dir, fsst)?;
+            new_vocab_guard.release_some(idx_wire_bytes);
+            v
+        };
+        let rdf_type = new_vocab
+            .find(&crate::id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
+            .ok()
+            .map(|i| Id::vocab(i).0);
+        let rdf_reifies = new_vocab
+            .find(crate::reifiers::RDF_REIFIES_KEY)
+            .ok()
+            .map(Id::vocab);
+
+        // ---- 4. Stream-remap and merge all 7 permutations ----
+        if let Some(p) = &o.progress {
+            p("streaming full compaction: remapping and merging permutations");
+        }
+        interrupt()?;
+
+        let mut pattern_guard = AdmitGuard::new(&mem);
+        let mut pattern_budget = 0usize;
+        if bopts.patterns {
+            if let Err(abort) = pattern_guard.try_admit(spo_pattern_fixed_bytes) {
+                return abort.into_outcome("memory budget exceeded by pattern collector writer");
+            }
+            let max_possible_pattern_bytes = est_rows.saturating_mul(80).max(4096);
+            let avail_for_patterns = mem.lock().available().saturating_sub(one_perm_worker_bytes);
+            let mut want_pattern_bytes = (bopts.pattern_bytes as u64)
+                .min(max_possible_pattern_bytes)
+                .min(avail_for_patterns);
+            while want_pattern_bytes > 0 {
+                // Reserve 1.5x to cover `ids` and `counts` (`sets` growth is metered per-push).
+                let total_pattern_bytes = want_pattern_bytes.saturating_add(want_pattern_bytes / 2);
+                if pattern_guard.try_admit(total_pattern_bytes).is_ok() {
+                    pattern_budget = want_pattern_bytes as usize;
+                    break;
+                }
+                want_pattern_bytes /= 2;
+            }
+        }
+
+        let max_threads = bopts.threads.max(1).min(Perm::ALL.len());
+        let mut built: Vec<(Perm, Option<Box<StreamingStatsCollector<'_>>>, u64)> =
+            Vec::with_capacity(Perm::ALL.len());
+        let mut perm_idx = 0usize;
+        while perm_idx < Perm::ALL.len() {
+            interrupt()?;
+            let remaining = Perm::ALL.len() - perm_idx;
+            let avail = mem.lock().available();
+            let mut batch_len = ((avail / one_perm_worker_bytes.max(1)) as usize)
+                .clamp(1, max_threads.min(remaining));
+            let mut chunk_guard = AdmitGuard::new(&mem);
+            loop {
+                let chunk_bytes = (batch_len as u64).saturating_mul(one_perm_worker_bytes);
+                match chunk_guard.try_admit(chunk_bytes) {
+                    Ok(()) => break,
+                    Err(_) if batch_len > 1 => {
+                        batch_len = (batch_len / 2).max(1);
+                    }
+                    Err(abort) => {
+                        return abort
+                            .into_outcome("memory budget exceeded during permutation merge");
+                    }
+                }
+            }
+            let chunk = &Perm::ALL[perm_idx..perm_idx + batch_len];
+            peer_stop.store(false, Ordering::Release);
+            let results: Vec<Result<PermStreamResult<'_>>> = chunk
+                .par_iter()
+                .map(|&perm| {
+                    stream_remap_perm(
+                        store,
+                        dir,
+                        &tmp,
+                        g,
+                        perm,
+                        &snap.delta.del[perm.index()],
+                        &base_remap,
+                        &delta_ins_quads,
+                        rdf_type,
+                        bopts,
+                        pattern_budget,
+                        &mem,
+                        peer_stop,
+                        interrupt,
+                        #[cfg(any(test, feature = "failpoints"))]
+                        pos_pacing_state,
+                    )
+                })
+                .collect();
+            drop(chunk_guard);
+            let mut first_err: Option<Error> = None;
+            let mut fallback: Option<&'static str> = None;
+            for res in results {
+                match res {
+                    Ok(PermStreamResult::Done(perm, col, rows)) => built.push((perm, col, rows)),
+                    Ok(PermStreamResult::Fallback(why)) => {
+                        fallback.get_or_insert(why);
+                    }
+                    Ok(PermStreamResult::PeerStopped) => {}
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            if let Some(why) = fallback {
+                return Ok(Outcome::Fallback(why));
+            }
+            perm_idx += batch_len;
+        }
+        drop(delta_ins_quads);
+        drop(delta_ins_quads_guard);
+        drop(base_remap);
+        drop(base_remap_guard);
+
+        // ---- 5. Finalize statistics, correlations, patterns, reifiers, metadata ----
+        built.sort_by_key(|(p, _, _)| p.index());
+        let mut stats = Stats::default();
+        let mut stats_guard = AdmitGuard::new(&mem);
+        let mut rows = 0u64;
+        let mut patterns = None;
+        for (perm, col, n) in built {
+            if let Some(col) = col {
+                let (transient_bytes, retained_delta) = col.finalization_bytes();
+                stats_guard.try_admit_binding_only(retained_delta)?;
+                let mut fin_guard = AdmitGuard::new(&mem);
+                fin_guard.try_admit_binding_only(transient_bytes)?;
+                if let Some(p) = col.finish(&mut stats, &mut stats_guard) {
+                    patterns = Some(p);
+                }
+                drop(fin_guard);
+            }
+            if perm == Perm::Spo {
+                rows = n;
+            } else if n != rows {
+                return Err(Error::Corrupt(format!(
+                    "permutation {} has {n} rows, spo {rows}",
+                    perm.name()
+                )));
+            }
+        }
+        stats.quads = rows;
+        stats.predicates.sort_by_key(|p| p.p);
+
+        if let Some(c) = stats.correlations.get_mut() {
+            interrupt()?;
+            if let Some(p) = &o.progress {
+                p("streaming full compaction: counting node sets");
+            }
+            // Sketch width matches `correlations::node_sets_seen`: `((rows*2)/4).clamp(2^10, 2^20)`,
+            // 4 rows of `AtomicU64` (up to 32 MiB), plus per-thread SPO/OPS block decode scratch,
+            // per-thread `NodeTally`, per-piece remainder maps, and signature/set working space.
+            let sketch_width = ((rows.saturating_mul(2) / 4) as usize)
+                .clamp(1 << 10, 1 << 20)
+                .next_power_of_two();
+            let sketch_bytes = (sketch_width as u64).saturating_mul(4 * 8);
+            let block_rows_clamped = rows.min(crate::index::BLOCK_ROWS as u64);
+            let row_block_bytes = block_rows_clamped
+                .saturating_mul(32)
+                .saturating_add(block_rows_clamped.saturating_mul(10).saturating_mul(3))
+                .saturating_mul(2);
+            let max_sig_width = (stats.predicates.len() as u64)
+                .saturating_mul(2)
+                .saturating_add(stats.classes.len() as u64);
+            let total_nodes = stats
+                .distinct_subjects
+                .saturating_add(stats.distinct_objects);
+            let admitted_cap = total_nodes.min(bopts.node_sets_seen as u64);
+            let per_piece_rest = if max_sig_width == 0 {
+                0
+            } else {
+                sparkles_budget::sizes::table_bytes_for::<(u64, (i64, i64))>(
+                    sparkles_budget::sizes::table_capacity(max_sig_width as usize),
+                ) as u64
+            };
+            let per_thread_tally = round_pow2(max_sig_width).saturating_mul(48);
+            // Shared `Admitted` (`sigs` hashbrown table + `ranked` binary heap, holding 2 copies
+            // of each signature) plus the insert-only merged `SetMap` and final `Vec<CharSet>`.
+            // Apply the tombstone-doubling bound only to tables that can actually evict/prune
+            // (`total_nodes > node_sets_seen`).
+            let can_evict = total_nodes > bopts.node_sets_seen as u64;
+            let shared_sig_items = rows
+                .saturating_mul(2)
+                .min(admitted_cap.saturating_mul(max_sig_width));
+            let admitted_cap_usize = usize::try_from(admitted_cap).unwrap_or(usize::MAX);
+            let shared_sigs_bytes = if can_evict {
+                hash_table_tombstone_peak_bytes::<Box<[u64]>>(admitted_cap_usize)
+            } else {
+                hash_table_peak_bytes::<Box<[u64]>>(admitted_cap_usize)
+            };
+            let shared_sets_bytes = shared_sigs_bytes
+                .saturating_add(round_pow2(admitted_cap).saturating_mul(48))
+                .saturating_add(hash_table_peak_bytes::<(Box<[u64]>, (u64, Vec<u64>))>(
+                    admitted_cap_usize,
+                ))
+                .saturating_add(
+                    admitted_cap
+                        .saturating_mul(std::mem::size_of::<crate::builder::CharSet>() as u64),
+                )
+                .saturating_add(shared_sig_items.saturating_mul(32));
+            let per_worker_entries =
+                usize::try_from(total_nodes.min(admitted_cap.saturating_mul(2)))
+                    .unwrap_or(usize::MAX);
+            let per_worker_table_bytes = if can_evict {
+                hash_table_tombstone_peak_bytes::<(Box<[u64]>, (u64, Vec<u64>))>(per_worker_entries)
+            } else {
+                hash_table_peak_bytes::<(Box<[u64]>, (u64, Vec<u64>))>(per_worker_entries)
+            };
+            let est_blocks = rows.div_ceil(crate::index::BLOCK_ROWS as u64).max(1);
+            let mut node_sets_threads = bopts.threads.max(1);
+            let mut node_sets_guard = AdmitGuard::new(&mem);
+            loop {
+                let t = node_sets_threads as u64;
+                let pieces = t.saturating_mul(8).min(est_blocks.saturating_mul(2)).max(1);
+                // Each worker's `Piece::sets` hashbrown table can hold up to `2 * admitted_cap`
+                // entries before `prune`, with owned `(Box<[u64]>, Vec<u64>)` payloads bounded
+                // across all workers by total `(node, item)` occurrences (`2 * rows`).
+                let worker_cap = t.saturating_mul(admitted_cap.saturating_mul(2));
+                let worker_sig_items = rows
+                    .saturating_mul(2)
+                    .min(worker_cap.saturating_mul(max_sig_width));
+                let worker_sets_bytes = t
+                    .saturating_mul(per_worker_table_bytes)
+                    .saturating_add(worker_sig_items.saturating_mul(16));
+                let want = sketch_bytes
+                    .saturating_add(shared_sets_bytes)
+                    .saturating_add(worker_sets_bytes)
+                    .saturating_add(pieces.saturating_mul(per_piece_rest))
+                    .saturating_add(
+                        t.saturating_mul(row_block_bytes.saturating_add(per_thread_tally)),
+                    );
+                match node_sets_guard.try_admit_binding_only(want) {
+                    Ok(()) => break,
+                    Err(_) if node_sets_threads > 1 => {
+                        node_sets_threads = (node_sets_threads / 2).max(1);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let (sets, rest) = correlations::node_sets_seen(
+                dir,
+                rdf_type,
+                node_sets_threads,
+                bopts.node_sets_seen,
+                &|| interrupt(),
+            )?;
+            // Account for the exact physical capacities of returned vectors (including `keep_top`'s
+            // unshrunk `sets.capacity()`).
+            let node_retained_bytes: u64 = (sets.capacity() as u64)
+                .saturating_mul(std::mem::size_of::<crate::builder::CharSet>() as u64)
+                .saturating_add(
+                    sets.iter()
+                        .map(|cs| {
+                            (cs.preds.capacity() as u64)
+                                .saturating_mul(8)
+                                .saturating_add((cs.triples.capacity() as u64).saturating_mul(8))
+                        })
+                        .sum::<u64>(),
+                )
+                .saturating_add(rest.heap_bytes());
+            drop(node_sets_guard);
+            stats_guard.try_admit_binding_only(node_retained_bytes)?;
+            c.node_sets = sets;
+            c.node_rest = rest;
+        }
+
+        let patterns = match patterns {
+            Some(p) => {
+                interrupt()?;
+                if !p.is_skipped() {
+                    if let Some(pr) = &o.progress {
+                        pr("streaming full compaction: writing predicate patterns");
+                    }
+                    // Cover output `PatternWriter` + `BufReader`, `sets`/`renumber`/`order`
+                    // reorder arrays, and `FileWriter::table`'s subject-block index + reused
+                    // serialized `out` buffer (64 B/block covers index + 0.75x->1.5x `out` growth).
+                    let pat_blocks = stats
+                        .distinct_subjects
+                        .div_ceil(crate::patterns::BLOCK_SUBJECTS as u64);
+                    let pat_index_bytes = round_pow2(pat_blocks).saturating_mul(64);
+                    pattern_guard.try_admit_binding_only(
+                        PATTERN_FINISH_WRITER_BYTES
+                            .saturating_add(pattern_budget as u64)
+                            .saturating_add(pat_index_bytes),
+                    )?;
+                }
+                let info = p.finish(dir)?;
+                drop(pattern_guard);
+                info
+            }
+            None => {
+                drop(pattern_guard);
+                crate::patterns::PatternInfo::skipped(crate::patterns::DISABLED_FOR_BUILD)
+            }
+        };
+
+        let reifiers = if rdf_reifies.is_some() {
+            interrupt()?;
+            if let Some(pr) = &o.progress {
+                pr("streaming full compaction: writing reifier index");
+            }
+            // Cover:
+            // - up to 2 x 32 B keys per reified row plus Vec doubling overlap (`old + new` = 48 B/entry,
+            //   rounded to pow2, capped at `REIFIER_SORT_CHUNK_ENTRIES`)
+            // - POS `PermIndex` metadata + full block decoding (4 columns + 3x non-pow2 decode scratch)
+            // - vocabulary reconstruction scratch for the largest key in `new_vocab` (3x growth bound)
+            // - `BufWriter`s for spill runs and final output.
+            let max_reifier_keys = rows.saturating_mul(2).min(REIFIER_SORT_CHUNK_ENTRIES);
+            let pos_block_rows = rows.min(crate::index::BLOCK_ROWS as u64);
+            let pos_decode_bytes = pos_block_rows
+                .saturating_mul(32)
+                .saturating_add(pos_block_rows.saturating_mul(10).saturating_mul(3));
+            let vocab_reconstruct_bytes =
+                max_vocab_key_bytes.saturating_add(4096).saturating_mul(3);
+            let reifier_bytes = round_pow2(max_reifier_keys)
+                .saturating_mul(48)
+                .saturating_add(pos_decode_bytes)
+                .saturating_add(vocab_reconstruct_bytes)
+                .saturating_add(perm_meta_bytes)
+                .saturating_add(512 << 10);
+            let mut reifier_guard = AdmitGuard::new(&mem);
+            reifier_guard.try_admit_binding_only(reifier_bytes)?;
+            let pos = crate::index::PermIndex::open(dir, Perm::Pos)?;
+            let info = crate::reifiers::build(dir, &new_vocab, &pos, rdf_reifies, &|| interrupt())?;
+            drop(reifier_guard);
+            info
+        } else {
+            crate::reifiers::ReifierInfo::empty()
+        };
+        drop(new_vocab);
+        drop(new_vocab_guard);
+
+        let features: Vec<String> = match codec {
+            VocabCodec::Front => Vec::new(),
+            VocabCodec::Fsst => vec![FEATURE_FSST_VOCAB.into()],
+        };
+        let meta = IndexMeta {
+            format_version: FORMAT_VERSION,
+            features,
+            quads: rows,
+            terms,
+            next_bnode: next_bnode.max(g.meta.next_bnode),
+            prefixes: store.prefixes(),
+            created: now_rfc3339(),
+            patterns: Some(patterns),
+            reifiers: Some(reifiers),
+        };
+        let mut stats_json_guard = AdmitGuard::new(&mem);
+        stats_json_guard
+            .try_admit_binding_only(stats_guard.bytes.saturating_mul(2).max(16 << 10))?;
+        let stats_json = serde_json::to_vec(&stats).unwrap();
+        write_synced(&dir.join("stats.json"), &stats_json)?;
+        drop(stats_json);
+        drop(stats_json_guard);
+        drop(stats);
+        drop(stats_guard);
+        write_synced(
+            &dir.join("meta.json"),
+            &serde_json::to_vec_pretty(&meta).unwrap(),
+        )?;
+        tmp_guard.remove_checked()?;
+        verify_no_root_scratch_files(dir)?;
+        sync_dir(dir)?;
+        interrupt()?;
+        if let Some(p) = &o.progress {
+            p(STREAMING_FULL_COMPLETE);
+        }
+        Ok(Outcome::Built(meta))
     }
 }
 
@@ -1974,5 +5048,690 @@ mod tests {
         ));
         std::fs::write(dir.path().join(COMPACTION_FILE), r#"{"deltaRatio": 0.5}"#).unwrap();
         assert_eq!(read_settings(dir.path()).unwrap().delta_ratio, Some(0.5));
+    }
+
+    #[test]
+    fn streaming_full_unchanged_tags_and_monotonicity_proof() {
+        for tag in [
+            Tag::Special,
+            Tag::Bool,
+            Tag::Int,
+            Tag::Double,
+            Tag::BNode,
+            Tag::Decimal,
+            Tag::DateTime,
+            Tag::Date,
+        ] {
+            assert!(
+                streaming_full::is_unchanged_base_tag(tag as u64),
+                "{tag:?} must pass through unchanged"
+            );
+        }
+        for tag_bits in [
+            Tag::Undef as u64,
+            Tag::Vocab as u64,
+            Tag::Delta as u64,
+            Tag::Local as u64,
+            12,
+            13,
+            14,
+            15,
+        ] {
+            assert!(
+                !streaming_full::is_unchanged_base_tag(tag_bits),
+                "tag bits {tag_bits} must not be treated as unchanged"
+            );
+        }
+
+        for use_u32 in [true, false] {
+            let live_bits = [0b1011_0101u64]; // live ids: 0, 2, 4, 5, 7
+            let mut remap = streaming_full::RemapTable::new(8, use_u32);
+            remap.set(0, 1);
+            remap.set(2, 4);
+            remap.set(4, 5);
+            remap.set(5, 9);
+            remap.set(7, 12);
+            assert!(remap.is_strictly_monotonic_for(&live_bits, 8));
+
+            // Surviving base ids stay strictly ordered across tags and remapped vocab ids.
+            let sample = [
+                Id::DEFAULT_GRAPH.0,
+                Id::from_bool(false).0,
+                Id::from_bool(true).0,
+                Id::from_i64(0).unwrap().0,
+                Id::from_i64(42).unwrap().0,
+                Id::bnode(7).0,
+                Id::vocab(0).0,
+                Id::vocab(2).0,
+                Id::vocab(4).0,
+                Id::vocab(5).0,
+                Id::vocab(7).0,
+                Id::new(Tag::Decimal, 1).0,
+                Id::new(Tag::DateTime, 2).0,
+                Id::new(Tag::Date, 3).0,
+            ];
+            let remapped: Vec<u64> = sample
+                .iter()
+                .map(|&raw| remap.remap_base_id(raw).expect("valid surviving base id"))
+                .collect();
+            for pair in remapped.windows(2) {
+                assert!(pair[0] < pair[1], "order broke: {} >= {}", pair[0], pair[1]);
+            }
+
+            // Dead vocab id, Delta, Local, Undef, and unknown tags are rejected.
+            assert_eq!(remap.remap_base_id(Id::vocab(1).0), None);
+            assert_eq!(remap.remap_base_id(Id::delta(0).0), None);
+            assert_eq!(remap.remap_base_id(Id::local(0).0), None);
+            assert_eq!(remap.remap_base_id(Id::UNDEF.0), None);
+            assert_eq!(remap.remap_base_id(0xFu64 << crate::id::PAYLOAD_BITS), None);
+
+            // Equal target id breaks strict monotonicity.
+            let mut equal = streaming_full::RemapTable::new(8, use_u32);
+            equal.set(0, 1);
+            equal.set(2, 4);
+            equal.set(4, 4);
+            equal.set(5, 9);
+            equal.set(7, 12);
+            assert!(!equal.is_strictly_monotonic_for(&live_bits, 8));
+
+            // Reversed target id breaks strict monotonicity.
+            let mut reversed = streaming_full::RemapTable::new(8, use_u32);
+            reversed.set(0, 1);
+            reversed.set(2, 6);
+            reversed.set(4, 5);
+            reversed.set(5, 9);
+            reversed.set(7, 12);
+            assert!(!reversed.is_strictly_monotonic_for(&live_bits, 8));
+
+            // Missing live mapping fails verification.
+            let mut missing = streaming_full::RemapTable::new(8, use_u32);
+            missing.set(0, 1);
+            missing.set(2, 4);
+            missing.set(5, 9);
+            missing.set(7, 12);
+            assert!(!missing.is_strictly_monotonic_for(&live_bits, 8));
+        }
+
+        // Payload exceeding 60 bits fails verification.
+        let mut overflow = streaming_full::RemapTable::new(2, false);
+        overflow.set(0, crate::id::PAYLOAD_MASK + 1);
+        assert!(!overflow.is_strictly_monotonic_for(&[1u64], 2));
+    }
+
+    #[test]
+    fn streaming_full_cleanup_preserves_building_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(BUILDING_FILE), b"marker").unwrap();
+        std::fs::write(dir.path().join("vocab.dat"), b"partial").unwrap();
+        std::fs::create_dir_all(dir.path().join("tmp")).unwrap();
+        std::fs::write(dir.path().join("tmp/patterns.run"), b"scratch").unwrap();
+
+        streaming_full::cleanup_dir_except_marker(dir.path()).unwrap();
+
+        assert!(dir.path().join(BUILDING_FILE).is_file());
+        assert!(!dir.path().join("vocab.dat").exists());
+        assert!(!dir.path().join("tmp").exists());
+
+        // Missing directory is treated as already clean, while non-NotFound errors surface.
+        streaming_full::cleanup_dir_except_marker(&dir.path().join("missing-dir")).unwrap();
+        let not_a_dir = dir.path().join("regular-file");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let err = streaming_full::cleanup_dir_except_marker(&not_a_dir).unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "expected Io error, got {err}");
+
+        // Root-level scratch verification removes leftover `.tmp` / `tmp` entries while
+        // preserving published generation files and `BUILDING_FILE`.
+        let pub_dir = tempfile::tempdir().unwrap();
+        std::fs::write(pub_dir.path().join(BUILDING_FILE), b"marker").unwrap();
+        std::fs::write(pub_dir.path().join("vocab.dat"), b"data").unwrap();
+        std::fs::write(pub_dir.path().join("meta.json"), b"{}").unwrap();
+        std::fs::write(pub_dir.path().join("vocab.num.values.tmp"), b"stale").unwrap();
+        std::fs::write(pub_dir.path().join("reifiers.idx.run.0.tmp"), b"stale").unwrap();
+        std::fs::create_dir_all(pub_dir.path().join("tmp")).unwrap();
+        streaming_full::verify_no_root_scratch_files(pub_dir.path()).unwrap();
+        assert!(pub_dir.path().join(BUILDING_FILE).is_file());
+        assert!(pub_dir.path().join("vocab.dat").is_file());
+        assert!(pub_dir.path().join("meta.json").is_file());
+        assert!(!pub_dir.path().join("vocab.num.values.tmp").exists());
+        assert!(!pub_dir.path().join("reifiers.idx.run.0.tmp").exists());
+        assert!(!pub_dir.path().join("tmp").exists());
+    }
+
+    #[test]
+    fn streaming_full_pre_admits_delta_keys_and_enforces_binding_private_memory_budget() {
+        let limit = Arc::new(std::sync::atomic::AtomicU64::new(64 << 20));
+        let live = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let refused = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let parent = sparkles_budget::MemoryDomain::new().parent(
+            {
+                let limit = limit.clone();
+                let live = live.clone();
+                let peak = peak.clone();
+                let refused = refused.clone();
+                move |bytes| {
+                    let lim = limit.load(Ordering::SeqCst);
+                    loop {
+                        let cur = live.load(Ordering::SeqCst);
+                        let next = cur.saturating_add(bytes);
+                        if next > lim {
+                            refused.fetch_add(1, Ordering::SeqCst);
+                            return Err(sparkles_budget::ParentRefused::Limit {
+                                limit: lim,
+                                requested: next,
+                                scope: sparkles_budget::Scope::Local,
+                            });
+                        }
+                        if live
+                            .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            peak.fetch_max(next, Ordering::SeqCst);
+                            return Ok(());
+                        }
+                    }
+                }
+            },
+            {
+                let live = live.clone();
+                move |bytes| {
+                    live.fetch_sub(bytes, Ordering::SeqCst);
+                }
+            },
+        );
+
+        let store = Store::private_memory(StoreOptions::default(), Some(parent)).unwrap();
+        let mut nt = String::new();
+        for i in 0..20 {
+            nt.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+        }
+        store
+            .load(&[crate::io::Source::from_bytes(
+                nt.into_bytes(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        // Compact once under generous limit so quads move into a non-empty base generation.
+        store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Insert an oversized 512 KiB live delta literal under the generous limit.
+        let big = "x".repeat(512 << 10);
+        crate::sparql::update::update(
+            &store,
+            &format!("INSERT DATA {{ <urn:big> <urn:p> \"{big}\" }}"),
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+
+        let live_before = live.load(Ordering::SeqCst);
+        let tight_limit = live_before.saturating_add(128 << 10);
+        limit.store(tight_limit, Ordering::SeqCst);
+        peak.store(live_before, Ordering::SeqCst);
+        refused.store(0, Ordering::SeqCst);
+
+        let err = store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "binding private_memory refusal must return BudgetExceeded, got {err}"
+        );
+        assert!(
+            refused.load(Ordering::SeqCst) > 0,
+            "expected parent budget refusal"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) <= tight_limit,
+            "peak {} exceeded tight limit {tight_limit}",
+            peak.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            live_before,
+            "streaming compaction must release all leased bytes on failure"
+        );
+    }
+
+    #[test]
+    fn streaming_full_mixed_heuristic_and_binding_never_bypasses_and_preserves_store_opts_contract()
+    {
+        // 1. Mixed heuristic (`sort_mem_quads: 1` = 32 B) + binding `CompactOptions::max_memory_bytes`
+        // must NOT bypass into the unadmitted reference builder.
+        let dir = tempfile::tempdir().unwrap();
+        let mixed_root = dir.path().join("mixed-binding");
+        let mixed = Store::open(
+            &mixed_root,
+            StoreOptions {
+                bulk_threshold: 0,
+                build: crate::builder::BuildOptions {
+                    sort_mem_quads: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut nt = String::new();
+        for i in 0..40 {
+            nt.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+        }
+        mixed
+            .load(&[crate::io::Source::from_bytes(
+                nt.as_bytes().to_vec(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        crate::sparql::update::update(
+            &mixed,
+            "INSERT DATA { <urn:new> <urn:p> \"d\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+        let msgs: Arc<Mutex<Vec<String>>> = Default::default();
+        let err = mixed
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                max_memory_bytes: Some(32 << 20),
+                progress: Some(Arc::new({
+                    let msgs = msgs.clone();
+                    move |m: &str| msgs.lock().push(m.to_string())
+                })),
+                ..Default::default()
+            })
+            .unwrap_err();
+        let collected = msgs.lock().clone();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "mixed heuristic+binding must return BudgetExceeded, got {err}"
+        );
+        assert!(
+            !collected
+                .iter()
+                .any(|m| m.starts_with("merging ") || m.starts_with("building permutations")),
+            "binding limit must never fall back to unadmitted Builder, saw {collected:?}"
+        );
+
+        // 2. Mixed heuristic (`sort_mem_quads: 1`) + `private_memory` must likewise refuse
+        // instead of bypassing into `Builder`.
+        let parent = sparkles_budget::MemoryDomain::new().parent(|_| Ok(()), |_| {});
+        let priv_store = Store::private_memory(
+            StoreOptions {
+                build: crate::builder::BuildOptions {
+                    sort_mem_quads: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Some(parent),
+        )
+        .unwrap();
+        crate::sparql::update::update(
+            &priv_store,
+            "INSERT DATA { <urn:a> <urn:p> \"b\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+        let err = priv_store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "private_memory + tight heuristic must return BudgetExceeded, got {err}"
+        );
+
+        // 3. `force_reference_full: true` must NOT bypass binding compaction limits (either
+        // `CompactOptions::max_memory_bytes` or `private_memory`).
+        let msgs: Arc<Mutex<Vec<String>>> = Default::default();
+        let err = mixed
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                force_reference_full: true,
+                max_memory_bytes: Some(32 << 20),
+                progress: Some(Arc::new({
+                    let msgs = msgs.clone();
+                    move |m: &str| msgs.lock().push(m.to_string())
+                })),
+                ..Default::default()
+            })
+            .unwrap_err();
+        let collected = msgs.lock().clone();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "force_reference_full with max_memory_bytes must return BudgetExceeded, got {err}"
+        );
+        assert!(
+            collected.is_empty(),
+            "force_reference_full with binding limit must not start Builder, saw {collected:?}"
+        );
+        let err = priv_store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                force_reference_full: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "force_reference_full with private_memory must return BudgetExceeded, got {err}"
+        );
+
+        // 4. Persistent store with `StoreOptions::max_memory_bytes` (documented as an in-memory
+        // commit data-size ceiling) and no explicit compaction limit must still compact normally.
+        let persist_root = dir.path().join("persist-store-opt");
+        let persist = Store::open(
+            &persist_root,
+            StoreOptions {
+                bulk_threshold: 0,
+                max_memory_bytes: Some(256 << 10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        persist
+            .load(&[crate::io::Source::from_bytes(
+                nt.into_bytes(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        crate::sparql::update::update(
+            &persist,
+            "DELETE DATA { <urn:s0> <urn:p> \"v0\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+        let msgs: Arc<Mutex<Vec<String>>> = Default::default();
+        let rep = persist
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                progress: Some(Arc::new({
+                    let msgs = msgs.clone();
+                    move |m: &str| msgs.lock().push(m.to_string())
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        let collected = msgs.lock().clone();
+        assert_eq!(rep.mode, "full");
+        assert_eq!(rep.quads, 39);
+        assert_eq!(
+            collected.last().map(String::as_str),
+            Some(streaming_full::STREAMING_FULL_COMPLETE),
+            "persistent store should ignore in-memory-only StoreOptions::max_memory_bytes, saw {collected:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_full_accounts_for_delete_only_worker_scratch_and_empty_base_binding_budget() {
+        // 1. Delete-only compaction on a full-block dataset (33,000 rows, patterns off) under a
+        // 3.5 MiB binding compaction budget: passes vocabulary preflight (~3.1 MiB) and trips
+        // specifically on permutation worker scratch admission (~4.1 MiB).
+        let dir = tempfile::tempdir().unwrap();
+        let del_root = dir.path().join("del-perm-budget");
+        let store = Store::open(
+            &del_root,
+            StoreOptions {
+                bulk_threshold: 0,
+                build: crate::builder::BuildOptions {
+                    patterns: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut nt = String::with_capacity(33_000 * 44);
+        for i in 0..33_000 {
+            nt.push_str(&format!(
+                "<urn:s{:03}> <urn:p{:03}> \"v{i}\" .\n",
+                i % 200,
+                (i / 200) % 200
+            ));
+        }
+        store
+            .load(&[crate::io::Source::from_bytes(
+                nt.into_bytes(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { <urn:s000> <urn:p000> \"v0\" . <urn:s001> <urn:p000> \"v1\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+        let err = store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                threads: Some(4),
+                max_memory_bytes: Some(3_600_000),
+                ..Default::default()
+            })
+            .unwrap_err();
+        match err {
+            Error::BudgetExceeded(b) => {
+                assert_eq!(b.limit, 3_600_000);
+                assert!(
+                    b.requested > 4_000_000,
+                    "expected permutation-worker refusal (>4 MiB), got {b:?}"
+                );
+            }
+            other => panic!("expected BudgetExceeded at permutation worker admission, got {other}"),
+        }
+
+        // 2. Under an 8 MiB binding budget with 7 threads requested, permutation workers clamp to
+        // 1 (~5.7 MiB) and finish, then Step 5 `node_sets_seen` data-dependent admission (~14.6 MiB)
+        // refuses cleanly instead of overrunning the limit.
+        let err = store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                threads: Some(7),
+                max_memory_bytes: Some(8 << 20),
+                ..Default::default()
+            })
+            .unwrap_err();
+        match err {
+            Error::BudgetExceeded(b) => {
+                assert_eq!(b.limit, 8 << 20);
+                assert!(
+                    b.requested > 14_000_000,
+                    "expected Step 5 node_sets_seen refusal (>14 MB), got {b:?}"
+                );
+            }
+            other => panic!("expected BudgetExceeded at Step 5 node_sets_seen, got {other}"),
+        }
+
+        // 3. Under a 24 MiB binding budget with 7 threads requested, permutation concurrency clamps
+        // (4 workers ~22.8 MiB fit while 5 workers ~28.5 MiB do not), Step 5 `node_sets_seen`
+        // clamps to 1 worker (~23.2 MiB with insert-only hash-table accounting because
+        // `total_nodes <= node_sets_seen`) and fits, and streaming completes cleanly.
+        let msgs: Arc<Mutex<Vec<String>>> = Default::default();
+        let rep = store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                threads: Some(7),
+                max_memory_bytes: Some(24 << 20),
+                progress: Some(Arc::new({
+                    let msgs = msgs.clone();
+                    move |m: &str| msgs.lock().push(m.to_string())
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        let collected = msgs.lock().clone();
+        assert_eq!(rep.mode, "full");
+        assert_eq!(rep.quads, 32_998);
+        assert_eq!(
+            collected.last().map(String::as_str),
+            Some(streaming_full::STREAMING_FULL_COMPLETE),
+            "expected streaming completion, saw {collected:?}"
+        );
+        let check = crate::check::check(&del_root, &Default::default()).unwrap();
+        assert_eq!(
+            check.status,
+            crate::check::Status::Ok,
+            "{}",
+            check.to_text()
+        );
+
+        // 4. Empty-base store with a binding compaction budget must not bypass checked admission.
+        let empty_base_root = dir.path().join("empty-base-tight");
+        let empty_base = Store::open(
+            &empty_base_root,
+            StoreOptions {
+                bulk_threshold: 1_000_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::sparql::update::update(
+            &empty_base,
+            "INSERT DATA { <urn:a> <urn:p> \"hello\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+        let err = empty_base
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                max_memory_bytes: Some(256 << 10),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "empty-base binding budget must return BudgetExceeded, got {err}"
+        );
+    }
+
+    #[test]
+    fn streaming_full_peer_stop_wakes_write_rate_pacing_without_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let gen_dir = dir.path().join("gen");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        // 100 KiB at 1 byte/sec -> >100,000 s pacing backlog unless `peer_stop` breaks out.
+        std::fs::write(gen_dir.join("data.bin"), vec![0u8; 100 << 10]).unwrap();
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        let peer_stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let interrupt = store.compaction_interrupt_with_hooks(
+            &CompactOptions {
+                io_bytes_per_sec: Some(1),
+                cancel: Some(cancel.clone()),
+                ..Default::default()
+            },
+            &gen_dir,
+            Some(peer_stop.clone()),
+            Some(Arc::new(move |_| {
+                let _ = entered_tx.send(());
+            })),
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = interrupt();
+            let _ = done_tx.send(res);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker thread did not enter write-rate pacing wait within 2s");
+        let t0 = Instant::now();
+        peer_stop.store(true, Ordering::Release);
+        let res = match done_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                // Best-effort bounded cleanup via `cancel`: never block forever in `handle.join()`
+                // if a regression breaks cancellation too.
+                cancel.store(true, Ordering::SeqCst);
+                if done_rx.recv_timeout(Duration::from_secs(1)).is_ok() {
+                    let _ = handle.join();
+                }
+                panic!("peer_stop failed to wake write-rate pacing within 2s");
+            }
+        };
+        handle.join().unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            res.is_ok(),
+            "peer_stop must exit write-rate pacing with Ok(()), not Cancelled; got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "peer_stop failed to wake write-rate pacing promptly ({elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn streaming_full_falls_back_cleanly_on_tight_memory_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let opts = StoreOptions {
+            bulk_threshold: 0,
+            build: crate::builder::BuildOptions {
+                sort_mem_quads: 1, // 32 bytes -> forces streaming memory admission fallback
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let store = Store::open(&root, opts).unwrap();
+        let mut nt = String::new();
+        for i in 0..50 {
+            nt.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+        }
+        store
+            .load(&[crate::io::Source::from_bytes(
+                nt.into_bytes(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:new> <urn:p> \"delta\" } ; DELETE DATA { <urn:s0> <urn:p> \"v0\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+        let msgs: Arc<Mutex<Vec<String>>> = Default::default();
+        let report = store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                progress: Some(Arc::new({
+                    let msgs = msgs.clone();
+                    move |m: &str| msgs.lock().push(m.to_string())
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        let collected = msgs.lock().clone();
+        assert_eq!(report.mode, "full");
+        assert_eq!(report.quads, 50);
+        assert!(
+            !collected
+                .iter()
+                .any(|m| m.starts_with("streaming full compaction:")),
+            "tight sort_mem_quads should fall back to reference builder, saw {collected:?}"
+        );
+        let check = crate::check::check(&root, &Default::default()).unwrap();
+        assert_eq!(
+            check.status,
+            crate::check::Status::Ok,
+            "{}",
+            check.to_text()
+        );
     }
 }
