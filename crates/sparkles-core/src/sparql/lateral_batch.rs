@@ -1,0 +1,1742 @@
+//! Batched and decorrelated execution for `LATERAL` subqueries and correlated `EXISTS`.
+//!
+//! Standard per-key `LATERAL` ([`super::lateral::run`]) and un-decorrelated `EXISTS`
+//! ([`super::plan::eval_exists`]) run a full [`Planner::plan`] and inner execution for
+//! every distinct outer key tuple. When the left input produces hundreds or thousands of
+//! distinct keys, planning and cold per-key scans dominate runtime.
+//!
+//! This module eliminates per-key re-planning for pure, substitution-equivalent inner
+//! bodies by building a charged key table `K` (in bounded chunks, grouped by bound-key
+//! bitmask), planning the inner body **once** via [`Planner::plan_with_input_table`]
+//! (reusing the compiled [`Node`] across chunks with [`Node::replace_input_table`]), and:
+//!
+//! 1. **Batched top-K per group (`LATERAL`)**: streams the inner result into per-key
+//!    bounded [`TopK`] heaps (size `offset + limit`), preserving SPARQL `ORDER BY`
+//!    semantics, `OFFSET`, `LIMIT 0`, deterministic ties, duplicate outer rows, empty and
+//!    `OPTIONAL` groups, unbound keys, hidden sub-select variables, scoped `GRAPH`
+//!    contexts, and `ORDER BY` expressions over outer variables.
+//! 2. **Batched key-grouped `LATERAL`**: handles pure non-sliced / non-ordered `LATERAL`
+//!    bodies (such as outer-filtered scans, `OPTIONAL`, `BIND`, and simple `GRAPH ?g`) in
+//!    one batched plan instead of one plan per outer key.
+//! 3. **Batched semi-join `EXISTS` / `NOT EXISTS`**: evaluates correlated `EXISTS`
+//!    patterns that [`super::exists`] left to per-row evaluation (e.g., inequality or
+//!    filter-only correlations, `OPTIONAL`, `UNION`, `BIND`, or selective outer key sets)
+//!    via a single chunked `plan_with_input_table` semi-join, falling back cleanly to
+//!    per-row evaluation on tight memory budgets or high estimated fanout.
+//!
+//! All key tables, grouping maps, per-key top-K heaps (including `SortKey` payloads),
+//! and output growth are charged against the query memory pool (`Ctx::charge` /
+//! `Ctx::check_output`).
+
+use super::ctx::{Charge, Ctx};
+use super::exec::execute_materialized;
+use super::expr::{ExistsSpec, Expr, Row, Val, ebv, eval_charged};
+use super::lateral::LateralSpec;
+use super::plan::{ActiveGraph, Node, Planner};
+use super::sortkey::{Entry, Screen, SortKey, TopK, cmp_keys, sort_positions};
+use super::table::{Table, VarId};
+use crate::error::{Error, Result};
+use crate::id::{Id, Tag};
+use rustc_hash::{FxHashMap, FxHashSet};
+use spargebra::algebra::{Expression, GraphPattern, OrderExpression, PropertyPathExpression};
+use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
+use std::sync::Arc;
+
+/// Default maximum distinct outer keys per batched `LATERAL` chunk.
+const DEFAULT_LATERAL_CHUNK_KEYS: usize = 4096;
+/// Default maximum distinct outer keys per batched `EXISTS` chunk.
+const DEFAULT_EXISTS_CHUNK_KEYS: usize = 512;
+/// Minimum distinct outer keys in a bound-key mask before `EXISTS` batching triggers.
+/// Smaller key counts are already cheap under per-row `eval_exists` early-stop (`limit 1`).
+const BATCH_EXISTS_MIN_KEYS: usize = 4;
+
+/// Execution statistics reported by [`super::lateral::run`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LateralRunStats {
+    pub groups: usize,
+    pub solutions: usize,
+    pub plans: usize,
+    pub batched: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: force pure per-key execution so differential tests compare batched vs per-key.
+    pub(crate) static FORCE_PER_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: total `Planner::plan` / `plan_with_input_table` calls performed by `LATERAL`.
+    pub(crate) static LATERAL_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: count of `LATERAL` invocations that executed through the batched kernel.
+    pub(crate) static LATERAL_BATCH_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: count of `EXISTS` invocations answered by the batched semi-join kernel.
+    pub(crate) static EXISTS_BATCH_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: total `plan_with_input_table` calls performed by batched `EXISTS`.
+    pub(crate) static EXISTS_BATCH_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn force_per_key() -> bool {
+    #[cfg(test)]
+    return FORCE_PER_KEY.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
+}
+
+#[inline]
+pub(super) fn note_lateral_plan() {
+    #[cfg(test)]
+    LATERAL_PLANS.with(|n| n.set(n.get() + 1));
+}
+
+#[inline]
+fn note_lateral_batch_run() {
+    #[cfg(test)]
+    LATERAL_BATCH_RUNS.with(|n| n.set(n.get() + 1));
+}
+
+#[inline]
+fn note_exists_batch_run() {
+    #[cfg(test)]
+    EXISTS_BATCH_RUNS.with(|n| n.set(n.get() + 1));
+}
+
+#[inline]
+fn note_exists_batch_plan() {
+    #[cfg(test)]
+    EXISTS_BATCH_PLANS.with(|n| n.set(n.get() + 1));
+}
+
+// ------------------------------------------------------------------ AST analysis ------
+
+/// Decomposed right-hand pattern of a batch-eligible `LATERAL`.
+struct LateralShape<'a> {
+    /// True when the right side is `OPTIONAL { <subselect/body> }` (empty left BGP).
+    inner_optional: bool,
+    /// Projected variables of the sub-select, if wrapped in `GP::Project`.
+    proj_vars: Option<Vec<VarId>>,
+    /// Slice `(offset, limit)` if wrapped in `GP::Slice`.
+    slice: Option<(usize, Option<usize>)>,
+    /// `ORDER BY` expressions if wrapped in `GP::OrderBy` (non-empty).
+    order_exprs: Option<&'a [OrderExpression]>,
+    /// Inner body planned once via `Planner::plan_with_input_table`.
+    body: &'a GraphPattern,
+    /// Keys from `spec.keys` visible to `body` (plus ambient `ActiveGraph::Var` if needed).
+    /// Each entry is `(var_id, index_in_spec_keys)`.
+    active_keys: Vec<(VarId, usize)>,
+}
+
+fn is_empty_bgp(gp: &GraphPattern) -> bool {
+    matches!(gp, GraphPattern::Bgp { patterns } if patterns.is_empty())
+}
+
+fn has_property_functions(ctx: &Ctx, patterns: &[TriplePattern]) -> bool {
+    if super::arqpf::has_calls(patterns) || super::propertyext::has_calls(ctx, patterns) {
+        return true;
+    }
+    patterns.iter().any(|triple| {
+        let NamedNodePattern::NamedNode(predicate) = &triple.predicate else {
+            return false;
+        };
+        let iri = predicate.as_str();
+        matches!(
+            iri,
+            super::textpf::TEXT_QUERY
+                | crate::vector::VECTOR_SEARCH
+                | super::hybrid::HYBRID_SEARCH
+                | super::svcfn::CACHE_LS
+        ) || crate::geo::SpatialPfKind::from_iri(iri).is_some()
+    })
+}
+
+fn path_zero_length(p: &PropertyPathExpression) -> bool {
+    use PropertyPathExpression as PP;
+    match p {
+        PP::NamedNode(_) | PP::NegatedPropertySet(_) => false,
+        PP::Reverse(a) | PP::OneOrMore(a) => path_zero_length(a),
+        PP::Sequence(a, b) | PP::Alternative(a, b) => path_zero_length(a) || path_zero_length(b),
+        PP::ZeroOrMore(_) | PP::ZeroOrOne(_) => true,
+        PP::Range { path, min, .. } => *min == 0 || path_zero_length(path),
+        PP::Distinct(a) | PP::Multi(a) | PP::Shortest(a) => path_zero_length(a),
+    }
+}
+
+fn expr_has_exists(e: &Expression) -> bool {
+    use Expression as E;
+    match e {
+        E::Exists(_) => true,
+        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
+        E::Or(a, b)
+        | E::And(a, b)
+        | E::Equal(a, b)
+        | E::SameTerm(a, b)
+        | E::Greater(a, b)
+        | E::GreaterOrEqual(a, b)
+        | E::Less(a, b)
+        | E::LessOrEqual(a, b)
+        | E::Add(a, b)
+        | E::Subtract(a, b)
+        | E::Multiply(a, b)
+        | E::Divide(a, b) => expr_has_exists(a) || expr_has_exists(b),
+        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expr_has_exists(a),
+        E::In(a, l) => expr_has_exists(a) || l.iter().any(expr_has_exists),
+        E::If(a, b, c) => expr_has_exists(a) || expr_has_exists(b) || expr_has_exists(c),
+        E::FunctionCall(_, l) | E::Coalesce(l) => l.iter().any(expr_has_exists),
+    }
+}
+
+fn expr_mentions_any_var(ctx: &Ctx, e: &Expression, target: &FxHashSet<VarId>) -> bool {
+    let mut found = false;
+    let _ = super::plan::try_visit_expr_vars(e, &mut |name| {
+        if target.contains(&ctx.var(name)) {
+            found = true;
+        }
+        Ok::<(), std::convert::Infallible>(())
+    });
+    found
+}
+
+fn pattern_mentions_any_var(ctx: &Ctx, gp: &GraphPattern, target: &FxHashSet<VarId>) -> bool {
+    let mut names = Vec::new();
+    super::plan::collect_pattern_vars(gp, &mut names);
+    names.iter().any(|n| target.contains(&ctx.var(n)))
+}
+
+fn pattern_mentions_name(gp: &GraphPattern, needle: &str) -> bool {
+    let mut names = Vec::new();
+    super::plan::collect_pattern_vars(gp, &mut names);
+    names.iter().any(|n| n == needle)
+}
+
+/// Checks whether `inner` of `GRAPH ?gv { inner }` qualifies for Sparkles's single-plan
+/// `simple_graph_group` (no per-graph branch explosion, exact named-graph domain).
+fn simple_graph_inner(ctx: &Ctx, inner: &GraphPattern, gv_name: &str) -> bool {
+    fn plain(ctx: &Ctx, gp: &GraphPattern) -> bool {
+        match gp {
+            GraphPattern::Bgp { patterns } => {
+                !has_property_functions(ctx, patterns)
+                    && !patterns.iter().any(|t| {
+                        matches!(t.subject, TermPattern::Triple(_))
+                            || matches!(t.object, TermPattern::Triple(_))
+                    })
+            }
+            GraphPattern::Join { left, right } => plain(ctx, left) && plain(ctx, right),
+            GraphPattern::Filter { inner, expr } => {
+                plain(ctx, inner) && super::exists::pure(expr) && !expr_has_exists(expr)
+            }
+            _ => false,
+        }
+    }
+    plain(ctx, inner) && !pattern_mentions_name(inner, gv_name)
+}
+
+/// Result of checking whether `body` is safe to plan once with `Planner::plan_with_input_table`.
+struct BodyCheck {
+    admitted: bool,
+    /// True when every solution of `body` executes at least one mandatory triple scan
+    /// directly under the ambient `ActiveGraph::Var`, guaranteeing exact named-graph
+    /// domain filtering and binding of the ambient graph variable.
+    binds_ambient_graph_var: bool,
+}
+
+fn check_body(
+    ctx: &Ctx,
+    gp: &GraphPattern,
+    cur_graph_is_var: bool,
+    active_key_set: &FxHashSet<VarId>,
+    outer_const_set: &FxHashSet<VarId>,
+) -> BodyCheck {
+    use GraphPattern as GP;
+    const REJECT: BodyCheck = BodyCheck {
+        admitted: false,
+        binds_ambient_graph_var: false,
+    };
+    match gp {
+        GP::Bgp { patterns } => {
+            if has_property_functions(ctx, patterns) {
+                return REJECT;
+            }
+            for t in patterns {
+                if matches!(t.subject, TermPattern::Triple(_))
+                    || matches!(t.object, TermPattern::Triple(_))
+                {
+                    return REJECT;
+                }
+            }
+            BodyCheck {
+                admitted: true,
+                binds_ambient_graph_var: cur_graph_is_var && !patterns.is_empty(),
+            }
+        }
+        GP::Path {
+            subject,
+            path,
+            object,
+        } => {
+            if cur_graph_is_var
+                || path_zero_length(path)
+                || matches!(subject, TermPattern::Triple(_))
+                || matches!(object, TermPattern::Triple(_))
+            {
+                return REJECT;
+            }
+            BodyCheck {
+                admitted: true,
+                binds_ambient_graph_var: false,
+            }
+        }
+        GP::Join { left, right } => {
+            let l = check_body(ctx, left, cur_graph_is_var, active_key_set, outer_const_set);
+            if !l.admitted {
+                return REJECT;
+            }
+            let r = check_body(
+                ctx,
+                right,
+                cur_graph_is_var,
+                active_key_set,
+                outer_const_set,
+            );
+            if !r.admitted {
+                return REJECT;
+            }
+            BodyCheck {
+                admitted: true,
+                binds_ambient_graph_var: l.binds_ambient_graph_var || r.binds_ambient_graph_var,
+            }
+        }
+        GP::Filter { expr, inner } => {
+            if !super::exists::pure(expr) || expr_has_exists(expr) {
+                return REJECT;
+            }
+            check_body(
+                ctx,
+                inner,
+                cur_graph_is_var,
+                active_key_set,
+                outer_const_set,
+            )
+        }
+        GP::Extend {
+            inner,
+            variable,
+            expression,
+        } => {
+            if !super::exists::pure(expression) || expr_has_exists(expression) {
+                return REJECT;
+            }
+            let v = ctx.var(variable.as_str());
+            if active_key_set.contains(&v) || outer_const_set.contains(&v) {
+                return REJECT;
+            }
+            check_body(
+                ctx,
+                inner,
+                cur_graph_is_var,
+                active_key_set,
+                outer_const_set,
+            )
+        }
+        GP::LeftJoin {
+            left,
+            right,
+            expression,
+        } => {
+            if cur_graph_is_var {
+                return REJECT;
+            }
+            if let Some(e) = expression
+                && (!super::exists::pure(e) || expr_has_exists(e))
+            {
+                return REJECT;
+            }
+            let l = check_body(ctx, left, false, active_key_set, outer_const_set);
+            if !l.admitted {
+                return REJECT;
+            }
+            let r = check_body(ctx, right, false, active_key_set, outer_const_set);
+            if !r.admitted {
+                return REJECT;
+            }
+            // Guard against injecting `K` into an uncorrelated OPTIONAL right side
+            // (which would turn `right` into `K × right`).
+            let right_touches_key = pattern_mentions_any_var(ctx, right, active_key_set)
+                || expression
+                    .as_ref()
+                    .is_some_and(|e| expr_mentions_any_var(ctx, e, active_key_set));
+            if !right_touches_key {
+                return REJECT;
+            }
+            BodyCheck {
+                admitted: true,
+                binds_ambient_graph_var: false,
+            }
+        }
+        GP::Union { left, right } => {
+            if cur_graph_is_var {
+                return REJECT;
+            }
+            let l = check_body(ctx, left, false, active_key_set, outer_const_set);
+            if !l.admitted {
+                return REJECT;
+            }
+            let r = check_body(ctx, right, false, active_key_set, outer_const_set);
+            if !r.admitted {
+                return REJECT;
+            }
+            if !pattern_mentions_any_var(ctx, left, active_key_set)
+                || !pattern_mentions_any_var(ctx, right, active_key_set)
+            {
+                return REJECT;
+            }
+            BodyCheck {
+                admitted: true,
+                binds_ambient_graph_var: false,
+            }
+        }
+        GP::Graph { name, inner } => match name {
+            NamedNodePattern::NamedNode(_) => {
+                let inner_chk = check_body(ctx, inner, false, active_key_set, outer_const_set);
+                BodyCheck {
+                    admitted: inner_chk.admitted,
+                    binds_ambient_graph_var: false,
+                }
+            }
+            NamedNodePattern::Variable(gv) => {
+                if !simple_graph_inner(ctx, inner, gv.as_str()) {
+                    return REJECT;
+                }
+                BodyCheck {
+                    admitted: true,
+                    binds_ambient_graph_var: false,
+                }
+            }
+        },
+        _ => REJECT,
+    }
+}
+
+/// Analyze a `LateralSpec` to determine if it can run through the batched kernel.
+fn analyze_lateral<'a>(ctx: &Ctx, spec: &'a LateralSpec) -> Option<LateralShape<'a>> {
+    use GraphPattern as GP;
+
+    if force_per_key()
+        || spec.service.is_some()
+        || spec.unscoped
+        || spec.optional.is_some()
+        || spec.keys.is_empty()
+        || spec.keys.len() > 64
+        || ctx.calls_extensions
+        || ctx
+            .extensions
+            .as_ref()
+            .is_some_and(|r| r.references(&spec.pattern))
+    {
+        return None;
+    }
+    // Avoid subtle outer-constant override if a key shadows an enclosing constant.
+    if spec.outer.iter().any(|(ov, _)| spec.keys.contains(ov)) {
+        return None;
+    }
+
+    // 1. Peel optional wrapper: `LATERAL { OPTIONAL { ... } }`.
+    let (inner_optional, mut cur) = match &spec.pattern {
+        GP::LeftJoin {
+            left,
+            right,
+            expression: None,
+        } if is_empty_bgp(left) => (true, right.as_ref()),
+        other => (false, other),
+    };
+
+    // 2. Optional outer Project (before Slice).
+    let mut proj_vars: Option<Vec<VarId>> = None;
+    if let GP::Project { inner, variables } = cur {
+        proj_vars = Some(variables.iter().map(|v| ctx.var(v.as_str())).collect());
+        cur = inner.as_ref();
+    }
+
+    // 3. Optional Slice (`LIMIT` / `OFFSET`).
+    let mut slice: Option<(usize, Option<usize>)> = None;
+    if let GP::Slice {
+        inner,
+        start,
+        length,
+    } = cur
+    {
+        slice = Some((*start, *length));
+        cur = inner.as_ref();
+    }
+
+    // Reject DISTINCT / REDUCED directly under Slice to avoid dedup-vs-order subtleties.
+    if matches!(cur, GP::Distinct { .. } | GP::Reduced { .. }) {
+        return None;
+    }
+
+    // 4. Optional inner Project (directly under Slice; standard SPARQL sub-SELECT shape
+    //    is `Slice(Project(OrderBy(body)))`).
+    if proj_vars.is_none()
+        && let GP::Project { inner, variables } = cur
+    {
+        proj_vars = Some(variables.iter().map(|v| ctx.var(v.as_str())).collect());
+        cur = inner.as_ref();
+    }
+
+    // 5. Optional OrderBy.
+    let mut order_exprs: Option<&'a [OrderExpression]> = None;
+    if let GP::OrderBy { inner, expression } = cur {
+        for oe in expression {
+            let e = match oe {
+                OrderExpression::Asc(e) | OrderExpression::Desc(e) => e,
+            };
+            if !super::exists::pure(e) || expr_has_exists(e) {
+                return None;
+            }
+        }
+        if !expression.is_empty() {
+            order_exprs = Some(expression.as_slice());
+        }
+        cur = inner.as_ref();
+    }
+
+    let body = cur;
+
+    // Determine which keys of `spec.keys` are active inside `body`.
+    let graph_key = match spec.graph {
+        ActiveGraph::Var(gv) if spec.keys.contains(&gv) => Some(gv),
+        _ => None,
+    };
+
+    let mut active_keys: Vec<(VarId, usize)> = Vec::with_capacity(spec.keys.len());
+    for (idx, &v) in spec.keys.iter().enumerate() {
+        let visible_in_proj = proj_vars.as_ref().is_none_or(|pv| pv.contains(&v));
+        if visible_in_proj || graph_key == Some(v) {
+            active_keys.push((v, idx));
+        }
+    }
+    if active_keys.is_empty() {
+        return None;
+    }
+
+    // If `spec.graph` is `ActiveGraph::Var(gv)` and `Project` hides `gv`, ensure `body`
+    // does not also mention `gv` as a user variable (which would be a fresh hidden var).
+    if let (Some(gv), Some(pv)) = (graph_key, &proj_vars)
+        && !pv.contains(&gv)
+    {
+        let gv_name = ctx.var_name(gv);
+        if pattern_mentions_name(body, &gv_name) {
+            return None;
+        }
+        if let Some(exprs) = order_exprs {
+            let mut single = FxHashSet::default();
+            single.insert(gv);
+            if exprs.iter().any(|oe| {
+                let e = match oe {
+                    OrderExpression::Asc(e) | OrderExpression::Desc(e) => e,
+                };
+                expr_mentions_any_var(ctx, e, &single)
+            }) {
+                return None;
+            }
+        }
+    }
+
+    let active_key_set: FxHashSet<VarId> = active_keys.iter().map(|&(v, _)| v).collect();
+    let outer_const_set: FxHashSet<VarId> = spec.outer.iter().map(|&(v, _)| v).collect();
+
+    let ambient_is_var = matches!(spec.graph, ActiveGraph::Var(_));
+    let chk = check_body(ctx, body, ambient_is_var, &active_key_set, &outer_const_set);
+    if !chk.admitted {
+        return None;
+    }
+    if graph_key.is_some() && !chk.binds_ambient_graph_var {
+        return None;
+    }
+
+    Some(LateralShape {
+        inner_optional,
+        proj_vars,
+        slice,
+        order_exprs,
+        body,
+        active_keys,
+    })
+}
+
+// ------------------------------------------------------------ Key lookup helpers ------
+
+enum KeyMap {
+    One(FxHashMap<Id, usize>),
+    Many(FxHashMap<Box<[Id]>, usize>),
+}
+
+impl KeyMap {
+    fn build(
+        ctx: &Ctx,
+        key_vars: &[VarId],
+        keys: &[Vec<Id>],
+        charge: &Charge<'_>,
+    ) -> Result<(Self, Arc<Table>)> {
+        let n = keys.len();
+        let width = key_vars.len();
+        let table_bytes = super::ctx::table_bytes(n, width).saturating_add(128);
+        let map_entry_bytes = if width == 1 {
+            32u64
+        } else {
+            (width as u64).saturating_mul(8).saturating_add(80)
+        };
+        let map_bytes = (n as u64)
+            .saturating_mul(map_entry_bytes)
+            .saturating_add(128);
+        charge.add(table_bytes.saturating_add(map_bytes))?;
+
+        let mut table = Table::new(key_vars.to_vec());
+        for col in &mut table.cols {
+            col.reserve_exact(n);
+        }
+        let map = if width == 1 {
+            let mut m = FxHashMap::with_capacity_and_hasher(n, Default::default());
+            for (local_idx, k) in keys.iter().enumerate() {
+                if local_idx.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                let id = k[0];
+                table.cols[0].push(id);
+                m.insert(id, local_idx);
+            }
+            table.len = n;
+            KeyMap::One(m)
+        } else {
+            let mut m = FxHashMap::with_capacity_and_hasher(n, Default::default());
+            for (local_idx, k) in keys.iter().enumerate() {
+                if local_idx.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                for (c, &id) in k.iter().enumerate() {
+                    table.cols[c].push(id);
+                }
+                m.insert(k.clone().into_boxed_slice(), local_idx);
+            }
+            table.len = n;
+            KeyMap::Many(m)
+        };
+
+        // Sorting a single-column input table allows the planner to exploit merge/index
+        // join orders while `KeyMap` still maps each key back to its exact `local_idx`.
+        if width == 1 && n > 1 {
+            table.cols[0].sort_unstable();
+            table.sorted = key_vars.to_vec();
+        }
+        Ok((map, Arc::new(table)))
+    }
+
+    #[inline]
+    fn get_row(
+        &self,
+        r: &Table,
+        key_cols: &[usize],
+        row: usize,
+        scratch: &mut Vec<Id>,
+    ) -> Option<usize> {
+        match self {
+            KeyMap::One(m) => m.get(&r.cols[key_cols[0]][row]).copied(),
+            KeyMap::Many(m) => {
+                scratch.clear();
+                for &c in key_cols {
+                    scratch.push(r.cols[c][row]);
+                }
+                m.get(scratch.as_slice()).copied()
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------- Order-by key evaluation ------
+
+enum OrderSource<'a> {
+    Var(Option<&'a [Id]>),
+    Expr(&'a Expr),
+}
+
+#[inline]
+fn id_sort_key(ctx: &Ctx, id: Id) -> Result<SortKey> {
+    let v = ctx.value(id);
+    if v.is_none() && ctx.has_memory_failure() {
+        ctx.check()?;
+    }
+    Ok(SortKey::new(v))
+}
+
+fn eval_sort_key<'a>(
+    ctx: &'a Ctx,
+    source: &OrderSource<'_>,
+    t: &Table,
+    row_idx: usize,
+    var_map: &[Option<usize>],
+) -> Result<(SortKey, Option<Charge<'a>>)> {
+    match source {
+        OrderSource::Var(Some(col)) => Ok((id_sort_key(ctx, col[row_idx])?, None)),
+        OrderSource::Var(None) => Ok((SortKey::NULL, None)),
+        OrderSource::Expr(e) => match eval_charged(
+            e,
+            &Row {
+                table: t,
+                i: row_idx,
+                map: var_map,
+                dec: None,
+                exists: None,
+            },
+            ctx,
+        ) {
+            Ok(charged) => match charged.val {
+                Val::Id(id) => {
+                    let decode = ctx.charge(0)?;
+                    let val = ctx.value_checked_into(id, &decode)?;
+                    let keep = (decode.bytes() > 0).then_some(decode);
+                    Ok((SortKey::new(val), keep))
+                }
+                Val::V(v) | Val::Dec(_, v) => Ok((SortKey::new(Some(v)), charged.charge)),
+            },
+            Err(_) => {
+                if ctx.has_memory_failure() {
+                    ctx.check()?;
+                }
+                Ok((SortKey::NULL, None))
+            }
+        },
+    }
+}
+
+#[inline]
+fn topk_entry_bytes(keys: &[SortKey]) -> u64 {
+    let fixed = (std::mem::size_of::<Entry<usize>>() as u64)
+        .saturating_add((keys.len() as u64).saturating_mul(std::mem::size_of::<SortKey>() as u64));
+    let payload: u64 = keys.iter().map(SortKey::payload_bytes).sum();
+    fixed.saturating_add(payload)
+}
+
+/// Rank rows of `r` per local group using bounded `TopK` heaps of capacity `cap = offset + limit`.
+fn group_topk_rows(
+    ctx: &Ctx,
+    r: &Table,
+    num_local: usize,
+    key_map: &KeyMap,
+    key_cols: &[usize],
+    order_keys: &[(Expr, bool)],
+    (offset, limit): (usize, usize),
+) -> Result<Vec<Vec<usize>>> {
+    let cap = offset.saturating_add(limit);
+    if cap == 0 || r.is_empty() {
+        return Ok(vec![Vec::new(); num_local]);
+    }
+    let asc: Vec<bool> = order_keys.iter().map(|(_, a)| *a).collect();
+    let sources: Vec<OrderSource<'_>> = order_keys
+        .iter()
+        .map(|(e, _)| match e {
+            Expr::Var(v) => OrderSource::Var(r.col_of(*v).map(|c| r.cols[c].as_slice())),
+            other => OrderSource::Expr(other),
+        })
+        .collect();
+    let var_map = if sources.iter().any(|s| matches!(s, OrderSource::Expr(_))) {
+        r.var_map(ctx.nvars())
+    } else {
+        Vec::new()
+    };
+
+    let base_heap_bytes = (num_local as u64)
+        .saturating_mul(std::mem::size_of::<TopK<usize>>() as u64 + 32)
+        .saturating_add(128);
+    // Declare `heap_charge` BEFORE `heaps` so `heaps` drops before its charge on unwind.
+    let heap_charge = ctx.charge(base_heap_bytes)?;
+    let mut heap_bytes = base_heap_bytes;
+    let mut heaps: Vec<TopK<usize>> = (0..num_local)
+        .map(|_| TopK::new(cap, asc.clone()))
+        .collect();
+    let mut scratch_key = Vec::with_capacity(key_cols.len());
+
+    for row_idx in 0..r.len() {
+        if row_idx.is_multiple_of(4096) {
+            ctx.check()?;
+        }
+        let Some(local_g) = key_map.get_row(r, key_cols, row_idx, &mut scratch_key) else {
+            continue;
+        };
+        let (first, mut first_credit) = eval_sort_key(ctx, &sources[0], r, row_idx, &var_map)?;
+        if heaps[local_g].screen(&first) == Screen::Reject {
+            heaps[local_g].skip();
+            drop(first);
+            drop(first_credit);
+            continue;
+        }
+        let mut row_keys = Vec::with_capacity(sources.len());
+        row_keys.push(first);
+        let mut extra_credits: Vec<Charge<'_>> = Vec::new();
+        if let Some(c) = first_credit.take() {
+            extra_credits.push(c);
+        }
+        for src in sources.iter().skip(1) {
+            let (sk, credit) = eval_sort_key(ctx, src, r, row_idx, &var_map)?;
+            row_keys.push(sk);
+            if let Some(c) = credit {
+                extra_credits.push(c);
+            }
+        }
+        let added = topk_entry_bytes(&row_keys);
+        let next_bytes = heap_bytes.saturating_add(added);
+        if next_bytes > heap_charge.bytes() {
+            let slack = (next_bytes / 4).min(64 << 10);
+            heap_charge.resize(next_bytes.saturating_add(slack))?;
+        }
+        heap_bytes = next_bytes;
+        drop(extra_credits);
+
+        if let Some(evicted) = heaps[local_g].offer(row_keys, row_idx) {
+            let freed = topk_entry_bytes(&evicted.keys);
+            drop(evicted);
+            heap_bytes = heap_bytes.saturating_sub(freed);
+            if heap_charge.bytes() > heap_bytes.saturating_add(64 << 10) {
+                heap_charge.resize(heap_bytes)?;
+            }
+        }
+    }
+    ctx.check()?;
+
+    let mut per_group = Vec::with_capacity(num_local);
+    for heap in heaps {
+        let sorted = heap.into_sorted();
+        let kept: Vec<usize> = sorted.into_iter().skip(offset).map(|e| e.payload).collect();
+        per_group.push(kept);
+    }
+    drop(heap_charge);
+    Ok(per_group)
+}
+
+/// Group rows of `r` by local group, optionally sorting each group by `order_keys` and
+/// applying `(offset, limit)`.
+#[allow(clippy::too_many_arguments)]
+fn group_inner_rows(
+    ctx: &Ctx,
+    r: &Table,
+    num_local: usize,
+    key_map: &KeyMap,
+    key_cols: &[usize],
+    order_keys: Option<&[(Expr, bool)]>,
+    slice: Option<(usize, Option<usize>)>,
+) -> Result<Vec<Vec<usize>>> {
+    if r.is_empty() {
+        return Ok(vec![Vec::new(); num_local]);
+    }
+    // Bounded Top-K per group (ORDER BY + LIMIT K [OFFSET M]).
+    if let (Some(keys), Some((offset, Some(limit)))) = (order_keys, slice) {
+        return group_topk_rows(ctx, r, num_local, key_map, key_cols, keys, (offset, limit));
+    }
+
+    let base_bytes = (num_local as u64)
+        .saturating_mul(std::mem::size_of::<Vec<usize>>() as u64)
+        .saturating_add(128);
+    let list_charge = ctx.charge(base_bytes)?;
+    let mut list_bytes = base_bytes;
+    let mut per_group: Vec<Vec<usize>> = vec![Vec::new(); num_local];
+    let mut scratch_key = Vec::with_capacity(key_cols.len());
+
+    // Unordered Slice cap: stop collecting once a group reaches `offset + limit`.
+    let unordered_cap = match (order_keys, slice) {
+        (None, Some((offset, Some(limit)))) => Some(offset.saturating_add(limit)),
+        _ => None,
+    };
+
+    for row_idx in 0..r.len() {
+        if row_idx.is_multiple_of(4096) {
+            ctx.check()?;
+        }
+        let Some(local_g) = key_map.get_row(r, key_cols, row_idx, &mut scratch_key) else {
+            continue;
+        };
+        let bucket = &mut per_group[local_g];
+        if unordered_cap.is_some_and(|cap| bucket.len() >= cap) {
+            continue;
+        }
+        let next_bytes = list_bytes.saturating_add(std::mem::size_of::<usize>() as u64);
+        if next_bytes > list_charge.bytes() {
+            list_charge.resize(next_bytes.saturating_add((next_bytes / 4).min(64 << 10)))?;
+        }
+        list_bytes = next_bytes;
+        bucket.push(row_idx);
+    }
+
+    let (offset, limit) = slice.unwrap_or((0, None));
+
+    // Unbounded ORDER BY (with optional OFFSET, no LIMIT): sort each group's rows.
+    if let Some(keys) = order_keys {
+        let asc: Vec<bool> = keys.iter().map(|(_, a)| *a).collect();
+        let sources: Vec<OrderSource<'_>> = keys
+            .iter()
+            .map(|(e, _)| match e {
+                Expr::Var(v) => OrderSource::Var(r.col_of(*v).map(|c| r.cols[c].as_slice())),
+                other => OrderSource::Expr(other),
+            })
+            .collect();
+        let var_map = if sources.iter().any(|s| matches!(s, OrderSource::Expr(_))) {
+            r.var_map(ctx.nvars())
+        } else {
+            Vec::new()
+        };
+        for bucket in &mut per_group {
+            ctx.check()?;
+            if bucket.len() > 1 {
+                let sort_charge = ctx.charge(
+                    (bucket.len() as u64)
+                        .saturating_mul(
+                            (sources.len() as u64)
+                                .saturating_mul(std::mem::size_of::<SortKey>() as u64)
+                                .saturating_add(32),
+                        )
+                        .saturating_add(128),
+                )?;
+                let mut key_rows: Vec<Vec<SortKey>> = Vec::with_capacity(bucket.len());
+                let mut payload_bytes = 0u64;
+                for &row_idx in bucket.iter() {
+                    let mut row_keys = Vec::with_capacity(sources.len());
+                    for src in &sources {
+                        let (sk, _credit) = eval_sort_key(ctx, src, r, row_idx, &var_map)?;
+                        payload_bytes = payload_bytes.saturating_add(sk.payload_bytes());
+                        row_keys.push(sk);
+                    }
+                    key_rows.push(row_keys);
+                }
+                if payload_bytes > 0 {
+                    sort_charge.add(payload_bytes)?;
+                }
+                let order = sort_positions(key_rows.len(), |a, b| {
+                    cmp_keys(&key_rows[a], &key_rows[b], &asc)
+                });
+                let sorted_rows: Vec<usize> = order.into_iter().map(|p| bucket[p]).collect();
+                *bucket = sorted_rows;
+                drop(key_rows);
+                drop(sort_charge);
+            }
+            apply_slice_in_place(bucket, offset, limit);
+        }
+    } else if offset > 0 || limit.is_some() {
+        for bucket in &mut per_group {
+            apply_slice_in_place(bucket, offset, limit);
+        }
+    }
+    drop(list_charge);
+    Ok(per_group)
+}
+
+fn apply_slice_in_place(bucket: &mut Vec<usize>, offset: usize, limit: Option<usize>) {
+    let start = offset.min(bucket.len());
+    let end = limit.map_or(bucket.len(), |l| start.saturating_add(l).min(bucket.len()));
+    if start == 0 {
+        bucket.truncate(end);
+    } else {
+        *bucket = bucket[start..end].to_vec();
+    }
+}
+
+// -------------------------------------------------------- Batched LATERAL kernel ------
+
+/// Attempt batched execution for a `LateralSpec`.
+///
+/// Returns `Ok(Some((table, stats)))` when handled by the batched kernel, or `Ok(None)`
+/// to fall back cleanly to [`super::lateral::run`]'s per-key path.
+pub(super) fn run_lateral(
+    ctx: &Ctx,
+    spec: &LateralSpec,
+    l: &Table,
+    vars: &[VarId],
+) -> Result<Option<(Table, LateralRunStats)>> {
+    if l.is_empty() {
+        return Ok(Some((
+            Table::new(vars.to_vec()),
+            LateralRunStats {
+                groups: 0,
+                solutions: 0,
+                plans: 0,
+                batched: false,
+            },
+        )));
+    }
+    let Some(shape) = analyze_lateral(ctx, spec) else {
+        return Ok(None);
+    };
+
+    let key_cols: Vec<Option<usize>> = spec.keys.iter().map(|k| l.col_of(*k)).collect();
+    let key_width = spec.keys.len();
+
+    // Group left rows by `spec.keys`, charging the group index to `QueryPool`.
+    let est_group_base = (l.len() as u64)
+        .saturating_mul(std::mem::size_of::<usize>() as u64)
+        .saturating_add(256);
+    let group_charge = ctx.charge(est_group_base)?;
+    let mut charged_group_bytes = est_group_base;
+
+    struct GroupEntry {
+        full_key: Vec<Id>,
+        rows: Vec<usize>,
+        active_mask: u64,
+        has_special: bool,
+    }
+
+    let mut group_map: FxHashMap<Vec<Id>, usize> = FxHashMap::default();
+    let mut groups: Vec<GroupEntry> = Vec::new();
+    let per_new_group_bytes = (key_width as u64)
+        .saturating_mul(16)
+        .saturating_add(std::mem::size_of::<GroupEntry>() as u64)
+        .saturating_add(64);
+
+    for row_idx in 0..l.len() {
+        if row_idx.is_multiple_of(4096) {
+            ctx.check()?;
+        }
+        let key: Vec<Id> = key_cols
+            .iter()
+            .map(|c| c.map_or(Id::UNDEF, |c| l.cols[c][row_idx]))
+            .collect();
+        if let Some(&gid) = group_map.get(&key) {
+            groups[gid].rows.push(row_idx);
+        } else {
+            let next = charged_group_bytes.saturating_add(per_new_group_bytes);
+            if next > group_charge.bytes() {
+                group_charge.resize(next.saturating_add((next / 4).min(64 << 10)))?;
+            }
+            charged_group_bytes = next;
+
+            let mut active_mask = 0u64;
+            let mut has_special = false;
+            for (bit, &(_, spec_idx)) in shape.active_keys.iter().enumerate() {
+                let id = key[spec_idx];
+                if !id.is_undef() {
+                    if id.tag() == Tag::Special {
+                        has_special = true;
+                    }
+                    active_mask |= 1u64 << bit;
+                }
+            }
+            let gid = groups.len();
+            group_map.insert(key.clone(), gid);
+            groups.push(GroupEntry {
+                full_key: key,
+                rows: vec![row_idx],
+                active_mask,
+                has_special,
+            });
+        }
+    }
+    drop(group_map);
+
+    let total_groups = groups.len();
+
+    // Exact LIMIT 0 fast path: no inner rows are produced for any group.
+    if matches!(shape.slice, Some((_, Some(0)))) {
+        note_lateral_batch_run();
+        let out = if shape.inner_optional {
+            ctx.check_output(l.len(), vars.len())?;
+            l.clone().project(vars)
+        } else {
+            Table::new(vars.to_vec())
+        };
+        drop(groups);
+        drop(group_charge);
+        return Ok(Some((
+            out,
+            LateralRunStats {
+                groups: total_groups,
+                solutions: 0,
+                plans: 0,
+                batched: true,
+            },
+        )));
+    }
+
+    // With at most one distinct outer group, per-key already compiles only one plan.
+    if total_groups <= 1 {
+        return Ok(None);
+    }
+
+    // Bucket groups by `(active_mask, has_special)` in deterministic first-seen order.
+    let mut bucket_order: Vec<(u64, bool)> = Vec::new();
+    let mut buckets: FxHashMap<(u64, bool), Vec<usize>> = FxHashMap::default();
+    for (gid, entry) in groups.iter().enumerate() {
+        let tag = (entry.active_mask, entry.has_special);
+        buckets
+            .entry(tag)
+            .or_insert_with(|| {
+                bucket_order.push(tag);
+                Vec::new()
+            })
+            .push(gid);
+    }
+
+    // Require at least one bucket that genuinely benefits from batching (>= 2 plain groups).
+    let has_batchable = bucket_order
+        .iter()
+        .any(|&(mask, special)| !special && mask != 0 && buckets[&(mask, special)].len() >= 2);
+    if !has_batchable {
+        return Ok(None);
+    }
+
+    note_lateral_batch_run();
+    let mut out = Table::new(vars.to_vec());
+    let mut total_solutions = 0usize;
+    let mut total_plans = 0usize;
+
+    for tag @ (mask, has_special) in bucket_order {
+        let bucket = &buckets[&tag];
+        let can_batch = !has_special && mask != 0 && bucket.len() >= 2;
+        if !can_batch {
+            for &gid in bucket {
+                let entry = &groups[gid];
+                total_solutions += super::lateral::run_group(
+                    ctx,
+                    spec,
+                    l,
+                    &entry.full_key,
+                    &entry.rows,
+                    vars,
+                    &mut out,
+                )?;
+                total_plans += 1;
+            }
+            continue;
+        }
+
+        // Extract the bound keys for this mask.
+        let mut mask_vars: Vec<VarId> = Vec::new();
+        let mut mask_spec_indices: Vec<usize> = Vec::new();
+        for (bit, &(var_id, spec_idx)) in shape.active_keys.iter().enumerate() {
+            if (mask >> bit) & 1 == 1 {
+                mask_vars.push(var_id);
+                mask_spec_indices.push(spec_idx);
+            }
+        }
+
+        // If `spec.graph` is `ActiveGraph::Var(gv)` and `gv` is unbound in this mask,
+        // `g_body` stays `ActiveGraph::Var(gv)` (same as per-key). If `gv` is bound in
+        // `mask_vars`, `g_body` ALSO stays `ActiveGraph::Var(gv)` and joins with `K`.
+        let mut planner = Planner::new(ctx);
+        planner.subst.extend(spec.outer.iter().copied());
+        planner.scoped.extend(spec.outer_scoped.iter().copied());
+        let g_body = match &spec.graph {
+            ActiveGraph::Var(v) => match planner.subst.get(v) {
+                Some(id) => ActiveGraph::Named(*id),
+                None => spec.graph.clone(),
+            },
+            g => g.clone(),
+        };
+        if let Some(pv) = &shape.proj_vars {
+            let hidden: Vec<VarId> = planner
+                .scoped
+                .iter()
+                .filter(|v| !pv.contains(v))
+                .copied()
+                .collect();
+            for v in hidden {
+                planner.subst.remove(&v);
+            }
+        }
+
+        // Compile `ORDER BY` expressions once for this mask.
+        let compiled_order: Option<Vec<(Expr, bool)>> = match shape.order_exprs {
+            Some(exprs) => {
+                let mut compiled = Vec::with_capacity(exprs.len());
+                for oe in exprs {
+                    let (e, asc) = match oe {
+                        OrderExpression::Asc(e) => (e, true),
+                        OrderExpression::Desc(e) => (e, false),
+                    };
+                    compiled.push((planner.compile(e, &g_body)?, asc));
+                }
+                Some(compiled)
+            }
+            None => None,
+        };
+
+        // Size chunks cleanly to stay bounded under tight memory pools while still
+        // executing typical workloads (e.g. 500 keys) in a single chunk and single plan.
+        let chunk_size = choose_lateral_chunk_size(ctx, bucket.len(), mask_vars.len(), shape.slice);
+        let mut compiled_node: Option<Node> = None;
+
+        for chunk_gids in bucket.chunks(chunk_size) {
+            ctx.check()?;
+            let chunk_charge = ctx.charge(0)?;
+            let chunk_keys: Vec<Vec<Id>> = chunk_gids
+                .iter()
+                .map(|&gid| {
+                    mask_spec_indices
+                        .iter()
+                        .map(|&si| groups[gid].full_key[si])
+                        .collect()
+                })
+                .collect();
+            let (key_map, key_table) = KeyMap::build(ctx, &mask_vars, &chunk_keys, &chunk_charge)?;
+
+            let node = match &mut compiled_node {
+                Some(existing) => {
+                    existing.replace_input_table(Arc::clone(&key_table));
+                    existing
+                }
+                None => {
+                    note_lateral_plan();
+                    total_plans += 1;
+                    let planned = planner.plan_with_input_table(
+                        shape.body,
+                        &g_body,
+                        Arc::clone(&key_table),
+                    )?;
+                    compiled_node.insert(planned)
+                }
+            };
+
+            let lease_mark = ctx.plan_lease_count();
+            let _lease_guard = LeaseGuard(ctx, lease_mark);
+            let (input, _) = execute_materialized(ctx, node)?;
+            let r = input.as_table();
+            if !input.has_credit() {
+                chunk_charge.add(r.mem_bytes())?;
+            }
+
+            let per_group = if r.is_empty() {
+                vec![Vec::new(); chunk_gids.len()]
+            } else {
+                let r_key_cols: Vec<usize> = mask_vars
+                    .iter()
+                    .map(|&v| {
+                        r.col_of(v).ok_or_else(|| {
+                            Error::invalid("batched LATERAL inner result is missing a key column")
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                group_inner_rows(
+                    ctx,
+                    r,
+                    chunk_gids.len(),
+                    &key_map,
+                    &r_key_cols,
+                    compiled_order.as_deref(),
+                    shape.slice,
+                )?
+            };
+
+            // Determine visible right columns (respecting sub-select projection).
+            let visible_right = |v: VarId| -> Option<usize> {
+                if let Some(pv) = &shape.proj_vars
+                    && !pv.contains(&v)
+                {
+                    return None;
+                }
+                r.col_of(v)
+            };
+            let out_sources: Vec<(Option<usize>, Option<usize>)> = vars
+                .iter()
+                .map(|&v| (l.col_of(v), visible_right(v)))
+                .collect();
+            let shared_checks: Vec<(usize, usize)> = out_sources
+                .iter()
+                .filter_map(|&(lc, rc)| Some((lc?, rc?)))
+                .collect();
+
+            for (local_g, &gid) in chunk_gids.iter().enumerate() {
+                if local_g.is_multiple_of(1024) {
+                    ctx.check()?;
+                }
+                let left_rows = &groups[gid].rows;
+                let right_rows = &per_group[local_g];
+                total_solutions += right_rows.len();
+
+                if right_rows.is_empty() {
+                    if shape.inner_optional {
+                        ctx.check_output(out.len() + left_rows.len(), vars.len())?;
+                        for &lr in left_rows {
+                            for (c, &(lc, _)) in out_sources.iter().enumerate() {
+                                out.cols[c].push(lc.map_or(Id::UNDEF, |lc| l.cols[lc][lr]));
+                            }
+                            out.len += 1;
+                        }
+                    }
+                    continue;
+                }
+
+                // Upper-bound check before pushing pairs for this group.
+                let max_added = left_rows.len().saturating_mul(right_rows.len());
+                if max_added <= 1024 {
+                    ctx.check_output(out.len().saturating_add(max_added), vars.len())?;
+                }
+                for &lr in left_rows {
+                    let mut matched_any = false;
+                    for &rr in right_rows {
+                        let compatible = shared_checks.iter().all(|&(lc, rc)| {
+                            let lv = l.cols[lc][lr];
+                            let rv = r.cols[rc][rr];
+                            lv.is_undef() || rv.is_undef() || lv == rv
+                        });
+                        if !compatible {
+                            continue;
+                        }
+                        if max_added > 1024 && out.len().is_multiple_of(1024) {
+                            ctx.check_output(out.len() + 1, vars.len())?;
+                        }
+                        matched_any = true;
+                        for (c, &(lc, rc)) in out_sources.iter().enumerate() {
+                            let val = match (lc, rc) {
+                                (Some(lc), Some(rc)) => {
+                                    let lv = l.cols[lc][lr];
+                                    if !lv.is_undef() { lv } else { r.cols[rc][rr] }
+                                }
+                                (Some(lc), None) => l.cols[lc][lr],
+                                (None, Some(rc)) => r.cols[rc][rr],
+                                (None, None) => Id::UNDEF,
+                            };
+                            out.cols[c].push(val);
+                        }
+                        out.len += 1;
+                    }
+                    if !matched_any && shape.inner_optional {
+                        ctx.check_output(out.len() + 1, vars.len())?;
+                        for (c, &(lc, _)) in out_sources.iter().enumerate() {
+                            out.cols[c].push(lc.map_or(Id::UNDEF, |lc| l.cols[lc][lr]));
+                        }
+                        out.len += 1;
+                    }
+                }
+                if max_added > 1024 {
+                    ctx.check_output(out.len(), vars.len())?;
+                }
+            }
+
+            drop(per_group);
+            drop(input);
+            drop(_lease_guard);
+            drop(key_map);
+            drop(key_table);
+            drop(chunk_charge);
+        }
+    }
+
+    drop(groups);
+    drop(group_charge);
+    Ok(Some((
+        out,
+        LateralRunStats {
+            groups: total_groups,
+            solutions: total_solutions,
+            plans: total_plans,
+            batched: true,
+        },
+    )))
+}
+
+fn choose_lateral_chunk_size(
+    ctx: &Ctx,
+    total_keys: usize,
+    key_width: usize,
+    slice: Option<(usize, Option<usize>)>,
+) -> usize {
+    let max_chunk = DEFAULT_LATERAL_CHUNK_KEYS.min(total_keys).max(1);
+    let room = ctx.memory_room();
+    let per_key_est = (key_width as u64)
+        .saturating_mul(24)
+        .saturating_add(160)
+        .saturating_add(match slice {
+            Some((offset, Some(limit))) => {
+                (offset.saturating_add(limit).min(64) as u64).saturating_mul(96)
+            }
+            _ => 256,
+        });
+    let min_chunk = 64u64.min(max_chunk as u64);
+    let budget_cap = (room / 4 / per_key_est.max(1)).clamp(min_chunk, max_chunk as u64) as usize;
+    max_chunk.min(budget_cap).max(1)
+}
+
+// --------------------------------------------------------- Batched EXISTS kernel ------
+
+fn exists_of(e: &Expr) -> Option<(&ExistsSpec, bool)> {
+    match e {
+        Expr::Exists(s) => Some((s, false)),
+        Expr::Not(a) => match &**a {
+            Expr::Exists(s) => Some((s, true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Apply remaining top-level `EXISTS` / `NOT EXISTS` filter conjuncts via batched
+/// semi-join execution when eligible (after [`super::exists::apply`] has run).
+pub(super) fn apply_exists(ctx: &Ctx, t: &mut Table, exprs: &[Expr]) -> Result<Option<Vec<Expr>>> {
+    if force_per_key()
+        || !ctx.opt.decorrelate_exists
+        || t.is_empty()
+        || super::exists::in_per_row()
+        || !exprs.iter().any(|e| exists_of(e).is_some())
+    {
+        return Ok(None);
+    }
+    let mut rest = Vec::with_capacity(exprs.len());
+    let mut applied = false;
+    for e in exprs {
+        if !t.is_empty()
+            && let Some(keep) = exists_mask(ctx, t, e)?
+        {
+            let sorted = t.sorted.clone();
+            t.filter_rows(&keep);
+            t.sorted = sorted;
+            applied = true;
+        } else {
+            rest.push(e.clone());
+        }
+    }
+    Ok(applied.then_some(rest))
+}
+
+/// Compute boolean `Id` column for `BIND(EXISTS { ... } AS ?v)` via batched semi-join.
+pub(super) fn exists_column(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<Id>>> {
+    Ok(exists_mask(ctx, t, e)?.map(|values| values.into_iter().map(Id::from_bool).collect()))
+}
+
+/// Compute boolean mask for a single `EXISTS` / `NOT EXISTS` expression via batched
+/// semi-join execution. Returns `Ok(None)` to fall back cleanly to per-row evaluation.
+pub(super) fn exists_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<bool>>> {
+    if force_per_key()
+        || !ctx.opt.decorrelate_exists
+        || t.is_empty()
+        || super::exists::in_per_row()
+        || ctx.calls_extensions
+    {
+        return Ok(None);
+    }
+    let Some((spec, negated)) = exists_of(e) else {
+        return Ok(None);
+    };
+    if spec.calls_service()
+        || ctx
+            .extensions
+            .as_ref()
+            .is_some_and(|r| !r.is_empty() && r.references(spec.pattern()))
+    {
+        return Ok(None);
+    }
+
+    // Collect correlated key variables from `t` (columns not already fixed in `spec.bound`).
+    let mut batch_keys: Vec<VarId> = Vec::new();
+    for &v in &spec.vars {
+        let in_table = t.col_of(v).is_some();
+        let in_bound = spec.bound.iter().any(|(bv, _)| *bv == v);
+        if in_table && in_bound {
+            // Column value can override `spec.bound` per row; defer to per-row semantics.
+            return Ok(None);
+        }
+        if in_table {
+            batch_keys.push(v);
+        }
+    }
+    if let ActiveGraph::Var(gv) = spec.graph
+        && t.col_of(gv).is_some()
+        && !spec.bound.iter().any(|(bv, _)| *bv == gv)
+        && !batch_keys.contains(&gv)
+    {
+        batch_keys.push(gv);
+    }
+    if batch_keys.is_empty() || batch_keys.len() > 64 {
+        return Ok(None);
+    }
+
+    let key_set: FxHashSet<VarId> = batch_keys.iter().copied().collect();
+    let bound_set: FxHashSet<VarId> = spec.bound.iter().map(|&(v, _)| v).collect();
+    let ambient_is_var = matches!(spec.graph, ActiveGraph::Var(_));
+    let graph_key = match spec.graph {
+        ActiveGraph::Var(gv) if key_set.contains(&gv) => Some(gv),
+        _ => None,
+    };
+
+    let chk = check_body(ctx, spec.pattern(), ambient_is_var, &key_set, &bound_set);
+    if !chk.admitted || (graph_key.is_some() && !chk.binds_ambient_graph_var) {
+        return Ok(None);
+    }
+
+    // Group rows of `t` by `(mask, has_special, key)` under memory budget.
+    let key_cols: Vec<usize> = batch_keys
+        .iter()
+        .map(|&v| t.col_of(v).expect("key verified in table"))
+        .collect();
+    let group_charge = match ctx.charge(
+        (t.len() as u64)
+            .saturating_mul(std::mem::size_of::<usize>() as u64)
+            .saturating_add(256),
+    ) {
+        Ok(c) => c,
+        Err(Error::BudgetExceeded(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut charged_bytes = group_charge.bytes();
+
+    struct ExistsGroup {
+        key: Vec<Id>,
+        rows: Vec<usize>,
+        mask: u64,
+        has_special: bool,
+    }
+    let mut group_map: FxHashMap<Vec<Id>, usize> = FxHashMap::default();
+    let mut groups: Vec<ExistsGroup> = Vec::new();
+    let per_group_bytes = (batch_keys.len() as u64)
+        .saturating_mul(16)
+        .saturating_add(std::mem::size_of::<ExistsGroup>() as u64)
+        .saturating_add(64);
+
+    for row_idx in 0..t.len() {
+        if row_idx.is_multiple_of(4096) {
+            ctx.check()?;
+        }
+        let key: Vec<Id> = key_cols.iter().map(|&c| t.cols[c][row_idx]).collect();
+        if let Some(&gid) = group_map.get(&key) {
+            groups[gid].rows.push(row_idx);
+        } else {
+            let next = charged_bytes.saturating_add(per_group_bytes);
+            if next > group_charge.bytes() {
+                match group_charge.resize(next.saturating_add((next / 4).min(64 << 10))) {
+                    Ok(()) => {}
+                    Err(Error::BudgetExceeded(_)) => return Ok(None),
+                    Err(err) => return Err(err),
+                }
+            }
+            charged_bytes = next;
+
+            let mut mask = 0u64;
+            let mut has_special = false;
+            for (bit, &id) in key.iter().enumerate() {
+                if !id.is_undef() {
+                    if id.tag() == Tag::Special {
+                        has_special = true;
+                    }
+                    mask |= 1u64 << bit;
+                }
+            }
+            let gid = groups.len();
+            group_map.insert(key.clone(), gid);
+            groups.push(ExistsGroup {
+                key,
+                rows: vec![row_idx],
+                mask,
+                has_special,
+            });
+        }
+    }
+    drop(group_map);
+
+    // Bucket by `(mask, has_special)` and check if any bucket meets the batching threshold.
+    let mut bucket_order: Vec<(u64, bool)> = Vec::new();
+    let mut buckets: FxHashMap<(u64, bool), Vec<usize>> = FxHashMap::default();
+    for (gid, g) in groups.iter().enumerate() {
+        let tag = (g.mask, g.has_special);
+        buckets
+            .entry(tag)
+            .or_insert_with(|| {
+                bucket_order.push(tag);
+                Vec::new()
+            })
+            .push(gid);
+    }
+    let has_batchable = bucket_order.iter().any(|&(mask, special)| {
+        !special && mask != 0 && buckets[&(mask, special)].len() >= BATCH_EXISTS_MIN_KEYS
+    });
+    if !has_batchable {
+        return Ok(None);
+    }
+
+    let answer_charge = match ctx.charge((t.len() as u64).saturating_add(128)) {
+        Ok(c) => c,
+        Err(Error::BudgetExceeded(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut answers = vec![false; t.len()];
+    let mut fallback_rows: Vec<usize> = Vec::new();
+    let mut batched_any = false;
+
+    for tag @ (mask, has_special) in bucket_order {
+        let bucket = &buckets[&tag];
+        let can_batch = !has_special && mask != 0 && bucket.len() >= BATCH_EXISTS_MIN_KEYS;
+        if !can_batch {
+            for &gid in bucket {
+                fallback_rows.extend_from_slice(&groups[gid].rows);
+            }
+            continue;
+        }
+
+        let mut mask_vars: Vec<VarId> = Vec::new();
+        let mut mask_indices: Vec<usize> = Vec::new();
+        for (bit, &v) in batch_keys.iter().enumerate() {
+            if (mask >> bit) & 1 == 1 {
+                mask_vars.push(v);
+                mask_indices.push(bit);
+            }
+        }
+
+        let mut planner = Planner::for_exists(ctx, spec);
+        for &(bv, bid) in &spec.bound {
+            planner.subst.insert(bv, bid);
+        }
+        let g_body = match &spec.graph {
+            ActiveGraph::Var(v) => match planner.subst.get(v) {
+                Some(id) => ActiveGraph::Named(*id),
+                None => spec.graph.clone(),
+            },
+            g => g.clone(),
+        };
+
+        let chunk_size = DEFAULT_EXISTS_CHUNK_KEYS.min(bucket.len()).max(1);
+        let mut compiled_node: Option<Node> = None;
+
+        for chunk_gids in bucket.chunks(chunk_size) {
+            ctx.check()?;
+            let chunk_charge = match ctx.charge(0) {
+                Ok(c) => c,
+                Err(Error::BudgetExceeded(_)) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            let chunk_keys: Vec<Vec<Id>> = chunk_gids
+                .iter()
+                .map(|&gid| {
+                    mask_indices
+                        .iter()
+                        .map(|&idx| groups[gid].key[idx])
+                        .collect()
+                })
+                .collect();
+            let (key_map, key_table) =
+                match KeyMap::build(ctx, &mask_vars, &chunk_keys, &chunk_charge) {
+                    Ok(v) => v,
+                    Err(Error::BudgetExceeded(_)) => return Ok(None),
+                    Err(err) => return Err(err),
+                };
+
+            let node = match &mut compiled_node {
+                Some(existing) => {
+                    existing.replace_input_table(Arc::clone(&key_table));
+                    existing
+                }
+                None => {
+                    let planned = match super::depth::guard_exists(|| {
+                        planner.plan_with_input_table(
+                            spec.pattern(),
+                            &g_body,
+                            Arc::clone(&key_table),
+                        )
+                    }) {
+                        Ok(n) => n,
+                        Err(Error::BudgetExceeded(_)) => return Ok(None),
+                        Err(
+                            err @ (Error::Timeout
+                            | Error::Cancelled
+                            | Error::Io(_)
+                            | Error::Corrupt(_)),
+                        ) => return Err(err),
+                        Err(_) => return Ok(None),
+                    };
+                    // High-fanout guard: if the inner pattern is estimated to emit far more
+                    // rows per key than early-stop per-row evaluation (`limit 1`), bail out.
+                    if planned.est > 250_000.0 && planned.est > (chunk_gids.len() as f64) * 512.0 {
+                        return Ok(None);
+                    }
+                    note_exists_batch_plan();
+                    compiled_node.insert(planned)
+                }
+            };
+
+            let lease_mark = ctx.plan_lease_count();
+            let _lease_guard = LeaseGuard(ctx, lease_mark);
+            let executed = super::depth::guard_exists(|| execute_materialized(ctx, node));
+            let (input, _) = match executed {
+                Ok(v) => v,
+                Err(Error::BudgetExceeded(_)) => return Ok(None),
+                Err(
+                    err @ (Error::Timeout | Error::Cancelled | Error::Io(_) | Error::Corrupt(_)),
+                ) => return Err(err),
+                Err(_) => return Ok(None),
+            };
+            let r = input.as_table();
+            if !input.has_credit()
+                && let Err(err) = chunk_charge.add(r.mem_bytes())
+            {
+                return match err {
+                    Error::BudgetExceeded(_) => Ok(None),
+                    other => Err(other),
+                };
+            }
+
+            let mut found_local = vec![false; chunk_gids.len()];
+            if !r.is_empty() {
+                let r_key_cols: Option<Vec<usize>> =
+                    mask_vars.iter().map(|&v| r.col_of(v)).collect();
+                let Some(r_key_cols) = r_key_cols else {
+                    return Ok(None);
+                };
+                let mut scratch_key = Vec::with_capacity(r_key_cols.len());
+                for row_idx in 0..r.len() {
+                    if row_idx.is_multiple_of(4096) {
+                        ctx.check()?;
+                    }
+                    if let Some(local_g) =
+                        key_map.get_row(r, &r_key_cols, row_idx, &mut scratch_key)
+                    {
+                        found_local[local_g] = true;
+                    }
+                }
+            }
+
+            for (local_g, &gid) in chunk_gids.iter().enumerate() {
+                let pass = found_local[local_g] != negated;
+                for &row_idx in &groups[gid].rows {
+                    answers[row_idx] = pass;
+                }
+            }
+            batched_any = true;
+            drop(input);
+            drop(_lease_guard);
+            drop(key_map);
+            drop(key_table);
+            drop(chunk_charge);
+        }
+    }
+
+    if !batched_any {
+        return Ok(None);
+    }
+    note_exists_batch_run();
+
+    // Evaluate any remaining unbatched rows (e.g. UNDEF mask with < min keys) via standard
+    // `ebv` so error/memo semantics stay identical to `exists::answers`.
+    if !fallback_rows.is_empty() {
+        let var_map = t.var_map(ctx.nvars());
+        for (idx, &row_idx) in fallback_rows.iter().enumerate() {
+            if idx.is_multiple_of(4096) {
+                ctx.check()?;
+            }
+            let row = Row {
+                table: t,
+                i: row_idx,
+                map: &var_map,
+                dec: None,
+                exists: None,
+            };
+            answers[row_idx] = ebv(e, &row, ctx).unwrap_or(false);
+        }
+        ctx.check()?;
+    }
+
+    drop(groups);
+    drop(group_charge);
+    drop(answer_charge);
+    Ok(Some(answers))
+}
+
+struct LeaseGuard<'a>(&'a Ctx, usize);
+
+impl Drop for LeaseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.truncate_plan_leases(self.1);
+    }
+}
+
+#[cfg(test)]
+#[path = "lateral_batch_tests.rs"]
+mod tests;

@@ -146,6 +146,11 @@ fn forced() -> bool {
     false
 }
 
+/// Whether this thread is inside per-row EXISTS evaluation.
+pub(super) fn in_per_row() -> bool {
+    PER_ROW.with(|d| d.get() > 0)
+}
+
 /// Run `f`, the evaluation of an EXISTS pattern substituted for one outer row: the
 /// EXISTS filters inside it are not decorrelated.
 pub(super) fn per_row<T>(f: impl FnOnce() -> T) -> T {

@@ -43,6 +43,7 @@ mod joinorder;
 mod keyfilter;
 mod keyprobe;
 pub mod lateral;
+mod lateral_batch;
 pub mod output;
 mod path_tc;
 pub mod pathsearch;
