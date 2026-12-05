@@ -1375,11 +1375,13 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
     }
 
     // 3. Mid-stream FSST batch flush (>64 MiB of suffixes across >FC_BLOCK keys):
-    //    - Refusing arm (96 MiB): passes preflight and FSST training, then refuses specifically
-    //      when the mid-stream FSST batch-flush overlap exceeds the binding limit, leaving
-    //      on-disk `CURRENT` intact.
-    //    - Adjacent passing arm (512 MiB) on the same store: completes cleanly via streaming
-    //      and passes `sparkles check`.
+    //    - Refusing arm (160 MiB, 1 thread): input-only peak across all 32 x 2.2 MB literals
+    //      stays <= ~110 MiB (so omitting encoded-output/encoder overlap would pass), whereas
+    //      full batch-flush overlap accounting passes preflight, training, and a full FC_BLOCK
+    //      (16 pushed keys) before refusing during batch growth (~190 MiB), leaving on-disk
+    //      `CURRENT` intact.
+    //    - Adjacent passing arm (512 MiB, 1 thread) on the same store: pushes all 67 keys across
+    //      the 64 MiB mid-stream flush, completes cleanly via streaming, and passes `sparkles check`.
     let flush_store = Store::open(
         &flush_root,
         StoreOptions {
@@ -1411,6 +1413,7 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
 
     let before_current = std::fs::read_to_string(flush_root.join("CURRENT")).unwrap();
     let flush_trained = Arc::new(AtomicBool::new(false));
+    let refused_keys = Arc::new(AtomicUsize::new(0));
     flush_store.set_failpoint(
         "streaming-full-after-fsst-train",
         Some(Arc::new({
@@ -1420,12 +1423,21 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
             }
         })),
     );
+    flush_store.set_failpoint(
+        "streaming-full-after-fsst-key",
+        Some(Arc::new({
+            let refused_keys = refused_keys.clone();
+            move |_| {
+                refused_keys.fetch_add(1, Ordering::SeqCst);
+            }
+        })),
+    );
     let refuse_msgs: Arc<Mutex<Vec<String>>> = Default::default();
     let err = flush_store
         .compact_with(&CompactOptions {
             partial: Some(PartialMode::Off),
-            threads: Some(2),
-            max_memory_bytes: Some(96 << 20),
+            threads: Some(1),
+            max_memory_bytes: Some(160 << 20),
             progress: Some(Arc::new({
                 let refuse_msgs = refuse_msgs.clone();
                 move |m: &str| refuse_msgs.lock().push(m.to_string())
@@ -1434,17 +1446,23 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         })
         .unwrap_err();
     flush_store.set_failpoint("streaming-full-after-fsst-train", None);
+    flush_store.set_failpoint("streaming-full-after-fsst-key", None);
     let refused_collected = refuse_msgs.lock().clone();
+    let pushed_before_refusal = refused_keys.load(Ordering::SeqCst);
     assert!(
         flush_trained.load(Ordering::SeqCst),
         "mid-stream FSST flush refusal must pass training first"
     );
+    assert!(
+        (16..67).contains(&pushed_before_refusal),
+        "expected refusal inside FSST batch growth after >=1 FC_BLOCK (16 keys) and before all 67 keys, saw {pushed_before_refusal}"
+    );
     match err {
         sparkles_core::Error::BudgetExceeded(b) => {
-            assert_eq!(b.limit, 96 << 20);
+            assert_eq!(b.limit, 160 << 20);
             assert!(
-                b.requested > 96 << 20,
-                "expected mid-stream FSST batch refusal >96 MiB, got {b:?}"
+                b.requested > 160 << 20,
+                "expected mid-stream FSST batch refusal >160 MiB, got {b:?}"
             );
         }
         other => panic!("expected BudgetExceeded at mid-stream FSST batch flush, got {other}"),
@@ -1466,11 +1484,21 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         before_current
     );
 
+    let passed_keys = Arc::new(AtomicUsize::new(0));
+    flush_store.set_failpoint(
+        "streaming-full-after-fsst-key",
+        Some(Arc::new({
+            let passed_keys = passed_keys.clone();
+            move |_| {
+                passed_keys.fetch_add(1, Ordering::SeqCst);
+            }
+        })),
+    );
     let flush_msgs: Arc<Mutex<Vec<String>>> = Default::default();
     let rep = flush_store
         .compact_with(&CompactOptions {
             partial: Some(PartialMode::Off),
-            threads: Some(2),
+            threads: Some(1),
             max_memory_bytes: Some(512 << 20),
             progress: Some(Arc::new({
                 let flush_msgs = flush_msgs.clone();
@@ -1479,7 +1507,13 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
             ..Default::default()
         })
         .unwrap();
+    flush_store.set_failpoint("streaming-full-after-fsst-key", None);
     let collected = flush_msgs.lock().clone();
+    assert_eq!(
+        passed_keys.load(Ordering::SeqCst),
+        67,
+        "expected passing arm to push all 67 FSST vocab keys across the mid-stream flush"
+    );
     assert_eq!(rep.quads, 33);
     assert_eq!(
         collected.last().map(String::as_str),
