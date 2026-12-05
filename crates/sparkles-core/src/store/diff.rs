@@ -1047,6 +1047,31 @@ fn push_admitted_key(
     Ok(())
 }
 
+/// One-time exact single-key stage admission used when chunk growth fails under a tight
+/// opaque memory cap (e.g. 1 `Key` credit left, smaller than a cold SPO `Preparation`).
+/// Callers guard this with a per-buffer once flag so repeated 1-row growth never returns.
+fn try_push_one_exact_key(
+    vec: &mut Vec<Key>,
+    admitted_cap: &mut usize,
+    key: Key,
+    net: &Net<'_>,
+) -> Result<bool> {
+    let needed = vec.len().checked_add(1).ok_or_else(memory_overflow)?;
+    debug_assert_eq!(needed, *admitted_cap + 1);
+    match net.grow_u64(size_of::<Key>() as u64) {
+        Ok(()) => {
+            if needed > vec.capacity() {
+                vec.reserve_exact(1);
+            }
+            *admitted_cap = needed;
+            vec.push(key);
+            Ok(true)
+        }
+        Err(ref e) if is_memory_budget_err(e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Copy key `id` from `dvocab` into `buf` under interruptible lock acquisition, admitting
 /// any buffer growth before allocation and without holding the delta-vocabulary lock
 /// across admission.
@@ -2124,12 +2149,15 @@ fn compare_states_streaming(
         };
 
         // Bounded staging for exceptional source rows; dense sets or tight memory caps
-        // spill to controlled membership probes.
+        // spill to controlled membership probes (after at most one exact 1-key tail attempt
+        // per buffer so tiny opaque caps still fit without restoring repeated 1-row growth).
         let mut a_delta_to_b_base: Vec<Key> = Vec::new();
         let mut a_delta_to_b_base_cap = 0usize;
+        let mut u1_exact_tail_used = false;
         let mut u1_delta_probe_mode = false;
         let mut a_to_b_delta: Vec<Key> = Vec::new();
         let mut a_to_b_delta_cap = 0usize;
+        let mut u2_exact_tail_used = false;
         let mut u2_probe_mode = false;
         let mut read = 0u64;
 
@@ -2137,6 +2165,7 @@ fn compare_states_streaming(
                                  other_staged_len: usize,
                                  a_to_b_delta: &mut Vec<Key>,
                                  a_to_b_delta_cap: &mut usize,
+                                 u2_exact_tail_used: &mut bool,
                                  u2_probe_mode: &mut bool,
                                  keys_b: &mut Keys<'_>,
                                  net: &mut Net<'_>|
@@ -2148,7 +2177,14 @@ fn compare_states_streaming(
                 } else {
                     match push_admitted_key(a_to_b_delta, a_to_b_delta_cap, k_b, stage_limit, net) {
                         Ok(()) => false,
-                        Err(ref e) if is_memory_budget_err(e) => true,
+                        Err(ref e) if is_memory_budget_err(e) => {
+                            if !*u2_exact_tail_used {
+                                *u2_exact_tail_used = true;
+                                !try_push_one_exact_key(a_to_b_delta, a_to_b_delta_cap, k_b, net)?
+                            } else {
+                                true
+                            }
+                        }
                         Err(e) => return Err(e),
                     }
                 };
@@ -2234,6 +2270,7 @@ fn compare_states_streaming(
                     a_delta_to_b_base.len(),
                     &mut a_to_b_delta,
                     &mut a_to_b_delta_cap,
+                    &mut u2_exact_tail_used,
                     &mut u2_probe_mode,
                     &mut keys_b,
                     net,
@@ -2251,27 +2288,61 @@ fn compare_states_streaming(
                         net,
                     ) {
                         Ok(()) => false,
-                        Err(ref e) if is_memory_budget_err(e) => true,
+                        Err(ref e) if is_memory_budget_err(e) => {
+                            if !u1_exact_tail_used {
+                                u1_exact_tail_used = true;
+                                !try_push_one_exact_key(
+                                    &mut a_delta_to_b_base,
+                                    &mut a_delta_to_b_base_cap,
+                                    k_b,
+                                    net,
+                                )?
+                            } else {
+                                true
+                            }
+                        }
                         Err(e) => return Err(e),
                     }
                 };
                 if spill {
                     u1_delta_probe_mode = true;
                     opts.check()?;
-                    for (idx, staged) in a_delta_to_b_base.drain(..).enumerate() {
-                        if idx & 0xFF == 0 {
-                            opts.check()?;
-                        }
-                        let q = Perm::Gspo.to_quad(&staged);
-                        if !probe_contains(b, &q)? {
-                            net.toggle(keys_b.quad(&q)?, false)?;
-                        }
-                    }
+                    const STACK_DRAIN: usize = 65;
+                    let staged_len = a_delta_to_b_base.len();
                     let freed =
                         (a_delta_to_b_base_cap as u64).saturating_mul(size_of::<Key>() as u64);
-                    a_delta_to_b_base = Vec::new();
-                    a_delta_to_b_base_cap = 0;
-                    credit_freed_probe(freed);
+                    if staged_len <= STACK_DRAIN {
+                        // Free the heap staging buffer and release its credit BEFORE the
+                        // first `probe_contains` call so small-stage spills can reuse that
+                        // credit for `Preparation` + SPO decode workspace.
+                        let mut stack_buf = [[0u64; 4]; STACK_DRAIN];
+                        stack_buf[..staged_len].copy_from_slice(&a_delta_to_b_base);
+                        a_delta_to_b_base = Vec::new();
+                        a_delta_to_b_base_cap = 0;
+                        credit_freed_probe(freed);
+                        for (idx, staged) in stack_buf[..staged_len].iter().enumerate() {
+                            if idx & 0xFF == 0 {
+                                opts.check()?;
+                            }
+                            let q = Perm::Gspo.to_quad(staged);
+                            if !probe_contains(b, &q)? {
+                                net.toggle(keys_b.quad(&q)?, false)?;
+                            }
+                        }
+                    } else {
+                        for (idx, staged) in a_delta_to_b_base.drain(..).enumerate() {
+                            if idx & 0xFF == 0 {
+                                opts.check()?;
+                            }
+                            let q = Perm::Gspo.to_quad(&staged);
+                            if !probe_contains(b, &q)? {
+                                net.toggle(keys_b.quad(&q)?, false)?;
+                            }
+                        }
+                        a_delta_to_b_base = Vec::new();
+                        a_delta_to_b_base_cap = 0;
+                        credit_freed_probe(freed);
+                    }
                     opts.check()?;
                     let q = Perm::Gspo.to_quad(&k_b);
                     if !probe_contains(b, &q)? {
@@ -2357,6 +2428,7 @@ fn compare_states_streaming(
                                 u1_staged_len,
                                 &mut a_to_b_delta,
                                 &mut a_to_b_delta_cap,
+                                &mut u2_exact_tail_used,
                                 &mut u2_probe_mode,
                                 keys_b,
                                 net,
@@ -6491,14 +6563,22 @@ mod tests {
             "expected Timeout on held dvocab write lock, got {lock_res:?}"
         );
 
-        // (b1) Skipped rows in source overlay prepass: put ONE delta-tagged row first in
-        //      GSPO order (`<urn:a_first>` -> triggers staging admission inside the prepass,
-        //      flipping the cancel flag), followed by 5,000 base/inline-only rows (`<urn:m_skip>`,
-        //      no `Tag::Delta` slots) that are all skipped by the prepass, followed by a
-        //      trailing delta-tagged sentinel `<urn:zz_after_skip>`. Removing prepass polling
-        //      reaches `<urn:zz_after_skip>` and fails the `post_flip_admits == 0` assertion.
+        // (b1) Skipped rows in source overlay prepass: Row 1 (`<urn:a_first> <urn:skip:p>
+        //      <urn:delta_trigger_13>`) is unmappable in `sb_skip`, caches `<urn:delta_trigger_13>`
+        //      in both `delta_a_to_b` and `keys_a.seen`, inserts Row 1 into `net.map`, and flips
+        //      the cancel flag on that `net.toggle` admission. Rows 2..=5,001 are 5,000
+        //      base/inline-only rows (`<urn:m_skip>`, no `Tag::Delta` slots) skipped by the
+        //      prepass, followed by Row 5,002 (`<urn:zz_after_skip> <urn:skip:p>
+        //      <urn:delta_trigger_13>`) which reuses the already-cached `<urn:delta_trigger_13>`
+        //      (never touching `dvocab` / `copy_dvocab_key`!). Removing the periodic prepass
+        //      poll reaches Row 5,002, admits `<urn:zz_after_skip>`, and inserts a 2nd entry
+        //      into `skip_net.map`, deterministically failing both assertions below.
         let skip_dir = tempfile::tempdir().unwrap();
         let skip_store = open_diff_store(&skip_dir.path().join("db"));
+        let skip_first_s = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:a_first"));
+        let skip_p = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:skip:p"));
+        let skip_delta_o =
+            oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:delta_trigger_13"));
         crate::sparql::update::update(
             &skip_store,
             "INSERT DATA { \
@@ -6512,48 +6592,41 @@ mod tests {
         skip_store.compact().unwrap();
 
         let mut ins_skip =
-            String::from("INSERT DATA { <urn:a_first> <urn:skip:p> <urn:delta_trigger> . ");
+            String::from("INSERT DATA { <urn:a_first> <urn:skip:p> <urn:delta_trigger_13> . ");
         for i in 1..=5_000usize {
             ins_skip.push_str(&format!("<urn:m_skip> <urn:skip:p> {i} . "));
         }
-        ins_skip.push_str("<urn:zz_after_skip> <urn:skip:p> <urn:delta_after_skip_sentinel> . }");
+        ins_skip.push_str("<urn:zz_after_skip> <urn:skip:p> <urn:delta_trigger_13> . }");
         crate::sparql::update::update(&skip_store, &ins_skip, &Default::default()).unwrap();
         let sa_skip = skip_store.snapshot();
         assert_eq!(sa_skip.delta.inserts(), 5_002);
-        assert_eq!(sa_skip.dvocab_len, 2);
+        assert_eq!(sa_skip.dvocab_len, 1);
+
+        // Remove `<urn:delta_trigger_13>` before compacting Gen 2 so Row 1 and Row 5,002
+        // are both unmappable removals sharing the single cached `Tag::Delta` object.
+        crate::sparql::update::update(
+            &skip_store,
+            "DELETE WHERE { ?s <urn:skip:p> <urn:delta_trigger_13> }",
+            &Default::default(),
+        )
+        .unwrap();
         skip_store.compact().unwrap();
         let sb_skip = skip_store.snapshot();
+        assert!(sb_skip.lookup_iri("urn:delta_trigger_13").is_none());
 
-        // Count admissions made during `build_base_vocab_map`; the very next staging
-        // admission (`64 * sizeof(Key)`) happens inside the prepass on row 1 (`<urn:a_first>`).
-        let vocab_admits = {
-            let count = std::cell::Cell::new(0usize);
-            let counter = |_: u64| {
-                count.set(count.get() + 1);
-                Ok(())
-            };
-            let o = DiffOptions::default();
-            let n = Net {
-                admission: Some(&counter),
-                map: FxHashMap::default(),
-                opts: &o,
-                readable: FxHashMap::default(),
-            };
-            let _ = build_base_vocab_map(&sa_skip, &sb_skip, &n).unwrap();
-            count.get()
-        };
+        let prepass_trigger_bytes = (256
+            + crate::id::term_key(&skip_first_s).len()
+            + crate::id::term_key(&skip_p).len()
+            + crate::id::term_key(&skip_delta_o).len()) as u64;
         let flag = Arc::new(AtomicBool::new(false));
-        let flipped_on_row1_stage = std::cell::Cell::new(false);
+        let flipped_on_row1_emit = std::cell::Cell::new(false);
         let post_flip_admits = std::cell::Cell::new(0usize);
-        let seen = std::cell::Cell::new(0usize);
         let admit = |bytes: u64| {
-            let n = seen.get() + 1;
-            seen.set(n);
-            if flipped_on_row1_stage.get() {
+            if flipped_on_row1_emit.get() {
                 post_flip_admits.set(post_flip_admits.get() + 1);
-            } else if n > vocab_admits && bytes == 64 * size_of::<Key>() as u64 {
+            } else if bytes == prepass_trigger_bytes {
                 flag.store(true, Ordering::Relaxed);
-                flipped_on_row1_stage.set(true);
+                flipped_on_row1_emit.set(true);
             }
             Ok(())
         };
@@ -6569,17 +6642,22 @@ mod tests {
         };
         let skip_res = compare_states_streaming(&sa_skip, &sb_skip, &[], &[], &mut skip_net);
         assert!(
-            flipped_on_row1_stage.get(),
-            "expected cancel flag to flip on row 1 staging inside prepass"
+            flipped_on_row1_emit.get(),
+            "expected cancel flag to flip on row 1 emission inside prepass"
         );
         assert!(
             matches!(skip_res, Err(Error::Cancelled)),
             "expected Cancelled while scanning 5,000 skipped prepass rows, got {skip_res:?}"
         );
         assert_eq!(
+            skip_net.map.len(),
+            1,
+            "prepass must cancel before reaching trailing cached-delta sentinel row"
+        );
+        assert_eq!(
             post_flip_admits.get(),
             0,
-            "prepass must cancel before reaching trailing delta sentinel"
+            "prepass must cancel before admitting trailing sentinel key"
         );
 
         // (b2) Skipped rows in main scan (`next_regular_a`) AFTER entering the main cursor:
@@ -7902,5 +7980,162 @@ mod tests {
         assert!(saw_first_chunk.get());
         assert!(refused_second_chunk.get());
         assert!(net_80.map.is_empty());
+
+        // (2d) Round 3 Finding 1a: 1 delta-to-base row whose matching row lives strictly in
+        //      `b`'s physical base (`b.delta.inserts() == 0`, not target overlay) under a tight
+        //      opaque cap leaving only 1 Key (32 bytes < 256-byte SPO `Preparation` context).
+        //      The one-time exact-tail stage admission fits the row and merges cleanly against
+        //      `b_cursor` without entering `probe_contains` or failing with a memory refusal.
+        let pb_dir = tempfile::tempdir().unwrap();
+        let pb_store = open_diff_store(&pb_dir.path().join("db"));
+        crate::sparql::update::update(
+            &pb_store,
+            "INSERT DATA { <urn:pb:a> <urn:pb:ap> 0 . }",
+            &Default::default(),
+        )
+        .unwrap();
+        pb_store.compact().unwrap();
+        crate::sparql::update::update(
+            &pb_store,
+            "INSERT DATA { <urn:pb:s> <urn:pb:p> 1 . }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sa_pb = pb_store.snapshot();
+        assert_eq!(sa_pb.lookup_iri("urn:pb:s").unwrap().tag(), Tag::Delta);
+        pb_store.compact().unwrap();
+        let mut sb_pb = (*pb_store.snapshot()).clone();
+        sb_pb.cache = Arc::new(crate::index::BlockCache::new(64 << 20));
+        assert_eq!(sb_pb.delta.inserts(), 0);
+        assert_eq!(sb_pb.lookup_iri("urn:pb:s").unwrap().tag(), Tag::Vocab);
+
+        let pb_cap = std::cell::Cell::new(None::<u64>);
+        let pb_used = std::cell::Cell::new(0u64);
+        let pb_refused_64 = std::cell::Cell::new(false);
+        let pb_admitted_one_key = std::cell::Cell::new(false);
+        let pb_admit = |bytes: u64| {
+            if pb_cap.get().is_none() && bytes == 64 * size_of::<Key>() as u64 {
+                // Freeze opaque cap at +1 Key (32 bytes, < 256-byte Preparation context).
+                pb_cap.set(Some(pb_used.get() + size_of::<Key>() as u64));
+            }
+            let next = pb_used.get().saturating_add(bytes);
+            if pb_cap.get().is_some_and(|cap| next > cap) {
+                if bytes == 64 * size_of::<Key>() as u64 {
+                    pb_refused_64.set(true);
+                }
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 0,
+                    requested: 0,
+                }));
+            }
+            if pb_cap.get().is_some() && bytes == size_of::<Key>() as u64 {
+                pb_admitted_one_key.set(true);
+            }
+            pb_used.set(next);
+            Ok(())
+        };
+        let mut net_pb = Net {
+            admission: Some(&pb_admit),
+            map: FxHashMap::default(),
+            opts: &base_opts,
+            readable: FxHashMap::default(),
+        };
+        compare_states_streaming(&sa_pb, &sb_pb, &[], &[], &mut net_pb)
+            .expect("1-key opaque cap must fit physical-base delta-to-base row via exact tail");
+        assert!(pb_refused_64.get());
+        assert!(pb_admitted_one_key.get());
+        assert!(net_pb.map.is_empty());
+
+        // (2e) Round 3 Finding 1b: partially filled stage (65 keys) spilling to physical-base
+        //      `probe_contains` under a tight opaque cap releases its drained staging credit
+        //      BEFORE probing so the small physical-base SPO decode fits without extra charge,
+        //      while refusing repeated 1-row growth past row 65.
+        let p66_dir = tempfile::tempdir().unwrap();
+        let p66_store = open_diff_store(&p66_dir.path().join("db"));
+        crate::sparql::update::update(
+            &p66_store,
+            "INSERT DATA { <urn:p66:a> <urn:p66:ap> 0 . }",
+            &Default::default(),
+        )
+        .unwrap();
+        p66_store.compact().unwrap();
+        let mut p66_ins = String::from("INSERT DATA { ");
+        for i in 0..66usize {
+            p66_ins.push_str(&format!("<urn:p66:s> <urn:p66:p> {i} . "));
+        }
+        p66_ins.push('}');
+        crate::sparql::update::update(&p66_store, &p66_ins, &Default::default()).unwrap();
+        let sa_p66 = p66_store.snapshot();
+        assert_eq!(sa_p66.lookup_iri("urn:p66:s").unwrap().tag(), Tag::Delta);
+
+        // Keep 10 matching rows in Gen 2's physical base (`workspace = 11 * 52 + 1024 = 1,596`
+        // + `CONTEXT_BYTES = 256` = `1,852 <= 2,080` bytes released from dropping the 65-key
+        // stage!) and re-insert the remaining 56 matching rows into Gen 2's delta (all base
+        // `Tag::Vocab` terms) so every row matches with zero extra `keys_b` admissions while
+        // rows 0..10 genuinely probe cold `sb_p66.perm(Perm::Spo)` using the freed credit.
+        let mut p66_del = String::from("DELETE DATA { ");
+        let mut p66_reins = String::from("INSERT DATA { ");
+        for i in 10..66usize {
+            p66_del.push_str(&format!("<urn:p66:s> <urn:p66:p> {i} . "));
+            p66_reins.push_str(&format!("<urn:p66:s> <urn:p66:p> {i} . "));
+        }
+        p66_del.push('}');
+        p66_reins.push('}');
+        crate::sparql::update::update(&p66_store, &p66_del, &Default::default()).unwrap();
+        p66_store.compact().unwrap();
+        crate::sparql::update::update(&p66_store, &p66_reins, &Default::default()).unwrap();
+        let mut sb_p66 = (*p66_store.snapshot()).clone();
+        sb_p66.cache = Arc::new(crate::index::BlockCache::new(64 << 20));
+        assert_eq!(sb_p66.perm(Perm::Spo).rows, 11);
+        assert_eq!(sb_p66.delta.inserts(), 56);
+
+        let p66_cap = std::cell::Cell::new(0u64);
+        let p66_saw_64 = std::cell::Cell::new(false);
+        let p66_one_key_admits = std::cell::Cell::new(0usize);
+        let p66_used = std::cell::Cell::new(0u64);
+        let p66_admit = |bytes: u64| {
+            if !p66_saw_64.get() {
+                p66_used.set(p66_used.get().saturating_add(bytes));
+                if bytes == 64 * size_of::<Key>() as u64 {
+                    p66_saw_64.set(true);
+                    // Freeze opaque cap at +1 Key (32 bytes) past the 64-key chunk.
+                    p66_cap.set(p66_used.get() + size_of::<Key>() as u64);
+                }
+                return Ok(());
+            }
+            let next = p66_used.get().saturating_add(bytes);
+            if next > p66_cap.get() {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 0,
+                    requested: 0,
+                }));
+            }
+            if bytes == size_of::<Key>() as u64 {
+                p66_one_key_admits.set(p66_one_key_admits.get() + 1);
+            }
+            p66_used.set(next);
+            Ok(())
+        };
+        let mut net_p66 = Net {
+            admission: Some(&p66_admit),
+            map: FxHashMap::default(),
+            opts: &base_opts,
+            readable: FxHashMap::default(),
+        };
+        compare_states_streaming(&sa_p66, &sb_p66, &[], &[], &mut net_p66)
+            .expect("65-key stage spill must release drained credit before physical-base probe");
+        assert!(p66_saw_64.get());
+        assert_eq!(
+            p66_one_key_admits.get(),
+            1,
+            "exact 1-key stage admission must happen at most once (no repeated 1-row growth)"
+        );
+        assert!(net_p66.map.is_empty());
+        assert!(
+            sb_p66.cache.hits() > 0,
+            "physical-base probe must have run against cold Perm::Spo and reused cached columns"
+        );
     }
 }
