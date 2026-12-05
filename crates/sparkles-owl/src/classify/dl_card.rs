@@ -8814,6 +8814,96 @@ pub(crate) struct CardIx {
     pub(crate) tracked_roles: FxHashSet<Role>,
 }
 
+const POLL_EQ_SPAN: usize = 64;
+
+fn slice_eq_poll<T: PartialEq, E>(
+    a: &[T],
+    b: &[T],
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (ca, cb) in a.chunks(POLL_EQ_SPAN).zip(b.chunks(POLL_EQ_SPAN)) {
+        tick(ca.len())?;
+        if ca != cb {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn filler_eq_poll<E>(
+    a: &FillerExpr,
+    b: &FillerExpr,
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    tick(1)?;
+    match (a, b) {
+        (FillerExpr::Top, FillerExpr::Top) | (FillerExpr::Bot, FillerExpr::Bot) => Ok(true),
+        (FillerExpr::Atom(x), FillerExpr::Atom(y)) => Ok(x == y),
+        (FillerExpr::Not(x), FillerExpr::Not(y)) => filler_eq_poll(x, y, tick),
+        (FillerExpr::And(xs), FillerExpr::And(ys)) | (FillerExpr::Or(xs), FillerExpr::Or(ys)) => {
+            if xs.len() != ys.len() {
+                return Ok(false);
+            }
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                if !filler_eq_poll(x, y, tick)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn card_query_eq_poll<E>(
+    a: &CardQuery,
+    b: &CardQuery,
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    match (a, b) {
+        (
+            CardQuery::AtLeast {
+                role: ar,
+                filler: af,
+                n: an,
+            },
+            CardQuery::AtLeast {
+                role: br,
+                filler: bf,
+                n: bn,
+            },
+        )
+        | (
+            CardQuery::AtMost {
+                role: ar,
+                filler: af,
+                n: an,
+            },
+            CardQuery::AtMost {
+                role: br,
+                filler: bf,
+                n: bn,
+            },
+        )
+        | (
+            CardQuery::Exact {
+                role: ar,
+                filler: af,
+                n: an,
+            },
+            CardQuery::Exact {
+                role: br,
+                filler: bf,
+                n: bn,
+            },
+        ) => Ok(ar == br && an == bn && filler_eq_poll(af, bf, tick)?),
+        _ => Ok(false),
+    }
+}
+
 impl CardIx {
     pub(crate) fn is_empty(&self) -> bool {
         self.premises.is_empty()
@@ -9833,6 +9923,276 @@ impl CardIx {
                 .sum::<usize>()
             + self.tracked_roles.len() * size_of::<Role>()
             + self.bg.logical_bytes()
+    }
+
+    /// Whether `self` and `other` have the exact same compact-minimum holders and bounds
+    /// (`kind == Min && n > max_min`), polling on every visited premise and filler node
+    /// with zero scratch allocations.
+    pub(crate) fn same_compact_mins_poll<E>(
+        &self,
+        other: &Self,
+        max_min: u64,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.compact_min_holders.len() != other.compact_min_holders.len() {
+            return Ok(false);
+        }
+        for &h in &self.compact_min_holders {
+            tick(1)?;
+            if !other.compact_min_holders.contains(&h) {
+                return Ok(false);
+            }
+            let Some(a_ids) = self.by_holder.get(&h) else {
+                return Ok(false);
+            };
+            let Some(b_ids) = other.by_holder.get(&h) else {
+                return Ok(false);
+            };
+            let mut a_count = 0usize;
+            for &aid in a_ids {
+                tick(1)?;
+                let ap = &self.premises[aid as usize];
+                if ap.kind == CardKind::Min && ap.n > max_min {
+                    a_count += 1;
+                    let mut matched = false;
+                    for &bid in b_ids {
+                        tick(1)?;
+                        let bp = &other.premises[bid as usize];
+                        if bp.kind == CardKind::Min
+                            && bp.n == ap.n
+                            && bp.role == ap.role
+                            && filler_eq_poll(&bp.filler, &ap.filler, tick)?
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        return Ok(false);
+                    }
+                }
+            }
+            let mut b_count = 0usize;
+            for &bid in b_ids {
+                tick(1)?;
+                let bp = &other.premises[bid as usize];
+                if bp.kind == CardKind::Min && bp.n > max_min {
+                    b_count += 1;
+                    if a_count > 1 {
+                        let mut matched = false;
+                        for &aid in a_ids {
+                            tick(1)?;
+                            let ap = &self.premises[aid as usize];
+                            if ap.kind == CardKind::Min
+                                && ap.n == bp.n
+                                && ap.role == bp.role
+                                && filler_eq_poll(&ap.filler, &bp.filler, tick)?
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if !matched {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            if a_count != b_count {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Cooperatively compares every semantic table in `self` and `other` without allocating,
+    /// polling inside vector payloads in bounded spans and walking nested fillers by node.
+    pub(crate) fn equals_poll<E>(
+        &self,
+        other: &Self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.premises.len() != other.premises.len()
+            || self.targets.len() != other.targets.len()
+            || self.universals.len() != other.universals.len()
+            || self.subset_exists.len() != other.subset_exists.len()
+            || self.ex_to_atom.len() != other.ex_to_atom.len()
+            || self.exist_filler.len() != other.exist_filler.len()
+            || self.disjoint_with_atom.len() != other.disjoint_with_atom.len()
+            || self.filler_disj_tags.len() != other.filler_disj_tags.len()
+            || self.tracked_roles.len() != other.tracked_roles.len()
+            || self.bg.role_supers.len() != other.bg.role_supers.len()
+            || self.bg.role_disjoint.len() != other.bg.role_disjoint.len()
+            || self.bg.role_ranges.len() != other.bg.role_ranges.len()
+            || self.bg.atom_subs.len() != other.bg.atom_subs.len()
+            || self.bg.atom_disjoint.len() != other.bg.atom_disjoint.len()
+            || self.bg.atom_clauses.len() != other.bg.atom_clauses.len()
+            || self.bg.atom_caps.len() != other.bg.atom_caps.len()
+            || self.bg.projection_incomplete != other.bg.projection_incomplete
+        {
+            return Ok(false);
+        }
+        for (a, b) in self.premises.iter().zip(&other.premises) {
+            tick(1)?;
+            if a.holder != b.holder
+                || a.role != b.role
+                || a.kind != b.kind
+                || a.n != b.n
+                || !filler_eq_poll(&a.filler, &b.filler, tick)?
+            {
+                return Ok(false);
+            }
+        }
+        for (a, b) in self.targets.iter().zip(&other.targets) {
+            tick(1)?;
+            if a.guard != b.guard
+                || !card_query_eq_poll(&a.query, &b.query, tick)?
+                || !slice_eq_poll(&a.head, &b.head, tick)?
+            {
+                return Ok(false);
+            }
+        }
+        for (k, (ar, af)) in &self.universals {
+            tick(1)?;
+            let Some((br, bf)) = other.universals.get(k) else {
+                return Ok(false);
+            };
+            if ar != br || !filler_eq_poll(af, bf, tick)? {
+                return Ok(false);
+            }
+        }
+        for ((ar, apos, aneg, aex), (br, bpos, bneg, bex)) in
+            self.subset_exists.iter().zip(&other.subset_exists)
+        {
+            tick(1)?;
+            if ar != br
+                || aex != bex
+                || !slice_eq_poll(apos, bpos, tick)?
+                || !slice_eq_poll(aneg, bneg, tick)?
+            {
+                return Ok(false);
+            }
+        }
+        for (k, v) in &self.ex_to_atom {
+            tick(1)?;
+            if other.ex_to_atom.get(k) != Some(v) {
+                return Ok(false);
+            }
+        }
+        for (k, af) in &self.exist_filler {
+            tick(1)?;
+            let Some(bf) = other.exist_filler.get(k) else {
+                return Ok(false);
+            };
+            if !filler_eq_poll(af, bf, tick)? {
+                return Ok(false);
+            }
+        }
+        for (k, av) in &self.disjoint_with_atom {
+            tick(1)?;
+            let Some(bv) = other.disjoint_with_atom.get(k) else {
+                return Ok(false);
+            };
+            if !slice_eq_poll(av, bv, tick)? {
+                return Ok(false);
+            }
+        }
+        for (k, av) in &self.filler_disj_tags {
+            tick(1)?;
+            let Some(bv) = other.filler_disj_tags.get(k) else {
+                return Ok(false);
+            };
+            if !slice_eq_poll(av, bv, tick)? {
+                return Ok(false);
+            }
+        }
+        for r in &self.tracked_roles {
+            tick(1)?;
+            if !other.tracked_roles.contains(r) {
+                return Ok(false);
+            }
+        }
+        for (k, av) in &self.bg.role_supers {
+            tick(1)?;
+            let Some(bv) = other.bg.role_supers.get(k) else {
+                return Ok(false);
+            };
+            if !slice_eq_poll(av, bv, tick)? {
+                return Ok(false);
+            }
+        }
+        if !slice_eq_poll(&self.bg.role_disjoint, &other.bg.role_disjoint, tick)? {
+            return Ok(false);
+        }
+        for ((ar, af), (br, bf)) in self.bg.role_ranges.iter().zip(&other.bg.role_ranges) {
+            tick(1)?;
+            if ar != br || !filler_eq_poll(af, bf, tick)? {
+                return Ok(false);
+            }
+        }
+        if !slice_eq_poll(&self.bg.atom_subs, &other.bg.atom_subs, tick)? {
+            return Ok(false);
+        }
+        for (av, bv) in self.bg.atom_disjoint.iter().zip(&other.bg.atom_disjoint) {
+            tick(1)?;
+            if !slice_eq_poll(av, bv, tick)? {
+                return Ok(false);
+            }
+        }
+        for ((ab, ah), (bb, bh)) in self.bg.atom_clauses.iter().zip(&other.bg.atom_clauses) {
+            tick(1)?;
+            if !slice_eq_poll(ab, bb, tick)? || !slice_eq_poll(ah, bh, tick)? {
+                return Ok(false);
+            }
+        }
+        if !slice_eq_poll(&self.bg.atom_caps, &other.bg.atom_caps, tick)? {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Marks every expression `e < changed.len()` that can trigger `algebraic_card` or
+    /// `algebraic_card_on_clause` in an unrooted kept context.
+    pub(crate) fn mark_triggers_poll<E>(
+        &self,
+        old_heads: Option<&[super::index::Head]>,
+        changed: &mut [bool],
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for &e in self.by_holder.keys() {
+            tick(1)?;
+            if let Some(c) = changed.get_mut(e as usize) {
+                *c = true;
+            }
+        }
+        for &e in &self.target_guards {
+            tick(1)?;
+            if let Some(c) = changed.get_mut(e as usize) {
+                *c = true;
+            }
+        }
+        for &e in self.universals.keys() {
+            tick(1)?;
+            if let Some(c) = changed.get_mut(e as usize) {
+                *c = true;
+            }
+        }
+        if let Some(heads) = old_heads {
+            for (e, h) in heads.iter().enumerate().take(changed.len()) {
+                tick(1)?;
+                let hit = match h.node {
+                    super::index::Node::Forall(r, _) | super::index::Node::Exist(r, _) => {
+                        self.tracked_roles.contains(&r)
+                    }
+                    super::index::Node::SelfLoop(_) => true,
+                    _ => false,
+                };
+                if hit {
+                    changed[e] = true;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -11593,5 +11953,133 @@ mod tests {
         );
         assert_eq!(h_cl_stop.held, 0);
         assert_eq!(h_cl_stop.polls, cut_cl);
+    }
+
+    #[test]
+    fn same_compact_mins_poll_cancels_inside_single_wide_filler() {
+        let width = super::super::index::POLL_CHANGED + 1024;
+        let wide = FillerExpr::And((0..width as u32).map(FillerExpr::Atom).collect());
+        let make_ix = |filler: FillerExpr| {
+            let mut ix = CardIx::default();
+            ix.premises.push(CardPremise {
+                holder: 10,
+                role: 0,
+                filler,
+                kind: CardKind::Min,
+                n: 100,
+            });
+            ix.by_holder.insert(10, vec![0]);
+            ix.compact_min_holders.insert(10);
+            ix
+        };
+        let a = make_ix(wide.clone());
+        let b = make_ix(wide);
+
+        let mut full_ticks = 0usize;
+        let eq = a
+            .same_compact_mins_poll(&b, 64, &mut |n| -> Result<(), ()> {
+                full_ticks += n;
+                Ok(())
+            })
+            .expect("unbounded poll completes");
+        assert!(eq);
+        assert!(
+            full_ticks > super::super::index::POLL_CHANGED,
+            "single compact minimum with wide filler must debit > POLL_CHANGED ticks, got {full_ticks}"
+        );
+
+        let cap = super::super::index::POLL_CHANGED;
+        let mut stop_ticks = 0usize;
+        let stopped = a.same_compact_mins_poll(&b, 64, &mut |n| -> Result<(), ()> {
+            stop_ticks += n;
+            if stop_ticks >= cap { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(stopped, Err(()));
+        assert!(
+            stop_ticks < full_ticks,
+            "cancellation must stop inside the wide filler before full scan ({stop_ticks} vs {full_ticks})"
+        );
+    }
+
+    #[test]
+    fn equals_poll_cancels_inside_single_wide_vector_and_nested_filler() {
+        let width = super::super::index::POLL_CHANGED + 1024;
+        let cap = super::super::index::POLL_CHANGED;
+
+        // 1. Single wide `bg.atom_disjoint` row with equal prefix longer than POLL_CHANGED.
+        let mut a = CardIx::default();
+        let mut b = CardIx::default();
+        let mut row_a: Vec<u32> = (0..width as u32).collect();
+        let mut row_b = row_a.clone();
+        *row_b.last_mut().unwrap() = u32::MAX;
+        a.bg.atom_disjoint.push(std::mem::take(&mut row_a));
+        b.bg.atom_disjoint.push(row_b);
+
+        let mut ticks = 0usize;
+        let res = a.equals_poll(&b, &mut |n| -> Result<(), ()> {
+            ticks += n;
+            if ticks >= cap { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(res, Err(()));
+        assert!(
+            ticks < width,
+            "wide atom_disjoint row must cancel mid-row ({ticks} vs {width})"
+        );
+
+        // 2. Single `targets` row with wide `head` equal prefix longer than POLL_CHANGED.
+        let mut ta = CardIx::default();
+        let mut tb = CardIx::default();
+        let head_a: Vec<Ex> = (0..width as Ex).collect();
+        let mut head_b = head_a.clone();
+        *head_b.last_mut().unwrap() = Ex::MAX;
+        ta.targets.push(CardTarget {
+            guard: None,
+            query: CardQuery::AtLeast {
+                role: 0,
+                filler: FillerExpr::Top,
+                n: 2,
+            },
+            head: head_a,
+        });
+        tb.targets.push(CardTarget {
+            guard: None,
+            query: CardQuery::AtLeast {
+                role: 0,
+                filler: FillerExpr::Top,
+                n: 2,
+            },
+            head: head_b,
+        });
+        let mut t_ticks = 0usize;
+        let t_res = ta.equals_poll(&tb, &mut |n| -> Result<(), ()> {
+            t_ticks += n;
+            if t_ticks >= cap { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(t_res, Err(()));
+        assert!(
+            t_ticks < width,
+            "wide target head must cancel mid-row ({t_ticks} vs {width})"
+        );
+
+        // 3. Single `universals` row with wide nested `FillerExpr::Or` equal prefix > POLL_CHANGED.
+        let mut ua = CardIx::default();
+        let mut ub = CardIx::default();
+        let parts_a: Vec<FillerExpr> = (0..width as u32).map(FillerExpr::Atom).collect();
+        let mut parts_b = parts_a.clone();
+        *parts_b.last_mut().unwrap() = FillerExpr::Atom(u32::MAX);
+        ua.universals
+            .insert(7, (0, FillerExpr::Or(parts_a.into_boxed_slice())));
+        ub.universals
+            .insert(7, (0, FillerExpr::Or(parts_b.into_boxed_slice())));
+        let mut u_ticks = 0usize;
+        let u_res = ua.equals_poll(&ub, &mut |n| -> Result<(), ()> {
+            u_ticks += n;
+            if u_ticks >= cap { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(u_res, Err(()));
+        assert!(
+            u_ticks < width,
+            "wide universal filler must cancel mid-filler ({u_ticks} vs {width})"
+        );
     }
 }

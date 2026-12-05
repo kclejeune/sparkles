@@ -696,7 +696,17 @@ fn the_fixtures_with_minimums_keep_their_answers_with_the_order() {
             let fell = out.stats.dl_over_budget || !out.complete_for_taken;
             (got, k.excluded().is_empty(), fell)
         };
-        let (_, _, fell_off) = answer(false, 1, Expansion::Cautious);
+        let (got_off, whole_off, fell_off) = answer(false, 1, Expansion::Cautious);
+        let extra_off: Vec<_> = got_off.difference(&want).collect();
+        if !extra_off.is_empty() {
+            failures.push(format!("{stem} without order: not entailed {extra_off:?}"));
+        }
+        if whole_off && !fell_off {
+            let missing_off: Vec<_> = want.difference(&got_off).collect();
+            if !missing_off.is_empty() {
+                failures.push(format!("{stem} without order: missing {missing_off:?}"));
+            }
+        }
         within_off += !fell_off as usize;
         for (threads, expansion) in [(1, Expansion::Cautious), (4, Expansion::Eager)] {
             let (got, whole, fell) = answer(true, threads, expansion);
@@ -733,10 +743,11 @@ fn the_fixtures_with_minimums_keep_their_answers_with_the_order() {
     // that derive only their least unions (item 969) keep three more within it with the
     // order and two more without it. Item 1555 gave the holders of `sriq-010`'s minimums
     // their own witness terms beside its loop, and algebraic cardinality reasoning with
-    // metered solver work brings `sriq-010` back within the default bound in both modes.
+    // scoped disjunctive-clause evaluation brings both `sriq-010` and the remaining
+    // unordered case within the default bound (205/206 in both modes).
     assert_eq!(
         (within_on, within_off),
-        (205, 204),
+        (205, 205),
         "the cases within the bound with the order and without it"
     );
 }

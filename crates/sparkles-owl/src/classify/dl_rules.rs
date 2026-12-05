@@ -1328,16 +1328,24 @@ impl DlIx {
         let same_card = match (&self.card, &old.card) {
             (None, None) => true,
             (Some(a), Some(b)) => {
-                a.premises == b.premises
-                    && a.targets == b.targets
-                    && a.universals == b.universals
-                    && a.subset_exists == b.subset_exists
-                    && a.exist_filler == b.exist_filler
-                    && a.disjoint_with_atom == b.disjoint_with_atom
-                    && a.filler_disj_tags == b.filler_disj_tags
-                    && a.bg.role_ranges == b.bg.role_ranges
-                    && a.bg.atom_caps == b.bg.atom_caps
-                    && a.bg.projection_incomplete == b.bg.projection_incomplete
+                let mut card_tick = |n: usize| -> Result<(), ()> {
+                    ticks += n;
+                    if ticks >= POLL_CHANGED {
+                        ticks = 0;
+                        if stop() {
+                            return Err(());
+                        }
+                    }
+                    Ok(())
+                };
+                match a.same_compact_mins_poll(
+                    b,
+                    u64::from(super::dl_norm::MAX_MIN),
+                    &mut card_tick,
+                ) {
+                    Ok(same) => same,
+                    Err(()) => return None,
+                }
             }
             _ => false,
         };
@@ -1372,9 +1380,20 @@ impl DlIx {
     /// keys other rules here than in `old`: one in the body of a clause that only one of
     /// the two has, one with another hypothetical successor or successor core, and one
     /// that the order of atoms ranks differently.
+    #[cfg(test)]
     pub fn changed<E>(
         &self,
         old: &DlIx,
+        changed: &mut [bool],
+        poll: &impl Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.changed_with_heads(old, None, changed, poll)
+    }
+
+    pub(super) fn changed_with_heads<E>(
+        &self,
+        old: &DlIx,
+        old_heads: Option<&[super::index::Head]>,
         changed: &mut [bool],
         poll: &impl Fn() -> Result<(), E>,
     ) -> Result<(), E> {
@@ -1426,6 +1445,19 @@ impl DlIx {
                     (None, None) => false,
                     _ => true,
                 };
+        }
+        match (self.card.as_deref(), old.card.as_deref()) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                let equal = a.equals_poll(b, &mut |n| work.tick(n))?;
+                if !equal {
+                    b.mark_triggers_poll(old_heads, changed, &mut |n| work.tick(n))?;
+                    a.mark_triggers_poll(old_heads, changed, &mut |n| work.tick(n))?;
+                }
+            }
+            (Some(c), None) | (None, Some(c)) => {
+                c.mark_triggers_poll(old_heads, changed, &mut |n| work.tick(n))?;
+            }
         }
         Ok(())
     }
@@ -2587,6 +2619,7 @@ impl DlRun {
         *self.width_limit.get_mut() = 0;
         *self.exhausted.get_mut() = false;
         *self.root_empty.get_mut() = false;
+        *self.card_reads.get_mut() = 0;
         for c in &mut self.mcount {
             *c.get_mut() = 0;
         }
@@ -10490,17 +10523,24 @@ impl<S: Sink> super::dl_card::SolveHooks for GuardHooks<'_, '_, S> {
     }
 }
 
-/// Flushes partial unbilled algebraic solver reads into the shared `DlRun::card_reads`
-/// accumulator and bills any completed `WORK_READS` conclusions to the attempt meter.
+/// Flushes partial unbilled algebraic solver reads into the per-activation `Sink::card_reads`
+/// remainder for stepped runs (whose final activation remainders fold deterministically at
+/// the step boundary in `saturate::Run::steps`) or directly into the shared `DlRun::card_reads`
+/// accumulator for non-stepped and synthetic runs, billing completed `WORK_READS` conclusions.
 fn finish_card_meter<S: Sink>(meter: Meter, guard: &mut Guard<'_, S>) -> bool {
     let carry = meter.unbilled.replace(0);
     if carry > 0 {
-        let prev = guard.dl().card_reads.fetch_add(carry, Ordering::Relaxed);
-        let billed = prev
-            .saturating_add(carry)
-            .checked_div(WORK_READS)
-            .unwrap_or(0)
-            .saturating_sub(prev / WORK_READS);
+        let billed = if let Some(cell) = guard.card_reads() {
+            let total = cell.get().saturating_add(carry);
+            cell.set(total % WORK_READS);
+            total / WORK_READS
+        } else {
+            let prev = guard.dl().card_reads.fetch_add(carry, Ordering::Relaxed);
+            prev.saturating_add(carry)
+                .checked_div(WORK_READS)
+                .unwrap_or(0)
+                .saturating_sub(prev / WORK_READS)
+        };
         if billed > 0 {
             guard.worked(billed);
             return guard.go_on();
@@ -12104,6 +12144,7 @@ fn resolve_conditional_holders<S: Sink>(
     active: &ActiveCardState,
     reachable_roles: &FxHashSet<Role>,
     has_bg_ub: bool,
+    only_clause: Option<usize>,
     meter: &Meter,
     found: &mut Found,
     guard: &mut Guard<'_, S>,
@@ -12121,14 +12162,26 @@ fn resolve_conditional_holders<S: Sink>(
     let base_extra = found.extra_bytes();
     let cond_mark = guard.bytes();
 
+    // When a single disjunctive clause arrived and no compact minima exist in the ontology,
+    // Step B (multi-clause compact combinations) cannot run and Step A only depends on the new
+    // clause's own conditional holders against the unchanged active unit state.
+    let scan_single = only_clause.filter(|_| card.compact_min_holders.is_empty());
+
     // Collect live clauses that carry at least one conditional cardinality holder in their head.
     let mut clause_holders: Vec<(usize, Vec<Ex>)> = Vec::new();
     let mut unique_holders: Vec<Ex> = Vec::new();
     let mut any_cond_compact_min = false;
     let mut any_cond_max = false;
 
-    for (ci, s) in d.store.clauses.iter().enumerate() {
-        if ci.is_multiple_of(64) && !meter.read_mut(1, guard) {
+    let (start_ci, end_ci) = match scan_single {
+        Some(ci) if ci < d.store.clauses.len() => (ci, ci + 1),
+        Some(_) => (0, 0),
+        None => (0, d.store.clauses.len()),
+    };
+
+    for ci in start_ci..end_ci {
+        let s = &d.store.clauses[ci];
+        if scan_single.is_none() && ci.is_multiple_of(64) && !meter.read_mut(1, guard) {
             drop(clause_holders);
             drop(unique_holders);
             guard.release_to(cond_mark);
@@ -13034,8 +13087,70 @@ fn algebraic_card<S: Sink>(
     algebraic_card_run(ix, card, st, found, guard)
 }
 
-/// Triggers conditional-holder resolution and rooted edge checking when a new disjunctive
-/// clause arrives in `clause()`.
+/// Triggers conditional-holder resolution when a new unsatisfied disjunctive clause carrying
+/// conditional cardinality holders arrives in `process()`. Unlike `algebraic_card_run`, this
+/// skips re-solving the unchanged unit cardinality state and queries.
+fn algebraic_card_on_disj_clause<S: Sink>(
+    ix: &Index,
+    card: &super::dl_card::CardIx,
+    st: &State,
+    clause_id: usize,
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> AlgebraicOutcome {
+    if guard.stopped() {
+        return AlgebraicOutcome::Stopped;
+    }
+    let saved_extra = found.extra_bytes();
+    let meter = Meter::new(Bill::Work);
+    let Some(active) = collect_active_card_state(ix, card, st, &meter, guard) else {
+        guard.release_to(found.held_bytes());
+        let _ = finish_card_meter(meter, guard);
+        return AlgebraicOutcome::Stopped;
+    };
+    let has_bg_ub = has_intrinsic_ub(card);
+    if active.cons.is_empty() && active.forced_self.is_none() && card.compact_min_holders.is_empty()
+    {
+        drop(active);
+        guard.release_to(found.held_bytes());
+        if !finish_card_meter(meter, guard) {
+            return AlgebraicOutcome::Stopped;
+        }
+        return AlgebraicOutcome::Continue;
+    }
+    let Some(reachable_roles) = compute_reachable_roles(card, &active.roles, guard) else {
+        drop(active);
+        guard.release_to(found.held_bytes());
+        let _ = finish_card_meter(meter, guard);
+        return AlgebraicOutcome::Stopped;
+    };
+    let active_extra = guard
+        .bytes()
+        .saturating_sub(found.held_bytes())
+        .saturating_add(saved_extra);
+    found.set_extra_bytes(active_extra);
+    let out = resolve_conditional_holders(
+        card,
+        st,
+        &active,
+        &reachable_roles,
+        has_bg_ub,
+        Some(clause_id),
+        &meter,
+        found,
+        guard,
+    );
+    drop(reachable_roles);
+    drop(active);
+    found.set_extra_bytes(saved_extra);
+    guard.release_to(found.held_bytes());
+    if !finish_card_meter(meter, guard) && !matches!(out, AlgebraicOutcome::Clash) {
+        return AlgebraicOutcome::Stopped;
+    }
+    out
+}
+
+/// Triggers full algebraic evaluation when a new rooted unit role edge arrives in `process()`.
 fn algebraic_card_on_clause<S: Sink>(
     ix: &Index,
     card: &super::dl_card::CardIx,
@@ -13094,6 +13209,7 @@ fn algebraic_card_run<S: Sink>(
             &active,
             &reachable_roles,
             has_bg_ub,
+            None,
             &meter,
             found,
             guard,
@@ -13213,6 +13329,7 @@ fn algebraic_card_run<S: Sink>(
             &active,
             &reachable_roles,
             has_bg_ub,
+            None,
             &meter,
             found,
             guard,
@@ -13394,6 +13511,7 @@ fn algebraic_card_run<S: Sink>(
                 &active,
                 &reachable_roles,
                 has_bg_ub,
+                None,
                 &meter,
                 found,
                 guard,
@@ -14971,23 +15089,35 @@ fn process<S: Sink>(
     if dx.counting
         && let Some(card) = dx.card.as_deref()
     {
-        let card_clause_triggers = c.head().iter().any(|l| {
-            (l.kind() == X
-                && (card.by_holder.contains_key(&l.atom())
-                    || card.universals.contains_key(&l.atom())))
-                || (rooted && c.body().is_empty() && c.head().len() == 1 && l.kind() == XL)
-        });
-        if card_clause_triggers {
-            match algebraic_card_on_clause(ix, card, st, &mut found, &mut found_guard) {
-                AlgebraicOutcome::Continue => {}
-                AlgebraicOutcome::Clash => {
-                    found_guard.release_to(0);
-                    return;
-                }
-                AlgebraicOutcome::Stopped => {
-                    mark_interrupted(st);
-                    return;
-                }
+        let rooted_unit_edge =
+            rooted && c.body().is_empty() && c.head().len() == 1 && c.head()[0].kind() == XL;
+        let outcome = if rooted_unit_edge {
+            algebraic_card_on_clause(ix, card, st, &mut found, &mut found_guard)
+        } else if c.head().len() >= 2
+            && !c
+                .head()
+                .iter()
+                .any(|l| l.kind() == X && (l.atom() == TOP || st.subs.contains(&l.atom())))
+            && c.head().iter().any(|l| {
+                l.kind() == X
+                    && !st.subs.contains(&l.atom())
+                    && (card.by_holder.contains_key(&l.atom())
+                        || card.universals.contains_key(&l.atom()))
+            })
+        {
+            algebraic_card_on_disj_clause(ix, card, st, id as usize, &mut found, &mut found_guard)
+        } else {
+            AlgebraicOutcome::Continue
+        };
+        match outcome {
+            AlgebraicOutcome::Continue => {}
+            AlgebraicOutcome::Clash => {
+                found_guard.release_to(0);
+                return;
+            }
+            AlgebraicOutcome::Stopped => {
+                mark_interrupted(st);
+                return;
             }
         }
     }
@@ -20021,5 +20151,123 @@ mod nom_ix_tests {
             "clause_already_covered must poll meter and stop promptly on large clause store"
         );
         assert!(sink.stopped.get());
+    }
+
+    #[test]
+    fn algebraic_card_fractional_remainders_fold_across_activations_and_threads() {
+        use super::super::{Classifier, Limits};
+        use crate::ofn_read;
+
+        // `:Seed` enables Tier D counting with `:r` in `card.tracked_roles`. Each independent
+        // `:K{i}` carries only `∃r.Q`, so its activation triggers `algebraic_card` and meters
+        // exactly 1 read (`< WORK_READS = 16`) with 0 other Tier D work. Crossing a work bound
+        // above `w0` therefore happens ONLY by combining fractional remainders across separate
+        // activations.
+        let build_ontology = |count: usize| {
+            let mut body = String::from(
+                "Prefix(:=<http://ex.org/>)\n\
+                 Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n\
+                 Ontology(\n\
+                 SubClassOf(:Seed ObjectUnionOf(:U :V))\n\
+                 SubClassOf(:Seed ObjectMaxCardinality(1 :r :Q))\n",
+            );
+            for i in 0..count {
+                body.push_str(&format!("SubClassOf(:K{i} ObjectSomeValuesFrom(:r :Q))\n"));
+            }
+            body.push_str(")\n");
+            ofn_read::parse(&body).unwrap().axioms
+        };
+
+        let run_stats = |axioms: &[crate::model::Axiom],
+                         threads: usize,
+                         dl_steps: bool,
+                         dl_work: Option<usize>| {
+            let mut k = Classifier::of(axioms);
+            k.classify(&Limits {
+                threads,
+                counting: true,
+                dl_steps,
+                dl_work,
+                ..Limits::default()
+            })
+            .unwrap()
+            .stats
+        };
+
+        let ax1 = build_ontology(1);
+        let ax2 = build_ontology(2);
+        let ax3 = build_ontology(3);
+        let ax32 = build_ontology(32);
+
+        let w1 = run_stats(&ax1, 1, true, None).dl_work;
+        let w2 = run_stats(&ax2, 1, true, None).dl_work;
+        let w3 = run_stats(&ax3, 1, true, None).dl_work;
+        let s32_full = run_stats(&ax32, 1, true, None);
+        let w32 = s32_full.dl_work;
+        // At most one of `w2 - w1` or `w3 - w2` can cross a `WORK_READS = 16` boundary; the
+        // minimum is the exact per-context work without folded fractional card remainders.
+        let per_ctx = w2.saturating_sub(w1).min(w3.saturating_sub(w2));
+        let without_folded = w1.saturating_add(31 * per_ctx);
+        assert!(
+            w32 > without_folded,
+            "combining 1-read fractional remainders across 32 separate activations must fold \
+             into extra dl_work units (w1={w1}, w2={w2}, w3={w3}, without_folded={without_folded}, \
+             w32={w32})"
+        );
+
+        // Threshold equal to the non-folded total (`< w32`): crossed ONLY because fractional
+        // remainders from separate activations were combined.
+        let threshold = without_folded;
+        let stepped_1_at_w32 = run_stats(&ax32, 1, true, Some(w32));
+        assert!(
+            !stepped_1_at_w32.dl_counting_over && !stepped_1_at_w32.dl_over_budget,
+            "single-thread stepped run must finish within full folded bound {w32}: \
+             {stepped_1_at_w32:?}"
+        );
+        assert_eq!(stepped_1_at_w32.dl_work, w32);
+
+        let stepped_1_over = run_stats(&ax32, 1, true, Some(threshold));
+        assert!(
+            stepped_1_over.dl_counting_over && stepped_1_over.dl_over_budget,
+            "stepped run must cross dl_work={threshold} after folding remainders: {stepped_1_over:?}"
+        );
+        for threads in [2, 4, 8] {
+            let full_t = run_stats(&ax32, threads, true, Some(w32));
+            assert!(
+                !full_t.dl_counting_over && !full_t.dl_over_budget,
+                "threads={threads} must finish within full folded bound {w32}: {full_t:?}"
+            );
+            assert_eq!(full_t.dl_work, w32, "threads={threads} dl_work");
+            assert_eq!(
+                full_t.dl_stored, s32_full.dl_stored,
+                "threads={threads} dl_stored"
+            );
+            assert_eq!(
+                full_t.conclusions, s32_full.conclusions,
+                "threads={threads} conclusions"
+            );
+
+            let over_t = run_stats(&ax32, threads, true, Some(threshold));
+            assert!(
+                over_t.dl_counting_over && over_t.dl_over_budget,
+                "threads={threads} must also trip bound {threshold}: {over_t:?}"
+            );
+        }
+
+        let unstepped_full = run_stats(&ax32, 1, false, None);
+        assert!(
+            !unstepped_full.dl_counting_over && !unstepped_full.dl_over_budget,
+            "non-stepped unbounded run must finish: {unstepped_full:?}"
+        );
+        assert_eq!(
+            unstepped_full.dl_work, w32,
+            "non-stepped run must fold the same fractional solver work as stepped run"
+        );
+        let unstepped_over = run_stats(&ax32, 1, false, Some(threshold));
+        assert!(
+            unstepped_over.dl_counting_over && unstepped_over.dl_over_budget,
+            "non-stepped run must retain fractional solver work and trip dl_work={threshold}: \
+             {unstepped_over:?}"
+        );
     }
 }
