@@ -744,9 +744,11 @@ const MIN_PREFILTER_BYTES: usize = 3;
 /// Patterns longer than this skip mandatory-literal parsing and fall back to the regex.
 const MAX_PATTERN_BYTES: usize = 2048;
 /// Maximum parenthesized group nesting depth accepted by the conservative regex parser.
-const MAX_PARSE_DEPTH: usize = 64;
+const MAX_PARSE_DEPTH: usize = 4;
 /// Maximum regex AST steps accepted by the conservative parser before bailing out.
 const MAX_PARSE_NODES: usize = 512;
+/// Maximum cumulative extracted literal bytes tracked during regex parsing.
+const MAX_PARSED_LIT_BYTES: usize = 4096;
 /// Maximum byte length retained for one extracted mandatory literal.
 const MAX_LIT_LEN: usize = 256;
 /// Maximum clauses retained in a compiled [`RegexPrefilter`].
@@ -1193,6 +1195,20 @@ impl ExprSummary {
         best.cloned()
     }
 
+    fn lit_bytes(&self) -> usize {
+        let p = self.prefix.as_ref().map_or(0, |r| r.bytes.len());
+        let s = self.suffix.as_ref().map_or(0, |r| r.bytes.len());
+        let c: usize = self
+            .clauses
+            .iter()
+            .map(|cl| match cl {
+                ClauseSpec::Single(r) => r.bytes.len(),
+                ClauseSpec::AnyOf(rs) => rs.iter().map(|r| r.bytes.len()).sum(),
+            })
+            .sum();
+        p.saturating_add(s).saturating_add(c)
+    }
+
     fn alt(branches: Vec<Self>) -> Self {
         debug_assert!(branches.len() >= 2);
         let mut common_pre = branches[0].prefix.clone();
@@ -1260,6 +1276,7 @@ struct RegexParser<'a> {
     pos: usize,
     depth: usize,
     nodes: usize,
+    lit_bytes: usize,
 }
 
 impl<'a> RegexParser<'a> {
@@ -1269,6 +1286,7 @@ impl<'a> RegexParser<'a> {
             pos: 0,
             depth: 0,
             nodes: 0,
+            lit_bytes: 0,
         }
     }
 
@@ -1276,6 +1294,16 @@ impl<'a> RegexParser<'a> {
     fn bump_node(&mut self) -> Result<(), ()> {
         self.nodes += 1;
         if self.nodes > MAX_PARSE_NODES {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn charge_lit_bytes(&mut self, bytes: usize) -> Result<(), ()> {
+        self.lit_bytes = self.lit_bytes.saturating_add(bytes);
+        if self.lit_bytes > MAX_PARSED_LIT_BYTES {
             Err(())
         } else {
             Ok(())
@@ -1309,7 +1337,9 @@ impl<'a> RegexParser<'a> {
             self.next_char();
             branches.push(self.parse_concat(flags, top)?);
         }
-        Ok(ExprSummary::alt(branches))
+        let summary = ExprSummary::alt(branches);
+        self.charge_lit_bytes(summary.lit_bytes())?;
+        Ok(summary)
     }
 
     fn parse_concat(&mut self, flags: &mut ParseFlags, top: bool) -> Result<ExprSummary, ()> {
@@ -1338,14 +1368,25 @@ impl<'a> RegexParser<'a> {
                             acc = acc.concat(ExprSummary::opaque());
                         }
                         Atom::Expr(mut summary) => {
+                            let before = summary.lit_bytes();
                             if let Some((min, max)) = self.parse_quantifier()? {
                                 summary = summary.quantify(min, max);
+                                self.charge_lit_bytes(summary.lit_bytes().saturating_sub(before))?;
                             }
+                            let acc_before = acc.lit_bytes();
+                            let rhs_bytes = summary.lit_bytes();
                             acc = acc.concat(summary);
+                            self.charge_lit_bytes(
+                                acc.lit_bytes()
+                                    .saturating_sub(acc_before.saturating_add(rhs_bytes)),
+                            )?;
                         }
                     }
                 }
             }
+        }
+        if acc.lit_bytes() > MAX_PARSED_LIT_BYTES {
+            return Err(());
         }
         Ok(acc)
     }
@@ -1365,7 +1406,11 @@ impl<'a> RegexParser<'a> {
             '.' => Ok(Atom::Expr(ExprSummary::opaque())),
             '^' | '$' => Ok(Atom::Assertion),
             '*' | '+' | '?' | '{' | '}' => Err(()),
-            other => Ok(Atom::Expr(ExprSummary::literal_char(other, *flags))),
+            other => {
+                let lit = ExprSummary::literal_char(other, *flags);
+                self.charge_lit_bytes(lit.lit_bytes())?;
+                Ok(Atom::Expr(lit))
+            }
         }
     }
 
@@ -1538,14 +1583,22 @@ impl<'a> RegexParser<'a> {
         let Some(c) = self.next_char() else {
             return Err(());
         };
+        let lit = match c {
+            c if c.is_ascii_punctuation() => Some(c),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            'f' => Some('\x0C'),
+            'v' => Some('\x0B'),
+            'a' => Some('\x07'),
+            _ => None,
+        };
+        if let Some(ch) = lit {
+            let summary = ExprSummary::literal_char(ch, flags);
+            self.charge_lit_bytes(summary.lit_bytes())?;
+            return Ok(Atom::Expr(summary));
+        }
         match c {
-            c if c.is_ascii_punctuation() => Ok(Atom::Expr(ExprSummary::literal_char(c, flags))),
-            'n' => Ok(Atom::Expr(ExprSummary::literal_char('\n', flags))),
-            'r' => Ok(Atom::Expr(ExprSummary::literal_char('\r', flags))),
-            't' => Ok(Atom::Expr(ExprSummary::literal_char('\t', flags))),
-            'f' => Ok(Atom::Expr(ExprSummary::literal_char('\x0C', flags))),
-            'v' => Ok(Atom::Expr(ExprSummary::literal_char('\x0B', flags))),
-            'a' => Ok(Atom::Expr(ExprSummary::literal_char('\x07', flags))),
             'd' | 'D' | 's' | 'S' | 'w' | 'W' => Ok(Atom::Expr(ExprSummary::opaque())),
             'b' | 'B' | 'A' | 'z' => Ok(Atom::Assertion),
             'p' | 'P' => {
@@ -1889,20 +1942,34 @@ impl RawByteCheck {
         check: &mut impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<bool, E> {
         if raw.len() <= RAW_BLOCK_POLL_BYTES {
+            if *bytes_since_check > 0
+                && bytes_since_check.saturating_add(raw.len()) > RAW_BLOCK_POLL_BYTES
+            {
+                check()?;
+                *bytes_since_check = 0;
+            }
             *bytes_since_check = bytes_since_check.saturating_add(raw.len());
+            let matched = self.matches(raw);
             if *bytes_since_check >= RAW_BLOCK_POLL_BYTES {
                 check()?;
                 *bytes_since_check = 0;
             }
-            return Ok(self.matches(raw));
+            return Ok(matched);
         }
         for chunk in raw.chunks(RAW_BLOCK_POLL_BYTES) {
+            if *bytes_since_check > 0
+                && bytes_since_check.saturating_add(chunk.len()) > RAW_BLOCK_POLL_BYTES
+            {
+                check()?;
+                *bytes_since_check = 0;
+            }
             *bytes_since_check = bytes_since_check.saturating_add(chunk.len());
+            let matched = self.matches(chunk);
             if *bytes_since_check >= RAW_BLOCK_POLL_BYTES {
                 check()?;
                 *bytes_since_check = 0;
             }
-            if self.matches(chunk) {
+            if matched {
                 return Ok(true);
             }
         }
@@ -3381,7 +3448,16 @@ mod tests {
             .unwrap();
         assert_eq!(skipped, 4, "every block lacking 'Q' must be skipped");
 
-        // Alternation exceeding MAX_ANY_BRANCHES bails immediately without collecting all branches.
+        // Short (< MAX_PATTERN_BYTES) 5-branch alternation directly reaches `parse_alt`
+        // and exercises the `MAX_ANY_BRANCHES = 4` bailout, while 4 branches extract.
+        assert!(extract_regex_prefilter("abc1|abc2|abc3|abc4", "", None).is_some());
+        assert!(extract_regex_prefilter("abc1|abc2|abc3|abc4|abc5", "", None).is_none());
+
+        // Group nesting depth up to MAX_PARSE_DEPTH extracts; deeper nesting bails cleanly.
+        assert!(extract_regex_prefilter("((((needle))))", "", None).is_some());
+        assert!(extract_regex_prefilter("(((((needle)))))", "", None).is_none());
+
+        // Alternation exceeding MAX_PATTERN_BYTES also bails immediately.
         let mut many_branches = String::new();
         for i in 0..500 {
             if i > 0 {
@@ -3503,6 +3579,37 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, crate::error::Error::Cancelled));
         assert_eq!(giant_polls, 2, "must cancel on 2nd 64 KiB chunk mid-block");
+
+        // 4. Verify consecutive sub-64 KiB blocks carry their scanned bytes into the next
+        // poll interval so at most 64 KiB is ever scanned between polls.
+        let near_limit = vec![b'a'; 60 << 10];
+        let mut carry_polls = 0usize;
+        let mut carry_bytes = 0usize;
+        assert!(
+            !bp.may_match_block_checked(0, &near_limit, &mut carry_bytes, &mut || {
+                carry_polls += 1;
+                Ok::<(), crate::error::Error>(())
+            })
+            .unwrap()
+        );
+        assert_eq!(carry_polls, 0);
+        assert_eq!(carry_bytes, 60 << 10);
+        assert!(
+            !bp.may_match_block_checked(0, &near_limit, &mut carry_bytes, &mut || {
+                carry_polls += 1;
+                Ok::<(), crate::error::Error>(())
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            carry_polls, 1,
+            "second 60 KiB block must poll before exceeding 64 KiB"
+        );
+        assert_eq!(
+            carry_bytes,
+            60 << 10,
+            "second 60 KiB block must carry its own 60 KiB into the next interval"
+        );
     }
 
     #[test]
