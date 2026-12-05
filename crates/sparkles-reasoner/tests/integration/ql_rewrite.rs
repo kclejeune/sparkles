@@ -135,10 +135,10 @@ fn past_the_bound_the_owl_rl_demand_program_answers_with_a_warning() {
     let mut onto = String::from("ex:A a owl:Class . ex:B a owl:Class .\n");
     for i in 0..12 {
         onto.push_str(&format!(
-            "ex:C{i} a owl:Class ; rdfs:subClassOf ex:A . ex:D{i} a owl:Class ; rdfs:subClassOf ex:B .\n"
+            "ex:p{i} a owl:ObjectProperty ; rdfs:domain ex:A . ex:q{i} a owl:ObjectProperty ; rdfs:domain ex:B .\n"
         ));
     }
-    onto.push_str("ex:x a ex:C3 . ex:y a ex:D7 .\n");
+    onto.push_str("ex:x ex:p3 ex:u . ex:y ex:q7 ex:v .\n");
     let s = store(&onto);
     let q = "SELECT ?x ?y { ?x a ex:A . ?y a ex:B }";
     let rewritten = run(&s, q, &ql(None));
@@ -380,7 +380,9 @@ fn a_unification_keeps_the_value_of_an_initial_binding() {
 fn the_rewriting_is_charged_to_the_memory_budget() {
     let mut onto = String::from("ex:A a owl:Class .\n");
     for i in 0..30 {
-        onto.push_str(&format!("ex:C{i} a owl:Class ; rdfs:subClassOf ex:A .\n"));
+        onto.push_str(&format!(
+            "ex:p{i} a owl:ObjectProperty ; rdfs:domain ex:A .\n"
+        ));
     }
     let s = store(&onto);
     let o = QueryOptions {

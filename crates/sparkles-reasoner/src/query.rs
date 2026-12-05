@@ -406,6 +406,16 @@ impl ReasoningProvider for QueryReasoner {
         bound: &[(String, oxrdf::Term)],
         req: &SessionRequest,
     ) -> Result<Option<sparkles_core::sparql::reasoning::GuardedRewritten>> {
+        self.rewrite_guarded_with_extensions(query, bound, req, None)
+    }
+
+    fn rewrite_guarded_with_extensions(
+        &self,
+        query: &spargebra::Query,
+        bound: &[(String, oxrdf::Term)],
+        req: &SessionRequest,
+        extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
+    ) -> Result<Option<sparkles_core::sparql::reasoning::GuardedRewritten>> {
         if self.shared.profile != Profile::OwlQl {
             return Ok(None);
         }
@@ -415,12 +425,13 @@ impl ReasoningProvider for QueryReasoner {
             parent,
         );
         let charged_tbox = crate::qlrewrite::tbox_charged(req, &self.shared.inputs, &budget)?;
-        crate::qlrewrite::rewrite_query_in_budget(
+        crate::qlrewrite::rewrite_query_in_budget_with_extensions(
             query,
             bound,
             &charged_tbox.tbox,
             self.shared.max_union,
             &budget,
+            extensions,
             &*req.stop,
         )
     }

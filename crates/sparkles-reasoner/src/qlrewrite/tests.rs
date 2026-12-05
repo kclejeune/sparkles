@@ -110,7 +110,8 @@ fn a_rewriting_past_the_bound_is_left_for_derivation() {
     let mut onto = String::new();
     for i in 0..40 {
         onto.push_str(&format!(
-            "ex:C{i} rdfs:subClassOf ex:A . ex:D{i} rdfs:subClassOf ex:B . "
+            "ex:p{i} a owl:ObjectProperty ; rdfs:domain ex:A . \
+             ex:q{i} a owl:ObjectProperty ; rdfs:domain ex:B . "
         ));
     }
     let r = rewritten(&onto, "SELECT ?x ?y { ?x a ex:A . ?y a ex:B }", 100);
@@ -215,7 +216,9 @@ fn an_abandoned_rewriting_releases_its_memory() {
          @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . ex:A a owl:Class . ",
     );
     for i in 0..12 {
-        onto.push_str(&format!("ex:C{i} a owl:Class ; rdfs:subClassOf ex:A . "));
+        onto.push_str(&format!(
+            "ex:p{i} a owl:ObjectProperty ; rdfs:domain ex:A . "
+        ));
     }
     let t = tbox(&onto);
     let groups: Vec<String> = (0..20)
@@ -254,6 +257,7 @@ fn a_copy_is_charged_with_the_names_it_binds() {
     assert!(!r.nodes.is_empty());
     let b = Rendered {
         patterns: vec![],
+        values: vec![],
         binds: vec![(
             0,
             Expression::NamedNode(NamedNode::new_unchecked(format!("{EX}a"))),
@@ -271,6 +275,7 @@ fn a_copy_is_charged_with_a_bound_literals_language() {
     let lit = oxrdf::Literal::new_language_tagged_literal_unchecked("x", tag.as_str());
     let b = Rendered {
         patterns: vec![],
+        values: vec![],
         binds: vec![(0, Expression::Literal(lit))],
         bind_names: 0,
     };
@@ -305,6 +310,7 @@ fn temporary_branch_is_admitted_before_rendering_or_fresh_var_allocation() {
         tbox: &t,
         max_union: DEFAULT_MAX_UNION,
         stop: &stop,
+        extensions: None,
         bound: FxHashMap::default(),
         counts,
         all_distinguished: false,
@@ -461,4 +467,1267 @@ fn values_only_rewrite_reserves_unchanged_algebra() {
     assert!(pool.granted() > 0);
     drop(result);
     assert_eq!(pool.granted(), 0);
+}
+
+// ------------------------------------------------ pre-expansion VALUES factoring tests
+
+fn test_store(ttl: &str) -> sparkles_core::store::Store {
+    let head = format!(
+        "@prefix ex: <{EX}> .\n\
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+    );
+    let s = sparkles_core::store::Store::in_memory(sparkles_core::store::StoreOptions::default());
+    s.load(&[sparkles_core::io::Source::from_bytes(
+        format!("{head}{ttl}").into_bytes(),
+        sparkles_core::io::RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    s
+}
+
+fn ql_opts(max_union: usize) -> sparkles_core::sparql::QueryOptions {
+    let r = crate::query::QueryReasoner::new(
+        crate::Profile::OwlQl,
+        &crate::Extras::default(),
+        crate::Inputs::default(),
+    )
+    .unwrap()
+    .with_max_union(max_union);
+    sparkles_core::sparql::QueryOptions {
+        prefixes: vec![("ex".into(), EX.into())],
+        no_cache: true,
+        reasoning: Some(r.provider()),
+        ..Default::default()
+    }
+}
+
+fn run_sparql(
+    s: &sparkles_core::store::Store,
+    q: &str,
+    opts: &sparkles_core::sparql::QueryOptions,
+) -> sparkles_core::sparql::QueryResult {
+    sparkles_core::sparql::query(s.snapshot(), q, opts).unwrap_or_else(|e| panic!("{q}: {e}"))
+}
+
+/// Sorted bag of result rows (preserving multiplicities).
+fn sorted_rows(r: &sparkles_core::sparql::QueryResult) -> Vec<String> {
+    let mut v: Vec<String> = r
+        .rows()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row.values()
+                .iter()
+                .map(|t| t.as_ref().map_or("UNDEF".into(), |t| t.to_string()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Execute `q` under flat (unfactored) OWL 2 QL PerfectRef for exact differential parity.
+fn run_flat_ql(
+    s: &sparkles_core::store::Store,
+    q: &str,
+    max_union: usize,
+    initial_bindings: Vec<(String, Term)>,
+) -> sparkles_core::sparql::QueryResult {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISABLE_FACTORING.set(false);
+        }
+    }
+    DISABLE_FACTORING.set(true);
+    let _reset = Reset;
+    let mut opts = ql_opts(max_union);
+    opts.initial_bindings = initial_bindings;
+    run_sparql(s, q, &opts)
+}
+
+/// Execute `q` against a full OWL 2 RL materialization of `ttl` (for non-anonymous queries).
+fn materialized_bag(ttl: &str, q: &str) -> Vec<String> {
+    let s = test_store(ttl);
+    crate::materialize(&s, &crate::Profile::OwlRl, &crate::ReasonOptions::default()).unwrap();
+    let opts = sparkles_core::sparql::QueryOptions {
+        prefixes: vec![("ex".into(), EX.into())],
+        default_graph_extra: vec![crate::INFERRED_GRAPH.into()],
+        ..Default::default()
+    };
+    sorted_rows(&run_sparql(&s, q, &opts))
+}
+
+/// Build a 3-level property tree rooted at `root`: `root` <- `l1_i` <- `l2_i_j` <- `l3_i_j_k`.
+fn deep_prop_tree(root: &str, fan1: usize, fan2: usize, fan3: usize) -> String {
+    let mut ttl = format!("ex:{root} a owl:ObjectProperty .\n");
+    for i in 0..fan1 {
+        let l1 = format!("{root}_l1_{i}");
+        ttl.push_str(&format!(
+            "ex:{l1} a owl:ObjectProperty ; rdfs:subPropertyOf ex:{root} .\n"
+        ));
+        for j in 0..fan2 {
+            let l2 = format!("{root}_l2_{i}_{j}");
+            ttl.push_str(&format!(
+                "ex:{l2} a owl:ObjectProperty ; rdfs:subPropertyOf ex:{l1} .\n"
+            ));
+            for k in 0..fan3 {
+                let l3 = format!("{root}_l3_{i}_{j}_{k}");
+                ttl.push_str(&format!(
+                    "ex:{l3} a owl:ObjectProperty ; rdfs:subPropertyOf ex:{l2} .\n"
+                ));
+            }
+        }
+    }
+    ttl
+}
+
+/// Build a 3-level class tree rooted at `root`: `root` <- `l1_i` <- `l2_i_j` <- `l3_i_j_k`.
+fn deep_class_tree(root: &str, fan1: usize, fan2: usize, fan3: usize) -> String {
+    let mut ttl = format!("ex:{root} a owl:Class .\n");
+    for i in 0..fan1 {
+        let l1 = format!("{root}_l1_{i}");
+        ttl.push_str(&format!(
+            "ex:{l1} a owl:Class ; rdfs:subClassOf ex:{root} .\n"
+        ));
+        for j in 0..fan2 {
+            let l2 = format!("{root}_l2_{i}_{j}");
+            ttl.push_str(&format!(
+                "ex:{l2} a owl:Class ; rdfs:subClassOf ex:{l1} .\n"
+            ));
+            for k in 0..fan3 {
+                let l3 = format!("{root}_l3_{i}_{j}_{k}");
+                ttl.push_str(&format!(
+                    "ex:{l3} a owl:Class ; rdfs:subClassOf ex:{l2} .\n"
+                ));
+            }
+        }
+    }
+    ttl
+}
+
+#[test]
+fn values_factoring_deep_multi_level_property_hierarchy_avoids_max_union_and_matches_oracle() {
+    // Each root has 1 + 3 + 6 + 12 = 22 named properties -> flat product = 22^3 = 10,648 >> 32.
+    let mut ttl = String::new();
+    ttl.push_str(&deep_prop_tree("p", 3, 2, 2));
+    ttl.push_str(&deep_prop_tree("q", 3, 2, 2));
+    ttl.push_str(&deep_prop_tree("r", 3, 2, 2));
+    ttl.push_str(
+        "ex:a ex:p_l3_0_1_1 ex:b . ex:b ex:q_l2_2_0 ex:c . ex:c ex:r_l3_1_0_1 ex:d .\n\
+         ex:a ex:p_l1_1 ex:b . ex:b ex:q_l3_0_0_0 ex:c2 . ex:c2 ex:r ex:d2 .\n\
+         ex:x ex:p_l3_2_1_0 ex:y . ex:y ex:q ex:z . ex:z ex:r_l1_0 ex:w .\n",
+    );
+    let s = test_store(&ttl);
+    let q_full = "SELECT ?x ?w { ?x ex:p ?y . ?y ex:q ?z . ?z ex:r ?w }";
+    let q_proj = "SELECT ?x { ?x ex:p ?y . ?y ex:q ?z . ?z ex:r ?w }";
+
+    // Rewriting itself produces 1 factored branch with VALUES tables well under max_union = 32.
+    let t = tbox(&format!(
+        "@prefix ex: <{EX}> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . {ttl}"
+    ));
+    let rw = rewrite_query(
+        &parse(&format!("PREFIX ex: <{EX}> {q_full}")),
+        &[],
+        &t,
+        32,
+        None,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(branches(&rw), vec![1]);
+    assert!(rw.derive.is_empty());
+    assert!(
+        rw.query.to_sse().contains("(table "),
+        "{}",
+        rw.query.to_sse()
+    );
+
+    // End-to-end parity against OWL 2 RL materialization AND derivation fallback.
+    for q in [q_full, q_proj] {
+        let got = run_sparql(&s, q, &ql_opts(32));
+        assert_eq!(
+            got.reasoning().unwrap().report.tables,
+            0,
+            "{q}: must not derive"
+        );
+        assert!(
+            !got.plan()
+                .warnings
+                .iter()
+                .any(|w| w.message.contains("budget.maxUnion")),
+            "{q}: {:?}",
+            got.plan().warnings
+        );
+        // Flat with max_union=32 trips into OWL 2 RL demand fallback; compare directly.
+        let fallback = run_flat_ql(&s, q, 32, vec![]);
+        assert!(fallback.reasoning().unwrap().report.tables > 0);
+        assert_eq!(sorted_rows(&got), sorted_rows(&fallback), "{q} vs fallback");
+        assert_eq!(
+            sorted_rows(&got),
+            materialized_bag(&ttl, q),
+            "{q} vs materialized"
+        );
+    }
+}
+
+#[test]
+fn values_factoring_deep_multi_level_class_hierarchy_avoids_max_union_and_matches_oracle() {
+    // Each root has 22 named classes -> flat product = 22^3 = 10,648 >> 32.
+    let mut ttl = String::new();
+    ttl.push_str(&deep_class_tree("A", 3, 2, 2));
+    ttl.push_str(&deep_class_tree("B", 3, 2, 2));
+    ttl.push_str(&deep_class_tree("C", 3, 2, 2));
+    ttl.push_str(
+        "ex:e1 a ex:A_l3_0_1_0 , ex:A_l1_2 . ex:e2 a ex:B_l2_1_1 . ex:e3 a ex:C_l3_2_0_1 .\n\
+         ex:e1 a ex:B_l3_0_0_1 .\n",
+    );
+    let s = test_store(&ttl);
+    // Multi-atom deep class hierarchy AND single-atom deep class hierarchy past max_union = 10.
+    for (q, max_u) in [
+        ("SELECT ?x ?y ?z { ?x a ex:A . ?y a ex:B . ?z a ex:C }", 32),
+        ("SELECT ?x { ?x a ex:A . ?x a ex:B }", 32),
+        ("SELECT ?x { ?x a ex:A }", 10),
+    ] {
+        let got = run_sparql(&s, q, &ql_opts(max_u));
+        assert_eq!(
+            got.reasoning().unwrap().report.tables,
+            0,
+            "{q}: must not derive"
+        );
+        let fallback = run_flat_ql(&s, q, max_u, vec![]);
+        assert!(
+            fallback.reasoning().unwrap().report.tables > 0,
+            "{q}: flat should fall back"
+        );
+        assert_eq!(sorted_rows(&got), sorted_rows(&fallback), "{q} vs fallback");
+        assert_eq!(
+            sorted_rows(&got),
+            materialized_bag(&ttl, q),
+            "{q} vs materialized"
+        );
+    }
+}
+
+#[test]
+fn values_factoring_inverse_and_symmetric_role_hierarchies_match_flat_and_materialized() {
+    let mut ttl = String::new();
+    // Forward + inverse trees under ex:p (5 fwd + 5 inv = 10) and ex:q (5 fwd + 5 inv = 10).
+    // Flat product = 10 * 10 = 100 > FLAT_MULTI_ATOM_LIMIT (16) and > max_union (32).
+    ttl.push_str(&deep_prop_tree("p", 2, 1, 1));
+    ttl.push_str(&deep_prop_tree("invP", 2, 1, 1));
+    ttl.push_str("ex:invP owl:inverseOf ex:p .\n");
+    ttl.push_str(&deep_prop_tree("q", 2, 1, 1));
+    ttl.push_str(&deep_prop_tree("invQ", 2, 1, 1));
+    ttl.push_str("ex:invQ owl:inverseOf ex:q .\n");
+    ttl.push_str(&deep_prop_tree("sym", 2, 2, 0));
+    ttl.push_str("ex:sym a owl:SymmetricProperty .\n");
+    ttl.push_str(
+        "ex:a ex:p_l3_0_0_0 ex:b . ex:c ex:invP_l2_1_0 ex:a .\n\
+         ex:b ex:q_l1_0 ex:d . ex:e ex:invQ_l3_0_0_0 ex:c .\n\
+         ex:u ex:sym_l2_0_1 ex:v . ex:w ex:sym_l1_1 ex:v . ex:u ex:sym_l1_0 ex:u .\n",
+    );
+    let s = test_store(&ttl);
+    for q in [
+        "SELECT ?x ?z { ?x ex:p ?y . ?y ex:q ?z }",
+        "SELECT ?x ?y ?z { ?x ex:p ?y . ?y ex:q ?z }",
+        "SELECT ?x ?z { ?x ex:sym ?y . ?y ex:sym ?z }",
+        "SELECT ?x { ?x ex:sym ?x . ?x ex:sym ?y }",
+    ] {
+        let factored = run_sparql(&s, q, &ql_opts(32));
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+        let flat = run_flat_ql(&s, q, 4_096, vec![]);
+        assert_eq!(flat.reasoning().unwrap().report.tables, 0, "{q}");
+        assert_eq!(sorted_rows(&factored), sorted_rows(&flat), "{q} vs flat");
+        assert_eq!(
+            sorted_rows(&factored),
+            materialized_bag(&ttl, q),
+            "{q} vs materialized"
+        );
+    }
+}
+
+#[test]
+fn values_factoring_anonymous_existential_witnesses_and_not_exists_suppression_match_flat() {
+    let mut ttl = String::new();
+    // 7 properties under ex:p, 7 classes under ex:AcademicUnit -> flat >= 49 > 16.
+    ttl.push_str(&deep_prop_tree("p", 2, 1, 1));
+    ttl.push_str(&deep_class_tree("AcademicUnit", 2, 1, 1));
+    ttl.push_str(&deep_class_tree("Prof", 2, 1, 0));
+    ttl.push_str(
+        "ex:Chair a owl:Class ; rdfs:subClassOf ex:Prof_l1_0 .\n\
+         ex:Prof rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p_l3_0_0_0 ; \
+             owl:someValuesFrom owl:Thing ] .\n\
+         ex:Chair rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p_l2_1_0 ; \
+             owl:someValuesFrom ex:AcademicUnit_l2_0_0 ] .\n\
+         ex:ann a ex:Prof_l2_1_0 .\n\
+         ex:bob a ex:Chair .\n\
+         ex:carol a ex:Chair ; ex:p_l3_1_0_0 ex:c1 , ex:c2 .\n\
+         ex:c1 a ex:AcademicUnit_l3_0_0_0 . ex:c2 a ex:AcademicUnit_l1_1 .\n\
+         ex:dave a ex:Prof ; ex:p_l1_0 ex:d1 .\n",
+    );
+    let s = test_store(&ttl);
+    // ASK queries (anonymous witness must succeed where OWL 2 RL alone fails).
+    for q in [
+        "ASK { ex:ann ex:p ?c }",
+        "ASK { ex:bob ex:p ?c . ?c a ex:AcademicUnit }",
+        "ASK { ex:ann ex:p ?c . ?c a ex:AcademicUnit }",
+    ] {
+        let factored = run_sparql(&s, q, &ql_opts(32));
+        let flat = run_flat_ql(&s, q, 4_096, vec![]);
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+        assert_eq!(factored.boolean, flat.boolean, "{q}");
+    }
+    assert!(
+        run_sparql(
+            &s,
+            "ASK { ex:bob ex:p ?c . ?c a ex:AcademicUnit }",
+            &ql_opts(32)
+        )
+        .boolean
+    );
+    assert!(
+        !run_sparql(
+            &s,
+            "ASK { ex:ann ex:p ?c . ?c a ex:AcademicUnit }",
+            &ql_opts(32)
+        )
+        .boolean
+    );
+
+    // SELECT queries verifying projected multiplicities and NOT EXISTS suppression of unnamed rows.
+    for q in [
+        "SELECT ?x { ?x ex:p ?c . ?c a ex:AcademicUnit }",
+        "SELECT ?x ?c { ?x ex:p ?c . ?c a ex:AcademicUnit }",
+        "SELECT ?c { ex:bob ex:p ?c . ?c a ex:AcademicUnit }",
+        "SELECT ?x { ?x ex:p ?c . ?x a ex:Prof }",
+    ] {
+        let factored = run_sparql(&s, q, &ql_opts(32));
+        let flat = run_flat_ql(&s, q, 4_096, vec![]);
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+        assert_eq!(sorted_rows(&factored), sorted_rows(&flat), "{q} vs flat");
+    }
+    // Verify carol appears twice (for c1 and c2, NOT a third unnamed row) and bob appears once.
+    let res = sorted_rows(&run_sparql(
+        &s,
+        "SELECT ?x { ?x ex:p ?c . ?c a ex:AcademicUnit }",
+        &ql_opts(32),
+    ));
+    assert_eq!(
+        res,
+        vec![
+            format!("<{EX}bob>"),
+            format!("<{EX}carol>"),
+            format!("<{EX}carol>"),
+        ]
+    );
+}
+
+#[test]
+fn values_factoring_shared_witness_joins_and_equalities_match_flat() {
+    let mut ttl = String::new();
+    // 7 properties under ex:p, 7 under ex:q -> flat >= 49 > 16, forcing pre-expansion factoring.
+    ttl.push_str(&deep_prop_tree("p", 2, 1, 1));
+    ttl.push_str(&deep_prop_tree("q", 2, 1, 1));
+    ttl.push_str(&deep_class_tree("A", 2, 1, 1));
+    ttl.push_str(&deep_class_tree("B", 2, 1, 1));
+    ttl.push_str(
+        // (a) Diamond subproperty `ex:s ⊑ p_l2_0_0 ⊑ p` and `ex:s ⊑ q_l2_1_0 ⊑ q` with `ex:W ⊑ ∃ex:s`.
+        "ex:s a owl:ObjectProperty ; rdfs:subPropertyOf ex:p_l2_0_0 , ex:q_l2_1_0 .\n\
+         ex:W a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:s ; \
+             owl:someValuesFrom owl:Thing ] .\n\
+         // (b) Mixed forward/inverse shared witness: `ex:m ⊑ p_l1_1`, `ex:m⁻ ⊑ q_l1_0`, `ex:WM ⊑ ∃ex:m`.\n\
+         ex:m a owl:ObjectProperty ; rdfs:subPropertyOf ex:p_l1_1 .\n\
+         ex:mInv a owl:ObjectProperty ; owl:inverseOf ex:m ; rdfs:subPropertyOf ex:q_l1_0 .\n\
+         ex:WM a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:m ; \
+             owl:someValuesFrom owl:Thing ] .\n\
+         // (c) Shared class witness via domain + inverse existential: `C ⊑ A_l1_0, B_l1_1`,\n\
+         // `ex:w rdfs:domain ex:C`, `ex:D ⊑ ∃ex:w⁻`.\n\
+         ex:C a owl:Class ; rdfs:subClassOf ex:A_l1_0 , ex:B_l1_1 .\n\
+         ex:w a owl:ObjectProperty ; rdfs:domain ex:C .\n\
+         ex:wInv a owl:ObjectProperty ; owl:inverseOf ex:w .\n\
+         ex:D a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:wInv ; \
+             owl:someValuesFrom owl:Thing ] .\n\
+         ex:a a ex:W .\n\
+         ex:b a ex:W ; ex:s ex:o1 , ex:o2 .\n\
+         ex:mNode a ex:WM .\n\
+         ex:dNode a ex:D .\n",
+    );
+    // Strip `//` comments that are not valid Turtle.
+    let ttl: String = ttl
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let s = test_store(&ttl);
+
+    for q in [
+        // Diamond shared witness: ex:a gets anonymous row once; ex:b gets 2*2=4 stored rows (suppressed unnamed).
+        "SELECT ?x { ?x ex:p ?y . ?x ex:q ?y }",
+        // Equality binding (?z = ?x) unlocked by unifying shared witness ?y.
+        "SELECT ?x ?z { ?x ex:p ?y . ?z ex:q ?y }",
+        // Constant unification (?x = ex:a) unlocked by unifying shared witness ?y.
+        "SELECT ?x { ex:a ex:p ?y . ?x ex:q ?y }",
+        // Mixed forward + inverse shared witness: ex:mNode matches via ex:m(mNode, u) & ex:mInv(u, mNode).
+        "SELECT ?x { ?x ex:p ?y . ?y ex:q ?x }",
+    ] {
+        let factored = run_sparql(&s, q, &ql_opts(64));
+        let flat = run_flat_ql(&s, q, 8_192, vec![]);
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+        assert_eq!(sorted_rows(&factored), sorted_rows(&flat), "{q} vs flat");
+    }
+
+    // Verify anonymous witnesses were genuinely produced (not empty).
+    let diamond = sorted_rows(&run_sparql(
+        &s,
+        "SELECT ?x { ?x ex:p ?y . ?x ex:q ?y }",
+        &ql_opts(64),
+    ));
+    assert!(diamond.contains(&format!("<{EX}a>")), "{diamond:?}");
+    let mixed = sorted_rows(&run_sparql(
+        &s,
+        "SELECT ?x { ?x ex:p ?y . ?y ex:q ?x }",
+        &ql_opts(64),
+    ));
+    assert!(mixed.contains(&format!("<{EX}mNode>")), "{mixed:?}");
+
+    // Shared class witness via domain + inverse existential.
+    let ask_q = "ASK { ?x a ex:A . ?x a ex:B }";
+    let factored_ask = run_sparql(&s, ask_q, &ql_opts(64));
+    let flat_ask = run_flat_ql(&s, ask_q, 8_192, vec![]);
+    assert!(factored_ask.boolean);
+    assert_eq!(factored_ask.boolean, flat_ask.boolean);
+
+    // Initial bindings respected during shared-witness unification.
+    for val in ["a", "other"] {
+        let binding = vec![(
+            "x".into(),
+            Term::NamedNode(NamedNode::new_unchecked(format!("{EX}{val}"))),
+        )];
+        let mut opts = ql_opts(64);
+        opts.initial_bindings = binding.clone();
+        let q = "SELECT ?x { ex:a ex:p ?y . ?x ex:q ?y }";
+        let factored = run_sparql(&s, q, &opts);
+        let flat = run_flat_ql(&s, q, 8_192, binding);
+        assert_eq!(sorted_rows(&factored), sorted_rows(&flat), "{val}");
+    }
+}
+
+#[test]
+fn values_factoring_projected_bag_multiplicities_and_blank_nodes_match_flat_and_materialized() {
+    let mut ttl = String::new();
+    ttl.push_str(&deep_prop_tree("p", 2, 1, 1));
+    ttl.push_str(&deep_prop_tree("q", 2, 1, 1));
+    ttl.push_str(&deep_class_tree("A", 2, 1, 1));
+    // Overlapping subproperty & subclass assertions for the SAME pair (a, b) and (b, d) MUST
+    // deduplicate to 1, while distinct witness (a, c) -> (c, e) keeps multiplicity 2!
+    ttl.push_str(
+        "ex:a a ex:A , ex:A_l1_0 , ex:A_l3_0_0_0 .\n\
+         ex:a ex:p ex:b ; ex:p_l1_0 ex:b ; ex:p_l3_0_0_0 ex:b ; ex:p_l2_1_0 ex:c .\n\
+         ex:b ex:q ex:d ; ex:q_l1_0 ex:d ; ex:q_l3_1_0_0 ex:d .\n\
+         ex:c ex:q_l2_0_0 ex:e ; ex:q_l1_1 ex:e .\n",
+    );
+    let s = test_store(&ttl);
+    for q in [
+        "SELECT ?x { ?x ex:p ?y . ?y ex:q ?z }",
+        "SELECT ?x { ?x ex:p _:b . _:b ex:q ?z }",
+        "SELECT (COUNT(*) AS ?n) { ?x ex:p ?y . ?y ex:q ?z }",
+        "SELECT (COUNT(?x) AS ?n) { ?x ex:p ?y . ?y ex:q ?z }",
+        "SELECT ?x { ?x a ex:A . ?x ex:p ?y }",
+        "SELECT (COUNT(*) AS ?n) { ?x a ex:A . ?x ex:p ?y }",
+        "SELECT (1 AS ?k) { ex:a ex:p ex:b . ex:b ex:q ex:d }",
+    ] {
+        let factored = run_sparql(&s, q, &ql_opts(32));
+        let flat = run_flat_ql(&s, q, 4_096, vec![]);
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+        assert_eq!(sorted_rows(&factored), sorted_rows(&flat), "{q} vs flat");
+        assert_eq!(
+            sorted_rows(&factored),
+            materialized_bag(&ttl, q),
+            "{q} vs materialized"
+        );
+    }
+    // Explicitly assert exact bag count = 2 (NOT 3*3 + 1*2 = 11 from unprojected VALUES vars!).
+    let bag = sorted_rows(&run_sparql(
+        &s,
+        "SELECT ?x { ?x ex:p ?y . ?y ex:q ?z }",
+        &ql_opts(32),
+    ));
+    assert_eq!(bag, vec![format!("<{EX}a>"), format!("<{EX}a>")]);
+}
+
+#[test]
+fn values_factoring_never_prunes_entailed_class_absent_in_explicit_data() {
+    let mut ttl = String::new();
+    ttl.push_str(&deep_class_tree("Top", 2, 1, 1));
+    ttl.push_str(&deep_prop_tree("p", 2, 1, 1));
+    // Zero explicit `rdf:type ex:Mid` or `rdf:type ex:Top` triples exist in the store!
+    ttl.push_str(
+        "ex:Mid a owl:Class ; rdfs:subClassOf ex:Top_l1_0 .\n\
+         ex:p_l2_0_0 rdfs:domain ex:Mid .\n\
+         ex:alice ex:p_l3_0_0_0 ex:obj .\n",
+    );
+    let s = test_store(&ttl);
+    for q in [
+        "SELECT ?x { ?x a ex:Top . ?x ex:p ?o }",
+        "SELECT ?x { ?x a ex:Mid . ?x ex:p ?o }",
+    ] {
+        let factored = run_sparql(&s, q, &ql_opts(32));
+        let flat = run_flat_ql(&s, q, 4_096, vec![]);
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+        let got = sorted_rows(&factored);
+        assert_eq!(got, vec![format!("<{EX}alice>")], "{q}");
+        assert_eq!(got, sorted_rows(&flat), "{q} vs flat");
+        assert_eq!(got, materialized_bag(&ttl, q), "{q} vs materialized");
+    }
+}
+
+#[test]
+fn values_factoring_equivalence_cycles_terminate_and_match_flat() {
+    let mut ttl = String::new();
+    ttl.push_str(&deep_class_tree("A", 2, 1, 1));
+    ttl.push_str(&deep_prop_tree("p", 2, 1, 1));
+    ttl.push_str(
+        "ex:A2 a owl:Class ; owl:equivalentClass ex:A .\n\
+         ex:p2 a owl:ObjectProperty ; owl:equivalentProperty ex:p .\n\
+         ex:pInv a owl:ObjectProperty ; owl:inverseOf ex:p2 .\n\
+         ex:e1 a ex:A2 ; ex:p2 ex:e2 .\n\
+         ex:e3 ex:pInv ex:e1 . ex:e3 a ex:A_l3_0_0_0 .\n",
+    );
+    let s = test_store(&ttl);
+    for q in [
+        "SELECT ?x ?y { ?x a ex:A . ?x ex:p ?y }",
+        "SELECT ?x ?y { ?x a ex:A2 . ?x ex:p2 ?y }",
+    ] {
+        let factored = run_sparql(&s, q, &ql_opts(32));
+        let flat = run_flat_ql(&s, q, 4_096, vec![]);
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+        assert_eq!(sorted_rows(&factored), sorted_rows(&flat), "{q} vs flat");
+        assert_eq!(
+            sorted_rows(&factored),
+            materialized_bag(&ttl, q),
+            "{q} vs materialized"
+        );
+    }
+}
+
+#[test]
+fn values_factoring_charges_buffers_and_releases_credit_on_refusal_cancel_and_unwind() {
+    let mut onto = String::from(
+        "@prefix ex: <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . \
+         ex:p a owl:ObjectProperty . ex:q a owl:ObjectProperty . ",
+    );
+    let pad = "x".repeat(512);
+    for i in 0..40 {
+        onto.push_str(&format!(
+            "ex:p_{i:02}_{pad} a owl:ObjectProperty ; rdfs:subPropertyOf ex:p . \
+             ex:q_{i:02}_{pad} a owl:ObjectProperty ; rdfs:subPropertyOf ex:q . "
+        ));
+    }
+    let t = tbox(&onto);
+    let q = parse(&format!(
+        "PREFIX ex: <{EX}> SELECT ?x ?z {{ ?x ex:p ?y . ?y ex:q ?z }}"
+    ));
+
+    // 1. Ample pool: factored rewrite succeeds in 1 branch, retains emitted VALUES credit,
+    //    and releases every byte when dropped.
+    let ample = sparkles_core::sparql::pool::QueryPool::new(4 << 20);
+    let guarded = rewrite_query_guarded_with_parent(
+        &q,
+        &[],
+        &t,
+        32,
+        None,
+        Some(ample.work_parent()),
+        &|| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(branches(&guarded.rewritten), vec![1]);
+    assert!(guarded.rewritten.query.to_sse().contains("(table "));
+    // Two 41-entry VALUES tables of ~530-byte IRIs must hold > 40 KiB of emitted credit.
+    assert!(
+        ample.granted() > 40 * 1024,
+        "emitted VALUES tables must stay charged: {}",
+        ample.granted()
+    );
+    drop(guarded);
+    assert_eq!(ample.granted(), 0);
+
+    // 2. Tight pool refuses factored VALUES allocation and returns all credit.
+    let tight = sparkles_core::sparql::pool::QueryPool::new(16 * 1024);
+    let err = rewrite_query_guarded_with_parent(
+        &q,
+        &[],
+        &t,
+        32,
+        None,
+        Some(tight.work_parent()),
+        &|| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
+                kind: sparkles_core::BudgetKind::ServerMemory,
+                ..
+            })
+        ),
+        "expected ServerMemory refusal, got {err:?}"
+    );
+    assert_eq!(tight.granted(), 0);
+
+    // 3. Cancellation and unwind mid-expansion (after preflight and initial Hierarchy
+    //    setup have succeeded) release all credit.
+    struct Interrupted;
+    let pool = sparkles_core::sparql::pool::QueryPool::new(4 << 20);
+    for unwind in [false, true] {
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || {
+            let n = polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Allow initial syntax check and preflight polls to pass, then interrupt
+            // inside `factored_perfect_ref_charged`.
+            if n < 3 {
+                return Ok(());
+            }
+            if unwind {
+                std::panic::panic_any(Interrupted);
+            }
+            Err(sparkles_core::Error::Cancelled)
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rewrite_query_guarded_with_parent(
+                &q,
+                &[],
+                &t,
+                32,
+                None,
+                Some(pool.work_parent()),
+                &stop,
+            )
+        }));
+        match outcome {
+            Err(panic) if unwind => assert!(panic.is::<Interrupted>()),
+            Ok(Err(sparkles_core::Error::Cancelled)) if !unwind => {}
+            _ => panic!("expected interruption during factored expansion"),
+        }
+        assert!(
+            polls.load(std::sync::atomic::Ordering::Relaxed) >= 4,
+            "stop must be reached during factored expansion"
+        );
+        assert_eq!(pool.granted(), 0);
+    }
+}
+
+#[test]
+fn exists_closure_streams_duplicate_heavy_seeds_with_pre_allocation_admission() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Build N = 200 subproperties sharing the SAME M = 20 predecessor classes:
+    // 4,000 raw seed occurrences, only 20 distinct seeds.
+    let mut onto = String::from(
+        "@prefix ex: <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . ex:p a owl:ObjectProperty . ",
+    );
+    for m in 0..20 {
+        onto.push_str(&format!("ex:C{m} a owl:Class . "));
+    }
+    for n in 0..200 {
+        onto.push_str(&format!(
+            "ex:s{n} a owl:ObjectProperty ; rdfs:subPropertyOf ex:p . "
+        ));
+        for m in 0..20 {
+            onto.push_str(&format!(
+                "ex:C{m} rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:s{n} ; \
+                 owl:someValuesFrom owl:Thing ] . "
+            ));
+        }
+    }
+    let t = tbox(&onto);
+    let p_sym = t.lookup(&format!("{EX}p")).unwrap();
+    let base = t.names.len() as u32;
+
+    // 1. Streaming deduplication avoids materializing a 4,000-element seed Vec:
+    //    `RoleClosure` (~201 roles) + 20 distinct seeds fit easily in 24 KiB, well under
+    //    the ~48 KiB a raw 4,000-element seed buffer alone would demand alongside closures.
+    let pool = sparkles_core::sparql::pool::QueryPool::new(24 * 1024);
+    let budget = crate::budget::Budget::with_parent(Some(64 * 1024), Some(pool.work_parent()));
+    let mut held = crate::budget::Held::new(&budget);
+    let mut hier = Hierarchy::new(&t, base, &|| Ok(()), &mut held).unwrap();
+    let ec = hier
+        .exists_closure(
+            Role {
+                p: p_sym,
+                inv: false,
+            },
+            &|| Ok(()),
+            &mut held,
+        )
+        .unwrap();
+    assert_eq!(ec.classes.len(), 20);
+    drop(hier);
+    drop(held);
+    assert_eq!(budget.used(), 0);
+    drop(budget);
+    assert_eq!(pool.granted(), 0);
+
+    // 2. Initial hash-table allocation admission (exact hashbrown sizing):
+    //    `reserve(8)` for 8-byte `Basic`/`Role` allocates 16 buckets (14 usable = 160 B).
+    //    A 144-byte tight budget MUST refuse BEFORE calling `reserve(8)` so `set.capacity() == 0`.
+    let c_syms: Vec<Basic> = (0..16)
+        .map(|m| Basic::Class(t.lookup(&format!("{EX}C{m}")).unwrap()))
+        .collect();
+    {
+        let tight144 = sparkles_core::sparql::pool::QueryPool::new(144);
+        let b144 = crate::budget::Budget::with_parent(Some(4096), Some(tight144.work_parent()));
+        let mut h144 = crate::budget::Held::new(&b144);
+        let mut set: FxHashSet<Basic> = FxHashSet::default();
+        let mut charged = 0usize;
+        let err = admit_hashset_insert(&mut set, c_syms[0], &mut h144, &mut charged).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
+                    kind: sparkles_core::BudgetKind::ServerMemory,
+                    ..
+                })
+            ),
+            "expected ServerMemory refusal under 144 B cap, got {err:?}"
+        );
+        assert_eq!(
+            set.capacity(),
+            0,
+            "hashbrown reserve(8) must not allocate before admission succeeds"
+        );
+        assert_eq!(charged, 0);
+        drop(h144);
+        drop(b144);
+        assert_eq!(tight144.granted(), 0);
+    }
+
+    // 3. Duplicate-heavy streaming admission: stream 100 duplicate copies each of 16 distinct
+    //    classes into `expand_basics_iter` under a 380 B parent pool that admits the initial
+    //    14-usable table (160 B) + 16-elem queue (128 B) = 288 B, deduplicates all 1,400
+    //    copies of C0..C13 with zero growth, and refuses growth on C14 (160 + 304 = 464 B > 380 B)
+    //    BEFORE pulling C15 or allocating the grown table.
+    let pulled = AtomicUsize::new(0);
+    let stream = c_syms.iter().flat_map(|&b| {
+        std::iter::repeat_n(b, 100).inspect(|_| {
+            pulled.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    let tight_pool = sparkles_core::sparql::pool::QueryPool::new(380);
+    let tight_budget =
+        crate::budget::Budget::with_parent(Some(4096), Some(tight_pool.work_parent()));
+    let mut tight_held = crate::budget::Held::new(&tight_budget);
+    let err = expand_basics_iter(&t, stream, &|| Ok(()), &mut tight_held).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
+                kind: sparkles_core::BudgetKind::ServerMemory,
+                ..
+            })
+        ),
+        "expected ServerMemory refusal, got {err:?}"
+    );
+    let n_pulled = pulled.load(Ordering::Relaxed);
+    assert!(
+        n_pulled < 1600,
+        "admission must fail before consuming/allocating remaining distinct seeds: pulled {n_pulled}"
+    );
+    drop(tight_held);
+    drop(tight_budget);
+    assert_eq!(tight_pool.granted(), 0);
+}
+
+#[test]
+fn values_factoring_preflight_detects_domain_range_role_hierarchies_under_high_max_union() {
+    // `?x a ex:A . ?y a ex:B` where A and B have NO subclasses, only domain/range properties
+    // each with 31 named subproperties -> flat product is 33 * 33 = 1,089 <= max_union (4096).
+    // Preflight must still factor immediately into 4 compact branches instead of 1,089 UNIONs.
+    let mut ttl = String::from(
+        "ex:A a owl:Class . ex:B a owl:Class .\n\
+         ex:p a owl:ObjectProperty ; rdfs:domain ex:A .\n\
+         ex:q a owl:ObjectProperty ; rdfs:range ex:B .\n",
+    );
+    for i in 0..31 {
+        ttl.push_str(&format!(
+            "ex:p{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:p .\n\
+             ex:q{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:q .\n"
+        ));
+    }
+    ttl.push_str(
+        "ex:x1 ex:p17 ex:o1 . ex:x2 a ex:A .\n\
+         ex:s1 ex:q23 ex:y1 . ex:y2 a ex:B .\n",
+    );
+    let q = "SELECT ?x ?y { ?x a ex:A . ?y a ex:B }";
+    let t = tbox(&format!(
+        "@prefix ex: <{EX}> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . {ttl}"
+    ));
+    let rw = rewrite_query(
+        &parse(&format!("PREFIX ex: <{EX}> {q}")),
+        &[],
+        &t,
+        4_096,
+        None,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    // 4 compact branches: (A, B), (A, q*), (p*, B), (p*, q*) — NOT 33*33 = 1089.
+    assert_eq!(branches(&rw), vec![4]);
+    assert!(rw.derive.is_empty());
+    assert!(
+        rw.query.to_sse().contains("(table "),
+        "{}",
+        rw.query.to_sse()
+    );
+
+    // Exact execution parity against flat PerfectRef (max_union=4096) and OWL 2 RL materialization.
+    let s = test_store(&ttl);
+    let factored = run_sparql(&s, q, &ql_opts(4_096));
+    let flat = run_flat_ql(&s, q, 4_096, vec![]);
+    assert_eq!(factored.reasoning().unwrap().report.tables, 0);
+    assert_eq!(flat.reasoning().unwrap().report.tables, 0);
+    assert_eq!(sorted_rows(&factored), sorted_rows(&flat));
+    assert_eq!(sorted_rows(&factored), materialized_bag(&ttl, q));
+    assert_eq!(sorted_rows(&factored).len(), 4);
+}
+
+#[test]
+fn values_factoring_disjoint_witness_merge_polls_stop_boundedly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 300 witness subproperties under ex:p and 300 DISJOINT witness subproperties under ex:q.
+    // Warm the hierarchy first so `factored_perfect_ref_charged` executes ONLY the disjoint
+    // sorted merge-join (no closure expansion, no unbound variables, no implied atoms).
+    let mut onto = String::from(
+        "@prefix ex: <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . \
+         ex:p a owl:ObjectProperty . ex:q a owl:ObjectProperty . ",
+    );
+    for i in 0..300 {
+        onto.push_str(&format!(
+            "ex:wp{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:p . \
+             ex:Cp{i} a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; \
+                 owl:onProperty ex:wp{i} ; owl:someValuesFrom owl:Thing ] . \
+             ex:wq{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:q . \
+             ex:Cq{i} a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; \
+                 owl:onProperty ex:wq{i} ; owl:someValuesFrom owl:Thing ] . "
+        ));
+    }
+    let t = tbox(&onto);
+    let p_sym = t.lookup(&format!("{EX}p")).unwrap();
+    let q_sym = t.lookup(&format!("{EX}q")).unwrap();
+    let base = t.names.len() as u32;
+    let bgp = Bgp {
+        tbox: &t,
+        vars: vec![
+            (TermPattern::Variable(Variable::new_unchecked("x")), true),
+            (TermPattern::Variable(Variable::new_unchecked("y")), false),
+            (TermPattern::Variable(Variable::new_unchecked("z")), true),
+        ],
+        consts: Vec::new(),
+        values: FxHashMap::default(),
+    };
+    let fq0 = FCq {
+        atoms: vec![
+            FAtom::R(p_sym, T::Var(0), T::Var(1)),
+            FAtom::R(q_sym, T::Var(1), T::Var(2)),
+        ],
+        binds: Vec::new(),
+    };
+
+    // Warm closures with a no-op stop function so every poll counted below comes strictly
+    // from `factored_perfect_ref_charged` (1 at next==0 + polls inside the 300+300 merge).
+    let pool = sparkles_core::sparql::pool::QueryPool::new(16 << 20);
+    let budget = crate::budget::Budget::with_parent(Some(16 << 20), Some(pool.work_parent()));
+    let mut hier_held = crate::budget::Held::new(&budget);
+    let mut hier = Hierarchy::new(&t, base, &|| Ok(()), &mut hier_held).unwrap();
+    hier.role_closure(p_sym, &|| Ok(()), &mut hier_held)
+        .unwrap();
+    hier.role_closure(q_sym, &|| Ok(()), &mut hier_held)
+        .unwrap();
+
+    let merge_polls = AtomicUsize::new(0);
+    let mut ref_held = crate::budget::Held::new(&budget);
+    let out = bgp
+        .factored_perfect_ref_charged(
+            fq0.clone(),
+            128,
+            &mut hier,
+            &mut hier_held,
+            &|| {
+                merge_polls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            &mut ref_held,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    drop(out);
+    drop(ref_held);
+    // 1 poll at `next == 0`, plus at least 1 poll during the 300+-step disjoint merge
+    // (at step 256). Removing merge polling drops this to 1 and fails this assertion.
+    let polls = merge_polls.load(Ordering::Relaxed);
+    assert!(
+        polls >= 2,
+        "expected >= 2 stop polls during warmed disjoint witness merge, got {polls}"
+    );
+
+    // Cancel strictly inside the merge-join (poll #2) and verify clean cancellation + 0 leak.
+    let seen = AtomicUsize::new(0);
+    let mut cancel_held = crate::budget::Held::new(&budget);
+    let err = bgp
+        .factored_perfect_ref_charged(
+            fq0,
+            128,
+            &mut hier,
+            &mut hier_held,
+            &|| {
+                if seen.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    return Err(sparkles_core::Error::Cancelled);
+                }
+                Ok(())
+            },
+            &mut cancel_held,
+        )
+        .unwrap_err();
+    assert!(matches!(err, sparkles_core::Error::Cancelled), "{err:?}");
+    drop(cancel_held);
+    drop(hier);
+    drop(hier_held);
+    assert_eq!(budget.used(), 0);
+    drop(budget);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn exists_closure_empty_role_lookups_poll_stop_boundedly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Wide pure subproperty hierarchy (600 subproperties) with ZERO existential predecessors:
+    // outer role lookups in `exists_closure` must still poll `stop` on a bounded cadence.
+    let mut onto = String::from(
+        "@prefix ex: <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . ex:p a owl:ObjectProperty . ",
+    );
+    for i in 0..600 {
+        onto.push_str(&format!(
+            "ex:sub{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:p . "
+        ));
+    }
+    let t = tbox(&onto);
+    let p_sym = t.lookup(&format!("{EX}p")).unwrap();
+    let base = t.names.len() as u32;
+
+    let pool = sparkles_core::sparql::pool::QueryPool::new(4 << 20);
+    let budget = crate::budget::Budget::with_parent(Some(4 << 20), Some(pool.work_parent()));
+    let mut held = crate::budget::Held::new(&budget);
+    let mut hier = Hierarchy::new(&t, base, &|| Ok(()), &mut held).unwrap();
+    // Warm `role_closure` first so polls come strictly from `exists_closure`'s empty lookup scan.
+    hier.role_closure(p_sym, &|| Ok(()), &mut held).unwrap();
+
+    let polls = AtomicUsize::new(0);
+    let ec = hier
+        .exists_closure(
+            Role {
+                p: p_sym,
+                inv: false,
+            },
+            &|| {
+                polls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            &mut held,
+        )
+        .unwrap();
+    assert!(ec.classes.is_empty());
+    assert!(
+        polls.load(Ordering::Relaxed) >= 3,
+        "expected >= 3 stop polls across 601 empty role lookups, got {}",
+        polls.load(Ordering::Relaxed)
+    );
+
+    // Now test mid-scan cancellation on the inverse role (not cached yet).
+    let seen = AtomicUsize::new(0);
+    let err = hier
+        .exists_closure(
+            Role {
+                p: p_sym,
+                inv: true,
+            },
+            &|| {
+                if seen.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    return Err(sparkles_core::Error::Cancelled);
+                }
+                Ok(())
+            },
+            &mut held,
+        )
+        .err()
+        .expect("empty role lookup scan must cancel cleanly");
+    assert!(matches!(err, sparkles_core::Error::Cancelled), "{err:?}");
+    drop(hier);
+    drop(held);
+    assert_eq!(budget.used(), 0);
+    drop(budget);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn values_factoring_preserves_builtin_and_registered_property_functions_as_constant_predicates() {
+    use sparkles_core::sparql::extensions::{
+        ArgumentShape, ExtensionRegistry, PropertyContext, PropertyDescriptor, PropertyFunction,
+        PropertyInput, PropertyPosition, PropertyRow, PropertyStream, ScalarError,
+    };
+
+    const APF_STR: &str = "http://jena.apache.org/ARQ/property#str";
+    const APF_STR_LEGACY: &str = "http://jena.hpl.hp.com/ARQ/property#str";
+    const CUSTOM_PF: &str = "http://ex.org/customPf";
+
+    // 1. Built-in ARQ `apf:str` (both Apache AND legacy pre-Apache HPL namespaces) as the
+    //    queried predicate (with subproperties) AND as a subproperty alternative of
+    //    `ex:labelProp`, alongside a class hierarchy forcing factoring.
+    for pf_iri in [APF_STR, APF_STR_LEGACY] {
+        let mut ttl = String::new();
+        ttl.push_str(&deep_class_tree("A", 2, 1, 1));
+        ttl.push_str(&format!(
+            "<{pf_iri}> a owl:ObjectProperty .\n\
+             ex:labelProp a owl:ObjectProperty .\n\
+             <{pf_iri}> rdfs:subPropertyOf ex:labelProp .\n"
+        ));
+        for i in 0..8 {
+            ttl.push_str(&format!(
+                "ex:strSub{i} a owl:ObjectProperty ; rdfs:subPropertyOf <{pf_iri}> .\n\
+                 ex:lpSub{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:labelProp .\n"
+            ));
+        }
+        ttl.push_str(
+            "ex:alice a ex:A_l3_0_0_0 ; ex:strSub3 \"stored-str\" ; ex:lpSub5 \"stored-lp\" .\n",
+        );
+        let s = test_store(&ttl);
+
+        for q in [
+            format!("SELECT ?s {{ ?x a ex:A . ?s <{pf_iri}> ?x }}"),
+            "SELECT ?s { ?x a ex:A . ?s ex:labelProp ?x }".to_string(),
+        ] {
+            // Verify rewritten algebra never places apf:str inside a VALUES table.
+            let t = tbox(&format!(
+                "@prefix ex: <{EX}> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+                 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . {ttl}"
+            ));
+            let rw = rewrite_query(
+                &parse(&format!("PREFIX ex: <{EX}> {q}")),
+                &[],
+                &t,
+                64,
+                None,
+                &|| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            let sse = rw.query.to_sse();
+            assert!(
+                sse.contains(&format!("(triple ?s <{pf_iri}> ?x)")),
+                "{pf_iri} must remain a constant predicate: {sse}"
+            );
+            assert!(
+                sse.contains("(table "),
+                "non-call alternatives still factored: {sse}"
+            );
+
+            let factored = run_sparql(&s, &q, &ql_opts(64));
+            let flat = run_flat_ql(&s, &q, 4_096, vec![]);
+            assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+            let got = sorted_rows(&factored);
+            assert!(
+                got.contains(&format!("\"{EX}alice\"")),
+                "{pf_iri} must execute and yield string form of ex:alice: {got:?}"
+            );
+            assert_eq!(got, sorted_rows(&flat), "{q} vs flat");
+        }
+    }
+
+    // 2. Registered application property function as a subproperty alternative of `ex:rel`.
+    #[derive(Debug)]
+    struct TagPf;
+    struct OneRow(Option<PropertyRow>);
+    impl PropertyStream for OneRow {
+        fn next(
+            &mut self,
+            _ctx: &PropertyContext<'_>,
+        ) -> std::result::Result<Option<PropertyRow>, ScalarError> {
+            Ok(self.0.take())
+        }
+    }
+    impl PropertyFunction for TagPf {
+        fn open<'query>(
+            &self,
+            _ctx: PropertyContext<'query>,
+            input: PropertyInput,
+        ) -> std::result::Result<Box<dyn PropertyStream + 'query>, ScalarError> {
+            let row = input.subject.first().and_then(|s| s.as_ref()).map(|t| {
+                let out = Term::Literal(oxrdf::Literal::new_simple_literal(format!("pf:{t}")));
+                PropertyRow {
+                    subject: vec![None],
+                    object: vec![Some(out)],
+                }
+            });
+            Ok(Box::new(OneRow(row)))
+        }
+    }
+
+    let mut reg = ExtensionRegistry::builder();
+    reg.register_property(
+        PropertyDescriptor::new(
+            CUSTOM_PF,
+            ArgumentShape::Term,
+            ArgumentShape::Term,
+            vec![PropertyPosition::Subject(0)],
+            vec![PropertyPosition::Object(0)],
+            TagPf,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let registry = reg.build();
+
+    let mut ext_ttl = String::new();
+    ext_ttl.push_str(&deep_class_tree("A", 2, 1, 1));
+    ext_ttl.push_str(&format!(
+        "ex:rel a owl:ObjectProperty .\n\
+         <{CUSTOM_PF}> a owl:ObjectProperty ; rdfs:subPropertyOf ex:rel .\n"
+    ));
+    for i in 0..8 {
+        ext_ttl.push_str(&format!(
+            "ex:relSub{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:rel .\n"
+        ));
+    }
+    ext_ttl.push_str("ex:bob a ex:A_l2_0_0 ; ex:relSub4 \"stored-rel\" .\n");
+    let ext_store = test_store(&ext_ttl);
+    let ext_q = "SELECT ?v { ?x a ex:A . ?x ex:rel ?v }";
+
+    let mut factored_opts = ql_opts(64);
+    factored_opts.extensions = Some(registry.clone());
+    let factored = run_sparql(&ext_store, ext_q, &factored_opts);
+    assert_eq!(factored.reasoning().unwrap().report.tables, 0);
+
+    let flat = {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DISABLE_FACTORING.set(false);
+            }
+        }
+        DISABLE_FACTORING.set(true);
+        let _reset = Reset;
+        let mut flat_opts = ql_opts(4_096);
+        flat_opts.extensions = Some(registry);
+        run_sparql(&ext_store, ext_q, &flat_opts)
+    };
+    let got = sorted_rows(&factored);
+    assert!(
+        got.contains(&format!("\"pf:<{EX}bob>\"")),
+        "registered property function must execute in factored rewrite: {got:?}"
+    );
+    assert!(
+        got.contains(&"\"stored-rel\"".to_string()),
+        "factored VALUES alternatives must also execute: {got:?}"
+    );
+    assert_eq!(got, sorted_rows(&flat));
+}
+
+#[test]
+fn values_factoring_fresh_vars_do_not_collide_with_user_ql_vars_initial_bindings_or_bnodes() {
+    let mut ttl = String::new();
+    ttl.push_str(&deep_prop_tree("p", 2, 1, 1));
+    ttl.push_str(&deep_class_tree("A", 2, 1, 1));
+    ttl.push_str(
+        "ex:domP a owl:ObjectProperty ; rdfs:domain ex:A_l1_0 .\n\
+         ex:s1 a ex:A_l3_0_0_0 ; ex:p_l2_0_0 ex:o1 , ex:o2 .\n\
+         ex:s2 ex:domP ex:u1 ; ex:p_l1_1 ex:o3 .\n",
+    );
+    let s = test_store(&ttl);
+    // User query explicitly names ?__ql1 and ?__ql2, includes a BGP blank node _:b,
+    // and passes initial bindings on ?__ql3 (and ?__ql1) while factoring allocates fresh
+    // VALUES variables, blank-node projection variables, and T::Free domain witnesses.
+    let q = "SELECT ?__ql1 ?__ql2 { ?__ql1 a ex:A . ?__ql1 ex:p _:b . ?__ql2 a ex:A }";
+    let bindings_cases = vec![
+        vec![(
+            "__ql3".to_string(),
+            Term::NamedNode(NamedNode::new_unchecked(format!("{EX}unused"))),
+        )],
+        vec![(
+            "__ql1".to_string(),
+            Term::NamedNode(NamedNode::new_unchecked(format!("{EX}s1"))),
+        )],
+    ];
+    for initial in bindings_cases {
+        let mut opts = ql_opts(64);
+        opts.initial_bindings = initial.clone();
+        let factored = run_sparql(&s, q, &opts);
+        let flat = run_flat_ql(&s, q, 4_096, initial);
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0);
+        assert_eq!(sorted_rows(&factored), sorted_rows(&flat));
+        assert!(!sorted_rows(&factored).is_empty());
+    }
+}
+
+#[test]
+fn values_factoring_representative_owl2_ql_positive_and_negative_entailment_cases() {
+    // Representative positive & negative OWL 2 QL entailment patterns embedded inside
+    // hierarchies wide enough to exercise the pre-expansion factored path directly.
+    let mut ttl = String::new();
+    ttl.push_str(&deep_class_tree("Person", 2, 1, 1));
+    ttl.push_str(&deep_class_tree("Course", 2, 1, 1));
+    ttl.push_str(&deep_prop_tree("teaches", 2, 1, 1));
+    ttl.push_str(&deep_prop_tree("attends", 2, 1, 1));
+    ttl.push_str(
+        "ex:taughtBy a owl:ObjectProperty ; owl:inverseOf ex:teaches .\n\
+         ex:Faculty a owl:Class ; rdfs:subClassOf ex:Person_l1_0 ;\n\
+             rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:teaches_l2_0_0 ;\n\
+                 owl:someValuesFrom ex:Course_l1_0 ] .\n\
+         ex:teaches rdfs:domain ex:Person .\n\
+         ex:teaches rdfs:range ex:Course .\n\
+         ex:ann a ex:Faculty .\n\
+         ex:bob a ex:Person_l3_0_0_0 .\n\
+         ex:c1 ex:taughtBy ex:carol .\n\
+         ex:dan ex:attends_l2_0_0 ex:c1 .\n",
+    );
+    let s = test_store(&ttl);
+    let cases = [
+        // Positive entailment: qualified existential implies anonymous witness of Course + Person.
+        ("ASK { ex:ann ex:teaches ?c . ?c a ex:Course }", true),
+        // Positive entailment: inverse role + domain/range entailment.
+        (
+            "ASK { ex:carol a ex:Person . ex:c1 a ex:Course . ex:carol ex:teaches ex:c1 }",
+            true,
+        ),
+        // Positive entailment: subclass + subproperty join.
+        ("ASK { ex:dan ex:attends ?c . ?c a ex:Course }", true),
+        // Negative non-entailment: ex:bob is a Person, NOT a Faculty, so no teaches witness.
+        ("ASK { ex:bob ex:teaches ?c . ?c a ex:Course }", false),
+        // Negative non-entailment: ex:ann teaches a Course, NOT attends one.
+        ("ASK { ex:ann ex:attends ?c . ?c a ex:Course }", false),
+        // Negative non-entailment: ex:c1 is a Course, NOT a Person.
+        ("ASK { ex:c1 a ex:Person . ex:dan ex:attends ex:c1 }", false),
+    ];
+    for (q, expected) in cases {
+        let factored = run_sparql(&s, q, &ql_opts(128));
+        let flat = run_flat_ql(&s, q, 8_192, vec![]);
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+        assert_eq!(factored.boolean, expected, "{q}");
+        assert_eq!(factored.boolean, flat.boolean, "{q} vs flat");
+    }
 }
