@@ -105,6 +105,16 @@ impl WriterOwner {
         }
     }
 
+    /// Record a fatal error directly on this transaction's own owner latch,
+    /// without affecting any other open writer (such as a sibling branch
+    /// sharing the same dataset UUID).
+    pub(crate) fn abort(&self, error: &Error) {
+        let mut slot = self.failure.lock();
+        if slot.is_none() {
+            *slot = Some(ScalarError::from_engine(error));
+        }
+    }
+
     pub(crate) fn enter(store: &crate::store::Store) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let token = NEXT.fetch_add(1, Ordering::Relaxed);

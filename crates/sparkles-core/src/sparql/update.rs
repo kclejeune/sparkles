@@ -122,18 +122,18 @@ pub fn update_in(txn: &mut WriteTxn<'_>, u: &str, opts: &QueryOptions) -> Result
                 .aggregate_errors
                 .unwrap_or_else(|| txn.aggregate_errors()),
         };
-        let mut staged = false;
+        let mark = txn.mutation_mark();
         let run = (|| -> Result<()> {
             for op in &parsed.operations {
                 req.check()?;
-                run_op(txn, op, &req, &mut stats, &mut staged)?;
+                run_op(txn, op, &req, &mut stats)?;
             }
             req.check()?;
             Ok(())
         })();
         if let Err(err) = run {
-            if staged {
-                abort_active_writer(txn.base().dataset_id, &err);
+            if txn.mutated_since(mark) {
+                txn.abort(&err);
             }
             return Err(err);
         }
@@ -340,11 +340,10 @@ fn run_update(
     // only a store that groups commits drains on a refusal, so only it needs a copy
     let after = store.groups_commits().then(|| wopts.clone());
     let mut txn = store.try_write_with(kind, wopts)?;
-    let mut staged = false;
     let run = (|| -> Result<()> {
         for op in &parsed.operations {
             req.check()?;
-            run_op(&mut txn, op, &req, &mut stats, &mut staged)?;
+            run_op(&mut txn, op, &req, &mut stats)?;
         }
         // a request cancelled or timed out before this point publishes nothing
         req.check()?;
@@ -458,25 +457,11 @@ impl Request<'_> {
     }
 }
 
-/// Mark the active write transaction on this thread for `dataset_id` aborted so a
-/// caller-owned `WriteTxn` (`update_in`) cannot later commit a partially applied
-/// operation. This only latches the transaction's own `WriterOwner`; dropping `txn`
-/// leaves the store usable for subsequent writers.
-fn abort_active_writer(dataset_id: uuid::Uuid, error: &Error) {
-    let err = super::extensions::ScalarError::from_engine(error);
-    for (id, writer) in super::extensions::captured_writers() {
-        if id == dataset_id {
-            writer.lock().get_or_insert(err.clone());
-        }
-    }
-}
-
 fn run_op(
     txn: &mut WriteTxn<'_>,
     op: &GraphUpdateOperation,
     req: &Request<'_>,
     stats: &mut UpdateStats,
-    staged: &mut bool,
 ) -> Result<()> {
     match op {
         GraphUpdateOperation::InsertData { data } => {
@@ -494,7 +479,6 @@ fn run_op(
                         GraphName::NamedNode(n) => oxrdf::GraphName::NamedNode(n.clone()),
                     },
                 );
-                *staged = true;
                 let ids = txn.encode_quad(&quad, &mut labels)?;
                 if txn.insert(ids)? {
                     stats.inserted += 1;
@@ -520,7 +504,6 @@ fn run_op(
                     GraphName::NamedNode(n) => txn.lookup_term(&Term::NamedNode(n.clone())),
                 };
                 if let (Some(s), Some(p), Some(o), Some(g)) = (s, p, o, g) {
-                    *staged = true;
                     if txn.delete([s, p, o, g])? {
                         stats.deleted += 1;
                     }
@@ -546,23 +529,14 @@ fn run_op(
             using,
             pattern,
         } => {
-            run_delete_insert(
-                txn,
-                delete,
-                insert,
-                using.as_ref(),
-                pattern,
-                req,
-                stats,
-                staged,
-            )?;
+            run_delete_insert(txn, delete, insert, using.as_ref(), pattern, req, stats)?;
         }
         GraphUpdateOperation::Load {
             silent,
             source,
             destination,
         } => {
-            let r = load(txn, source, destination, *silent, stats, req, staged);
+            let r = load(txn, source, destination, *silent, stats, req);
             // SILENT hides failures of the source, not a refusal, a spent budget or the
             // end of the request
             if matches!(
@@ -625,7 +599,6 @@ fn run_op(
                                         req.check()?;
                                     }
                                     seen += 1;
-                                    *staged = true;
                                     if txn.delete(Perm::Gspo.to_quad(&b.key(i)))? {
                                         stats.deleted += 1;
                                     }
@@ -636,7 +609,6 @@ fn run_op(
                                     req.check()?;
                                 }
                                 seen += 1;
-                                *staged = true;
                                 if txn.delete(Perm::Gspo.to_quad(&k))? {
                                     stats.deleted += 1;
                                 }
@@ -1018,6 +990,104 @@ struct HoistedConst<'a> {
     txn_id: Option<Id>,
 }
 
+/// Validate that every blank node inside `term` (recursively for triple terms) is a
+/// stored blank node label accepted by `parse_bnode_label`, matching `WriteTxn::intern`.
+fn check_stored_bnodes(term: oxrdf::TermRef<'_>) -> Result<()> {
+    match term {
+        oxrdf::TermRef::BlankNode(b) => {
+            if crate::store::parse_bnode_label(b.as_str()).is_none() {
+                return Err(Error::invalid(format!(
+                    "the blank node _:{} is not a stored blank node and cannot be written as one",
+                    b.as_str()
+                )));
+            }
+            Ok(())
+        }
+        oxrdf::TermRef::Triple(t) => {
+            if let oxrdf::NamedOrBlankNodeRef::BlankNode(b) = t.subject.as_ref() {
+                check_stored_bnodes(oxrdf::TermRef::BlankNode(b))?;
+            }
+            check_stored_bnodes(t.object.as_ref())
+        }
+        oxrdf::TermRef::NamedNode(_) | oxrdf::TermRef::Literal(_) => Ok(()),
+    }
+}
+
+/// Intern a borrowed term into `txn` using the pre-admitted `key_buf` + `key_charge`
+/// without allocating an unadmitted temporary key `Vec`.
+fn intern_term_ref_admitted(
+    txn: &mut WriteTxn<'_>,
+    term: oxrdf::TermRef<'_>,
+    key_buf: &mut Vec<u8>,
+    key_charge: &super::ctx::Charge<'_>,
+) -> Result<Id> {
+    match term {
+        oxrdf::TermRef::BlankNode(b) => {
+            crate::store::parse_bnode_label(b.as_str()).ok_or_else(|| {
+                Error::invalid(format!(
+                    "the blank node _:{} is not a stored blank node and cannot be written as one",
+                    b.as_str()
+                ))
+            })
+        }
+        oxrdf::TermRef::Literal(l) => {
+            if let Some(id) = crate::id::inline_literal(l.value(), l.datatype().as_str()) {
+                return Ok(id);
+            }
+            let len = crate::id::term_key_len(term)
+                .ok_or_else(|| Error::invalid("term key length overflow"))?;
+            if key_buf.capacity() < len {
+                let next_cap = len.next_power_of_two().max(len);
+                key_charge.resize(next_cap as u64)?;
+                key_buf.clear();
+                key_buf.reserve_exact(next_cap);
+            }
+            key_buf.clear();
+            crate::id::write_term_ref_key(term, key_buf);
+            txn.intern_key(key_buf)
+        }
+        oxrdf::TermRef::NamedNode(_) => {
+            let len = crate::id::term_key_len(term)
+                .ok_or_else(|| Error::invalid("term key length overflow"))?;
+            if key_buf.capacity() < len {
+                let next_cap = len.next_power_of_two().max(len);
+                key_charge.resize(next_cap as u64)?;
+                key_buf.clear();
+                key_buf.reserve_exact(next_cap);
+            }
+            key_buf.clear();
+            crate::id::write_term_ref_key(term, key_buf);
+            txn.intern_key(key_buf)
+        }
+        oxrdf::TermRef::Triple(_) => {
+            let mut depth = 0usize;
+            let mut cur = term;
+            while let oxrdf::TermRef::Triple(triple) = cur {
+                depth += 1;
+                if depth > crate::nesting::MAX_TRIPLE_TERMS {
+                    return Err(Error::invalid(format!(
+                        "triple term nested deeper than {} levels",
+                        crate::nesting::MAX_TRIPLE_TERMS
+                    )));
+                }
+                cur = triple.object.as_ref();
+            }
+            check_stored_bnodes(term)?;
+            let len = crate::id::term_key_len(term)
+                .ok_or_else(|| Error::invalid("term key length overflow"))?;
+            if key_buf.capacity() < len {
+                let next_cap = len.next_power_of_two().max(len);
+                key_charge.resize(next_cap as u64)?;
+                key_buf.clear();
+                key_buf.reserve_exact(next_cap);
+            }
+            key_buf.clear();
+            crate::id::write_term_ref_key(term, key_buf);
+            txn.intern_key(key_buf)
+        }
+    }
+}
+
 impl HoistedConst<'_> {
     #[inline]
     fn intern(
@@ -1025,47 +1095,11 @@ impl HoistedConst<'_> {
         txn: &mut WriteTxn<'_>,
         key_buf: &mut Vec<u8>,
         key_charge: &super::ctx::Charge<'_>,
-        staged: &mut bool,
     ) -> Result<Id> {
         if let Some(id) = self.txn_id {
             return Ok(id);
         }
-        *staged = true;
-        let id = match &self.term {
-            ConstTerm::NamedNode(n) => {
-                let term = oxrdf::TermRef::NamedNode(n.as_ref());
-                let len = crate::id::term_key_len(term)
-                    .ok_or_else(|| Error::invalid("term key length overflow"))?;
-                if key_buf.capacity() < len {
-                    let next_cap = len.next_power_of_two().max(len);
-                    key_charge.resize(next_cap as u64)?;
-                    key_buf.clear();
-                    key_buf.reserve_exact(next_cap);
-                }
-                key_buf.clear();
-                crate::id::write_term_ref_key(term, key_buf);
-                txn.intern_key(key_buf)?
-            }
-            ConstTerm::Literal(l) => {
-                if let Some(id) = crate::id::inline_literal(l.value(), l.datatype().as_str()) {
-                    id
-                } else {
-                    let term = oxrdf::TermRef::Literal(l.as_ref());
-                    let len = crate::id::term_key_len(term)
-                        .ok_or_else(|| Error::invalid("term key length overflow"))?;
-                    if key_buf.capacity() < len {
-                        let next_cap = len.next_power_of_two().max(len);
-                        key_charge.resize(next_cap as u64)?;
-                        key_buf.clear();
-                        key_buf.reserve_exact(next_cap);
-                    }
-                    key_buf.clear();
-                    crate::id::write_term_ref_key(term, key_buf);
-                    txn.intern_key(key_buf)?
-                }
-            }
-            ConstTerm::Owned(t) => txn.intern(t)?,
-        };
+        let id = intern_term_ref_admitted(txn, self.term.as_term_ref(), key_buf, key_charge)?;
         self.txn_id = Some(id);
         Ok(id)
     }
@@ -1187,18 +1221,24 @@ fn ground_triple_has_var(
     Ok(term_has_var(&tp.subject, poll)? || term_has_var(&tp.object, poll)?)
 }
 
-fn register_term_pattern_vars(ctx: &Ctx, tp: &TermPattern, poll: &mut Poll<'_>) -> Result<()> {
+fn register_term_pattern_vars(
+    ctx: &Ctx,
+    tp: &TermPattern,
+    var_charge: &super::ctx::Charge<'_>,
+    var_bytes: &mut u64,
+    poll: &mut Poll<'_>,
+) -> Result<()> {
     poll.tick()?;
     match tp {
         TermPattern::Variable(v) => {
-            let _ = ctx.var(v.as_str());
+            let _ = ctx.var_admitted(v.as_str(), var_charge, var_bytes)?;
         }
         TermPattern::Triple(t) => {
-            register_term_pattern_vars(ctx, &t.subject, poll)?;
+            register_term_pattern_vars(ctx, &t.subject, var_charge, var_bytes, poll)?;
             if let NamedNodePattern::Variable(v) = &t.predicate {
-                let _ = ctx.var(v.as_str());
+                let _ = ctx.var_admitted(v.as_str(), var_charge, var_bytes)?;
             }
-            register_term_pattern_vars(ctx, &t.object, poll)?;
+            register_term_pattern_vars(ctx, &t.object, var_charge, var_bytes, poll)?;
         }
         TermPattern::NamedNode(_) | TermPattern::BlankNode(_) | TermPattern::Literal(_) => {}
     }
@@ -1233,6 +1273,40 @@ fn insert_bnode_label<'a>(
     let slot = *num_slots;
     *num_slots += 1;
     bnode_labels.insert(label, slot);
+    Ok(slot)
+}
+
+/// Insert a blank-node label that must be copied into an owned `String` (such as a label
+/// parsed from a CDT literal), pre-admitting both the string bytes and any hash-table
+/// growth BEFORE allocating the owned `String`.
+fn insert_bnode_label_borrowed<'a>(
+    label: &str,
+    bnode_labels: &mut FxHashMap<Cow<'a, str>, usize>,
+    num_slots: &mut usize,
+    charge: &super::ctx::Charge<'_>,
+    retained_other: &mut u64,
+) -> Result<usize> {
+    if let Some(&slot) = bnode_labels.get(label) {
+        return Ok(slot);
+    }
+    let owned_add = label.len() as u64;
+    let next_other = retained_other.saturating_add(owned_add);
+    if bnode_labels.len() < bnode_labels.capacity() {
+        if owned_add > 0 {
+            charge.resize(next_other.saturating_add(
+                hash_map_table_bytes::<Cow<'a, str>, usize>(bnode_labels.capacity()),
+            ))?;
+        }
+    } else {
+        reserve_map_one(bnode_labels, charge, next_other)?;
+    }
+    let mut owned = String::new();
+    owned.reserve_exact(label.len());
+    owned.push_str(label);
+    *retained_other = next_other;
+    let slot = *num_slots;
+    *num_slots += 1;
+    bnode_labels.insert(Cow::Owned(owned), slot);
     Ok(slot)
 }
 
@@ -1294,11 +1368,17 @@ fn term_pattern_is_constant(t: &TermPattern, poll: &mut Poll<'_>) -> Result<bool
     }
 }
 
-fn make_var_ref(ctx: &Ctx, name: &str, bound_ids: &[(&str, Id)]) -> VarRef {
-    VarRef {
-        var: ctx.var(name),
+fn make_var_ref(
+    ctx: &Ctx,
+    name: &str,
+    bound_ids: &[(&str, Id)],
+    var_charge: &super::ctx::Charge<'_>,
+    var_bytes: &mut u64,
+) -> Result<VarRef> {
+    Ok(VarRef {
+        var: ctx.var_admitted(name, var_charge, var_bytes)?,
         initial: bound_ids.iter().position(|(n, _)| *n == name),
-    }
+    })
 }
 
 /// Admit `delta` additional retained bytes onto `charge` and update `total`.
@@ -1313,12 +1393,15 @@ fn admit_retained(charge: &super::ctx::Charge<'_>, total: &mut u64, delta: u64) 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_delete_template(
     ctx: &Ctx,
     delete: &[GroundQuadPattern],
     bound_ids: &[(&str, Id)],
     template_charge: &super::ctx::Charge<'_>,
     retained_bytes: &mut u64,
+    var_charge: &super::ctx::Charge<'_>,
+    var_bytes: &mut u64,
     poll: &mut Poll<'_>,
 ) -> Result<Vec<CompiledDeleteQuad>> {
     let scratch_charge = ctx.charge(0)?;
@@ -1331,9 +1414,13 @@ fn compile_delete_template(
         poll.tick()?;
         let mut compile_term = |t: &GroundTermPattern| -> Result<DeleteTerm> {
             match t {
-                GroundTermPattern::Variable(v) => {
-                    Ok(DeleteTerm::Var(make_var_ref(ctx, v.as_str(), bound_ids)))
-                }
+                GroundTermPattern::Variable(v) => Ok(DeleteTerm::Var(make_var_ref(
+                    ctx,
+                    v.as_str(),
+                    bound_ids,
+                    var_charge,
+                    var_bytes,
+                )?)),
                 GroundTermPattern::NamedNode(n) => Ok(DeleteTerm::Const(lookup_term_ref_admitted(
                     ctx,
                     oxrdf::TermRef::NamedNode(n.as_ref()),
@@ -1375,7 +1462,7 @@ fn compile_delete_template(
                         let pat_bytes = ground_triple_pattern_bytes(tp);
                         admit_retained(template_charge, retained_bytes, pat_bytes)?;
                         let pat = ground_pattern_to_term_pattern(tp);
-                        register_term_pattern_vars(ctx, &pat, poll)?;
+                        register_term_pattern_vars(ctx, &pat, var_charge, var_bytes, poll)?;
                         Ok(DeleteTerm::Triple(pat))
                     }
                 }
@@ -1391,9 +1478,13 @@ fn compile_delete_template(
                 &scratch_charge,
                 0,
             )?),
-            NamedNodePattern::Variable(v) => {
-                DeleteNamed::Var(make_var_ref(ctx, v.as_str(), bound_ids))
-            }
+            NamedNodePattern::Variable(v) => DeleteNamed::Var(make_var_ref(
+                ctx,
+                v.as_str(),
+                bound_ids,
+                var_charge,
+                var_bytes,
+            )?),
         };
         let graph = match &q.graph_name {
             GraphNamePattern::DefaultGraph => DeleteGraph::Const(Some(Id::DEFAULT_GRAPH)),
@@ -1404,9 +1495,13 @@ fn compile_delete_template(
                 &scratch_charge,
                 0,
             )?),
-            GraphNamePattern::Variable(v) => {
-                DeleteGraph::Var(make_var_ref(ctx, v.as_str(), bound_ids))
-            }
+            GraphNamePattern::Variable(v) => DeleteGraph::Var(make_var_ref(
+                ctx,
+                v.as_str(),
+                bound_ids,
+                var_charge,
+                var_bytes,
+            )?),
         };
         let cannot_emit = matches!(subject, DeleteTerm::Const(None))
             || matches!(predicate, DeleteNamed::Const(None))
@@ -1431,6 +1526,8 @@ struct InsertCompiler<'a, 'c> {
     bound_ids: &'c [(&'c str, Id)],
     template_charge: &'c super::ctx::Charge<'c>,
     retained_bytes: &'c mut u64,
+    var_charge: &'c super::ctx::Charge<'c>,
+    var_bytes: &'c mut u64,
     compile_scratch: super::ctx::Charge<'c>,
     key_buf: Vec<u8>,
     const_index: FxHashMap<ConstTerm<'a>, usize>,
@@ -1512,7 +1609,9 @@ impl<'a, 'c> InsertCompiler<'a, 'c> {
                 self.ctx,
                 v.as_str(),
                 self.bound_ids,
-            ))),
+                self.var_charge,
+                self.var_bytes,
+            )?)),
             TermPattern::BlankNode(b) => {
                 let slot = insert_bnode_label(
                     Cow::Borrowed(b.as_str()),
@@ -1532,34 +1631,26 @@ impl<'a, 'c> InsertCompiler<'a, 'c> {
             }
             TermPattern::Literal(l) => {
                 if super::cdt::may_name_bnodes(l) {
-                    let mut saw_bnode = false;
-                    let mut cdt_err: Option<Error> = None;
-                    let relabeled = super::cdt::relabel_literal(l, &mut |b| {
-                        if cdt_err.is_some() {
-                            return String::new();
-                        }
-                        if let Err(err) = poll.tick() {
-                            cdt_err = Some(err);
-                            return String::new();
-                        }
-                        saw_bnode = true;
-                        if !self.bnode_labels.contains_key(b)
-                            && let Err(err) = insert_bnode_label(
-                                Cow::Owned(b.to_string()),
-                                &mut self.bnode_labels,
-                                &mut self.num_bnode_slots,
-                                self.template_charge,
-                                self.retained_bytes,
-                            )
-                        {
-                            cdt_err = Some(err);
-                        }
-                        String::new()
-                    });
-                    if let Some(err) = cdt_err {
-                        return Err(err);
-                    }
-                    if relabeled.is_some() && saw_bnode {
+                    let bnode_labels = &mut self.bnode_labels;
+                    let num_bnode_slots = &mut self.num_bnode_slots;
+                    let template_charge = self.template_charge;
+                    let retained_bytes = &mut *self.retained_bytes;
+                    let saw_bnode = super::cdt::visit_bnodes_admitted(
+                        self.ctx,
+                        l,
+                        &mut || poll.tick(),
+                        &mut |b| {
+                            insert_bnode_label_borrowed(
+                                b,
+                                bnode_labels,
+                                num_bnode_slots,
+                                template_charge,
+                                retained_bytes,
+                            )?;
+                            Ok(())
+                        },
+                    )?;
+                    if saw_bnode {
                         return Ok(InsertTerm::CdtLiteral(l));
                     }
                 }
@@ -1571,19 +1662,13 @@ impl<'a, 'c> InsertCompiler<'a, 'c> {
             }
             t @ TermPattern::Triple(_) => {
                 if term_pattern_is_constant(t, poll)? {
-                    let est = term_pattern_bytes(t);
-                    let scratch_base = self
-                        .scratch_owned_bytes
-                        .saturating_add(hash_map_table_bytes::<ConstTerm<'a>, usize>(
-                            self.const_index.capacity(),
-                        ))
-                        .saturating_add(self.key_buf.capacity() as u64);
-                    self.compile_scratch
-                        .resize(scratch_base.saturating_add(est))?;
+                    // Keep credit for the instantiated ground triple alive across
+                    // `intern_const` (including key-buffer and `const_index` growth)
+                    // until ownership is transferred to `consts`/`const_index` or dropped.
+                    let _inst_charge = self.ctx.charge(term_pattern_bytes(t))?;
                     let inst = super::instantiate(t, &mut |_| None, &mut |_| {
                         unreachable!("constant triple pattern has no blank nodes")
                     });
-                    self.compile_scratch.resize(scratch_base)?;
                     match inst {
                         Some(term) => {
                             let idx = self.intern_const(ConstTerm::Owned(term))?;
@@ -1595,7 +1680,7 @@ impl<'a, 'c> InsertCompiler<'a, 'c> {
                         None => Ok(InsertTerm::InvalidConst),
                     }
                 } else {
-                    register_term_pattern_vars(self.ctx, t, poll)?;
+                    register_term_pattern_vars(self.ctx, t, self.var_charge, self.var_bytes, poll)?;
                     register_term_pattern_bnodes(
                         t,
                         &mut self.bnode_labels,
@@ -1618,6 +1703,8 @@ fn compile_insert_template<'a, 'c>(
     bound_ids: &'c [(&'c str, Id)],
     template_charge: &'c super::ctx::Charge<'c>,
     retained_bytes: &'c mut u64,
+    var_charge: &'c super::ctx::Charge<'c>,
+    var_bytes: &'c mut u64,
     poll: &mut Poll<'_>,
 ) -> Result<CompiledInsertTemplate<'a>> {
     let quads_bytes =
@@ -1632,6 +1719,8 @@ fn compile_insert_template<'a, 'c>(
         bound_ids,
         template_charge,
         retained_bytes,
+        var_charge,
+        var_bytes,
         compile_scratch: ctx.charge(0)?,
         key_buf: Vec::new(),
         const_index: FxHashMap::default(),
@@ -1650,18 +1739,26 @@ fn compile_insert_template<'a, 'c>(
             NamedNodePattern::NamedNode(n) => {
                 InsertNamed::Const(compiler.intern_const(ConstTerm::NamedNode(n))?)
             }
-            NamedNodePattern::Variable(v) => {
-                InsertNamed::Var(make_var_ref(ctx, v.as_str(), bound_ids))
-            }
+            NamedNodePattern::Variable(v) => InsertNamed::Var(make_var_ref(
+                ctx,
+                v.as_str(),
+                bound_ids,
+                compiler.var_charge,
+                compiler.var_bytes,
+            )?),
         };
         let graph = match &q.graph_name {
             GraphNamePattern::DefaultGraph => InsertGraph::DefaultGraph,
             GraphNamePattern::NamedNode(n) => {
                 InsertGraph::Const(compiler.intern_const(ConstTerm::NamedNode(n))?)
             }
-            GraphNamePattern::Variable(v) => {
-                InsertGraph::Var(make_var_ref(ctx, v.as_str(), bound_ids))
-            }
+            GraphNamePattern::Variable(v) => InsertGraph::Var(make_var_ref(
+                ctx,
+                v.as_str(),
+                bound_ids,
+                compiler.var_charge,
+                compiler.var_bytes,
+            )?),
         };
 
         let check_subject_kind = matches!(subject, InsertTerm::Var(_));
@@ -1805,6 +1902,8 @@ fn compile_delete_insert<'a>(
     bound_ids: &[(&str, Id)],
     bnodes_disjoint: bool,
     template_charge: &super::ctx::Charge<'_>,
+    var_charge: &super::ctx::Charge<'_>,
+    var_bytes: &mut u64,
     poll: &mut Poll<'_>,
 ) -> Result<CompiledOp<'a>> {
     poll.check()?;
@@ -1815,6 +1914,8 @@ fn compile_delete_insert<'a>(
         bound_ids,
         template_charge,
         &mut retained_bytes,
+        var_charge,
+        var_bytes,
         poll,
     )?;
     let compiled_insert = compile_insert_template(
@@ -1823,6 +1924,8 @@ fn compile_delete_insert<'a>(
         bound_ids,
         template_charge,
         &mut retained_bytes,
+        var_charge,
+        var_bytes,
         poll,
     )?;
     let row_bnode_bytes = (compiled_insert.num_bnode_slots as u64)
@@ -1872,7 +1975,9 @@ fn resolve_var_name(
     row: usize,
     bound_ids: &[(&str, Id)],
 ) -> Option<Id> {
-    if let Some(c) = col_map.get(ctx.var(name) as usize).copied().flatten() {
+    if let Some(var) = ctx.find_var(name)
+        && let Some(c) = col_map.get(var as usize).copied().flatten()
+    {
         let id = table.cols[c][row];
         if !id.is_undef() {
             return Some(id);
@@ -1885,44 +1990,44 @@ fn resolve_var_name(
 }
 
 #[inline]
-fn get_bnode_slot(
-    txn: &mut WriteTxn<'_>,
-    slots: &mut [Option<Id>],
-    slot: usize,
-    staged: &mut bool,
-) -> Id {
+fn get_bnode_slot(txn: &mut WriteTxn<'_>, slots: &mut [Option<Id>], slot: usize) -> Id {
     if let Some(id) = slots[slot] {
         id
     } else {
-        *staged = true;
         let id = txn.new_bnode();
         slots[slot] = Some(id);
         id
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn to_store_id(
     txn: &mut WriteTxn<'_>,
     minted: &mut Minted,
     minted_charge: &super::ctx::Charge<'_>,
+    intern_key_buf: &mut Vec<u8>,
+    intern_key_charge: &super::ctx::Charge<'_>,
     ctx: &Ctx,
     poll: &mut Poll<'_>,
     id: Id,
-    staged: &mut bool,
 ) -> Result<Option<Id>> {
     Ok(match id.tag() {
         Tag::Local => {
             let decode = ctx.charge(0)?;
             match ctx.term_checked_into(id, &decode)? {
                 Some(t) => {
-                    let t = minted.stored(txn, minted_charge, poll, &t, staged)?;
-                    *staged = true;
-                    Some(txn.intern(&t)?)
+                    let stored = minted.stored(txn, ctx, minted_charge, poll, &t)?;
+                    Some(intern_term_ref_admitted(
+                        txn,
+                        stored.term.as_ref().into(),
+                        intern_key_buf,
+                        intern_key_charge,
+                    )?)
                 }
                 None => None,
             }
         }
-        Tag::BNode => Some(minted.id(txn, minted_charge, id, staged)?),
+        Tag::BNode => Some(minted.id(txn, minted_charge, id)?),
         _ => Some(id),
     })
 }
@@ -1933,6 +2038,8 @@ fn resolve_insert_var(
     txn: &mut WriteTxn<'_>,
     minted: &mut Minted,
     minted_charge: &super::ctx::Charge<'_>,
+    intern_key_buf: &mut Vec<u8>,
+    intern_key_charge: &super::ctx::Charge<'_>,
     ctx: &Ctx,
     poll: &mut Poll<'_>,
     vr: VarRef,
@@ -1941,12 +2048,20 @@ fn resolve_insert_var(
     row: usize,
     bound_ids: &[(&str, Id)],
     initial_store: &mut [Option<Option<Id>>],
-    staged: &mut bool,
 ) -> Result<Option<Id>> {
     if let Some(c) = col_map.get(vr.var as usize).copied().flatten() {
         let id = table.cols[c][row];
         if !id.is_undef() {
-            return to_store_id(txn, minted, minted_charge, ctx, poll, id, staged);
+            return to_store_id(
+                txn,
+                minted,
+                minted_charge,
+                intern_key_buf,
+                intern_key_charge,
+                ctx,
+                poll,
+                id,
+            );
         }
     }
     let Some(idx) = vr.initial else {
@@ -1959,10 +2074,11 @@ fn resolve_insert_var(
         txn,
         minted,
         minted_charge,
+        intern_key_buf,
+        intern_key_charge,
         ctx,
         poll,
         bound_ids[idx].1,
-        staged,
     )?;
     initial_store[idx] = Some(stored);
     Ok(stored)
@@ -1986,7 +2102,10 @@ fn push_pending_insert(
 #[allow(clippy::too_many_arguments)]
 fn eval_delete_term(
     ctx: &Ctx,
+    poll: &mut Poll<'_>,
     term: &DeleteTerm,
+    intern_key_buf: &mut Vec<u8>,
+    intern_key_charge: &super::ctx::Charge<'_>,
     table: &Table,
     col_map: &[Option<usize>],
     row: usize,
@@ -1996,6 +2115,10 @@ fn eval_delete_term(
         DeleteTerm::Const(id) => *id,
         DeleteTerm::Var(vr) => resolve_var(*vr, table, col_map, row, bound_ids),
         DeleteTerm::Triple(pat) => {
+            poll.tick()?;
+            // Admit copied pattern constants/structure before `instantiate`, decode
+            // variable terms into `decode`, and look up using the admitted `intern_key_buf`.
+            let _pat_charge = ctx.charge(term_pattern_bytes(pat))?;
             let decode = ctx.charge(0)?;
             let mut decode_err = None;
             let term = super::instantiate(
@@ -2015,7 +2138,12 @@ fn eval_delete_term(
             if let Some(err) = decode_err {
                 return Err(err);
             }
-            term.and_then(|t| ctx.snap.lookup_term(&t))
+            match term {
+                Some(t) => {
+                    lookup_term_ref_admitted(ctx, t.as_ref(), intern_key_buf, intern_key_charge, 0)?
+                }
+                None => None,
+            }
         }
     })
 }
@@ -2038,17 +2166,18 @@ fn eval_insert_term<'a>(
     row: usize,
     bound_ids: &[(&str, Id)],
     initial_store: &mut [Option<Option<Id>>],
-    staged: &mut bool,
 ) -> Result<Option<Id>> {
     Ok(match term {
         InsertTerm::Const { idx, .. } => {
-            Some(consts[*idx].intern(txn, intern_key_buf, intern_key_charge, staged)?)
+            Some(consts[*idx].intern(txn, intern_key_buf, intern_key_charge)?)
         }
         InsertTerm::InvalidConst => None,
         InsertTerm::Var(vr) => resolve_insert_var(
             txn,
             minted,
             minted_charge,
+            intern_key_buf,
+            intern_key_charge,
             ctx,
             poll,
             *vr,
@@ -2057,45 +2186,42 @@ fn eval_insert_term<'a>(
             row,
             bound_ids,
             initial_store,
-            staged,
         )?,
-        InsertTerm::BlankNode(slot) => Some(get_bnode_slot(txn, row_bnodes, *slot, staged)),
+        InsertTerm::BlankNode(slot) => Some(get_bnode_slot(txn, row_bnodes, *slot)),
         InsertTerm::CdtLiteral(l) => {
             // The labels inside a composite literal of the template name the
             // template's blank nodes, fresh per solution and shared across the row.
-            let mut cdt_err: Option<Error> = None;
-            let relabeled = super::cdt::relabel_literal(l, &mut |b| {
-                if cdt_err.is_some() {
-                    return b.to_string();
-                }
-                if let Err(err) = poll.tick() {
-                    cdt_err = Some(err);
-                    return b.to_string();
-                }
-                let id = match bnode_labels.get(b) {
-                    Some(&slot) => get_bnode_slot(txn, row_bnodes, slot, staged),
-                    None => {
-                        *staged = true;
-                        txn.new_bnode()
-                    }
-                };
-                crate::id::bnode_label(id.payload())
-            })
-            .unwrap_or_else(|| (*l).clone());
-            if let Some(err) = cdt_err {
-                return Err(err);
-            }
-            *staged = true;
-            Some(txn.intern(&Term::Literal(relabeled))?)
+            let relabeled =
+                super::cdt::relabel_literal_admitted(ctx, l, &mut || poll.tick(), &mut |b| {
+                    let id = match bnode_labels.get(b) {
+                        Some(&slot) => get_bnode_slot(txn, row_bnodes, slot),
+                        None => txn.new_bnode(),
+                    };
+                    Ok(crate::id::bnode_label(id.payload()))
+                })?;
+            let id = match relabeled {
+                Some(admitted) => intern_term_ref_admitted(
+                    txn,
+                    oxrdf::TermRef::Literal(admitted.literal.as_ref()),
+                    intern_key_buf,
+                    intern_key_charge,
+                )?,
+                None => intern_term_ref_admitted(
+                    txn,
+                    oxrdf::TermRef::Literal(l.as_ref()),
+                    intern_key_buf,
+                    intern_key_charge,
+                )?,
+            };
+            Some(id)
         }
         InsertTerm::Triple(pat) => {
+            poll.tick()?;
+            let _pat_charge = ctx.charge(term_pattern_bytes(pat))?;
             let mut bn = |b: &str| {
                 let id = match bnode_labels.get(b) {
-                    Some(&slot) => get_bnode_slot(txn, row_bnodes, slot, staged),
-                    None => {
-                        *staged = true;
-                        txn.new_bnode()
-                    }
+                    Some(&slot) => get_bnode_slot(txn, row_bnodes, slot),
+                    None => txn.new_bnode(),
                 };
                 Term::BlankNode(crate::store::bnode_for(id))
             };
@@ -2120,9 +2246,13 @@ fn eval_insert_term<'a>(
             }
             match term {
                 Some(term) => {
-                    let term = minted.stored(txn, minted_charge, poll, &term, staged)?;
-                    *staged = true;
-                    Some(txn.intern(&term)?)
+                    let stored = minted.stored(txn, ctx, minted_charge, poll, &term)?;
+                    Some(intern_term_ref_admitted(
+                        txn,
+                        stored.term.as_ref().into(),
+                        intern_key_buf,
+                        intern_key_charge,
+                    )?)
                 }
                 None => None,
             }
@@ -2139,7 +2269,6 @@ fn run_delete_insert(
     pattern: &GraphPattern,
     req: &Request<'_>,
     stats: &mut UpdateStats,
-    staged: &mut bool,
 ) -> Result<()> {
     // The WHERE clause reads a frozen snapshot of what the graph view's protections leave
     // visible, so mutations applied to `txn` during streaming never perturb the read.
@@ -2213,8 +2342,10 @@ fn run_delete_insert(
     // Template compilation and all template/column-map allocations are deferred until the
     // first nonempty batch and pre-admitted against `ctx` (and its `QueryPool` grant).
     let template_charge = ctx.charge(0)?;
+    let var_charge = ctx.charge(0)?;
+    let mut var_bytes = 0u64;
     let mut compiled: Option<CompiledOp<'_>> = None;
-    let col_map_charge = ctx.charge(0)?;
+    let mut col_map_charge = ctx.charge(0)?;
     let mut cached_vars: Option<Vec<VarId>> = None;
     let mut col_map: Vec<Option<usize>> = Vec::new();
 
@@ -2244,21 +2375,28 @@ fn run_delete_insert(
                     &bound_ids,
                     bnodes_disjoint,
                     &template_charge,
+                    &var_charge,
+                    &mut var_bytes,
                     &mut poll,
                 )?;
                 compiled = Some(c);
             }
             let op = compiled.as_mut().expect("compiled above");
             if cached_vars.as_deref() != Some(table.vars.as_slice()) {
+                // Allocate the replacement map and var vector under a fresh charge so
+                // the old backing remains covered by `col_map_charge` until dropped.
                 let bytes = (ctx.nvars() as u64)
                     .saturating_mul(std::mem::size_of::<Option<usize>>() as u64)
                     .saturating_add(
                         (table.vars.len() as u64)
                             .saturating_mul(std::mem::size_of::<VarId>() as u64),
                     );
-                col_map_charge.resize(bytes)?;
-                col_map = table.var_map(ctx.nvars());
-                cached_vars = Some(table.vars.clone());
+                let new_charge = ctx.charge(bytes)?;
+                let new_col_map = table.var_map(ctx.nvars());
+                let new_cached_vars = Some(table.vars.clone());
+                col_map = new_col_map;
+                cached_vars = new_cached_vars;
+                col_map_charge = new_charge;
             }
             for row in 0..table.len() {
                 poll.tick()?;
@@ -2273,21 +2411,40 @@ fn run_delete_insert(
                     if dq.cannot_emit && !dq.has_dynamic_triple {
                         continue;
                     }
-                    let s = eval_delete_term(&ctx, &dq.subject, table, &col_map, row, &bound_ids)?;
+                    let s = eval_delete_term(
+                        &ctx,
+                        &mut poll,
+                        &dq.subject,
+                        &mut intern_key_buf,
+                        &intern_key_charge,
+                        table,
+                        &col_map,
+                        row,
+                        &bound_ids,
+                    )?;
                     let p = match dq.predicate {
                         DeleteNamed::Const(id) => id,
                         DeleteNamed::Var(vr) => resolve_var(vr, table, &col_map, row, &bound_ids),
                     };
-                    let o = eval_delete_term(&ctx, &dq.object, table, &col_map, row, &bound_ids)?;
+                    let o = eval_delete_term(
+                        &ctx,
+                        &mut poll,
+                        &dq.object,
+                        &mut intern_key_buf,
+                        &intern_key_charge,
+                        table,
+                        &col_map,
+                        row,
+                        &bound_ids,
+                    )?;
                     let g = match dq.graph {
                         DeleteGraph::Const(id) => id,
                         DeleteGraph::Var(vr) => resolve_var(vr, table, &col_map, row, &bound_ids),
                     };
-                    if let (Some(s), Some(p), Some(o), Some(g)) = (s, p, o, g) {
-                        *staged = true;
-                        if txn.delete([s, p, o, g])? {
-                            stats.deleted += 1;
-                        }
+                    if let (Some(s), Some(p), Some(o), Some(g)) = (s, p, o, g)
+                        && txn.delete([s, p, o, g])?
+                    {
+                        stats.deleted += 1;
                     }
                 }
 
@@ -2319,7 +2476,6 @@ fn run_delete_insert(
                         row,
                         &bound_ids,
                         &mut initial_store,
-                        staged,
                     )?;
                     let o = eval_insert_term(
                         txn,
@@ -2338,19 +2494,19 @@ fn run_delete_insert(
                         row,
                         &bound_ids,
                         &mut initial_store,
-                        staged,
                     )?;
                     let p = match iq.predicate {
                         InsertNamed::Const(idx) => Some(op.insert.consts[idx].intern(
                             txn,
                             &mut intern_key_buf,
                             &intern_key_charge,
-                            staged,
                         )?),
                         InsertNamed::Var(vr) => resolve_insert_var(
                             txn,
                             &mut minted,
                             &minted_charge,
+                            &mut intern_key_buf,
+                            &intern_key_charge,
                             &ctx,
                             &mut poll,
                             vr,
@@ -2359,7 +2515,6 @@ fn run_delete_insert(
                             row,
                             &bound_ids,
                             &mut initial_store,
-                            staged,
                         )?,
                     };
                     let g = match iq.graph {
@@ -2368,12 +2523,13 @@ fn run_delete_insert(
                             txn,
                             &mut intern_key_buf,
                             &intern_key_charge,
-                            staged,
                         )?),
                         InsertGraph::Var(vr) => resolve_insert_var(
                             txn,
                             &mut minted,
                             &minted_charge,
+                            &mut intern_key_buf,
+                            &intern_key_charge,
                             &ctx,
                             &mut poll,
                             vr,
@@ -2382,7 +2538,6 @@ fn run_delete_insert(
                             row,
                             &bound_ids,
                             &mut initial_store,
-                            staged,
                         )?,
                     };
                     if iq.cannot_emit {
@@ -2405,7 +2560,6 @@ fn run_delete_insert(
                         continue;
                     }
                     if op.stream_inserts {
-                        *staged = true;
                         if txn.insert([s, p, o, g])? {
                             stats.inserted += 1;
                         }
@@ -2468,13 +2622,19 @@ fn run_delete_insert(
         if i % 1024 == 1023 {
             req.check()?;
         }
-        *staged = true;
         if txn.insert(q)? {
             stats.inserted += 1;
         }
     }
     drop(pending_ins_charge);
+    drop(var_charge);
     Ok(())
+}
+
+/// A term returned by [`Minted::stored`] paired with its retained memory charge.
+struct AdmittedTerm<'a, 'q> {
+    term: Cow<'a, Term>,
+    _charge: super::ctx::Charge<'q>,
 }
 
 /// The stored blank nodes that the minted blank nodes of one operation's solutions
@@ -2491,7 +2651,6 @@ impl Minted {
         txn: &mut WriteTxn<'_>,
         charge: &super::ctx::Charge<'_>,
         id: Id,
-        staged: &mut bool,
     ) -> Result<Id> {
         if id.payload() & Id::LOCAL_BNODE_BIT == 0 {
             return Ok(id);
@@ -2500,75 +2659,94 @@ impl Minted {
             return Ok(stored);
         }
         reserve_map_one(&mut self.0, charge, 0)?;
-        *staged = true;
         let stored = txn.new_bnode();
         self.0.insert(id.payload(), stored);
         Ok(stored)
     }
 
     /// `t` with the minted blank nodes inside its triple terms and composite literals
-    /// replaced by stored ones, pre-admitting map growth and propagating refusals.
-    fn stored(
+    /// replaced by stored ones, pre-admitting map growth and CDT/triple scratch and
+    /// propagating refusals and cancellation immediately.
+    fn stored<'a, 'q>(
         &mut self,
         txn: &mut WriteTxn<'_>,
+        ctx: &'q Ctx,
         charge: &super::ctx::Charge<'_>,
         poll: &mut Poll<'_>,
-        t: &Term,
-        staged: &mut bool,
-    ) -> Result<Term> {
+        t: &'a Term,
+    ) -> Result<AdmittedTerm<'a, 'q>> {
         poll.tick()?;
         match t {
             Term::BlankNode(b) => match crate::id::parse_bnode_payload(b.as_str()) {
-                Some(p) => Ok(Term::BlankNode(crate::store::bnode_for(self.id(
-                    txn,
-                    charge,
-                    Id::bnode(p),
-                    staged,
-                )?))),
-                None => Ok(t.clone()),
+                Some(p) => Ok(AdmittedTerm {
+                    term: Cow::Owned(Term::BlankNode(crate::store::bnode_for(self.id(
+                        txn,
+                        charge,
+                        Id::bnode(p),
+                    )?))),
+                    _charge: ctx.charge(0)?,
+                }),
+                None => Ok(AdmittedTerm {
+                    term: Cow::Borrowed(t),
+                    _charge: ctx.charge(0)?,
+                }),
             },
             Term::Triple(tr) => {
-                let s = match self.stored(txn, charge, poll, &tr.subject.clone().into(), staged)? {
-                    Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
-                    Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
-                    _ => unreachable!("a subject stays a subject"),
+                let out_charge = ctx.charge(owned_term_bytes(t))?;
+                let s = match &tr.subject {
+                    oxrdf::NamedOrBlankNode::BlankNode(b) => {
+                        match crate::id::parse_bnode_payload(b.as_str()) {
+                            Some(p) => oxrdf::NamedOrBlankNode::BlankNode(crate::store::bnode_for(
+                                self.id(txn, charge, Id::bnode(p))?,
+                            )),
+                            None => tr.subject.clone(),
+                        }
+                    }
+                    oxrdf::NamedOrBlankNode::NamedNode(n) => {
+                        oxrdf::NamedOrBlankNode::NamedNode(n.clone())
+                    }
                 };
-                let o = self.stored(txn, charge, poll, &tr.object, staged)?;
-                Ok(Term::Triple(Box::new(oxrdf::Triple::new(
+                let o_adm = self.stored(txn, ctx, charge, poll, &tr.object)?;
+                let rebuilt = Term::Triple(Box::new(oxrdf::Triple::new(
                     s,
                     tr.predicate.clone(),
-                    o,
-                ))))
+                    o_adm.term.into_owned(),
+                )));
+                out_charge.resize(owned_term_bytes(&rebuilt))?;
+                drop(o_adm._charge);
+                Ok(AdmittedTerm {
+                    term: Cow::Owned(rebuilt),
+                    _charge: out_charge,
+                })
             }
             // the labels inside a composite literal name blank nodes as the labels
             // outside it do. A label of no stored or minted node stays as it is.
             Term::Literal(l) => {
-                let mut relabel_err: Option<Error> = None;
-                let relabeled = super::cdt::relabel_literal(l, &mut |b| {
-                    if relabel_err.is_some() {
-                        return b.to_string();
-                    }
-                    if let Err(err) = poll.tick() {
-                        relabel_err = Some(err);
-                        return b.to_string();
-                    }
-                    match crate::id::parse_bnode_payload(b) {
-                        Some(p) => match self.id(txn, charge, Id::bnode(p), staged) {
-                            Ok(stored) => crate::id::bnode_label(stored.payload()),
-                            Err(err) => {
-                                relabel_err = Some(err);
-                                b.to_string()
+                let relabeled =
+                    super::cdt::relabel_literal_admitted(ctx, l, &mut || poll.tick(), &mut |b| {
+                        match crate::id::parse_bnode_payload(b) {
+                            Some(p) => {
+                                let stored = self.id(txn, charge, Id::bnode(p))?;
+                                Ok(crate::id::bnode_label(stored.payload()))
                             }
-                        },
-                        None => b.to_string(),
-                    }
-                });
-                if let Some(err) = relabel_err {
-                    return Err(err);
+                            None => Ok(b.to_string()),
+                        }
+                    })?;
+                match relabeled {
+                    Some(admitted) => Ok(AdmittedTerm {
+                        term: Cow::Owned(Term::Literal(admitted.literal)),
+                        _charge: admitted.charge,
+                    }),
+                    None => Ok(AdmittedTerm {
+                        term: Cow::Borrowed(t),
+                        _charge: ctx.charge(0)?,
+                    }),
                 }
-                Ok(relabeled.map_or_else(|| t.clone(), Term::Literal))
             }
-            t => Ok(t.clone()),
+            _ => Ok(AdmittedTerm {
+                term: Cow::Borrowed(t),
+                _charge: ctx.charge(0)?,
+            }),
         }
     }
 }
@@ -2896,7 +3074,6 @@ fn load(
     silent: bool,
     stats: &mut UpdateStats,
     req: &Request<'_>,
-    staged: &mut bool,
 ) -> Result<()> {
     let opts = req.opts;
     let url = source.as_str();
@@ -2922,7 +3099,7 @@ fn load(
         let name = path.display().to_string();
         let (codec, head) = crate::io::sniff_codec(&mut f, Some(&path), &name)?;
         let r = codec.reader(std::io::Cursor::new(head).chain(f), None)?;
-        return insert_parsed(txn, r, format, &name, &into, None, stats, req, staged);
+        return insert_parsed(txn, r, format, &name, &into, None, stats, req);
     }
     if opts.forbid_remote_load {
         return Err(Error::NotPermitted(
@@ -2976,7 +3153,6 @@ fn load(
         Some(policy.max_response_bytes),
         stats,
         req,
-        staged,
     )
     .map_err(|e| read_error(url, e))
 }
@@ -3003,7 +3179,6 @@ fn insert_parsed(
     expansion_limit: Option<u64>,
     stats: &mut UpdateStats,
     req: &Request<'_>,
-    staged: &mut bool,
 ) -> Result<()> {
     let mut labels = std::collections::HashMap::new();
     let mut held = Vec::new();
@@ -3013,7 +3188,6 @@ fn insert_parsed(
             req.check()?;
         }
         i += 1;
-        *staged = true;
         let ids = txn.encode_quad(&q, &mut labels)?;
         if into.silent {
             held.push(ids);
@@ -3268,7 +3442,7 @@ mod hoist_stream_differential_tests {
             GraphUpdateOperation::InsertData { .. }
             | GraphUpdateOperation::DeleteData { .. }
             | GraphUpdateOperation::Load { .. }
-            | GraphUpdateOperation::Create { .. } => run_op(txn, op, req, stats, &mut false),
+            | GraphUpdateOperation::Create { .. } => run_op(txn, op, req, stats),
             GraphUpdateOperation::Clear { graph, .. }
             | GraphUpdateOperation::Drop { graph, .. } => {
                 let view = txn.view();
@@ -3375,8 +3549,9 @@ mod hoist_stream_differential_tests {
                 };
                 let mut minted = Minted::default();
                 let minted_charge = ctx.charge(0)?;
+                let mut ref_key_buf = Vec::new();
+                let ref_key_charge = ctx.charge(0)?;
                 let mut poll = Poll::new(req, &ctx);
-                let mut ref_staged = false;
                 let mut dels = Vec::new();
                 let mut ins = Vec::new();
                 for i in 0..table.len() {
@@ -3459,10 +3634,11 @@ mod hoist_stream_differential_tests {
                                             txn,
                                             &mut minted,
                                             &minted_charge,
+                                            &mut ref_key_buf,
+                                            &ref_key_charge,
                                             &ctx,
                                             &mut poll,
                                             id,
-                                            &mut ref_staged,
                                         )?,
                                         None => None,
                                     },
@@ -3507,14 +3683,14 @@ mod hoist_stream_differential_tests {
                                         }
                                         match term {
                                             Some(term) => {
-                                                let term = minted.stored(
+                                                let stored = minted.stored(
                                                     txn,
+                                                    &ctx,
                                                     &minted_charge,
                                                     &mut poll,
                                                     &term,
-                                                    &mut ref_staged,
                                                 )?;
-                                                Some(txn.intern(&term)?)
+                                                Some(txn.intern(&stored.term)?)
                                             }
                                             None => None,
                                         }
@@ -3532,10 +3708,11 @@ mod hoist_stream_differential_tests {
                                     txn,
                                     &mut minted,
                                     &minted_charge,
+                                    &mut ref_key_buf,
+                                    &ref_key_charge,
                                     &ctx,
                                     &mut poll,
                                     id,
-                                    &mut ref_staged,
                                 )?,
                                 None => None,
                             },
@@ -3550,10 +3727,11 @@ mod hoist_stream_differential_tests {
                                     txn,
                                     &mut minted,
                                     &minted_charge,
+                                    &mut ref_key_buf,
+                                    &ref_key_charge,
                                     &ctx,
                                     &mut poll,
                                     id,
-                                    &mut ref_staged,
                                 )?,
                                 None => None,
                             },
@@ -3682,6 +3860,8 @@ mod hoist_stream_differential_tests {
             .map(|(n, t)| (n.as_str(), ctx.intern_outside_term(t)))
             .collect();
         let charge = ctx.charge(0).unwrap();
+        let var_charge = ctx.charge(0).unwrap();
+        let mut var_bytes = 0u64;
         let mut poll = Poll::ctx_only(&ctx);
         let has_init_bnode = opts
             .initial_bindings
@@ -3694,6 +3874,8 @@ mod hoist_stream_differential_tests {
             &bound_ids,
             !has_init_bnode,
             &charge,
+            &var_charge,
+            &mut var_bytes,
             &mut poll,
         )
         .unwrap()
@@ -4051,10 +4233,21 @@ mod hoist_stream_differential_tests {
         };
         let ctx = Ctx::new(store.snapshot());
         let charge = ctx.charge(0).unwrap();
+        let var_charge = ctx.charge(0).unwrap();
+        let mut var_bytes = 0u64;
         let mut retained = 0u64;
         let mut poll = Poll::ctx_only(&ctx);
-        let compiled =
-            compile_insert_template(&ctx, insert, &[], &charge, &mut retained, &mut poll).unwrap();
+        let compiled = compile_insert_template(
+            &ctx,
+            insert,
+            &[],
+            &charge,
+            &mut retained,
+            &var_charge,
+            &mut var_bytes,
+            &mut poll,
+        )
+        .unwrap();
         // Distinct constants: <urn:g>, <urn:p>, "same", <urn:s0>, "other" = 5.
         assert_eq!(compiled.consts.len(), 5);
         assert!(compiled.consts.iter().all(|c| c.txn_id.is_none()));
@@ -4690,22 +4883,69 @@ mod hoist_stream_differential_tests {
         //    for all 500 entries and BEFORE allocating 500 stored blank nodes.
         {
             let mut ctx = Ctx::new(store.snapshot());
-            ctx.mem_limit = 2048; // fits initial 16-entry table (~544 B), not 64/128-entry rehash
+            ctx.mem_limit = 2048;
             let charge = ctx.charge(0).unwrap();
             let mut poll = Poll::ctx_only(&ctx);
             let mut minted = Minted::default();
-            let mut staged = false;
             let mut txn = store.write();
             let start_bnode = txn.new_bnode().payload();
             txn.discard_terms().unwrap();
-            let res = minted.stored(&mut txn, &charge, &mut poll, &big_list, &mut staged);
+            let res = minted.stored(&mut txn, &ctx, &charge, &mut poll, &big_list);
             assert!(
                 matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-                "expected Memory refusal inside Minted::stored, got {res:?}"
+                "expected Memory refusal inside Minted::stored, got {:?}",
+                res.err()
             );
             assert!(
                 minted.0.len() < 100,
                 "Minted must refuse before growing to all 500 nodes, got {}",
+                minted.0.len()
+            );
+            let allocated = txn.new_bnode().payload() - start_bnode;
+            assert!(
+                allocated <= minted.0.len() as u64 + 1,
+                "must not allocate stored bnodes past refused resize (allocated={allocated}, map={})",
+                minted.0.len()
+            );
+            txn.discard_terms().unwrap();
+        }
+
+        // 1b. Give `ctx` enough room for CDT parse scratch + initial `Minted` table, but not
+        //     enough for `Minted` to rehash to all 500 entries — specifically verifies
+        //     `Minted::id` pre-admits map growth mid-CDT and stops allocating stored bnodes.
+        {
+            let cdt_scratch_only = {
+                let probe_ctx = Ctx::new(store.snapshot());
+                let mut probe_poll = Poll::ctx_only(&probe_ctx);
+                let _ = crate::sparql::cdt::visit_bnodes_admitted(
+                    &probe_ctx,
+                    match &big_list {
+                        Term::Literal(l) => l,
+                        _ => unreachable!(),
+                    },
+                    &mut || probe_poll.tick(),
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+                probe_ctx.mem_peak()
+            };
+            let mut ctx = Ctx::new(store.snapshot());
+            ctx.mem_limit = cdt_scratch_only.saturating_add(2048);
+            let charge = ctx.charge(0).unwrap();
+            let mut poll = Poll::ctx_only(&ctx);
+            let mut minted = Minted::default();
+            let mut txn = store.write();
+            let start_bnode = txn.new_bnode().payload();
+            txn.discard_terms().unwrap();
+            let res = minted.stored(&mut txn, &ctx, &charge, &mut poll, &big_list);
+            assert!(
+                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                "expected Memory refusal on Minted rehash inside CDT, got {:?}",
+                res.err()
+            );
+            assert!(
+                !minted.0.is_empty() && minted.0.len() < 100,
+                "expected Minted to insert initial entries then refuse rehash, got {}",
                 minted.0.len()
             );
             let allocated = txn.new_bnode().payload() - start_bnode;
@@ -4726,12 +4966,12 @@ mod hoist_stream_differential_tests {
             let charge = ctx.charge(0).unwrap();
             let mut poll = Poll::ctx_only(&ctx);
             let mut minted = Minted::default();
-            let mut staged = false;
             let mut txn = store.write();
-            let res = minted.stored(&mut txn, &charge, &mut poll, &big_list, &mut staged);
+            let res = minted.stored(&mut txn, &ctx, &charge, &mut poll, &big_list);
             assert!(
                 matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
-                "expected ServerMemory refusal inside Minted::stored, got {res:?}"
+                "expected ServerMemory refusal inside Minted::stored, got {:?}",
+                res.err()
             );
             txn.discard_terms().unwrap();
         }
@@ -4803,14 +5043,32 @@ mod hoist_stream_differential_tests {
         {
             let ctx = Ctx::new(store.snapshot());
             let charge = ctx.charge(0).unwrap();
+            let var_charge = ctx.charge(0).unwrap();
+            let mut var_bytes = 0u64;
             let mut poll = Poll::ctx_only(&ctx);
             let mut retained = 0u64;
-            let compiled_del =
-                compile_delete_template(&ctx, delete, &[], &charge, &mut retained, &mut poll)
-                    .unwrap();
-            let compiled_ins =
-                compile_insert_template(&ctx, insert, &[], &charge, &mut retained, &mut poll)
-                    .unwrap();
+            let compiled_del = compile_delete_template(
+                &ctx,
+                delete,
+                &[],
+                &charge,
+                &mut retained,
+                &var_charge,
+                &mut var_bytes,
+                &mut poll,
+            )
+            .unwrap();
+            let compiled_ins = compile_insert_template(
+                &ctx,
+                insert,
+                &[],
+                &charge,
+                &mut retained,
+                &var_charge,
+                &mut var_bytes,
+                &mut poll,
+            )
+            .unwrap();
             // Arm cancellation inside the live `delete × insert` pair loop (at tick 500)
             // and verify it trips on the next 1024-step boundary instead of scanning 2.25M pairs.
             let steps_before = poll.steps;
@@ -4934,5 +5192,472 @@ mod hoist_stream_differential_tests {
             "commit after post-batch cancellation must fail with Cancelled"
         );
         assert_eq!(store.head_commit(), head);
+    }
+
+    /// Round 2 Finding 1 (P1): Aborting a failed `update_in` latches ONLY the passed
+    /// `WriteTxn`'s own owner and never aborts a concurrent writer on `main` or a sibling
+    /// branch sharing the same dataset UUID on the same thread.
+    #[test]
+    fn sibling_branch_late_rows_refusal_does_not_abort_main_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let mut seed = String::from("INSERT DATA { ");
+        for i in 0..6_000 {
+            seed.push_str(&format!("<urn:s:{i}> <urn:p> {i} . "));
+        }
+        seed.push('}');
+        update(&main, &seed, &QueryOptions::default()).unwrap();
+
+        main.create_branch("sibling", &Default::default()).unwrap();
+        let sibling = main.branch("sibling").unwrap();
+        assert_eq!(
+            main.snapshot().dataset_id,
+            sibling.snapshot().dataset_id,
+            "main and sibling branch must share the same dataset UUID"
+        );
+        let sib_head = sibling.head_commit();
+
+        // Hold both `main_txn` and `sib_txn` open simultaneously on this thread.
+        let mut main_txn = main.write();
+        update_in(
+            &mut main_txn,
+            "INSERT DATA { <urn:main_only> <urn:status> \"kept\" }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+
+        let mut sib_txn = sibling.write();
+        let err = update_in(
+            &mut sib_txn,
+            "INSERT { ?s <urn:sib_out> ?o } WHERE { ?s <urn:p> ?o }",
+            &QueryOptions {
+                max_rows: Some(5_000),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows),
+            "expected Rows refusal on sibling branch, got {err:?}"
+        );
+        let sib_commit = sib_txn.commit();
+        assert!(
+            matches!(sib_commit, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows),
+            "sibling commit after partial failure must refuse with Rows, got {sib_commit:?}"
+        );
+        assert_eq!(sibling.head_commit(), sib_head);
+
+        // `main_txn` must remain completely unharmed and commit cleanly.
+        main_txn.commit().unwrap();
+        assert!(
+            query(
+                main.snapshot(),
+                "ASK { <urn:main_only> <urn:status> \"kept\" }",
+                &QueryOptions::default(),
+            )
+            .unwrap()
+            .boolean
+        );
+    }
+
+    /// Round 2 Finding 2 (P2): A no-op operation followed by a WHERE refusal leaves an
+    /// open caller `WriteTxn` committable (preserving prior caller mutations), while any
+    /// request that actually mutates quads, vocabulary, blank nodes, or deferred checks
+    /// aborts the caller transaction on failure.
+    #[test]
+    fn update_in_noop_before_refusal_preserves_caller_txn_while_real_mutation_aborts() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut seed = String::from("INSERT DATA { <urn:prior> <urn:p> 1 . ");
+        for i in 0..6_000 {
+            seed.push_str(&format!("<urn:n:{i}> <urn:p> {i} . "));
+        }
+        seed.push('}');
+        update(&store, &seed, &QueryOptions::default()).unwrap();
+
+        let rows_opts = QueryOptions {
+            max_rows: Some(5_000),
+            ..Default::default()
+        };
+
+        // 1. No-op DELETE DATA + streaming INSERT of only already-present quads using
+        //    already-interned terms, then batch 1 hits Rows refusal -> zero state changed
+        //    by the failed request, so caller's earlier staged insert commits cleanly.
+        {
+            let mut txn = store.write();
+            update_in(
+                &mut txn,
+                "INSERT DATA { <urn:caller1> <urn:keep> 1 }",
+                &QueryOptions::default(),
+            )
+            .unwrap();
+            let err = update_in(
+                &mut txn,
+                "DELETE DATA { <urn:absent> <urn:missing> 999 } ; \
+                 INSERT { ?s <urn:p> ?o } WHERE { ?s <urn:p> ?o }",
+                &rows_opts,
+            );
+            assert!(
+                matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows),
+                "expected Rows refusal, got {err:?}"
+            );
+            txn.commit().unwrap();
+            assert!(
+                query(
+                    store.snapshot(),
+                    "ASK { <urn:caller1> <urn:keep> 1 }",
+                    &QueryOptions::default(),
+                )
+                .unwrap()
+                .boolean
+            );
+        }
+
+        // 2. No-op INSERT DATA of an already-present quad (terms already in store) +
+        //    blocking WHERE Rows refusal -> caller's earlier staged insert commits cleanly.
+        {
+            let mut txn = store.write();
+            update_in(
+                &mut txn,
+                "INSERT DATA { <urn:caller2> <urn:keep> 2 }",
+                &QueryOptions::default(),
+            )
+            .unwrap();
+            let err = update_in(
+                &mut txn,
+                "INSERT DATA { <urn:prior> <urn:p> 1 } ; \
+                 INSERT { ?s <urn:p> ?o } WHERE { SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY ?o }",
+                &rows_opts,
+            );
+            assert!(
+                matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows),
+                "expected Rows refusal, got {err:?}"
+            );
+            txn.commit().unwrap();
+            assert!(
+                query(
+                    store.snapshot(),
+                    "ASK { <urn:caller2> <urn:keep> 2 }",
+                    &QueryOptions::default(),
+                )
+                .unwrap()
+                .boolean
+            );
+        }
+
+        // 3. Real mutation (DELETE DATA removing a present quad OR INSERT DATA adding a
+        //    new quad/term) followed by WHERE Rows refusal MUST abort `txn`.
+        let head = store.head_commit();
+        for (label, req) in [
+            (
+                "real_delete_then_refusal",
+                "DELETE DATA { <urn:prior> <urn:p> 1 } ; \
+                 INSERT { ?s <urn:p> ?o } WHERE { SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY ?o }",
+            ),
+            (
+                "real_insert_then_refusal",
+                "INSERT DATA { <urn:brand_new> <urn:p> 42 } ; \
+                 INSERT { ?s <urn:p> ?o } WHERE { SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY ?o }",
+            ),
+        ] {
+            let mut txn = store.write();
+            update_in(
+                &mut txn,
+                "INSERT DATA { <urn:caller_abort> <urn:keep> 3 }",
+                &QueryOptions::default(),
+            )
+            .unwrap();
+            let err = update_in(&mut txn, req, &rows_opts);
+            assert!(
+                matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows),
+                "{label}: expected Rows refusal, got {err:?}"
+            );
+            let commit_err = txn.commit();
+            assert!(
+                matches!(commit_err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows),
+                "{label}: commit must refuse with Rows, got {commit_err:?}"
+            );
+            assert_eq!(store.head_commit(), head, "{label}: head must not advance");
+        }
+    }
+
+    /// Round 2 Finding 3 (P2): Large CDT list containing a blank node is pre-admitted
+    /// before parsing/rewriting during both template compilation and template application,
+    /// under tight request `max_memory_bytes` and `QueryPool` caps (releasing all pool
+    /// credit on refusal).
+    #[test]
+    fn large_cdt_list_template_admitted_under_tight_caps() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut list = String::from("[");
+        for i in 0..1_000 {
+            list.push_str(&format!("{i}, "));
+        }
+        list.push_str("_:tail]");
+
+        let req = format!(
+            "PREFIX cdt: <http://w3id.org/awslabs/neptune/SPARQL-CDTs/> \
+             INSERT {{ <urn:s> <urn:list> \"{list}\"^^cdt:List }} WHERE {{}}"
+        );
+
+        let err = update(
+            &store,
+            &req,
+            &QueryOptions {
+                max_memory_bytes: Some(64 * 1024),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+            "expected Memory refusal on large CDT template literal, got {err:?}"
+        );
+        assert!(store.snapshot().is_empty());
+
+        let pool = QueryPool::new(64 * 1024);
+        let pool_opts = QueryOptions {
+            pool: Some(pool.clone()),
+            ..Default::default()
+        };
+        let err = update(&store, &req, &pool_opts);
+        assert!(
+            matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+            "expected ServerMemory refusal on large CDT template literal, got {err:?}"
+        );
+        assert!(store.snapshot().is_empty());
+        drop(pool_opts);
+        assert_eq!(
+            pool.granted(),
+            0,
+            "pool credit must be released after CDT template admission refusal"
+        );
+    }
+
+    /// Round 2 Finding 4 (P2): Template-only variables (`ctx.var_admitted`), dynamic
+    /// triple-term constant/key scratch, and multi-schema `col_map` replacement are
+    /// admitted cleanly and release all pool credit on exit or refusal.
+    #[test]
+    fn template_only_vars_dynamic_triples_and_col_map_replacement_admitted() {
+        let store = Store::in_memory(StoreOptions::default());
+        update(
+            &store,
+            "INSERT DATA { <urn:s> <urn:a> 1 ; <urn:b> 2 }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+
+        // 1. Many long template-only variable names under a tight memory/pool cap refuse
+        //    cleanly during `var_admitted` and release all pool credit.
+        let pad = "v".repeat(256);
+        let mut var_tmpl = String::from("INSERT { ");
+        for i in 0..300 {
+            var_tmpl.push_str(&format!("<urn:x> <urn:p> ?{pad}_{i} . "));
+        }
+        var_tmpl.push_str("} WHERE {}");
+
+        let err = update(
+            &store,
+            &var_tmpl,
+            &QueryOptions {
+                max_memory_bytes: Some(48 * 1024),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+            "expected Memory refusal for template-only variables, got {err:?}"
+        );
+
+        let pool = QueryPool::new(48 * 1024);
+        let pool_opts = QueryOptions {
+            pool: Some(pool.clone()),
+            ..Default::default()
+        };
+        let err = update(&store, &var_tmpl, &pool_opts);
+        assert!(
+            matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+            "expected ServerMemory refusal for template-only variables, got {err:?}"
+        );
+        drop(pool_opts);
+        assert_eq!(pool.granted(), 0);
+
+        // 2. Dynamic DELETE/INSERT triple terms with a large constant literal are admitted
+        //    under a tight cap and release pool credit on refusal.
+        let big_lit = "z".repeat(40 * 1024);
+        for (label, req) in [
+            (
+                "dynamic_delete_triple",
+                format!(
+                    "DELETE {{ <<( ?s <urn:p> \"{big_lit}\" )>> <urn:m> 1 }} \
+                     WHERE {{ ?s <urn:a> 1 }}"
+                ),
+            ),
+            (
+                "dynamic_insert_triple",
+                format!(
+                    "INSERT {{ <<( ?s <urn:p> \"{big_lit}\" )>> <urn:m> 1 }} \
+                     WHERE {{ ?s <urn:a> 1 }}"
+                ),
+            ),
+        ] {
+            let tpool = QueryPool::new(16 * 1024);
+            let topts = QueryOptions {
+                pool: Some(tpool.clone()),
+                ..Default::default()
+            };
+            let err = update(&store, &req, &topts);
+            assert!(
+                matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                "{label}: expected ServerMemory refusal, got {err:?}"
+            );
+            drop(topts);
+            assert_eq!(tpool.granted(), 0, "{label}: pool credit leaked");
+        }
+
+        // 3. Multi-schema UNION triggering `col_map`/`cached_vars` replacement releases
+        //    all pool credit cleanly.
+        let upool = QueryPool::new(4 * 1024 * 1024);
+        let uopts = QueryOptions {
+            pool: Some(upool.clone()),
+            ..Default::default()
+        };
+        let stats = update(
+            &store,
+            "INSERT { ?s <urn:seen> ?v1 ; <urn:seen2> ?v2 } \
+             WHERE { { ?s <urn:a> ?v1 } UNION { ?s <urn:b> ?v2 } }",
+            &uopts,
+        )
+        .unwrap();
+        assert_eq!(stats.inserted, 2);
+        drop(uopts);
+        assert_eq!(upool.granted(), 0);
+    }
+
+    /// Round 2 Finding 5 (P2): Cancellation is polled inside CDT parsing and serialization
+    /// and short-circuits immediately — including before the first blank-node callback on
+    /// a single large CDT literal.
+    #[test]
+    fn cancellation_polls_inside_large_cdt_parse_and_emit_before_first_bnode() {
+        let store = Store::in_memory(StoreOptions::default());
+
+        // Single large CDT list whose ONLY blank node is at the tail (after 3,000 items).
+        let mut tail_lex = String::from("[");
+        for i in 0..3_000 {
+            tail_lex.push_str(&format!("{i}, "));
+        }
+        tail_lex.push_str("_:tail]");
+        let tail_lit = Literal::new_typed_literal(
+            tail_lex.clone(),
+            NamedNode::new_unchecked(crate::sparql::cdt::LIST),
+        );
+
+        // 1. Direct `visit_bnodes_admitted`: cancel at tick 500 -> cancels inside CDT
+        //    parse BEFORE the first blank-node callback is ever invoked.
+        {
+            let ctx = Ctx::new(store.snapshot());
+            let mut poll = Poll::ctx_only(&ctx);
+            let mut bnode_callbacks = 0usize;
+            CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = Some((500, ctx.cancel.clone())));
+            let res = crate::sparql::cdt::visit_bnodes_admitted(
+                &ctx,
+                &tail_lit,
+                &mut || poll.tick(),
+                &mut |_| {
+                    bnode_callbacks += 1;
+                    Ok(())
+                },
+            );
+            CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = None);
+            assert!(
+                matches!(res, Err(Error::Cancelled)),
+                "expected Cancelled during CDT parse, got {res:?}"
+            );
+            assert_eq!(
+                bnode_callbacks, 0,
+                "must cancel during CDT parse before reaching tail blank node"
+            );
+            assert!(
+                poll.steps <= 2048,
+                "CDT parse must stop within bounded poll steps, ran {}",
+                poll.steps
+            );
+        }
+
+        // 2. Direct `relabel_literal_admitted`:
+        //    (a) cancel during parse before first blank-node callback;
+        //    (b) cancel during serialization (`list_lexical_checked`) after visiting a
+        //        leading blank node, stopping within bounded poll steps.
+        {
+            let ctx = Ctx::new(store.snapshot());
+            let mut poll = Poll::ctx_only(&ctx);
+            let mut callbacks = 0usize;
+            CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = Some((500, ctx.cancel.clone())));
+            let res = crate::sparql::cdt::relabel_literal_admitted(
+                &ctx,
+                &tail_lit,
+                &mut || poll.tick(),
+                &mut |b| {
+                    callbacks += 1;
+                    Ok(b.to_string())
+                },
+            );
+            CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = None);
+            assert!(matches!(res, Err(Error::Cancelled)));
+            assert_eq!(callbacks, 0);
+            assert!(poll.steps <= 2048);
+        }
+        {
+            let mut head_lex = String::from("[_:head");
+            for i in 0..3_000 {
+                head_lex.push_str(&format!(", {i}"));
+            }
+            head_lex.push(']');
+            let head_lit = Literal::new_typed_literal(
+                head_lex,
+                NamedNode::new_unchecked(crate::sparql::cdt::LIST),
+            );
+            let ctx = Ctx::new(store.snapshot());
+            let mut poll = Poll::ctx_only(&ctx);
+            let cancel_flag = ctx.cancel.clone();
+            let mut callbacks = 0usize;
+            let res = crate::sparql::cdt::relabel_literal_admitted(
+                &ctx,
+                &head_lit,
+                &mut || poll.tick(),
+                &mut |b| {
+                    callbacks += 1;
+                    // Arm cancellation after the leading blank node is rewritten so the
+                    // walk/serialization loop hits Cancelled within one bounded poll window.
+                    CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = Some((100, cancel_flag.clone())));
+                    Ok(format!("relabeled_{b}"))
+                },
+            );
+            CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = None);
+            assert!(
+                matches!(res, Err(Error::Cancelled)),
+                "expected Cancelled during CDT relabel/emit after head bnode"
+            );
+            assert_eq!(callbacks, 1);
+        }
+
+        // 3. End-to-end UPDATE with the single large CDT literal cancels cleanly and
+        //    leaves store & dvocab untouched.
+        let req = format!(
+            "PREFIX cdt: <http://w3id.org/awslabs/neptune/SPARQL-CDTs/> \
+             INSERT {{ <urn:s> <urn:l> \"{tail_lex}\"^^cdt:List }} WHERE {{}}"
+        );
+        let flag = Arc::new(AtomicBool::new(false));
+        CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = Some((500, flag.clone())));
+        let res = update(
+            &store,
+            &req,
+            &QueryOptions {
+                cancel: Some(flag),
+                ..Default::default()
+            },
+        );
+        CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = None);
+        assert!(
+            matches!(res, Err(Error::Cancelled)),
+            "expected Cancelled in end-to-end CDT update, got {res:?}"
+        );
+        assert!(store.snapshot().is_empty());
     }
 }

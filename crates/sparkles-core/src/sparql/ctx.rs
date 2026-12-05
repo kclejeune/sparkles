@@ -3479,6 +3479,53 @@ impl Ctx {
         (w.len() - 1) as VarId
     }
 
+    /// Look up an already-interned variable id without allocating.
+    pub(crate) fn find_var(&self, name: &str) -> Option<VarId> {
+        self.var_names
+            .read()
+            .iter()
+            .position(|n| n == name)
+            .map(|i| i as VarId)
+    }
+
+    /// Intern a variable name, pre-admitting newly allocated string bytes and
+    /// `var_names` table growth onto `charge` before allocating.
+    pub(crate) fn var_admitted(
+        &self,
+        name: &str,
+        charge: &Charge<'_>,
+        retained: &mut u64,
+    ) -> Result<VarId> {
+        if let Some(i) = self.var_names.read().iter().position(|n| n == name) {
+            return Ok(i as VarId);
+        }
+        let mut w = self.var_names.write();
+        if let Some(i) = w.iter().position(|n| n == name) {
+            return Ok(i as VarId);
+        }
+        let mut delta = name.len() as u64;
+        let grow_to = if w.len() == w.capacity() {
+            let next_cap = w.capacity().saturating_mul(2).max(4);
+            let added = next_cap.saturating_sub(w.capacity());
+            delta = delta.saturating_add((added as u64).saturating_mul(size_of::<String>() as u64));
+            Some(next_cap)
+        } else {
+            None
+        };
+        let next_retained = retained.saturating_add(delta);
+        charge.resize(next_retained)?;
+        if let Some(next_cap) = grow_to {
+            let cur_len = w.len();
+            w.reserve_exact(next_cap - cur_len);
+        }
+        let mut owned = String::new();
+        owned.reserve_exact(name.len());
+        owned.push_str(name);
+        w.push(owned);
+        *retained = next_retained;
+        Ok((w.len() - 1) as VarId)
+    }
+
     /// Intern a checked planner variable with its query-owned vector and text.
     pub(super) fn var_prepared(&self, name: &str, preparation: &Preparation) -> Result<VarId> {
         let find = |names: &[String]| -> Result<Option<VarId>> {
