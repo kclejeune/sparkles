@@ -29,8 +29,8 @@ enum Enc {
 
 /// An encoder writing one answer, with the state a format keeps across its rows.
 enum Running<'a> {
-    Tsv,
-    Csv,
+    Tsv(Tsv<'a>),
+    Csv(Csv<'a>),
     Json(Json<'a>),
     Xml(Xml<'a>),
 }
@@ -51,11 +51,11 @@ impl Enc {
         Ok(match self {
             Enc::Tsv => {
                 Tsv::header(out, vars).map_err(io)?;
-                Running::Tsv
+                Running::Tsv(Tsv::new(out.ctx()))
             }
             Enc::Csv => {
                 Csv::header(out, vars).map_err(io)?;
-                Running::Csv
+                Running::Csv(Csv::new(out.ctx()))
             }
             Enc::Json => {
                 let json = Json::new(out.ctx(), vars)?;
@@ -79,8 +79,8 @@ impl Running<'_> {
         width: usize,
     ) -> std::io::Result<()> {
         match self {
-            Running::Tsv => Tsv::row(out, row, width),
-            Running::Csv => Csv::row(out, row, width),
+            Running::Tsv(tsv) => tsv.row(out, row, width),
+            Running::Csv(csv) => csv.row(out, row, width),
             Running::Json(json) => json.row(out, row, width),
             Running::Xml(xml) => xml.row(out, row, width),
         }
@@ -88,7 +88,7 @@ impl Running<'_> {
 
     fn footer(&self, out: &mut Explicit<'_, '_>) -> std::io::Result<()> {
         match self {
-            Running::Tsv | Running::Csv => Ok(()),
+            Running::Tsv(_) | Running::Csv(_) => Ok(()),
             Running::Json(_) => Json::footer(out),
             Running::Xml(_) => Xml::footer(out),
         }

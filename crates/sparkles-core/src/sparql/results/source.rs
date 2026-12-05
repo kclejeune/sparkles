@@ -8,11 +8,13 @@
 //! Every source keeps its own checks, its own memory accounting and its own trailer, so
 //! that each writes the bytes it wrote before the writers were shared.
 
+use super::cache::{CachedSpan, FormatCache};
 use super::{
-    ChunkFailure, ChunkRow, DECODE_ROWS, Decoded, NativeJsonMetadata, NativeMemory, NativeMeta,
-    RowCharge, RowOut, json, output, prefetch_answer,
+    ChunkCachedRow, ChunkFailure, ChunkRow, DECODE_ROWS, Decoded, NativeJsonMetadata, NativeMemory,
+    NativeMeta, RowCharge, RowOut, json, output, prefetch_answer,
 };
 use crate::error::{Error, Result};
+use crate::id::Id;
 use crate::sparql::ctx::Ctx;
 use crate::sparql::{CursorStats, QueryKind, QueryResult};
 use oxrdf::Term;
@@ -22,11 +24,19 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// One decoded row: every cell of the row in column order, or only its bound cells with
-/// their columns, as the source decodes them.
+/// One bound cell of a row resolved against a per-format cache: either a pre-escaped
+/// slice already in the cache or a decoded term alongside its internal [`Id`].
+pub(super) enum CellView<'r> {
+    Cached(CachedSpan),
+    Term { id: Id, term: Cow<'r, Term> },
+}
+
+/// One decoded row: every cell of the row in column order, only its bound cells with
+/// their columns, or bound cells resolved against a per-format cache.
 pub(super) enum RowView<'r> {
     Dense(&'r [Option<Term>]),
     Sparse(&'r [(usize, Cow<'r, Term>)]),
+    Cells(&'r [(usize, CellView<'r>)]),
 }
 
 /// A batch of rows, decoded one at a time into the batch's buffer. A row's view lives
@@ -34,6 +44,7 @@ pub(super) enum RowView<'r> {
 pub(super) trait RowBatch {
     fn len(&self) -> usize;
     fn row(&mut self, i: usize) -> Result<RowView<'_>>;
+    fn row_cached(&mut self, i: usize, cache: &FormatCache<'_>) -> Result<RowView<'_>>;
 }
 
 /// The writer's side of [`SolutionSource::drive`]: it writes each batch the source hands
@@ -57,6 +68,11 @@ pub(super) trait SolutionSource {
     fn start(&mut self) -> Result<()>;
     /// The boolean of an ASK result.
     fn boolean(&self) -> Option<bool>;
+    /// Known upper bound on rows to emit when available, so 0/1-row answers can skip
+    /// initializing the per-format serialization cache.
+    fn known_rows(&self, _send: Option<usize>) -> Option<usize> {
+        None
+    }
     /// Hand the rows, `send` at most, to `visitor` one batch at a time, with the checks
     /// after the last.
     fn drive<V: BatchVisitor>(&mut self, send: Option<usize>, visitor: &mut V) -> Result<()>;
@@ -128,6 +144,19 @@ impl<const CONTROLS: bool> RowBatch for ScratchRows<'_, CONTROLS> {
         }
         Ok(RowView::Dense(terms))
     }
+
+    #[inline]
+    fn row_cached(&mut self, i: usize, cache: &FormatCache<'_>) -> Result<RowView<'_>> {
+        let ctx = &self.r.inner.ctx;
+        if CONTROLS {
+            ctx.check()?;
+        }
+        let cells = self.row.load_cached(i, cache)?;
+        if CONTROLS {
+            ctx.check()?;
+        }
+        Ok(RowView::Cells(cells))
+    }
 }
 
 /// One chunk of a large eager answer. A row's error is kept as the chunk's failure, and
@@ -140,6 +169,7 @@ struct ChunkRows<'a> {
     end: usize,
     /// the row last handed out, dropped before the next is decoded
     current: Option<ChunkRow<'a>>,
+    current_cached: Option<ChunkCachedRow<'a>>,
     /// the index of the row last asked for
     at: usize,
     /// the error came from decoding a row or from the prefetch thread, not the writer
@@ -153,6 +183,7 @@ impl RowBatch for ChunkRows<'_> {
 
     fn row(&mut self, i: usize) -> Result<RowView<'_>> {
         self.current = None;
+        self.current_cached = None;
         let index = self.start + i;
         self.at = index;
         if self.failure.failed() {
@@ -164,6 +195,27 @@ impl RowBatch for ChunkRows<'_> {
             Ok(row) => {
                 let row = self.current.insert(row);
                 Ok(RowView::Sparse(&row.terms))
+            }
+            Err(error) => {
+                self.row_failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn row_cached(&mut self, i: usize, cache: &FormatCache<'_>) -> Result<RowView<'_>> {
+        self.current = None;
+        self.current_cached = None;
+        let index = self.start + i;
+        self.at = index;
+        if self.failure.failed() {
+            self.row_failed = true;
+            return Err(Error::invalid("query output prefetch failed"));
+        }
+        match ChunkCachedRow::decode(self.r, self.d, index, cache) {
+            Ok(row) => {
+                let row = self.current_cached.insert(row);
+                Ok(RowView::Cells(&row.cells))
             }
             Err(error) => {
                 self.row_failed = true;
@@ -192,6 +244,12 @@ impl SolutionSource for EagerSolutions<'_> {
         (self.r.kind == QueryKind::Ask).then_some(self.r.boolean)
     }
 
+    fn known_rows(&self, send: Option<usize>) -> Option<usize> {
+        Some(send.map_or(self.r.inner.table.len(), |s| {
+            s.min(self.r.inner.table.len())
+        }))
+    }
+
     fn drive<V: BatchVisitor>(&mut self, send: Option<usize>, visitor: &mut V) -> Result<()> {
         let r = self.r;
         let n = send.map_or(r.inner.table.len(), |s| s.min(r.inner.table.len()));
@@ -215,11 +273,12 @@ impl SolutionSource for EagerSolutions<'_> {
             if ahead >= 2 && crate::index::io_hints() {
                 prefetch_answer(r, ahead)?;
             }
-            let mut rows = ScratchRows::<false> {
-                row: output::ScratchRow::new(r)?,
-                r,
-                n,
+            let row = if self.mode == EagerMode::Chunks {
+                output::ScratchRow::new_cached(r)?
+            } else {
+                output::ScratchRow::new(r)?
             };
+            let mut rows = ScratchRows::<false> { row, r, n };
             visitor.batch(&mut rows)?;
             drop(rows);
             return r.inner.ctx.check_memory_failure();
@@ -280,6 +339,7 @@ impl SolutionSource for EagerSolutions<'_> {
                     start,
                     end,
                     current: None,
+                    current_cached: None,
                     at: start,
                     row_failed: false,
                 };
@@ -397,7 +457,7 @@ pub(super) struct CursorSolutions<'c> {
 pub(super) struct CursorRows<'b> {
     // Rust drops fields in declaration order: the row's owned fallbacks go before the
     // reservation of their slots.
-    terms: Vec<(usize, Cow<'b, Term>)>,
+    cells: Vec<(usize, CellView<'b>)>,
     _row_storage: crate::sparql::ctx::OwnedCharge,
     cursor: &'b crate::sparql::QueryCursor,
     batch: &'b crate::sparql::QueryBatch,
@@ -415,10 +475,10 @@ impl<'b> CursorRows<'b> {
         len: usize,
     ) -> Result<Self> {
         let row_storage = cursor.charge(
-            batch.width() as u64 * std::mem::size_of::<(usize, Cow<'_, Term>)>() as u64 + 128,
+            batch.width() as u64 * std::mem::size_of::<(usize, CellView<'_>)>() as u64 + 128,
         )?;
         Ok(Self {
-            terms: Vec::with_capacity(batch.width()),
+            cells: Vec::with_capacity(batch.width()),
             _row_storage: row_storage,
             cursor,
             batch,
@@ -439,20 +499,61 @@ impl RowBatch for CursorRows<'_> {
             self.cursor.check()?;
         }
         // release the last row's owned fallbacks, keeping the slots' capacity
-        self.terms.clear();
+        self.cells.clear();
         self.charge.start_row();
         if let Some(d) = self.decoded {
             self.charge.cover(self.cursor, d.row_bytes(i)?)?;
         }
         for col in 0..self.batch.width() {
+            let id = self.batch.id(i, col);
+            if id.is_undef() {
+                continue;
+            }
             if let Some(term) = self
                 .charge
                 .term(self.cursor, self.batch, self.decoded, i, col)?
             {
-                self.terms.push((col, term));
+                self.cells.push((col, CellView::Term { id, term }));
             }
         }
-        Ok(RowView::Sparse(&self.terms))
+        Ok(RowView::Cells(&self.cells))
+    }
+
+    fn row_cached(&mut self, i: usize, cache: &FormatCache<'_>) -> Result<RowView<'_>> {
+        if i.is_multiple_of(1024) {
+            self.cursor.check()?;
+        }
+        // release the last row's owned fallbacks, keeping the slots' capacity
+        self.cells.clear();
+        self.charge.start_row();
+        for col in 0..self.batch.width() {
+            let id = self.batch.id(i, col);
+            if id.is_undef() {
+                continue;
+            }
+            if let Some(span) = cache.get_span(id) {
+                self.cells.push((col, CellView::Cached(span)));
+                continue;
+            }
+            let term = match self.decoded {
+                Some(d) => match d.cached(i, col) {
+                    Some(term) => Some(Cow::Borrowed(term)),
+                    None => {
+                        self.charge
+                            .cover(self.cursor, self.batch.cell_bytes(i, col)?)?;
+                        self.batch.reserved_term(i, col)?.map(Cow::Owned)
+                    }
+                },
+                None => self
+                    .batch
+                    .covered_term(i, col, |bytes| self.charge.cover(self.cursor, bytes))?
+                    .map(Cow::Owned),
+            };
+            if let Some(term) = term {
+                self.cells.push((col, CellView::Term { id, term }));
+            }
+        }
+        Ok(RowView::Cells(&self.cells))
     }
 }
 
@@ -473,6 +574,10 @@ impl SolutionSource for CursorSolutions<'_> {
 
     fn boolean(&self) -> Option<bool> {
         None
+    }
+
+    fn known_rows(&self, send: Option<usize>) -> Option<usize> {
+        send.filter(|&s| s <= 1)
     }
 
     fn drive<V: BatchVisitor>(&mut self, send: Option<usize>, visitor: &mut V) -> Result<()> {

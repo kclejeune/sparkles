@@ -3486,6 +3486,22 @@ impl Ctx {
         Ok(c)
     }
 
+    /// Attempt to charge `bytes` for an optional performance cache without recording a
+    /// memory refusal when the query budget or pool cannot spare it. Keeps the fast
+    /// memory account when the query has no ledger.
+    pub(super) fn try_charge_optional(&self, bytes: u64) -> Option<Charge<'_>> {
+        let c = Charge {
+            ctx: self,
+            bytes: std::cell::Cell::new(0),
+            owner: std::cell::Cell::new(None),
+        };
+        if c.try_add_optional(bytes) {
+            Some(c)
+        } else {
+            None
+        }
+    }
+
     /// Lower a finished eager query's retained pool contribution to what its result
     /// keeps: `result` bytes of allocated output columns and its live charges, which
     /// include the state the context keeps, its value cache, terms, memos and
@@ -4741,12 +4757,24 @@ impl Ctx {
         key: &mut Vec<u8>,
         out: &mut Vec<Option<Term>>,
     ) -> Result<()> {
+        self.output_term_with(id, row, keys, key, |term| out.push(term))
+    }
+
+    #[inline]
+    pub(super) fn output_term_with(
+        &self,
+        id: Id,
+        row: &RowCredit<'_>,
+        keys: &RowCredit<'_>,
+        key: &mut Vec<u8>,
+        push: impl FnOnce(Option<Term>),
+    ) -> Result<()> {
         assert!(
             std::ptr::eq(self, row.charge.ctx) && std::ptr::eq(self, keys.charge.ctx),
             "output credit belongs to its query"
         );
         match id.tag() {
-            Tag::Undef => out.push(None),
+            Tag::Undef => push(None),
             Tag::Local => {
                 // Keys are append-only. Read the estimate, leave the vocabulary lock,
                 // then admit before taking the lock again to allocate the term.
@@ -4759,7 +4787,7 @@ impl Ctx {
                 if let Some(bytes) = bytes {
                     row.add(bytes)?;
                 }
-                out.push(
+                push(
                     bytes.and_then(|_| self.local.read().get(id.payload()).map(copied_output_key)),
                 );
             }
@@ -4777,7 +4805,7 @@ impl Ctx {
                 if let Some(bytes) = bytes {
                     row.add(bytes)?;
                 }
-                out.push(bytes.and_then(|_| {
+                push(bytes.and_then(|_| {
                     self.snap
                         .generation
                         .dvocab
@@ -4791,25 +4819,27 @@ impl Ctx {
             // cell reallocated while rebuilding nearly every key and made large
             // answers about a third slower to write.
             Tag::Vocab => {
+                let mut push = Some(push);
                 let found = self.snap.generation.vocab.get_with_checked_in(
                     id.payload(),
                     key,
                     |need| keys.reserve((need as u64).saturating_mul(2)),
                     |key| -> Result<()> {
-                        out.push(Some(output_key_term(self, key, row)?));
+                        let term = output_key_term(self, key, row)?;
+                        (push.take().expect("vocab callback runs once"))(Some(term));
                         Ok(())
                     },
                 )?;
                 match found {
                     Some(pushed) => pushed?,
-                    None => out.push(None),
+                    None => (push.take().expect("vocab miss runs once"))(None),
                 }
             }
             // Inline numbers/calendar values and blank-node labels have bounded
             // formatted text. This covers their strings and construction overlap.
             _ => {
                 row.add(256)?;
-                out.push(self.snap.term(id));
+                push(self.snap.term(id));
             }
         }
         Ok(())
@@ -6210,6 +6240,58 @@ impl Charge<'_> {
         Ok(())
     }
 
+    /// Attempt to resize this charge for an optional cache without recording a memory
+    /// refusal when the query budget or pool cannot spare it. A refusal leaves the
+    /// charge unchanged.
+    pub(super) fn try_resize_optional(&self, bytes: u64) -> bool {
+        let current = self.bytes.get();
+        if bytes > current {
+            self.try_add_optional(bytes - current)
+        } else {
+            if bytes < current {
+                self.ctx.release_live(self.owner.get(), current - bytes);
+                self.bytes.set(bytes);
+            }
+            true
+        }
+    }
+
+    fn try_add_optional(&self, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Some(owned) = self.bytes.get().checked_add(bytes) else {
+            return false;
+        };
+        if self.owner.get().is_none_or(|id| id == PRIMARY)
+            && let Some(admitted) = self.ctx.fast_admit(bytes, true)
+        {
+            if admitted.is_err() {
+                return false;
+            }
+            self.owner.set(Some(PRIMARY));
+            self.bytes.set(owned);
+            return true;
+        }
+        let ledger = self.ctx.memory();
+        let owner = match self.owner.get() {
+            Some(id) => ledger.owner_by_id(id),
+            None => match ledger.owner(self.ctx.grant()) {
+                Ok(owner) => owner,
+                Err(_) => return false,
+            },
+        };
+        if ledger
+            .reserve(&owner, self.ctx.mem_limit, bytes, false)
+            .is_err()
+        {
+            return false;
+        }
+        self.owner.set(Some(owner.id));
+        self.bytes.set(owned);
+        true
+    }
+
     /// In-place resize hook for integration tests compiled with `failpoints`.
     #[cfg(feature = "failpoints")]
     #[doc(hidden)]
@@ -6877,6 +6959,22 @@ impl OwnedCharge {
             },
         })
     }
+    /// Attempt to create an owned charge for an optional cache without recording a
+    /// memory refusal when the query budget or pool cannot spare it.
+    pub(super) fn try_new_optional(ctx: &Arc<Ctx>, bytes: u64) -> Option<Self> {
+        let ledger = ctx.memory();
+        let owner = ledger.owner(ctx.grant()).ok()?;
+        ledger.reserve(&owner, ctx.mem_limit, bytes, false).ok()?;
+        Some(Self {
+            ctx: ctx.clone(),
+            lease: QueryMemoryLease {
+                ledger: ledger.clone(),
+                owner,
+                bytes,
+                service: None,
+            },
+        })
+    }
     pub(super) fn adopt(ctx: &Arc<Ctx>, slot: &mut Option<QueryMemoryLease>) -> Result<Self> {
         let lease = slot.as_ref().expect("admitted output");
         if !Arc::ptr_eq(ctx.memory(), &lease.ledger) {
@@ -6891,6 +6989,11 @@ impl OwnedCharge {
         self.lease
             .resize(self.ctx.mem_limit, bytes)
             .inspect_err(|e| self.ctx.note_mem_refusal(e))
+    }
+    /// Attempt to resize an owned charge for an optional cache without recording a
+    /// memory refusal. A refusal leaves the charge unchanged.
+    pub(super) fn try_resize_optional(&mut self, bytes: u64) -> bool {
+        self.lease.resize(self.ctx.mem_limit, bytes).is_ok()
     }
 
     /// Resize this owned charge to `target`, atomically transferring already-admitted
