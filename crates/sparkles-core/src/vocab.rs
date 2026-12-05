@@ -2809,6 +2809,16 @@ impl VocabWriter {
         self.fsst.as_ref().map_or(0, |f| f.flushes)
     }
 
+    /// Physical capacity of the previous-key scratch buffer.
+    pub(crate) fn prev_capacity(&self) -> usize {
+        self.prev.capacity()
+    }
+
+    /// Physical capacity of the front-coded entry encoding scratch buffer.
+    pub(crate) fn buf_capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
     pub fn create(dir: &Path) -> Result<VocabWriter> {
         Ok(VocabWriter {
             data: BufWriter::with_capacity(

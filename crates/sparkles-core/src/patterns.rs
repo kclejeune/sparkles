@@ -578,7 +578,7 @@ impl PatternCollector {
         Some(id)
     }
 
-    fn subject_done(&mut self) {
+    pub(crate) fn subject_done(&mut self) {
         let Some(s) = self.cur.take() else {
             return;
         };

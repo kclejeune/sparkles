@@ -1641,7 +1641,7 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
     );
 
     let passed_keys = Arc::new(AtomicUsize::new(0));
-    let passed_mid_flushes = Arc::new(AtomicUsize::new(0));
+    let passed_flush_at_pushes: Arc<Mutex<Vec<usize>>> = Default::default();
     let passed_batch_refused = Arc::new(AtomicBool::new(false));
     flush_store.set_failpoint(
         "streaming-full-after-fsst-key",
@@ -1655,9 +1655,12 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
     flush_store.set_failpoint(
         "streaming-full-after-fsst-mid-flush",
         Some(Arc::new({
-            let passed_mid_flushes = passed_mid_flushes.clone();
+            let passed_keys = passed_keys.clone();
+            let passed_flush_at_pushes = passed_flush_at_pushes.clone();
             move |_| {
-                passed_mid_flushes.fetch_add(1, Ordering::SeqCst);
+                passed_flush_at_pushes
+                    .lock()
+                    .push(passed_keys.load(Ordering::SeqCst));
             }
         })),
     );
@@ -1697,9 +1700,9 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         "expected passing arm to push all 67 FSST vocab keys across the mid-stream flush"
     );
     assert_eq!(
-        passed_mid_flushes.load(Ordering::SeqCst),
-        1,
-        "expected passing arm to observe exactly 1 actual mid-stream VocabWriter::flush_fsst()"
+        *passed_flush_at_pushes.lock(),
+        vec![32],
+        "expected actual VocabWriter::flush_fsst() on push #32"
     );
     assert_eq!(rep.quads, 33);
     assert_eq!(

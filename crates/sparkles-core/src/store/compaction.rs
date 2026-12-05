@@ -1766,24 +1766,30 @@ impl Store {
         }
         let peer_stop = Arc::new(AtomicBool::new(false));
         #[cfg(any(test, feature = "failpoints"))]
-        let (pos_pacing_ready, on_pacing_enter) = {
+        let (pos_pacing_state, on_pacing_enter) = {
             if self
                 .failpoints
                 .lock()
                 .contains_key("streaming-full-pos-pacing-enter")
             {
-                let ready = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
-                let ready_cb = ready.clone();
+                let state = Arc::new((
+                    Mutex::new(streaming_full::PosPacingState::default()),
+                    parking_lot::Condvar::new(),
+                ));
+                let state_cb = state.clone();
                 let hook: Arc<dyn Fn(Duration) + Send + Sync> =
                     Arc::new(move |remaining: Duration| {
                         if streaming_full::current_perm() == Some(Perm::Pos)
                             && remaining > Duration::from_secs(3)
                         {
-                            *ready_cb.0.lock() = true;
-                            ready_cb.1.notify_all();
+                            let mut st = state_cb.0.lock();
+                            if st.armed {
+                                st.entered_deadline = Some(Instant::now() + remaining);
+                                state_cb.1.notify_all();
+                            }
                         }
                     });
-                (Some(ready), Some(hook))
+                (Some(state), Some(hook))
             } else {
                 (None, None)
             }
@@ -1803,7 +1809,7 @@ impl Store {
                 &peer_stop,
                 &interrupt,
                 #[cfg(any(test, feature = "failpoints"))]
-                pos_pacing_ready.as_deref(),
+                pos_pacing_state.as_deref(),
             )? {
                 streaming_full::Outcome::Built(meta) => return Ok(meta),
                 streaming_full::Outcome::Fallback(reason) => {
@@ -2117,6 +2123,13 @@ mod streaming_full {
     }
 
     #[cfg(any(test, feature = "failpoints"))]
+    #[derive(Default)]
+    pub(super) struct PosPacingState {
+        pub(super) armed: bool,
+        pub(super) entered_deadline: Option<Instant>,
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
     std::thread_local! {
         static CURRENT_PERM: std::cell::Cell<Option<Perm>> = const { std::cell::Cell::new(None) };
     }
@@ -2144,15 +2157,27 @@ mod streaming_full {
         }
     }
 
-    /// Peak heap bytes of a hashbrown table holding `entries` elements of `T`, covering the
-    /// final table plus the previous half-size table live during its final rehash.
+    /// Peak heap bytes of a hashbrown table holding up to `entries` live elements of `T`,
+    /// covering tombstone-driven bucket doubling (`old` nominal table + `2x` reallocated table).
     fn hash_table_peak_bytes<T>(entries: usize) -> u64 {
         if entries == 0 {
             return 0;
         }
         let cap = sparkles_budget::sizes::table_capacity(entries);
-        let final_bytes = sparkles_budget::sizes::table_bytes_for::<T>(cap) as u64;
-        final_bytes.saturating_add(final_bytes / 2)
+        let nominal = sparkles_budget::sizes::table_bytes_for::<T>(cap) as u64;
+        let doubled = sparkles_budget::sizes::table_bytes_for::<T>(cap.saturating_mul(2)) as u64;
+        nominal.saturating_add(doubled)
+    }
+
+    /// Exact unsigned LEB128 varint length of `v` (matching `vocab::write_varint`).
+    #[inline]
+    fn varint_len(mut v: u64) -> usize {
+        let mut n = 1usize;
+        while v >= 0x80 {
+            v >>= 7;
+            n += 1;
+        }
+        n
     }
 
     #[cfg(any(test, feature = "failpoints"))]
@@ -2849,41 +2874,35 @@ mod streaming_full {
             }
             self.run_count += 1;
             if self.perm == Perm::Spo {
-                if let Some(p) = &mut self.patterns
-                    && !p.is_skipped()
-                {
-                    if new0 {
-                        // On a subject transition, `PatternCollector::subject_done()` either
-                        // clears `sets` (reusing their existing capacity) or sets `skipped`
-                        // and returns immediately without pushing.
+                if let Some(p) = &mut self.patterns {
+                    if new0 && !p.is_skipped() {
+                        // Finish the previous subject first so if `pattern_bytes` trips `give_up`,
+                        // we skip admitting even an unallocated scope's initial 32-byte growth.
+                        p.subject_done();
                         self.pat_set_len = [0, 0];
                         self.pat_last_p = [None, None];
                     }
-                    let t = usize::from(k[3] != Id::DEFAULT_GRAPH.0);
-                    let will_push = self.pat_last_p[t] != Some(k[1]);
-                    let old_cap = self.pat_set_cap[t];
-                    let len = self.pat_set_len[t];
-                    let mut grew: Option<(usize, u64, u64)> = None;
-                    if will_push && len == old_cap {
-                        let next_cap = sparkles_budget::sizes::vec_grown(old_cap, len, 1, 8);
-                        let next_bytes = (next_cap as u64).saturating_mul(8);
-                        self.admitted.try_admit(next_bytes)?;
-                        let old_bytes = (old_cap as u64).saturating_mul(8);
-                        grew = Some((next_cap, next_bytes, old_bytes));
-                    }
-                    p.push(k);
-                    if let Some((next_cap, next_bytes, old_bytes)) = grew {
-                        if p.is_skipped() {
-                            // `subject_done()` gave up before pushing `k`, so `sets[t]` did not grow.
-                            self.admitted.release_some(next_bytes);
-                        } else {
+                    if !p.is_skipped() {
+                        let t = usize::from(k[3] != Id::DEFAULT_GRAPH.0);
+                        let will_push = self.pat_last_p[t] != Some(k[1]);
+                        let old_cap = self.pat_set_cap[t];
+                        let len = self.pat_set_len[t];
+                        let mut grew: Option<(usize, u64)> = None;
+                        if will_push && len == old_cap {
+                            let next_cap = sparkles_budget::sizes::vec_grown(old_cap, len, 1, 8);
+                            let next_bytes = (next_cap as u64).saturating_mul(8);
+                            self.admitted.try_admit(next_bytes)?;
+                            grew = Some((next_cap, (old_cap as u64).saturating_mul(8)));
+                        }
+                        p.push(k);
+                        if let Some((next_cap, old_bytes)) = grew {
                             self.pat_set_cap[t] = next_cap;
                             self.admitted.release_some(old_bytes);
                         }
-                    }
-                    if will_push && !p.is_skipped() {
-                        self.pat_set_len[t] += 1;
-                        self.pat_last_p[t] = Some(k[1]);
+                        if will_push {
+                            self.pat_set_len[t] += 1;
+                            self.pat_last_p[t] = Some(k[1]);
+                        }
                     }
                 }
                 if new0 {
@@ -3292,8 +3311,8 @@ mod streaming_full {
         mem: &'a Mutex<StreamingMemory>,
         peer_stop: &AtomicBool,
         interrupt: &InterruptFn,
-        #[cfg(any(test, feature = "failpoints"))] pos_pacing_ready: Option<&(
-            Mutex<bool>,
+        #[cfg(any(test, feature = "failpoints"))] pos_pacing_state: Option<&(
+            Mutex<PosPacingState>,
             parking_lot::Condvar,
         )>,
     ) -> Result<PermStreamResult<'a>> {
@@ -3360,19 +3379,21 @@ mod streaming_full {
         };
         if perm == Perm::Pso {
             #[cfg(any(test, feature = "failpoints"))]
-            if let Some((lock, cv)) = pos_pacing_ready {
+            if let Some((lock, cv)) = pos_pacing_state {
                 let deadline = Instant::now() + Duration::from_secs(5);
-                let mut ready = lock.lock();
-                while !*ready {
+                let mut st = lock.lock();
+                while st.entered_deadline.is_none() {
                     let now = Instant::now();
                     if now >= deadline {
                         break;
                     }
-                    cv.wait_for(&mut ready, deadline - now);
+                    cv.wait_for(&mut st, deadline - now);
                 }
-                let entered = *ready;
-                drop(ready);
-                if entered {
+                let entered_deadline = st.entered_deadline;
+                drop(st);
+                if entered_deadline.is_some_and(|d| {
+                    d.saturating_duration_since(Instant::now()) > Duration::from_secs(3)
+                }) {
                     store.failpoint("streaming-full-pos-pacing-enter");
                 }
             }
@@ -3443,6 +3464,10 @@ mod streaming_full {
 
         if perm == Perm::Pos {
             store.failpoint("streaming-full-before-pos-loop");
+            #[cfg(any(test, feature = "failpoints"))]
+            if let Some((lock, _)) = pos_pacing_state {
+                lock.lock().armed = true;
+            }
         }
         for b in 0..idx.blocks.len() {
             if b.is_multiple_of(16) && check_stop()? {
@@ -3595,8 +3620,8 @@ mod streaming_full {
         bopts: &BuildOptions,
         peer_stop: &AtomicBool,
         interrupt: &InterruptFn,
-        #[cfg(any(test, feature = "failpoints"))] pos_pacing_ready: Option<&(
-            Mutex<bool>,
+        #[cfg(any(test, feature = "failpoints"))] pos_pacing_state: Option<&(
+            Mutex<PosPacingState>,
             parking_lot::Condvar,
         )>,
     ) -> Result<Outcome> {
@@ -3998,11 +4023,11 @@ mod streaming_full {
             threads: u64,
             pushed: u64,
             max_vocab_key_bytes: u64,
-            // Physical capacities of the three scratch vectors (`prev_key`, `VocabWriter::prev`,
-            // and `VocabWriter::buf`).
-            prev_key_cap: usize,
-            vw_prev_cap: usize,
-            vw_buf_cap: usize,
+            // Exact admitted bytes currently held in `vocab_scratch_guard` for each live
+            // scratch buffer (settled against `.capacity()`, `vw.prev_capacity()`, `vw.buf_capacity()`).
+            prev_key_admitted: u64,
+            vw_prev_admitted: u64,
+            vw_buf_admitted: u64,
             sparse_vec_cap: usize,
             sparse_vec_cap_bytes: u64,
             sparse_vec_pending_release: u64,
@@ -4024,10 +4049,9 @@ mod streaming_full {
             threads: rayon::current_num_threads().max(1) as u64,
             pushed: 0,
             max_vocab_key_bytes: 0,
-            prev_key_cap: 0,
-            vw_prev_cap: 0,
-            // `VocabWriter::create` pre-allocates `buf` with capacity 256 (covered by fixed charge).
-            vw_buf_cap: 256,
+            prev_key_admitted: 0,
+            vw_prev_admitted: 0,
+            vw_buf_admitted: 0,
             sparse_vec_cap: 0,
             sparse_vec_cap_bytes: 0,
             sparse_vec_pending_release: 0,
@@ -4051,46 +4075,56 @@ mod streaming_full {
                               st: &mut VocabPushState|
          -> std::result::Result<u64, MergeAbort> {
             st.max_vocab_key_bytes = st.max_vocab_key_bytes.max(key.len() as u64);
+            let shared = if (st.pushed as usize).is_multiple_of(FC_BLOCK) {
+                0
+            } else {
+                prev_key.iter().zip(key).take_while(|(a, b)| a == b).count()
+            };
+            let suffix_len = key.len().saturating_sub(shared);
             // Pre-admit physical Vec capacity growth (with simultaneous old+new reallocation
-            // overlap) for `prev_key`, `VocabWriter::prev`, and (for Front-coded) `VocabWriter::buf`.
-            let mut prev_key_old_release = 0u64;
-            let mut next_prev_key_cap = st.prev_key_cap;
-            if key.len() > st.prev_key_cap {
-                next_prev_key_cap =
-                    sparkles_budget::sizes::vec_grown(st.prev_key_cap, 0, key.len(), 1);
+            // overlap) directly from the live capacities of `prev_key`, `vw.prev`, and `vw.buf`.
+            let cur_prev_key_cap = prev_key.capacity();
+            let mut prev_key_pre_admit = 0u64;
+            if key.len() > cur_prev_key_cap {
+                let next_cap = sparkles_budget::sizes::vec_grown(cur_prev_key_cap, 0, key.len(), 1);
+                prev_key_pre_admit = next_cap as u64;
                 vocab_scratch_guard
-                    .try_admit(next_prev_key_cap as u64)
+                    .try_admit(prev_key_pre_admit)
                     .map_err(|f| {
                         f.into_merge_abort("memory budget exceeded by vocabulary key scratch")
                     })?;
-                prev_key_old_release = st.prev_key_cap as u64;
             }
-            let mut vw_prev_old_release = 0u64;
-            let mut next_vw_prev_cap = st.vw_prev_cap;
-            if key.len() > st.vw_prev_cap {
-                next_vw_prev_cap =
-                    sparkles_budget::sizes::vec_grown(st.vw_prev_cap, 0, key.len(), 1);
+            let cur_vw_prev_cap = vw.prev_capacity();
+            let mut vw_prev_pre_admit = 0u64;
+            if key.len() > cur_vw_prev_cap {
+                let next_cap = sparkles_budget::sizes::vec_grown(cur_vw_prev_cap, 0, key.len(), 1);
+                vw_prev_pre_admit = next_cap as u64;
                 vocab_scratch_guard
-                    .try_admit(next_vw_prev_cap as u64)
+                    .try_admit(vw_prev_pre_admit)
                     .map_err(|f| {
                         f.into_merge_abort("memory budget exceeded by vocabulary key scratch")
                     })?;
-                vw_prev_old_release = st.vw_prev_cap as u64;
             }
-            let mut vw_buf_old_release = 0u64;
-            let mut next_vw_buf_cap = st.vw_buf_cap;
+            let mut vw_buf_pre_admit = 0u64;
             if !st.is_fsst {
-                // `VocabWriter::push` clears `buf`, writes up to 20 varint bytes, then extends
-                // with the suffix: exact unconditional cap bound is `max(256, 2 * need)`.
-                let buf_need = key.len().saturating_add(20);
-                if buf_need > st.vw_buf_cap {
-                    next_vw_buf_cap = buf_need.saturating_mul(2).max(256);
+                // `VocabWriter::push` clears `buf`, writes varint(shared) + varint(suffix_len)
+                // byte-by-byte, then extends with the exact suffix (`&key[shared..]`).
+                let cur_buf_cap = vw.buf_capacity();
+                let varints_len = varint_len(shared as u64) + varint_len(suffix_len as u64);
+                let cap1 = sparkles_budget::sizes::vec_grown(cur_buf_cap, 0, varints_len, 1);
+                let cap2 = sparkles_budget::sizes::vec_grown(cap1, varints_len, suffix_len, 1);
+                if cap2 > cur_buf_cap {
+                    // Cover `old + cap2` (or `cap1 + cap2` when both steps reallocate).
+                    vw_buf_pre_admit = if cap1 > cur_buf_cap && cap2 > cap1 {
+                        (cap1 as u64).saturating_add(cap2 as u64)
+                    } else {
+                        cap2 as u64
+                    };
                     vocab_scratch_guard
-                        .try_admit(next_vw_buf_cap as u64)
+                        .try_admit(vw_buf_pre_admit)
                         .map_err(|f| {
                             f.into_merge_abort("memory budget exceeded by vocabulary key scratch")
                         })?;
-                    vw_buf_old_release = st.vw_buf_cap as u64;
                 }
             }
             // Account for physical `Vec` capacity + owned key bytes in `VocabWriter::sparse`.
@@ -4121,12 +4155,6 @@ mod streaming_full {
                 st.sparse_keys_bytes = st.sparse_keys_bytes.saturating_add(key.len() as u64);
             }
             if st.is_fsst {
-                let shared = if (st.pushed as usize).is_multiple_of(FC_BLOCK) {
-                    0
-                } else {
-                    prev_key.iter().zip(key).take_while(|(a, b)| a == b).count()
-                };
-                let suffix_len = key.len().saturating_sub(shared);
                 let next_bytes = st.fsst_cur_batch_bytes.saturating_add(suffix_len);
                 let next_cap = sparkles_budget::sizes::vec_grown(
                     st.fsst_bytes_cap,
@@ -4207,13 +4235,20 @@ mod streaming_full {
             let flushes_before = vw.fsst_flushes();
             let new_id = vw.push(key).map_err(MergeAbort::Error)?;
             let did_mid_flush = vw.fsst_flushes() > flushes_before;
-            st.vw_prev_cap = next_vw_prev_cap;
-            if vw_prev_old_release > 0 {
-                vocab_scratch_guard.release_some(vw_prev_old_release);
+            // Settle scratch guard against the writer's actual post-push capacities.
+            let vw_prev_held = st.vw_prev_admitted.saturating_add(vw_prev_pre_admit);
+            let actual_vw_prev = vw.prev_capacity() as u64;
+            if vw_prev_held > actual_vw_prev {
+                vocab_scratch_guard.release_some(vw_prev_held - actual_vw_prev);
             }
-            st.vw_buf_cap = next_vw_buf_cap;
-            if vw_buf_old_release > 0 {
-                vocab_scratch_guard.release_some(vw_buf_old_release);
+            st.vw_prev_admitted = actual_vw_prev.min(vw_prev_held);
+            if !st.is_fsst {
+                let vw_buf_held = st.vw_buf_admitted.saturating_add(vw_buf_pre_admit);
+                let actual_vw_buf = (vw.buf_capacity() as u64).saturating_sub(256);
+                if vw_buf_held > actual_vw_buf {
+                    vocab_scratch_guard.release_some(vw_buf_held - actual_vw_buf);
+                }
+                st.vw_buf_admitted = actual_vw_buf.min(vw_buf_held);
             }
             // Release superseded `sparse` backing capacity only after the push or actual
             // `VocabWriter::flush_fsst()` that reallocated it has returned.
@@ -4237,10 +4272,12 @@ mod streaming_full {
             }
             prev_key.clear();
             prev_key.extend_from_slice(key);
-            st.prev_key_cap = next_prev_key_cap;
-            if prev_key_old_release > 0 {
-                vocab_scratch_guard.release_some(prev_key_old_release);
+            let prev_key_held = st.prev_key_admitted.saturating_add(prev_key_pre_admit);
+            let actual_prev_key = prev_key.capacity() as u64;
+            if prev_key_held > actual_prev_key {
+                vocab_scratch_guard.release_some(prev_key_held - actual_prev_key);
             }
+            st.prev_key_admitted = actual_prev_key.min(prev_key_held);
             Ok(new_id)
         };
 
@@ -4409,7 +4446,7 @@ mod streaming_full {
             }
         }
         drop(prev_key);
-        vocab_scratch_guard.release_some(push_state.prev_key_cap as u64);
+        vocab_scratch_guard.release_some(push_state.prev_key_admitted);
         drop(delta_entries);
         drop(delta_entries_guard);
 
@@ -4586,7 +4623,7 @@ mod streaming_full {
                         peer_stop,
                         interrupt,
                         #[cfg(any(test, feature = "failpoints"))]
-                        pos_pacing_ready,
+                        pos_pacing_state,
                     )
                 })
                 .collect();
@@ -5471,16 +5508,16 @@ mod tests {
             other => panic!("expected BudgetExceeded at Step 5 node_sets_seen, got {other}"),
         }
 
-        // 3. Under a 24 MiB binding budget with 7 threads requested, permutation concurrency clamps
-        // (4 workers ~22.8 MiB fit while 5 workers ~28.5 MiB do not), Step 5 `node_sets_seen`
-        // clamps to 1 worker (~23.2 MiB with exact hash-table accounting) and fits, and streaming
-        // completes cleanly.
+        // 3. Under a 36 MiB binding budget with 7 threads requested, permutation concurrency clamps
+        // (6 workers ~34.2 MiB fit while 7 workers ~39.9 MiB do not), Step 5 `node_sets_seen`
+        // clamps to 1 worker (~34.0 MiB with tombstone-doubling hash-table accounting) and fits,
+        // and streaming completes cleanly.
         let msgs: Arc<Mutex<Vec<String>>> = Default::default();
         let rep = store
             .compact_with(&CompactOptions {
                 partial: Some(PartialMode::Off),
                 threads: Some(7),
-                max_memory_bytes: Some(24 << 20),
+                max_memory_bytes: Some(36 << 20),
                 progress: Some(Arc::new({
                     let msgs = msgs.clone();
                     move |m: &str| msgs.lock().push(m.to_string())
