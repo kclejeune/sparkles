@@ -264,7 +264,7 @@ impl Iterator for Merge<'_> {
     #[inline]
     fn next(&mut self) -> Option<Entry> {
         let (a, b) = (self.a.get(self.i), self.b.get(self.j));
-        match (a, b) {
+        let out = match (a, b) {
             (Some(&x), Some(&y)) if x <= y => {
                 self.i += 1;
                 Some(x)
@@ -278,7 +278,12 @@ impl Iterator for Merge<'_> {
                 Some(y)
             }
             (None, None) => None,
+        };
+        #[cfg(test)]
+        if out.is_some() {
+            super::bump_order_prep(|p| p.merge_emitted += 1);
         }
+        out
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -371,6 +376,12 @@ fn sort_controlled<T: Ord>(
         let len = hi - lo;
         if len <= LEAF {
             slice[lo..hi].sort_unstable();
+            #[cfg(test)]
+            super::bump_order_prep(|p| {
+                if p.in_batch_sort {
+                    p.sort_compared += len;
+                }
+            });
             continue;
         }
         if depth == 0 {
@@ -396,6 +407,12 @@ fn sort_controlled<T: Ord>(
                 check()?;
             }
             ticks += 1;
+            #[cfg(test)]
+            super::bump_order_prep(|p| {
+                if p.in_batch_sort {
+                    p.sort_compared += 1;
+                }
+            });
             match slice[i].cmp(&slice[hi - 1]) {
                 std::cmp::Ordering::Less => {
                     slice.swap(lt, i);
@@ -483,6 +500,12 @@ fn digit_sorted_controlled(
             let b = digit(&x);
             dst[at[b]] = x;
             at[b] += 1;
+            #[cfg(test)]
+            super::bump_order_prep(|p| {
+                if p.in_batch_sort {
+                    p.sort_compared += 1;
+                }
+            });
         }
         std::mem::swap(&mut src, &mut dst);
     }
@@ -500,10 +523,25 @@ pub(crate) fn sorted_controlled(
 ) -> anyhow::Result<(Run, usize)> {
     debug_assert!(ids.is_sorted(), "a batch's ids ascend");
     let mut e = keyed_controlled(ids, key, check)?;
-    if by_digits(e.len()) {
-        e = digit_sorted_controlled(e, check)?;
-    } else {
-        sort_controlled(&mut e, check)?;
+    {
+        #[cfg(test)]
+        struct BatchSortGuard;
+        #[cfg(test)]
+        impl Drop for BatchSortGuard {
+            fn drop(&mut self) {
+                super::bump_order_prep(|p| p.in_batch_sort = false);
+            }
+        }
+        #[cfg(test)]
+        let _guard = {
+            super::bump_order_prep(|p| p.in_batch_sort = true);
+            BatchSortGuard
+        };
+        if by_digits(e.len()) {
+            e = digit_sorted_controlled(e, check)?;
+        } else {
+            sort_controlled(&mut e, check)?;
+        }
     }
     if all_fresh {
         return Run::from_sorted_counting_controlled(e.iter().copied(), check);

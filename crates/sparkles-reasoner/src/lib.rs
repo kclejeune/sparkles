@@ -907,6 +907,65 @@ fn push_admitted<T>(
 /// Sort `values` ascending in `O(values.len())` time using bounded-pass 8-bit LSD radix
 /// sort (skipping uniform byte lanes), charging the single scratch buffer against `held`
 /// and polling `check` each pass.
+#[cfg(test)]
+#[derive(Clone, Copy, Default, Debug)]
+struct ReconcileCancelProgress {
+    radix_u64_copyback_rows: usize,
+    radix_triple_copyback_rows: usize,
+    flag_merge_skipped: usize,
+    withdrawal_scan_rows: usize,
+    in_withdrawal_scan: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECONCILE_CANCEL_PROGRESS: std::cell::Cell<Option<ReconcileCancelProgress>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[inline]
+fn bump_reconcile_cancel(f: impl FnOnce(&mut ReconcileCancelProgress)) {
+    RECONCILE_CANCEL_PROGRESS.with(|cell| {
+        if let Some(mut progress) = cell.get() {
+            f(&mut progress);
+            cell.set(Some(progress));
+        }
+    });
+}
+
+#[cfg(test)]
+struct ReconcileCancelProgressGuard;
+
+#[cfg(test)]
+impl Drop for ReconcileCancelProgressGuard {
+    fn drop(&mut self) {
+        RECONCILE_CANCEL_PROGRESS.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+fn track_reconcile_cancel_progress() -> ReconcileCancelProgressGuard {
+    RECONCILE_CANCEL_PROGRESS.with(|cell| cell.set(Some(ReconcileCancelProgress::default())));
+    ReconcileCancelProgressGuard
+}
+
+#[cfg(test)]
+fn read_reconcile_cancel_progress() -> ReconcileCancelProgress {
+    RECONCILE_CANCEL_PROGRESS.with(|cell| cell.get().unwrap_or_default())
+}
+
+struct ShrinkGuard<'a> {
+    held: &'a mut Held,
+    bytes: usize,
+}
+
+impl Drop for ShrinkGuard<'_> {
+    fn drop(&mut self) {
+        self.held.shrink(self.bytes);
+    }
+}
+
 fn radix_sort_u64(
     values: &mut Vec<u64>,
     held: &mut Held,
@@ -933,10 +992,14 @@ fn radix_sort_u64(
     let tmp_bytes = n
         .checked_mul(size_of::<u64>())
         .ok_or_else(|| budget_overflow(held.budget(), context))?;
-    let mut tmp_held = Held::new(held.budget());
-    tmp_held
-        .try_grow(tmp_bytes)
+    held.try_grow(tmp_bytes)
         .map_err(|e| e.with_context(context.into()))?;
+    // Declared before `tmp` so `tmp` always drops before `held.shrink(tmp_bytes)` on
+    // both normal return and cancellation/error.
+    let _shrink = ShrinkGuard {
+        held,
+        bytes: tmp_bytes,
+    };
     let mut tmp = vec![0u64; n];
     let mut src_is_values = true;
     for shift in (0..64).step_by(8) {
@@ -976,10 +1039,10 @@ fn radix_sort_u64(
         for (dst_chunk, src_chunk) in values.chunks_mut(4096).zip(tmp.chunks(4096)) {
             check()?;
             dst_chunk.copy_from_slice(src_chunk);
+            #[cfg(test)]
+            bump_reconcile_cancel(|p| p.radix_u64_copyback_rows += dst_chunk.len());
         }
     }
-    drop(tmp);
-    drop(tmp_held);
     Ok(())
 }
 
@@ -1013,10 +1076,12 @@ fn radix_sort_triples_by_subject(
     let tmp_bytes = n
         .checked_mul(size_of::<[u64; 3]>())
         .ok_or_else(|| budget_overflow(held.budget(), context))?;
-    let mut tmp_held = Held::new(held.budget());
-    tmp_held
-        .try_grow(tmp_bytes)
+    held.try_grow(tmp_bytes)
         .map_err(|e| e.with_context(context.into()))?;
+    let _shrink = ShrinkGuard {
+        held,
+        bytes: tmp_bytes,
+    };
     let mut tmp = vec![[0u64; 3]; n];
     let mut src_is_triples = true;
     for shift in (0..64).step_by(8) {
@@ -1056,10 +1121,10 @@ fn radix_sort_triples_by_subject(
         for (dst_chunk, src_chunk) in triples.chunks_mut(4096).zip(tmp.chunks(4096)) {
             check()?;
             dst_chunk.copy_from_slice(src_chunk);
+            #[cfg(test)]
+            bump_reconcile_cancel(|p| p.radix_triple_copyback_rows += dst_chunk.len());
         }
     }
-    drop(tmp);
-    drop(tmp_held);
     Ok(())
 }
 
@@ -1096,12 +1161,24 @@ impl CancelIndex {
         let mut count = 0usize;
         for (i, t) in vec.iter().enumerate() {
             if i & 0x3FF == 0 {
+                #[cfg(test)]
+                bump_reconcile_cancel(|p| {
+                    if p.in_withdrawal_scan {
+                        p.withdrawal_scan_rows = i;
+                    }
+                });
                 check()?;
             }
             if t[1] == pred {
                 count += 1;
             }
         }
+        #[cfg(test)]
+        bump_reconcile_cancel(|p| {
+            if p.in_withdrawal_scan {
+                p.withdrawal_scan_rows = vec.len();
+            }
+        });
         if count == 0 {
             return Ok(Self::empty(pred));
         }
@@ -1462,6 +1539,8 @@ fn default_geometry_changes_controlled(
                     }
                     skipped += 1;
                     ci += 1;
+                    #[cfg(test)]
+                    bump_reconcile_cancel(|p| p.flag_merge_skipped += 1);
                 }
                 if (ci == changed.len() || changed[ci] != d[0])
                     && let Some(r) = closure.graph.position(d)
@@ -1677,6 +1756,19 @@ fn default_geometry_changes_controlled(
         CancelIndex::empty(default)
     };
     let mut removed_idx = if !new.is_empty() {
+        #[cfg(test)]
+        struct WithdrawalScanGuard;
+        #[cfg(test)]
+        impl Drop for WithdrawalScanGuard {
+            fn drop(&mut self) {
+                bump_reconcile_cancel(|p| p.in_withdrawal_scan = false);
+            }
+        }
+        #[cfg(test)]
+        let _withdrawal_guard = {
+            bump_reconcile_cancel(|p| p.in_withdrawal_scan = true);
+            WithdrawalScanGuard
+        };
         CancelIndex::build(
             &ch.base_removed,
             default,
@@ -7724,24 +7816,28 @@ mod default_geometry_changes_tests {
             .unwrap();
             let total = tier::read_order_prep_progress();
             drop(_ref_guard);
+            let alive_per_order = SEED_TOTAL - SEED_DEAD;
             assert_eq!(
                 total.recount_visited, SEED_TOTAL,
                 "expected full dead-row ids recount across {SEED_TOTAL} seed rows"
             );
-            assert!(
-                total.merge_ticks >= 4,
-                "expected multiple merge compaction polls, got {}",
-                total.merge_ticks
+            assert_eq!(
+                total.merge_emitted,
+                alive_per_order * 2,
+                "expected full dead-row merge emission across rel_subj + rel_obj ({} rows)",
+                alive_per_order * 2
+            );
+            assert_eq!(
+                total.ghost_checked,
+                SEED_DEAD * 2,
+                "expected full dropped-key ghost checks across rel_subj + rel_obj ({} keys)",
+                SEED_DEAD * 2
             );
             assert!(
-                total.ghost_ticks >= 4,
-                "expected multiple ghost construction polls, got {}",
-                total.ghost_ticks
-            );
-            assert!(
-                total.sort_ticks >= 4,
-                "expected multiple batch sort polls, got {}",
-                total.sort_ticks
+                total.sort_compared >= BATCH * 2,
+                "expected sort comparisons across rel_subj + rel_obj (>= {}), got {}",
+                BATCH * 2,
+                total.sort_compared
             );
             let ref_live: Vec<([u64; 3], bool)> = ref_closure.live().collect();
             drop(ref_th);
@@ -7782,9 +7878,9 @@ mod default_geometry_changes_tests {
                         let p = tier::read_order_prep_progress();
                         let hit = match stage {
                             Stage::Recount => p.recount_visited >= 1_024,
-                            Stage::Merge => p.merge_ticks >= 2,
-                            Stage::Ghost => p.ghost_ticks >= 2,
-                            Stage::Sort => p.sort_ticks >= 2,
+                            Stage::Merge => p.merge_emitted >= 1_024,
+                            Stage::Ghost => p.ghost_checked >= 1_024,
+                            Stage::Sort => p.sort_compared >= 1_024,
                         };
                         if hit {
                             anyhow::bail!("reasoning cancelled");
@@ -7800,30 +7896,35 @@ mod default_geometry_changes_tests {
                     err.to_string().contains("reasoning cancelled"),
                     "{name}: {err:#}"
                 );
-                let (done, limit) = match stage {
-                    Stage::Recount => (p.recount_visited, total.recount_visited),
-                    Stage::Merge => (p.merge_ticks, total.merge_ticks),
-                    Stage::Ghost => (p.ghost_ticks, total.ghost_ticks),
-                    Stage::Sort => (p.sort_ticks, total.sort_ticks),
+                let (done, order_limit) = match stage {
+                    Stage::Recount => (p.recount_visited, SEED_TOTAL),
+                    Stage::Merge => (p.merge_emitted, alive_per_order),
+                    Stage::Ghost => (p.ghost_checked, SEED_DEAD),
+                    Stage::Sort => (p.sort_compared, total.sort_compared / 2),
                 };
                 assert!(
-                    done > 0 && done < limit,
-                    "{name}: expected cancellation mid-loop (0 < done < {limit}), got done={done} (progress={p:?}, total={total:?})"
+                    done >= 1_024 && done < order_limit,
+                    "{name}: expected cancellation mid-loop inside first order (1024 <= done < {order_limit}), got done={done} (progress={p:?}, total={total:?})"
                 );
                 match stage {
                     Stage::Recount => {
-                        assert_eq!(p.merge_ticks, 0, "{name}");
-                        assert_eq!(p.ghost_ticks, 0, "{name}");
-                        assert_eq!(p.sort_ticks, 0, "{name}");
+                        assert_eq!(p.merge_emitted, 0, "{name}");
+                        assert_eq!(p.ghost_checked, 0, "{name}");
+                        assert_eq!(p.sort_compared, 0, "{name}");
                     }
                     Stage::Merge => {
-                        assert_eq!(p.ghost_ticks, 0, "{name}");
-                        assert_eq!(p.sort_ticks, 0, "{name}");
+                        assert_eq!(p.recount_visited, SEED_TOTAL, "{name}");
+                        assert_eq!(p.ghost_checked, 0, "{name}");
+                        assert_eq!(p.sort_compared, 0, "{name}");
                     }
                     Stage::Ghost => {
-                        assert_eq!(p.sort_ticks, 0, "{name}");
+                        assert_eq!(p.merge_emitted, alive_per_order, "{name}");
+                        assert_eq!(p.sort_compared, 0, "{name}");
                     }
-                    Stage::Sort => {}
+                    Stage::Sort => {
+                        assert_eq!(p.merge_emitted, alive_per_order, "{name}");
+                        assert_eq!(p.ghost_checked, SEED_DEAD, "{name}");
+                    }
                 }
                 assert_eq!(closure.graph.len(), len_before, "{name}");
                 assert_eq!(closure.graph.heap_bytes(), heap_before, "{name}");
@@ -7851,8 +7952,9 @@ mod default_geometry_changes_tests {
 
     #[test]
     fn default_geometry_changes_cancellation_polls_radix_sort_flag_merge_and_withdrawals() {
-        // 1. `radix_sort_u64` polls inside diff-mask (including uniform early return),
-        //    counting, scatter, and chunked copy-back, releasing scratch budget on error.
+        // 1. `radix_sort_u64` polls inside uniform diff-mask and chunked copy-back, reuses
+        //    the caller `Held`'s rounded-up credit under a tight budget, and shrinks `Held`
+        //    back on cancellation.
         {
             const N: usize = 9_000;
             let budget = Budget::new(Some(4 << 20));
@@ -7869,79 +7971,103 @@ mod default_geometry_changes_tests {
                 "expected multiple polls across {N} uniform u64 values, got {uniform_polls}"
             );
 
+            // Tight-budget credit reuse: pre-charge `held` so it owns 100% of `budget` with
+            // `step - 1` unused rounded-up credit; a separate `Held` would fail, while
+            // charging the caller's `held` fits the 800-byte scratch buffer cleanly.
+            {
+                const STEP: usize = 1024;
+                const LIMIT: usize = STEP << 14;
+                let tight = Budget::new(Some(LIMIT));
+                let mut tight_held = Held::new(&tight);
+                tight_held.try_grow(LIMIT - STEP).unwrap();
+                tight_held.try_grow(1).unwrap();
+                assert_eq!(tight.used(), LIMIT);
+                let mut small: Vec<u64> = (0..100u64).rev().collect();
+                radix_sort_u64(&mut small, &mut tight_held, "", &mut || Ok(()))
+                    .expect("radix_sort_u64 must reuse caller Held credit under tight budget");
+                assert!(small.windows(2).all(|w| w[0] <= w[1]));
+                assert_eq!(tight_held.bytes(), LIMIT - STEP + 1);
+                drop(tight_held);
+                assert_eq!(tight.used(), 0);
+            }
+
             // 3 active byte lanes (shifts 0, 8, 16) so final chunked copy-back runs.
-            let make_vals = || -> Vec<u64> {
-                (0..N as u64)
-                    .rev()
-                    .map(|i| ((i & 0xFF) << 16) | i)
-                    .collect()
-            };
-            let mut vals = make_vals();
-            let mut total_polls = 0usize;
-            radix_sort_u64(&mut vals, &mut held, "", &mut || {
-                total_polls += 1;
-                Ok(())
-            })
-            .unwrap();
-            assert!(vals.windows(2).all(|w| w[0] <= w[1]));
-            assert!(
-                total_polls >= 12,
-                "expected periodic polls across radix_sort_u64 passes, got {total_polls}"
-            );
-            // Cancel near the end (inside final copy-back) and verify scratch budget cleanup.
-            let mut vals2 = make_vals();
-            let mut polls = 0usize;
-            let err = radix_sort_u64(&mut vals2, &mut held, "", &mut || {
-                polls += 1;
-                if polls >= total_polls {
+            let mut vals: Vec<u64> = (0..N as u64)
+                .rev()
+                .map(|i| ((i & 0xFF) << 16) | i)
+                .collect();
+            let _guard = track_reconcile_cancel_progress();
+            let err = radix_sort_u64(&mut vals, &mut held, "", &mut || {
+                if read_reconcile_cancel_progress().radix_u64_copyback_rows >= 4_096 {
                     anyhow::bail!("reasoning cancelled");
                 }
                 Ok(())
             })
-            .expect_err("radix_sort_u64 must abort on cancellation");
+            .expect_err("radix_sort_u64 must abort mid-copy-back on cancellation");
+            let p = read_reconcile_cancel_progress();
+            drop(_guard);
             assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+            assert!(
+                (4_096..N).contains(&p.radix_u64_copyback_rows),
+                "expected cancellation strictly mid-copy-back (4096 <= rows < {N}), got {}",
+                p.radix_u64_copyback_rows
+            );
+            assert_eq!(held.bytes(), 0);
+            drop(held);
             assert_eq!(budget.used(), 0);
         }
 
-        // 2. `radix_sort_triples_by_subject` polls across all passes and copy-back.
+        // 2. `radix_sort_triples_by_subject` reuses caller `Held` credit under a tight
+        //    budget and cancels strictly mid-copy-back while shrinking `Held`.
         {
             const N: usize = 9_000;
+            {
+                const STEP: usize = 4096;
+                const LIMIT: usize = STEP << 14;
+                let tight = Budget::new(Some(LIMIT));
+                let mut tight_held = Held::new(&tight);
+                tight_held.try_grow(LIMIT - STEP).unwrap();
+                tight_held.try_grow(1).unwrap();
+                assert_eq!(tight.used(), LIMIT);
+                let mut small: Vec<[u64; 3]> = (0..100u64).rev().map(|i| [i, 7, i + 1]).collect();
+                radix_sort_triples_by_subject(&mut small, &mut tight_held, "", || Ok(()))
+                    .expect("radix_sort_triples_by_subject must reuse caller Held credit");
+                assert!(small.windows(2).all(|w| w[0][0] <= w[1][0]));
+                assert_eq!(tight_held.bytes(), LIMIT - STEP + 1);
+                drop(tight_held);
+                assert_eq!(tight.used(), 0);
+            }
+
             let budget = Budget::new(Some(4 << 20));
             let mut held = Held::new(&budget);
-            let make_triples = || -> Vec<[u64; 3]> {
-                (0..N as u64)
-                    .rev()
-                    .map(|i| [((i & 0xFF) << 16) | i, 7, i + 1])
-                    .collect()
-            };
-            let mut triples = make_triples();
-            let mut total_polls = 0usize;
-            radix_sort_triples_by_subject(&mut triples, &mut held, "", || {
-                total_polls += 1;
-                Ok(())
-            })
-            .unwrap();
-            assert!(triples.windows(2).all(|w| w[0][0] <= w[1][0]));
-            assert!(
-                total_polls >= 12,
-                "expected periodic polls across radix_sort_triples_by_subject passes, got {total_polls}"
-            );
-            let mut triples2 = make_triples();
-            let mut polls = 0usize;
-            let err = radix_sort_triples_by_subject(&mut triples2, &mut held, "", || {
-                polls += 1;
-                if polls >= total_polls {
+            let mut triples: Vec<[u64; 3]> = (0..N as u64)
+                .rev()
+                .map(|i| [((i & 0xFF) << 16) | i, 7, i + 1])
+                .collect();
+            let _guard = track_reconcile_cancel_progress();
+            let err = radix_sort_triples_by_subject(&mut triples, &mut held, "", || {
+                if read_reconcile_cancel_progress().radix_triple_copyback_rows >= 4_096 {
                     anyhow::bail!("reasoning cancelled");
                 }
                 Ok(())
             })
-            .expect_err("radix_sort_triples_by_subject must abort on cancellation");
+            .expect_err("radix_sort_triples_by_subject must abort mid-copy-back on cancellation");
+            let p = read_reconcile_cancel_progress();
+            drop(_guard);
             assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+            assert!(
+                (4_096..N).contains(&p.radix_triple_copyback_rows),
+                "expected cancellation strictly mid-copy-back (4096 <= rows < {N}), got {}",
+                p.radix_triple_copyback_rows
+            );
+            assert_eq!(held.bytes(), 0);
+            drop(held);
             assert_eq!(budget.used(), 0);
         }
 
         // 3. Restored flag-restoration merge inner advance (`changed[ci] < d[0]`) and
-        //    `hasGeometry`-only large `base_removed` withdrawal scan both poll cancellation.
+        //    `hasGeometry`-only large `base_removed` withdrawal scan each cancel mid-loop
+        //    through `default_geometry_changes_controlled` with live state preserved.
         {
             const SMALL_CHANGED: usize = 2_500;
             let store = Store::in_memory(StoreOptions::default());
@@ -7953,9 +8079,9 @@ mod default_geometry_changes_tests {
                 let g = intern(&mut txn, &format!("http://ex.org/small_chg_g/{i}")).0;
                 removed_has.push([f, has.0, g]);
             }
-            // Interned last so `f_hi > all small_chg_f` (forces `changed[ci] < d[0]` to skip
+            // Interned last so `f_hi > all small_chg_f` (forcing `changed[ci] < d[0]` to skip
             // all 2,500 entries in one inner while-loop when `now` contains `f_hi`), plus
-            // `f_new` which produces a `new` default so `CancelIndex::build` scans `base_removed`.
+            // `f_new` which produces a `new` default so withdrawal scanning inspects `base_removed`.
             let f_hi = intern(&mut txn, "http://ex.org/hi_unchanged_f");
             let g_hi = intern(&mut txn, "http://ex.org/hi_unchanged_g");
             txn.insert([f_hi, has, g_hi, Id::DEFAULT_GRAPH]).unwrap();
@@ -7965,70 +8091,138 @@ mod default_geometry_changes_tests {
             txn.commit().unwrap();
             let snap = store.snapshot();
 
-            let budget = Budget::new(Some(8 << 20));
-            let terms = Terms::new_in(snap.clone(), &budget).unwrap();
-            let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
-            let mut graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
-            graph
-                .try_add_batch(std::iter::once([f_hi.0, default.0, g_hi.0]))
-                .unwrap();
-            let mut closure = incremental::Closure::new(graph, terms).unwrap();
-            closure.defaults = None;
-            closure.put_lookups(lookups::Lookups::new(&budget, 0));
-            closure.settle().unwrap();
-            let base_arc = closure.graph.base_arc().unwrap();
-
-            let mut ch = maintain::Changes {
-                base_added: vec![[f_new.0, has.0, g_new.0]],
-                base_removed: removed_has.clone(),
-                ..Default::default()
-            };
-            // Verify `CancelIndex::build` itself cancels mid-scan across a large
-            // `hasGeometry`-only removal vector (no unchecked `.any()` prefilter).
+            // 3a. Cancel strictly inside the flag-restoration merge inner advance.
             {
-                let mut scratch = Held::new(&budget);
-                let mut polls = 0usize;
-                let err =
-                    CancelIndex::build(&removed_has, default.0, &mut scratch, "", &mut || {
-                        polls += 1;
-                        if polls >= 2 {
+                let budget = Budget::new(Some(8 << 20));
+                let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+                let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+                let mut graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
+                let hi_row = [f_hi.0, default.0, g_hi.0];
+                graph.try_add_batch(std::iter::once(hi_row)).unwrap();
+                let mut closure = incremental::Closure::new(graph, terms).unwrap();
+                closure.defaults = None;
+                closure.put_lookups(lookups::Lookups::new(&budget, 0));
+                closure.settle().unwrap();
+                let base_arc = closure.graph.base_arc().unwrap();
+                let mut ch = maintain::Changes {
+                    base_added: vec![[f_new.0, has.0, g_new.0]],
+                    base_removed: removed_has.clone(),
+                    ..Default::default()
+                };
+                let used_before = budget.used();
+                let added_before = ch.base_added.clone();
+                let removed_before = ch.base_removed.clone();
+
+                let _guard = track_reconcile_cancel_progress();
+                let err = default_geometry_changes_controlled(
+                    &base_arc,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    || {
+                        if read_reconcile_cancel_progress().flag_merge_skipped >= 1_024 {
                             anyhow::bail!("reasoning cancelled");
                         }
                         Ok(())
-                    })
-                    .err()
-                    .expect("CancelIndex::build must cancel mid-scan on hasGeometry-only removals");
-                assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
-                assert_eq!(polls, 2);
-                drop(scratch);
-            }
-            let mut total_polls = 0usize;
-            let (touched, th) = default_geometry_changes_controlled(
-                &base_arc,
-                &mut closure,
-                &mut ch,
-                &budget,
-                || {
-                    total_polls += 1;
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!(touched.len(), SMALL_CHANGED + 1);
-            assert_eq!(touched.last(), Some(&[f_new.0, default.0, g_new.0]));
-            assert!(
-                closure.flagged(
-                    closure
-                        .graph
-                        .position(&[f_hi.0, default.0, g_hi.0])
-                        .unwrap()
+                    },
                 )
-            );
-            assert!(total_polls > SMALL_CHANGED);
-            drop(th);
-            drop(base_arc);
-            drop(closure);
-            assert_eq!(budget.used(), 0);
+                .expect_err("flag-restoration inner advance must abort on cancellation");
+                let p = read_reconcile_cancel_progress();
+                drop(_guard);
+                assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+                assert!(
+                    (1_024..SMALL_CHANGED).contains(&p.flag_merge_skipped),
+                    "expected cancellation mid flag-merge advance (1024 <= skipped < {SMALL_CHANGED}), got {}",
+                    p.flag_merge_skipped
+                );
+                assert!(closure.defaults.is_none());
+                assert!(!closure.flagged(closure.graph.position(&hi_row).unwrap()));
+                assert_eq!(ch.base_added, added_before);
+                assert_eq!(ch.base_removed, removed_before);
+                assert_eq!(budget.used(), used_before);
+
+                let (touched, th) = default_geometry_changes(
+                    &base_arc,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    &ReasonOptions::default(),
+                )
+                .expect("retry after flag-merge cancellation must succeed");
+                assert_eq!(touched.len(), SMALL_CHANGED + 1);
+                assert_eq!(touched.last(), Some(&[f_new.0, default.0, g_new.0]));
+                assert!(closure.flagged(closure.graph.position(&hi_row).unwrap()));
+                drop(th);
+                drop(base_arc);
+                drop(closure);
+                assert_eq!(budget.used(), 0);
+            }
+
+            // 3b. Cancel strictly inside withdrawal scanning (`CancelIndex::build(&ch.base_removed)`)
+            //     through `default_geometry_changes_controlled` on a `hasGeometry`-only removal batch.
+            {
+                let budget = Budget::new(Some(8 << 20));
+                let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+                let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+                let graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
+                let mut closure = incremental::Closure::new(graph, terms).unwrap();
+                let mut init_of = FxHashMap::default();
+                init_of.insert(f_hi.0, g_hi.0);
+                closure.defaults = Some(incremental::Defaults::new(default.0, init_of));
+                closure.put_lookups(lookups::Lookups::new(&budget, 0));
+                closure.settle().unwrap();
+                let base_arc = closure.graph.base_arc().unwrap();
+                let mut ch = maintain::Changes {
+                    base_added: vec![[f_new.0, has.0, g_new.0]],
+                    base_removed: removed_has,
+                    ..Default::default()
+                };
+                let used_before = budget.used();
+                let added_before = ch.base_added.clone();
+                let removed_before = ch.base_removed.clone();
+
+                let _guard = track_reconcile_cancel_progress();
+                let err = default_geometry_changes_controlled(
+                    &base_arc,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    || {
+                        if read_reconcile_cancel_progress().withdrawal_scan_rows >= 1_024 {
+                            anyhow::bail!("reasoning cancelled");
+                        }
+                        Ok(())
+                    },
+                )
+                .expect_err("withdrawal scan through reconciliation must abort on cancellation");
+                let p = read_reconcile_cancel_progress();
+                drop(_guard);
+                assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+                assert!(
+                    (1_024..SMALL_CHANGED).contains(&p.withdrawal_scan_rows),
+                    "expected cancellation mid withdrawal scan (1024 <= rows < {SMALL_CHANGED}), got {}",
+                    p.withdrawal_scan_rows
+                );
+                assert_eq!(closure.defaults.as_ref().unwrap().of.len(), 1);
+                assert_eq!(ch.base_added, added_before);
+                assert_eq!(ch.base_removed, removed_before);
+                assert_eq!(budget.used(), used_before);
+
+                let (touched, th) = default_geometry_changes(
+                    &base_arc,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    &ReasonOptions::default(),
+                )
+                .expect("retry after withdrawal-scan cancellation must succeed");
+                assert_eq!(touched, vec![[f_new.0, default.0, g_new.0]]);
+                assert_eq!(closure.defaults.as_ref().unwrap().of.len(), 2);
+                drop(th);
+                drop(base_arc);
+                drop(closure);
+                assert_eq!(budget.used(), 0);
+            }
         }
     }
 }
