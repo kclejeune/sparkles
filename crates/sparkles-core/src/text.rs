@@ -1917,9 +1917,16 @@ mod imp {
     fn doc_key(keys: [&[u8]; 4]) -> [u8; 16] {
         let mut h = sha2::Sha256::new();
         for k in keys {
-            let mut len = Vec::new();
-            crate::vocab::write_varint(&mut len, k.len() as u64);
-            h.update(&len);
+            let mut buf = [0u8; 10];
+            let mut v = k.len() as u64;
+            let mut n = 0usize;
+            while v >= 0x80 {
+                buf[n] = (v as u8) | 0x80;
+                n += 1;
+                v >>= 7;
+            }
+            buf[n] = v as u8;
+            h.update(&buf[..=n]);
             h.update(k);
         }
         h.finalize()[..16].try_into().unwrap()
@@ -2041,15 +2048,30 @@ mod imp {
 
     /// What documents need of predicates and graphs, decoded once per batch: the IRI (or
     /// graph name), its key, and whether it is in scope.
-    #[derive(Default)]
     struct Terms {
         preds: rustc_hash::FxHashMap<Id, Option<(String, Vec<u8>, bool)>>,
         graphs: rustc_hash::FxHashMap<Id, Option<(String, Vec<u8>, bool)>>,
         /// the last object and its key: a rebuild reads quads in object order
         last_o: Option<(Id, Option<Arc<[u8]>>)>,
+        memo_max: usize,
+    }
+
+    impl Default for Terms {
+        fn default() -> Self {
+            Self::with_memo_max(MEMO_MAX)
+        }
     }
 
     impl Terms {
+        fn with_memo_max(memo_max: usize) -> Self {
+            Self {
+                preds: rustc_hash::FxHashMap::default(),
+                graphs: rustc_hash::FxHashMap::default(),
+                last_o: None,
+                memo_max: memo_max.max(1),
+            }
+        }
+
         /// The document for a quad (`doc: None` when the quad is out of scope: then only
         /// its key matters, for deletion).
         fn document(
@@ -2084,10 +2106,10 @@ mod imp {
                 }
             };
             let (lex, lang) = string_literal(&o)?;
-            if self.preds.len() >= MEMO_MAX {
+            if self.preds.len() >= self.memo_max {
                 self.preds.clear();
             }
-            if self.graphs.len() >= MEMO_MAX {
+            if self.graphs.len() >= self.memo_max {
                 self.graphs.clear();
             }
             let (p, pk, p_in) = self
@@ -2140,17 +2162,17 @@ mod imp {
             d.add_text(f.p, p);
             d.add_bytes(f.o, &o);
             d.add_text(f.g, g);
-            if let Some(tag) = lang {
-                let tag = tag.to_ascii_lowercase();
+            let lang_lower = lang.map(str::to_ascii_lowercase);
+            if let Some(tag) = lang_lower.as_deref() {
                 if let Some((primary, _)) = tag.split_once('-') {
                     d.add_text(f.lang, primary);
                 }
-                d.add_text(f.lang, &tag);
+                d.add_text(f.lang, tag);
             }
             let prefix = super::truncate_text(lex, cfg.max_text_bytes);
             d.add_text(f.text, prefix);
             // a language with an analyzer: the stemmed text too
-            if let Some((field, _)) = lang.and_then(|t| f.stemmed_for(&t.to_ascii_lowercase())) {
+            if let Some((field, _)) = lang_lower.as_deref().and_then(|t| f.stemmed_for(t)) {
                 d.add_text(field, prefix);
             }
             Some(Doc {
@@ -2977,6 +2999,745 @@ mod imp {
         Ok(())
     }
 
+    /// Number of candidate quads grouped into one producer work batch. Keeps object
+    /// locality in OPS scans and amortizes queue synchronization.
+    const BULK_BATCH_QUADS: usize = 1024;
+    /// Corpus sizes up to this many candidate quads stay on the single-threaded fast
+    /// path without spawning producer or submitter threads.
+    const BULK_SMALL_CORPUS_QUADS: usize = BULK_BATCH_QUADS * 2;
+    /// Maximum number of parallel document producer workers for one bulk build.
+    const BULK_MAX_PRODUCER_WORKERS: usize = 8;
+    /// Bounds for decoded document heap bytes held in flight across non-head workers
+    /// and the ordered submitter queue.
+    const BULK_MIN_INFLIGHT_BYTES: usize = 1 << 20;
+    const BULK_MAX_INFLIGHT_BYTES: usize = 16 << 20;
+    /// Soft byte cap per emitted sub-batch part so batches with large literals stream
+    /// to the writer without accumulating unbounded per-worker buffers.
+    const BULK_PART_MAX_BYTES: usize = 512 << 10;
+    const BULK_PART_MIN_BYTES: usize = 64 << 10;
+    /// Interval for re-checking `check()` while waiting on backpressure or drain.
+    const BULK_CHECK_WAIT: Duration = Duration::from_millis(5);
+
+    #[derive(Clone, Copy, Debug)]
+    struct BulkBuildLimits {
+        /// Number of parallel producer workers (`<= 1` takes the single-threaded fast path).
+        producer_workers: usize,
+        /// Maximum candidate quads per work batch.
+        batch_quads: usize,
+        /// Candidate quad count up to which no worker or submitter threads are spawned.
+        small_corpus_quads: usize,
+        /// Maximum batches in flight (queued + decoding + awaiting ordered submission).
+        max_inflight_batches: usize,
+        /// Cap on decoded document heap bytes held in flight across non-head workers and
+        /// the ordered submitter queue.
+        max_inflight_bytes: usize,
+        /// Soft byte cap per streamed sub-batch part emitted by a worker.
+        part_max_bytes: usize,
+    }
+
+    impl BulkBuildLimits {
+        fn for_build(threads: usize, memory_budget: usize) -> Self {
+            if threads <= 1 {
+                return Self {
+                    producer_workers: 0,
+                    batch_quads: BULK_BATCH_QUADS,
+                    small_corpus_quads: usize::MAX,
+                    max_inflight_batches: 1,
+                    max_inflight_bytes: BULK_MIN_INFLIGHT_BYTES,
+                    part_max_bytes: BULK_PART_MAX_BYTES,
+                };
+            }
+            let producer_workers = threads.min(BULK_MAX_PRODUCER_WORKERS);
+            let max_inflight_batches = (producer_workers * 2).clamp(4, 16);
+            let max_inflight_bytes =
+                (memory_budget / 8).clamp(BULK_MIN_INFLIGHT_BYTES, BULK_MAX_INFLIGHT_BYTES);
+            let part_max_bytes = (max_inflight_bytes / (producer_workers * 2))
+                .clamp(BULK_PART_MIN_BYTES, BULK_PART_MAX_BYTES)
+                .min(max_inflight_bytes);
+            Self {
+                producer_workers,
+                batch_quads: BULK_BATCH_QUADS,
+                small_corpus_quads: BULK_SMALL_CORPUS_QUADS,
+                max_inflight_batches,
+                max_inflight_bytes,
+                part_max_bytes,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct BulkBuildStats {
+        used_parallel: bool,
+        workers_spawned: usize,
+        batches_enqueued: u64,
+        peak_inflight_batches: usize,
+        peak_inflight_bytes: usize,
+    }
+
+    fn doc_bytes(doc: &TantivyDocument) -> usize {
+        std::mem::size_of::<TantivyDocument>() + doc.node_data.capacity()
+    }
+
+    struct WorkBatch {
+        seq: u64,
+        quads: Vec<[Id; 4]>,
+    }
+
+    struct ReadyPart {
+        is_last: bool,
+        docs: Vec<TantivyDocument>,
+        bytes: usize,
+    }
+
+    struct PipelineState {
+        /// FIFO queue of raw quad batches awaiting a producer worker.
+        work: std::collections::VecDeque<WorkBatch>,
+        /// True once the scanner has enqueued its final batch.
+        scanner_done: bool,
+        /// Batches currently in flight (queued, being decoded, or awaiting final submission).
+        inflight_batches: usize,
+        /// Heap bytes of decoded documents in `ready` plus bytes reserved by active workers.
+        inflight_bytes: usize,
+        /// Head-of-line batch sequence number that the submitter is consuming.
+        next_seq: u64,
+        /// Decoded sub-batch parts per `seq`, in emit order (one worker owns each `seq`).
+        ready: FxHashMap<u64, std::collections::VecDeque<ReadyPart>>,
+        /// Set when cancellation, writer failure, or a worker/scanner error stops the build.
+        aborted: bool,
+        /// First error reported by the submitter/writer or a panicked worker.
+        error: Option<Error>,
+        /// Total documents accepted by the submitter.
+        docs_submitted: u64,
+        #[cfg(test)]
+        peak_inflight_batches: usize,
+        #[cfg(test)]
+        peak_inflight_bytes: usize,
+    }
+
+    struct BulkPipeline {
+        limits: BulkBuildLimits,
+        aborted: AtomicBool,
+        state: Mutex<PipelineState>,
+        work_cv: parking_lot::Condvar,
+        ready_cv: parking_lot::Condvar,
+        space_cv: parking_lot::Condvar,
+    }
+
+    impl BulkPipeline {
+        fn new(limits: BulkBuildLimits) -> Self {
+            Self {
+                limits,
+                aborted: AtomicBool::new(false),
+                state: Mutex::new(PipelineState {
+                    work: std::collections::VecDeque::new(),
+                    scanner_done: false,
+                    inflight_batches: 0,
+                    inflight_bytes: 0,
+                    next_seq: 0,
+                    ready: FxHashMap::default(),
+                    aborted: false,
+                    error: None,
+                    docs_submitted: 0,
+                    #[cfg(test)]
+                    peak_inflight_batches: 0,
+                    #[cfg(test)]
+                    peak_inflight_bytes: 0,
+                }),
+                work_cv: parking_lot::Condvar::new(),
+                ready_cv: parking_lot::Condvar::new(),
+                space_cv: parking_lot::Condvar::new(),
+            }
+        }
+
+        #[inline]
+        fn is_aborted(&self) -> bool {
+            self.aborted.load(Ordering::Acquire)
+        }
+
+        fn reserve_unit(&self) -> usize {
+            self.limits
+                .part_max_bytes
+                .min(self.limits.max_inflight_bytes)
+                .max(1)
+        }
+
+        fn abort(&self, err: Option<Error>) {
+            let (dropped_work, dropped_ready) = {
+                let mut st = self.state.lock();
+                st.aborted = true;
+                if st.error.is_none() {
+                    st.error = err;
+                }
+                self.aborted.store(true, Ordering::Release);
+                let work = std::mem::take(&mut st.work);
+                let ready = std::mem::take(&mut st.ready);
+                st.inflight_bytes = 0;
+                self.work_cv.notify_all();
+                self.ready_cv.notify_all();
+                self.space_cv.notify_all();
+                (work, ready)
+            };
+            drop(dropped_work);
+            drop(dropped_ready);
+        }
+
+        fn take_error(&self) -> Error {
+            self.state
+                .lock()
+                .error
+                .take()
+                .unwrap_or_else(|| text_err("full-text bulk build aborted"))
+        }
+
+        fn enqueue_batch(
+            &self,
+            seq: u64,
+            quads: Vec<[Id; 4]>,
+            check: &dyn Fn() -> Result<()>,
+        ) -> Result<()> {
+            let mut st = self.state.lock();
+            loop {
+                if st.aborted {
+                    let err = st
+                        .error
+                        .take()
+                        .unwrap_or_else(|| text_err("full-text bulk build aborted"));
+                    return Err(err);
+                }
+                if st.inflight_batches < self.limits.max_inflight_batches {
+                    st.work.push_back(WorkBatch { seq, quads });
+                    st.inflight_batches += 1;
+                    #[cfg(test)]
+                    {
+                        st.peak_inflight_batches =
+                            st.peak_inflight_batches.max(st.inflight_batches);
+                    }
+                    self.work_cv.notify_one();
+                    return Ok(());
+                }
+                self.space_cv.wait_for(&mut st, BULK_CHECK_WAIT);
+                if st.aborted {
+                    let err = st
+                        .error
+                        .take()
+                        .unwrap_or_else(|| text_err("full-text bulk build aborted"));
+                    return Err(err);
+                }
+                drop(st);
+                if let Err(e) = check() {
+                    self.abort(None);
+                    return Err(e);
+                }
+                st = self.state.lock();
+            }
+        }
+
+        fn finish_and_drain(&self, check: &dyn Fn() -> Result<()>) -> Result<u64> {
+            let mut st = self.state.lock();
+            st.scanner_done = true;
+            self.work_cv.notify_all();
+            self.ready_cv.notify_all();
+            loop {
+                if st.aborted {
+                    let err = st
+                        .error
+                        .take()
+                        .unwrap_or_else(|| text_err("full-text bulk build aborted"));
+                    return Err(err);
+                }
+                if st.inflight_batches == 0 {
+                    debug_assert!(st.ready.is_empty());
+                    debug_assert_eq!(st.inflight_bytes, 0);
+                    return Ok(st.docs_submitted);
+                }
+                self.space_cv.wait_for(&mut st, BULK_CHECK_WAIT);
+                if st.aborted {
+                    let err = st
+                        .error
+                        .take()
+                        .unwrap_or_else(|| text_err("full-text bulk build aborted"));
+                    return Err(err);
+                }
+                if st.inflight_batches == 0 {
+                    debug_assert!(st.ready.is_empty());
+                    debug_assert_eq!(st.inflight_bytes, 0);
+                    return Ok(st.docs_submitted);
+                }
+                drop(st);
+                if let Err(e) = check() {
+                    self.abort(None);
+                    return Err(e);
+                }
+                st = self.state.lock();
+            }
+        }
+
+        fn pop_work(&self) -> Option<(WorkBatch, usize)> {
+            let reserve = self.reserve_unit();
+            let mut st = self.state.lock();
+            loop {
+                if st.aborted {
+                    return None;
+                }
+                if let Some(front) = st.work.front() {
+                    if front.seq == st.next_seq {
+                        let batch = st.work.pop_front().unwrap();
+                        return Some((batch, 0));
+                    }
+                    if st.inflight_bytes.saturating_add(reserve) <= self.limits.max_inflight_bytes {
+                        let batch = st.work.pop_front().unwrap();
+                        st.inflight_bytes = st.inflight_bytes.saturating_add(reserve);
+                        #[cfg(test)]
+                        {
+                            st.peak_inflight_bytes = st.peak_inflight_bytes.max(st.inflight_bytes);
+                        }
+                        return Some((batch, reserve));
+                    }
+                    self.work_cv.wait(&mut st);
+                    continue;
+                }
+                if st.scanner_done {
+                    return None;
+                }
+                self.work_cv.wait(&mut st);
+            }
+        }
+
+        fn reserve_next_part(&self, seq: u64) -> Option<usize> {
+            let reserve = self.reserve_unit();
+            let mut st = self.state.lock();
+            loop {
+                if st.aborted {
+                    return None;
+                }
+                let head_has_pending_parts = st.ready.get(&seq).is_some_and(|q| !q.is_empty());
+                if seq == st.next_seq && !head_has_pending_parts {
+                    return Some(0);
+                }
+                if st.inflight_bytes.saturating_add(reserve) <= self.limits.max_inflight_bytes {
+                    st.inflight_bytes = st.inflight_bytes.saturating_add(reserve);
+                    #[cfg(test)]
+                    {
+                        st.peak_inflight_bytes = st.peak_inflight_bytes.max(st.inflight_bytes);
+                    }
+                    return Some(reserve);
+                }
+                self.work_cv.wait(&mut st);
+            }
+        }
+
+        fn push_part(
+            &self,
+            seq: u64,
+            is_last: bool,
+            docs: Vec<TantivyDocument>,
+            actual_bytes: usize,
+            reserved: usize,
+        ) -> bool {
+            let mut st = self.state.lock();
+            if st.aborted {
+                return false;
+            }
+            st.inflight_bytes = st
+                .inflight_bytes
+                .saturating_sub(reserved)
+                .saturating_add(actual_bytes);
+            #[cfg(test)]
+            {
+                st.peak_inflight_bytes = st.peak_inflight_bytes.max(st.inflight_bytes);
+            }
+            st.ready.entry(seq).or_default().push_back(ReadyPart {
+                is_last,
+                docs,
+                bytes: actual_bytes,
+            });
+            if seq == st.next_seq {
+                self.ready_cv.notify_one();
+            }
+            if actual_bytes < reserved {
+                self.work_cv.notify_all();
+            }
+            true
+        }
+
+        fn worker_loop(
+            &self,
+            snap: &Snapshot,
+            fields: &Fields,
+            config: &TextConfig,
+            memo_max: usize,
+        ) {
+            let mut guard = AbortOnDrop {
+                pipeline: self,
+                armed: true,
+                panic_msg: Some("full-text document producer panicked"),
+            };
+            let mut terms = Terms::with_memo_max(memo_max);
+            while let Some((batch, mut reserved)) = self.pop_work() {
+                let mut docs = Vec::new();
+                let mut part_bytes = 0usize;
+                let last_idx = batch.quads.len().saturating_sub(1);
+                for (i, q) in batch.quads.iter().enumerate() {
+                    if i & 63 == 0 && self.is_aborted() {
+                        guard.armed = false;
+                        return;
+                    }
+                    if let Some(Doc { doc: Some(d), .. }) = terms.document(snap, fields, config, q)
+                    {
+                        let bytes = doc_bytes(&d);
+                        docs.push(d);
+                        part_bytes = part_bytes.saturating_add(bytes);
+                        if part_bytes >= self.limits.part_max_bytes && i < last_idx {
+                            if !self.push_part(
+                                batch.seq,
+                                false,
+                                std::mem::take(&mut docs),
+                                part_bytes,
+                                reserved,
+                            ) {
+                                guard.armed = false;
+                                return;
+                            }
+                            part_bytes = 0;
+                            reserved = match self.reserve_next_part(batch.seq) {
+                                Some(r) => r,
+                                None => {
+                                    guard.armed = false;
+                                    return;
+                                }
+                            };
+                        }
+                    }
+                }
+                if !self.push_part(batch.seq, true, docs, part_bytes, reserved) {
+                    guard.armed = false;
+                    return;
+                }
+            }
+            guard.armed = false;
+        }
+
+        fn submitter_loop<S>(&self, mut submit: S)
+        where
+            S: FnMut(TantivyDocument) -> Result<()>,
+        {
+            let mut guard = AbortOnDrop {
+                pipeline: self,
+                armed: true,
+                panic_msg: Some("full-text document submitter panicked"),
+            };
+            loop {
+                let part = {
+                    let mut st = self.state.lock();
+                    loop {
+                        if st.aborted {
+                            guard.armed = false;
+                            return;
+                        }
+                        let next = st.next_seq;
+                        if let Some(queue) = st.ready.get_mut(&next)
+                            && let Some(part) = queue.pop_front()
+                        {
+                            if part.is_last {
+                                st.ready.remove(&next);
+                            }
+                            break part;
+                        }
+                        if st.scanner_done && st.inflight_batches == 0 {
+                            guard.armed = false;
+                            return;
+                        }
+                        self.ready_cv.wait(&mut st);
+                    }
+                };
+
+                let mut submitted = 0u64;
+                for (i, d) in part.docs.into_iter().enumerate() {
+                    if i & 63 == 0 && self.is_aborted() {
+                        guard.armed = false;
+                        return;
+                    }
+                    if let Err(e) = submit(d) {
+                        self.abort(Some(e));
+                        guard.armed = false;
+                        return;
+                    }
+                    submitted += 1;
+                }
+
+                {
+                    let mut st = self.state.lock();
+                    if st.aborted {
+                        guard.armed = false;
+                        return;
+                    }
+                    st.docs_submitted += submitted;
+                    st.inflight_bytes = st.inflight_bytes.saturating_sub(part.bytes);
+                    if part.is_last {
+                        st.next_seq += 1;
+                        st.inflight_batches -= 1;
+                        self.space_cv.notify_one();
+                    }
+                    self.work_cv.notify_all();
+                }
+            }
+        }
+    }
+
+    struct AbortOnDrop<'a> {
+        pipeline: &'a BulkPipeline,
+        armed: bool,
+        panic_msg: Option<&'static str>,
+    }
+
+    impl Drop for AbortOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.pipeline.abort(self.panic_msg.map(text_err));
+            }
+        }
+    }
+
+    fn populate_writer<S>(
+        snap: &Snapshot,
+        fields: &Fields,
+        config: &TextConfig,
+        limits: BulkBuildLimits,
+        check: &dyn Fn() -> Result<()>,
+        mut submit: S,
+        #[cfg(test)] mut stats: Option<&mut BulkBuildStats>,
+    ) -> Result<u64>
+    where
+        S: FnMut(TantivyDocument) -> Result<()> + Send,
+    {
+        // Single-threaded fast path (e.g. pinned builds, single-CPU hosts).
+        if limits.producer_workers <= 1 {
+            let mut terms = Terms::default();
+            let mut visits = 0usize;
+            let mut docs = 0u64;
+            for_each_candidate(snap, config, |q| {
+                if visits.is_multiple_of(1024) {
+                    check()?;
+                }
+                visits += 1;
+                if let Some(Doc { doc: Some(d), .. }) = terms.document(snap, fields, config, q) {
+                    submit(d)?;
+                    docs += 1;
+                }
+                Ok(())
+            })?;
+            return Ok(docs);
+        }
+
+        let batch_quads = limits.batch_quads.max(1);
+        let small_corpus_quads = limits.small_corpus_quads;
+        let pipeline = BulkPipeline::new(limits);
+        let submit_slot = Mutex::new(Some(submit));
+
+        let result = std::thread::scope(|scope| -> Result<u64> {
+            let mut main_guard = AbortOnDrop {
+                pipeline: &pipeline,
+                armed: false,
+                panic_msg: None,
+            };
+            let mut parallel_active = false;
+            let mut fallback_sequential = false;
+            let mut fallback_terms = Terms::default();
+            let mut fallback_docs = 0u64;
+            let mut pending: Vec<[Id; 4]> = Vec::new();
+            let mut current_batch: Vec<[Id; 4]> = Vec::new();
+            let mut next_batch_seq = 0u64;
+            let mut visits = 0usize;
+
+            let scan_res = for_each_candidate(snap, config, |q| {
+                if visits.is_multiple_of(1024) {
+                    check()?;
+                }
+                if parallel_active && visits & 63 == 0 && pipeline.is_aborted() {
+                    return Err(pipeline.take_error());
+                }
+                visits += 1;
+                if !matches!(q[2].tag(), Tag::Vocab | Tag::Delta) {
+                    return Ok(());
+                }
+
+                if fallback_sequential {
+                    if let Some(Doc { doc: Some(d), .. }) =
+                        fallback_terms.document(snap, fields, config, q)
+                    {
+                        let mut guard = submit_slot.lock();
+                        let sub = guard.as_mut().expect("submitter available in fallback");
+                        sub(d)?;
+                        fallback_docs += 1;
+                    }
+                    return Ok(());
+                }
+
+                if !parallel_active {
+                    if pending.len() < small_corpus_quads {
+                        pending.push(*q);
+                        return Ok(());
+                    }
+                    // Corpus exceeded the small-corpus threshold: lazily start the bounded
+                    // parallel producer pipeline.
+                    let memo_max = (MEMO_MAX / limits.producer_workers).max(1024);
+                    let mut spawned_workers = 0usize;
+                    for _ in 0..limits.producer_workers {
+                        let p = &pipeline;
+                        let spawned = std::thread::Builder::new()
+                            .name("sparkles-text-prod".into())
+                            .spawn_scoped(scope, move || {
+                                p.worker_loop(snap, fields, config, memo_max);
+                            });
+                        if spawned.is_ok() {
+                            spawned_workers += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let submitter_spawned = if spawned_workers > 0 {
+                        let p = &pipeline;
+                        let slot = &submit_slot;
+                        std::thread::Builder::new()
+                            .name("sparkles-text-sub".into())
+                            .spawn_scoped(scope, move || {
+                                let sub = slot.lock().take().expect("submitter present");
+                                p.submitter_loop(sub);
+                            })
+                            .is_ok()
+                    } else {
+                        false
+                    };
+
+                    if spawned_workers == 0 || !submitter_spawned {
+                        if spawned_workers > 0 {
+                            pipeline.abort(None);
+                        }
+                        fallback_sequential = true;
+                        let mut guard = submit_slot.lock();
+                        let sub = guard.as_mut().expect("submitter available in fallback");
+                        for (i, pq) in std::mem::take(&mut pending).iter().enumerate() {
+                            if i.is_multiple_of(1024) {
+                                check()?;
+                            }
+                            if let Some(Doc { doc: Some(d), .. }) =
+                                fallback_terms.document(snap, fields, config, pq)
+                            {
+                                sub(d)?;
+                                fallback_docs += 1;
+                            }
+                        }
+                        if let Some(Doc { doc: Some(d), .. }) =
+                            fallback_terms.document(snap, fields, config, q)
+                        {
+                            sub(d)?;
+                            fallback_docs += 1;
+                        }
+                        return Ok(());
+                    }
+
+                    parallel_active = true;
+                    main_guard.armed = true;
+                    #[cfg(test)]
+                    if let Some(s) = stats.as_deref_mut() {
+                        s.used_parallel = true;
+                        s.workers_spawned = spawned_workers;
+                    }
+
+                    // Flush the buffered prefix in exact scan order.
+                    let buffered = std::mem::take(&mut pending);
+                    let mut idx = 0usize;
+                    while idx < buffered.len() {
+                        let end = (idx + batch_quads).min(buffered.len());
+                        let chunk = buffered[idx..end].to_vec();
+                        pipeline.enqueue_batch(next_batch_seq, chunk, check)?;
+                        next_batch_seq += 1;
+                        idx = end;
+                    }
+                    current_batch = Vec::with_capacity(batch_quads);
+                    current_batch.push(*q);
+                    return Ok(());
+                }
+
+                current_batch.push(*q);
+                if current_batch.len() >= batch_quads {
+                    let batch =
+                        std::mem::replace(&mut current_batch, Vec::with_capacity(batch_quads));
+                    pipeline.enqueue_batch(next_batch_seq, batch, check)?;
+                    next_batch_seq += 1;
+                }
+                Ok(())
+            });
+
+            if let Err(e) = scan_res {
+                if parallel_active {
+                    pipeline.abort(None);
+                    main_guard.armed = false;
+                }
+                return Err(e);
+            }
+
+            if fallback_sequential {
+                return Ok(fallback_docs);
+            }
+
+            if !parallel_active {
+                // Small-corpus fast path: zero threads were spawned.
+                let mut terms = Terms::default();
+                let mut docs = 0u64;
+                let mut guard = submit_slot.lock();
+                let sub = guard.as_mut().expect("submitter available on fast path");
+                for (i, q) in pending.iter().enumerate() {
+                    if i.is_multiple_of(1024) {
+                        check()?;
+                    }
+                    if let Some(Doc { doc: Some(d), .. }) = terms.document(snap, fields, config, q)
+                    {
+                        sub(d)?;
+                        docs += 1;
+                    }
+                }
+                return Ok(docs);
+            }
+
+            if !current_batch.is_empty() {
+                if let Err(e) = pipeline.enqueue_batch(next_batch_seq, current_batch, check) {
+                    pipeline.abort(None);
+                    main_guard.armed = false;
+                    return Err(e);
+                }
+                #[cfg(test)]
+                {
+                    next_batch_seq += 1;
+                }
+            }
+            #[cfg(test)]
+            if let Some(s) = stats.as_deref_mut() {
+                s.batches_enqueued = next_batch_seq;
+            }
+            let docs = match pipeline.finish_and_drain(check) {
+                Ok(docs) => docs,
+                Err(e) => {
+                    pipeline.abort(None);
+                    main_guard.armed = false;
+                    return Err(e);
+                }
+            };
+            main_guard.armed = false;
+            Ok(docs)
+        });
+
+        #[cfg(test)]
+        if let Some(s) = stats {
+            let st = pipeline.state.lock();
+            s.peak_inflight_batches = st.peak_inflight_batches;
+            s.peak_inflight_bytes = st.peak_inflight_bytes;
+        }
+
+        result
+    }
+
     fn build_index(
         root: Option<&Path>,
         config: &TextConfig,
@@ -3001,26 +3762,25 @@ mod imp {
     ) -> Result<Built> {
         let t0 = std::time::Instant::now();
         let (index, fields) = new_index(new_dir.as_deref(), config)?;
-        let mut docs = 0u64;
-        {
+        let docs = {
             crate::threads::spawning();
             let mut writer: IndexWriter<TantivyDocument> = index
                 .writer_with_num_threads(threads, memory_budget)
                 .map_err(text_err)?;
-            let mut terms = Terms::default();
-            let mut visits = 0usize;
-            let mut add = |q: &[Id; 4]| -> Result<()> {
-                if visits.is_multiple_of(1024) {
-                    check()?;
-                }
-                visits += 1;
-                if let Some(Doc { doc: Some(d), .. }) = terms.document(snap, &fields, config, q) {
+            let limits = BulkBuildLimits::for_build(threads, memory_budget);
+            let docs = populate_writer(
+                snap,
+                &fields,
+                config,
+                limits,
+                check,
+                |d| {
                     writer.add_document(d).map_err(text_err)?;
-                    docs += 1;
-                }
-                Ok(())
-            };
-            for_each_candidate(snap, config, &mut add)?;
+                    Ok(())
+                },
+                #[cfg(test)]
+                None,
+            )?;
             check()?;
             let payload = payload(config, snap.commit, epoch);
             // a commit starts new Tantivy workers from this thread
@@ -3030,7 +3790,8 @@ mod imp {
             prepared.commit().map_err(text_err)?;
             check()?;
             writer.wait_merging_threads().map_err(text_err)?;
-        }
+            docs
+        };
         Ok(Built {
             index,
             fields,
@@ -5370,6 +6131,780 @@ mod imp {
                 analyzed_lines(a, &input),
             )
             .unwrap();
+        }
+
+        #[test]
+        fn doc_key_stack_varint_matches_vocab_write_varint() {
+            fn reference_doc_key(keys: [&[u8]; 4]) -> [u8; 16] {
+                let mut h = sha2::Sha256::new();
+                for k in keys {
+                    let mut len = Vec::new();
+                    crate::vocab::write_varint(&mut len, k.len() as u64);
+                    h.update(&len);
+                    h.update(k);
+                }
+                h.finalize()[..16].try_into().unwrap()
+            }
+            for &sz in &[0usize, 1, 127, 128, 255, 16_383, 16_384] {
+                let buf = vec![b'x'; sz];
+                let keys = [buf.as_slice(), b"p", b"\"hello\"\xff", b""];
+                assert_eq!(doc_key(keys), reference_doc_key(keys), "size {sz}");
+            }
+        }
+
+        fn build_test_store_quads(store: &crate::store::Store, quads: Vec<oxrdf::Quad>) {
+            let mut tx = store.write();
+            let mut memo = Default::default();
+            for q in quads {
+                let id = tx.encode_quad(&q, &mut memo).unwrap();
+                tx.insert(id).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        fn rich_bulk_corpus(count: usize) -> Vec<oxrdf::Quad> {
+            use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad};
+            let p_label = NamedNode::new_unchecked("http://example.org/label");
+            let p_desc = NamedNode::new_unchecked("http://example.org/desc");
+            let p_skip = NamedNode::new_unchecked("http://example.org/skip");
+            let g1 = GraphName::NamedNode(NamedNode::new_unchecked("http://example.org/g1"));
+            let g2 = GraphName::NamedNode(NamedNode::new_unchecked("http://example.org/g2"));
+            let g_excl =
+                GraphName::NamedNode(NamedNode::new_unchecked("http://example.org/excluded"));
+            let mut quads = Vec::with_capacity(count);
+            for i in 0..count {
+                let s: NamedOrBlankNode = if i % 11 == 0 {
+                    BlankNode::new_unchecked(format!("b{i}")).into()
+                } else {
+                    NamedNode::new_unchecked(format!("http://example.org/s/{i}")).into()
+                };
+                let p = match i % 5 {
+                    0..=2 => p_label.clone(),
+                    3 => p_desc.clone(),
+                    _ => p_skip.clone(),
+                };
+                let g = match i % 7 {
+                    0..=2 => GraphName::DefaultGraph,
+                    3 | 4 => g1.clone(),
+                    5 => g2.clone(),
+                    _ => g_excl.clone(),
+                };
+                // Mix repeated objects (object locality), language tags, non-string
+                // literals, IRIs, and long literals to exercise every code path.
+                let o: oxrdf::Term = match i % 10 {
+                    0 => Literal::from("shared alpine meadow fox").into(),
+                    1 => Literal::new_language_tagged_literal_unchecked(
+                        format!("running foxes in valley {}", i % 17),
+                        "en-US",
+                    )
+                    .into(),
+                    2 => Literal::new_language_tagged_literal_unchecked(
+                        format!("les renards courent vite {}", i % 13),
+                        "FR",
+                    )
+                    .into(),
+                    3 => Literal::new_language_tagged_literal_unchecked(
+                        format!("schneller fuchs {}", i % 19),
+                        "de-DE--ltr",
+                    )
+                    .into(),
+                    4 => Literal::from(i as i64).into(),
+                    5 => NamedNode::new_unchecked(format!("http://example.org/ref/{i}")).into(),
+                    6 => Literal::from(format!("{} tail_{i}", "aurora ".repeat(40))).into(),
+                    _ => Literal::from(format!(
+                        "river stone {} {} {}",
+                        if i % 3 == 0 { "quartz" } else { "granite" },
+                        if i % 4 == 0 { "quartz" } else { "slate" },
+                        i % 23
+                    ))
+                    .into(),
+                };
+                quads.push(Quad::new(s, p, o, g));
+            }
+            quads
+        }
+
+        #[test]
+        fn bulk_build_small_corpus_and_single_thread_use_fast_path() {
+            let store = crate::store::Store::in_memory(Default::default());
+            build_test_store_quads(&store, rich_bulk_corpus(400));
+            let snap = store.snapshot();
+            let config = TextConfig::default();
+            let (_, fields) = schema(&config);
+
+            // Small corpus with multi-thread limits stays on the single-threaded fast path.
+            let mut stats_small = BulkBuildStats::default();
+            let mut docs_small = Vec::new();
+            let n_small = populate_writer(
+                &snap,
+                &fields,
+                &config,
+                BulkBuildLimits::for_build(4, 256 << 20),
+                &|| Ok(()),
+                |d| {
+                    docs_small.push(d.node_data);
+                    Ok(())
+                },
+                Some(&mut stats_small),
+            )
+            .unwrap();
+            assert!(!stats_small.used_parallel);
+            assert_eq!(stats_small.workers_spawned, 0);
+            assert_eq!(n_small as usize, docs_small.len());
+            assert!(n_small > 0);
+
+            // Larger corpus with `threads = 1` (as `build_pin` passes) also stays single-threaded.
+            let large_store = crate::store::Store::in_memory(Default::default());
+            build_test_store_quads(
+                &large_store,
+                rich_bulk_corpus(BULK_SMALL_CORPUS_QUADS + 600),
+            );
+            let large_snap = large_store.snapshot();
+            let mut stats_single = BulkBuildStats::default();
+            let mut count_single = 0u64;
+            let n_single = populate_writer(
+                &large_snap,
+                &fields,
+                &config,
+                BulkBuildLimits::for_build(1, 32 << 20),
+                &|| Ok(()),
+                |_| {
+                    count_single += 1;
+                    Ok(())
+                },
+                Some(&mut stats_single),
+            )
+            .unwrap();
+            assert!(!stats_single.used_parallel);
+            assert_eq!(stats_single.workers_spawned, 0);
+            assert_eq!(n_single, count_single);
+            assert!(n_single > BULK_SMALL_CORPUS_QUADS as u64 / 2);
+        }
+
+        #[test]
+        fn bulk_build_parallel_matches_sequential_documents_exactly() {
+            let store = crate::store::Store::in_memory(Default::default());
+            // Split across a compacted base generation and a live delta to exercise both
+            // base vocabulary and delta vocabulary decoding under parallel producers.
+            let all_quads = rich_bulk_corpus(3_400);
+            let split = 2_600;
+            build_test_store_quads(&store, all_quads[..split].to_vec());
+            store.compact().unwrap();
+            build_test_store_quads(&store, all_quads[split..].to_vec());
+            let snap = store.snapshot();
+
+            let configs = [
+                TextConfig {
+                    max_text_bytes: 96,
+                    languages: Languages::from_tags(&["en", "fr"]).unwrap(),
+                    graphs: GraphScope {
+                        include: PredicateSet::All,
+                        exclude: vec!["http://example.org/excluded".into()],
+                    },
+                    ..TextConfig::default()
+                },
+                TextConfig {
+                    predicates: PredicateSet::Only(vec![
+                        "http://example.org/label".into(),
+                        "http://example.org/desc".into(),
+                    ]),
+                    max_text_bytes: 128,
+                    languages: Languages::from_tags(&["en"]).unwrap(),
+                    ..TextConfig::default()
+                },
+            ];
+
+            for config in configs {
+                let (_, fields) = schema(&config);
+
+                let mut seq_docs = Vec::new();
+                let seq_n = populate_writer(
+                    &snap,
+                    &fields,
+                    &config,
+                    BulkBuildLimits::for_build(1, 64 << 20),
+                    &|| Ok(()),
+                    |d| {
+                        seq_docs.push(d.node_data);
+                        Ok(())
+                    },
+                    None,
+                )
+                .unwrap();
+
+                let mut par_docs = Vec::new();
+                let mut stats = BulkBuildStats::default();
+                let par_n = populate_writer(
+                    &snap,
+                    &fields,
+                    &config,
+                    BulkBuildLimits {
+                        producer_workers: 4,
+                        batch_quads: 128,
+                        small_corpus_quads: 256,
+                        max_inflight_batches: 8,
+                        max_inflight_bytes: 2 << 20,
+                        part_max_bytes: 128 << 10,
+                    },
+                    &|| Ok(()),
+                    |d| {
+                        par_docs.push(d.node_data);
+                        Ok(())
+                    },
+                    Some(&mut stats),
+                )
+                .unwrap();
+
+                assert!(stats.used_parallel);
+                assert_eq!(stats.workers_spawned, 4);
+                assert!(stats.batches_enqueued > 4);
+                assert!(stats.peak_inflight_batches <= 8);
+                assert_eq!(par_n, seq_n);
+                assert_eq!(par_docs.len(), seq_docs.len());
+                assert_eq!(
+                    par_docs, seq_docs,
+                    "parallel producer documents must match sequential scan order and bytes"
+                );
+            }
+        }
+
+        #[test]
+        fn bulk_build_parallel_preserves_exact_search_results_bm25_ranks_and_ties() {
+            use oxrdf::{GraphName, Literal, NamedNode, Quad};
+            let store = crate::store::Store::in_memory(Default::default());
+            let p_title = NamedNode::new_unchecked("http://example.org/title");
+            let p_body = NamedNode::new_unchecked("http://example.org/body");
+            let mut quads = Vec::new();
+            // Include > BULK_SMALL_CORPUS_QUADS documents with deliberate score tiers,
+            // exact score ties, and language-stemmed variants.
+            for i in 0..2_600usize {
+                let s = NamedNode::new_unchecked(format!("http://example.org/doc/{i:04}"));
+                let text = match i % 20 {
+                    0 => "cobalt cobalt cobalt signal".to_string(),
+                    1 => "cobalt cobalt signal noise".to_string(),
+                    2 => "cobalt signal alpha beta gamma".to_string(),
+                    3 => "cobalt".to_string(),
+                    4 => "running runners ran fast".to_string(),
+                    _ => format!("background filler entry number {i}"),
+                };
+                let lit = if i % 20 == 4 {
+                    Literal::new_language_tagged_literal_unchecked(text, "en")
+                } else {
+                    Literal::from(text)
+                };
+                let p = if i % 2 == 0 {
+                    p_title.clone()
+                } else {
+                    p_body.clone()
+                };
+                quads.push(Quad::new(s, p, lit, GraphName::DefaultGraph));
+            }
+            build_test_store_quads(&store, quads);
+            let snap = store.snapshot();
+
+            let config = TextConfig {
+                languages: Languages::from_tags(&["en"]).unwrap(),
+                ..TextConfig::default()
+            };
+
+            let make_view = |built: Built| -> Arc<TextView> {
+                let reader = built
+                    .index
+                    .reader_builder()
+                    .reload_policy(ReloadPolicy::Manual)
+                    .try_into()
+                    .unwrap();
+                Arc::new(TextView {
+                    seq: snap.commit,
+                    epoch: built.epoch,
+                    owner: next_owner(),
+                    source: ViewSource::Ready(ReadyView {
+                        slot: Slot::sealed(reader.searcher(), Default::default()),
+                        index: Arc::new(Shared {
+                            fields: built.fields,
+                            config: config.clone(),
+                            ids: Default::default(),
+                        }),
+                        owner: std::sync::Weak::new(),
+                    }),
+                    uncommitted: false,
+                    overlay_base: None,
+                })
+            };
+
+            // 1. Compare full `build_in` with 1 thread vs 4 threads: identical doc counts,
+            //    identical matching hit sets, bit-for-bit identical BM25 scores per hit.
+            let built_seq = build_in(None, &config, 1, &snap, 1, 64 << 20, &|| Ok(())).unwrap();
+            let built_par = build_in(None, &config, 1, &snap, 4, 256 << 20, &|| Ok(())).unwrap();
+            assert_eq!(built_par.docs, built_seq.docs);
+            assert_eq!(built_par.docs, 2_600);
+
+            let run_ranked = |view: Arc<TextView>, q: &str| -> Vec<(String, u32, String)> {
+                let mut s = (*snap).clone();
+                s.text = Some(view);
+                let table = crate::sparql::query(Arc::new(s), q, &Default::default()).unwrap();
+                table
+                    .rows()
+                    .unwrap()
+                    .iter()
+                    .map(|row| {
+                        let vals = row.values();
+                        let subj = vals[0].as_ref().unwrap().to_string();
+                        let score_f: f32 = match vals[1].as_ref().unwrap() {
+                            oxrdf::Term::Literal(l) => l.value().parse().unwrap(),
+                            other => panic!("unexpected score term {other}"),
+                        };
+                        let lit = vals[2].as_ref().unwrap().to_string();
+                        (subj, score_f.to_bits(), lit)
+                    })
+                    .collect()
+            };
+
+            let v_seq = make_view(built_seq);
+            let v_par = make_view(built_par);
+
+            let unlimited_queries = [
+                r#"PREFIX text:<http://jena.apache.org/text#>
+                   SELECT ?s ?score ?lit { (?s ?score ?lit) text:query "cobalt" }"#,
+                r#"PREFIX text:<http://jena.apache.org/text#>
+                   SELECT ?s ?score ?lit { (?s ?score ?lit) text:query "cobalt signal" }"#,
+                r#"PREFIX text:<http://jena.apache.org/text#>
+                   SELECT ?s ?score ?lit { (?s ?score ?lit) text:query (<http://example.org/title> "cobalt") }"#,
+                r#"PREFIX text:<http://jena.apache.org/text#>
+                   SELECT ?s ?score ?lit { (?s ?score ?lit) text:query ("run" "lang:en") }"#,
+            ];
+            let limited_query = r#"PREFIX text:<http://jena.apache.org/text#>
+                   SELECT ?s ?score ?lit { (?s ?score ?lit) text:query ("cobalt signal" 50) }"#;
+            for q in unlimited_queries {
+                let mut r_seq = run_ranked(v_seq.clone(), q);
+                let mut r_par = run_ranked(v_par.clone(), q);
+                assert_eq!(r_par.len(), r_seq.len(), "hit count mismatch for {q}");
+                // Verify scores are non-increasing in both results.
+                for w in r_par.windows(2) {
+                    assert!(
+                        f32::from_bits(w[0].1) >= f32::from_bits(w[1].1),
+                        "scores not sorted descending for {q}"
+                    );
+                }
+                // Verify exact hit multiset + bit-for-bit BM25 scores per document.
+                r_seq.sort();
+                r_par.sort();
+                assert_eq!(r_par, r_seq, "BM25 scores or hits diverged for {q}");
+            }
+            // Top-k cutting across a multi-segment tie yields the exact same top-k score
+            // profile when comparing 1-thread vs 4-thread Tantivy writers.
+            let r_lim_seq = run_ranked(v_seq.clone(), limited_query);
+            let r_lim_par = run_ranked(v_par.clone(), limited_query);
+            assert_eq!(r_lim_par.len(), 50);
+            assert_eq!(
+                r_lim_par.iter().map(|r| r.1).collect::<Vec<_>>(),
+                r_lim_seq.iter().map(|r| r.1).collect::<Vec<_>>(),
+                "top-k BM25 score profile diverged"
+            );
+
+            // 2. Compare sequential vs parallel document producers feeding identical 1-thread
+            //    Tantivy writers: verifies exact DocAddress and exact tie-breaking order!
+            let build_with_limits = |limits: BulkBuildLimits| -> Arc<TextView> {
+                let (index, fields) = new_index(None, &config).unwrap();
+                let mut writer: IndexWriter<TantivyDocument> =
+                    index.writer_with_num_threads(1, 64 << 20).unwrap();
+                populate_writer(
+                    &snap,
+                    &fields,
+                    &config,
+                    limits,
+                    &|| Ok(()),
+                    |d| {
+                        writer.add_document(d).map_err(text_err)?;
+                        Ok(())
+                    },
+                    None,
+                )
+                .unwrap();
+                let mut prepared = writer.prepare_commit().unwrap();
+                prepared.set_payload(&payload(&config, snap.commit, 1));
+                prepared.commit().unwrap();
+                writer.wait_merging_threads().unwrap();
+                make_view(Built {
+                    index,
+                    fields,
+                    dir: None,
+                    epoch: 1,
+                    docs: 2_600,
+                    started: Instant::now(),
+                })
+            };
+
+            let v_det_seq = build_with_limits(BulkBuildLimits::for_build(1, 64 << 20));
+            let v_det_par = build_with_limits(BulkBuildLimits {
+                producer_workers: 4,
+                batch_quads: 128,
+                small_corpus_quads: 256,
+                max_inflight_batches: 8,
+                max_inflight_bytes: 2 << 20,
+                part_max_bytes: 128 << 10,
+            });
+            for q in unlimited_queries
+                .into_iter()
+                .chain(std::iter::once(limited_query))
+            {
+                let r_seq = run_ranked(v_det_seq.clone(), q);
+                let r_par = run_ranked(v_det_par.clone(), q);
+                assert_eq!(
+                    r_par, r_seq,
+                    "exact rank and tie-breaking order must match for {q}"
+                );
+            }
+        }
+
+        #[test]
+        fn bulk_build_respects_bounded_inflight_batches_and_bytes_with_large_literals() {
+            use oxrdf::{GraphName, Literal, NamedNode, Quad};
+            let store = crate::store::Store::in_memory(Default::default());
+            let pred = NamedNode::new_unchecked("http://example.org/big");
+            // 512 documents of ~8 KiB each (~4 MiB total). A single batch of 64 docs is
+            // ~512 KiB, which intentionally exceeds `max_inflight_bytes = 256 KiB` to prove
+            // sub-batch streaming and head-of-line progress never deadlock.
+            let payload_unit =
+                "lorem ipsum dolor sit amet consectetur adipiscing elit ".repeat(145);
+            let mut quads = Vec::with_capacity(512);
+            for i in 0..512usize {
+                let s = NamedNode::new_unchecked(format!("http://example.org/big/{i:04}"));
+                let lit = Literal::from(format!("doc_{i:04} {payload_unit}"));
+                quads.push(Quad::new(s, pred.clone(), lit, GraphName::DefaultGraph));
+            }
+            build_test_store_quads(&store, quads);
+            let snap = store.snapshot();
+            let config = TextConfig::default();
+            let (_, fields) = schema(&config);
+
+            let mut seq_docs = Vec::new();
+            populate_writer(
+                &snap,
+                &fields,
+                &config,
+                BulkBuildLimits::for_build(1, 64 << 20),
+                &|| Ok(()),
+                |d| {
+                    seq_docs.push(d.node_data);
+                    Ok(())
+                },
+                None,
+            )
+            .unwrap();
+
+            let limits = BulkBuildLimits {
+                producer_workers: 4,
+                batch_quads: 64,
+                small_corpus_quads: 64,
+                max_inflight_batches: 4,
+                max_inflight_bytes: 256 << 10,
+                part_max_bytes: 64 << 10,
+            };
+            let mut par_docs = Vec::new();
+            let mut stats = BulkBuildStats::default();
+            let mut submitted = 0usize;
+            let count = populate_writer(
+                &snap,
+                &fields,
+                &config,
+                limits,
+                &|| Ok(()),
+                |d| {
+                    submitted += 1;
+                    if submitted.is_multiple_of(16) {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    par_docs.push(d.node_data);
+                    Ok(())
+                },
+                Some(&mut stats),
+            )
+            .unwrap();
+
+            assert!(stats.used_parallel);
+            assert_eq!(count, 512);
+            assert_eq!(par_docs, seq_docs);
+            assert!(
+                stats.peak_inflight_batches <= limits.max_inflight_batches,
+                "peak_inflight_batches {} exceeded cap {}",
+                stats.peak_inflight_batches,
+                limits.max_inflight_batches
+            );
+            // Total in-flight bytes stays bounded near `max_inflight_bytes` (plus at most
+            // one head-of-line streaming part and single-doc overshoot), far below the
+            // ~4 MiB total corpus.
+            let upper_bound = limits.max_inflight_bytes + limits.part_max_bytes * 4;
+            assert!(
+                stats.peak_inflight_bytes <= upper_bound,
+                "peak_inflight_bytes {} exceeded strict bound {upper_bound}",
+                stats.peak_inflight_bytes
+            );
+        }
+
+        #[test]
+        fn bulk_build_pinned_rebuilds_and_snapshot_visibility() {
+            use crate::history::At;
+            use oxrdf::{GraphName, Literal, NamedNode, Quad};
+
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::store::Store::open(dir.path(), Default::default()).unwrap();
+            let p = NamedNode::new_unchecked("http://example.org/label");
+
+            // Commit 1: > BULK_SMALL_CORPUS_QUADS documents so `rebuild_text` runs parallel
+            // producers while `rebuild_snapshot_text` (`build_pin`) stays single-threaded.
+            let mut commit1 = Vec::with_capacity(2_400);
+            for i in 0..2_400usize {
+                let s = NamedNode::new_unchecked(format!("http://example.org/item/{i:04}"));
+                let text = if i < 10 {
+                    format!("ephemeral beacon tier {}", i % 3)
+                } else {
+                    format!("steady archive record {i}")
+                };
+                commit1.push(Quad::new(
+                    s,
+                    p.clone(),
+                    Literal::from(text),
+                    GraphName::DefaultGraph,
+                ));
+            }
+            build_test_store_quads(&store, commit1);
+            store.enable_text(Default::default()).unwrap();
+
+            let (pin, created) = store
+                .create_snapshot_with_text("v1", &At::Head, &Default::default())
+                .unwrap();
+            assert!(created);
+
+            // Commit 2: remove the first 5 commit-1 documents and add commit-2-only documents.
+            crate::sparql::update::update(
+                &store,
+                r#"DELETE {
+                     ?s <http://example.org/label> ?o .
+                   } WHERE {
+                     VALUES ?s {
+                       <http://example.org/item/0000>
+                       <http://example.org/item/0001>
+                       <http://example.org/item/0002>
+                       <http://example.org/item/0003>
+                       <http://example.org/item/0004>
+                     }
+                     ?s <http://example.org/label> ?o .
+                   } ;
+                   INSERT DATA {
+                     <http://example.org/new/1> <http://example.org/label> "horizon beacon fresh" .
+                     <http://example.org/new/2> <http://example.org/label> "horizon beacon beacon" .
+                   }"#,
+                &Default::default(),
+            )
+            .unwrap();
+
+            // Rebuild active index (parallel) and pinned snapshot index (`build_pin`).
+            store.rebuild_text().unwrap();
+            let rebuilt_pin = store
+                .rebuild_snapshot_text("v1", &Default::default())
+                .unwrap();
+            assert_eq!(rebuilt_pin.seq, pin.seq);
+
+            let q = r#"PREFIX text:<http://jena.apache.org/text#>
+                       SELECT ?s ?score { (?s ?score) text:query "beacon" }"#;
+
+            // Live head sees the 5 surviving commit-1 beacons + 2 new commit-2 beacons = 7.
+            let live_res = crate::sparql::query(store.snapshot(), q, &Default::default()).unwrap();
+            assert_eq!(live_res.len(), 7);
+            let live_subjects: Vec<String> = live_res
+                .rows()
+                .unwrap()
+                .iter()
+                .map(|r| r.values()[0].as_ref().unwrap().to_string())
+                .collect();
+            assert!(live_subjects.contains(&"<http://example.org/new/1>".to_string()));
+            assert!(live_subjects.contains(&"<http://example.org/new/2>".to_string()));
+            assert!(!live_subjects.contains(&"<http://example.org/item/0000>".to_string()));
+            // Higher TF doc ranks first.
+            assert_eq!(live_subjects[0], "<http://example.org/new/2>");
+
+            // Pinned snapshot `v1` sees all 10 commit-1 beacons and neither commit-2 doc.
+            let (pinned_snap, _) = store
+                .snapshot_at(&At::Snapshot("v1".into()), &Default::default())
+                .unwrap();
+            let pin_res = crate::sparql::query(pinned_snap, q, &Default::default()).unwrap();
+            assert_eq!(pin_res.len(), 10);
+            let pin_subjects: Vec<String> = pin_res
+                .rows()
+                .unwrap()
+                .iter()
+                .map(|r| r.values()[0].as_ref().unwrap().to_string())
+                .collect();
+            assert!(pin_subjects.contains(&"<http://example.org/item/0000>".to_string()));
+            assert!(!pin_subjects.contains(&"<http://example.org/new/1>".to_string()));
+        }
+
+        #[test]
+        fn bulk_build_cancellation_and_writer_error_cleanup() {
+            let store = crate::store::Store::in_memory(Default::default());
+            build_test_store_quads(&store, rich_bulk_corpus(3_200));
+            let snap = store.snapshot();
+            let config = TextConfig::default();
+            let (_, fields) = schema(&config);
+
+            let par_limits = BulkBuildLimits {
+                producer_workers: 4,
+                batch_quads: 128,
+                small_corpus_quads: 256,
+                max_inflight_batches: 4,
+                max_inflight_bytes: 512 << 10,
+                part_max_bytes: 64 << 10,
+            };
+
+            // (a) Early cancellation on small-corpus path spawns zero threads.
+            let mut stats_early = BulkBuildStats::default();
+            let res_early = populate_writer(
+                &snap,
+                &fields,
+                &config,
+                par_limits,
+                &|| Err(Error::Cancelled),
+                |_| Ok(()),
+                Some(&mut stats_early),
+            );
+            assert!(matches!(res_early, Err(Error::Cancelled)));
+            assert!(!stats_early.used_parallel);
+
+            // (b) Cancellation mid-scan during parallel build exits cleanly.
+            let check_calls = std::cell::Cell::new(0usize);
+            let res_mid = populate_writer(
+                &snap,
+                &fields,
+                &config,
+                par_limits,
+                &|| {
+                    let n = check_calls.get() + 1;
+                    check_calls.set(n);
+                    if n >= 2 {
+                        Err(Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| Ok(()),
+                None,
+            );
+            assert!(matches!(res_mid, Err(Error::Cancelled)));
+
+            // (c) Cancellation while blocked on backpressure cancels promptly without hanging.
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_flag_sub = cancel_flag.clone();
+            let seen_sub = Arc::new(AtomicU64::new(0));
+            let seen_sub_c = seen_sub.clone();
+            let t0 = Instant::now();
+            let res_bp = populate_writer(
+                &snap,
+                &fields,
+                &config,
+                par_limits,
+                &|| {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        Err(Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                },
+                move |_| {
+                    let n = seen_sub_c.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 16 {
+                        cancel_flag_sub.store(true, Ordering::Release);
+                    }
+                    // Slow submitter forces backpressure on the scanner.
+                    std::thread::sleep(Duration::from_millis(2));
+                    Ok(())
+                },
+                None,
+            );
+            assert!(matches!(res_bp, Err(Error::Cancelled)));
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "backpressured cancellation took too long: {:?}",
+                t0.elapsed()
+            );
+
+            // (d) Cancellation during final drain (after scan finishes).
+            let drain_store = crate::store::Store::in_memory(Default::default());
+            build_test_store_quads(&drain_store, rich_bulk_corpus(600));
+            let drain_snap = drain_store.snapshot();
+            let drain_cancel = Arc::new(AtomicBool::new(false));
+            let drain_cancel_sub = drain_cancel.clone();
+            let drain_seen = Arc::new(AtomicU64::new(0));
+            let res_drain = populate_writer(
+                &drain_snap,
+                &fields,
+                &config,
+                BulkBuildLimits {
+                    producer_workers: 3,
+                    batch_quads: 64,
+                    small_corpus_quads: 64,
+                    max_inflight_batches: 16,
+                    max_inflight_bytes: 2 << 20,
+                    part_max_bytes: 64 << 10,
+                },
+                &|| {
+                    if drain_cancel.load(Ordering::Acquire) {
+                        Err(Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                },
+                move |_| {
+                    let n = drain_seen.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 5 {
+                        drain_cancel_sub.store(true, Ordering::Release);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                    Ok(())
+                },
+                None,
+            );
+            assert!(matches!(res_drain, Err(Error::Cancelled)));
+
+            // (e) Writer (`submit`) error propagates exact error and cleans up all threads.
+            let mut emitted = 0usize;
+            let res_err = populate_writer(
+                &snap,
+                &fields,
+                &config,
+                par_limits,
+                &|| Ok(()),
+                move |_| {
+                    emitted += 1;
+                    if emitted == 200 {
+                        return Err(text_err("injected writer failure"));
+                    }
+                    Ok(())
+                },
+                None,
+            );
+            match res_err {
+                Err(Error::Invalid(msg)) => {
+                    assert!(
+                        msg.contains("injected writer failure"),
+                        "unexpected error message: {msg}"
+                    );
+                }
+                other => panic!("expected injected writer failure, got {other:?}"),
+            }
+
+            // (f) End-to-end `build_in` cancellation propagates cleanly.
+            let checks = std::cell::Cell::new(0usize);
+            let res_build = build_in(None, &config, 1, &snap, 4, 256 << 20, &|| {
+                let n = checks.get() + 1;
+                checks.set(n);
+                if n >= 2 {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(res_build, Err(Error::Cancelled)));
         }
     }
 }
