@@ -71,6 +71,9 @@ thread_local! {
     pub(crate) static EXISTS_BATCH_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: total `plan_with_input_table` calls performed by batched `EXISTS`.
     pub(crate) static EXISTS_BATCH_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: optional hook invoked at `pair_steps == 4096` inside high-fanout pair expansion.
+    pub(crate) static PAIR_EXPAND_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[inline]
@@ -150,7 +153,9 @@ fn has_property_functions(ctx: &Ctx, patterns: &[TriplePattern]) -> bool {
                 | super::svcfn::CACHE_LS
                 | super::georewrite::SPATIAL_EQUALS
         ) || crate::geo::SpatialPfKind::from_iri(iri).is_some()
-            || (geo_rewrite && crate::geo::Relation::from_property(iri).is_some())
+            || (geo_rewrite
+                && (crate::geo::Relation::from_property(iri).is_some()
+                    || crate::geo::MetricProperty::from_property(iri).is_some()))
     })
 }
 
@@ -1227,9 +1232,7 @@ pub(super) fn run_lateral(
                 let input = match execute_materialized(ctx, reset_input.0) {
                     Ok((input, _)) => input,
                     Err(Error::BudgetExceeded(b))
-                        if b.kind == BudgetKind::Rows
-                            && chunk_gids.len() > 1
-                            && shape.slice.is_some() =>
+                        if b.kind == BudgetKind::Rows && shape.slice.is_some() =>
                     {
                         // Intermediate multi-key chunk exceeded `max_rows` before per-key
                         // slicing/top-K; release chunk state and fall back per key so
@@ -1325,6 +1328,14 @@ pub(super) fn run_lateral(
                         let mut matched_any = false;
                         for &rr in right_rows {
                             if pair_steps.is_multiple_of(4096) {
+                                #[cfg(test)]
+                                if pair_steps == 4096 {
+                                    PAIR_EXPAND_HOOK.with(|h| {
+                                        if let Some(f) = h.borrow_mut().as_mut() {
+                                            f();
+                                        }
+                                    });
+                                }
                                 ctx.check()?;
                             }
                             pair_steps = pair_steps.wrapping_add(1);
@@ -1516,6 +1527,15 @@ pub(super) fn exists_column(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec
         answers,
         fallback_rows,
     } = batch;
+    let out_charge = match ctx.charge(
+        (t.len() as u64)
+            .saturating_mul(std::mem::size_of::<Id>() as u64)
+            .saturating_add(64),
+    ) {
+        Ok(c) => c,
+        Err(Error::BudgetExceeded(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let mut out: Vec<Id> = answers
         .into_iter()
         .map(|a| a.map_or(Id::UNDEF, Id::from_bool))
@@ -1532,6 +1552,7 @@ pub(super) fn exists_column(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec
     }
     drop(fallback_rows);
     drop(_charge);
+    drop(out_charge);
     Ok(Some(out))
 }
 
@@ -1546,6 +1567,11 @@ pub(super) fn exists_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<b
         answers,
         fallback_rows,
     } = batch;
+    let out_charge = match ctx.charge((t.len() as u64).saturating_add(64)) {
+        Ok(c) => c,
+        Err(Error::BudgetExceeded(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let mut out: Vec<bool> = answers.into_iter().map(|a| a.unwrap_or(false)).collect();
     if !fallback_rows.is_empty() {
         let var_map = t.var_map(ctx.nvars());
@@ -1566,6 +1592,7 @@ pub(super) fn exists_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<b
     }
     drop(fallback_rows);
     drop(_charge);
+    drop(out_charge);
     Ok(Some(out))
 }
 

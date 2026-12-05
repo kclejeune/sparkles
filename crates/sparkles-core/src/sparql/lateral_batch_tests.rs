@@ -976,7 +976,25 @@ fn lateral_high_fanout_group_honors_cancellation() {
         "all QueryPool charges must be released cleanly after batched LATERAL finishes"
     );
 
-    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancelled);
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_trigger = Arc::clone(&fired);
+
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            PAIR_EXPAND_HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+    PAIR_EXPAND_HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            fired_trigger.store(true, Ordering::Release);
+            cancel_trigger.store(true, Ordering::Release);
+        }));
+    });
+    let _clear = ClearHook;
+
     let err = match query(
         s.snapshot(),
         &q,
@@ -988,12 +1006,16 @@ fn lateral_high_fanout_group_honors_cancellation() {
         },
     ) {
         Err(e) => e,
-        Ok(r) => panic!("expected Cancelled, got {} rows", r.len()),
+        Ok(r) => panic!("expected Cancelled mid-expansion, got {} rows", r.len()),
     };
+    assert!(
+        fired.load(Ordering::Acquire),
+        "cancellation hook must trigger mid-expansion inside the pair loop"
+    );
     assert!(matches!(err, crate::error::Error::Cancelled), "{err:?}");
     assert_eq!(
         pool.granted(),
         0,
-        "all QueryPool charges must be released cleanly on cancellation"
+        "all QueryPool charges must be released cleanly on mid-expansion cancellation"
     );
 }
