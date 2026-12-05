@@ -2163,6 +2163,7 @@ fn compare_states_streaming(
 
         let stage_or_probe_u2 = |k_b: Key,
                                  other_staged_len: usize,
+                                 allow_exact_tail: bool,
                                  a_to_b_delta: &mut Vec<Key>,
                                  a_to_b_delta_cap: &mut usize,
                                  u2_exact_tail_used: &mut bool,
@@ -2178,7 +2179,10 @@ fn compare_states_streaming(
                     match push_admitted_key(a_to_b_delta, a_to_b_delta_cap, k_b, stage_limit, net) {
                         Ok(()) => false,
                         Err(ref e) if is_memory_budget_err(e) => {
-                            if !*u2_exact_tail_used {
+                            // Only base-to-delta rows (whose reverse probe needs a physical-base
+                            // SPO `Preparation`) try the one-time 1-key exact tail; delta-to-delta
+                            // rows probe the overlays directly without spending stage credit.
+                            if allow_exact_tail && !*u2_exact_tail_used {
                                 *u2_exact_tail_used = true;
                                 !try_push_one_exact_key(a_to_b_delta, a_to_b_delta_cap, k_b, net)?
                             } else {
@@ -2268,6 +2272,7 @@ fn compare_states_streaming(
                 stage_or_probe_u2(
                     k_b,
                     a_delta_to_b_base.len(),
+                    false,
                     &mut a_to_b_delta,
                     &mut a_to_b_delta_cap,
                     &mut u2_exact_tail_used,
@@ -2307,41 +2312,46 @@ fn compare_states_streaming(
                 if spill {
                     u1_delta_probe_mode = true;
                     opts.check()?;
+                    // Drain from the back into a bounded stack buffer and release freed
+                    // stage credit BEFORE the first `probe_contains` call so both small
+                    // and large spills recycle staging credit for `Preparation` + SPO
+                    // decode workspace, shrinking geometrically in O(N) total copies.
                     const STACK_DRAIN: usize = 65;
-                    let staged_len = a_delta_to_b_base.len();
-                    let freed =
-                        (a_delta_to_b_base_cap as u64).saturating_mul(size_of::<Key>() as u64);
-                    if staged_len <= STACK_DRAIN {
-                        // Free the heap staging buffer and release its credit BEFORE the
-                        // first `probe_contains` call so small-stage spills can reuse that
-                        // credit for `Preparation` + SPO decode workspace.
-                        let mut stack_buf = [[0u64; 4]; STACK_DRAIN];
-                        stack_buf[..staged_len].copy_from_slice(&a_delta_to_b_base);
-                        a_delta_to_b_base = Vec::new();
-                        a_delta_to_b_base_cap = 0;
-                        credit_freed_probe(freed);
-                        for (idx, staged) in stack_buf[..staged_len].iter().enumerate() {
-                            if idx & 0xFF == 0 {
+                    let mut stack_buf = [[0u64; 4]; STACK_DRAIN];
+                    let mut first_chunk = true;
+                    let mut drained = 0usize;
+                    while !a_delta_to_b_base.is_empty() {
+                        let take = a_delta_to_b_base.len().min(STACK_DRAIN);
+                        let start = a_delta_to_b_base.len() - take;
+                        stack_buf[..take].copy_from_slice(&a_delta_to_b_base[start..]);
+                        a_delta_to_b_base.truncate(start);
+                        if a_delta_to_b_base.is_empty() {
+                            let freed = (a_delta_to_b_base_cap as u64)
+                                .saturating_mul(size_of::<Key>() as u64);
+                            a_delta_to_b_base = Vec::new();
+                            a_delta_to_b_base_cap = 0;
+                            credit_freed_probe(freed);
+                        } else if first_chunk
+                            || a_delta_to_b_base.len() <= a_delta_to_b_base_cap / 2
+                        {
+                            a_delta_to_b_base.shrink_to_fit();
+                            let new_cap = a_delta_to_b_base.capacity().min(a_delta_to_b_base_cap);
+                            let freed = ((a_delta_to_b_base_cap - new_cap) as u64)
+                                .saturating_mul(size_of::<Key>() as u64);
+                            a_delta_to_b_base_cap = new_cap;
+                            credit_freed_probe(freed);
+                        }
+                        first_chunk = false;
+                        for staged in &stack_buf[..take] {
+                            if drained & 0xFF == 0 {
                                 opts.check()?;
                             }
+                            drained += 1;
                             let q = Perm::Gspo.to_quad(staged);
                             if !probe_contains(b, &q)? {
                                 net.toggle(keys_b.quad(&q)?, false)?;
                             }
                         }
-                    } else {
-                        for (idx, staged) in a_delta_to_b_base.drain(..).enumerate() {
-                            if idx & 0xFF == 0 {
-                                opts.check()?;
-                            }
-                            let q = Perm::Gspo.to_quad(&staged);
-                            if !probe_contains(b, &q)? {
-                                net.toggle(keys_b.quad(&q)?, false)?;
-                            }
-                        }
-                        a_delta_to_b_base = Vec::new();
-                        a_delta_to_b_base_cap = 0;
-                        credit_freed_probe(freed);
                     }
                     opts.check()?;
                     let q = Perm::Gspo.to_quad(&k_b);
@@ -2426,6 +2436,7 @@ fn compare_states_streaming(
                             stage_or_probe_u2(
                                 k_b,
                                 u1_staged_len,
+                                true,
                                 &mut a_to_b_delta,
                                 &mut a_to_b_delta_cap,
                                 &mut u2_exact_tail_used,
@@ -7794,11 +7805,17 @@ mod tests {
         // controlled probes instead of aborting with a false memory refusal.
         let base_opts = DiffOptions::default();
         let opaque_limit = std::cell::Cell::new(None::<u64>);
+        let used_at_stage = std::cell::Cell::new(0u64);
         let opaque_used = std::cell::Cell::new(0u64);
         let refused_staging = std::cell::Cell::new(false);
+        let d2d_one_key_attempts = std::cell::Cell::new(0usize);
         let opaque_admit = |bytes: u64| {
             if opaque_limit.get().is_none() && bytes == 64 * size_of::<Key>() as u64 {
+                used_at_stage.set(opaque_used.get());
                 opaque_limit.set(Some(opaque_used.get() + size_of::<Key>() as u64));
+            }
+            if opaque_limit.get().is_some() && bytes == size_of::<Key>() as u64 {
+                d2d_one_key_attempts.set(d2d_one_key_attempts.get() + 1);
             }
             let next = opaque_used.get().saturating_add(bytes);
             if opaque_limit.get().is_some_and(|cap| next > cap) {
@@ -7826,6 +7843,16 @@ mod tests {
         assert!(
             refused_staging.get(),
             "opaque cap must have actually refused the 64-key staging chunk"
+        );
+        assert_eq!(
+            d2d_one_key_attempts.get(),
+            0,
+            "Universe 2 delta-to-delta fallback must probe overlays directly without spending 1-key stage credit"
+        );
+        assert_eq!(
+            opaque_used.get(),
+            used_at_stage.get(),
+            "overlay-only fallback must preserve the remaining 1-key credit for later emissions"
         );
         assert!(opaque_net.map.is_empty());
 
@@ -8092,17 +8119,21 @@ mod tests {
 
         let p66_cap = std::cell::Cell::new(0u64);
         let p66_saw_64 = std::cell::Cell::new(false);
-        let p66_one_key_admits = std::cell::Cell::new(0usize);
+        let p66_one_key_attempts = std::cell::Cell::new(0usize);
         let p66_used = std::cell::Cell::new(0u64);
         let p66_admit = |bytes: u64| {
             if !p66_saw_64.get() {
                 p66_used.set(p66_used.get().saturating_add(bytes));
                 if bytes == 64 * size_of::<Key>() as u64 {
                     p66_saw_64.set(true);
-                    // Freeze opaque cap at +1 Key (32 bytes) past the 64-key chunk.
-                    p66_cap.set(p66_used.get() + size_of::<Key>() as u64);
+                    // Leave room for 2 Keys (64 bytes, still << 64-key chunk) so a second
+                    // exact 1-key request would succeed if attempted; spill must happen first.
+                    p66_cap.set(p66_used.get() + 2 * size_of::<Key>() as u64);
                 }
                 return Ok(());
+            }
+            if bytes == size_of::<Key>() as u64 {
+                p66_one_key_attempts.set(p66_one_key_attempts.get() + 1);
             }
             let next = p66_used.get().saturating_add(bytes);
             if next > p66_cap.get() {
@@ -8111,9 +8142,6 @@ mod tests {
                     limit: 0,
                     requested: 0,
                 }));
-            }
-            if bytes == size_of::<Key>() as u64 {
-                p66_one_key_admits.set(p66_one_key_admits.get() + 1);
             }
             p66_used.set(next);
             Ok(())
@@ -8128,14 +8156,101 @@ mod tests {
             .expect("65-key stage spill must release drained credit before physical-base probe");
         assert!(p66_saw_64.get());
         assert_eq!(
-            p66_one_key_admits.get(),
+            p66_one_key_attempts.get(),
             1,
-            "exact 1-key stage admission must happen at most once (no repeated 1-row growth)"
+            "exact 1-key stage admission must be attempted at most once (no repeated 1-row growth)"
         );
         assert!(net_p66.map.is_empty());
         assert!(
             sb_p66.cache.hits() > 0,
             "physical-base probe must have run against cold Perm::Spo and reused cached columns"
+        );
+
+        // (2f) Round 4 Finding 1: large partially-filled stage (> 65 keys -> 130 source rows
+        //      under a 1-key-beyond-128 opaque cap) must shrink and recycle chunk 1's drained
+        //      credit BEFORE the first cold physical-base SPO probe while the remaining 64
+        //      staged keys are still live. Place the 10 physical-base rows at indices 120..130
+        //      so chunk 1 (popped from the back: rows 64..129) immediately probes cold SPO!
+        let p130_dir = tempfile::tempdir().unwrap();
+        let p130_store = open_diff_store(&p130_dir.path().join("db"));
+        crate::sparql::update::update(
+            &p130_store,
+            "INSERT DATA { <urn:p130:a> <urn:p130:ap> 0 . }",
+            &Default::default(),
+        )
+        .unwrap();
+        p130_store.compact().unwrap();
+        let mut p130_ins = String::from("INSERT DATA { ");
+        for i in 0..130usize {
+            p130_ins.push_str(&format!("<urn:p130:s> <urn:p130:p> {i} . "));
+        }
+        p130_ins.push('}');
+        crate::sparql::update::update(&p130_store, &p130_ins, &Default::default()).unwrap();
+        let sa_p130 = p130_store.snapshot();
+        assert_eq!(sa_p130.lookup_iri("urn:p130:s").unwrap().tag(), Tag::Delta);
+
+        let mut p130_del = String::from("DELETE DATA { ");
+        let mut p130_reins = String::from("INSERT DATA { ");
+        for i in 0..120usize {
+            p130_del.push_str(&format!("<urn:p130:s> <urn:p130:p> {i} . "));
+            p130_reins.push_str(&format!("<urn:p130:s> <urn:p130:p> {i} . "));
+        }
+        p130_del.push('}');
+        p130_reins.push('}');
+        crate::sparql::update::update(&p130_store, &p130_del, &Default::default()).unwrap();
+        p130_store.compact().unwrap();
+        crate::sparql::update::update(&p130_store, &p130_reins, &Default::default()).unwrap();
+        let mut sb_p130 = (*p130_store.snapshot()).clone();
+        sb_p130.cache = Arc::new(crate::index::BlockCache::new(64 << 20));
+        assert_eq!(sb_p130.perm(Perm::Spo).rows, 11);
+        assert_eq!(sb_p130.delta.inserts(), 120);
+
+        let p130_cap = std::cell::Cell::new(None::<u64>);
+        let p130_chunks_64 = std::cell::Cell::new(0usize);
+        let p130_one_key_attempts = std::cell::Cell::new(0usize);
+        let p130_used = std::cell::Cell::new(0u64);
+        let p130_admit = |bytes: u64| {
+            if p130_cap.get().is_none() {
+                p130_used.set(p130_used.get().saturating_add(bytes));
+                if bytes == 64 * size_of::<Key>() as u64 {
+                    let count = p130_chunks_64.get() + 1;
+                    p130_chunks_64.set(count);
+                    if count == 2 {
+                        // Freeze opaque cap at +1 Key (32 bytes) beyond 128 staged keys.
+                        p130_cap.set(Some(p130_used.get() + size_of::<Key>() as u64));
+                    }
+                }
+                return Ok(());
+            }
+            if bytes == size_of::<Key>() as u64 {
+                p130_one_key_attempts.set(p130_one_key_attempts.get() + 1);
+            }
+            let next = p130_used.get().saturating_add(bytes);
+            if p130_cap.get().is_some_and(|cap| next > cap) {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 0,
+                    requested: 0,
+                }));
+            }
+            p130_used.set(next);
+            Ok(())
+        };
+        let mut net_p130 = Net {
+            admission: Some(&p130_admit),
+            map: FxHashMap::default(),
+            opts: &base_opts,
+            readable: FxHashMap::default(),
+        };
+        compare_states_streaming(&sa_p130, &sb_p130, &[], &[], &mut net_p130).expect(
+            "129-key large stage spill must recycle chunk credit before first cold SPO probe",
+        );
+        assert_eq!(p130_chunks_64.get(), 2);
+        assert_eq!(p130_one_key_attempts.get(), 1);
+        assert!(net_p130.map.is_empty());
+        assert!(
+            sb_p130.cache.hits() > 0,
+            "130-row large spill must probe cold physical-base Perm::Spo on chunk 1"
         );
     }
 }
