@@ -3487,7 +3487,10 @@ impl ExactTest {
         if !self.sized(a, b) {
             return (false, true);
         }
-        if !self.prepares() {
+        if !self.prepares()
+            || (a.vertices < super::join::PREPARE_MIN_VERTICES
+                && b.vertices < super::join::PREPARE_MIN_VERTICES)
+        {
             return self.holds(a, b);
         }
         match cache.get_pair_scoped_opt(
@@ -3514,6 +3517,8 @@ pub(crate) struct JoinSideData {
     table: Table,
     items: Vec<JoinItem>,
     rows: Vec<Vec<u32>>,
+    rows_vec_bytes: u64,
+    has_complex: bool,
     by_id: FxHashMap<Id, u32>,
     boxed_idx: Vec<usize>,
     unplaced_idx: Vec<usize>,
@@ -3526,6 +3531,8 @@ impl JoinSideData {
             table: Table::new(vars),
             items: Vec::new(),
             rows: Vec::new(),
+            rows_vec_bytes: 0,
+            has_complex: false,
             by_id: FxHashMap::default(),
             boxed_idx: Vec::new(),
             unplaced_idx: Vec::new(),
@@ -3533,16 +3540,24 @@ impl JoinSideData {
         }
     }
 
+    #[inline]
+    fn push_item_row(&mut self, item: usize, row_idx: u32) {
+        let rvec = &mut self.rows[item];
+        let old_cap = rvec.capacity();
+        rvec.push(row_idx);
+        let new_cap = rvec.capacity();
+        if new_cap != old_cap {
+            self.rows_vec_bytes = self
+                .rows_vec_bytes
+                .saturating_add((new_cap - old_cap) as u64 * size_of::<u32>() as u64);
+        }
+    }
+
     fn retained_bytes(&self) -> u64 {
-        let rows_vec: u64 = self
-            .rows
-            .iter()
-            .map(|r| r.capacity() as u64 * size_of::<u32>() as u64)
-            .sum();
         table_capacity_bytes(&self.table)
             .saturating_add(self.items.capacity() as u64 * size_of::<JoinItem>() as u64)
             .saturating_add(self.rows.capacity() as u64 * size_of::<Vec<u32>>() as u64)
-            .saturating_add(rows_vec)
+            .saturating_add(self.rows_vec_bytes)
             .saturating_add(self.by_id.capacity() as u64 * (size_of::<Id>() + 5) as u64)
             .saturating_add(
                 (self.boxed_idx.capacity() + self.unplaced_idx.capacity()) as u64
@@ -3608,11 +3623,15 @@ impl JoinSideData {
                                 )?;
                             }
                             let idx = self.items.len() as u32;
+                            let geom = g.unwrap();
+                            if geom.vertices >= super::join::PREPARE_MIN_VERTICES {
+                                self.has_complex = true;
+                            }
                             self.items.push(JoinItem {
                                 row: idx,
                                 id,
                                 bbox84: b,
-                                geom: g.unwrap(),
+                                geom,
                             });
                             self.rows.push(Vec::new());
                             idx
@@ -3660,7 +3679,7 @@ impl JoinSideData {
                     *dst = src.map_or(Id::UNDEF, |sc| batch.cols[sc][i]);
                 }
                 self.table.push_row(&row_buf);
-                self.rows[item as usize].push(row_idx);
+                self.push_item_row(item as usize, row_idx);
             }
         }
         Ok(())
@@ -3711,6 +3730,9 @@ impl JoinSideData {
                             )?;
                         }
                         let idx = self.items.len() as u32;
+                        if g.vertices >= super::join::PREPARE_MIN_VERTICES {
+                            self.has_complex = true;
+                        }
                         self.items.push(JoinItem {
                             row: idx,
                             id: h.o,
@@ -3762,7 +3784,7 @@ impl JoinSideData {
             let mut row_buf = vec![Id::UNDEF; ix.cols.len()];
             ix.hit_row(h, &mut row_buf);
             self.table.push_row(&row_buf);
-            self.rows[item as usize].push(row_idx);
+            self.push_item_row(item as usize, row_idx);
         }
         Ok(())
     }
@@ -6605,6 +6627,7 @@ impl SpatialJoinEngine {
                         match pull_child(*probe_child)? {
                             Some(t) => {
                                 if !matches!(self.exact.test, JoinTest::Within { .. })
+                                    && build.has_complex
                                     && t.len() >= DUAL_TREE_MIN
                                     && build.tree.is_some()
                                     && t.col_of(*probe_geom_var).is_some()
@@ -6805,7 +6828,9 @@ mod tests {
         let count = 4096;
         side.table.cols[0] = vec![Id(1); count];
         side.table.len = count;
-        side.rows.push((0..count as u32).collect());
+        let rvec: Vec<u32> = (0..count as u32).collect();
+        side.rows_vec_bytes = rvec.capacity() as u64 * size_of::<u32>() as u64;
+        side.rows.push(rvec);
         side.unplaced_idx = vec![0; 2 * CHECK_EVERY];
         let side_bytes = side.retained_bytes();
         let store = Store::in_memory(StoreOptions::default());

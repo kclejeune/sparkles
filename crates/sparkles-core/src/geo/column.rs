@@ -610,7 +610,17 @@ pub(crate) fn extract_lex(key: &[u8]) -> Option<&str> {
 }
 
 /// Parse an already-extracted geometry literal lexical form outside any vocabulary lock.
-pub(crate) fn parse_slot(lex: &str, dt: &'static str, cfg: &GeoConfig, recheck: bool) -> Slot {
+///
+/// `compute_meta` controls whether persistent index metadata (`EntryMeta` and polygon
+/// approximations) is precomputed; persistent index builds pass `!recheck`, while
+/// query-time fallback scans pass `false` since they only need the envelope and geometry.
+pub(crate) fn parse_slot(
+    lex: &str,
+    dt: &'static str,
+    cfg: &GeoConfig,
+    recheck: bool,
+    compute_meta: bool,
+) -> Slot {
     // the parser is not trusted with arbitrary input: a panic is a malformed literal
     let parsed = std::panic::catch_unwind(|| super::parse::parse(lex, dt));
     let mut g = match parsed {
@@ -628,7 +638,7 @@ pub(crate) fn parse_slot(lex: &str, dt: &'static str, cfg: &GeoConfig, recheck: 
     }
     match g.bbox84() {
         Some(b) if b.iter().all(|x| x.is_finite()) => {
-            let meta = if !recheck {
+            let meta = if compute_meta {
                 g.build_approx();
                 Some(EntryMeta::compute(&g, cfg.distance))
             } else {
@@ -682,7 +692,7 @@ pub(crate) fn classify_controlled(
         parse_charge.add(super::parse::geojson_structure_bytes(&lex))?;
         ctx.check()?;
     }
-    let mut slot = parse_slot(&lex, dt, cfg, recheck);
+    let mut slot = parse_slot(&lex, dt, cfg, recheck, false);
     drop(lex);
     ctx.check()?;
     if let Slot::Geom(entry) = &mut slot {
@@ -717,7 +727,7 @@ fn classify_with(key: &[u8], cfg: &GeoConfig, recheck: bool) -> Slot {
     match inspect_key(key, cfg, recheck) {
         KeyInspection::Done(slot) => slot,
         KeyInspection::Parse { dt, .. } => match extract_lex(key) {
-            Some(lex) => parse_slot(lex, dt, cfg, recheck),
+            Some(lex) => parse_slot(lex, dt, cfg, recheck, !recheck),
             None => Slot::Skipped(Skip::Malformed),
         },
     }

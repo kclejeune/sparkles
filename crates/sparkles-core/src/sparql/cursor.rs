@@ -11514,15 +11514,22 @@ mod retained_variable_tests {
                 drop(planned);
                 drop(admission);
             }
-            // In streaming mode, `Filter::next` also reserves `ctx.nvars() * 16` scratch
-            // alongside the drain clone while `State::Planned` and `Build` coexist.
+            // In streaming mode, `Filter::next` also reserves `ctx.nvars() * 16` scratch,
+            // the scan block buffer (`BLOCK_ROWS * 32`), and the input batch buffer
+            // (`4096 * 24`) alongside the drain clone while `State::Planned` and `Build`
+            // coexist.
             let overhead = if streaming {
                 cached_plan_bytes
                     .saturating_add(clone_bytes)
                     .saturating_add((ctx.nvars() as u64).saturating_mul(16))
-                    .saturating_add(32 << 10)
+                    .saturating_add(crate::index::BLOCK_ROWS as u64 * 32)
+                    .saturating_add(4096u64.saturating_mul(24))
+                    .saturating_add(64 << 10)
             } else {
-                cached_plan_bytes.saturating_add(32 << 10)
+                cached_plan_bytes
+                    .saturating_add((ctx.nvars() as u64).saturating_mul(16))
+                    .saturating_add(crate::index::BLOCK_ROWS as u64 * 32)
+                    .saturating_add(64 << 10)
             };
             // `2 * risky_vec_bytes + overhead` fits `plan.meta` (1x) + transferred
             // `(keyed, risky)` (1x), plus `risky_vec_bytes / 2` slack (< 3x).

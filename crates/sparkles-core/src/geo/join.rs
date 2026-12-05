@@ -58,9 +58,10 @@ const PREPARE_ABOVE: usize = 2;
 pub(crate) const DUAL_TREE_MIN: usize = 16;
 /// Default cap on cached [`Prepared`] acceleration structures per spatial join.
 pub(crate) const PREPARED_CACHE_BYTES: usize = 16 << 20;
-/// Minimum vertices for a geometry to benefit from `Prepared` caching (points and 2-vertex
-/// segments have trivial topology graphs).
-const PREPARE_MIN_VERTICES: u32 = 4;
+/// Minimum vertices for a geometry to benefit from `Prepared` caching (small polygons such
+/// as rectangles have trivial topology graphs where unprepared `relate` is much faster than
+/// building and LRU-caching a `Prepared` structure).
+pub(super) const PREPARE_MIN_VERTICES: u32 = 16;
 /// Vertex count above which a geometry is prepared and cached on its first candidate test;
 /// smaller polygons (`4..16` vertices) are cached once seen at least twice.
 const PREPARE_IMMEDIATE_VERTICES: u32 = 16;
@@ -806,7 +807,9 @@ impl<'a> Exact<'a> {
         if !self.sized(a, b) {
             return (false, true);
         }
-        if !self.prepares() {
+        if !self.prepares()
+            || (a.vertices < PREPARE_MIN_VERTICES && b.vertices < PREPARE_MIN_VERTICES)
+        {
             return self.holds(a, b);
         }
         match cache.get_pair_scoped_opt(
@@ -1043,11 +1046,13 @@ fn dual_tree_pairs(
 
     if !tasks.is_empty() {
         let chunk_size = (tasks.len() / (workers * 2)).clamp(1, 16);
+        let cand_batch = (ctx.max_rows as u64 / (workers as u64 * 2)).clamp(1, 64);
         let parts_res: Result<Vec<(Vec<Pair>, Charge<'_>, SearchStats)>> = tasks
             .par_chunks(chunk_size)
             .map(|chunk| {
                 ctx.check()?;
                 let mut wst = SearchStats::default();
+                let mut pending_cands = 0u64;
                 let out_charge = ctx.charge(0)?;
                 let mut out = Vec::new();
                 let stack_charge = ctx.charge(0)?;
@@ -1070,7 +1075,11 @@ fn dual_tree_pairs(
                             ),
                             SubtreeEvent::Leaf(ia, ib) => {
                                 wst.candidates += 1;
-                                budget.add(1)?;
+                                pending_cands += 1;
+                                if pending_cands >= cand_batch {
+                                    budget.add(pending_cands)?;
+                                    pending_cands = 0;
+                                }
                                 wst.refined += 1;
                                 if wst.refined.is_multiple_of(CHECK_TESTS) {
                                     ctx.check()?;
@@ -1099,6 +1108,9 @@ fn dual_tree_pairs(
                             }
                         },
                     )?;
+                }
+                if pending_cands > 0 {
+                    budget.add(pending_cands)?;
                 }
                 wst.matched = out.len() as u64;
                 drop(cache);
@@ -1166,7 +1178,14 @@ pub fn pairs(
     };
     let (lb, rb) = (boxed(left), boxed(right));
     let mut ran_dual = false;
-    if lb.len() >= DUAL_TREE_MIN
+    let has_complex = lb
+        .iter()
+        .any(|&i| left[i].geom.vertices >= PREPARE_MIN_VERTICES)
+        || rb
+            .iter()
+            .any(|&i| right[i].geom.vertices >= PREPARE_MIN_VERTICES);
+    if has_complex
+        && lb.len() >= DUAL_TREE_MIN
         && rb.len() >= DUAL_TREE_MIN
         && !matches!(test, JoinTest::Within { .. })
     {
