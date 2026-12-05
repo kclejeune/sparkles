@@ -313,8 +313,8 @@ pub(crate) fn rows_without_distance(
     )
 }
 
-/// [`rows_without_distance`] with pre-admission of `memo`, `rechecked`, output rows, and
-/// the returned exclusion set before capacity growth.
+/// [`rows_without_distance`] with pre-admission of `memo`, `rechecked`, cached query
+/// transforms, output rows, and the returned exclusion set before capacity growth.
 pub(crate) fn rows_without_distance_charged(
     ctx: &Ctx,
     spec: &SpatialKnnSpec,
@@ -455,6 +455,7 @@ fn rows_without_distance_inner(
         q_wgs84,
         q_in_bounds,
         q_as_wgs84: None,
+        q_as_wgs84_bytes: 0,
         w_first: spec.w_first,
         op_vertices: ctx.geo.op_vertices(),
         model: cfg.distance,
@@ -470,12 +471,14 @@ fn rows_without_distance_inner(
     let mut last: Option<[u64; 3]> = None;
     let mut n = 0usize;
     let mut err = None;
-    let bytes_for = |out_cap: usize, memo_cap: usize, re_bytes: u64, taken_cap: usize| -> u64 {
-        (out_cap as u64 * size_of::<[Id; 3]>() as u64)
-            .saturating_add(memo_cap as u64 * (size_of::<u64>() + size_of::<bool>() + 1) as u64)
-            .saturating_add(re_bytes)
-            .saturating_add(taken_cap as u64 * (size_of::<Id>() + 1) as u64)
-    };
+    let bytes_for =
+        |out_cap: usize, memo_cap: usize, re_bytes: u64, taken_cap: usize, q84_bytes: u64| -> u64 {
+            (out_cap as u64 * size_of::<[Id; 3]>() as u64)
+                .saturating_add(memo_cap as u64 * (size_of::<u64>() + size_of::<bool>() + 1) as u64)
+                .saturating_add(re_bytes)
+                .saturating_add(taken_cap as u64 * (size_of::<Id>() + 1) as u64)
+                .saturating_add(q84_bytes)
+        };
     let mut row = |k: [u64; 4]| -> Result<()> {
         n += 1;
         if n.is_multiple_of(4096) {
@@ -504,12 +507,14 @@ fn rows_without_distance_inner(
         let bad = if let Some(&cached) = memo.get(&o.0) {
             cached
         } else {
+            let memo_admitted_cap = next_cap(memo.len(), memo.capacity(), 1);
             if memo.len() == memo.capacity() {
                 admit(bytes_for(
                     out.capacity(),
-                    next_cap(memo.len(), memo.capacity(), 1),
+                    memo_admitted_cap,
                     rechecked.retained_bytes(),
                     0,
+                    test.retained_bytes(),
                 ))?;
             }
             let is_bad = if !matches!(o.tag(), Tag::Vocab | Tag::Delta) {
@@ -526,28 +531,48 @@ fn rows_without_distance_inner(
                     {
                         false
                     }
-                    Slot::Geom(e) => e.geom(snap).ok().is_none_or(|g| {
-                        #[cfg(test)]
-                        observe(&g);
-                        !test.measurable(&g)
-                    }),
+                    Slot::Geom(e) => match e.geom(snap).ok() {
+                        Some(g) => {
+                            #[cfg(test)]
+                            observe(&g);
+                            !test.measurable(&g, &mut |q84_bytes| {
+                                admit(bytes_for(
+                                    out.capacity(),
+                                    memo_admitted_cap,
+                                    rechecked.retained_bytes(),
+                                    0,
+                                    q84_bytes,
+                                ))
+                            })?
+                        }
+                        None => true,
+                    },
                     s if s.rechecked() => {
                         if rechecked.needs_growth(o.0) {
                             admit(bytes_for(
                                 out.capacity(),
-                                memo.capacity(),
+                                memo_admitted_cap,
                                 rechecked.projected_bytes_after_insert(),
                                 0,
+                                test.retained_bytes(),
                             ))?;
                         }
-                        rechecked
-                            .entry(o.0)?
-                            .and_then(|e| e.geom(snap).ok())
-                            .is_none_or(|g| {
+                        match rechecked.entry(o.0)?.and_then(|e| e.geom(snap).ok()) {
+                            Some(g) => {
                                 #[cfg(test)]
                                 observe(&g);
-                                !test.measurable(&g)
-                            })
+                                !test.measurable(&g, &mut |q84_bytes| {
+                                    admit(bytes_for(
+                                        out.capacity(),
+                                        memo_admitted_cap,
+                                        rechecked.retained_bytes(),
+                                        0,
+                                        q84_bytes,
+                                    ))
+                                })?
+                            }
+                            None => true,
+                        }
                     }
                     _ => true,
                 }
@@ -560,20 +585,32 @@ fn rows_without_distance_inner(
                         if rechecked.needs_growth(o.0) {
                             admit(bytes_for(
                                 out.capacity(),
-                                memo.capacity(),
+                                memo_admitted_cap,
                                 rechecked.projected_bytes_after_insert(),
                                 0,
+                                test.retained_bytes(),
                             ))?;
                         }
                         rechecked.entry(o.0)?.and_then(|e| e.geom(snap).ok())
                     }
                     _ => None,
                 };
-                let bad = geom.is_none_or(|g| {
-                    #[cfg(test)]
-                    observe(&g);
-                    !test.measurable(&g)
-                });
+                let bad = match geom {
+                    Some(g) => {
+                        #[cfg(test)]
+                        observe(&g);
+                        !test.measurable(&g, &mut |q84_bytes| {
+                            admit(bytes_for(
+                                out.capacity(),
+                                memo_admitted_cap,
+                                rechecked.retained_bytes(),
+                                0,
+                                q84_bytes,
+                            ))
+                        })?
+                    }
+                    None => true,
+                };
                 drop(parse_charge);
                 bad
             };
@@ -591,6 +628,7 @@ fn rows_without_distance_inner(
                     memo.capacity(),
                     rechecked.retained_bytes(),
                     0,
+                    test.retained_bytes(),
                 ))?;
             }
             out.push([s, o, g.unwrap_or(Id::DEFAULT_GRAPH)]);
@@ -621,6 +659,8 @@ fn rows_without_distance_inner(
             return Err(e);
         }
     }
+    // Release any cached transformed query geometry before sizing `taken`.
+    drop(test);
     let taken_cap = if bad_lits == 0 {
         0
     } else {
@@ -631,6 +671,7 @@ fn rows_without_distance_inner(
         memo.capacity(),
         rechecked.retained_bytes(),
         taken_cap,
+        0,
     ))?;
     let mut taken: FxHashSet<Id> = FxHashSet::default();
     if bad_lits > 0 {
@@ -656,6 +697,8 @@ struct Measurable<'a> {
     /// Lazily cached `in_crs(q, CRS84)` transform and its [`wgs84_all_coords_in_bounds`]
     /// result when `!q_wgs84`, computed at most once per scan.
     q_as_wgs84: Option<Option<(Geom, bool)>>,
+    /// Bytes charged to the scan's admission callback for `q_as_wgs84`.
+    q_as_wgs84_bytes: u64,
     w_first: bool,
     op_vertices: u64,
     model: DistanceModel,
@@ -665,24 +708,49 @@ struct Measurable<'a> {
 }
 
 impl Measurable<'_> {
+    fn retained_bytes(&self) -> u64 {
+        self.q_as_wgs84_bytes
+    }
+
     /// Check measurability for geographic pairs that `distance_m` shifts to WGS 84 via
-    /// `pair_wgs84`: caches the transformed query constant once per scan, transforms `g`
-    /// at most once, and skips exact distance evaluation whenever both transformed WGS 84
-    /// geometries have all coordinates within `[-180, 180]` lon and `[-90, 90]` lat.
-    fn measurable_pair_wgs84(&mut self, g: &Geom, g_wgs84: bool) -> bool {
+    /// `pair_wgs84`: reserves scan-local credit before transforming and caching the query
+    /// constant once per scan, transforms `g` at most once, and skips exact distance
+    /// evaluation whenever both transformed WGS 84 geometries have all coordinates within
+    /// `[-180, 180]` lon and `[-90, 90]` lat.
+    fn measurable_pair_wgs84(
+        &mut self,
+        g: &Geom,
+        g_wgs84: bool,
+        admit_q84: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<bool> {
         let wgs84 = super::crs::CrsRef::Known(super::crs::CRS84);
         let (q84, q84_in_bounds): (&Geom, bool) = if self.q_wgs84 {
             (self.q, self.q_in_bounds)
         } else {
-            let cached = self.q_as_wgs84.get_or_insert_with(|| {
-                in_crs(self.q, &wgs84).ok().map(|cow| {
-                    let owned = cow.into_owned();
-                    let in_bounds = wgs84_all_coords_in_bounds(&owned);
-                    (owned, in_bounds)
-                })
-            });
-            let Some((q_geom, in_bounds)) = cached.as_ref() else {
-                return false;
+            if self.q_as_wgs84.is_none() {
+                let est = self.q.mem_size() as u64;
+                admit_q84(est)?;
+                match in_crs(self.q, &wgs84) {
+                    Ok(cow) => {
+                        let owned = cow.into_owned();
+                        let in_bounds = wgs84_all_coords_in_bounds(&owned);
+                        let actual = owned.mem_size() as u64;
+                        if actual != est {
+                            admit_q84(actual)?;
+                        }
+                        self.q_as_wgs84_bytes = actual;
+                        self.q_as_wgs84 = Some(Some((owned, in_bounds)));
+                    }
+                    Err(_) => {
+                        admit_q84(0)?;
+                        self.q_as_wgs84_bytes = 0;
+                        self.q_as_wgs84 = Some(None);
+                    }
+                }
+            }
+            let Some((q_geom, in_bounds)) = self.q_as_wgs84.as_ref().and_then(|o| o.as_ref())
+            else {
+                return Ok(false);
             };
             (q_geom, *in_bounds)
         };
@@ -691,46 +759,50 @@ impl Measurable<'_> {
         } else {
             match in_crs(g, &wgs84) {
                 Ok(cow) => cow,
-                Err(_) => return false,
+                Err(_) => return Ok(false),
             }
         };
         if q84_in_bounds && wgs84_all_coords_in_bounds(&g84) {
-            return true;
+            return Ok(true);
         }
         let res = if self.w_first {
             distance::distance_m(&g84, q84, self.model)
         } else {
             distance::distance_m(q84, &g84, self.model)
         };
-        res.is_ok_and(|m| (m / self.metres_per_unit).is_finite())
+        Ok(res.is_ok_and(|m| (m / self.metres_per_unit).is_finite()))
     }
 
-    fn measurable(&mut self, g: &Geom) -> bool {
+    fn measurable(
+        &mut self,
+        g: &Geom,
+        admit_q84: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<bool> {
         if g.empty
             || self.q.empty
             || g.crs.known().is_none()
             || u64::from(g.vertices).saturating_add(u64::from(self.q.vertices)) > self.op_vertices
         {
-            return false;
+            return Ok(false);
         }
         let g_wgs84 = g.crs.known().is_some_and(|c| c.is_wgs84());
         if self.w_first {
             if g.crs.known().is_some_and(|c| c.is_geographic()) {
                 // `distance_m` shifts both geographic arguments to WGS 84 (`pair_wgs84`).
-                self.measurable_pair_wgs84(g, g_wgs84)
+                self.measurable_pair_wgs84(g, g_wgs84, admit_q84)
             } else {
                 // `distance_m` transforms the constant into the row's projected CRS (`pair`).
                 let q = self.q;
-                *self
+                Ok(*self
                     .crs
                     .entry(g.crs.iri().to_string())
-                    .or_insert_with(|| in_crs(q, &g.crs).is_ok())
+                    .or_insert_with(|| in_crs(q, &g.crs).is_ok()))
             }
         } else if self.q.crs.known().is_some_and(|c| c.is_geographic()) {
             // `q` is geographic, so `distance_m` shifts both arguments to WGS 84 (`pair_wgs84`).
-            self.measurable_pair_wgs84(g, g_wgs84)
+            self.measurable_pair_wgs84(g, g_wgs84, admit_q84)
         } else {
-            in_crs(g, &self.q.crs).is_ok()
+            Ok(in_crs(g, &self.q.crs).is_ok())
         }
     }
 }
@@ -2926,6 +2998,7 @@ mod fastpath_tests {
             q_wgs84: false,
             q_in_bounds: false,
             q_as_wgs84: None,
+            q_as_wgs84_bytes: 0,
             w_first: false,
             op_vertices: 1000,
             model: DistanceModel::Geodesic,
@@ -2943,11 +3016,35 @@ mod fastpath_tests {
         )
         .unwrap();
         let crs84 = super::super::parse("POINT(-105 40)", super::super::WKT_LITERAL).unwrap();
+        let mut admitted = Vec::new();
         assert!(m.q_as_wgs84.is_none());
-        assert!(m.measurable(&merc));
+        assert_eq!(m.retained_bytes(), 0);
+        assert!(
+            m.measurable(&merc, &mut |b| {
+                admitted.push(b);
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(admitted, vec![q.mem_size() as u64]);
+        assert!(m.retained_bytes() > 0);
         assert!(matches!(m.q_as_wgs84, Some(Some((_, true)))));
-        assert!(m.measurable(&nad83));
-        assert!(m.measurable(&crs84));
+        assert!(
+            m.measurable(&nad83, &mut |b| {
+                admitted.push(b);
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(
+            m.measurable(&crs84, &mut |b| {
+                admitted.push(b);
+                Ok(())
+            })
+            .unwrap()
+        );
+        // Cached after first transform: no further admission calls.
+        assert_eq!(admitted.len(), 1);
 
         // End-to-end mixed-CRS query parity in both argument directions.
         let mut ttl = make_wgs84_grid(30);
@@ -2967,5 +3064,134 @@ mod fastpath_tests {
             assert_eq!(rows.len(), 3, "{q_str}");
             assert!(rows.iter().all(|r| r[1].is_some()), "{q_str}: {rows:?}");
         }
+    }
+
+    #[cfg(feature = "geo-epsg")]
+    #[test]
+    fn mixed_crs_q_as_wgs84_is_charged_and_propagates_admission_error() {
+        use crate::error::{Budget, BudgetKind, Error};
+
+        let budget_err = |limit, requested| {
+            Error::BudgetExceeded(Budget {
+                kind: BudgetKind::Memory,
+                limit,
+                requested,
+            })
+        };
+
+        // Build a large NAD83 linestring so `q.mem_size()` is well above container overhead.
+        let pts: Vec<String> = (0..600)
+            .map(|i| format!("{} {}", 40.0 + f64::from(i) * 0.0001, -105.0))
+            .collect();
+        let wkt = format!(
+            "<http://www.opengis.net/def/crs/EPSG/0/4269> LINESTRING({})",
+            pts.join(", ")
+        );
+        let q = Arc::new(super::super::parse(&wkt, super::super::WKT_LITERAL).unwrap());
+        let q_bytes = q.mem_size() as u64;
+        assert!(q_bytes > 8000, "expected large q_bytes, got {q_bytes}");
+
+        // 1. Unit check: failing admission before transforming `q` propagates as an error
+        //    and leaves `q_as_wgs84` unpopulated with zero retained bytes.
+        let crs84 = super::super::parse("POINT(-105 40)", super::super::WKT_LITERAL).unwrap();
+        let mut m = Measurable {
+            q: &q,
+            q_wgs84: false,
+            q_in_bounds: false,
+            q_as_wgs84: None,
+            q_as_wgs84_bytes: 0,
+            w_first: false,
+            op_vertices: 2000,
+            model: DistanceModel::Geodesic,
+            metres_per_unit: 1.0,
+            crs: FxHashMap::default(),
+        };
+        let err = m
+            .measurable(&crs84, &mut |b| Err(budget_err(1024, b)))
+            .unwrap_err();
+        assert!(matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory));
+        assert!(m.q_as_wgs84.is_none());
+        assert_eq!(m.retained_bytes(), 0);
+
+        // 2. Unit check: if `in_crs(q, CRS84)` fails, the pre-reserved credit is released back to 0.
+        let bad_utm = Arc::new(
+            super::super::parse(
+                "<http://www.opengis.net/def/crs/EPSG/0/32610> POINT(10000000000 0)",
+                super::super::WKT_LITERAL,
+            )
+            .unwrap(),
+        );
+        let mut m_bad = Measurable {
+            q: &bad_utm,
+            q_wgs84: false,
+            q_in_bounds: false,
+            q_as_wgs84: None,
+            q_as_wgs84_bytes: 0,
+            w_first: true,
+            op_vertices: 2000,
+            model: DistanceModel::Geodesic,
+            metres_per_unit: 1.0,
+            crs: FxHashMap::default(),
+        };
+        let mut seen_bad = Vec::new();
+        assert!(
+            !m_bad
+                .measurable(&crs84, &mut |b| {
+                    seen_bad.push(b);
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert_eq!(seen_bad, vec![bad_utm.mem_size() as u64, 0]);
+        assert_eq!(m_bad.retained_bytes(), 0);
+
+        // 3. End-to-end `rows_without_distance_charged`: verifies `q_as_wgs84` is included
+        //    in scan admission while `Measurable` is live, released when `Measurable` drops,
+        //    and rejects the scan when the admission cap is below `q_bytes`.
+        let ttl = "@prefix ex: <http://example.org/> .\n\
+                   @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+                   ex:a geo:asWKT \"POINT(-105 40)\"^^geo:wktLiteral .\n\
+                   ex:b geo:asWKT \"POINT(-104 41)\"^^geo:wktLiteral .\n";
+        let store = Store::in_memory(StoreOptions::default());
+        load_trig(&store, ttl);
+        store.enable_geo(GeoConfig::default()).unwrap();
+        let snap = store.snapshot();
+        let query = format!(
+            "SELECT ?g ?d {{ ?g geo:asWKT ?w BIND(geof:metricDistance(\"{wkt}\"^^geo:wktLiteral, ?w) AS ?d) }} ORDER BY ?d ?g LIMIT 2"
+        );
+        let spec = find_knn_spec(&snap, &query).expect("expected SpatialKnnSpec");
+        let ctx = Ctx::new(snap);
+
+        let mut history = Vec::new();
+        let (rows, taken) = rows_without_distance_charged(&ctx, &spec, None, &mut |b| {
+            history.push(b);
+            Ok(())
+        })
+        .unwrap();
+        assert!(rows.is_empty());
+        assert!(taken.is_empty());
+        let peak = history.iter().copied().max().unwrap_or(0);
+        let final_charge = history.last().copied().unwrap_or(0);
+        assert!(
+            peak >= q_bytes,
+            "scan admission must reserve q_as_wgs84 ({q_bytes} B); history={history:?}"
+        );
+        assert!(
+            final_charge < q_bytes,
+            "q_as_wgs84 credit must be released once Measurable drops; history={history:?}"
+        );
+
+        // Tight cap above initial `memo` growth (80 B) but below `q_bytes`: must error.
+        let cap = 1024;
+        assert!(cap < q_bytes);
+        let err = rows_without_distance_charged(&ctx, &spec, None, &mut |b| {
+            if b > cap {
+                Err(budget_err(cap, b))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory));
     }
 }
