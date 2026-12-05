@@ -15,8 +15,8 @@ import {
 } from './schema-form';
 import {
   getAt,
-  parsePath,
   pathString,
+  removedEntries,
   type FieldDef,
   type JsonObject,
   type SettingsKind,
@@ -244,13 +244,7 @@ export function enablesInsecure(patch: unknown, effective: JsonObject | undefine
 }
 
 /** Declared providers removed at runtime: overrides whose runtime value is `null`. */
-export function removedProviders(k: SettingsKind | null): { name: string; path: string }[] {
-  return (k?.overrides ?? [])
-    .filter((o) => o.runtime === null)
-    .map((o) => ({ path: o.path, p: parsePath(o.path) }))
-    .filter(({ p }) => p.length === 2 && p[0] === 'providers')
-    .map(({ path, p }) => ({ name: p[1], path }));
-}
+export const removedProviders = (k: SettingsKind | null) => removedEntries(k, 'providers');
 
 /** The group heading of a provider's fields. */
 export const providerGroup = (name: string) => `Provider ${name}`;

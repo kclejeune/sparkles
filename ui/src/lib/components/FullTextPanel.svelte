@@ -10,6 +10,10 @@
   import { parsePredicateList, TEXT_PREDICATES } from '$lib/textsearch';
   import { poll } from '$lib/poll';
   import Icon from './Icon.svelte';
+  import IndexActionBar from './IndexActionBar.svelte';
+  import IndexFacts from './IndexFacts.svelte';
+  import IndexPanelCard from './IndexPanelCard.svelte';
+  import IndexStatusBadge from './IndexStatusBadge.svelte';
   import Modal from './Modal.svelte';
 
   let {
@@ -96,7 +100,7 @@
     };
   });
 
-  const stateClass = (s: api.TextState) =>
+  const stateTone = (s: api.TextState): 'ok' | 'warn' | 'danger' =>
     s === 'ready' ? 'ok' : s === 'failed' ? 'danger' : 'warn';
 
   async function rebuild() {
@@ -184,133 +188,110 @@
   const searchHref = $derived(`${resolve('/explore')}?ds=${encodeURIComponent(name)}&tab=search`);
 </script>
 
-<section class="panel" bind:this={panel}>
-  <div class="panel-head">
-    <h2>Full-text search</h2>
-    <span class="spacer"></span>
+<IndexPanelCard
+  bind:panel
+  title="Full-text search"
+  loaded={loaded != null}
+  {error}
+  errorTitle="Could not load the full-text status."
+  unsupported={loaded?.kind === 'unsupported'}
+>
+  {#snippet headEnd()}
     {#if status}
-      <span
-        class="badge {stateClass(status.state)}"
+      <IndexStatusBadge
+        tone={stateTone(status.state)}
+        icon={status.state === 'ready' && !behind ? 'check' : 'alert'}
+        label={status.state === 'ready' && behind ? 'catching up' : status.state}
         title={status.message ?? (behind ? 'The index is behind the data' : 'Index is up to date')}
-      >
-        <Icon name={status.state === 'ready' && !behind ? 'check' : 'alert'} size={12} />
-        {status.state === 'ready' && behind ? 'catching up' : status.state}
-      </span>
+      />
     {:else if loaded?.kind === 'disabled'}
-      <span class="badge">off</span>
+      <IndexStatusBadge tone="off" label="off" />
     {/if}
-  </div>
-  <div class="panel-body text">
-    {#if error && !loaded}
-      <div class="error-box">
-        <strong>Could not load the full-text status.</strong>
-        <span class="muted">{error}</span>
-      </div>
-    {:else if !loaded}
-      <div class="row faint"><span class="spinner"></span> Loading…</div>
-    {:else if loaded.kind === 'unsupported'}
-      <p class="faint">
-        This server was built without full-text search (the <span class="mono">text</span> feature).
+  {/snippet}
+  {#snippet unsupportedBody()}
+    <p class="faint">
+      This server was built without full-text search (the <span class="mono">text</span> feature).
+    </p>
+  {/snippet}
+  {#if loaded?.kind === 'disabled'}
+    <p class="faint">
+      Full-text search is off for this dataset. Enabling it indexes string and language-tagged
+      literals for ranked search with <span class="mono">text:query</span>.
+    </p>
+    <div class="row">
+      <span class="spacer"></span>
+      <button
+        class="btn primary"
+        onclick={openConfig}
+        disabled={readOnly}
+        title={readOnly ? 'The server is read-only' : undefined}
+        ><Icon name="search" size={14} /> Enable…</button
+      >
+    </div>
+  {:else if status}
+    <IndexFacts
+      items={[
+        { label: 'Documents', value: fmtInt(status.docs) },
+        { label: 'On disk', value: fmtBytes(status.diskBytes) },
+        { label: 'Segments', value: fmtInt(status.segments) },
+        { label: 'At commit', value: status.seq, title: 'The commit the index reflects' },
+      ]}
+    />
+    {#if behind}
+      <p class="warnline">
+        <Icon name="alert" size={13} /> The index is at commit {status.seq} and the data is at commit
+        {status.storeSeq}. Text queries return 503 until the index catches up.
       </p>
-    {:else if loaded.kind === 'disabled'}
-      <p class="faint">
-        Full-text search is off for this dataset. Enabling it indexes string and language-tagged
-        literals for ranked search with <span class="mono">text:query</span>.
-      </p>
-      <div class="row">
-        <span class="spacer"></span>
-        <button
-          class="btn primary"
-          onclick={openConfig}
-          disabled={readOnly}
-          title={readOnly ? 'The server is read-only' : undefined}
-          ><Icon name="search" size={14} /> Enable…</button
-        >
-      </div>
-    {:else if status}
-      <dl class="facts">
-        <div>
-          <dt>Documents</dt>
-          <dd>{fmtInt(status.docs)}</dd>
-        </div>
-        <div>
-          <dt>On disk</dt>
-          <dd>{fmtBytes(status.diskBytes)}</dd>
-        </div>
-        <div>
-          <dt>Segments</dt>
-          <dd>{fmtInt(status.segments)}</dd>
-        </div>
-        <div>
-          <dt title="The commit the index reflects">At commit</dt>
-          <dd>{status.seq}</dd>
-        </div>
-      </dl>
-      {#if behind}
-        <p class="warnline">
-          <Icon name="alert" size={13} /> The index is at commit {status.seq} and the data is at commit
-          {status.storeSeq}. Text queries return 503 until the index catches up.
-        </p>
-      {/if}
-      {#if status.message}<p class="faint small">{status.message}</p>{/if}
-      <div class="kv">
-        <span class="faint">Predicates</span>
-        <span>
-          {#if !Array.isArray(status.config.predicates)}
-            all string literals
-          {:else}
-            {#each status.config.predicates as p (p)}<span class="chip t-iri mono" title={p}
-                >{displayIri(p, prefixes)}</span
-              >{/each}
-          {/if}
-        </span>
-        {#if Array.isArray(status.config.graphs?.include) || status.config.graphs?.exclude?.length}
-          <span class="faint">Graphs</span>
-          <span class="small">
-            {Array.isArray(status.config.graphs?.include)
-              ? status.config.graphs.include.map((g) => displayIri(g, prefixes)).join(', ')
-              : 'all'}{#if status.config.graphs?.exclude?.length}, except {status.config.graphs.exclude
-                .map((g) => displayIri(g, prefixes))
-                .join(', ')}{/if}
-          </span>
+    {/if}
+    {#if status.message}<p class="faint small">{status.message}</p>{/if}
+    <div class="kv">
+      <span class="faint">Predicates</span>
+      <span>
+        {#if !Array.isArray(status.config.predicates)}
+          all string literals
+        {:else}
+          {#each status.config.predicates as p (p)}<span class="chip t-iri mono" title={p}
+              >{displayIri(p, prefixes)}</span
+            >{/each}
         {/if}
-        <span class="faint">Last rebuild</span>
-        <span>
-          {#if status.lastRebuild}
-            <span title={fmtTime(status.lastRebuild.at)}
-              >{fmtRelative(status.lastRebuild.at, now)}</span
-            >
-            <span class="faint"
-              >· {fmtInt(status.lastRebuild.docs)} documents in {fmtMs(status.lastRebuild.ms)}</span
-            >
-          {:else}
-            <span class="faint">—</span>
-          {/if}
+      </span>
+      {#if Array.isArray(status.config.graphs?.include) || status.config.graphs?.exclude?.length}
+        <span class="faint">Graphs</span>
+        <span class="small">
+          {Array.isArray(status.config.graphs?.include)
+            ? status.config.graphs.include.map((g) => displayIri(g, prefixes)).join(', ')
+            : 'all'}{#if status.config.graphs?.exclude?.length}, except {status.config.graphs.exclude
+              .map((g) => displayIri(g, prefixes))
+              .join(', ')}{/if}
         </span>
-      </div>
-      <div class="row actions">
+      {/if}
+      <span class="faint">Last rebuild</span>
+      <span>
+        {#if status.lastRebuild}
+          <span title={fmtTime(status.lastRebuild.at)}
+            >{fmtRelative(status.lastRebuild.at, now)}</span
+          >
+          <span class="faint"
+            >· {fmtInt(status.lastRebuild.docs)} documents in {fmtMs(status.lastRebuild.ms)}</span
+          >
+        {:else}
+          <span class="faint">—</span>
+        {/if}
+      </span>
+    </div>
+    <IndexActionBar
+      {readOnly}
+      {busy}
+      ondisable={() => (disableOpen = true)}
+      onconfigure={openConfig}
+      onrebuild={rebuild}
+    >
+      {#snippet leading()}
         <a class="btn sm" href={searchHref}><Icon name="search" size={13} /> Search</a>
-        <span class="spacer"></span>
-        <button
-          class="btn sm"
-          onclick={() => (disableOpen = true)}
-          disabled={readOnly}
-          title="Delete the index"><Icon name="trash" size={13} /> Disable</button
-        >
-        <button class="btn sm" onclick={openConfig} disabled={readOnly || busy}
-          ><Icon name="filter" size={13} /> Configure…</button
-        >
-        <button
-          class="btn sm"
-          onclick={rebuild}
-          disabled={readOnly || busy}
-          title="Rebuild the index from the current data"
-          ><Icon name="refresh" size={13} /> Rebuild</button
-        >
-      </div>
-    {/if}
-  </div>
-</section>
+      {/snippet}
+    </IndexActionBar>
+  {/if}
+</IndexPanelCard>
 
 <Modal
   bind:open={configOpen}
@@ -390,30 +371,6 @@
 </Modal>
 
 <style>
-  .text {
-    display: grid;
-    gap: 10px;
-    font-size: var(--fs-sm);
-  }
-  .text > p {
-    margin: 0;
-  }
-  .facts {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 8px;
-    margin: 0;
-  }
-  .facts dt {
-    color: var(--text-2);
-    font-size: var(--fs-xs);
-  }
-  .facts dd {
-    margin: 2px 0 0;
-    font-size: var(--fs-md);
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-  }
   .warnline {
     display: flex;
     gap: 6px;
@@ -446,15 +403,8 @@
   .small {
     font-size: 11px;
   }
-  .actions {
-    flex-wrap: wrap;
-  }
   a.btn {
     text-decoration: none;
-  }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
   }
   .form {
     display: grid;
@@ -506,7 +456,6 @@
     gap: 2px;
   }
   @media (max-width: 760px) {
-    .facts,
     .scopes {
       grid-template-columns: 1fr 1fr;
     }

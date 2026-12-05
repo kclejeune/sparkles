@@ -48,16 +48,17 @@
     pathString,
     readKind,
     resetKind,
-    writeFailure,
     type FieldDef,
     type FormValues,
     type JsonObject,
     type SettingsKind,
   } from '$lib/settings';
+  import { buildSecretFields, entryLocked, runKindWrite } from '$lib/server-settings';
+  import ConfirmDangerModal from './ConfirmDangerModal.svelte';
   import Icon from './Icon.svelte';
-  import Modal from './Modal.svelte';
+  import RemovedSettingsEntries from './RemovedSettingsEntries.svelte';
+  import SettingsAddForm from './SettingsAddForm.svelte';
   import SettingsKindPanel, { type FieldExtras } from './SettingsKindPanel.svelte';
-  import type { SecretView } from './SecretField.svelte';
 
   const STATUS_POLL_MS = 10_000;
 
@@ -112,26 +113,9 @@
   const secretOf = (name: string) => secrets?.find((s) => s.name === name);
 
   /** The secrets the channels name, masked, and a way to store a value for one. */
-  const secretFields = $derived({
-    names: (secrets ?? []).map((s) => s.name),
-    state: (name: string): SecretView | null => {
-      const s = secretOf(name);
-      if (!s) return null;
-      const v = secretState(s);
-      return { set: v.set, label: v.label, title: v.title, locked: s.locked };
-    },
-    store: async (name: string, value: string) => {
-      try {
-        await putSecret(name, value);
-        toasts.push('success', `Saved a new value for ${name}`);
-        await loadSecrets();
-        return true;
-      } catch (e) {
-        toasts.error(`Could not save the value for ${name}`, e);
-        return false;
-      }
-    },
-  });
+  const secretFields = $derived(
+    buildSecretFields(secrets, { noun: 'value', put: putSecret, afterStore: loadSecrets }),
+  );
 
   async function loadStatus(): Promise<boolean> {
     try {
@@ -198,22 +182,20 @@
   async function write(what: string, failed: string, fn: (etag?: string) => Promise<SettingsKind>) {
     busy = true;
     try {
-      kind = await fn(kind?.etag);
-      outside++;
-      toasts.push('success', what);
-      void loadStatus();
-      void loadSecrets();
-      return true;
-    } catch (e) {
-      if (writeFailure(e).kind === 'stale') {
-        await loadKind();
-        toasts.push(
-          'info',
-          'The notification configuration changed elsewhere',
-          'It now shows the latest version. Make your change again.',
-        );
-      } else toasts.error(failed, e);
-      return false;
+      return await runKindWrite({
+        etag: kind?.etag,
+        what,
+        failed,
+        staleTitle: 'The notification configuration changed elsewhere',
+        mutate: fn,
+        onSaved: (next) => {
+          kind = next;
+          outside++;
+          void loadStatus();
+          void loadSecrets();
+        },
+        onStale: loadKind,
+      });
     } finally {
       busy = false;
     }
@@ -305,11 +287,7 @@
   }
 
   /** Whether the operator locked the channel or a field of it, which keeps it. */
-  const channelLocked = (name: string) => {
-    if (!kind) return false;
-    const f = fieldInfo(kind, pathString(['channels', name]));
-    return f.locked || f.partlyLocked;
-  };
+  const channelLocked = (name: string) => entryLocked(kind, 'channels', name);
 
   const routeLocked = (key: string) =>
     !!kind && fieldInfo(kind, pathString(['routes', key])).locked;
@@ -392,7 +370,14 @@
       </p>
 
       {#if addOpen}
-        <form class="add" onsubmit={addChannel} aria-label="Add a channel">
+        <SettingsAddForm
+          label="Add a channel"
+          {busy}
+          error={addError}
+          note="The secret fields take the name of a secret, never its value. Set the value under the channel's fields below or in the Models section's API keys. After you add the channel, add a route to it and send a test."
+          onsubmit={addChannel}
+          oncancel={() => (addOpen = false)}
+        >
           <label class="field"
             >Name <input class="input mono" bind:value={add.name} placeholder="ops" /></label
           >
@@ -466,21 +451,18 @@
             >{secretLabel(add.type)}
             <input class="input mono" bind:value={add.secret} placeholder="optional" /></label
           >
-          <div class="add-actions">
-            <button type="button" class="btn sm" onclick={() => (addOpen = false)}>Cancel</button>
-            <button class="btn primary sm" type="submit" disabled={busy}>Add</button>
-          </div>
-          {#if addError}<p class="bad small">{addError}</p>{/if}
-          <p class="faint small">
-            The secret fields take the name of a secret, never its value. Set the value under the
-            channel's fields below or in the Models section's API keys. After you add the channel,
-            add a route to it and send a test.
-          </p>
-        </form>
+        </SettingsAddForm>
       {/if}
 
       {#if routeOpen}
-        <form class="add" onsubmit={addRoute} aria-label="Add a route">
+        <SettingsAddForm
+          label="Add a route"
+          {busy}
+          error={routeError}
+          note="An event type, a prefix ending in .* or * for every event. An event goes to the channels of every route that matches it, each once."
+          onsubmit={addRoute}
+          oncancel={() => (routeOpen = false)}
+        >
           <label class="field grow"
             >Event type <input
               class="input mono"
@@ -505,16 +487,7 @@
               >
             {/each}
           </fieldset>
-          <div class="add-actions">
-            <button type="button" class="btn sm" onclick={() => (routeOpen = false)}>Cancel</button>
-            <button class="btn primary sm" type="submit" disabled={busy}>Add</button>
-          </div>
-          {#if routeError}<p class="bad small">{routeError}</p>{/if}
-          <p class="faint small">
-            An event type, a prefix ending in .* or * for every event. An event goes to the channels
-            of every route that matches it, each once.
-          </p>
-        </form>
+        </SettingsAddForm>
       {/if}
 
       {#if statusError}
@@ -611,25 +584,14 @@
         </div>
       {/if}
 
-      {#if removed.length}
-        <div class="removed">
-          {#each removed as r (r.path)}
-            <div class="removed-row" data-removed={r.name}>
-              <Icon name="alert" size={13} />
-              <span
-                >Channel <span class="mono">{r.name}</span> from the settings file is removed here.</span
-              >
-              <span class="spacer"></span>
-              <button
-                class="btn sm"
-                disabled={busy}
-                onclick={() => restoreChannel(r.path, r.name)}
-                aria-label="Use server config for channel {r.name}">Use server config</button
-              >
-            </div>
-          {/each}
-        </div>
-      {/if}
+      <RemovedSettingsEntries
+        items={removed}
+        entityLabel="Channel"
+        entityNoun="channel"
+        sourceLabel="the settings file"
+        {busy}
+        onrestore={restoreChannel}
+      />
 
       {#if kind}
         <h3 class="sub">Routes</h3>
@@ -795,10 +757,12 @@
   {/if}
 </section>
 
-<Modal
+<ConfirmDangerModal
   open={removeChannel != null}
   title="Remove channel {removeChannel ?? ''}?"
+  {busy}
   onclose={() => (removeChannel = null)}
+  onconfirm={confirmRemoveChannel}
 >
   <p>
     Events stop going to this channel, and deliveries waiting in its queue are dropped. If it comes
@@ -810,27 +774,17 @@
       <span class="mono">{routesTo(routes, removeChannel).join(', ')}</span>.
     </p>
   {/if}
-  {#snippet actions()}
-    <button class="btn" onclick={() => (removeChannel = null)}>Cancel</button>
-    <button class="btn danger solid" disabled={busy} onclick={confirmRemoveChannel}>
-      {#if busy}<span class="spinner"></span>{/if} Remove
-    </button>
-  {/snippet}
-</Modal>
+</ConfirmDangerModal>
 
-<Modal
+<ConfirmDangerModal
   open={removeRoute != null}
   title="Remove the route for {removeRoute ?? ''}?"
+  {busy}
   onclose={() => (removeRoute = null)}
+  onconfirm={confirmRemoveRoute}
 >
   <p>Events of this type stop going to the route's channels, unless another route matches them.</p>
-  {#snippet actions()}
-    <button class="btn" onclick={() => (removeRoute = null)}>Cancel</button>
-    <button class="btn danger solid" disabled={busy} onclick={confirmRemoveRoute}>
-      {#if busy}<span class="spinner"></span>{/if} Remove
-    </button>
-  {/snippet}
-</Modal>
+</ConfirmDangerModal>
 
 <style>
   .notify {
@@ -845,35 +799,6 @@
     max-width: 80ch;
     margin: 0 0 10px;
     font-size: var(--fs-sm);
-  }
-  .add {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 8px 12px;
-    margin: 0 0 12px;
-    padding: 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--r);
-    background: var(--surface-2);
-  }
-  .add .field {
-    display: grid;
-    gap: 4px;
-    font-size: var(--fs-sm);
-    color: var(--text-2);
-    min-width: 0;
-  }
-  .add .grow {
-    flex: 1 1 240px;
-  }
-  .add-actions {
-    display: flex;
-    gap: 6px;
-  }
-  .add p {
-    flex-basis: 100%;
-    margin: 0;
   }
   .channels-pick {
     display: flex;
@@ -926,24 +851,6 @@
   }
   .sub.first {
     margin-top: 0;
-  }
-  .removed {
-    display: grid;
-    gap: 6px;
-    margin-top: 10px;
-  }
-  .removed-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 8px;
-    padding: 6px 10px;
-    border-radius: var(--r);
-    border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
-    font-size: var(--fs-sm);
-  }
-  .removed-row :global(svg) {
-    color: var(--warn);
   }
   .group-actions {
     display: flex;

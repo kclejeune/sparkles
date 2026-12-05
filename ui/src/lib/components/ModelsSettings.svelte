@@ -34,23 +34,23 @@
     type SecretInfo,
   } from '$lib/models-settings';
   import {
-    fieldInfo,
     getAt,
     parsePath,
-    pathString,
     patchKind,
     readKind,
     resetKind,
-    writeFailure,
     type FieldDef,
     type FormValues,
     type JsonObject,
     type SettingsKind,
   } from '$lib/settings';
+  import { buildSecretFields, entryLocked, runKindWrite } from '$lib/server-settings';
+  import ConfirmDangerModal from './ConfirmDangerModal.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
+  import RemovedSettingsEntries from './RemovedSettingsEntries.svelte';
+  import SettingsAddForm from './SettingsAddForm.svelte';
   import SettingsKindPanel, { type FieldExtras } from './SettingsKindPanel.svelte';
-  import type { SecretView } from './SecretField.svelte';
 
   let status = $state<ModelsStatus | null>(null);
   let statusError = $state<string | null>(null);
@@ -118,26 +118,9 @@
   }
 
   /** The keys the API key fields name, masked, and a way to store one. */
-  const secretFields = $derived({
-    names: (secrets ?? []).map((s) => s.name),
-    state: (name: string): SecretView | null => {
-      const s = secrets?.find((x) => x.name === name);
-      if (!s) return null;
-      const v = secretState(s);
-      return { set: v.set, label: v.label, title: v.title, locked: s.locked };
-    },
-    store: async (name: string, key: string) => {
-      try {
-        await putSecret(name, key);
-        toasts.push('success', `Saved a new key for ${name}`);
-        await loadStatus();
-        return true;
-      } catch (e) {
-        toasts.error(`Could not save the key for ${name}`, e);
-        return false;
-      }
-    },
-  });
+  const secretFields = $derived(
+    buildSecretFields(secrets, { noun: 'key', put: putSecret, afterStore: loadStatus }),
+  );
 
   async function loadStatus() {
     const [m, s] = await Promise.allSettled([modelsStatus(), listSecrets()]);
@@ -181,20 +164,18 @@
   async function write(what: string, failed: string, fn: (etag?: string) => Promise<SettingsKind>) {
     busy = true;
     try {
-      kind = await fn(kind?.etag);
-      toasts.push('success', what);
-      void loadStatus();
-      return true;
-    } catch (e) {
-      if (writeFailure(e).kind === 'stale') {
-        await loadKind();
-        toasts.push(
-          'info',
-          'The model configuration changed elsewhere',
-          'It now shows the latest version. Make your change again.',
-        );
-      } else toasts.error(failed, e);
-      return false;
+      return await runKindWrite({
+        etag: kind?.etag,
+        what,
+        failed,
+        staleTitle: 'The model configuration changed elsewhere',
+        mutate: fn,
+        onSaved: (next) => {
+          kind = next;
+          void loadStatus();
+        },
+        onStale: loadKind,
+      });
     } finally {
       busy = false;
     }
@@ -277,11 +258,7 @@
   }
 
   /** Whether the operator locked the provider or a field of it, which keeps it. */
-  const providerLocked = (name: string) => {
-    if (!kind) return false;
-    const f = fieldInfo(kind, pathString(['providers', name]));
-    return f.locked || f.partlyLocked;
-  };
+  const providerLocked = (name: string) => entryLocked(kind, 'providers', name);
 
   /** Send the key typed in a Replace form, then clear the form. */
   async function replaceKey(e: SubmitEvent, name: string) {
@@ -366,7 +343,14 @@
         the operator cannot be changed.
       </p>
       {#if addOpen}
-        <form class="add" onsubmit={addProvider} aria-label="Add a provider">
+        <SettingsAddForm
+          label="Add a provider"
+          {busy}
+          error={addError}
+          note="Presets fill in the fields for well-known providers, and every field stays editable. For an OpenAI-compatible gateway, choose Custom with the openai protocol. The model you enter is added to the provider's models. After you add the provider, set its other fields, per-model options, TLS options and role lists below."
+          onsubmit={addProvider}
+          oncancel={() => (addOpen = false)}
+        >
           <label class="field"
             >Preset
             <select
@@ -404,18 +388,7 @@
           <label class="field"
             >Model <input class="input mono" bind:value={addModel} placeholder="optional" /></label
           >
-          <div class="add-actions">
-            <button type="button" class="btn sm" onclick={() => (addOpen = false)}>Cancel</button>
-            <button class="btn primary sm" type="submit" disabled={busy}>Add</button>
-          </div>
-          {#if addError}<p class="bad small">{addError}</p>{/if}
-          <p class="faint small">
-            Presets fill in the fields for well-known providers, and every field stays editable. For
-            an OpenAI-compatible gateway, choose Custom with the openai protocol. The model you
-            enter is added to the provider's models. After you add the provider, set its other
-            fields, per-model options, TLS options and role lists below.
-          </p>
-        </form>
+        </SettingsAddForm>
       {/if}
       {#if statusError}
         <div class="error-box">
@@ -480,25 +453,14 @@
           </table>
         </div>
       {/if}
-      {#if removed.length}
-        <div class="removed">
-          {#each removed as r (r.path)}
-            <div class="removed-row" data-removed={r.name}>
-              <Icon name="alert" size={13} />
-              <span
-                >Provider <span class="mono">{r.name}</span> from the server config is removed here.</span
-              >
-              <span class="spacer"></span>
-              <button
-                class="btn sm"
-                disabled={busy}
-                onclick={() => restoreProvider(r.path, r.name)}
-                aria-label="Use server config for provider {r.name}">Use server config</button
-              >
-            </div>
-          {/each}
-        </div>
-      {/if}
+      <RemovedSettingsEntries
+        items={removed}
+        entityLabel="Provider"
+        entityNoun="provider"
+        sourceLabel="the server config"
+        {busy}
+        onrestore={restoreProvider}
+      />
     </div>
   </div>
 
@@ -654,22 +616,18 @@
   </div>
 </section>
 
-<Modal
+<ConfirmDangerModal
   open={removeProvider != null}
   title="Remove provider {removeProvider ?? ''}?"
+  {busy}
   onclose={() => (removeProvider = null)}
+  onconfirm={confirmRemoveProvider}
 >
   <p>
     New requests stop using this provider. If it comes from the server config, it stays removed
     until you choose Use server config. Remove it from any role lists first.
   </p>
-  {#snippet actions()}
-    <button class="btn" onclick={() => (removeProvider = null)}>Cancel</button>
-    <button class="btn danger solid" disabled={busy} onclick={confirmRemoveProvider}>
-      {#if busy}<span class="spinner"></span>{/if} Remove
-    </button>
-  {/snippet}
-</Modal>
+</ConfirmDangerModal>
 
 <Modal
   open={insecureAsk != null}
@@ -696,12 +654,15 @@
   {/snippet}
 </Modal>
 
-<Modal
+<ConfirmDangerModal
   open={removeSecret != null}
   title={removeSecret?.declared
     ? `Use the server config's key for ${removeSecret?.name}?`
     : `Remove the key for ${removeSecret?.name ?? ''}?`}
+  confirmLabel={removeSecret?.declared ? 'Use server config' : 'Remove'}
+  {busy}
   onclose={() => (removeSecret = null)}
+  onconfirm={confirmRemoveSecret}
 >
   <p>
     {#if removeSecret?.declared}
@@ -710,14 +671,7 @@
       The stored key is removed. Providers that use it cannot be called until a new key is set.
     {/if}
   </p>
-  {#snippet actions()}
-    <button class="btn" onclick={() => (removeSecret = null)}>Cancel</button>
-    <button class="btn danger solid" disabled={busy} onclick={confirmRemoveSecret}>
-      {#if busy}<span class="spinner"></span>{/if}
-      {removeSecret?.declared ? 'Use server config' : 'Remove'}
-    </button>
-  {/snippet}
-</Modal>
+</ConfirmDangerModal>
 
 <style>
   .models {
@@ -734,35 +688,6 @@
     margin: 0 0 10px;
     font-size: var(--fs-sm);
   }
-  .add {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 8px 12px;
-    margin: 0 0 12px;
-    padding: 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--r);
-    background: var(--surface-2);
-  }
-  .add .field {
-    display: grid;
-    gap: 4px;
-    font-size: var(--fs-sm);
-    color: var(--text-2);
-    min-width: 0;
-  }
-  .add .grow {
-    flex: 1 1 240px;
-  }
-  .add-actions {
-    display: flex;
-    gap: 6px;
-  }
-  .add p {
-    flex-basis: 100%;
-    margin: 0;
-  }
   .scroll-x {
     overflow-x: auto;
   }
@@ -771,24 +696,6 @@
   }
   .bad {
     color: var(--danger);
-  }
-  .removed {
-    display: grid;
-    gap: 6px;
-    margin-top: 10px;
-  }
-  .removed-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 8px;
-    padding: 6px 10px;
-    border-radius: var(--r);
-    border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
-    font-size: var(--fs-sm);
-  }
-  .removed-row :global(svg) {
-    color: var(--warn);
   }
   .provider-actions {
     display: flex;

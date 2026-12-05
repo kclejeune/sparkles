@@ -14,6 +14,10 @@
   import { parsePredicateList } from '$lib/textsearch';
   import { poll } from '$lib/poll';
   import Icon from './Icon.svelte';
+  import IndexActionBar from './IndexActionBar.svelte';
+  import IndexFacts from './IndexFacts.svelte';
+  import IndexPanelCard from './IndexPanelCard.svelte';
+  import IndexStatusBadge from './IndexStatusBadge.svelte';
   import MapView, { type MapFeature } from './MapView.svelte';
   import Modal from './Modal.svelte';
 
@@ -100,7 +104,7 @@
     };
   });
 
-  const stateClass = (s: api.GeoState) =>
+  const stateTone = (s: api.GeoState): 'ok' | 'warn' | 'danger' =>
     s === 'ready' ? 'ok' : s === 'building' ? 'warn' : 'danger';
   const rowsTotal = $derived(
     status ? status.rows.base + status.rows.overlay + status.rows.tail : 0,
@@ -254,195 +258,176 @@
   {/if}
 {/snippet}
 
-<section class="panel" bind:this={panel}>
-  <div class="panel-head">
-    <h2>Spatial index</h2>
-    <span class="spacer"></span>
+<IndexPanelCard
+  bind:panel
+  title="Spatial index"
+  loaded={loaded != null}
+  {error}
+  errorTitle="Could not load the spatial index status."
+  unsupported={loaded?.kind === 'unsupported'}
+>
+  {#snippet headEnd()}
     {#if status}
-      <span class="badge {stateClass(status.state)}" title={status.message ?? undefined}>
-        <Icon name={status.state === 'ready' ? 'check' : 'alert'} size={12} />
-        {status.state}{status.state === 'building' && status.progress != null
-          ? ` ${Math.round(status.progress * 100)}%`
-          : ''}
-      </span>
+      <IndexStatusBadge
+        tone={stateTone(status.state)}
+        icon={status.state === 'ready' ? 'check' : 'alert'}
+        label={`${status.state}${status.state === 'building' && status.progress != null ? ` ${Math.round(status.progress * 100)}%` : ''}`}
+        title={status.message ?? undefined}
+      />
     {:else if loaded?.kind === 'disabled'}
-      <span class="badge">off</span>
+      <IndexStatusBadge tone="off" label="off" />
     {/if}
-  </div>
-  <div class="panel-body geo">
-    {#if error && !loaded}
-      <div class="error-box">
-        <strong>Could not load the spatial index status.</strong>
-        <span class="muted">{error}</span>
+  {/snippet}
+  {#snippet unsupportedBody()}
+    <p class="faint">
+      This server was built without GeoSPARQL (the <span class="mono">geo</span> feature).
+    </p>
+  {/snippet}
+  {#if loaded?.kind === 'disabled'}
+    <p class="faint">
+      The spatial index is off for this dataset. GeoSPARQL functions and
+      <span class="mono">spatial:</span> property functions still work by scanning. The index makes them
+      fast on large data.
+    </p>
+    <div class="row">
+      <span class="spacer"></span>
+      <button
+        class="btn primary"
+        onclick={openConfig}
+        disabled={readOnly}
+        title={readOnly ? 'The server is read-only' : undefined}
+        ><Icon name="map" size={14} /> Enable…</button
+      >
+    </div>
+  {:else if status}
+    <IndexFacts
+      items={[
+        { label: 'Rows', value: fmtInt(rowsTotal) },
+        {
+          label: 'Geometries',
+          value: fmtInt(status.literals),
+          title: 'Distinct parsed geometries',
+        },
+        { label: 'Memory', value: fmtBytes(used) },
+        { label: 'At commit', value: status.commit, title: 'The commit the status describes' },
+      ]}
+    />
+    <p class="faint small">
+      base {fmtInt(status.rows.base)} · overlay {fmtInt(status.rows.overlay)} · tail {fmtInt(
+        status.rows.tail,
+      )}{#if status.rows.wgs84}
+        · {fmtInt(status.rows.wgs84)} Basic Geo points{/if}
+    </p>
+    {#if status.message}<p class="faint small">{status.message}</p>{/if}
+    <div class="mem" title="Tree, geometries and overlay against the index's memory budget">
+      <div class="bar">
+        <span style:width="{Math.min(100, (used / Math.max(1, status.memory.budgetBytes)) * 100)}%"
+        ></span>
       </div>
-    {:else if !loaded}
-      <div class="row faint"><span class="spinner"></span> Loading…</div>
-    {:else if loaded.kind === 'unsupported'}
-      <p class="faint">
-        This server was built without GeoSPARQL (the <span class="mono">geo</span> feature).
-      </p>
-    {:else if loaded.kind === 'disabled'}
-      <p class="faint">
-        The spatial index is off for this dataset. GeoSPARQL functions and
-        <span class="mono">spatial:</span> property functions still work by scanning. The index makes
-        them fast on large data.
-      </p>
-      <div class="row">
-        <span class="spacer"></span>
-        <button
-          class="btn primary"
-          onclick={openConfig}
-          disabled={readOnly}
-          title={readOnly ? 'The server is read-only' : undefined}
-          ><Icon name="map" size={14} /> Enable…</button
-        >
-      </div>
-    {:else if status}
-      <dl class="facts">
-        <div>
-          <dt>Rows</dt>
-          <dd>{fmtInt(rowsTotal)}</dd>
-        </div>
-        <div>
-          <dt title="Distinct parsed geometries">Geometries</dt>
-          <dd>{fmtInt(status.literals)}</dd>
-        </div>
-        <div>
-          <dt>Memory</dt>
-          <dd>{fmtBytes(used)}</dd>
-        </div>
-        <div>
-          <dt title="The commit the status describes">At commit</dt>
-          <dd>{status.commit}</dd>
-        </div>
-      </dl>
-      <p class="faint small">
-        base {fmtInt(status.rows.base)} · overlay {fmtInt(status.rows.overlay)} · tail {fmtInt(
-          status.rows.tail,
-        )}{#if status.rows.wgs84}
-          · {fmtInt(status.rows.wgs84)} Basic Geo points{/if}
-      </p>
-      {#if status.message}<p class="faint small">{status.message}</p>{/if}
-      <div class="mem" title="Tree, geometries and overlay against the index's memory budget">
-        <div class="bar">
-          <span
-            style:width="{Math.min(100, (used / Math.max(1, status.memory.budgetBytes)) * 100)}%"
-          ></span>
-        </div>
-        <span class="faint small"
-          >{fmtBytes(used)} of {fmtBytes(status.memory.budgetBytes)}{#if status.memory.mappedBytes}
-            · {fmtBytes(status.memory.mappedBytes)} read in place from the index files{/if}</span
-        >
-      </div>
-      <div class="kv">
-        <span class="faint">Skipped</span>
-        <span>
-          {#if skipped.length}
-            {#each skipped as [what, n] (what)}<span class="chip warn">{fmtInt(n)} {what}</span
-              >{/each}
-          {:else}
-            <span class="faint">none</span>
-          {/if}
-        </span>
-        {#if crsList.length}
-          <span class="faint">CRSs</span>
-          <span class="crs">
-            {#each crsList as [iri, n] (iri)}
-              <span class="crs-row" title={iri}>
-                <span class="crs-bar" style:width="{(n / crsMax) * 100}%"></span>
-                <span class="mono">{crsLabel(iri)}</span>
-                <span class="num">{fmtInt(n)}</span>
-              </span>
-            {/each}
-          </span>
+      <span class="faint small"
+        >{fmtBytes(used)} of {fmtBytes(status.memory.budgetBytes)}{#if status.memory.mappedBytes}
+          · {fmtBytes(status.memory.mappedBytes)} read in place from the index files{/if}</span
+      >
+    </div>
+    <div class="kv">
+      <span class="faint">Skipped</span>
+      <span>
+        {#if skipped.length}
+          {#each skipped as [what, n] (what)}<span class="chip warn">{fmtInt(n)} {what}</span
+            >{/each}
+        {:else}
+          <span class="faint">none</span>
         {/if}
-        <span class="faint">Predicates</span>
-        <span>
-          {#each status.config.predicates ?? DEFAULT_PREDICATES as p (p)}<span
-              class="chip t-iri mono"
-              title={p}>{displayIri(p, prefixes)}</span
-            >{/each}
+      </span>
+      {#if crsList.length}
+        <span class="faint">CRSs</span>
+        <span class="crs">
+          {#each crsList as [iri, n] (iri)}
+            <span class="crs-row" title={iri}>
+              <span class="crs-bar" style:width="{(n / crsMax) * 100}%"></span>
+              <span class="mono">{crsLabel(iri)}</span>
+              <span class="num">{fmtInt(n)}</span>
+            </span>
+          {/each}
         </span>
-        <span class="faint">Feature links</span>
-        <span>
-          {#each status.config.featureLinks ?? DEFAULT_LINKS as p (p)}<span
-              class="chip t-iri mono"
-              title={p}>{displayIri(p, prefixes)}</span
-            >{/each}
-        </span>
-        <span class="faint">Options</span>
-        <span class="small">
-          {status.config.distance ?? 'geodesic'} distances{status.config.wgs84
-            ? ' · Basic Geo points'
-            : ''}{status.config.queryRewrite ? ' · query rewrite' : ''}
-        </span>
-        <span class="faint">Last build</span>
-        <span>
-          {#if status.lastBuild}
-            <span title={fmtTime(status.lastBuild.at)}>{fmtRelative(status.lastBuild.at, now)}</span
-            >
-            <span class="faint"
-              >· {fmtInt(status.lastBuild.rows)} rows in {fmtMs(status.lastBuild.ms)}</span
-            >
-          {:else}
-            <span class="faint">—</span>
-          {/if}
-          {#if status.files}
-            <span class="faint"
-              >· files {fmtBytes(status.files.bytes)}{status.files.opened
-                ? ', opened without a build'
-                : ''}</span
-            >
-          {/if}
-        </span>
-      </div>
-      <div class="row actions">
+      {/if}
+      <span class="faint">Predicates</span>
+      <span>
+        {#each status.config.predicates ?? DEFAULT_PREDICATES as p (p)}<span
+            class="chip t-iri mono"
+            title={p}>{displayIri(p, prefixes)}</span
+          >{/each}
+      </span>
+      <span class="faint">Feature links</span>
+      <span>
+        {#each status.config.featureLinks ?? DEFAULT_LINKS as p (p)}<span
+            class="chip t-iri mono"
+            title={p}>{displayIri(p, prefixes)}</span
+          >{/each}
+      </span>
+      <span class="faint">Options</span>
+      <span class="small">
+        {status.config.distance ?? 'geodesic'} distances{status.config.wgs84
+          ? ' · Basic Geo points'
+          : ''}{status.config.queryRewrite ? ' · query rewrite' : ''}
+      </span>
+      <span class="faint">Last build</span>
+      <span>
+        {#if status.lastBuild}
+          <span title={fmtTime(status.lastBuild.at)}>{fmtRelative(status.lastBuild.at, now)}</span>
+          <span class="faint"
+            >· {fmtInt(status.lastBuild.rows)} rows in {fmtMs(status.lastBuild.ms)}</span
+          >
+        {:else}
+          <span class="faint">—</span>
+        {/if}
+        {#if status.files}
+          <span class="faint"
+            >· files {fmtBytes(status.files.bytes)}{status.files.opened
+              ? ', opened without a build'
+              : ''}</span
+          >
+        {/if}
+      </span>
+    </div>
+    <IndexActionBar
+      {readOnly}
+      {busy}
+      rebuildDisabled={status.state === 'building'}
+      ondisable={() => (disableOpen = true)}
+      onconfigure={openConfig}
+      onrebuild={rebuild}
+    >
+      {#snippet leading()}
         <button
           class="btn sm"
           aria-pressed={mapOpen}
           onclick={() => (mapOpen = !mapOpen)}
           title="Show the indexed geometries on a map"><Icon name="map" size={13} /> Map</button
         >
-        <span class="spacer"></span>
-        <button
-          class="btn sm"
-          onclick={() => (disableOpen = true)}
-          disabled={readOnly}
-          title="Delete the index"><Icon name="trash" size={13} /> Disable</button
-        >
-        <button class="btn sm" onclick={openConfig} disabled={readOnly || busy}
-          ><Icon name="filter" size={13} /> Configure…</button
-        >
-        <button
-          class="btn sm"
-          onclick={rebuild}
-          disabled={readOnly || busy || status.state === 'building'}
-          title="Rebuild the index from the current data"
-          ><Icon name="refresh" size={13} /> Rebuild</button
-        >
-      </div>
-      {#if mapOpen}
-        <MapView
-          features={boxFeatures}
-          fit={false}
-          onview={view}
-          popup={boxPopup}
-          height="300px"
-          label="Indexed geometries"
-        />
-        {#if boxError}
-          <div class="error-box small">{boxError}</div>
-        {:else if boxed}
-          <p class="faint small">
-            {fmtInt(boxed.features.length)} geometries in view{boxed.truncated
-              ? ' (more than shown: zoom in)'
-              : ''}
-          </p>
-        {/if}
+      {/snippet}
+    </IndexActionBar>
+    {#if mapOpen}
+      <MapView
+        features={boxFeatures}
+        fit={false}
+        onview={view}
+        popup={boxPopup}
+        height="300px"
+        label="Indexed geometries"
+      />
+      {#if boxError}
+        <div class="error-box small">{boxError}</div>
+      {:else if boxed}
+        <p class="faint small">
+          {fmtInt(boxed.features.length)} geometries in view{boxed.truncated
+            ? ' (more than shown: zoom in)'
+            : ''}
+        </p>
       {/if}
     {/if}
-  </div>
-</section>
+  {/if}
+</IndexPanelCard>
 
 <Modal
   bind:open={configOpen}
@@ -525,30 +510,6 @@
 </Modal>
 
 <style>
-  .geo {
-    display: grid;
-    gap: 10px;
-    font-size: var(--fs-sm);
-  }
-  .geo > p {
-    margin: 0;
-  }
-  .facts {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 8px;
-    margin: 0;
-  }
-  .facts dt {
-    color: var(--text-2);
-    font-size: var(--fs-xs);
-  }
-  .facts dd {
-    margin: 2px 0 0;
-    font-size: var(--fs-md);
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-  }
   .mem {
     display: grid;
     gap: 4px;
@@ -609,13 +570,6 @@
   .small {
     font-size: 11px;
   }
-  .actions {
-    flex-wrap: wrap;
-  }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   .form {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -652,10 +606,5 @@
     display: grid;
     gap: 2px;
     font-size: 11px;
-  }
-  @media (max-width: 760px) {
-    .facts {
-      grid-template-columns: 1fr 1fr;
-    }
   }
 </style>
