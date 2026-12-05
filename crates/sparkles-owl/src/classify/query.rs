@@ -6,12 +6,51 @@ use super::Saturation;
 use super::index::{BOTTOM, Ex, Node, TOP};
 use crate::model::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use sparkles_budget::{MemoryLease, ParentHandle};
+use sparkles_budget::{MemoryLease, Owned, ParentHandle};
+use std::fmt;
 use std::ops::Deref;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
+
+/// A cached payload paired with its optional [`MemoryLease`].
+///
+/// [`Owned`] guarantees the payload (including any outer `Box`) is dropped and
+/// deallocated before its [`MemoryLease`] returns credit to its parent.
+enum CachedEntry<T> {
+    Unpooled(T),
+    Pooled(Owned<T>),
+}
+
+impl<T> CachedEntry<T> {
+    fn new(value: T, lease: Option<MemoryLease>) -> Self {
+        match lease {
+            Some(lease) => Self::Pooled(lease.attach(value)),
+            None => Self::Unpooled(value),
+        }
+    }
+
+    fn get(&self) -> &T {
+        match self {
+            Self::Unpooled(v) => v,
+            Self::Pooled(o) => o.get(),
+        }
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for CachedEntry<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unpooled(v) => f.debug_tuple("Unpooled").field(v).finish(),
+            Self::Pooled(o) => f
+                .debug_struct("Pooled")
+                .field("value", o.get())
+                .field("reserved", &o.reserved())
+                .finish(),
+        }
+    }
+}
 
 /// Cached top and inferred-bottom closures for [`Saturation::describe`], matching the
 /// taxonomy's equivalence-inferred bottom propagation and upward top lifting.
@@ -19,26 +58,30 @@ use std::sync::{Arc, OnceLock};
 struct QueryClosure {
     top: FxHashSet<Ex>,
     bottom: FxHashSet<Ex>,
-    // Declared last so `top` and `bottom` free their buffers before the lease returns credit.
-    _lease: Option<MemoryLease>,
 }
 
 impl QueryClosure {
     fn retained_bytes(&self) -> usize {
         [self.top.capacity(), self.bottom.capacity()]
             .into_iter()
-            .map(|capacity| super::saturate::table_bytes(capacity, size_of::<Ex>()))
-            .sum()
+            .map(|capacity| super::dl_clause::hash_table_bytes(capacity, size_of::<Ex>()))
+            .fold(0usize, usize::saturating_add)
     }
 }
 
+/// Result of querying or publishing the cached [`QueryClosure`] without performing any
+/// transient fallback computation.
+enum CachedClosureState<'a> {
+    Cached(&'a QueryClosure),
+    Busy,
+    Refused,
+}
+
 /// Either a budget-admitted cached [`QueryClosure`] or a transient per-call closure when
-/// retention is disallowed/refused (`Transient`) or another caller is currently
-/// publishing the closure (`Busy`).
+/// retention is disallowed/refused or another caller is currently publishing the closure.
 enum ClosureRef<'a> {
     Cached(&'a QueryClosure),
     Transient(QueryClosure),
-    Busy(QueryClosure),
 }
 
 impl Deref for ClosureRef<'_> {
@@ -47,7 +90,7 @@ impl Deref for ClosureRef<'_> {
     fn deref(&self) -> &QueryClosure {
         match self {
             Self::Cached(c) => c,
-            Self::Transient(c) | Self::Busy(c) => c,
+            Self::Transient(c) => c,
         }
     }
 }
@@ -92,8 +135,6 @@ struct ReverseIndex {
     inst_data: Vec<u32>,
     /// Retained heap bytes accounted for this index (excluding [`QueryClosure`]).
     retained_bytes: usize,
-    // Declared last so every `Vec` and alias `String` frees before the lease returns credit.
-    _lease: Option<MemoryLease>,
 }
 
 impl ReverseIndex {
@@ -175,10 +216,12 @@ const CACHE_REFUSED: u8 = 3;
 #[derive(Debug, Default)]
 pub(super) struct QueryCache {
     closure_state: AtomicU8,
-    closure: OnceLock<QueryClosure>,
+    closure: OnceLock<CachedEntry<QueryClosure>>,
     seen_describe: AtomicBool,
     rev_state: AtomicU8,
-    reverse: OnceLock<Box<ReverseIndex>>,
+    reverse: OnceLock<CachedEntry<Box<ReverseIndex>>>,
+    #[cfg(test)]
+    closure_admitted_peak: AtomicUsize,
     #[cfg(test)]
     admitted_peak: AtomicUsize,
 }
@@ -186,7 +229,9 @@ pub(super) struct QueryCache {
 impl QueryCache {
     fn closure_bytes(&self) -> usize {
         if self.closure_state.load(Ordering::Acquire) == CACHE_BUILT {
-            self.closure.get().map_or(0, QueryClosure::retained_bytes)
+            self.closure
+                .get()
+                .map_or(0, |entry| entry.get().retained_bytes())
         } else {
             0
         }
@@ -194,7 +239,9 @@ impl QueryCache {
 
     fn reverse_bytes(&self) -> usize {
         if self.rev_state.load(Ordering::Acquire) == CACHE_BUILT {
-            self.reverse.get().map_or(0, |rev| rev.retained_bytes)
+            self.reverse
+                .get()
+                .map_or(0, |entry| entry.get().retained_bytes)
         } else {
             0
         }
@@ -430,82 +477,45 @@ impl QueryBudget {
         matches!(self, Self::Active { .. })
     }
 
-    fn set_rev_live(&self, bytes: usize) {
+    fn set_slot_live(&self, slot: CacheSlot, bytes: usize) {
         if let Self::Active { ledger, .. } = self {
-            ledger.set_rev_live(bytes);
-        }
-    }
-
-    /// Admits `bytes` for a cached [`QueryClosure`] in `ledger.closure_live` and reserves a
-    /// matching [`MemoryLease`] when backed by an owned [`ParentHandle`]. Returns `None` if
-    /// retention is disallowed or refused (caller keeps the closure transient).
-    fn try_admit_closure(&self, bytes: usize) -> Option<Option<MemoryLease>> {
-        let Self::Active {
-            base_memory,
-            max_memory,
-            pool,
-            ledger,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        match pool {
-            PoolPolicy::ExternalUnowned => None,
-            PoolPolicy::Unpooled => ledger
-                .try_reserve_closure(*base_memory, bytes, *max_memory)
-                .map(|_| None),
-            PoolPolicy::OwnedParent(parent) => {
-                let bytes_u64 = u64::try_from(bytes).ok()?;
-                let prev = ledger.try_reserve_closure(*base_memory, bytes, *max_memory)?;
-                struct Rollback<'a> {
-                    ledger: &'a SharedQueryLedger,
-                    prev: usize,
-                    active: bool,
-                }
-                impl Drop for Rollback<'_> {
-                    fn drop(&mut self) {
-                        if self.active {
-                            self.ledger.set_closure_live(self.prev);
-                        }
-                    }
-                }
-                let mut rollback = Rollback {
-                    ledger,
-                    prev,
-                    active: true,
-                };
-                let lease = parent.reserve(bytes_u64).ok()?;
-                rollback.active = false;
-                Some(Some(lease))
+            match slot {
+                CacheSlot::Closure => ledger.set_closure_live(bytes),
+                CacheSlot::Reverse => ledger.set_rev_live(bytes),
             }
         }
     }
 }
 
-/// Tracks simultaneous live and peak bytes during [`ReverseIndex`] construction,
-/// pre-admitting every allocation against [`SharedQueryLedger`] and an owned
-/// [`MemoryLease`] (when pooled) before reserving memory, and releasing scratch and
-/// rolling back `ledger.rev_live` (without touching `ledger.closure_live`) on refusal or
-/// unwind.
-struct RevMeter<'a> {
+#[derive(Clone, Copy)]
+enum CacheSlot {
+    Closure,
+    Reverse,
+}
+
+/// Tracks simultaneous live and peak bytes during [`QueryClosure`] or [`ReverseIndex`]
+/// construction, pre-admitting every allocation against [`SharedQueryLedger`] and an
+/// owned [`MemoryLease`] (when pooled) before reserving memory, and releasing scratch and
+/// rolling back only its own ledger slot on refusal or unwind.
+struct CacheMeter<'a> {
     budget: &'a QueryBudget,
+    slot: CacheSlot,
     live: usize,
     peak: usize,
     committed: bool,
     lease: Option<MemoryLease>,
 }
 
-impl Drop for RevMeter<'_> {
+impl Drop for CacheMeter<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            self.budget.set_rev_live(0);
+            self.budget.set_slot_live(self.slot, 0);
         }
     }
 }
 
-impl<'a> RevMeter<'a> {
-    fn new(budget: &'a QueryBudget) -> Option<Self> {
+impl<'a> CacheMeter<'a> {
+    fn new(budget: &'a QueryBudget, slot: CacheSlot) -> Option<Self> {
         let QueryBudget::Active { pool, .. } = budget else {
             return None;
         };
@@ -516,6 +526,7 @@ impl<'a> RevMeter<'a> {
         };
         Some(Self {
             budget,
+            slot,
             live: 0,
             peak: 0,
             committed: false,
@@ -536,30 +547,35 @@ impl<'a> RevMeter<'a> {
         let Some(next) = self.live.checked_add(bytes) else {
             return false;
         };
-        let Some(prev) = ledger.try_reserve_rev(*base_memory, next, *max_memory) else {
+        let Some(prev) = (match self.slot {
+            CacheSlot::Closure => ledger.try_reserve_closure(*base_memory, next, *max_memory),
+            CacheSlot::Reverse => ledger.try_reserve_rev(*base_memory, next, *max_memory),
+        }) else {
             return false;
         };
         if let Some(lease) = &mut self.lease {
             let Ok(needed_u64) = u64::try_from(next) else {
-                ledger.set_rev_live(prev);
+                self.budget.set_slot_live(self.slot, prev);
                 return false;
             };
             if needed_u64 > lease.bytes() {
                 let delta = needed_u64 - lease.bytes();
                 struct Rollback<'b> {
-                    ledger: &'b SharedQueryLedger,
+                    budget: &'b QueryBudget,
+                    slot: CacheSlot,
                     prev: usize,
                     active: bool,
                 }
                 impl Drop for Rollback<'_> {
                     fn drop(&mut self) {
                         if self.active {
-                            self.ledger.set_rev_live(self.prev);
+                            self.budget.set_slot_live(self.slot, self.prev);
                         }
                     }
                 }
                 let mut rollback = Rollback {
-                    ledger,
+                    budget: self.budget,
+                    slot: self.slot,
                     prev,
                     active: true,
                 };
@@ -576,7 +592,7 @@ impl<'a> RevMeter<'a> {
 
     fn release(&mut self, bytes: usize) {
         self.live = self.live.saturating_sub(bytes);
-        self.budget.set_rev_live(self.live);
+        self.budget.set_slot_live(self.slot, self.live);
         if let Some(lease) = &mut self.lease {
             let target = self.live as u64;
             if lease.bytes() > target {
@@ -613,15 +629,67 @@ impl<'a> RevMeter<'a> {
         Some(v)
     }
 
-    fn commit(mut self, final_rev_retained: usize) -> Option<(usize, Option<MemoryLease>)> {
-        if final_rev_retained > self.live {
-            if !self.admit_add(final_rev_retained - self.live) {
+    fn try_push_vec<T>(&mut self, v: &mut Vec<T>, value: T) -> Option<()> {
+        if v.len() == v.capacity() {
+            let old_bytes = v.capacity().saturating_mul(size_of::<T>());
+            let new_bytes = super::dl_clause::vec_grow_bound(v)?;
+            if !self.admit_add(new_bytes) {
                 return None;
             }
-        } else if final_rev_retained < self.live {
-            self.release(self.live - final_rev_retained);
+            if v.try_reserve(1).is_err() {
+                return None;
+            }
+            v.push(value);
+            let actual_bytes = v.capacity().saturating_mul(size_of::<T>());
+            let admitted = old_bytes.saturating_add(new_bytes);
+            if actual_bytes < admitted {
+                self.release(admitted - actual_bytes);
+            } else if actual_bytes > admitted && !self.admit_add(actual_bytes - admitted) {
+                return None;
+            }
+        } else {
+            v.push(value);
         }
-        self.peak = self.peak.max(final_rev_retained);
+        Some(())
+    }
+
+    fn try_insert_set(&mut self, set: &mut FxHashSet<Ex>, value: Ex) -> Option<bool> {
+        if set.contains(&value) {
+            return Some(false);
+        }
+        if set.len() == set.capacity() {
+            let old_cap = set.capacity();
+            let old_bytes = super::dl_clause::hash_table_bytes(old_cap, size_of::<Ex>());
+            let new_bytes = super::dl_clause::next_hash_table_bytes(old_cap, size_of::<Ex>())?;
+            if !self.admit_add(new_bytes) {
+                return None;
+            }
+            if set.try_reserve(1).is_err() {
+                return None;
+            }
+            set.insert(value);
+            let actual_bytes = super::dl_clause::hash_table_bytes(set.capacity(), size_of::<Ex>());
+            let admitted = old_bytes.saturating_add(new_bytes);
+            if actual_bytes < admitted {
+                self.release(admitted - actual_bytes);
+            } else if actual_bytes > admitted && !self.admit_add(actual_bytes - admitted) {
+                return None;
+            }
+            Some(true)
+        } else {
+            Some(set.insert(value))
+        }
+    }
+
+    fn commit(mut self, final_retained: usize) -> Option<(usize, Option<MemoryLease>)> {
+        if final_retained > self.live {
+            if !self.admit_add(final_retained - self.live) {
+                return None;
+            }
+        } else if final_retained < self.live {
+            self.release(self.live - final_retained);
+        }
+        self.peak = self.peak.max(final_retained);
         self.committed = true;
         Some((self.peak, self.lease.take()))
     }
@@ -1235,7 +1303,7 @@ impl Saturation {
     /// the OWL memory budget refuses construction.
     fn reverse_index(&self) -> Option<&ReverseIndex> {
         match self.query_cache.rev_state.load(Ordering::Acquire) {
-            CACHE_BUILT => return self.query_cache.reverse.get().map(Box::as_ref),
+            CACHE_BUILT => return self.query_cache.reverse.get().map(|e| e.get().as_ref()),
             CACHE_BUILDING | CACHE_REFUSED => return None,
             CACHE_UNBUILT => {}
             _ => unreachable!(),
@@ -1257,7 +1325,7 @@ impl Saturation {
             .is_err()
         {
             return if self.query_cache.rev_state.load(Ordering::Acquire) == CACHE_BUILT {
-                self.query_cache.reverse.get().map(Box::as_ref)
+                self.query_cache.reverse.get().map(|e| e.get().as_ref())
             } else {
                 None
             };
@@ -1279,13 +1347,13 @@ impl Saturation {
         };
         let mut busy = false;
         match self.build_reverse_index_inner(&mut busy) {
-            Some(rev) => {
-                let _ = self.query_cache.reverse.set(rev);
+            Some(entry) => {
+                let _ = self.query_cache.reverse.set(entry);
                 guard.finished = true;
                 self.query_cache
                     .rev_state
                     .store(CACHE_BUILT, Ordering::Release);
-                self.query_cache.reverse.get().map(Box::as_ref)
+                self.query_cache.reverse.get().map(|e| e.get().as_ref())
             }
             None => {
                 guard.finished = true;
@@ -1305,7 +1373,7 @@ impl Saturation {
         &self,
         e: Ex,
         world_scratch: &mut Vec<Ex>,
-        meter: &mut RevMeter<'_>,
+        meter: &mut CacheMeter<'_>,
         mut f: impl FnMut(Ex),
     ) -> Option<Option<bool>> {
         if let Some((bottom, subs)) = self.worlds.get(&e) {
@@ -1350,27 +1418,26 @@ impl Saturation {
     }
 
     #[cfg(test)]
-    fn build_reverse_index(&self) -> Option<Box<ReverseIndex>> {
+    fn build_reverse_index(&self) -> Option<CachedEntry<Box<ReverseIndex>>> {
         let mut busy = false;
         self.build_reverse_index_inner(&mut busy)
     }
 
-    fn build_reverse_index_inner(&self, busy: &mut bool) -> Option<Box<ReverseIndex>> {
+    fn build_reverse_index_inner(&self, busy: &mut bool) -> Option<CachedEntry<Box<ReverseIndex>>> {
         // Check budget eligibility before computing or caching closures so a disabled or
         // unowned-pool budget does zero extra work.
-        let mut meter = RevMeter::new(&self.query_budget)?;
-        // When consistent, ensure the cached `QueryClosure` is admitted at its own lifetime
-        // boundary (`ledger.closure_live` + its own `MemoryLease`). If even the closure
-        // cannot be retained under the budget, refuse reverse-index construction cleanly.
+        let mut meter = CacheMeter::new(&self.query_budget, CacheSlot::Reverse)?;
+        // When consistent, require an admitted cached `QueryClosure` without performing
+        // any wasted transient closure computation when closure retention is refused or
+        // currently being published by another caller.
         let closure = if self.consistent {
-            let c = self.query_closure();
-            match c {
-                ClosureRef::Cached(_) => Some(c),
-                ClosureRef::Busy(_) => {
+            match self.cached_query_closure() {
+                CachedClosureState::Cached(c) => Some(c),
+                CachedClosureState::Busy => {
                     *busy = true;
                     return None;
                 }
-                ClosureRef::Transient(_) => return None,
+                CachedClosureState::Refused => return None,
             }
         } else {
             None
@@ -1491,17 +1558,16 @@ impl Saturation {
                 inst_offsets: Vec::new(),
                 inst_data: Vec::new(),
                 retained_bytes: 0,
-                _lease: None,
             };
             rev.retained_bytes = rev.compute_retained_bytes();
-            let (peak, lease) = meter.commit(rev.retained_bytes)?;
-            rev._lease = lease;
+            let boxed = Box::new(rev);
+            let (peak, lease) = meter.commit(boxed.retained_bytes)?;
             #[cfg(test)]
             self.query_cache
                 .admitted_peak
                 .store(peak, Ordering::Release);
             let _ = peak;
-            return Some(Box::new(rev));
+            return Some(CachedEntry::new(boxed, lease));
         }
 
         let closure = closure.expect("consistent closure initialized");
@@ -1796,38 +1862,29 @@ impl Saturation {
             inst_offsets,
             inst_data,
             retained_bytes: 0,
-            _lease: None,
         };
         rev.retained_bytes = rev.compute_retained_bytes();
-        let (peak, lease) = meter.commit(rev.retained_bytes)?;
-        rev._lease = lease;
+        let boxed = Box::new(rev);
+        let (peak, lease) = meter.commit(boxed.retained_bytes)?;
         #[cfg(test)]
         self.query_cache
             .admitted_peak
             .store(peak, Ordering::Release);
         let _ = peak;
-        Some(Box::new(rev))
+        Some(CachedEntry::new(boxed, lease))
     }
 
-    /// Top and inferred-bottom closures for the current saturated state.
-    ///
-    /// Admits and caches the closure at its own lifetime boundary (`ledger.closure_live`
-    /// plus its own [`MemoryLease`] when backed by an owned [`ParentHandle`]). When
-    /// retention is disallowed or refused (or another caller is currently publishing),
-    /// returns a transient closure without registering cached bytes.
-    fn query_closure(&self) -> ClosureRef<'_> {
+    /// Queries or builds the cached [`QueryClosure`] with full pre-admission metering,
+    /// without computing any transient fallback when caching is refused or busy.
+    fn cached_query_closure(&self) -> CachedClosureState<'_> {
         match self.query_cache.closure_state.load(Ordering::Acquire) {
             CACHE_BUILT => {
-                if let Some(c) = self.query_cache.closure.get() {
-                    return ClosureRef::Cached(c);
+                if let Some(entry) = self.query_cache.closure.get() {
+                    return CachedClosureState::Cached(entry.get());
                 }
             }
-            CACHE_BUILDING => {
-                return ClosureRef::Busy(self.compute_query_closure());
-            }
-            CACHE_REFUSED => {
-                return ClosureRef::Transient(self.compute_query_closure());
-            }
+            CACHE_BUILDING => return CachedClosureState::Busy,
+            CACHE_REFUSED => return CachedClosureState::Refused,
             CACHE_UNBUILT => {}
             _ => unreachable!(),
         }
@@ -1844,14 +1901,14 @@ impl Saturation {
         {
             return match self.query_cache.closure_state.load(Ordering::Acquire) {
                 CACHE_BUILT => {
-                    if let Some(c) = self.query_cache.closure.get() {
-                        ClosureRef::Cached(c)
+                    if let Some(entry) = self.query_cache.closure.get() {
+                        CachedClosureState::Cached(entry.get())
                     } else {
-                        ClosureRef::Transient(self.compute_query_closure())
+                        CachedClosureState::Refused
                     }
                 }
-                CACHE_BUILDING => ClosureRef::Busy(self.compute_query_closure()),
-                _ => ClosureRef::Transient(self.compute_query_closure()),
+                CACHE_BUILDING => CachedClosureState::Busy,
+                _ => CachedClosureState::Refused,
             };
         }
         struct ClosureGuard<'a> {
@@ -1869,38 +1926,253 @@ impl Saturation {
             state: &self.query_cache.closure_state,
             finished: false,
         };
-        let mut computed = self.compute_query_closure();
-        let bytes = computed.retained_bytes();
-        if let Some(lease) = self.query_budget.try_admit_closure(bytes) {
-            computed._lease = lease;
-            let _ = self.query_cache.closure.set(computed);
-            guard.finished = true;
-            self.query_cache
-                .closure_state
-                .store(CACHE_BUILT, Ordering::Release);
-            ClosureRef::Cached(
+        match self.try_build_cached_closure() {
+            Some(entry) => {
+                let _ = self.query_cache.closure.set(entry);
+                guard.finished = true;
                 self.query_cache
-                    .closure
-                    .get()
-                    .expect("closure published above"),
-            )
-        } else {
-            guard.finished = true;
-            self.query_cache
-                .closure_state
-                .store(CACHE_REFUSED, Ordering::Release);
-            ClosureRef::Transient(computed)
+                    .closure_state
+                    .store(CACHE_BUILT, Ordering::Release);
+                CachedClosureState::Cached(
+                    self.query_cache
+                        .closure
+                        .get()
+                        .expect("closure published above")
+                        .get(),
+                )
+            }
+            None => {
+                guard.finished = true;
+                self.query_cache
+                    .closure_state
+                    .store(CACHE_REFUSED, Ordering::Release);
+                CachedClosureState::Refused
+            }
         }
+    }
+
+    /// Top and inferred-bottom closures for the current saturated state.
+    ///
+    /// Pre-admits and meters every allocation on the cached path (`ledger.closure_live`
+    /// plus its own [`MemoryLease`] when backed by an owned [`ParentHandle`]), shrinking
+    /// the lease to exact physical hash-table bytes once scratch drops. Falls back to a
+    /// transient closure when cache retention is disallowed, refused, or busy.
+    fn query_closure(&self) -> ClosureRef<'_> {
+        match self.cached_query_closure() {
+            CachedClosureState::Cached(c) => ClosureRef::Cached(c),
+            CachedClosureState::Busy | CachedClosureState::Refused => {
+                ClosureRef::Transient(self.compute_query_closure())
+            }
+        }
+    }
+
+    /// Builds a [`QueryClosure`] while pre-admitting every table, traversal stack,
+    /// visited set, and scratch row buffer against [`CacheMeter`] before allocating,
+    /// then shrinks its lease to the exact physical retained hash-table allocation.
+    fn try_build_cached_closure(&self) -> Option<CachedEntry<QueryClosure>> {
+        let mut meter = CacheMeter::new(&self.query_budget, CacheSlot::Closure)?;
+        let bottom = self.compute_bottom_closure_metered(&mut meter)?;
+        let top = self.compute_top_closure_metered(&bottom, &mut meter)?;
+        let closure = QueryClosure { top, bottom };
+        let retained = closure.retained_bytes();
+        let (peak, lease) = meter.commit(retained)?;
+        #[cfg(test)]
+        self.query_cache
+            .closure_admitted_peak
+            .store(peak, Ordering::Release);
+        let _ = peak;
+        Some(CachedEntry::new(closure, lease))
+    }
+
+    fn fill_named_subsumers_metered(
+        &self,
+        e: Ex,
+        scratch: &mut Vec<Ex>,
+        meter: &mut CacheMeter<'_>,
+    ) -> Option<bool> {
+        scratch.clear();
+        let needed = if let Some((_, subs)) = self.worlds.get(&e) {
+            subs.iter()
+                .filter(|&&s| matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top))
+                .count()
+        } else if let Some(c) = self.ctx.get(e as usize).and_then(|c| c.get()) {
+            let st = c.st.lock();
+            st.subs
+                .iter()
+                .filter(|&&s| matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top))
+                .count()
+        } else {
+            return Some(false);
+        };
+        let old_cap = scratch.capacity();
+        if needed > old_cap {
+            let old_bytes = old_cap.saturating_mul(size_of::<Ex>());
+            *scratch = Vec::new();
+            meter.release(old_bytes);
+            *scratch = meter.try_vec_exact(needed)?;
+        }
+        if let Some((_, subs)) = self.worlds.get(&e) {
+            for &s in subs {
+                if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                    scratch.push(s);
+                }
+            }
+        } else if let Some(c) = self.ctx.get(e as usize).and_then(|c| c.get()) {
+            let st = c.st.lock();
+            for &s in st.subs.iter() {
+                if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                    scratch.push(s);
+                }
+            }
+        }
+        Some(true)
+    }
+
+    fn fill_satisfiable_named_subsumers_metered(
+        &self,
+        e: Ex,
+        scratch: &mut Vec<Ex>,
+        meter: &mut CacheMeter<'_>,
+    ) -> Option<Option<bool>> {
+        scratch.clear();
+        let mut needed = 0usize;
+        let Ok(status) = self.visit_satisfiable_named_subsumers(
+            e,
+            || Ok::<(), std::convert::Infallible>(()),
+            |_| {
+                needed += 1;
+                Ok(())
+            },
+        );
+        if !matches!(status, Some(false)) {
+            return Some(status);
+        }
+        let old_cap = scratch.capacity();
+        if needed > old_cap {
+            let old_bytes = old_cap.saturating_mul(size_of::<Ex>());
+            *scratch = Vec::new();
+            meter.release(old_bytes);
+            *scratch = meter.try_vec_exact(needed)?;
+        }
+        let Ok(_) = self.visit_satisfiable_named_subsumers(
+            e,
+            || Ok::<(), std::convert::Infallible>(()),
+            |s| {
+                scratch.push(s);
+                Ok(())
+            },
+        );
+        Some(Some(false))
+    }
+
+    fn compute_bottom_closure_metered(&self, meter: &mut CacheMeter<'_>) -> Option<FxHashSet<Ex>> {
+        let mut bottom = FxHashSet::default();
+        let mut stack: Vec<Ex> = Vec::new();
+        let mut row_scratch: Vec<Ex> = Vec::new();
+        for e in self.interner.met_classes() {
+            if self.is_bottom(e) && meter.try_insert_set(&mut bottom, e)? {
+                meter.try_push_vec(&mut stack, e)?;
+            }
+        }
+        while let Some(u) = stack.pop() {
+            if !self.fill_named_subsumers_metered(u, &mut row_scratch, meter)? {
+                continue;
+            }
+            for &b in &row_scratch {
+                if self.is_visible_class(b)
+                    && !bottom.contains(&b)
+                    && self.raw_has_subsumer(b, u)
+                    && meter.try_insert_set(&mut bottom, b)?
+                {
+                    meter.try_push_vec(&mut stack, b)?;
+                }
+            }
+        }
+        let row_bytes = row_scratch.capacity().saturating_mul(size_of::<Ex>());
+        drop(row_scratch);
+        meter.release(row_bytes);
+        let stack_bytes = stack.capacity().saturating_mul(size_of::<Ex>());
+        drop(stack);
+        meter.release(stack_bytes);
+        Some(bottom)
+    }
+
+    fn compute_top_closure_metered(
+        &self,
+        bottom: &FxHashSet<Ex>,
+        meter: &mut CacheMeter<'_>,
+    ) -> Option<FxHashSet<Ex>> {
+        let mut top = FxHashSet::default();
+        meter.try_insert_set(&mut top, TOP)?;
+        let mut row_scratch: Vec<Ex> = Vec::new();
+        if self.top_row_closed() {
+            #[cfg(test)]
+            top_closure_count_visit();
+            if matches!(
+                self.fill_satisfiable_named_subsumers_metered(TOP, &mut row_scratch, meter)?,
+                Some(false)
+            ) {
+                for &e in &row_scratch {
+                    if e == TOP || (!bottom.contains(&e) && !self.is_bottom(e)) {
+                        meter.try_insert_set(&mut top, e)?;
+                    }
+                }
+            }
+            let row_bytes = row_scratch.capacity().saturating_mul(size_of::<Ex>());
+            drop(row_scratch);
+            meter.release(row_bytes);
+            return Some(top);
+        }
+        let mut seen = FxHashSet::default();
+        meter.try_insert_set(&mut seen, TOP)?;
+        let mut stack: Vec<Ex> = Vec::new();
+        #[cfg(test)]
+        top_closure_count_visit();
+        let seed_ok =
+            self.fill_satisfiable_named_subsumers_metered(TOP, &mut row_scratch, meter)?;
+        if matches!(seed_ok, Some(false)) {
+            for &e in &row_scratch {
+                if !bottom.contains(&e) && meter.try_insert_set(&mut seen, e)? {
+                    meter.try_push_vec(&mut stack, e)?;
+                }
+            }
+            while let Some(e) = stack.pop() {
+                #[cfg(test)]
+                top_closure_count_visit();
+                let visited =
+                    self.fill_satisfiable_named_subsumers_metered(e, &mut row_scratch, meter)?;
+                match visited {
+                    Some(true) => continue,
+                    Some(false) => {
+                        for &x in &row_scratch {
+                            if !bottom.contains(&x) && meter.try_insert_set(&mut seen, x)? {
+                                meter.try_push_vec(&mut stack, x)?;
+                            }
+                        }
+                        meter.try_insert_set(&mut top, e)?;
+                    }
+                    None => {
+                        meter.try_insert_set(&mut top, e)?;
+                    }
+                }
+            }
+        }
+        let row_bytes = row_scratch.capacity().saturating_mul(size_of::<Ex>());
+        drop(row_scratch);
+        meter.release(row_bytes);
+        let stack_bytes = stack.capacity().saturating_mul(size_of::<Ex>());
+        drop(stack);
+        meter.release(stack_bytes);
+        let seen_bytes = super::dl_clause::hash_table_bytes(seen.capacity(), size_of::<Ex>());
+        drop(seen);
+        meter.release(seen_bytes);
+        Some(top)
     }
 
     fn compute_query_closure(&self) -> QueryClosure {
         let bottom = self.compute_bottom_closure();
         let top = self.compute_top_closure(&bottom);
-        QueryClosure {
-            top,
-            bottom,
-            _lease: None,
-        }
+        QueryClosure { top, bottom }
     }
 
     /// Visible classes marked unsatisfiable or mutually subsuming with one, matching
@@ -2637,6 +2909,7 @@ mod tests {
                 .reverse
                 .get()
                 .expect("expected built reverse index")
+                .get()
                 .as_ref(),
         );
 
@@ -2647,6 +2920,7 @@ mod tests {
                 .reverse
                 .get()
                 .expect("expected built reverse index")
+                .get()
                 .as_ref(),
         );
         assert_eq!(rev_ptr, rev_ptr_after);
@@ -3374,9 +3648,9 @@ mod tests {
                 sample.peak
             );
             assert!(
-                rev.retained_bytes >= sample.live,
+                rev.get().retained_bytes >= sample.live,
                 "large-alias ReverseIndex retained_bytes ({}) undercounted measured live ({})",
-                rev.retained_bytes,
+                rev.get().retained_bytes,
                 sample.live
             );
             drop(rev);
@@ -3451,9 +3725,9 @@ mod tests {
                 sample.peak
             );
             assert!(
-                rev.retained_bytes >= sample.live,
+                rev.get().retained_bytes >= sample.live,
                 "growing-worlds ReverseIndex retained_bytes ({}) undercounted measured live ({})",
-                rev.retained_bytes,
+                rev.get().retained_bytes,
                 sample.live
             );
         }
@@ -4231,14 +4505,92 @@ mod tests {
             );
         }
 
-        // 2. Across `cover_with_admission` -> `admit_and_merge_incomplete`: `incoming_bytes`
-        //    stays reserved in `ledger.admitted_extra` until `incoming` actually drops, on
-        //    both success and refusal paths.
+        // 2. Across `cover_with_admission` -> `admit_and_merge_incomplete`: pre-populate
+        //    `incomplete` at exact capacity (`len == cap == 2000`) so merging 1 new class
+        //    from `coverage_refs` incurs a ~48 KB `moved_buffer` (> `cov_peak` on a small
+        //    ontology). Setting `paid_memory = held + cov_peak` makes `coverage_refs` fire
+        //    ZERO charges, so `limits.charge` fires SPECIFICALLY at merge entry inside
+        //    `admit_and_merge_incomplete` -> `admit_beside`, letting us observe
+        //    `incoming_bytes + moved_buffer` reserved at merge entry and released after
+        //    `incoming` drops on both success and merge-refusal paths.
         {
+            let mut small_axioms = vec![
+                Axiom::new(AxiomKind::Declaration(Entity::Class(c("X0")))),
+                Axiom::sub_class_of(c("U1"), c("Y")),
+                Axiom::sub_class_of(c("U2"), c("Y")),
+                Axiom::sub_class_of(
+                    c("X0"),
+                    ClassExpression::ObjectUnionOf([c("U1").into(), c("U2").into()].into()),
+                ),
+            ];
+            for i in 0..4usize {
+                small_axioms.push(Axiom::sub_class_of(
+                    c(&format!("M{i:02}")),
+                    c(&format!("M{:02}", i + 1)),
+                ));
+            }
+            let small_kinds: Vec<&AxiomKind> = small_axioms.iter().map(|a| &a.kind).collect();
+
+            let seed_incomplete =
+                |admitted: &mut crate::classify::AdmittedClassification| -> usize {
+                    let mut pre: Vec<Class> =
+                        (0..2000usize).map(|i| c(&format!("Pre{i:04}"))).collect();
+                    pre.sort_unstable();
+                    pre.shrink_to_fit();
+                    assert_eq!(pre.len(), pre.capacity());
+                    let pre_bytes = crate::classify::Classification::incomplete_vec_bytes(&pre);
+                    admitted.classification.incomplete = pre;
+                    admitted.admission.incomplete_memory = pre_bytes;
+                    admitted.classification.stats.memory = admitted
+                        .admission
+                        .initial_base_memory
+                        .saturating_add(pre_bytes);
+                    admitted
+                        .admission
+                        .query_ledger
+                        .set_admitted_extra(pre_bytes);
+                    pre_bytes
+                };
+
+            // Probe exact `cov_peak` and `added_incomplete_mem` on this fixture.
+            let mut probe = Saturation::new();
+            let mut probe_adm = probe
+                .classify_admitted(
+                    &small_kinds,
+                    None,
+                    &Limits {
+                        threads: 1,
+                        el_only: true,
+                        cover_later: true,
+                        ..Limits::default()
+                    },
+                )
+                .unwrap();
+            let small_excluded = probe.excluded().to_vec();
+            assert!(!small_excluded.is_empty());
+            let pre_bytes = seed_incomplete(&mut probe_adm);
+            let held_before = probe_adm.classification().stats.memory;
+            probe_adm
+                .cover(&small_kinds, &small_excluded, None)
+                .unwrap();
+            assert_eq!(probe_adm.classification().incomplete.len(), 2001);
+            let cov_peak = probe_adm.classification().stats.coverage_memory;
+            let added_incomplete_mem = probe_adm.classification().stats.memory - held_before;
+            let moved_est = 2000usize * size_of::<Class>() - c("X0").as_str().len();
+            assert!(
+                added_incomplete_mem + moved_est > cov_peak,
+                "fixture requires merge peak delta ({}) > cov_peak ({cov_peak}) so charge fires solely at merge entry",
+                added_incomplete_mem + moved_est
+            );
+
+            // 2a. Merge-entry observation on success: charge fires exactly once at
+            //     `admit_and_merge_incomplete` with `admitted_extra > pre_bytes + added + moved_est`
+            //     (including `incoming_bytes`), then drops to `pre_bytes + added_incomplete_mem`
+            //     after `incoming` frees.
             let mut sat = Saturation::new();
             let mut admitted = sat
                 .classify_admitted(
-                    &kinds,
+                    &small_kinds,
                     None,
                     &Limits {
                         threads: 1,
@@ -4249,65 +4601,51 @@ mod tests {
                 )
                 .unwrap();
             let ledger = sat.query_budget.ledger().expect("active ledger");
-            let excluded = sat.excluded().to_vec();
-            let base_mem = admitted.classification().stats.memory;
-
-            // Let `coverage_refs` finish with non-empty `c.incomplete`, and observe the
-            // charge fired from `admit_and_merge_incomplete` -> `admit_beside`: by setting
-            // `paid_memory` to `base_mem + cov_peak`, `coverage_refs` itself needs 0 extra
-            // charges, while `admit_beside` adds `incomplete_bytes + incoming_bytes` above
-            // `paid_memory` if we trigger it on a fresh `admit_beside`.
-            // First measure `cov_peak` on a clone-like probe.
-            let mut probe = Saturation::new();
-            let mut probe_adm = probe
-                .classify_admitted(
-                    &kinds,
-                    None,
-                    &Limits {
-                        threads: 1,
-                        el_only: true,
-                        cover_later: true,
-                        ..Limits::default()
-                    },
-                )
-                .unwrap();
-            probe_adm.cover(&kinds, &excluded, None).unwrap();
-            assert!(
-                !probe_adm.classification().incomplete.is_empty(),
-                "fixture must produce non-empty incomplete classes"
-            );
-            let final_incomplete_mem = probe_adm.classification().stats.memory - base_mem;
-            assert!(final_incomplete_mem > 0);
-
-            // Force `admit_beside` inside `admit_and_merge_incomplete` to invoke `charge`
-            // by starting `paid_memory` at `base_mem` and refusing the FINAL charge (the one
-            // from `admit_beside` if `used + beside > paid`), or accepting all charges and
-            // verifying `admitted_extra` equals `final_incomplete_mem` only after `incoming`
-            // drops.
-            let saw_elevated_during_merge = Arc::new(AtomicBool::new(false));
-            let se_flag = saw_elevated_during_merge.clone();
+            let pre_bytes_a = seed_incomplete(&mut admitted);
+            assert_eq!(pre_bytes_a, pre_bytes);
+            admitted.admission.paid_memory = admitted
+                .classification()
+                .stats
+                .memory
+                .saturating_add(cov_peak);
+            let merge_extras = Arc::new(parking_lot::Mutex::new(Vec::<usize>::new()));
+            let me_cb = merge_extras.clone();
             let ledger_cb = ledger.clone();
-            admitted.admission.paid_memory = base_mem;
             admitted.limits.charge = Some(Arc::new(move |_bytes| {
-                if ledger_cb.admitted_extra() > 0 {
-                    se_flag.store(true, Ordering::Release);
-                }
+                me_cb.lock().push(ledger_cb.admitted_extra());
                 true
             }));
-            admitted.cover(&kinds, &excluded, None).unwrap();
-            assert!(saw_elevated_during_merge.load(Ordering::Acquire));
+            admitted.cover(&small_kinds, &small_excluded, None).unwrap();
+            let final_extra = pre_bytes.saturating_add(added_incomplete_mem);
+            {
+                let log = merge_extras.lock();
+                assert_eq!(
+                    log.len(),
+                    1,
+                    "charge must fire solely at merge entry (not during coverage), got {log:?}"
+                );
+                assert!(
+                    log[0]
+                        >= final_extra
+                            .saturating_add(moved_est)
+                            .saturating_add(size_of::<&Class>()),
+                    "admitted_extra at merge entry ({}) must include incoming_bytes + moved_buffer above final_extra ({final_extra})",
+                    log[0]
+                );
+            }
             assert_eq!(
                 ledger.admitted_extra(),
-                final_incomplete_mem,
+                final_extra,
                 "after incoming drops and record_beside completes, admitted_extra must match retained incomplete bytes"
             );
 
-            // Also verify direct refusal inside `admit_and_merge_incomplete` drops `incoming`
-            // and restores `admitted_extra` back to `base_mem`-relative baseline (0).
+            // 2b. Merge-entry observation on refusal: returning false from that single
+            //     merge charge verifies `incoming_bytes` was reserved at merge refusal and
+            //     cleared back to `pre_bytes` once `incoming` drops and `rollback_extra` runs.
             let mut sat2 = Saturation::new();
             let mut adm2 = sat2
                 .classify_admitted(
-                    &kinds,
+                    &small_kinds,
                     None,
                     &Limits {
                         threads: 1,
@@ -4318,16 +4656,46 @@ mod tests {
                 )
                 .unwrap();
             let ledger2 = sat2.query_budget.ledger().expect("active ledger");
-            // Cap `max_memory` just above `base_mem + cov_peak`, below
-            // `base_mem + final_incomplete_mem + incoming_bytes` if cov_peak < final_incomplete_mem,
-            // or test `admit_and_merge_incomplete` refusal directly via `max_memory` tight
-            // around `base_mem + incoming_bytes`.
-            let cov_peak = probe_adm.classification().stats.coverage_memory;
-            let incoming_est = probe_adm.classification().incomplete.len() * size_of::<&Class>();
-            let ledger_probe = SharedQueryLedger::default();
+            seed_incomplete(&mut adm2);
+            adm2.admission.paid_memory =
+                adm2.classification().stats.memory.saturating_add(cov_peak);
+            let refused_extras = Arc::new(parking_lot::Mutex::new(Vec::<usize>::new()));
+            let re_cb = refused_extras.clone();
+            let ledger2_cb = ledger2.clone();
+            adm2.limits.charge = Some(Arc::new(move |_bytes| {
+                re_cb.lock().push(ledger2_cb.admitted_extra());
+                false
+            }));
+            assert!(matches!(
+                adm2.cover(&small_kinds, &small_excluded, None),
+                Err(Error::Memory { .. })
+            ));
+            {
+                let log = refused_extras.lock();
+                assert_eq!(
+                    log.len(),
+                    1,
+                    "merge refusal must fire solely at admit_and_merge_incomplete, got {log:?}"
+                );
+                assert!(
+                    log[0]
+                        >= final_extra
+                            .saturating_add(moved_est)
+                            .saturating_add(size_of::<&Class>()),
+                    "refused merge charge must observe incoming_bytes + moved_buffer in admitted_extra ({})",
+                    log[0]
+                );
+            }
+            assert_eq!(
+                ledger2.admitted_extra(),
+                pre_bytes,
+                "after merge refusal drops incoming and rolls back, admitted_extra must return to pre-pass baseline"
+            );
+
             // Direct unit check on `SharedQueryLedger::try_reserve_admitted`: returns
             // `(combined_peak, prev_admitted)` so a mid-pass refusal restores `prev_admitted`
             // instead of wiping live reservations back to 0.
+            let ledger_probe = SharedQueryLedger::default();
             let (c1, p1) = ledger_probe
                 .try_reserve_admitted(1000, 200, Some(2000))
                 .unwrap();
@@ -4338,18 +4706,6 @@ mod tests {
             assert_eq!((c2, p2), (1500, 200));
             ledger_probe.set_admitted_extra(p2);
             assert_eq!(ledger_probe.admitted_extra(), 200);
-
-            // Refusing `admit_beside` via `max_memory` tight below `base_mem + final_incomplete_mem`
-            // (or via a `charge` refusal on `admit_beside` when `cov_peak < final_incomplete_mem`):
-            let _ = (cov_peak, incoming_est);
-            adm2.admission.paid_memory = base_mem;
-            // Tighten `max_memory` to `base_mem + 1` so `cover` refuses cleanly and settles `0`.
-            adm2.limits.max_memory = Some(base_mem + 1);
-            assert!(matches!(
-                adm2.cover(&kinds, &excluded, None),
-                Err(Error::Memory { .. })
-            ));
-            assert_eq!(ledger2.admitted_extra(), 0);
         }
     }
 
@@ -4454,12 +4810,21 @@ mod tests {
             assert_eq!(tight.cached_description_bytes(), 0);
             assert_eq!(tight_ledger.closure_live(), 0);
             assert_eq!(tight.realization(), Some(expected_real.clone()));
-            // Second `describe` refuses `ReverseIndex` cleanly because closure isn't cached.
-            assert_eq!(
-                tight.describe(&c("L10")),
-                describe_naive_oracle(&tight, &c("L10"))
-            );
+            // Second `describe` refuses `ReverseIndex` cleanly without computing the
+            // refused closure twice (only the unindexed fallback computes it once, matching
+            // a subsequent unindexed call).
+            let _ = take_top_closure_row_visits();
+            let second_desc = tight.describe(&c("L10"));
+            let second_visits = take_top_closure_row_visits();
             assert_eq!(reverse_state(&tight), ReverseState::Refused);
+            let third_desc = tight.describe(&c("L10"));
+            let third_visits = take_top_closure_row_visits();
+            assert_eq!(
+                second_visits, third_visits,
+                "second describe after closure refusal must not compute the transient closure twice"
+            );
+            assert_eq!(second_desc, describe_naive_oracle(&tight, &c("L10")));
+            assert_eq!(third_desc, second_desc);
             assert_eq!(tight.cached_description_bytes(), 0);
             assert_eq!(tight_ledger.cache_live(), 0);
             assert_full_parity(&tight, &[c("Missing")], false);
@@ -4586,16 +4951,57 @@ mod tests {
         let ledger = clf.sat.query_budget.ledger().expect("active ledger");
         assert_eq!(ledger.cache_live(), pool.live());
 
-        // Add an axiom and start `classify` with an immediate `cancelled` hook:
-        // `Classifier::with_held` must have ALREADY cleared the query cache, zeroed
-        // `ledger.cache_live()`, and released 100% of cached `MemoryLease` bytes BEFORE
-        // `interchangeable` / `cancelled` runs!
+        // Add an axiom and observe `Classifier::with_held` directly BEFORE any inner
+        // `run_with` / `classify_with` begins: `with_held` must ALREADY have cleared the
+        // query cache, retired `query_budget`, zeroed `ledger.cache_live()`, and released
+        // 100% of cached `MemoryLease` bytes before staging `added`/`removed`/`held`,
+        // while preserving `sat.dirty == false` for incremental reuse.
         let extra = Axiom::sub_class_of(c("D"), c("B"));
         clf.add(std::iter::once(&extra));
+        let mut observed_in_with_held = false;
+        clf.with_held(
+            &Limits {
+                threads: 1,
+                ..Limits::default()
+            },
+            |sat, held, changes, _held_bytes| {
+                observed_in_with_held = true;
+                assert!(!held.is_empty());
+                assert_eq!(changes.added.len(), 1);
+                assert_eq!(
+                    pool.live(),
+                    0,
+                    "with_held must release cached MemoryLeases before inner run begins"
+                );
+                assert_eq!(ledger.cache_live(), 0);
+                assert_eq!(sat.cached_description_bytes(), 0);
+                assert!(!sat.query_budget.is_enabled());
+                assert!(
+                    !sat.dirty,
+                    "with_held must preserve sat.dirty for incremental reuse"
+                );
+            },
+        );
+        assert!(observed_in_with_held);
+
+        // Re-populate caches via `classify`, then verify `classify` with an immediate
+        // `cancelled` hook also releases leases cleanly before preparation.
+        clf.classify(&Limits {
+            threads: 1,
+            ..Limits::default()
+        })
+        .unwrap();
+        let _ = clf.describe(&c("C")).unwrap();
+        let _ = clf.describe(&c("B")).unwrap();
+        assert_eq!(reverse_state(&clf.sat), ReverseState::Built);
+        assert!(pool.live() > 0);
+        let ledger2 = clf.sat.query_budget.ledger().expect("active ledger");
+        let extra2 = Axiom::sub_class_of(c("E"), c("B"));
+        clf.add(std::iter::once(&extra2));
         let saw_clean = Arc::new(AtomicBool::new(false));
         let saw_cb = saw_clean.clone();
         let pool_live = pool.live.clone();
-        let ledger_cb = ledger.clone();
+        let ledger_cb = ledger2.clone();
         let res = clf.classify(&Limits {
             threads: 1,
             cancelled: Some(Arc::new(move || {
@@ -4624,7 +5030,7 @@ mod tests {
         })
         .unwrap();
         let d_b = clf.describe(&c("B")).unwrap();
-        assert_eq!(d_b.subclasses, vec![c("A"), c("D")]);
+        assert_eq!(d_b.subclasses, vec![c("A"), c("D"), c("E")]);
         let _ = clf.describe(&c("C")).unwrap();
         assert_eq!(reverse_state(&clf.sat), ReverseState::Built);
         assert_eq!(pool.live(), clf.sat.cached_description_bytes());
@@ -4644,5 +5050,200 @@ mod tests {
         });
         assert!(saw_clean_sat.load(Ordering::Acquire));
         assert_eq!(pool.live(), 0);
+    }
+
+    #[test]
+    fn closure_construction_meters_peak_before_allocating_and_shrinks_to_physical_bytes() {
+        let a_ind = NamedIndividual::new("http://ex.org/a");
+        let r = ObjectProperty::new("http://ex.org/r");
+        // Rooted non-`top_row_closed` ontology with a multi-hop chain of top-equivalent
+        // classes and bottom-equivalent classes so closure construction allocates `seen`,
+        // `stack`, and `row_scratch` (making build peak strictly larger than final retained
+        // `top` + `bottom` hash tables).
+        let mut axioms = vec![
+            Axiom::sub_class_of(
+                Class::thing(),
+                ClassExpression::ObjectOneOf([Individual::Named(a_ind.clone())].into()),
+            ),
+            Axiom::sub_class_of(Class::thing(), c("T00")),
+            Axiom::new(AxiomKind::ObjectPropertyAssertion(
+                r.clone().into(),
+                Individual::Named(a_ind.clone()),
+                Individual::Named(a_ind),
+            )),
+            Axiom::sub_class_of(c("T00"), ClassExpression::all(r.clone(), c("T01"))),
+        ];
+        for i in 1..25usize {
+            axioms.push(Axiom::sub_class_of(
+                c(&format!("T{i:02}")),
+                c(&format!("T{:02}", i + 1)),
+            ));
+        }
+        axioms.push(Axiom::sub_class_of(c("B00"), Class::nothing()));
+        for i in 0..12usize {
+            axioms.push(Axiom::equivalent_classes([
+                c(&format!("B{i:02}")).into(),
+                c(&format!("B{:02}", i + 1)).into(),
+            ]));
+        }
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+        // 1. Successful retained closure: admitted peak covers measured construction peak,
+        //    physical retained bytes cover measured live bytes, and the pool lease shrinks
+        //    from peak down to exact retained bytes once scratch drops.
+        let pool = CappedPool::new(usize::MAX);
+        let mut sat = Saturation::new();
+        sat.set_query_cache_parent(Some(pool.parent()));
+        sat.saturate(
+            &kinds,
+            None,
+            &Limits {
+                threads: 1,
+                rooted: true,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        let (entry_opt, sample) = measure_allocations(|| sat.try_build_cached_closure());
+        let entry = entry_opt.expect("unbounded metered closure build must succeed");
+        let admitted_peak = sat
+            .query_cache
+            .closure_admitted_peak
+            .load(Ordering::Acquire);
+        let retained = entry.get().retained_bytes();
+        assert!(
+            admitted_peak >= sample.peak,
+            "closure admitted_peak ({admitted_peak}) undercounted measured build peak ({})",
+            sample.peak
+        );
+        assert!(
+            retained >= sample.live,
+            "closure physical retained_bytes ({retained}) undercounted measured live ({})",
+            sample.live
+        );
+        assert!(
+            admitted_peak > retained,
+            "test fixture should have closure build peak ({admitted_peak}) > final retained ({retained})"
+        );
+        assert_eq!(
+            pool.live(),
+            retained,
+            "committed closure lease must shrink to exact physical retained bytes"
+        );
+        assert!(pool.peak() >= sample.peak);
+        assert!(pool.release_calls() > 0);
+        drop(entry);
+        assert_eq!(pool.live(), 0);
+
+        // 2. Cold closure under tight caps (0 bytes and half of build peak) refuses BEFORE
+        //    allocating above the cap and still answers `describe` via transient fallback.
+        for tight_extra in [0usize, sample.peak / 2] {
+            let mut tight = Saturation::new();
+            let out = tight
+                .saturate(
+                    &kinds,
+                    None,
+                    &Limits {
+                        threads: 1,
+                        rooted: true,
+                        ..Limits::default()
+                    },
+                )
+                .unwrap();
+            if let QueryBudget::Active { max_memory, .. } = &mut tight.query_budget {
+                *max_memory = Some(out.stats.memory.saturating_add(tight_extra));
+            }
+            let (refused_opt, refused_sample) =
+                measure_allocations(|| tight.try_build_cached_closure());
+            assert!(
+                refused_opt.is_none(),
+                "tight cap (+{tight_extra} B) must refuse cold closure build"
+            );
+            assert!(
+                refused_sample.peak <= tight_extra,
+                "refused cold closure build peak ({}) exceeded tight cap ({tight_extra})",
+                refused_sample.peak
+            );
+            assert_eq!(refused_sample.live, 0);
+            assert_eq!(tight.query_budget.ledger().unwrap().closure_live(), 0);
+            assert_eq!(
+                tight.describe(&Class::thing()),
+                describe_naive_oracle(&tight, &Class::thing())
+            );
+            assert_eq!(closure_state(&tight), ReverseState::Refused);
+            assert_eq!(tight.cached_description_bytes(), 0);
+        }
+
+        // 3. Cold closure overlapping with deferred coverage's `admitted_extra` respects
+        //    the shared ledger cap before allocating and falls back transiently.
+        {
+            let mut cov_axioms = vec![
+                Axiom::new(AxiomKind::Declaration(Entity::Class(c("X0")))),
+                Axiom::sub_class_of(c("U1"), c("Y")),
+                Axiom::sub_class_of(c("U2"), c("Y")),
+                Axiom::sub_class_of(
+                    c("X0"),
+                    ClassExpression::ObjectUnionOf([c("U1").into(), c("U2").into()].into()),
+                ),
+            ];
+            for i in 0..16usize {
+                cov_axioms.push(Axiom::sub_class_of(
+                    Class::thing(),
+                    c(&format!("TopC{i:02}")),
+                ));
+            }
+            let cov_kinds: Vec<&AxiomKind> = cov_axioms.iter().map(|a| &a.kind).collect();
+            let mut cov_sat = Saturation::new();
+            let mut admitted = cov_sat
+                .classify_admitted(
+                    &cov_kinds,
+                    None,
+                    &Limits {
+                        threads: 1,
+                        el_only: true,
+                        cover_later: true,
+                        ..Limits::default()
+                    },
+                )
+                .unwrap();
+            let base = admitted.classification().stats.memory;
+            let excluded = cov_sat.excluded().to_vec();
+            let cov_ledger = cov_sat.query_budget.ledger().expect("active ledger");
+
+            // Probe closure build peak on this ontology.
+            let probe_entry = cov_sat.try_build_cached_closure().unwrap();
+            let cov_closure_peak = cov_sat
+                .query_cache
+                .closure_admitted_peak
+                .load(Ordering::Acquire);
+            drop(probe_entry);
+            cov_sat.clear_query_cache();
+
+            // Run deferred `cover` so `admitted_extra` holds live incomplete bytes.
+            admitted.cover(&cov_kinds, &excluded, None).unwrap();
+            let live_extra = cov_ledger.admitted_extra();
+            assert!(live_extra > 0);
+
+            // Set `max_memory` so EITHER `live_extra` OR `cov_closure_peak` alone fits,
+            // but their overlap (`base + live_extra + cov_closure_peak`) exceeds the cap.
+            let overlap_cap = base
+                .saturating_add(live_extra)
+                .saturating_add(cov_closure_peak.saturating_sub(1));
+            assert!(overlap_cap >= base.saturating_add(cov_closure_peak));
+            if let QueryBudget::Active { max_memory, .. } = &mut cov_sat.query_budget {
+                *max_memory = Some(overlap_cap);
+            }
+            assert_eq!(
+                cov_sat.describe(&Class::thing()),
+                describe_naive_oracle(&cov_sat, &Class::thing())
+            );
+            assert_eq!(
+                closure_state(&cov_sat),
+                ReverseState::Refused,
+                "cold closure overlapping deferred coverage admitted_extra must refuse caching"
+            );
+            assert_eq!(cov_ledger.closure_live(), 0);
+            assert_eq!(cov_sat.cached_description_bytes(), 0);
+        }
     }
 }
