@@ -235,17 +235,59 @@ pub fn hbmap_insert_growth<K: Eq + std::hash::Hash, V>(map: &HbMap<K, V>, key_ex
     )
 }
 
+/// Target capacity and full byte size for the replacement [`hashbrown::HashTable`]
+/// backing when inserting into a full table (`len >= capacity`), or `None` when the
+/// table still has spare capacity. Callers pre-admit the full replacement backing while
+/// the old backing remains live, migrate entries, drop the old backing, and then release
+/// the old backing's credit.
 #[inline]
-pub(super) fn hbtable_insert_growth<T>(table: &hashbrown::HashTable<T>) -> u64 {
-    hbmap_insert_growth_with_group(
-        table.len(),
-        table.capacity(),
-        table.allocation_size(),
-        size_of::<T>(),
-        align_of::<T>(),
-        0,
-        sparkles_budget::sizes::table_control_group_width(),
-    )
+pub(super) fn hbtable_next_backing<T>(
+    ctx: &Ctx,
+    table: &hashbrown::HashTable<T>,
+) -> Result<Option<(usize, u64)>> {
+    if table.len() < table.capacity() {
+        return Ok(None);
+    }
+    let elem = size_of::<T>();
+    let align = align_of::<T>();
+    let group_width = sparkles_budget::sizes::table_control_group_width();
+    let alloc = table.allocation_size();
+    let next_buckets = if alloc == 0 {
+        sparkles_budget::sizes::buckets(sparkles_budget::sizes::table_grown(0, 0, 1))
+    } else {
+        let mut buckets = sparkles_budget::sizes::buckets(table.capacity()).max(4);
+        while sparkles_budget::sizes::table_bytes_for_buckets_with_group(
+            buckets,
+            elem,
+            align,
+            group_width,
+        ) < alloc
+        {
+            let Some(doubled) = buckets.checked_mul(2) else {
+                return Err(Error::BudgetExceeded(crate::error::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: ctx.mem_limit,
+                    requested: u64::MAX,
+                }));
+            };
+            buckets = doubled;
+        }
+        buckets.checked_mul(2).ok_or_else(|| {
+            Error::BudgetExceeded(crate::error::Budget {
+                kind: crate::BudgetKind::Memory,
+                limit: ctx.mem_limit,
+                requested: u64::MAX,
+            })
+        })?
+    };
+    let next_cap = bucket_capacity(next_buckets);
+    let next_bytes = sparkles_budget::sizes::table_bytes_for_buckets_with_group(
+        next_buckets,
+        elem,
+        align,
+        group_width,
+    ) as u64;
+    Ok(Some((next_cap, next_bytes)))
 }
 
 #[inline]
@@ -809,6 +851,48 @@ impl Running {
     }
 }
 
+/// Whether an ordered merge of a nonempty left `SUM`/`AVG` state with a singleton right
+/// floating-point zero could lose `-0.0` sign semantics. A right worker starting from
+/// `SumAcc::Int { sum: 0 }` computes `0.0 + (-0.0) = +0.0`, losing whether the single
+/// operand was `+0.0` or `-0.0`. In IEEE 754 addition `a + (+0.0)` and `a + (-0.0)`
+/// differ if and only if `a` is negative zero (`-0.0`), so refuse whenever `left` holds
+/// `-0.0` and `right` is a singleton floating-point zero.
+fn is_ambiguous_singleton_float_zero(left: &AggState, right: &AggState) -> bool {
+    let (
+        AggState::Sum {
+            acc: la, rows: lr, ..
+        },
+        AggState::Sum {
+            acc: ra, rows: rr, ..
+        },
+    ) = (left, right)
+    else {
+        return false;
+    };
+    if *lr == 0 || *rr != 1 {
+        return false;
+    }
+    let left_neg_zero = match la {
+        SumAcc::Float(f) => {
+            let v = f32::from(*f);
+            v == 0.0 && v.is_sign_negative()
+        }
+        SumAcc::Double(d) => {
+            let v = f64::from(*d);
+            v == 0.0 && v.is_sign_negative()
+        }
+        _ => false,
+    };
+    if !left_neg_zero {
+        return false;
+    }
+    match ra {
+        SumAcc::Float(f) => f32::from(*f) == 0.0,
+        SumAcc::Double(d) => f64::from(*d) == 0.0,
+        _ => false,
+    }
+}
+
 impl Accumulator for Running {
     fn init(&mut self, groups: usize) {
         for _ in 0..groups {
@@ -1000,11 +1084,10 @@ impl Accumulator for Running {
             .expect("an accumulator of the same kind");
         if other.states.len() != into.len()
             || has_invalid_or_duplicate_dest(into, self.states.len())
-            || other
-                .states
-                .iter()
-                .zip(into)
-                .any(|(state, &to)| !self.states[to as usize].can_merge(state))
+            || other.states.iter().zip(into).any(|(state, &to)| {
+                !self.states[to as usize].can_merge(state)
+                    || is_ambiguous_singleton_float_zero(&self.states[to as usize], state)
+            })
         {
             return Err(Error::unsupported("this aggregate cannot be merged"));
         }

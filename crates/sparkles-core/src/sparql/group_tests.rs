@@ -5682,3 +5682,245 @@ fn parallel_distinct_tight_memory_fallback_and_cancellation() {
         "expected Cancelled, got {err:?}"
     );
 }
+
+#[test]
+fn parallel_distinct_preserves_signed_zero_on_singleton_right_float_and_double_sum_avg() {
+    use super::group::par::DispatchPath;
+
+    let ctx = ctx();
+    let v_k = ctx.var("k");
+    let v_x = ctx.var("x");
+    let v_v = ctx.var("v");
+
+    let tiny_neg_dec_f64 =
+        ctx.intern_term(&oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+            format!("-0.{}1", "0".repeat(399)),
+            oxrdf::vocab::xsd::DECIMAL,
+        )));
+    let tiny_neg_dec_f32 =
+        ctx.intern_term(&oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+            format!("-0.{}1", "0".repeat(49)),
+            oxrdf::vocab::xsd::DECIMAL,
+        )));
+    let neg_zero_dbl = dbl(&ctx, -0.0);
+    let neg_zero_flt = flt(&ctx, -0.0);
+    let zero_int = int(&ctx, 0);
+
+    // 2 workers over 16,384 rows (worker 0: 0..8,192, worker 1: 8,192..16,384):
+    //   k = 0: worker 0 folds [BigDec(-1e-400), Double(-0.0)] -> SumAcc::Double(-0.0);
+    //          worker 1 sees exactly ONE row [Double(-0.0)] (singleton right zero!).
+    //   k = 1: worker 0 folds [BigDec(-1e-50), Float(-0.0)] -> SumAcc::Float(-0.0);
+    //          worker 1 sees exactly ONE row [Float(-0.0)] (singleton right zero!).
+    //   k = 2: fills the remaining rows so total len >= PAR_GROUP_THRESHOLD while keeping
+    //          low cardinality (3 groups -> LowCardDistinct).
+    let n = 16_384usize;
+    let half = n / 2;
+    let mut table = Table::new(vec![v_k, v_x, v_v]);
+    for i in 0..n {
+        let (k, x, v) = if i == 0 {
+            (int(&ctx, 0), int(&ctx, 10), tiny_neg_dec_f64)
+        } else if i == 1 {
+            (int(&ctx, 0), int(&ctx, 20), neg_zero_dbl)
+        } else if i == 2 {
+            (int(&ctx, 1), int(&ctx, 30), tiny_neg_dec_f32)
+        } else if i == 3 {
+            (int(&ctx, 1), int(&ctx, 40), neg_zero_flt)
+        } else if i == half {
+            (int(&ctx, 0), int(&ctx, 10), neg_zero_dbl)
+        } else if i == half + 1 {
+            (int(&ctx, 1), int(&ctx, 30), neg_zero_flt)
+        } else {
+            (int(&ctx, 2), int(&ctx, (i % 127) as i64), zero_int)
+        };
+        table.push_row(&[k, x, v]);
+    }
+
+    let aggs = vec![
+        (
+            10,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            11,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_v)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            12,
+            Agg {
+                func: AggregateFunction::Avg,
+                expr: Some(super::expr::Expr::Var(v_v)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+
+    let (seq, _) = run_whole_in_pool(1, &ctx, &table, &[v_k], &aggs, false).unwrap();
+    let (par, _, _, path) =
+        run_parallel_observing_path(2, &ctx, &table, &[v_k], &aggs, false).unwrap();
+    assert_eq!(path, DispatchPath::LowCardDistinct);
+    assert_tables_exact_eq(
+        &ctx,
+        &par,
+        &seq,
+        "singleton-right signed-zero SUM/AVG beside COUNT(DISTINCT)",
+    );
+
+    // Explicitly verify exact RDF term identity (`sameTerm`) and negative-zero sign bits
+    // for both SUM and AVG on k=0 (xsd:double) and k=1 (xsd:float).
+    for (row, expect_double) in [(0usize, true), (1usize, false)] {
+        for col in [2usize, 3usize] {
+            let par_term = ctx.term(par.cols[col][row]).expect("par RDF term");
+            let seq_term = ctx.term(seq.cols[col][row]).expect("seq RDF term");
+            assert_eq!(
+                par_term, seq_term,
+                "sameTerm mismatch at row={row} col={col}: par={par_term:?}, seq={seq_term:?}"
+            );
+            let val = ctx.value(par.cols[col][row]).expect("numeric value");
+            if expect_double {
+                let Value::Double(d) = val else {
+                    panic!("expected xsd:double at row={row} col={col}, got {val:?}");
+                };
+                let f = f64::from(d);
+                assert!(
+                    f == 0.0 && f.is_sign_negative(),
+                    "expected -0.0E0 double at row={row} col={col}, got {par_term:?}"
+                );
+            } else {
+                let Value::Float(f) = val else {
+                    panic!("expected xsd:float at row={row} col={col}, got {val:?}");
+                };
+                let v = f32::from(f);
+                assert!(
+                    v == 0.0 && v.is_sign_negative(),
+                    "expected -0.0 float at row={row} col={col}, got {par_term:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_distinct_wide_multi_key_and_charged_tight_budget_accounting() {
+    use super::group::par::DispatchPath;
+    use std::sync::Arc;
+
+    // Wide multi-key grouping (64 key columns -> 512 B `key_buf` per worker / per partition)
+    // with COUNT(DISTINCT ?x), SUM(DISTINCT ?x), and COUNT(DISTINCT *) on a charged attached
+    // context under tight finite memory budgets.
+    const KEY_COLS: usize = 64;
+    let base_ctx = ctx();
+    let key_vars: Vec<VarId> = (0..KEY_COLS)
+        .map(|k| base_ctx.var(&format!("k{k}")))
+        .collect();
+    let v_x = base_ctx.var("x");
+    let mut table_vars = key_vars.clone();
+    table_vars.push(v_x);
+
+    let n = 20_000usize;
+    let mut table = Table::new(table_vars);
+    let mut row_buf = vec![Id::UNDEF; KEY_COLS + 1];
+    for i in 0..n {
+        let g = (i % 2) as i64;
+        for (k, slot) in row_buf[..KEY_COLS].iter_mut().enumerate() {
+            *slot = int(&base_ctx, g * 100 + (k as i64));
+        }
+        row_buf[KEY_COLS] = if i % 97 == 0 {
+            Id::UNDEF
+        } else {
+            int(&base_ctx, (i % 500) as i64)
+        };
+        table.push_row(&row_buf);
+    }
+
+    let aggs = vec![
+        (
+            200,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            201,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (202, agg(AggregateFunction::Count, false, true)),
+    ];
+
+    let make_charged_ctx = |limit: u64| {
+        let mut c = ctx();
+        for k in 0..KEY_COLS {
+            let _ = c.var(&format!("k{k}"));
+        }
+        let _ = c.var("x");
+        c.mem_limit = limit;
+        let shared = Arc::new(c);
+        shared.attach_owner();
+        shared
+    };
+
+    let (seq, _) = run_whole_in_pool(1, &base_ctx, &table, &key_vars, &aggs, true).unwrap();
+
+    // 1. Finite tight budget where wide-key LowCardDistinct fits: exact match, peak <= limit,
+    // and zero leaked live bytes after completion.
+    let fit_ctx = make_charged_ctx(4 * 1024 * 1024);
+    let (par, _, _, path) =
+        run_parallel_observing_path(4, &fit_ctx, &table, &key_vars, &aggs, true).unwrap();
+    assert_eq!(path, DispatchPath::LowCardDistinct);
+    assert_tables_exact_eq_cross_ctx(
+        &fit_ctx,
+        &par,
+        &base_ctx,
+        &seq,
+        "wide 64-key DISTINCT under finite budget",
+    );
+    assert!(fit_ctx.mem_peak() <= fit_ctx.mem_limit);
+    assert_eq!(
+        fit_ctx.live_bytes(),
+        0,
+        "all retained and scratch credit must be released"
+    );
+
+    // 2. Budget just tight enough to refuse wide-key parallel scratch/rehash while still
+    // fitting sequential grouping: must fall back cleanly with zero leaked credit.
+    let seq_probe = make_charged_ctx(u64::MAX);
+    let _ = run_whole_in_pool(1, &seq_probe, &table, &key_vars, &aggs, true).unwrap();
+    let seq_peak = seq_probe.mem_peak();
+    assert_eq!(seq_probe.live_bytes(), 0);
+
+    let tight_ctx = make_charged_ctx(seq_peak.saturating_add(4 * 1024));
+    let (par_fb, _, _, _) =
+        run_parallel_observing_path(4, &tight_ctx, &table, &key_vars, &aggs, true).unwrap();
+    assert_tables_exact_eq_cross_ctx(
+        &tight_ctx,
+        &par_fb,
+        &base_ctx,
+        &seq,
+        "wide 64-key tight-budget fallback",
+    );
+    assert!(tight_ctx.mem_peak() <= tight_ctx.mem_limit);
+    assert_eq!(tight_ctx.live_bytes(), 0);
+}

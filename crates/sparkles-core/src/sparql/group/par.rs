@@ -22,7 +22,7 @@
 //!    then folds its disjoint keys in original row order with no cross-partition merge,
 //!    and the finished groups are assembled in exact first-appearance order.
 
-use super::acc::{Accumulator, Arg, Batch, FinishMemory, Running, hbtable_insert_growth};
+use super::acc::{Accumulator, Arg, Batch, FinishMemory, Running, hbtable_next_backing};
 use super::op::{
     BatchBudget, CHUNK_ROWS, Index, RETAIN_STEP, Source, accumulator, accumulators,
     group_bytes_per_entry, sources_of, whole_sequential_with_computed,
@@ -72,9 +72,8 @@ const MAX_DISTINCT_STRIPE_ROWS: usize = 65_536;
 /// Fresh-value batch size flushed to a partition's `SUM`/`AVG` accumulator.
 const DISTINCT_FLUSH_BATCH: usize = 1_024;
 
-/// Speculative retention step per `DISTINCT` hash partition (smaller than `RETAIN_STEP`
-/// so multiple partitions hold bounded speculative headroom).
-const PART_RETAIN_STEP: u64 = 16 << 10;
+/// Migrated entries processed per cancellation/peer-abort poll during dedup table rehash.
+const REHASH_POLL_STEP: usize = 1_024;
 
 /// Sentinel partition tag for `Id::UNDEF` arguments routed out of value-hash dedup sets.
 const UNDEF_PART: u8 = u8::MAX;
@@ -1309,14 +1308,20 @@ fn non_distinct_agg(agg: &Agg) -> Agg {
     copy
 }
 
-fn choose_distinct_stripe_rows(ctx: &Ctx, len: usize, workers: usize, bytes_per_row: u64) -> usize {
+fn choose_distinct_stripe_rows(
+    ctx: &Ctx,
+    len: usize,
+    workers: usize,
+    bytes_per_row: u64,
+    fixed_scratch: u64,
+) -> usize {
     let max_rows = MAX_DISTINCT_STRIPE_ROWS.min(len);
     let min_rows = MIN_DISTINCT_STRIPE_ROWS.min(len).max(workers);
     if ctx.mem_limit == u64::MAX {
         return max_rows;
     }
     let room = ctx.memory_room();
-    let target = (room / 4) / bytes_per_row.max(1);
+    let target = (room / 4).saturating_sub(fixed_scratch) / bytes_per_row.max(1);
     let target = usize::try_from(target).unwrap_or(max_rows);
     target.clamp(min_rows, max_rows)
 }
@@ -1332,6 +1337,115 @@ enum DistinctAggOutcome {
     },
 }
 
+/// Exact retained-memory tracker for one `DISTINCT` hash partition. Because `HashTable`
+/// growth happens logarithmically on powers of two, no speculative headroom is held:
+/// `bytes` always equals live retained state, and table rehashes pre-admit the full
+/// replacement backing alongside the live old backing via [`grow_hash_table_cancellable`].
+struct PartMemory {
+    charge: Option<RetainedCharge>,
+    bytes: u64,
+}
+
+impl PartMemory {
+    fn new(ctx: &Ctx, base: u64, charged: bool) -> Result<Self> {
+        let charge = if charged {
+            ctx.retained_charge(base)?
+        } else {
+            None
+        };
+        Ok(Self {
+            charge,
+            bytes: base,
+        })
+    }
+
+    fn retain_exact(&mut self, delta: u64) -> Result<()> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let target = self.bytes.saturating_add(delta);
+        if let Some(charge) = &mut self.charge {
+            charge.resize(target)?;
+        }
+        self.bytes = target;
+        Ok(())
+    }
+
+    fn commit_rehash(&mut self, delta: u64, mut guard: Option<Charge<'_>>) -> Result<()> {
+        let target = self.bytes.saturating_add(delta);
+        if let Some(charge) = &mut self.charge {
+            charge.resize_with(target, &mut guard)?;
+        }
+        self.bytes = target;
+        drop(guard);
+        Ok(())
+    }
+
+    fn shrink(&mut self, target: u64) {
+        let target = target.min(self.bytes);
+        if let Some(charge) = &mut self.charge
+            && target < self.bytes
+        {
+            let _ = charge.resize(target);
+        }
+        self.bytes = target;
+    }
+}
+
+/// Grow a full `HashTable<T>` by pre-admitting the full replacement backing while the old
+/// backing remains charged in `mem`, migrating entries in [`REHASH_POLL_STEP`]-bounded
+/// batches with cancellation and peer-abort polling, dropping the old backing, and
+/// transferring only the net retained delta out of the rehash guard.
+fn grow_hash_table_cancellable<T, H>(
+    ctx: &Ctx,
+    abort: &AtomicBool,
+    set: &mut HashTable<T>,
+    mem: &mut PartMemory,
+    hasher: H,
+) -> std::result::Result<(), WorkerErr>
+where
+    H: Fn(&T) -> u64,
+{
+    let Some((next_cap, next_bytes)) =
+        hbtable_next_backing(ctx, set).map_err(|e| WorkerErr::from_error(e, abort))?
+    else {
+        return Ok(());
+    };
+    let old_bytes = set.allocation_size() as u64;
+    let rehash_guard = if mem.charge.is_some() {
+        Some(
+            ctx.charge(next_bytes)
+                .map_err(|e| WorkerErr::from_error(e, abort))?,
+        )
+    } else {
+        None
+    };
+    let mut next = HashTable::with_capacity(next_cap);
+    debug_assert_eq!(next.allocation_size() as u64, next_bytes);
+    for (moved, item) in set.drain().enumerate() {
+        if moved.is_multiple_of(REHASH_POLL_STEP) {
+            if abort.load(Ordering::Relaxed) {
+                drop(next);
+                drop(rehash_guard);
+                return Err(WorkerErr::Aborted);
+            }
+            if let Err(e) = ctx.check() {
+                drop(next);
+                drop(rehash_guard);
+                return Err(WorkerErr::from_error(e, abort));
+            }
+        }
+        let h = hasher(&item);
+        next.insert_unique(h, item, &hasher);
+    }
+    let old = std::mem::replace(set, next);
+    drop(old);
+    let delta = next_bytes.saturating_sub(old_bytes);
+    mem.commit_rehash(delta, rehash_guard)
+        .map_err(|e| WorkerErr::from_error(e, abort))?;
+    Ok(())
+}
+
 enum ValueSet {
     Single(HashTable<Id>),
     Grouped(HashTable<(u32, Id)>),
@@ -1341,9 +1455,7 @@ struct ValuePartState {
     set: ValueSet,
     counts: Vec<u64>,
     acc: Option<Running>,
-    charge: Option<RetainedCharge>,
-    bytes: u64,
-    reserved: u64,
+    mem: PartMemory,
     acc_bytes: u64,
 }
 
@@ -1367,15 +1479,13 @@ impl ValuePartState {
         let acc_bytes = if let Some(r) = &acc {
             (groups as u64)
                 .saturating_mul(r.group_bytes())
-                .saturating_add(256)
+                .saturating_add(size_of::<ValuePartState>() as u64)
         } else {
-            (groups as u64).saturating_mul(8).saturating_add(256)
+            (groups as u64)
+                .saturating_mul(size_of::<u64>() as u64)
+                .saturating_add(size_of::<ValuePartState>() as u64)
         };
-        let charge = if charged {
-            ctx.retained_charge(acc_bytes)?
-        } else {
-            None
-        };
+        let mem = PartMemory::new(ctx, acc_bytes, charged)?;
         let set = if single_group {
             ValueSet::Single(HashTable::new())
         } else {
@@ -1389,38 +1499,14 @@ impl ValuePartState {
                 Vec::new()
             },
             acc,
-            charge,
-            bytes: acc_bytes,
-            reserved: acc_bytes,
+            mem,
             acc_bytes,
         })
     }
 
-    fn retain(&mut self, bytes: u64) -> Result<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        let retained = self.bytes.saturating_add(bytes);
-        if retained > self.reserved {
-            let reserved = retained.saturating_add((retained / 8).max(PART_RETAIN_STEP));
-            if let Some(charge) = &mut self.charge {
-                if charge.resize(reserved).is_err() {
-                    charge.resize(retained)?;
-                    self.reserved = retained;
-                } else {
-                    self.reserved = reserved;
-                }
-            } else {
-                self.reserved = reserved;
-            }
-        }
-        self.bytes = retained;
-        Ok(())
-    }
-
     fn retain_acc(&mut self, bytes: u64) -> Result<()> {
         if bytes > 0 {
-            self.retain(bytes)?;
+            self.mem.retain_exact(bytes)?;
             self.acc_bytes = self.acc_bytes.saturating_add(bytes);
         }
         Ok(())
@@ -1428,14 +1514,7 @@ impl ValuePartState {
 
     fn drop_set(&mut self) {
         self.set = ValueSet::Single(HashTable::new());
-        let target = self.acc_bytes.min(self.reserved);
-        if let Some(charge) = &mut self.charge
-            && target < self.reserved
-        {
-            let _ = charge.resize(target);
-        }
-        self.bytes = target;
-        self.reserved = target;
+        self.mem.shrink(self.acc_bytes);
     }
 }
 
@@ -1446,10 +1525,17 @@ struct ValueWorkerScratch {
     out_slots: Vec<u16>,
     offsets: [usize; MAX_HASH_PARTS + 1],
     undef_counts: Vec<u64>,
+    key_buf: Vec<Id>,
 }
 
 impl ValueWorkerScratch {
-    fn new(max_w_len: usize, single_group: bool, groups: usize, track_undef: bool) -> Self {
+    fn new(
+        max_w_len: usize,
+        single_group: bool,
+        groups: usize,
+        track_undef: bool,
+        key_buf_len: usize,
+    ) -> Self {
         Self {
             part_ids: Vec::with_capacity(max_w_len),
             slot_buf: if single_group {
@@ -1466,6 +1552,11 @@ impl ValueWorkerScratch {
             offsets: [0; MAX_HASH_PARTS + 1],
             undef_counts: if track_undef {
                 vec![0u64; groups]
+            } else {
+                Vec::new()
+            },
+            key_buf: if key_buf_len > 0 {
+                vec![Id::UNDEF; key_buf_len]
             } else {
                 Vec::new()
             },
@@ -1494,9 +1585,21 @@ fn run_value_distinct_agg(
         let mut acc = Running::new(&non_distinct, charged);
         acc.init(groups);
         if !is_count && table.len > 0 {
+            let ones_charge =
+                match ctx.charge((groups as u64).saturating_mul(size_of::<u64>() as u64)) {
+                    Ok(c) => c,
+                    Err(e) if is_memory_budget_error(&e) => {
+                        return Ok(DistinctAggOutcome::MemoryFallback {
+                            during_merge: false,
+                        });
+                    }
+                    Err(e) => return Err(e),
+                };
             // Every discovered group has at least one row, and every row is `Id::UNDEF`.
             let ones = vec![1u64; groups];
             acc.add_undef_counts(&ones);
+            drop(ones);
+            drop(ones_charge);
         }
         return Ok(DistinctAggOutcome::Done {
             acc: Box::new(acc),
@@ -1519,29 +1622,45 @@ fn run_value_distinct_agg(
         .clamp(MIN_HASH_PARTS, MAX_HASH_PARTS);
     let part_mask = parts_count - 1;
 
-    let bytes_per_row: u64 = if single_group { 9 } else { 13 };
-    let stripe_rows = choose_distinct_stripe_rows(ctx, table.len, workers, bytes_per_row);
-    let max_w_len = stripe_rows.div_ceil(workers);
     let track_undef = !is_count;
-    let undef_bytes = if track_undef {
-        (workers as u64).saturating_mul(groups as u64 * 8 + 64)
+    let needs_key_buf = !single_group && !matches!(key_cols, [Some(_)]);
+    let key_buf_len = if needs_key_buf { key_cols.len() } else { 0 };
+    let key_buf_bytes = (key_buf_len as u64).saturating_mul(size_of::<Id>() as u64);
+    let undef_vec_bytes = if track_undef {
+        (groups as u64).saturating_mul(size_of::<u64>() as u64)
     } else {
         0
     };
     let flush_bytes = if is_count {
         0
     } else {
-        (parts_count as u64).saturating_mul(DISTINCT_FLUSH_BATCH as u64 * 12 + 128)
-    };
-    let stripe_scratch_bytes = (workers as u64)
-        .saturating_mul(
-            (max_w_len as u64)
-                .saturating_mul(bytes_per_row)
-                .saturating_add(512),
+        (parts_count as u64).saturating_mul(
+            (DISTINCT_FLUSH_BATCH as u64)
+                .saturating_mul((size_of::<u32>() + size_of::<Id>()) as u64),
         )
-        .saturating_add(undef_bytes)
-        .saturating_add(flush_bytes)
-        .saturating_add(1024);
+    };
+    let worker_fixed_bytes = (size_of::<ValueWorkerScratch>() as u64)
+        .saturating_add(key_buf_bytes)
+        .saturating_add(undef_vec_bytes);
+    let fixed_scratch_bytes = (workers as u64)
+        .saturating_mul(worker_fixed_bytes)
+        .saturating_add(flush_bytes);
+    let bytes_per_row: u64 = if single_group {
+        (size_of::<u8>() + size_of::<Id>()) as u64
+    } else {
+        (size_of::<u8>() + size_of::<u16>() + size_of::<Id>() + size_of::<u16>()) as u64
+    };
+    let stripe_rows = choose_distinct_stripe_rows(
+        ctx,
+        table.len,
+        workers,
+        bytes_per_row,
+        fixed_scratch_bytes.saturating_add(undef_vec_bytes),
+    );
+    let max_w_len = stripe_rows.div_ceil(workers);
+    let stripe_scratch_bytes = (workers as u64)
+        .saturating_mul((max_w_len as u64).saturating_mul(bytes_per_row))
+        .saturating_add(fixed_scratch_bytes);
     let stripe_charge = match ctx.charge(stripe_scratch_bytes) {
         Ok(c) => c,
         Err(e) if is_memory_budget_error(&e) => {
@@ -1550,6 +1669,19 @@ fn run_value_distinct_agg(
             });
         }
         Err(e) => return Err(e),
+    };
+    let undef_charge = if track_undef {
+        match ctx.charge(undef_vec_bytes) {
+            Ok(c) => Some(c),
+            Err(e) if is_memory_budget_error(&e) => {
+                return Ok(DistinctAggOutcome::MemoryFallback {
+                    during_merge: false,
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
     };
 
     let mut part_states: Vec<ValuePartState> = Vec::with_capacity(parts_count);
@@ -1566,7 +1698,7 @@ fn run_value_distinct_agg(
     }
 
     let mut worker_scratch: Vec<ValueWorkerScratch> = (0..workers)
-        .map(|_| ValueWorkerScratch::new(max_w_len, single_group, groups, track_undef))
+        .map(|_| ValueWorkerScratch::new(max_w_len, single_group, groups, track_undef, key_buf_len))
         .collect();
     let mut undef_counts = if track_undef {
         vec![0u64; groups]
@@ -1636,7 +1768,14 @@ fn run_value_distinct_agg(
                     ws.out_ids.resize(total, Id::UNDEF);
                     let mut cursor = [0usize; MAX_HASH_PARTS];
                     cursor[..parts_count].copy_from_slice(&ws.offsets[..parts_count]);
-                    for (&id, &p) in vals[s_start..s_end].iter().zip(&ws.part_ids) {
+                    for (i, (&id, &p)) in vals[s_start..s_end].iter().zip(&ws.part_ids).enumerate()
+                    {
+                        if i.is_multiple_of(4_096) {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err(WorkerErr::Aborted);
+                            }
+                            ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                        }
                         if p != UNDEF_PART {
                             let pos = cursor[p as usize];
                             cursor[p as usize] = pos + 1;
@@ -1646,7 +1785,6 @@ fn run_value_distinct_agg(
                 } else {
                     let index = group_index.expect("group index for multi-group distinct");
                     ws.slot_buf.clear();
-                    let mut key_buf = vec![Id::UNDEF; key_cols.len()];
                     for (i, &id) in vals[s_start..s_end].iter().enumerate() {
                         if i.is_multiple_of(4_096) {
                             if abort.load(Ordering::Relaxed) {
@@ -1655,7 +1793,7 @@ fn run_value_distinct_agg(
                             ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
                         }
                         let slot =
-                            lookup_group_slot(table, key_cols, index, s_start + i, &mut key_buf);
+                            lookup_group_slot(table, key_cols, index, s_start + i, &mut ws.key_buf);
                         ws.slot_buf.push(slot as u16);
                         if id.is_undef() {
                             if track_undef {
@@ -1681,11 +1819,18 @@ fn run_value_distinct_agg(
                     ws.out_slots.resize(total, 0);
                     let mut cursor = [0usize; MAX_HASH_PARTS];
                     cursor[..parts_count].copy_from_slice(&ws.offsets[..parts_count]);
-                    for ((&id, &slot), &p) in vals[s_start..s_end]
+                    for (i, ((&id, &slot), &p)) in vals[s_start..s_end]
                         .iter()
                         .zip(&ws.slot_buf)
                         .zip(&ws.part_ids)
+                        .enumerate()
                     {
+                        if i.is_multiple_of(4_096) {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err(WorkerErr::Aborted);
+                            }
+                            ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                        }
                         if p != UNDEF_PART {
                             let pos = cursor[p as usize];
                             cursor[p as usize] = pos + 1;
@@ -1762,14 +1907,13 @@ fn run_value_distinct_agg(
                                     if set.find(h, |&x| x == id).is_some() {
                                         false
                                     } else {
-                                        let delta = hbtable_insert_growth(set);
-                                        if delta > 0 {
-                                            part.retain(delta)
-                                                .map_err(|e| WorkerErr::from_error(e, &abort))?;
-                                        }
-                                        let ValueSet::Single(set) = &mut part.set else {
-                                            unreachable!("single-group value set")
-                                        };
+                                        grow_hash_table_cancellable(
+                                            ctx,
+                                            &abort,
+                                            set,
+                                            &mut part.mem,
+                                            |&x| value_hash_single(x),
+                                        )?;
                                         set.insert_unique(h, id, |&x| value_hash_single(x));
                                         true
                                     }
@@ -1813,14 +1957,13 @@ fn run_value_distinct_agg(
                                     if set.find(h, |&x| x == entry).is_some() {
                                         false
                                     } else {
-                                        let delta = hbtable_insert_growth(set);
-                                        if delta > 0 {
-                                            part.retain(delta)
-                                                .map_err(|e| WorkerErr::from_error(e, &abort))?;
-                                        }
-                                        let ValueSet::Grouped(set) = &mut part.set else {
-                                            unreachable!("grouped value set")
-                                        };
+                                        grow_hash_table_cancellable(
+                                            ctx,
+                                            &abort,
+                                            set,
+                                            &mut part.mem,
+                                            |&(s, v)| value_hash_grouped(s, v),
+                                        )?;
                                         set.insert_unique(h, entry, |&(s, v)| {
                                             value_hash_grouped(s, v)
                                         });
@@ -1881,6 +2024,16 @@ fn run_value_distinct_agg(
     drop(stripe_charge);
 
     if is_count {
+        let totals_charge =
+            match ctx.charge((groups as u64).saturating_mul(size_of::<u64>() as u64)) {
+                Ok(c) => c,
+                Err(e) if is_memory_budget_error(&e) => {
+                    return Ok(DistinctAggOutcome::MemoryFallback {
+                        during_merge: false,
+                    });
+                }
+                Err(e) => return Err(e),
+            };
         let mut totals = vec![0u64; groups];
         for part in &part_states {
             for (dst, &src) in totals.iter_mut().zip(&part.counts) {
@@ -1891,6 +2044,8 @@ fn run_value_distinct_agg(
         let mut acc = Running::new(&non_distinct, false);
         acc.init(groups);
         acc.set_counts(&totals);
+        drop(totals);
+        drop(totals_charge);
         return Ok(DistinctAggOutcome::Done {
             acc: Box::new(acc),
             payload_bytes: 0,
@@ -1901,11 +2056,20 @@ fn run_value_distinct_agg(
     for part in &mut part_states {
         part.drop_set();
     }
+    let into_charge = match ctx.charge((groups as u64).saturating_mul(size_of::<u32>() as u64)) {
+        Ok(c) => c,
+        Err(e) if is_memory_budget_error(&e) => {
+            return Ok(DistinctAggOutcome::MemoryFallback { during_merge: true });
+        }
+        Err(e) => return Err(e),
+    };
     let identity_into: Vec<u32> = (0..groups as u32).collect();
     let mut iter = part_states.into_iter();
     let mut base = iter.next().expect("at least one partition");
     let mut base_acc = base.acc.take().expect("SUM/AVG accumulator");
     base_acc.add_undef_counts(&undef_counts);
+    drop(undef_counts);
+    drop(undef_charge);
 
     for mut part in iter {
         ctx.check()?;
@@ -1922,6 +2086,8 @@ fn run_value_distinct_agg(
             Err(e) => return Err(e),
         }
     }
+    drop(identity_into);
+    drop(into_charge);
     let payload_bytes = base_acc.sum_payload_bytes();
     drop(base);
     Ok(DistinctAggOutcome::Done {
@@ -1958,48 +2124,20 @@ fn flush_distinct_sum_batch(
 struct StarPartState {
     set: HashTable<(u32, u64)>,
     counts: Vec<u64>,
-    charge: Option<RetainedCharge>,
-    bytes: u64,
-    reserved: u64,
+    mem: PartMemory,
 }
 
 impl StarPartState {
     fn new(ctx: &Ctx, groups: usize, charged: bool) -> Result<Self> {
-        let base = (groups as u64).saturating_mul(8).saturating_add(256);
-        let charge = if charged {
-            ctx.retained_charge(base)?
-        } else {
-            None
-        };
+        let base = (groups as u64)
+            .saturating_mul(size_of::<u64>() as u64)
+            .saturating_add(size_of::<StarPartState>() as u64);
+        let mem = PartMemory::new(ctx, base, charged)?;
         Ok(Self {
             set: HashTable::new(),
             counts: vec![0u64; groups],
-            charge,
-            bytes: base,
-            reserved: base,
+            mem,
         })
-    }
-
-    fn retain(&mut self, bytes: u64) -> Result<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        let retained = self.bytes.saturating_add(bytes);
-        if retained > self.reserved {
-            let reserved = retained.saturating_add((retained / 8).max(PART_RETAIN_STEP));
-            if let Some(charge) = &mut self.charge {
-                if charge.resize(reserved).is_err() {
-                    charge.resize(retained)?;
-                    self.reserved = retained;
-                } else {
-                    self.reserved = reserved;
-                }
-            } else {
-                self.reserved = reserved;
-            }
-        }
-        self.bytes = retained;
-        Ok(())
     }
 }
 
@@ -2045,10 +2183,22 @@ fn run_star_distinct_agg(
         });
     }
     if table.cols.is_empty() {
+        let counts_charge =
+            match ctx.charge((groups as u64).saturating_mul(size_of::<u64>() as u64)) {
+                Ok(c) => c,
+                Err(e) if is_memory_budget_error(&e) => {
+                    return Ok(DistinctAggOutcome::MemoryFallback {
+                        during_merge: false,
+                    });
+                }
+                Err(e) => return Err(e),
+            };
         let mut acc = Running::new(&non_distinct, false);
         acc.init(groups);
         let counts = vec![1u64; groups];
         acc.set_counts(&counts);
+        drop(counts);
+        drop(counts_charge);
         return Ok(DistinctAggOutcome::Done {
             acc: Box::new(acc),
             payload_bytes: 0,
@@ -2060,17 +2210,21 @@ fn run_star_distinct_agg(
         .clamp(MIN_HASH_PARTS, MAX_HASH_PARTS);
     let part_mask = parts_count - 1;
 
-    // 1 B part_id + 8 B row_hash + 4 B out_row + 8 B out_hash = 21 B/row.
-    let bytes_per_row: u64 = 21;
-    let stripe_rows = choose_distinct_stripe_rows(ctx, table.len, workers, bytes_per_row);
+    let needs_key_buf = group_index.is_some() && !matches!(key_cols, [Some(_)]);
+    let key_buf_len = if needs_key_buf { key_cols.len() } else { 0 };
+    let key_buf_bytes = (parts_count as u64)
+        .saturating_mul((key_buf_len as u64).saturating_mul(size_of::<Id>() as u64));
+    let fixed_scratch_bytes = (workers as u64)
+        .saturating_mul(size_of::<StarWorkerScratch>() as u64)
+        .saturating_add(key_buf_bytes);
+    let bytes_per_row: u64 =
+        (size_of::<u8>() + size_of::<u64>() + size_of::<u32>() + size_of::<u64>()) as u64;
+    let stripe_rows =
+        choose_distinct_stripe_rows(ctx, table.len, workers, bytes_per_row, fixed_scratch_bytes);
     let max_w_len = stripe_rows.div_ceil(workers);
     let stripe_scratch_bytes = (workers as u64)
-        .saturating_mul(
-            (max_w_len as u64)
-                .saturating_mul(bytes_per_row)
-                .saturating_add(512),
-        )
-        .saturating_add(1024);
+        .saturating_mul((max_w_len as u64).saturating_mul(bytes_per_row))
+        .saturating_add(fixed_scratch_bytes);
     let stripe_charge = match ctx.charge(stripe_scratch_bytes) {
         Ok(c) => c,
         Err(e) if is_memory_budget_error(&e) => {
@@ -2154,6 +2308,12 @@ fn run_star_distinct_agg(
                 let mut cursor = [0usize; MAX_HASH_PARTS];
                 cursor[..parts_count].copy_from_slice(&ws.offsets[..parts_count]);
                 for (offset, (&h, &p)) in ws.row_hashes.iter().zip(&ws.part_ids).enumerate() {
+                    if offset.is_multiple_of(4_096) {
+                        if abort.load(Ordering::Relaxed) {
+                            return Err(WorkerErr::Aborted);
+                        }
+                        ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                    }
                     let pos = cursor[p as usize];
                     cursor[p as usize] = pos + 1;
                     ws.out_rows[pos] = (s_start + offset) as u32;
@@ -2184,7 +2344,11 @@ fn run_star_distinct_agg(
             .par_iter_mut()
             .enumerate()
             .map(|(p, part)| {
-                let mut key_buf = vec![Id::UNDEF; key_cols.len()];
+                let mut key_buf = if key_buf_len > 0 {
+                    vec![Id::UNDEF; key_buf_len]
+                } else {
+                    Vec::new()
+                };
                 for ws in &worker_scratch {
                     let lo = ws.offsets[p];
                     let hi = ws.offsets[p + 1];
@@ -2214,11 +2378,13 @@ fn run_star_distinct_agg(
                             })
                             .is_some();
                         if !found {
-                            let delta = hbtable_insert_growth(&part.set);
-                            if delta > 0 {
-                                part.retain(delta)
-                                    .map_err(|e| WorkerErr::from_error(e, &abort))?;
-                            }
+                            grow_hash_table_cancellable(
+                                ctx,
+                                &abort,
+                                &mut part.set,
+                                &mut part.mem,
+                                |&(_, eh)| eh,
+                            )?;
                             part.set.insert_unique(h, (r, h), |&(_, eh)| eh);
                             let slot = match group_index {
                                 None => 0usize,
@@ -2258,6 +2424,15 @@ fn run_star_distinct_agg(
     drop(worker_scratch);
     drop(stripe_charge);
 
+    let totals_charge = match ctx.charge((groups as u64).saturating_mul(size_of::<u64>() as u64)) {
+        Ok(c) => c,
+        Err(e) if is_memory_budget_error(&e) => {
+            return Ok(DistinctAggOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let mut totals = vec![0u64; groups];
     for part in &part_states {
         for (dst, &src) in totals.iter_mut().zip(&part.counts) {
@@ -2268,6 +2443,8 @@ fn run_star_distinct_agg(
     let mut acc = Running::new(&non_distinct, false);
     acc.init(groups);
     acc.set_counts(&totals);
+    drop(totals);
+    drop(totals_charge);
     Ok(DistinctAggOutcome::Done {
         acc: Box::new(acc),
         payload_bytes: 0,
@@ -2382,8 +2559,21 @@ fn run_low_card_distinct(
                         .map_err(|e| WorkerErr::from_error(e, &abort))?;
                 }
 
+                let needs_key_buf = nk > 0 && !matches!(key_cols, [Some(_)]);
+                let _key_buf_charge = if needs_key_buf {
+                    Some(
+                        ctx.charge((nk as u64).saturating_mul(size_of::<Id>() as u64))
+                            .map_err(|e| WorkerErr::from_error(e, &abort))?,
+                    )
+                } else {
+                    None
+                };
                 let mut slots: Vec<u32> = Vec::new();
-                let mut key_buf: Vec<Id> = vec![Id::UNDEF; nk];
+                let mut key_buf: Vec<Id> = if needs_key_buf {
+                    vec![Id::UNDEF; nk]
+                } else {
+                    Vec::new()
+                };
                 let mut base = start;
                 while base < end {
                     if abort.load(Ordering::Relaxed) {
@@ -2542,6 +2732,20 @@ fn run_low_card_distinct(
             return Ok(RangeOutcome::TooManyGroups);
         }
 
+        let max_part_groups = parts.iter().skip(1).map(|p| p.groups).max().unwrap_or(0);
+        let into_charge = if max_part_groups > 0 {
+            match ctx.charge((max_part_groups as u64).saturating_mul(size_of::<u32>() as u64)) {
+                Ok(c) => Some(c),
+                Err(e) if is_memory_budget_error(&e) => {
+                    return Ok(RangeOutcome::MemoryFallback {
+                        during_merge: false,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
         let mut iter = parts.into_iter();
         let mut state = iter.next().expect("at least one worker");
         ctx.check_rows(state.groups)?;
@@ -2554,7 +2758,7 @@ fn run_low_card_distinct(
             return Err(e);
         }
 
-        let mut into: Vec<u32> = Vec::new();
+        let mut into: Vec<u32> = Vec::with_capacity(max_part_groups);
         for mut part in iter {
             ctx.check()?;
             into.clear();
@@ -2624,6 +2828,8 @@ fn run_low_card_distinct(
                 }
             }
         }
+        drop(into);
+        drop(into_charge);
 
         // For `MIN(DISTINCT)` / `MAX(DISTINCT)` folded as non-distinct `Best`, refuse if
         // any group observed a non-transitive ordering hazard even within a single slice.
@@ -2763,8 +2969,26 @@ fn run_low_card_distinct(
                 merged.reset_acc(a, acc);
             }
         }
+        let needs_refold_key_buf = merged.groups > 1 && !matches!(key_cols, [Some(_)]);
+        let _refold_key_buf_charge = if needs_refold_key_buf {
+            match ctx.charge((nk as u64).saturating_mul(size_of::<Id>() as u64)) {
+                Ok(c) => Some(c),
+                Err(e) if is_memory_budget_error(&e) => {
+                    return Ok(RangeOutcome::MemoryFallback {
+                        during_merge: false,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
         let mut slots: Vec<u32> = Vec::new();
-        let mut key_buf: Vec<Id> = vec![Id::UNDEF; nk];
+        let mut key_buf: Vec<Id> = if needs_refold_key_buf {
+            vec![Id::UNDEF; nk]
+        } else {
+            Vec::new()
+        };
         let mut base = 0;
         while base < len {
             ctx.check()?;
@@ -3608,44 +3832,347 @@ mod tests {
     }
 
     #[test]
-    fn hbtable_insert_growth_matches_hashbrown_allocations() {
+    fn hbtable_next_backing_matches_hashbrown_allocations() {
+        let ctx = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        let abort = AtomicBool::new(false);
+
         let mut single: HashTable<Id> = HashTable::new();
+        let mut mem = PartMemory::new(&ctx, 0, false).unwrap();
         for i in 0..512i64 {
             let id = Id::from_i64(i).unwrap();
-            let before = single.allocation_size() as u64;
-            let predicted = hbtable_insert_growth(&single);
+            let planned = hbtable_next_backing(&ctx, &single).unwrap();
+            grow_hash_table_cancellable(&ctx, &abort, &mut single, &mut mem, |&x| {
+                value_hash_single(x)
+            })
+            .unwrap_or_else(|_| panic!("unexpected growth failure at i={i}"));
+            if let Some((_, expected_bytes)) = planned {
+                assert_eq!(
+                    single.allocation_size() as u64,
+                    expected_bytes,
+                    "Id HashTable allocation mismatch at i={i}"
+                );
+            }
             let h = value_hash_single(id);
             single.insert_unique(h, id, |&x| value_hash_single(x));
-            let actual = (single.allocation_size() as u64).saturating_sub(before);
-            assert_eq!(predicted, actual, "Id HashTable growth mismatch at i={i}");
         }
 
         let mut grouped: HashTable<(u32, Id)> = HashTable::new();
+        let mut mem = PartMemory::new(&ctx, 0, false).unwrap();
         for i in 0..512i64 {
             let entry = ((i % 7) as u32, Id::from_i64(i).unwrap());
-            let before = grouped.allocation_size() as u64;
-            let predicted = hbtable_insert_growth(&grouped);
+            let planned = hbtable_next_backing(&ctx, &grouped).unwrap();
+            grow_hash_table_cancellable(&ctx, &abort, &mut grouped, &mut mem, |&(s, v)| {
+                value_hash_grouped(s, v)
+            })
+            .unwrap_or_else(|_| panic!("unexpected grouped growth failure at i={i}"));
+            if let Some((_, expected_bytes)) = planned {
+                assert_eq!(
+                    grouped.allocation_size() as u64,
+                    expected_bytes,
+                    "(u32, Id) HashTable allocation mismatch at i={i}"
+                );
+            }
             let h = value_hash_grouped(entry.0, entry.1);
             grouped.insert_unique(h, entry, |&(s, v)| value_hash_grouped(s, v));
-            let actual = (grouped.allocation_size() as u64).saturating_sub(before);
-            assert_eq!(
-                predicted, actual,
-                "(u32, Id) HashTable growth mismatch at i={i}"
-            );
         }
 
         let mut star: HashTable<(u32, u64)> = HashTable::new();
+        let mut mem = PartMemory::new(&ctx, 0, false).unwrap();
         for i in 0..512u32 {
             let h = mix64(u64::from(i));
-            let before = star.allocation_size() as u64;
-            let predicted = hbtable_insert_growth(&star);
+            let planned = hbtable_next_backing(&ctx, &star).unwrap();
+            grow_hash_table_cancellable(&ctx, &abort, &mut star, &mut mem, |&(_, eh)| eh)
+                .unwrap_or_else(|_| panic!("unexpected star growth failure at i={i}"));
+            if let Some((_, expected_bytes)) = planned {
+                assert_eq!(
+                    star.allocation_size() as u64,
+                    expected_bytes,
+                    "(u32, u64) HashTable allocation mismatch at i={i}"
+                );
+            }
             star.insert_unique(h, (i, h), |&(_, eh)| eh);
-            let actual = (star.allocation_size() as u64).saturating_sub(before);
-            assert_eq!(
-                predicted, actual,
-                "(u32, u64) HashTable growth mismatch at i={i}"
-            );
         }
+    }
+
+    #[test]
+    fn dedup_rehash_admits_simultaneous_old_and_new_backing_single_and_overlapping() {
+        use std::sync::{Arc, Barrier};
+
+        // Determine exact old (256-bucket -> cap 224) and next (512-bucket) allocation sizes.
+        let probe_ctx = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        let mut probe: HashTable<Id> = HashTable::with_capacity(224);
+        for i in 0..224i64 {
+            let id = Id::from_i64(i).unwrap();
+            probe.insert_unique(value_hash_single(id), id, |&x| value_hash_single(x));
+        }
+        let old_bytes = probe.allocation_size() as u64;
+        let (_, next_bytes) = hbtable_next_backing(&probe_ctx, &probe)
+            .unwrap()
+            .expect("full 256-bucket table must grow");
+        assert!(old_bytes > 0 && next_bytes > old_bytes);
+        let base_bytes = size_of::<ValuePartState>() as u64 + 8;
+
+        // 1. Single partition: budget fits post-growth (`base + next_bytes`) and even
+        // `base + old + next - 1`, but NOT simultaneous `base + old + next`.
+        {
+            let mut raw = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+            raw.mem_limit = base_bytes + old_bytes + next_bytes - 1;
+            let ctx = Arc::new(raw);
+            ctx.attach_owner();
+            let abort = AtomicBool::new(false);
+            let mut mem = PartMemory::new(&ctx, base_bytes, true).unwrap();
+            let mut set: HashTable<Id> = HashTable::new();
+            for i in 0..224i64 {
+                grow_hash_table_cancellable(&ctx, &abort, &mut set, &mut mem, |&x| {
+                    value_hash_single(x)
+                })
+                .unwrap_or_else(|_| panic!("must fit up to 224 entries (i={i})"));
+                let id = Id::from_i64(i).unwrap();
+                set.insert_unique(value_hash_single(id), id, |&x| value_hash_single(x));
+            }
+            assert_eq!(set.allocation_size() as u64, old_bytes);
+            assert_eq!(ctx.live_bytes(), base_bytes + old_bytes);
+
+            let res = grow_hash_table_cancellable(&ctx, &abort, &mut set, &mut mem, |&x| {
+                value_hash_single(x)
+            });
+            assert!(
+                matches!(res, Err(WorkerErr::Memory)),
+                "rehash must refuse when budget fits post-growth but not old + new"
+            );
+            assert_eq!(
+                set.allocation_size() as u64,
+                old_bytes,
+                "table must remain un-resized on refusal"
+            );
+            assert_eq!(ctx.live_bytes(), base_bytes + old_bytes);
+            assert!(ctx.mem_peak() <= ctx.mem_limit);
+            drop(set);
+            drop(mem);
+            assert_eq!(ctx.live_bytes(), 0);
+        }
+
+        // 2. Single partition: exact `base + old + next` succeeds, peaks at `base + old + next`,
+        // and releases `old_bytes` once rehash completes.
+        {
+            let mut raw = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+            raw.mem_limit = base_bytes + old_bytes + next_bytes;
+            let ctx = Arc::new(raw);
+            ctx.attach_owner();
+            let abort = AtomicBool::new(false);
+            let mut mem = PartMemory::new(&ctx, base_bytes, true).unwrap();
+            let mut set: HashTable<Id> = HashTable::new();
+            for i in 0..224i64 {
+                grow_hash_table_cancellable(&ctx, &abort, &mut set, &mut mem, |&x| {
+                    value_hash_single(x)
+                })
+                .unwrap_or_else(|_| panic!("must fit up to 224 entries (i={i})"));
+                let id = Id::from_i64(i).unwrap();
+                set.insert_unique(value_hash_single(id), id, |&x| value_hash_single(x));
+            }
+            grow_hash_table_cancellable(&ctx, &abort, &mut set, &mut mem, |&x| {
+                value_hash_single(x)
+            })
+            .unwrap_or_else(|_| panic!("exact old + new budget must succeed"));
+            assert_eq!(set.allocation_size() as u64, next_bytes);
+            assert_eq!(ctx.mem_peak(), base_bytes + old_bytes + next_bytes);
+            assert_eq!(
+                ctx.live_bytes(),
+                base_bytes + next_bytes,
+                "old backing charge must be released after rehash"
+            );
+            drop(set);
+            drop(mem);
+            assert_eq!(ctx.live_bytes(), 0);
+        }
+
+        // 3. Overlapping growth across 4 concurrent partitions:
+        //    (a) Budget `4 * (base + next) + old - 1` fits all 4 post-growth tables (and
+        //        almost one old backing), so regardless of thread scheduling the final
+        //        overlapping rehash cannot fit and must refuse cleanly.
+        //    (b) Budget `4 * (base + old + next)` with all 4 partitions synchronized inside
+        //        migration succeeds and peaks at exact simultaneous `4 * (base + old + next)`.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for (limit, expect_ok) in [
+            (4 * (base_bytes + next_bytes) + old_bytes - 1, false),
+            (4 * (base_bytes + old_bytes + next_bytes), true),
+        ] {
+            let mut raw = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+            raw.mem_limit = limit;
+            let ctx = Arc::new(raw);
+            ctx.attach_owner();
+            let mut parts: Vec<(HashTable<Id>, PartMemory)> = (0..4)
+                .map(|p| {
+                    let abort = AtomicBool::new(false);
+                    let mut mem = PartMemory::new(&ctx, base_bytes, true).unwrap();
+                    let mut set: HashTable<Id> = HashTable::new();
+                    for i in 0..224i64 {
+                        grow_hash_table_cancellable(&ctx, &abort, &mut set, &mut mem, |&x| {
+                            value_hash_single(x)
+                        })
+                        .unwrap_or_else(|_| panic!("init part {p} i={i}"));
+                        let id = Id::from_i64((p as i64) * 1_000 + i).unwrap();
+                        set.insert_unique(value_hash_single(id), id, |&x| value_hash_single(x));
+                    }
+                    (set, mem)
+                })
+                .collect();
+            let start_barrier = Barrier::new(4);
+            let mid_barrier = Barrier::new(4);
+            let abort = AtomicBool::new(false);
+            let results: Vec<std::result::Result<(), WorkerErr>> = pool.install(|| {
+                parts
+                    .par_iter_mut()
+                    .map(|(set, mem)| {
+                        let first = AtomicBool::new(true);
+                        start_barrier.wait();
+                        grow_hash_table_cancellable(&ctx, &abort, set, mem, |&x| {
+                            if expect_ok && first.swap(false, Ordering::Relaxed) {
+                                // Hold all 4 replacement backings simultaneously while all 4 old
+                                // backings remain live to assert the exact overlapping peak.
+                                mid_barrier.wait();
+                            }
+                            value_hash_single(x)
+                        })
+                    })
+                    .collect()
+            });
+            let all_ok = results.iter().all(Result::is_ok);
+            let any_mem = results.iter().any(|r| matches!(r, Err(WorkerErr::Memory)));
+            if expect_ok {
+                assert!(all_ok, "exact overlapping old+new budget must succeed");
+                assert_eq!(ctx.mem_peak(), 4 * (base_bytes + old_bytes + next_bytes));
+                assert_eq!(ctx.live_bytes(), 4 * (base_bytes + next_bytes));
+            } else {
+                assert!(
+                    any_mem && !all_ok,
+                    "overlapping rehashes must refuse when budget fits post-growth but not old+new"
+                );
+            }
+            assert!(ctx.mem_peak() <= ctx.mem_limit);
+            drop(parts);
+            assert_eq!(ctx.live_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn dedup_rehash_cancellation_mid_migration_stops_bounded_and_releases_credit() {
+        use std::sync::{Arc, Barrier};
+
+        // 1. Single-partition deterministic mid-migration cancellation: fill to 3,584 entries
+        // (4,096 buckets), trigger `ctx.cancel` on the 500th migrated entry, and verify
+        // migration stops at the `REHASH_POLL_STEP` (1,024) boundary and releases all credit.
+        let mut raw = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        raw.mem_limit = 8 * 1024 * 1024;
+        let cancel = Arc::new(AtomicBool::new(false));
+        raw.cancel = cancel.clone();
+        let ctx = Arc::new(raw);
+        ctx.attach_owner();
+
+        let base_bytes = size_of::<ValuePartState>() as u64 + 8;
+        let abort = AtomicBool::new(false);
+        let mut mem = PartMemory::new(&ctx, base_bytes, true).unwrap();
+        let mut set: HashTable<Id> = HashTable::new();
+        for i in 0..3_584i64 {
+            grow_hash_table_cancellable(&ctx, &abort, &mut set, &mut mem, |&x| {
+                value_hash_single(x)
+            })
+            .unwrap_or_else(|_| panic!("init i={i}"));
+            let id = Id::from_i64(i).unwrap();
+            set.insert_unique(value_hash_single(id), id, |&x| value_hash_single(x));
+        }
+        assert_eq!(set.len(), set.capacity());
+        assert!(ctx.live_bytes() > base_bytes);
+
+        let migrated = AtomicUsize::new(0);
+        let res = grow_hash_table_cancellable(&ctx, &abort, &mut set, &mut mem, |&x| {
+            let n = migrated.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 500 {
+                cancel.store(true, Ordering::Release);
+            }
+            value_hash_single(x)
+        });
+        assert!(
+            matches!(res, Err(WorkerErr::Real(Error::Cancelled))),
+            "expected Cancelled from mid-migration poll"
+        );
+        assert!(abort.load(Ordering::Relaxed));
+        assert_eq!(
+            migrated.load(Ordering::Relaxed),
+            REHASH_POLL_STEP,
+            "migration must stop at the first REHASH_POLL_STEP boundary after cancellation"
+        );
+        drop(set);
+        drop(mem);
+        assert_eq!(
+            ctx.live_bytes(),
+            0,
+            "all worker and rehash credit must be released after cancellation"
+        );
+
+        // 2. Peer-abort across parallel partitions mid-migration: worker 0 cancels at 500,
+        // worker 1 aborts via shared `abort` / `cancel` before finishing, and both release
+        // 100% of their credit.
+        let mut raw2 = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        raw2.mem_limit = 16 * 1024 * 1024;
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        raw2.cancel = cancel2.clone();
+        let ctx2 = Arc::new(raw2);
+        ctx2.attach_owner();
+        let mut parts: Vec<(HashTable<Id>, PartMemory)> = (0..2)
+            .map(|p| {
+                let a = AtomicBool::new(false);
+                let mut m = PartMemory::new(&ctx2, base_bytes, true).unwrap();
+                let mut s: HashTable<Id> = HashTable::new();
+                for i in 0..3_584i64 {
+                    grow_hash_table_cancellable(&ctx2, &a, &mut s, &mut m, |&x| {
+                        value_hash_single(x)
+                    })
+                    .unwrap_or_else(|_| panic!("init p={p} i={i}"));
+                    let id = Id::from_i64((p as i64) * 10_000 + i).unwrap();
+                    s.insert_unique(value_hash_single(id), id, |&x| value_hash_single(x));
+                }
+                (s, m)
+            })
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let barrier = Barrier::new(2);
+        let abort2 = AtomicBool::new(false);
+        let results: Vec<std::result::Result<(), WorkerErr>> = pool.install(|| {
+            parts
+                .par_iter_mut()
+                .enumerate()
+                .map(|(p, (s, m))| {
+                    let count = AtomicUsize::new(0);
+                    barrier.wait();
+                    grow_hash_table_cancellable(&ctx2, &abort2, s, m, |&x| {
+                        let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                        if p == 0 && n == 500 {
+                            cancel2.store(true, Ordering::Release);
+                        }
+                        value_hash_single(x)
+                    })
+                })
+                .collect()
+        });
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r, Err(WorkerErr::Real(Error::Cancelled)))),
+            "at least one worker must report Cancelled"
+        );
+        assert!(
+            results.iter().all(Result::is_err),
+            "peer worker must abort rather than silently completing"
+        );
+        drop(parts);
+        assert_eq!(ctx2.live_bytes(), 0);
     }
 
     #[test]
