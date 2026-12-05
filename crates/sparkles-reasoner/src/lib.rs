@@ -736,6 +736,32 @@ fn default_geometries_for_run(
 }
 
 #[cfg(test)]
+thread_local! {
+    static GEO_SCAN_RAW_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct GeoScanProgressGuard;
+
+#[cfg(test)]
+impl Drop for GeoScanProgressGuard {
+    fn drop(&mut self) {
+        GEO_SCAN_RAW_ROWS.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+fn track_geo_scan_raw_rows() -> GeoScanProgressGuard {
+    GEO_SCAN_RAW_ROWS.with(|cell| cell.set(Some(0)));
+    GeoScanProgressGuard
+}
+
+#[cfg(test)]
+fn read_geo_scan_raw_rows() -> usize {
+    GEO_SCAN_RAW_ROWS.with(|cell| cell.get().unwrap_or(0))
+}
+
+#[cfg(test)]
 fn default_geometries(
     base: &facts::Base,
     terms: &Terms,
@@ -757,22 +783,37 @@ fn default_geometries_controlled(
     // feature → its only geometry (`None` once it has a second)
     let mut one: FxHashMap<u64, Option<u64>> = FxHashMap::default();
     let entry = size_of::<(u64, Option<u64>)>();
-    base.for_each_metered(None, Some(has), None, &mut |_| check(), |t| {
-        if !one.contains_key(&t[0])
-            && let Err(e) = room_for_key(&mut held, one.capacity(), one.len(), entry)
-        {
-            refused = Some(e);
-            return false;
-        }
-        one.entry(t[0])
-            .and_modify(|x| {
-                if *x != Some(t[2]) {
-                    *x = None;
+    base.for_each_metered(
+        None,
+        Some(has),
+        None,
+        &mut |rows| {
+            #[cfg(test)]
+            GEO_SCAN_RAW_ROWS.with(|cell| {
+                if let Some(seen) = cell.get() {
+                    cell.set(Some(seen + rows as usize));
                 }
-            })
-            .or_insert(Some(t[2]));
-        true
-    })?;
+            });
+            let _ = rows;
+            check()
+        },
+        |t| {
+            if !one.contains_key(&t[0])
+                && let Err(e) = room_for_key(&mut held, one.capacity(), one.len(), entry)
+            {
+                refused = Some(e);
+                return false;
+            }
+            one.entry(t[0])
+                .and_modify(|x| {
+                    if *x != Some(t[2]) {
+                        *x = None;
+                    }
+                })
+                .or_insert(Some(t[2]));
+            true
+        },
+    )?;
     let mut with_default: FxHashSet<u64> = FxHashSet::default();
     if refused.is_none() {
         base.for_each_metered(None, Some(default), None, &mut |_| check(), |t| {
@@ -880,7 +921,10 @@ fn radix_sort_u64(
     }
     let first = values[0];
     let mut diff_mask = 0u64;
-    for &v in &values[1..] {
+    for (i, &v) in values[1..].iter().enumerate() {
+        if i > 0 && i & 0xFFF == 0 {
+            check()?;
+        }
         diff_mask |= v ^ first;
     }
     if diff_mask == 0 {
@@ -889,7 +933,9 @@ fn radix_sort_u64(
     let tmp_bytes = n
         .checked_mul(size_of::<u64>())
         .ok_or_else(|| budget_overflow(held.budget(), context))?;
-    held.try_grow(tmp_bytes)
+    let mut tmp_held = Held::new(held.budget());
+    tmp_held
+        .try_grow(tmp_bytes)
         .map_err(|e| e.with_context(context.into()))?;
     let mut tmp = vec![0u64; n];
     let mut src_is_values = true;
@@ -904,7 +950,10 @@ fn radix_sort_u64(
         } else {
             (tmp.as_slice(), values.as_mut_slice())
         };
-        for &v in src {
+        for (i, &v) in src.iter().enumerate() {
+            if i > 0 && i & 0xFFF == 0 {
+                check()?;
+            }
             counts[((v >> shift) & 0xff) as usize] += 1;
         }
         let mut sum = 0usize;
@@ -913,7 +962,10 @@ fn radix_sort_u64(
             *c = sum;
             sum += count;
         }
-        for &v in src {
+        for (i, &v) in src.iter().enumerate() {
+            if i & 0xFFF == 0 {
+                check()?;
+            }
             let b = ((v >> shift) & 0xff) as usize;
             dst[counts[b]] = v;
             counts[b] += 1;
@@ -921,23 +973,27 @@ fn radix_sort_u64(
         src_is_values = !src_is_values;
     }
     if !src_is_values {
-        values.copy_from_slice(&tmp);
+        for (dst_chunk, src_chunk) in values.chunks_mut(4096).zip(tmp.chunks(4096)) {
+            check()?;
+            dst_chunk.copy_from_slice(src_chunk);
+        }
     }
     drop(tmp);
-    held.shrink(tmp_bytes);
+    drop(tmp_held);
     Ok(())
 }
 
 /// Sort `triples` ascending by `t[0]` in `O(triples.len())` time using bounded-pass 8-bit
 /// LSD radix sort (skipping uniform byte lanes), charging the single scratch buffer against
-/// `held` and polling `check` each pass. When all `t[0]` values are distinct, this matches
-/// lexicographical `[u64; 3]` order.
+/// `held` and polling `check` throughout each pass. When all `t[0]` values are distinct,
+/// this matches lexicographical `[u64; 3]` order.
 fn radix_sort_triples_by_subject(
     triples: &mut Vec<[u64; 3]>,
     held: &mut Held,
     context: &str,
     mut check: impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    check()?;
     let n = triples.len();
     if n <= 64 {
         triples.sort_unstable();
@@ -945,7 +1001,10 @@ fn radix_sort_triples_by_subject(
     }
     let first = triples[0][0];
     let mut diff_mask = 0u64;
-    for t in &triples[1..] {
+    for (i, t) in triples[1..].iter().enumerate() {
+        if i > 0 && i & 0xFFF == 0 {
+            check()?;
+        }
         diff_mask |= t[0] ^ first;
     }
     if diff_mask == 0 {
@@ -954,7 +1013,9 @@ fn radix_sort_triples_by_subject(
     let tmp_bytes = n
         .checked_mul(size_of::<[u64; 3]>())
         .ok_or_else(|| budget_overflow(held.budget(), context))?;
-    held.try_grow(tmp_bytes)
+    let mut tmp_held = Held::new(held.budget());
+    tmp_held
+        .try_grow(tmp_bytes)
         .map_err(|e| e.with_context(context.into()))?;
     let mut tmp = vec![[0u64; 3]; n];
     let mut src_is_triples = true;
@@ -969,7 +1030,10 @@ fn radix_sort_triples_by_subject(
         } else {
             (tmp.as_slice(), triples.as_mut_slice())
         };
-        for t in src {
+        for (i, t) in src.iter().enumerate() {
+            if i > 0 && i & 0xFFF == 0 {
+                check()?;
+            }
             counts[((t[0] >> shift) & 0xff) as usize] += 1;
         }
         let mut sum = 0usize;
@@ -978,7 +1042,10 @@ fn radix_sort_triples_by_subject(
             *c = sum;
             sum += count;
         }
-        for &t in src {
+        for (i, &t) in src.iter().enumerate() {
+            if i & 0xFFF == 0 {
+                check()?;
+            }
             let b = ((t[0] >> shift) & 0xff) as usize;
             dst[counts[b]] = t;
             counts[b] += 1;
@@ -986,10 +1053,13 @@ fn radix_sort_triples_by_subject(
         src_is_triples = !src_is_triples;
     }
     if !src_is_triples {
-        triples.copy_from_slice(&tmp);
+        for (dst_chunk, src_chunk) in triples.chunks_mut(4096).zip(tmp.chunks(4096)) {
+            check()?;
+            dst_chunk.copy_from_slice(src_chunk);
+        }
     }
     drop(tmp);
-    held.shrink(tmp_bytes);
+    drop(tmp_held);
     Ok(())
 }
 
@@ -1372,6 +1442,7 @@ fn default_geometry_changes_controlled(
 
     let defaults_entry = size_of::<(u64, u64)>();
     let mut restore_flag_rows: Vec<u32> = Vec::new();
+    let mut max_restore_flag_row: Option<u32> = None;
     let staged_defaults = match closure.defaults.as_ref() {
         None => {
             let (now, now_held) =
@@ -1384,7 +1455,12 @@ fn default_geometry_changes_controlled(
                 if i & 0x3FF == 0 {
                     check()?;
                 }
+                let mut skipped = 0usize;
                 while ci < changed.len() && changed[ci] < d[0] {
+                    if skipped > 0 && skipped & 0x3FF == 0 {
+                        check()?;
+                    }
+                    skipped += 1;
                     ci += 1;
                 }
                 if (ci == changed.len() || changed[ci] != d[0])
@@ -1392,6 +1468,7 @@ fn default_geometry_changes_controlled(
                     && !closure.flagged(r)
                 {
                     push_admitted(&mut restore_flag_rows, r, &mut scratch_held, CTX)?;
+                    max_restore_flag_row = Some(max_restore_flag_row.map_or(r, |m| m.max(r)));
                 }
             }
             for (i, d) in then_of.iter().enumerate() {
@@ -1402,6 +1479,7 @@ fn default_geometry_changes_controlled(
                     && !closure.flagged(r)
                 {
                     push_admitted(&mut restore_flag_rows, r, &mut scratch_held, CTX)?;
+                    max_restore_flag_row = Some(max_restore_flag_row.map_or(r, |m| m.max(r)));
                 }
             }
             let then_of_bytes = then_of.capacity() * size_of::<[u64; 3]>();
@@ -1598,7 +1676,7 @@ fn default_geometry_changes_controlled(
     } else {
         CancelIndex::empty(default)
     };
-    let mut removed_idx = if !new.is_empty() && ch.base_removed.iter().any(|t| t[1] == default) {
+    let mut removed_idx = if !new.is_empty() {
         CancelIndex::build(
             &ch.base_removed,
             default,
@@ -1626,7 +1704,7 @@ fn default_geometry_changes_controlled(
     let gone_push_count = gone.len() - gone_cancel_count;
 
     let mut new_cancel_count = 0usize;
-    let mut max_flag_row: Option<u32> = restore_flag_rows.iter().copied().max();
+    let mut max_flag_row: Option<u32> = max_restore_flag_row;
     let mut to_add: Vec<[u64; 3]> = Vec::new();
     for (i, d) in new.iter().enumerate() {
         if i & 0x3FF == 0 {
@@ -6416,6 +6494,7 @@ mod default_geometry_changes_tests {
 
             let budget = Budget::new(Some(non_defaults_heap + defaults_allowance));
             let mut closure = make_dense_closure(s.snapshot(), &budget);
+            let closure_non_defaults_heap = closure.heap_bytes() - old_64_bytes;
 
             // Step 1: delete-only reconciles remove `to_delete` without inserting anything.
             for &(f, g) in &to_delete {
@@ -6466,10 +6545,10 @@ mod default_geometry_changes_tests {
                 "delete-only reconciles must retain full 64-bucket charge"
             );
             assert!(
-                budget.used() >= non_defaults_heap + old_64_bytes,
+                budget.used() >= closure_non_defaults_heap + old_64_bytes,
                 "budget must still charge full 64-bucket table (used={}, min={})",
                 budget.used(),
-                non_defaults_heap + old_64_bytes
+                closure_non_defaults_heap + old_64_bytes
             );
 
             // Step 2: insert 1 new feature on the SAME retained closure & budget.
@@ -7506,8 +7585,10 @@ mod default_geometry_changes_tests {
 
     #[test]
     fn default_geometry_changes_cancellation_polls_filtered_scan_and_large_preparation() {
-        // 1. Filtered-out scan: thousands of rows in an excluded named graph must still
-        //    poll cancellation via `Base::for_each_metered` before the callback runs.
+        // 1. Filtered-out scan: thousands of rows in an excluded named graph must poll
+        //    cancellation mid-scan inside the restored `hasGeometry` property scan
+        //    (`Base::for_each_metered`), aborting after inspecting excluded rows while
+        //    raw rows still remain.
         {
             const EXCLUDED_ROWS: usize = 3_500;
             let store = Store::in_memory(StoreOptions::default());
@@ -7525,91 +7606,10 @@ mod default_geometry_changes_tests {
             txn.insert([f_in, has, g_in, included]).unwrap();
             txn.commit().unwrap();
 
-            // Measure baseline polls for the identical restored run WITHOUT excluded rows,
-            // then compare with the 3,500-excluded-row store to pin cancellation strictly
-            // inside the excluded-graph raw scan (`Base::for_each_metered`).
-            let baseline_polls = {
-                let s0 = Store::in_memory(StoreOptions::default());
-                let mut t0 = s0.write();
-                let (h0, _d0) = geo_preds(&mut t0);
-                let in0 = intern(&mut t0, "http://ex.org/cancel_in");
-                let fi0 = intern(&mut t0, "http://ex.org/incl_f");
-                let gi0 = intern(&mut t0, "http://ex.org/incl_g");
-                t0.insert([fi0, h0, gi0, in0]).unwrap();
-                t0.commit().unwrap();
-                let snap0 = s0.snapshot();
-                let b0 = Budget::new(Some(4 << 20));
-                let terms0 = Terms::new_in(snap0.clone(), &b0).unwrap();
-                let base0 = facts::Base::new(snap0, &[in0]).unwrap();
-                let graph0 = graph::Graph::with_base_in(Arc::new(base0), &b0).unwrap();
-                let mut c0 = incremental::Closure::new(graph0, terms0).unwrap();
-                c0.defaults = None;
-                c0.put_lookups(lookups::Lookups::new(&b0, 0));
-                c0.settle().unwrap();
-                let base0_arc = c0.graph.base_arc().unwrap();
-                let mut ch0 = maintain::Changes {
-                    base_added: vec![[fi0.0, h0.0, gi0.0]],
-                    ..Default::default()
-                };
-                let mut n = 0usize;
-                let (_t, th) =
-                    default_geometry_changes_controlled(&base0_arc, &mut c0, &mut ch0, &b0, || {
-                        n += 1;
-                        Ok(())
-                    })
-                    .unwrap();
-                drop(th);
-                drop(base0_arc);
-                drop(c0);
-                n
-            };
-
             let snap = store.snapshot();
             let budget = Budget::new(Some(4 << 20));
             let terms = Terms::new_in(snap.clone(), &budget).unwrap();
             let base = facts::Base::new(snap.clone(), &[included]).unwrap();
-
-            // Count full polls with 3,500 excluded rows in the restored scan; the extra
-            // polls (>= EXCLUDED_ROWS / 1,024 == 3) come exclusively from raw-row metering.
-            let mut full_excluded_polls = 0usize;
-            {
-                let terms_p = Terms::new_in(snap.clone(), &budget).unwrap();
-                let base_p = facts::Base::new(snap.clone(), &[included]).unwrap();
-                let graph_p = graph::Graph::with_base_in(Arc::new(base_p), &budget).unwrap();
-                let mut c_p = incremental::Closure::new(graph_p, terms_p).unwrap();
-                c_p.defaults = None;
-                c_p.put_lookups(lookups::Lookups::new(&budget, 0));
-                c_p.settle().unwrap();
-                let base_p_arc = c_p.graph.base_arc().unwrap();
-                let mut ch_p = maintain::Changes {
-                    base_added: vec![[f_in.0, has.0, g_in.0]],
-                    ..Default::default()
-                };
-                let (_t, th) = default_geometry_changes_controlled(
-                    &base_p_arc,
-                    &mut c_p,
-                    &mut ch_p,
-                    &budget,
-                    || {
-                        full_excluded_polls += 1;
-                        Ok(())
-                    },
-                )
-                .unwrap();
-                drop(th);
-                drop(base_p_arc);
-                drop(c_p);
-            }
-            let extra_raw_scan_polls = full_excluded_polls.saturating_sub(baseline_polls);
-            assert!(
-                extra_raw_scan_polls >= 3,
-                "expected >= 3 extra metered polls across 3,500 excluded rows (baseline={baseline_polls}, full={full_excluded_polls})"
-            );
-
-            // Cancel strictly inside the excluded-graph raw scan: after at least one
-            // excluded-row metered batch and before the scan completes.
-            let cancel_at = full_excluded_polls - extra_raw_scan_polls + 1;
-            assert!(cancel_at < full_excluded_polls);
             let graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
             let mut closure = incremental::Closure::new(graph, terms).unwrap();
             closure.defaults = None;
@@ -7622,39 +7622,44 @@ mod default_geometry_changes_tests {
             };
             let used_before = budget.used();
             let added_before = ch.base_added.clone();
-            let mut polls = 0usize;
+
+            let _scan_guard = track_geo_scan_raw_rows();
             let err = default_geometry_changes_controlled(
                 &base_arc,
                 &mut closure,
                 &mut ch,
                 &budget,
                 || {
-                    polls += 1;
-                    if polls >= cancel_at {
+                    if read_geo_scan_raw_rows() >= 1_024 {
                         anyhow::bail!("reasoning cancelled");
                     }
                     Ok(())
                 },
             )
-            .expect_err("filtered-out scan must abort on cancellation");
+            .expect_err("filtered-out scan must abort mid-scan on cancellation");
+            let seen = read_geo_scan_raw_rows();
             assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
-            assert_eq!(polls, cancel_at);
             assert!(
-                base_arc.scans() >= 1,
-                "cancellation must occur after entering the raw excluded-graph scan"
+                (1_024..EXCLUDED_ROWS).contains(&seen),
+                "expected cancellation strictly inside the excluded-graph raw scan (1024 <= seen < {EXCLUDED_ROWS}), got seen={seen}"
             );
             assert!(closure.defaults.is_none());
             assert_eq!(ch.base_added, added_before);
             assert_eq!(budget.used(), used_before);
+            drop(_scan_guard);
             drop(base_arc);
             drop(closure);
             assert_eq!(budget.used(), 0);
         }
 
-        // 2. Large preparation stage: shard copy + order sort/merge (`compact::sorted_controlled`
-        //    and `compact::merged_controlled`) poll cancellation mid-preparation without
-        //    mutating live graph state, and retry identically.
+        // 2. Large preparation stage: dead-row `ids` recount, dead-row merge compaction
+        //    (`compact::merged_controlled`), dropped-key ghost construction, and new-batch
+        //    sorting (`compact::sorted_controlled`) each poll cancellation mid-loop with
+        //    work remaining, preserve live graph/defaults/change state, and retry identically.
         {
+            const SEED_PER_RUN: usize = 1_500;
+            const SEED_TOTAL: usize = SEED_PER_RUN * 2;
+            const SEED_DEAD: usize = 1_200; // 1200 * 4 >= 3000 -> triggers ids_retain_alive + ghost compaction
             const BATCH: usize = 1_500;
             let store = Store::in_memory(StoreOptions::default());
             let mut txn = store.write();
@@ -7666,10 +7671,8 @@ mod default_geometry_changes_tests {
                 txn.insert([Id(f), has, Id(g), Id::DEFAULT_GRAPH]).unwrap();
                 pairs.push((f, g));
             }
-            // Seed two existing runs below the compaction floor so `prepare_batch` also
-            // exercises `compact::merged_controlled` during preparation.
-            let mut seed_runs = Vec::with_capacity(600);
-            for i in 0..600 {
+            let mut seed_runs = Vec::with_capacity(SEED_TOTAL);
+            for i in 0..SEED_TOTAL {
                 let f = intern(&mut txn, &format!("http://ex.org/large_seed_f/{i}")).0;
                 let g = intern(&mut txn, &format!("http://ex.org/large_seed_g/{i}")).0;
                 seed_runs.push([f, default.0, g]);
@@ -7681,13 +7684,18 @@ mod default_geometry_changes_tests {
                 let terms = Terms::new_in(snap.clone(), budget).unwrap();
                 let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
                 let mut graph = graph::Graph::with_base_in(Arc::new(base), budget).unwrap();
-                // Two runs + floor = u32::MAX triggers `Order::compaction` during `prepare_batch`.
+                // Two runs + >=25% killed rows + floor = u32::MAX exercises ids recount,
+                // dead-row merge compaction, dropped-key ghost construction, and batch sort.
                 graph
-                    .try_add_batch(seed_runs[..300].iter().copied())
+                    .try_add_batch(seed_runs[..SEED_PER_RUN].iter().copied())
                     .unwrap();
                 graph
-                    .try_add_batch(seed_runs[300..].iter().copied())
+                    .try_add_batch(seed_runs[SEED_PER_RUN..].iter().copied())
                     .unwrap();
+                for row in 0..(SEED_DEAD / 2) {
+                    assert!(graph.kill(&seed_runs[row]).unwrap());
+                    assert!(graph.kill(&seed_runs[SEED_PER_RUN + row]).unwrap());
+                }
                 graph.set_compaction_floor(u32::MAX);
                 let mut closure = incremental::Closure::new(graph, terms).unwrap();
                 closure.defaults =
@@ -7701,104 +7709,324 @@ mod default_geometry_changes_tests {
                 ..Default::default()
             };
 
-            // Measure exact `prepare_batch` poll count on the same batch so we can pin
-            // cancellation strictly inside `prepare_batch` (after shard staging and inside
-            // order compaction / sorting).
-            let mut prepare_polls = 0usize;
-            {
-                let b_p = Budget::new(Some(8 << 20));
-                let c_p = make_large_closure(&b_p);
-                let mut to_add_sorted: Vec<[u64; 3]> =
-                    pairs.iter().map(|&(f, g)| [f, default.0, g]).collect();
-                to_add_sorted.sort_unstable_by_key(|t| t[0]);
-                let prepared = c_p
-                    .graph
-                    .prepare_batch(&to_add_sorted, None, None, "", &mut || {
-                        prepare_polls += 1;
-                        Ok(())
-                    })
-                    .unwrap();
-                drop(prepared);
-                drop(c_p);
-                assert_eq!(b_p.used(), 0);
-            }
-            assert!(
-                prepare_polls >= 12,
-                "expected multiple cancellation polls inside prepare_batch order merge/sort, got {prepare_polls}"
-            );
-
-            let ref_budget = Budget::new(Some(8 << 20));
+            let ref_budget = Budget::new(Some(16 << 20));
             let mut ref_closure = make_large_closure(&ref_budget);
             let ref_base = ref_closure.graph.base_arc().unwrap();
             let mut ref_ch = make_ch();
-            let mut total_polls = 0usize;
+            let _ref_guard = tier::track_order_prep_progress();
             let (ref_touched, ref_th) = default_geometry_changes_controlled(
                 &ref_base,
                 &mut ref_closure,
                 &mut ref_ch,
                 &ref_budget,
-                || {
-                    total_polls += 1;
-                    Ok(())
-                },
+                || Ok(()),
             )
             .unwrap();
+            let total = tier::read_order_prep_progress();
+            drop(_ref_guard);
+            assert_eq!(
+                total.recount_visited, SEED_TOTAL,
+                "expected full dead-row ids recount across {SEED_TOTAL} seed rows"
+            );
+            assert!(
+                total.merge_ticks >= 4,
+                "expected multiple merge compaction polls, got {}",
+                total.merge_ticks
+            );
+            assert!(
+                total.ghost_ticks >= 4,
+                "expected multiple ghost construction polls, got {}",
+                total.ghost_ticks
+            );
+            assert!(
+                total.sort_ticks >= 4,
+                "expected multiple batch sort polls, got {}",
+                total.sort_ticks
+            );
             let ref_live: Vec<([u64; 3], bool)> = ref_closure.live().collect();
             drop(ref_th);
             drop(ref_base);
             drop(ref_closure);
             assert_eq!(ref_budget.used(), 0);
 
-            // `prepare_batch` occupies `[prepare_start, total_polls - 1)` (the final poll
-            // at `total_polls` is the pre-publish check). Cancel midway inside `prepare_batch`.
-            let prepare_start = total_polls - prepare_polls - 1;
-            let cancel_at = prepare_start + prepare_polls / 2;
-            assert!(cancel_at > prepare_start && cancel_at < total_polls - 1);
-            let budget = Budget::new(Some(8 << 20));
-            let mut closure = make_large_closure(&budget);
-            let base = closure.graph.base_arc().unwrap();
-            let mut ch = make_ch();
-            let used_before = budget.used();
-            let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
-            let len_before = closure.graph.len();
-            let heap_before = closure.graph.heap_bytes();
-            let removed_before = ch.base_removed.clone();
+            #[derive(Clone, Copy)]
+            enum Stage {
+                Recount,
+                Merge,
+                Ghost,
+                Sort,
+            }
+            for (name, stage) in [
+                ("ids recount", Stage::Recount),
+                ("dead-row merge compaction", Stage::Merge),
+                ("dropped-key ghost construction", Stage::Ghost),
+                ("new-batch sort", Stage::Sort),
+            ] {
+                let budget = Budget::new(Some(16 << 20));
+                let mut closure = make_large_closure(&budget);
+                let base = closure.graph.base_arc().unwrap();
+                let mut ch = make_ch();
+                let used_before = budget.used();
+                let live_before: Vec<([u64; 3], bool)> = closure.live().collect();
+                let len_before = closure.graph.len();
+                let heap_before = closure.graph.heap_bytes();
+                let removed_before = ch.base_removed.clone();
 
-            let mut polls = 0usize;
-            let err =
-                default_geometry_changes_controlled(&base, &mut closure, &mut ch, &budget, || {
-                    polls += 1;
-                    if polls >= cancel_at {
-                        anyhow::bail!("reasoning cancelled");
+                let _prep_guard = tier::track_order_prep_progress();
+                let err = default_geometry_changes_controlled(
+                    &base,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    || {
+                        let p = tier::read_order_prep_progress();
+                        let hit = match stage {
+                            Stage::Recount => p.recount_visited >= 1_024,
+                            Stage::Merge => p.merge_ticks >= 2,
+                            Stage::Ghost => p.ghost_ticks >= 2,
+                            Stage::Sort => p.sort_ticks >= 2,
+                        };
+                        if hit {
+                            anyhow::bail!("reasoning cancelled");
+                        }
+                        Ok(())
+                    },
+                )
+                .expect_err("cancellation mid-preparation stage must abort");
+                let p = tier::read_order_prep_progress();
+                drop(_prep_guard);
+
+                assert!(
+                    err.to_string().contains("reasoning cancelled"),
+                    "{name}: {err:#}"
+                );
+                let (done, limit) = match stage {
+                    Stage::Recount => (p.recount_visited, total.recount_visited),
+                    Stage::Merge => (p.merge_ticks, total.merge_ticks),
+                    Stage::Ghost => (p.ghost_ticks, total.ghost_ticks),
+                    Stage::Sort => (p.sort_ticks, total.sort_ticks),
+                };
+                assert!(
+                    done > 0 && done < limit,
+                    "{name}: expected cancellation mid-loop (0 < done < {limit}), got done={done} (progress={p:?}, total={total:?})"
+                );
+                match stage {
+                    Stage::Recount => {
+                        assert_eq!(p.merge_ticks, 0, "{name}");
+                        assert_eq!(p.ghost_ticks, 0, "{name}");
+                        assert_eq!(p.sort_ticks, 0, "{name}");
                     }
-                    Ok(())
-                })
-                .expect_err("cancellation inside large prepare_batch must abort");
-            assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
-            assert_eq!(polls, cancel_at);
-            assert!(
-                budget.peak() > used_before + BATCH * size_of::<[u64; 3]>(),
-                "cancellation must occur after staging into prepare_batch order indexing (peak={}, used_before={used_before})",
-                budget.peak()
-            );
-            assert_eq!(closure.graph.len(), len_before);
-            assert_eq!(closure.graph.heap_bytes(), heap_before);
-            assert_eq!(closure.live().collect::<Vec<_>>(), live_before);
-            assert_eq!(ch.base_removed, removed_before);
-            assert_eq!(budget.used(), used_before);
+                    Stage::Merge => {
+                        assert_eq!(p.ghost_ticks, 0, "{name}");
+                        assert_eq!(p.sort_ticks, 0, "{name}");
+                    }
+                    Stage::Ghost => {
+                        assert_eq!(p.sort_ticks, 0, "{name}");
+                    }
+                    Stage::Sort => {}
+                }
+                assert_eq!(closure.graph.len(), len_before, "{name}");
+                assert_eq!(closure.graph.heap_bytes(), heap_before, "{name}");
+                assert_eq!(closure.live().collect::<Vec<_>>(), live_before, "{name}");
+                assert_eq!(ch.base_removed, removed_before, "{name}");
+                assert_eq!(budget.used(), used_before, "{name}");
 
-            let (retry_touched, retry_th) = default_geometry_changes(
-                &base,
+                let (retry_touched, retry_th) = default_geometry_changes(
+                    &base,
+                    &mut closure,
+                    &mut ch,
+                    &budget,
+                    &ReasonOptions::default(),
+                )
+                .expect("retry after preparation cancellation must succeed");
+                assert_eq!(retry_touched, ref_touched, "{name}");
+                assert_eq!(closure.live().collect::<Vec<_>>(), ref_live, "{name}");
+                drop(retry_th);
+                drop(base);
+                drop(closure);
+                assert_eq!(budget.used(), 0, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_geometry_changes_cancellation_polls_radix_sort_flag_merge_and_withdrawals() {
+        // 1. `radix_sort_u64` polls inside diff-mask (including uniform early return),
+        //    counting, scatter, and chunked copy-back, releasing scratch budget on error.
+        {
+            const N: usize = 9_000;
+            let budget = Budget::new(Some(4 << 20));
+            let mut held = Held::new(&budget);
+            let mut uniform = vec![42u64; N];
+            let mut uniform_polls = 0usize;
+            radix_sort_u64(&mut uniform, &mut held, "", &mut || {
+                uniform_polls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                uniform_polls >= 3,
+                "expected multiple polls across {N} uniform u64 values, got {uniform_polls}"
+            );
+
+            // 3 active byte lanes (shifts 0, 8, 16) so final chunked copy-back runs.
+            let make_vals = || -> Vec<u64> {
+                (0..N as u64)
+                    .rev()
+                    .map(|i| ((i & 0xFF) << 16) | i)
+                    .collect()
+            };
+            let mut vals = make_vals();
+            let mut total_polls = 0usize;
+            radix_sort_u64(&mut vals, &mut held, "", &mut || {
+                total_polls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert!(vals.windows(2).all(|w| w[0] <= w[1]));
+            assert!(
+                total_polls >= 12,
+                "expected periodic polls across radix_sort_u64 passes, got {total_polls}"
+            );
+            // Cancel near the end (inside final copy-back) and verify scratch budget cleanup.
+            let mut vals2 = make_vals();
+            let mut polls = 0usize;
+            let err = radix_sort_u64(&mut vals2, &mut held, "", &mut || {
+                polls += 1;
+                if polls >= total_polls {
+                    anyhow::bail!("reasoning cancelled");
+                }
+                Ok(())
+            })
+            .expect_err("radix_sort_u64 must abort on cancellation");
+            assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+            assert_eq!(budget.used(), 0);
+        }
+
+        // 2. `radix_sort_triples_by_subject` polls across all passes and copy-back.
+        {
+            const N: usize = 9_000;
+            let budget = Budget::new(Some(4 << 20));
+            let mut held = Held::new(&budget);
+            let make_triples = || -> Vec<[u64; 3]> {
+                (0..N as u64)
+                    .rev()
+                    .map(|i| [((i & 0xFF) << 16) | i, 7, i + 1])
+                    .collect()
+            };
+            let mut triples = make_triples();
+            let mut total_polls = 0usize;
+            radix_sort_triples_by_subject(&mut triples, &mut held, "", || {
+                total_polls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert!(triples.windows(2).all(|w| w[0][0] <= w[1][0]));
+            assert!(
+                total_polls >= 12,
+                "expected periodic polls across radix_sort_triples_by_subject passes, got {total_polls}"
+            );
+            let mut triples2 = make_triples();
+            let mut polls = 0usize;
+            let err = radix_sort_triples_by_subject(&mut triples2, &mut held, "", || {
+                polls += 1;
+                if polls >= total_polls {
+                    anyhow::bail!("reasoning cancelled");
+                }
+                Ok(())
+            })
+            .expect_err("radix_sort_triples_by_subject must abort on cancellation");
+            assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+            assert_eq!(budget.used(), 0);
+        }
+
+        // 3. Restored flag-restoration merge inner advance (`changed[ci] < d[0]`) and
+        //    `hasGeometry`-only large `base_removed` withdrawal scan both poll cancellation.
+        {
+            const SMALL_CHANGED: usize = 2_500;
+            let store = Store::in_memory(StoreOptions::default());
+            let mut txn = store.write();
+            let (has, default) = geo_preds(&mut txn);
+            let mut removed_has = Vec::with_capacity(SMALL_CHANGED);
+            for i in 0..SMALL_CHANGED {
+                let f = intern(&mut txn, &format!("http://ex.org/small_chg_f/{i}")).0;
+                let g = intern(&mut txn, &format!("http://ex.org/small_chg_g/{i}")).0;
+                removed_has.push([f, has.0, g]);
+            }
+            // Interned last so `f_hi > all small_chg_f` (forces `changed[ci] < d[0]` to skip
+            // all 2,500 entries in one inner while-loop when `now` contains `f_hi`), plus
+            // `f_new` which produces a `new` default so `CancelIndex::build` scans `base_removed`.
+            let f_hi = intern(&mut txn, "http://ex.org/hi_unchanged_f");
+            let g_hi = intern(&mut txn, "http://ex.org/hi_unchanged_g");
+            txn.insert([f_hi, has, g_hi, Id::DEFAULT_GRAPH]).unwrap();
+            let f_new = intern(&mut txn, "http://ex.org/new_default_f");
+            let g_new = intern(&mut txn, "http://ex.org/new_default_g");
+            txn.insert([f_new, has, g_new, Id::DEFAULT_GRAPH]).unwrap();
+            txn.commit().unwrap();
+            let snap = store.snapshot();
+
+            let budget = Budget::new(Some(8 << 20));
+            let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+            let base = facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+            let mut graph = graph::Graph::with_base_in(Arc::new(base), &budget).unwrap();
+            graph
+                .try_add_batch(std::iter::once([f_hi.0, default.0, g_hi.0]))
+                .unwrap();
+            let mut closure = incremental::Closure::new(graph, terms).unwrap();
+            closure.defaults = None;
+            closure.put_lookups(lookups::Lookups::new(&budget, 0));
+            closure.settle().unwrap();
+            let base_arc = closure.graph.base_arc().unwrap();
+
+            let mut ch = maintain::Changes {
+                base_added: vec![[f_new.0, has.0, g_new.0]],
+                base_removed: removed_has.clone(),
+                ..Default::default()
+            };
+            // Verify `CancelIndex::build` itself cancels mid-scan across a large
+            // `hasGeometry`-only removal vector (no unchecked `.any()` prefilter).
+            {
+                let mut scratch = Held::new(&budget);
+                let mut polls = 0usize;
+                let err =
+                    CancelIndex::build(&removed_has, default.0, &mut scratch, "", &mut || {
+                        polls += 1;
+                        if polls >= 2 {
+                            anyhow::bail!("reasoning cancelled");
+                        }
+                        Ok(())
+                    })
+                    .err()
+                    .expect("CancelIndex::build must cancel mid-scan on hasGeometry-only removals");
+                assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+                assert_eq!(polls, 2);
+                drop(scratch);
+            }
+            let mut total_polls = 0usize;
+            let (touched, th) = default_geometry_changes_controlled(
+                &base_arc,
                 &mut closure,
                 &mut ch,
                 &budget,
-                &ReasonOptions::default(),
+                || {
+                    total_polls += 1;
+                    Ok(())
+                },
             )
-            .expect("retry after large-preparation cancellation must succeed");
-            assert_eq!(retry_touched, ref_touched);
-            assert_eq!(closure.live().collect::<Vec<_>>(), ref_live);
-            drop(retry_th);
-            drop(base);
+            .unwrap();
+            assert_eq!(touched.len(), SMALL_CHANGED + 1);
+            assert_eq!(touched.last(), Some(&[f_new.0, default.0, g_new.0]));
+            assert!(
+                closure.flagged(
+                    closure
+                        .graph
+                        .position(&[f_hi.0, default.0, g_hi.0])
+                        .unwrap()
+                )
+            );
+            assert!(total_polls > SMALL_CHANGED);
+            drop(th);
+            drop(base_arc);
             drop(closure);
             assert_eq!(budget.used(), 0);
         }

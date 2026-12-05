@@ -1008,12 +1008,16 @@ impl Tier {
                     let mut alive = 0usize;
                     for (i, &id) in r.ids.iter().enumerate() {
                         if i & 0x3FF == 0 {
+                            #[cfg(test)]
+                            bump_order_prep(|p| p.recount_visited = i);
                             check()?;
                         }
                         if keep(id) {
                             alive += 1;
                         }
                     }
+                    #[cfg(test)]
+                    bump_order_prep(|p| p.recount_visited = r.ids.len());
                     alive
                 } else {
                     r.ids.len()
@@ -1242,6 +1246,14 @@ fn prepare_order_update(
         commit_held
             .try_grow(run_max_bytes)
             .map_err(|e| e.with_context(stage_ctx()))?;
+        #[cfg(test)]
+        let mut merge_check = || {
+            bump_order_prep(|p| p.merge_ticks += 1);
+            check()
+        };
+        #[cfg(test)]
+        let run = compact::merged_controlled(runs, existing_key, keep, &mut merge_check)?;
+        #[cfg(not(test))]
         let run = compact::merged_controlled(runs, existing_key, keep, check)?;
         let run_actual_bytes = run.heap_bytes();
         if run_max_bytes > run_actual_bytes {
@@ -1253,7 +1265,23 @@ fn prepare_order_update(
             scratch_held
                 .try_grow(gone_bytes)
                 .map_err(|e| e.with_context(stage_ctx()))?;
-            let gone = compact::dropped_keys_controlled(runs, existing_key, keep, dropped, check)?;
+            #[cfg(test)]
+            let mut gone = {
+                let mut ghost_check = || {
+                    bump_order_prep(|p| p.ghost_ticks += 1);
+                    check()
+                };
+                compact::dropped_keys_controlled(
+                    runs,
+                    existing_key,
+                    keep,
+                    dropped,
+                    &mut ghost_check,
+                )?
+            };
+            #[cfg(not(test))]
+            let mut gone =
+                compact::dropped_keys_controlled(runs, existing_key, keep, dropped, check)?;
             let still_held = |k: u64| {
                 run.holds(k, existing_key)
                     || order.runs()[..which.start]
@@ -1263,15 +1291,21 @@ fn prepare_order_update(
                         .iter()
                         .any(|r| r.holds(k, existing_key))
             };
+            // Compact `gone` in place so each key is checked with `still_held` at most once.
             let mut fresh_ghosts = 0usize;
-            for (i, &k) in gone.iter().enumerate() {
-                if i & 0x3FF == 0 {
+            for read in 0..gone.len() {
+                if read & 0x3FF == 0 {
+                    #[cfg(test)]
+                    bump_order_prep(|p| p.ghost_ticks += 1);
                     check()?;
                 }
+                let k = gone[read];
                 if !still_held(k) {
+                    gone[fresh_ghosts] = k;
                     fresh_ghosts += 1;
                 }
             }
+            gone.truncate(fresh_ghosts);
             let merged_ghosts = if fresh_ghosts > 0 {
                 let cap_len = order.ghosts().len() + fresh_ghosts;
                 commit_held
@@ -1284,17 +1318,11 @@ fn prepare_order_update(
                 let mut merge_ticks = 0usize;
                 loop {
                     if merge_ticks & 0x3FF == 0 {
+                        #[cfg(test)]
+                        bump_order_prep(|p| p.ghost_ticks += 1);
                         check()?;
                     }
                     merge_ticks += 1;
-                    let mut skipped = 0usize;
-                    while ni < gone.len() && still_held(gone[ni]) {
-                        if skipped & 0x3FF == 0 {
-                            check()?;
-                        }
-                        skipped += 1;
-                        ni += 1;
-                    }
                     match (old_ghosts.get(oi).copied(), gone.get(ni).copied()) {
                         (Some(a), Some(b)) if a < b => {
                             all_ghosts.push(a);
@@ -1350,14 +1378,23 @@ fn prepare_order_update(
     commit_held
         .try_grow(Run::bytes_for(n))
         .map_err(|e| e.with_context(stage_ctx()))?;
+    #[cfg(test)]
+    let mut sort_check = || {
+        bump_order_prep(|p| p.sort_ticks += 1);
+        check()
+    };
+    #[cfg(test)]
+    let sort_check_ref: &mut dyn FnMut() -> anyhow::Result<()> = &mut sort_check;
+    #[cfg(not(test))]
+    let sort_check_ref: &mut dyn FnMut() -> anyhow::Result<()> = check;
     let (run, fresh) = match (existing, &compact) {
-        (None, _) => compact::sorted_controlled(new_ids, new_key, true, &|_| true, check)?,
+        (None, _) => compact::sorted_controlled(new_ids, new_key, true, &|_| true, sort_check_ref)?,
         (Some(order), None) => compact::sorted_controlled(
             new_ids,
             new_key,
             order.is_new(),
             &|k| !order.holds(k, existing_key),
-            check,
+            sort_check_ref,
         )?,
         (Some(order), Some(pc)) => {
             let ghosts = pc.new_ghosts.as_deref().unwrap_or(order.ghosts());
@@ -1377,7 +1414,7 @@ fn prepare_order_update(
                             .any(|r| r.holds(k, existing_key))
                         || ghosts.binary_search(&k).is_ok())
                 },
-                check,
+                sort_check_ref,
             )?
         }
     };
@@ -1423,6 +1460,53 @@ fn apply_order_update(order: &mut Order, update: PreparedOrderUpdate) -> usize {
     }
     order.push(update.run, update.fresh);
     dropped
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct OrderPrepProgress {
+    pub recount_visited: usize,
+    pub merge_ticks: usize,
+    pub ghost_ticks: usize,
+    pub sort_ticks: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static ORDER_PREP_PROGRESS: std::cell::Cell<Option<OrderPrepProgress>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[inline]
+fn bump_order_prep(f: impl FnOnce(&mut OrderPrepProgress)) {
+    ORDER_PREP_PROGRESS.with(|cell| {
+        if let Some(mut progress) = cell.get() {
+            f(&mut progress);
+            cell.set(Some(progress));
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) struct OrderPrepProgressGuard;
+
+#[cfg(test)]
+impl Drop for OrderPrepProgressGuard {
+    fn drop(&mut self) {
+        ORDER_PREP_PROGRESS.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn track_order_prep_progress() -> OrderPrepProgressGuard {
+    ORDER_PREP_PROGRESS.with(|cell| cell.set(Some(OrderPrepProgress::default())));
+    OrderPrepProgressGuard
+}
+
+#[cfg(test)]
+pub(crate) fn read_order_prep_progress() -> OrderPrepProgress {
+    ORDER_PREP_PROGRESS.with(|cell| cell.get().unwrap_or_default())
 }
 
 /// Merge the runs the order's policy names below `floor`, or with `all` every run
