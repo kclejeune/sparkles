@@ -349,7 +349,7 @@ impl KeyFilter {
                         _ => "",
                     };
                     let strings = const_str(p)?.len().saturating_add(flags.len());
-                    return Some((strings as u64).saturating_mul(4).saturating_add(4096));
+                    return Some((strings as u64).saturating_mul(8).saturating_add(4096));
                 }
                 _ => return None,
             };
@@ -681,14 +681,16 @@ impl BoundKeyFilter<'_> {
         };
         if let Some(bp) = block_pf {
             let mut blocks_checked = 0usize;
+            let mut bytes_since_check = 0usize;
+            let mut poll = || ctx.check();
             vocab.get_sorted_checked_filtered(
                 payloads,
                 |b, raw| {
                     if blocks_checked.is_multiple_of(256) {
-                        ctx.check()?;
+                        poll()?;
                     }
                     blocks_checked += 1;
-                    Ok(bp.may_match_block(b, raw))
+                    bp.may_match_block_checked(b, raw, &mut bytes_since_check, &mut poll)
                 },
                 reserve,
                 on_key,
@@ -740,9 +742,11 @@ fn compatible_bytes(a: Option<KeyLang<'_>>, b: super::value::StringLang<'_>) -> 
 /// key-level and block-level prefiltering.
 const MIN_PREFILTER_BYTES: usize = 3;
 /// Patterns longer than this skip mandatory-literal parsing and fall back to the regex.
-const MAX_PATTERN_BYTES: usize = 4096;
+const MAX_PATTERN_BYTES: usize = 2048;
 /// Maximum parenthesized group nesting depth accepted by the conservative regex parser.
 const MAX_PARSE_DEPTH: usize = 64;
+/// Maximum regex AST steps accepted by the conservative parser before bailing out.
+const MAX_PARSE_NODES: usize = 512;
 /// Maximum byte length retained for one extracted mandatory literal.
 const MAX_LIT_LEN: usize = 256;
 /// Maximum clauses retained in a compiled [`RegexPrefilter`].
@@ -755,6 +759,8 @@ const MAX_TOTAL_LITS: usize = 6;
 const MAX_BLOCK_CHECKS: usize = 3;
 /// Maximum number of raw bytes in an FSST code mask considered selective enough to check.
 const MAX_FSST_MASK_POPCOUNT: u16 = 24;
+/// Byte stride for cooperative cancellation polling while scanning raw front-coded blocks.
+const RAW_BLOCK_POLL_BYTES: usize = 64 << 10;
 
 /// Whether a lowercased ASCII byte `b` has no non-ASCII Unicode simple case-fold partner
 /// under Rust `regex` (`(?i)`).
@@ -1253,6 +1259,7 @@ struct RegexParser<'a> {
     src: &'a str,
     pos: usize,
     depth: usize,
+    nodes: usize,
 }
 
 impl<'a> RegexParser<'a> {
@@ -1261,6 +1268,17 @@ impl<'a> RegexParser<'a> {
             src,
             pos: 0,
             depth: 0,
+            nodes: 0,
+        }
+    }
+
+    #[inline]
+    fn bump_node(&mut self) -> Result<(), ()> {
+        self.nodes += 1;
+        if self.nodes > MAX_PARSE_NODES {
+            Err(())
+        } else {
+            Ok(())
         }
     }
 
@@ -1277,12 +1295,17 @@ impl<'a> RegexParser<'a> {
     }
 
     fn parse_alt(&mut self, flags: &mut ParseFlags, top: bool) -> Result<ExprSummary, ()> {
+        self.bump_node()?;
         let first = self.parse_concat(flags, top)?;
         if self.peek() != Some('|') {
             return Ok(first);
         }
-        let mut branches = vec![first];
+        let mut branches = Vec::with_capacity(MAX_ANY_BRANCHES);
+        branches.push(first);
         while self.peek() == Some('|') {
+            if branches.len() >= MAX_ANY_BRANCHES {
+                return Err(());
+            }
             self.next_char();
             branches.push(self.parse_concat(flags, top)?);
         }
@@ -1328,6 +1351,7 @@ impl<'a> RegexParser<'a> {
     }
 
     fn parse_atom(&mut self, flags: &mut ParseFlags) -> Result<Atom, ()> {
+        self.bump_node()?;
         let Some(c) = self.next_char() else {
             return Err(());
         };
@@ -1479,7 +1503,6 @@ impl<'a> RegexParser<'a> {
             AfterOpen,
             AfterNeg,
         }
-        let mut depth = 1usize;
         let mut start = Start::AfterOpen;
         while let Some(c) = self.next_char() {
             match c {
@@ -1489,13 +1512,10 @@ impl<'a> RegexParser<'a> {
                     }
                     start = Start::None;
                 }
-                '[' => {
-                    depth += 1;
-                    if depth > MAX_PARSE_DEPTH {
-                        return Err(());
-                    }
-                    start = Start::AfterOpen;
-                }
+                // An unescaped `[` inside a character class can be either a nested/POSIX
+                // class opener or a literal range endpoint (e.g. `[A-[]`). Decline
+                // extraction conservatively rather than risking a mis-matched `]`.
+                '[' => return Err(()),
                 '^' if start == Start::AfterOpen => {
                     start = Start::AfterNeg;
                 }
@@ -1503,10 +1523,7 @@ impl<'a> RegexParser<'a> {
                     if start != Start::None {
                         start = Start::None;
                     } else {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Ok(());
-                        }
+                        return Ok(());
                     }
                 }
                 _ => {
@@ -1706,30 +1723,33 @@ fn extract_regex_prefilter(
                 clauses: vec![PrefilterClause::Single(lit)],
             });
         }
-        // Extract contiguous ASCII runs from the literal pattern.
-        let mut runs: Vec<LitRun> = Vec::new();
-        let mut cur = Vec::new();
-        for c in pattern.chars() {
+        // Extract the longest contiguous ASCII run from the literal pattern prefix in
+        // bounded space (no unbounded vector of runs).
+        let scan_end = pattern.floor_char_boundary(pattern.len().min(MAX_PATTERN_BYTES));
+        let mut best: Option<LitRun> = None;
+        let mut cur: Vec<u8> = Vec::new();
+        let consider = |best: &mut Option<LitRun>, cur: &mut Vec<u8>| {
+            if cur.len() >= MIN_PREFILTER_BYTES
+                && best.as_ref().is_none_or(|b| cur.len() > b.bytes.len())
+            {
+                *best = Some(LitRun {
+                    bytes: cur.clone(),
+                    icase: true,
+                });
+            }
+            cur.clear();
+        };
+        for c in pattern[..scan_end].chars() {
             if c.is_ascii() {
                 if cur.len() < MAX_LIT_LEN {
                     cur.push((c as u8).to_ascii_lowercase());
                 }
-            } else if cur.len() >= MIN_PREFILTER_BYTES {
-                runs.push(LitRun {
-                    bytes: std::mem::take(&mut cur),
-                    icase: true,
-                });
             } else {
-                cur.clear();
+                consider(&mut best, &mut cur);
             }
         }
-        if cur.len() >= MIN_PREFILTER_BYTES {
-            runs.push(LitRun {
-                bytes: cur,
-                icase: true,
-            });
-        }
-        let best = runs.into_iter().max_by_key(|r| r.bytes.len())?;
+        consider(&mut best, &mut cur);
+        let best = best?;
         let lit = compile_mandatory_lit(&best)?;
         return Some(RegexPrefilter {
             clauses: vec![PrefilterClause::Single(lit)],
@@ -1740,6 +1760,9 @@ fn extract_regex_prefilter(
         return None;
     }
     let translated = super::query_regex::translate_xpath_pattern(pattern, flags)?;
+    if translated.len() > MAX_PATTERN_BYTES * 2 {
+        return None;
+    }
     let mut parser = RegexParser::new(&translated);
     let mut parse_flags = ParseFlags { icase: false };
     let summary = parser.parse_alt(&mut parse_flags, true).ok()?;
@@ -1858,6 +1881,34 @@ impl RawByteCheck {
         }
     }
 
+    #[inline]
+    fn matches_checked<E>(
+        self,
+        raw: &[u8],
+        bytes_since_check: &mut usize,
+        check: &mut impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
+        if raw.len() <= RAW_BLOCK_POLL_BYTES {
+            *bytes_since_check = bytes_since_check.saturating_add(raw.len());
+            if *bytes_since_check >= RAW_BLOCK_POLL_BYTES {
+                check()?;
+                *bytes_since_check = 0;
+            }
+            return Ok(self.matches(raw));
+        }
+        for chunk in raw.chunks(RAW_BLOCK_POLL_BYTES) {
+            *bytes_since_check = bytes_since_check.saturating_add(chunk.len());
+            if *bytes_since_check >= RAW_BLOCK_POLL_BYTES {
+                check()?;
+                *bytes_since_check = 0;
+            }
+            if self.matches(chunk) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn from_mask(mask: [u64; 4], count: u16) -> Option<Self> {
         if count == 0 || count > MAX_FSST_MASK_POPCOUNT {
             return None;
@@ -1913,31 +1964,23 @@ pub(super) struct VocabBlockPrefilter {
 
 impl VocabBlockPrefilter {
     fn compile(kf: &KeyFilter, vocab: &crate::vocab::Vocab) -> Option<Self> {
-        // Each target group is a small set of bytes (1..=8) such that every matching key
-        // must contain at least one byte from the group.
-        let mut groups: Vec<([u8; 8], usize, u8)> = Vec::new();
-        fn push_group(groups: &mut Vec<([u8; 8], usize, u8)>, bytes: &[u8], rarity: u8) {
-            if bytes.is_empty() || bytes.len() > 8 {
-                return;
-            }
-            let mut arr = [0u8; 8];
-            arr[..bytes.len()].copy_from_slice(bytes);
-            groups.push((arr, bytes.len(), rarity));
-        }
-        let push_lit = |groups: &mut Vec<([u8; 8], usize, u8)>, lit: &MandatoryLit| match lit {
-            MandatoryLit::Exact(finder) => {
-                for &b in finder.needle() {
-                    push_group(groups, &[b], byte_rarity(b, false));
-                }
-            }
-            MandatoryLit::AsciiIcase(finder) => {
-                for &b in &finder.needle {
-                    if is_unicode_icase_safe(b) {
-                        if b.is_ascii_alphabetic() {
-                            push_group(groups, &[b, b.to_ascii_uppercase()], byte_rarity(b, true));
-                        } else {
-                            push_group(groups, &[b], byte_rarity(b, true));
-                        }
+        // Deduplicate required bytes on the stack (zero heap allocation even for huge
+        // needles): at most 256 exact bytes, 128 ASCII case-folded bytes, and a small
+        // fixed number of `AnyOf` union groups.
+        let mut exact_seen = [false; 256];
+        let mut exact_count = 0u16;
+        let mut icase_seen = [false; 128];
+        let mut icase_any = false;
+        let mut any_groups = [([0u8; 8], 0usize, 0u8); MAX_CLAUSES * 2];
+        let mut any_len = 0usize;
+
+        let mut mark_exact = |bytes: &[u8]| {
+            for &b in bytes {
+                if !exact_seen[b as usize] {
+                    exact_seen[b as usize] = true;
+                    exact_count += 1;
+                    if exact_count == 256 {
+                        break;
                     }
                 }
             }
@@ -1950,9 +1993,7 @@ impl VocabBlockPrefilter {
                     needle,
                     ..
                 } if needle.len() >= MIN_PREFILTER_BYTES => {
-                    for &b in needle.as_bytes() {
-                        push_group(&mut groups, &[b], byte_rarity(b, false));
-                    }
+                    mark_exact(needle.as_bytes());
                 }
                 Test::Regex {
                     prefilter: Some(pf),
@@ -1960,8 +2001,27 @@ impl VocabBlockPrefilter {
                 } => {
                     for clause in &pf.clauses {
                         match clause {
-                            PrefilterClause::Single(lit) => push_lit(&mut groups, lit),
+                            PrefilterClause::Single(MandatoryLit::Exact(finder)) => {
+                                mark_exact(finder.needle());
+                            }
+                            PrefilterClause::Single(MandatoryLit::AsciiIcase(finder)) => {
+                                for &b in &finder.needle {
+                                    if is_unicode_icase_safe(b) {
+                                        if b.is_ascii_alphabetic() {
+                                            if !icase_seen[b as usize] {
+                                                icase_seen[b as usize] = true;
+                                                icase_any = true;
+                                            }
+                                        } else {
+                                            mark_exact(&[b]);
+                                        }
+                                    }
+                                }
+                            }
                             PrefilterClause::AnyOf(lits) => {
+                                if any_len >= any_groups.len() {
+                                    continue;
+                                }
                                 // Every branch must contribute one safe target byte-set;
                                 // the union must appear in any matching block.
                                 let mut union = [0u8; 8];
@@ -1989,7 +2049,8 @@ impl VocabBlockPrefilter {
                                     }
                                 }
                                 if ok && len > 0 {
-                                    push_group(&mut groups, &union[..len], min_rarity);
+                                    any_groups[any_len] = (union, len, min_rarity);
+                                    any_len += 1;
                                 }
                             }
                         }
@@ -1998,38 +2059,72 @@ impl VocabBlockPrefilter {
                 _ => {}
             }
         }
-        if groups.is_empty() {
+        if exact_count == 0 && !icase_any && any_len == 0 {
             return None;
         }
 
-        let build_checks =
-            |fsst_table: Option<&crate::vocab::fsst::Table>| -> ([RawByteCheck; MAX_BLOCK_CHECKS], u8) {
-                let mut scored: Vec<(u16, u8, RawByteCheck)> = Vec::new();
-                for &(arr, len, rarity) in &groups {
-                    let targets = &arr[..len];
-                    let built = match fsst_table {
-                        Some(t) => {
-                            let (mask, count) = t.raw_byte_mask_for(targets);
-                            RawByteCheck::from_mask(mask, count).map(|c| (c, count))
-                        }
-                        None => RawByteCheck::from_plain_targets(targets),
-                    };
-                    if let Some((check, count)) = built
-                        && !scored.iter().any(|(_, _, existing)| *existing == check)
-                    {
-                        scored.push((count, rarity, check));
+        let build_checks = |fsst_table: Option<&crate::vocab::fsst::Table>| -> (
+            [RawByteCheck; MAX_BLOCK_CHECKS],
+            u8,
+        ) {
+            // Keep the top `MAX_BLOCK_CHECKS` checks in a fixed stack array ordered by
+            // smallest raw-byte popcount first, then highest heuristic rarity.
+            let mut top = [(u16::MAX, 0u8, RawByteCheck::One(0)); MAX_BLOCK_CHECKS];
+            let mut top_len = 0usize;
+            let mut consider = |targets: &[u8], rarity: u8| {
+                let built = match fsst_table {
+                    Some(t) => {
+                        let (mask, count) = t.raw_byte_mask_for(targets);
+                        RawByteCheck::from_mask(mask, count).map(|c| (c, count))
+                    }
+                    None => RawByteCheck::from_plain_targets(targets),
+                };
+                let Some((check, count)) = built else {
+                    return;
+                };
+                if top[..top_len].iter().any(|(_, _, existing)| *existing == check) {
+                    return;
+                }
+                let better = |a: (u16, u8), b: (u16, u8)| {
+                    a.0 < b.0 || (a.0 == b.0 && a.1 > b.1)
+                };
+                let mut pos = top_len;
+                while pos > 0 && better((count, rarity), (top[pos - 1].0, top[pos - 1].1)) {
+                    if pos < MAX_BLOCK_CHECKS {
+                        top[pos] = top[pos - 1];
+                    }
+                    pos -= 1;
+                }
+                if pos < MAX_BLOCK_CHECKS {
+                    top[pos] = (count, rarity, check);
+                    if top_len < MAX_BLOCK_CHECKS {
+                        top_len += 1;
                     }
                 }
-                // Prefer smallest raw-byte popcount (SIMD memchr/memchr2/memchr3), then
-                // highest heuristic rarity.
-                scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-                let mut out = [RawByteCheck::One(0); MAX_BLOCK_CHECKS];
-                let n = scored.len().min(MAX_BLOCK_CHECKS);
-                for (dst, (_, _, check)) in out.iter_mut().zip(scored.into_iter().take(n)) {
-                    *dst = check;
-                }
-                (out, n as u8)
             };
+
+            for (b, &seen) in exact_seen.iter().enumerate() {
+                if seen {
+                    let b = b as u8;
+                    consider(&[b], byte_rarity(b, false));
+                }
+            }
+            for (b, &seen) in icase_seen.iter().enumerate() {
+                if seen {
+                    let b = b as u8;
+                    consider(&[b, b.to_ascii_uppercase()], byte_rarity(b, true));
+                }
+            }
+            for &(arr, len, rarity) in &any_groups[..any_len] {
+                consider(&arr[..len], rarity);
+            }
+
+            let mut out = [RawByteCheck::One(0); MAX_BLOCK_CHECKS];
+            for (dst, (_, _, check)) in out.iter_mut().zip(top.into_iter().take(top_len)) {
+                *dst = check;
+            }
+            (out, top_len as u8)
+        };
 
         let (fsst_split, (table0, table0_len), (table1, table1_len)) = match vocab.fsst_tables() {
             Some(tables) => (
@@ -2059,11 +2154,9 @@ impl VocabBlockPrefilter {
         })
     }
 
-    /// Whether front-coded block `block` with raw bytes `raw` can possibly contain a
-    /// matching key. Returning `false` proves no key in `block` can match.
     #[inline]
-    pub(super) fn may_match_block(&self, block: usize, raw: &[u8]) -> bool {
-        let checks = match self.fsst_split {
+    fn checks_for_block(&self, block: usize) -> &[RawByteCheck] {
+        match self.fsst_split {
             None => &self.table0[..self.table0_len as usize],
             Some(split) => {
                 let start_id = (block * crate::vocab::FC_BLOCK) as u64;
@@ -2074,11 +2167,37 @@ impl VocabBlockPrefilter {
                     &self.table1[..self.table1_len as usize]
                 } else {
                     // At most one block straddles the FSST table split; never skip it.
-                    return true;
+                    &[]
                 }
             }
-        };
-        checks.iter().all(|c| c.matches(raw))
+        }
+    }
+
+    /// Whether front-coded block `block` with raw bytes `raw` can possibly contain a
+    /// matching key, polling `check` every [`RAW_BLOCK_POLL_BYTES`] scanned bytes across
+    /// and within blocks. Returning `Ok(false)` proves no key in `block` can match.
+    #[inline]
+    pub(super) fn may_match_block_checked<E>(
+        &self,
+        block: usize,
+        raw: &[u8],
+        bytes_since_check: &mut usize,
+        check: &mut impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
+        for &c in self.checks_for_block(block) {
+            if !c.matches_checked(raw, bytes_since_check, check)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether front-coded block `block` with raw bytes `raw` can possibly contain a
+    /// matching key. Returning `false` proves no key in `block` can match.
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn may_match_block(&self, block: usize, raw: &[u8]) -> bool {
+        self.checks_for_block(block).iter().all(|c| c.matches(raw))
     }
 }
 
@@ -2741,7 +2860,7 @@ mod tests {
             ("(?-i:ABC).*def", "i"),
             ("(?P<name>foo).*bar", ""),
             ("(?<id>baz).*qux", ""),
-            ("[a-z&&[^c]]+widget[0-9]+", ""),
+            ("[a-z]+widget[0-9]+", ""),
             ("[]a]needle[^]b]", ""),
             ("ünï", ""),
             ("straße", "i"),
@@ -2771,6 +2890,9 @@ mod tests {
             ("(?x)foo # comment", ""),
             ("(?-u)foo", ""),
             ("aaa|bbb|ccc|ddd|eee", ""),
+            ("[A-[]|x]]needle", ""),
+            ("[a-z&&[^c]]+widget[0-9]+", ""),
+            ("[[:alpha:]]+widget", ""),
             ("ab", "q"),
             ("ab", "iq"),
         ] {
@@ -3168,12 +3290,130 @@ mod tests {
     }
 
     #[test]
+    fn char_class_range_open_bracket_declines_extraction_and_matches() {
+        use super::super::Optimizations;
+        use super::super::opt_tests::{run, solutions};
+        use crate::io::{RdfFormat, Source};
+        use crate::store::{Store, StoreOptions};
+
+        // `[` is the upper endpoint of range `A-[`, so `]` closes the class and `|x]]needle`
+        // is a top-level alternation branch; extraction must decline and `"A"` must match.
+        let pattern = "[A-[]|x]]needle";
+        assert!(extract_regex_prefilter(pattern, "", None).is_none());
+        let v = 0;
+        let expr = call(Function::Regex, vec![Expr::Var(v), lit(pattern)]);
+        let kf = KeyFilter::new(&[expr], v).unwrap();
+        let bound = kf.bind();
+        let reference = super::super::query_regex::RegexState::compile(None, pattern, "")
+            .unwrap()
+            .unwrap();
+        for sample in ["A", "B", "[", "x]]needle", "z", "needle", ""] {
+            let k = key(Literal::new_simple_literal(sample).into());
+            let expected = reference.is_match(sample);
+            assert_eq!(kf.test(&k), expected, "sample={sample:?}");
+            assert_eq!(bound.test(&k), expected, "sample={sample:?}");
+        }
+        assert!(kf.test(&key(Literal::new_simple_literal("A").into())));
+
+        // End-to-end SPARQL differential check against unoptimized scalar evaluation.
+        let trig = "@prefix ex: <http://ex.org/> .\n\
+                    ex:s1 ex:v \"A\" .\n\
+                    ex:s2 ex:v \"[\" .\n\
+                    ex:s3 ex:v \"x]]needle\" .\n\
+                    ex:s4 ex:v \"needle\" .\n\
+                    ex:s5 ex:v \"z\" .\n";
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                trig.as_bytes().to_vec(),
+                RdfFormat::TriG,
+                None,
+            )])
+            .unwrap();
+        let q =
+            "SELECT ?s ?v WHERE { ?s ex:v ?v FILTER(REGEX(?v, \"[A-[]|x]]needle\")) } ORDER BY ?s";
+        let fast = run(&store, q, Optimizations::ALL);
+        let slow = run(&store, q, Optimizations::NONE);
+        assert_eq!(solutions(&fast), solutions(&slow));
+        assert_eq!(solutions(&fast).len(), 3);
+    }
+
+    #[test]
+    fn prefilter_construction_bounds_large_needles_and_alternations() {
+        use crate::vocab::{Vocab, VocabWriter};
+
+        // 1 MiB CONTAINS needle deduplicates via fixed `[bool; 256]` stack state.
+        let mut huge_needle = "a".repeat(1 << 20);
+        huge_needle.push('Q');
+        let expr = call(Function::Contains, vec![Expr::Var(0), lit(&huge_needle)]);
+        let kf = KeyFilter::new(&[expr], 0).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = VocabWriter::create(dir.path()).unwrap();
+        let mut keys: Vec<Vec<u8>> = (0..64)
+            .map(|i| key(Literal::new_simple_literal(format!("plain_{i:04}")).into()))
+            .collect();
+        keys.sort();
+        for k in &keys {
+            w.push(k).unwrap();
+        }
+        w.finish().unwrap();
+        let vocab = Vocab::open_codec(dir.path(), false).unwrap();
+
+        let bp = kf
+            .block_prefilter(&vocab)
+            .expect("Q byte should yield a block prefilter");
+        let mut skipped = 0usize;
+        let payloads: Vec<u64> = (0..vocab.len()).collect();
+        vocab
+            .get_sorted_checked_filtered(
+                &payloads,
+                |blk, raw| {
+                    if !bp.may_match_block(blk, raw) {
+                        skipped += 1;
+                        return Ok::<bool, crate::error::Error>(false);
+                    }
+                    Ok(true)
+                },
+                |_| Ok(()),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(skipped, 4, "every block lacking 'Q' must be skipped");
+
+        // Alternation exceeding MAX_ANY_BRANCHES bails immediately without collecting all branches.
+        let mut many_branches = String::new();
+        for i in 0..500 {
+            if i > 0 {
+                many_branches.push('|');
+            }
+            many_branches.push_str(&format!("b{i:03}"));
+        }
+        assert!(extract_regex_prefilter(&many_branches, "", None).is_none());
+
+        // High-node pattern exceeding MAX_PARSE_NODES bails cleanly.
+        let many_nodes = format!("{}needle", "(a)".repeat(600));
+        assert!(extract_regex_prefilter(&many_nodes, "", None).is_none());
+
+        // Long `iq` literal pattern still extracts a bounded prefilter without unbounded runs.
+        let long_iq = format!("{}needle", "abé".repeat(2000));
+        let pf = extract_regex_prefilter(&long_iq, "iq", None);
+        assert!(pf.is_none()); // only 2-byte ASCII runs in first MAX_PATTERN_BYTES
+        let long_iq_hit = format!("needle{}", "abé".repeat(2000));
+        assert!(extract_regex_prefilter(&long_iq_hit, "iq", None).is_some());
+    }
+
+    #[test]
     fn memory_admission_and_cancellation_respected_by_prefiltered_scans() {
         use crate::vocab::{Vocab, VocabWriter};
         let dir = tempfile::tempdir().unwrap();
         let mut b = VocabWriter::create(dir.path()).unwrap();
-        let mut keys: Vec<Vec<u8>> = (0..1024)
-            .map(|i| key(Literal::new_simple_literal(format!("entry_{i:04}")).into()))
+        // 16 front-coded blocks * 16 keys * ~1 KiB unique suffix ≈ 256 KiB raw bytes (< 256
+        // blocks), so byte-bounded polling (64 KiB stride) must fire multiple times mid-scan
+        // even when every block is skipped.
+        let pad = "x".repeat(1024);
+        let mut keys: Vec<Vec<u8>> = (0..256)
+            .map(|i| key(Literal::new_simple_literal(format!("entry_{i:04}_{pad}_{i:04}")).into()))
             .collect();
         keys.sort();
         for k in &keys {
@@ -3197,15 +3437,72 @@ mod tests {
 
         let ctx = super::super::ctx::Ctx::new(store.snapshot());
         let kf = KeyFilter::new(&[expr], 0).unwrap();
-        let bp = kf.block_prefilter(&vocab);
-        assert!(bp.is_some());
-        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let bp = kf.block_prefilter(&vocab).expect("block prefilter");
+
+        // 1. Verify `test_vocab_payloads` polls `ctx.check()` on the 64 KiB byte stride
+        // across consecutive skipped blocks (< 256 blocks total, 0 keys decoded).
+        let before_checks = super::super::ctx::CHECKS.with(std::cell::Cell::get);
         let mut hit = vec![false; payloads.len()];
-        let err = kf
-            .bind()
-            .test_vocab_payloads(&ctx, &vocab, &payloads, bp, &mut hit)
+        kf.bind()
+            .test_vocab_payloads(&ctx, &vocab, &payloads, Some(bp), &mut hit)
+            .unwrap();
+        let polls = super::super::ctx::CHECKS.with(std::cell::Cell::get) - before_checks;
+        assert!(
+            polls >= 4,
+            "expected byte-bounded polls across ~256 KiB of skipped blocks, got {polls}"
+        );
+        assert!(hit.iter().all(|&h| !h));
+
+        // 2. Trigger cancellation mid-scan (on the 2nd byte-stride poll, after skipping
+        // multiple blocks and before reaching the end of the 16-block vocab).
+        let mut blocks_seen = 0usize;
+        let mut decoded_keys = 0usize;
+        let mut poll_calls = 0usize;
+        let mut bytes_since_check = 0usize;
+        let err = vocab
+            .get_sorted_checked_filtered(
+                &payloads,
+                |blk, raw| {
+                    blocks_seen += 1;
+                    let mut poll = || {
+                        poll_calls += 1;
+                        if poll_calls >= 2 {
+                            ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        ctx.check()
+                    };
+                    bp.may_match_block_checked(blk, raw, &mut bytes_since_check, &mut poll)
+                },
+                |_| Ok(()),
+                |_, _| {
+                    decoded_keys += 1;
+                    Ok(())
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, crate::error::Error::Cancelled));
+        assert!(
+            blocks_seen > 1 && blocks_seen < 16,
+            "expected mid-scan stop after skipping some blocks, saw {blocks_seen}/16"
+        );
+        assert_eq!(decoded_keys, 0);
+
+        // 3. Trigger cancellation mid-block inside a single large (256 KiB) raw block.
+        let giant_block = vec![b'a'; 256 << 10];
+        let mut giant_polls = 0usize;
+        let mut giant_bytes = 0usize;
+        let err = bp
+            .may_match_block_checked(0, &giant_block, &mut giant_bytes, &mut || {
+                giant_polls += 1;
+                if giant_polls >= 2 {
+                    Err(crate::error::Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::Cancelled));
+        assert_eq!(giant_polls, 2, "must cancel on 2nd 64 KiB chunk mid-block");
     }
 
     #[test]
