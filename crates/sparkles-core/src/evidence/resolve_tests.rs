@@ -4623,3 +4623,157 @@ fn pending_passages_second_mixed_verification_preserves_uncached_valid_suffix() 
     assert_eq!(total_cached, INITIAL_N + 1);
     rg.pending_passages.assert_invariants();
 }
+
+/// Regression test verifying that if another resolver call (`verify_passage_reference`)
+/// caches a passage in the same view while its already-`Valid` pending slot survives an
+/// interrupted promotion, draining that redundant slot consumes it without reserving or
+/// retaining a second cache charge (even under zero remaining headroom).
+#[test]
+fn pending_passages_already_cached_slot_drains_without_double_charging() {
+    const INITIAL_N: usize = 5;
+    let text = "no-double-charge-when-cached-eagerly";
+    let d_span = Sha256Digest::of_bytes(b"double", &Control::none()).unwrap();
+    let specs_owned: Vec<(String, usize, u64, u64)> = (0..=INITIAL_N)
+        .map(|i| (format!("urn:pass:dedupcache:{i:02}"), 0, 3, 9))
+        .collect();
+    let specs: Vec<(&str, usize, u64, u64, Option<Sha256Digest>)> = specs_owned
+        .iter()
+        .map(|(p, r, st, en)| (p.as_str(), *r, *st, *en, Some(d_span)))
+        .collect();
+    let (s, rev, rends, passages) = build_deferred_passage_fixture(&[text], &specs);
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut r = Resolver::new(Control::with_cancel(cancel_flag.clone()), MEMORY_BYTES).unwrap();
+    for (req_idx, p) in passages.iter().take(INITIAL_N).enumerate() {
+        r.probe_record_with_selection_at(
+            p.as_str(),
+            &s,
+            &s,
+            Some(&all()),
+            p,
+            &[RecordKind::Passage],
+            SelectionRequirements::default(),
+            req_idx,
+        )
+        .unwrap();
+    }
+
+    let prop_digest = Sha256Digest::of_bytes(b"charge", &Control::none()).unwrap();
+    let prop_slice = [ProposedPassage {
+        key: "prop-dedup-cache",
+        revision: &rev,
+        start: 10,
+        end: 16,
+        text_digest: prop_digest,
+        quote: Some("charge"),
+    }];
+
+    // 1. Interrupt mixed promotion at slot 2 so slots 2..INITIAL_N remain live with
+    //    `outcome = Some(PendingOutcome::Valid)` and no entry in `verified_passages`.
+    CANCEL_CACHE_GROW_AT.with(|c| *c.borrow_mut() = Some((2, cancel_flag.clone())));
+    let first =
+        r.verify_proposed_passages_checked(&s, &s, Some(&all()), &rends[0], &prop_slice, INITIAL_N);
+    CANCEL_CACHE_GROW_AT.with(|c| *c.borrow_mut() = None);
+    assert!(matches!(first.result, Err(Error::Cancelled)));
+    assert_eq!(r.next_pending_passage_req_idx(), Some(2));
+
+    // 2. Clear cancellation and eagerly cache `passages[2]` via `verify_passage_reference`
+    //    in the same view, leaving slot 2 live in `pending_passages`.
+    cancel_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    r.verify_passage_reference(
+        passages[2].as_str(),
+        &s,
+        &s,
+        Some(&all()),
+        &passages[2],
+        &rev,
+        &rends[0],
+    )
+    .unwrap();
+
+    // 3. Defer one more passage on the same rendition and complete a second mixed
+    //    verification; slot 2 still survives in `pending_passages`.
+    r.probe_record_with_selection_at(
+        passages[INITIAL_N].as_str(),
+        &s,
+        &s,
+        Some(&all()),
+        &passages[INITIAL_N],
+        &[RecordKind::Passage],
+        SelectionRequirements::default(),
+        INITIAL_N,
+    )
+    .unwrap();
+    r.verify_proposed_passages_checked(&s, &s, Some(&all()), &rends[0], &prop_slice, INITIAL_N + 1)
+        .result
+        .unwrap();
+    assert_eq!(r.next_pending_passage_req_idx(), Some(2));
+
+    let (vk, vidx) = *r
+        .record_graphs
+        .as_ref()
+        .unwrap()
+        .pending_passages
+        .views
+        .keys()
+        .next()
+        .unwrap();
+    let slot2_payload = pending_payload_bytes(
+        r.record_graphs
+            .as_ref()
+            .unwrap()
+            .pending_passages
+            .get_slot((vk, vidx), 2)
+            .unwrap(),
+    );
+    let rg_held_before = r.record_graphs.as_ref().unwrap()._held.bytes();
+    let used_before = r.preparation().inner_used();
+
+    // 4. Drain slot 2 with ZERO remaining headroom: must succeed without reserving a
+    //    duplicate cache charge, keeping `rg._held` unchanged and releasing slot 2's
+    //    queue payload charge.
+    let zero_headroom = r
+        .preparation()
+        .reserve(r.preparation().available_bytes())
+        .unwrap();
+    r.verify_next_pending_passage(&s, &s, Some(&all()))
+        .result
+        .unwrap();
+    drop(zero_headroom);
+
+    let rg = r.record_graphs.as_ref().unwrap();
+    assert_eq!(
+        rg._held.bytes(),
+        rg_held_before,
+        "already-cached slot must not add a second cache charge to rg._held"
+    );
+    assert_eq!(
+        r.preparation().inner_used(),
+        used_before - slot2_payload,
+        "draining already-cached slot must release its pending payload charge"
+    );
+    assert!(
+        rg.verified_passages
+            .get(&(vk, vidx))
+            .is_some_and(|m| m.contains_key(passages[2].as_str()))
+    );
+    assert_eq!(r.next_pending_passage_req_idx(), Some(3));
+    rg.pending_passages.assert_invariants();
+
+    // 5. Remaining preserved slots drain cleanly with zero extra text scans.
+    PASSAGE_TEXT_SCANS.with(|c| c.set(0));
+    while r.next_pending_passage_req_idx().is_some() {
+        r.verify_next_pending_passage(&s, &s, Some(&all()))
+            .result
+            .unwrap();
+    }
+    assert_eq!(PASSAGE_TEXT_SCANS.with(std::cell::Cell::get), 0);
+    let rg = r.record_graphs.as_ref().unwrap();
+    let total_cached = rg
+        .verified_passages
+        .values()
+        .map(BTreeMap::len)
+        .sum::<usize>();
+    assert_eq!(total_cached, INITIAL_N + 1);
+    rg.pending_passages.assert_invariants();
+}

@@ -3277,19 +3277,65 @@ impl Resolver {
         slot: usize,
     ) -> Result<()> {
         let rg = self.record_graphs.as_mut().expect("prepared");
-        let Some(charge) = rg
+        let Some((already_cached, charge)) = rg
             .pending_passages
             .get_slot((view_key, index), slot)
             .map(|p| {
-                (p.passage.as_str().len() as u64)
+                let already_cached = rg
+                    .verified_passages
+                    .get(&(view_key, index))
+                    .is_some_and(|m| m.contains_key(p.passage.as_str()));
+                let charge = (p.passage.as_str().len() as u64)
                     .saturating_add(p.graph.as_str().len() as u64)
                     .saturating_add(p.rendition_graph.as_str().len() as u64)
                     .saturating_add(p.span.rendition.as_str().len() as u64)
-                    .saturating_add(256)
+                    .saturating_add(256);
+                (already_cached, charge)
             })
         else {
             return Ok(());
         };
+        if already_cached {
+            // Another resolver call (for example `verify_passage_reference`) already cached
+            // this passage in the same view; consume the redundant pending slot without
+            // reserving a duplicate cache charge.
+            if let Err(e) = self.preparation.control().check() {
+                let key = rg
+                    .pending_passages
+                    .get_slot((view_key, index), slot)
+                    .map_or("", |p| p.key.as_str());
+                return Err(classify(key, e));
+            }
+            let (taken, needs_compact) = match rg.pending_passages.take_slot(
+                (view_key, index),
+                slot,
+                self.preparation.control(),
+            ) {
+                Ok(Some(v)) => v,
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    let key = rg
+                        .pending_passages
+                        .get_slot((view_key, index), slot)
+                        .map_or("", |p| p.key.as_str());
+                    return Err(classify(key, e));
+                }
+            };
+            let compact_res = if needs_compact {
+                rg.pending_passages
+                    .compact_rendition(
+                        (view_key, index),
+                        taken.passage.span.rendition.as_str(),
+                        self.preparation.control(),
+                    )
+                    .map_err(|e| classify(&taken.passage.key, e))
+            } else {
+                Ok(false)
+            };
+            drop(taken);
+            compact_res?;
+            return Ok(());
+        }
         #[cfg(test)]
         CANCEL_CACHE_GROW_AT.with(|cell| {
             let mut slot_ref = cell.borrow_mut();
