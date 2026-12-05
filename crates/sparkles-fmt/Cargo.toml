@@ -42,3 +42,6 @@ parallel = ["dep:rayon"]
 # Test only: with `SPARKLES_FMT_FAULT=drop-token` in the environment the printer drops one
 # token, which proves that the safety checks fire.
 fault-injection = []
+
+[lints]
+workspace = true

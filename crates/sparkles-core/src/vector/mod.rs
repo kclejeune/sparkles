@@ -313,6 +313,7 @@ mod exact_x86 {
         while i + 8 <= n {
             // SAFETY: `i + 8 <= n == a.len() == b.len()`.
             let vx = unsafe { _mm256_loadu_ps(pa.add(i)) };
+            // SAFETY: `i + 8 <= n == a.len() == b.len()`.
             let vy = unsafe { _mm256_loadu_ps(pb.add(i)) };
             acc = _mm256_add_ps(acc, _mm256_mul_ps(vx, vy));
             i += 8;
@@ -336,6 +337,7 @@ mod exact_x86 {
         while i + 8 <= n {
             // SAFETY: `i + 8 <= n == a.len() == b.len()`.
             let vx = unsafe { _mm256_loadu_ps(pa.add(i)) };
+            // SAFETY: `i + 8 <= n == a.len() == b.len()`.
             let vy = unsafe { _mm256_loadu_ps(pb.add(i)) };
             let d = _mm256_sub_ps(vx, vy);
             acc = _mm256_add_ps(acc, _mm256_mul_ps(d, d));

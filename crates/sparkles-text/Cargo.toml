@@ -37,3 +37,6 @@ cjk-dict = [
     "dep:sha2",
     "dep:tempfile",
 ]
+
+[lints]
+workspace = true

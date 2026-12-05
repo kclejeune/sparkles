@@ -124,3 +124,6 @@ otel = [
     "dep:opentelemetry-appender-tracing",
     "dep:tracing-opentelemetry",
 ]
+
+[lints]
+workspace = true

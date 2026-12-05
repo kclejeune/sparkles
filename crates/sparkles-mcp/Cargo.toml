@@ -80,3 +80,6 @@ otel = ["sparkles-runtime/otel", "sparkles-http/otel"]
 fmt = ["dep:sparkles-fmt", "dep:sparkles-lsp", "sparkles-runtime/fmt", "sparkles-http/fmt", "sparkles/fmt"]
 graphql = ["dep:sparkles-graphql", "sparkles-runtime/graphql", "sparkles-http/graphql"]
 memory = ["auth", "dep:tower", "dep:toml"]
+
+[lints]
+workspace = true

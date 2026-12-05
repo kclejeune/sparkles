@@ -198,6 +198,8 @@ unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     let mut acc1 = _mm256_setzero_ps();
     let mut i = 0usize;
     while i + 16 <= len {
+        // SAFETY: `i + 16 <= len <= a.len().min(b.len())`, so both 8-float unaligned loads
+        // at offsets `i` and `i + 8` stay within `a` and `b`.
         unsafe {
             let va0 = _mm256_loadu_ps(pa.add(i));
             let vb0 = _mm256_loadu_ps(pb.add(i));
@@ -210,6 +212,8 @@ unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     }
     acc0 = _mm256_add_ps(acc0, acc1);
     while i + 8 <= len {
+        // SAFETY: `i + 8 <= len <= a.len().min(b.len())`, so both 8-float unaligned loads
+        // at offset `i` stay within `a` and `b`.
         unsafe {
             let va = _mm256_loadu_ps(pa.add(i));
             let vb = _mm256_loadu_ps(pb.add(i));
@@ -242,6 +246,8 @@ unsafe fn axpy_pair_f32_avx2(neu1e: &mut [f32], output: &mut [f32], input: &[f32
     let vgr = _mm256_set1_ps(gr);
     let mut i = 0usize;
     while i + 16 <= len {
+        // SAFETY: `i + 16 <= len`, so unaligned 8-float loads and stores at offsets `i` and
+        // `i + 8` stay within `neu1e`, `output`, and `input`, which are disjoint borrows.
         unsafe {
             let ve0 = _mm256_loadu_ps(pe.add(i));
             let vo0 = _mm256_loadu_ps(po.add(i));
@@ -261,6 +267,8 @@ unsafe fn axpy_pair_f32_avx2(neu1e: &mut [f32], output: &mut [f32], input: &[f32
         i += 16;
     }
     while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`, so unaligned 8-float loads and stores at offset `i` stay
+        // within `neu1e`, `output`, and `input`, which are disjoint borrows.
         unsafe {
             let ve = _mm256_loadu_ps(pe.add(i));
             let vo = _mm256_loadu_ps(po.add(i));
@@ -289,6 +297,8 @@ unsafe fn add_assign_f32_avx2(dst: &mut [f32], src: &[f32]) {
     let ps = src.as_ptr();
     let mut i = 0usize;
     while i + 16 <= len {
+        // SAFETY: `i + 16 <= len <= dst.len().min(src.len())`, so unaligned 8-float loads and
+        // stores at offsets `i` and `i + 8` stay within `dst` and `src`.
         unsafe {
             let vd0 = _mm256_loadu_ps(pd.add(i));
             let vs0 = _mm256_loadu_ps(ps.add(i));
@@ -300,6 +310,8 @@ unsafe fn add_assign_f32_avx2(dst: &mut [f32], src: &[f32]) {
         i += 16;
     }
     while i + 8 <= len {
+        // SAFETY: `i + 8 <= len <= dst.len().min(src.len())`, so unaligned 8-float loads and
+        // stores at offset `i` stay within `dst` and `src`.
         unsafe {
             let vd = _mm256_loadu_ps(pd.add(i));
             let vs = _mm256_loadu_ps(ps.add(i));

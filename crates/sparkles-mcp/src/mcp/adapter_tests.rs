@@ -674,7 +674,10 @@ async fn stdio_staged_flush_retains_id_and_retires_task_on_flush_error() {
 fn make_test_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
     use std::os::fd::FromRawFd;
     let mut fds = [0; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: `fds` provides two writable `c_int` slots for `pipe(2)`.
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    assert_eq!(rc, 0);
+    // SAFETY: `pipe(2)` succeeded and returned two newly opened owned descriptors.
     unsafe {
         (
             std::os::fd::OwnedFd::from_raw_fd(fds[0]),
@@ -687,6 +690,7 @@ fn make_test_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
 fn try_shrink_test_pipe(pipe_w: std::os::fd::RawFd) {
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: `pipe_w` is an open pipe fd and `F_SETPIPE_SZ` takes a `c_int` byte size.
         let _ = unsafe { libc::fcntl(pipe_w, libc::F_SETPIPE_SZ, 4096) };
     }
     #[cfg(not(target_os = "linux"))]
@@ -700,12 +704,12 @@ fn probe_pipe_writable_threshold() -> usize {
     use std::os::fd::AsRawFd;
     let (_pr, pw) = make_test_pipe();
     try_shrink_test_pipe(pw.as_raw_fd());
+    // SAFETY: `pw` is an open owned descriptor for `fcntl(2)`.
     let fl = unsafe { libc::fcntl(pw.as_raw_fd(), libc::F_GETFL) };
     assert!(fl >= 0);
-    assert_eq!(
-        unsafe { libc::fcntl(pw.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) },
-        0
-    );
+    // SAFETY: `pw` is an open owned descriptor and `F_SETFL` takes a status flag mask.
+    let rc = unsafe { libc::fcntl(pw.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) };
+    assert_eq!(rc, 0);
     let chunk_size = libc::PIPE_BUF.clamp(1, 4096);
     let chunk = vec![b'p'; chunk_size];
     let mut total = 0usize;
@@ -715,11 +719,13 @@ fn probe_pipe_writable_threshold() -> usize {
             events: libc::POLLOUT,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid initialized `pollfd` array of length 1.
         let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
         assert!(rc >= 0);
         if rc == 0 || (pfd.revents & libc::POLLOUT) == 0 {
             break;
         }
+        // SAFETY: `chunk` points to `chunk.len()` readable bytes for `write(2)` on live fd `pw`.
         let n = unsafe { libc::write(pw.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
         if n > 0 {
             total += n as usize;
@@ -806,6 +812,7 @@ async fn stdio_pollable_fd_writer_syncs_pipe_newline_and_retires_on_epipe() {
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let mut readable: libc::c_int = 0;
+        // SAFETY: `pipe_r` is an open pipe fd and `&mut readable` is writable `c_int` storage for `FIONREAD`.
         let rc = unsafe { libc::ioctl(pipe_r.as_raw_fd(), libc::FIONREAD, &mut readable) };
         if rc == 0 && (readable as usize) == pipe_cap {
             break;
@@ -820,10 +827,9 @@ async fn stdio_pollable_fd_writer_syncs_pipe_newline_and_retires_on_epipe() {
     // `\n` itself has not entered the pipe.
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let mut readable_check: libc::c_int = 0;
-    assert_eq!(
-        unsafe { libc::ioctl(pipe_r.as_raw_fd(), libc::FIONREAD, &mut readable_check) },
-        0
-    );
+    // SAFETY: `pipe_r` is an open pipe fd and `&mut readable_check` is writable `c_int` storage for `FIONREAD`.
+    let rc = unsafe { libc::ioctl(pipe_r.as_raw_fd(), libc::FIONREAD, &mut readable_check) };
+    assert_eq!(rc, 0);
     assert_eq!(
         readable_check as usize, pipe_cap,
         "terminating newline must still be blocked outside the full OS pipe"
@@ -964,6 +970,7 @@ async fn stdio_pollable_fd_writer_syncs_pipe_newline_and_retires_on_epipe() {
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let mut readable: libc::c_int = 0;
+        // SAFETY: `epipe_r` is an open pipe fd and `&mut readable` is writable `c_int` storage for `FIONREAD`.
         let rc = unsafe { libc::ioctl(epipe_r.as_raw_fd(), libc::FIONREAD, &mut readable) };
         if rc == 0 && (readable as usize) == epipe_cap {
             break;
@@ -976,10 +983,9 @@ async fn stdio_pollable_fd_writer_syncs_pipe_newline_and_retires_on_epipe() {
     }
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let mut epipe_readable: libc::c_int = 0;
-    assert_eq!(
-        unsafe { libc::ioctl(epipe_r.as_raw_fd(), libc::FIONREAD, &mut epipe_readable) },
-        0
-    );
+    // SAFETY: `epipe_r` is an open pipe fd and `&mut epipe_readable` is writable `c_int` storage for `FIONREAD`.
+    let rc = unsafe { libc::ioctl(epipe_r.as_raw_fd(), libc::FIONREAD, &mut epipe_readable) };
+    assert_eq!(rc, 0);
     assert_eq!(
         epipe_readable as usize, epipe_cap,
         "all body bytes must be buffered while only the terminating newline is blocked"
@@ -1007,10 +1013,10 @@ async fn stdio_pollable_fd_writer_syncs_pipe_newline_and_retires_on_epipe() {
     // commit on every Unix platform (including macOS), so immediate sequential ID reuse
     // without awaiting `send()` never races `q.active`.
     let mut sv = [0; 2];
-    assert_eq!(
-        unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) },
-        0
-    );
+    // SAFETY: `sv` provides two writable `c_int` slots for `socketpair(2)`.
+    let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
+    assert_eq!(rc, 0);
+    // SAFETY: `socketpair(2)` succeeded and returned two newly opened owned descriptors.
     let (sock_r, sock_w) = unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
     let sock_writer = unix_stdout::PollableFdWriter::from_owned_fd(sock_w).unwrap();
     assert!(sock_writer.supports_sync_commit());
@@ -1079,6 +1085,7 @@ async fn stdio_pollable_fd_writer_syncs_pipe_newline_and_retires_on_epipe() {
 /// final pipe buffer slot.
 #[cfg(unix)]
 fn fill_shared_pipe_until_not_writable(shared_fd: std::os::fd::RawFd, already_written_len: usize) {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no memory-safety preconditions.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
     let align_rem = page_size.saturating_sub(already_written_len % page_size);
     if align_rem > 0 && align_rem < page_size {
@@ -1086,6 +1093,7 @@ fn fill_shared_pipe_until_not_writable(shared_fd: std::os::fd::RawFd, already_wr
         let pad = vec![b'z'; libc::PIPE_BUF.clamp(1, 4096)];
         while rem > 0 {
             let step = rem.min(pad.len());
+            // SAFETY: `pad` points to at least `step` readable bytes for `write(2)` on `shared_fd`.
             let n = unsafe { libc::write(shared_fd, pad.as_ptr().cast(), step) };
             if n <= 0 {
                 break;
@@ -1100,10 +1108,12 @@ fn fill_shared_pipe_until_not_writable(shared_fd: std::os::fd::RawFd, already_wr
             events: libc::POLLOUT,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid initialized `pollfd` array of length 1.
         let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
         if rc <= 0 || (pfd.revents & libc::POLLOUT) == 0 {
             break;
         }
+        // SAFETY: `chunk` points to `chunk.len()` readable bytes for `write(2)` on `shared_fd`.
         let n = unsafe { libc::write(shared_fd, chunk.as_ptr().cast(), chunk.len()) };
         if n <= 0 {
             break;
@@ -1203,6 +1213,7 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let mut readable: libc::c_int = 0;
+            // SAFETY: `pipe_r` is an open pipe fd and `&mut readable` is writable `c_int` storage for `FIONREAD`.
             let rc = unsafe { libc::ioctl(pipe_r.as_raw_fd(), libc::FIONREAD, &mut readable) };
             if rc == 0 && (readable as usize) == pipe_cap {
                 break;
@@ -1387,8 +1398,10 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
     // bounded commit-wait deadline, a matching request MUST be rejected with `-32600`.
     {
         let (pipe_r, pipe_w) = make_test_pipe();
+        // SAFETY: `pipe_w` is an open owned descriptor for `dup(2)`.
         let dup_fd = unsafe { libc::dup(pipe_w.as_raw_fd()) };
         assert!(dup_fd >= 0);
+        // SAFETY: `dup(2)` succeeded and returned a newly opened owned descriptor.
         let shared_w = unsafe { OwnedFd::from_raw_fd(dup_fd) };
         let (filled_tx, filled_rx) = std::sync::mpsc::channel::<()>();
         let filled_tx = Arc::new(parking_lot::Mutex::new(Some(filled_tx)));
@@ -1508,8 +1521,10 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
     // rather than falsely rejecting because of `!POLLOUT`.
     {
         let (pipe_r, pipe_w) = make_test_pipe();
+        // SAFETY: `pipe_w` is an open owned descriptor for `dup(2)`.
         let dup_fd = unsafe { libc::dup(pipe_w.as_raw_fd()) };
         assert!(dup_fd >= 0);
+        // SAFETY: `dup(2)` succeeded and returned a newly opened owned descriptor.
         let shared_w = unsafe { OwnedFd::from_raw_fd(dup_fd) };
         let (commit_entered_tx, commit_entered_rx) = std::sync::mpsc::channel::<()>();
         let (commit_release_tx, commit_release_rx) = std::sync::mpsc::channel::<()>();
@@ -1569,7 +1584,9 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
             events: libc::POLLOUT,
             revents: 0,
         };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+        // SAFETY: `pfd` is a valid initialized `pollfd` array of length 1.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert_eq!(rc, 0);
         drop(shared_w);
 
         // Client sends a valid sequential reuse of id 1 followed by id 2.
@@ -1908,13 +1925,16 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
         // `>= PIPE_BUF` free bytes, so shrinking to 4096 B would make `poll_ready_for_write`
         // block right after the 37-byte body write.
         // Model a pipe/TTY that inherited `O_NONBLOCK` from its parent process.
+        // SAFETY: `pipe_w` is an open owned descriptor for `fcntl(2)`.
         let fl = unsafe { libc::fcntl(pipe_w.as_raw_fd(), libc::F_GETFL) };
         assert!(fl >= 0);
-        assert!(
-            unsafe { libc::fcntl(pipe_w.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) } >= 0
-        );
+        // SAFETY: `pipe_w` is an open owned descriptor and `F_SETFL` takes a status flag mask.
+        let rc = unsafe { libc::fcntl(pipe_w.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) };
+        assert!(rc >= 0);
+        // SAFETY: `pipe_w` is an open owned descriptor for `dup(2)`.
         let dup_fd = unsafe { libc::dup(pipe_w.as_raw_fd()) };
         assert!(dup_fd >= 0);
+        // SAFETY: `dup(2)` succeeded and returned a newly opened owned descriptor.
         let shared_w = unsafe { OwnedFd::from_raw_fd(dup_fd) };
 
         let (attempt1_entered_tx, attempt1_entered_rx) = std::sync::mpsc::channel::<()>();
@@ -2124,6 +2144,7 @@ fn read_line_before_fd(fd: std::os::fd::RawFd, deadline: Instant, label: &str) -
             revents: 0,
         };
         let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: `pfd` is a valid initialized `pollfd` array of length 1.
         let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
@@ -2134,6 +2155,7 @@ fn read_line_before_fd(fd: std::os::fd::RawFd, deadline: Instant, label: &str) -
         }
         assert!(rc > 0, "timed out waiting for {label}");
         let mut byte = 0u8;
+        // SAFETY: `&mut byte` provides 1 writable byte for `read(2)` on live fd `fd`.
         let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
@@ -2531,8 +2553,10 @@ async fn stdio_failed_and_blocked_offloaded_newline_settle_task_retirement() {
     for close_reader in [true, false] {
         let (pipe_r, pipe_w) = make_test_pipe();
         try_shrink_test_pipe(pipe_w.as_raw_fd());
+        // SAFETY: `pipe_w` is an open owned descriptor for `dup(2)`.
         let dup_fd = unsafe { libc::dup(pipe_w.as_raw_fd()) };
         assert!(dup_fd >= 0);
+        // SAFETY: `dup(2)` succeeded and returned a newly opened owned descriptor.
         let shared_w = unsafe { OwnedFd::from_raw_fd(dup_fd) };
 
         let (before_entered_tx, before_entered_rx) = std::sync::mpsc::channel::<()>();
@@ -3057,10 +3081,9 @@ fn stdio_blocked_offloaded_newline_write_allows_bounded_eof_teardown() {
                         let guard_b = worker_blocker.lock();
                         let pipe_r_fd = guard_b.as_ref().expect("pipe_r still held").1.as_raw_fd();
                         let mut readable: libc::c_int = 0;
-                        assert_eq!(
-                            unsafe { libc::ioctl(pipe_r_fd, libc::FIONREAD, &mut readable) },
-                            0
-                        );
+                        // SAFETY: `pipe_r_fd` is an open pipe fd and `&mut readable` is writable `c_int` storage for `FIONREAD`.
+                        let rc = unsafe { libc::ioctl(pipe_r_fd, libc::FIONREAD, &mut readable) };
+                        assert_eq!(rc, 0);
                         readable
                     };
                     assert_eq!(
@@ -3203,6 +3226,7 @@ fn stdio_blocked_offloaded_newline_write_allows_bounded_eof_teardown() {
                             let pipe_r_fd =
                                 guard_b.as_ref().expect("pipe_r still held").as_raw_fd();
                             let mut readable: libc::c_int = 0;
+                            // SAFETY: `pipe_r_fd` is an open pipe fd and `&mut readable` is writable `c_int` storage for `FIONREAD`.
                             let rc =
                                 unsafe { libc::ioctl(pipe_r_fd, libc::FIONREAD, &mut readable) };
                             assert_eq!(rc, 0);

@@ -29,3 +29,6 @@ oxrdfio.workspace = true
 rand.workspace = true
 rayon.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true

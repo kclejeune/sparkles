@@ -870,10 +870,8 @@ mod tests {
                 let mut available: libc::c_int = -1;
                 // SAFETY: writer is a live pipe descriptor and available points to
                 // writable c_int storage of the size FIONREAD requires.
-                assert_eq!(
-                    unsafe { libc::ioctl(writer.as_raw_fd(), libc::FIONREAD, &mut available) },
-                    0
-                );
+                let rc = unsafe { libc::ioctl(writer.as_raw_fd(), libc::FIONREAD, &mut available) };
+                assert_eq!(rc, 0);
                 if available == 0 {
                     break;
                 }

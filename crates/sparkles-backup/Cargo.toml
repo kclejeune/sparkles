@@ -49,3 +49,6 @@ s3 = ["object_store/aws"]
 # `gcs` and `azure` repositories (experimental, not tested in CI)
 gcs = ["object_store/gcp"]
 azure = ["object_store/azure"]
+
+[lints]
+workspace = true

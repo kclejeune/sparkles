@@ -76,3 +76,6 @@ memory = ["auth", "sparkles-mcp/memory"]
 pdf = ["dep:pdf-inspector"]
 pdf-ocr = ["pdf", "pdf-inspector/ocr"]
 office = ["dep:sparkles-office"]
+
+[lints]
+workspace = true

@@ -307,7 +307,9 @@ impl WaitGraph {
             // SAFETY: Every linked `WaitNode` is live on its owner's stack under `WAIT_GRAPH`.
             let next = unsafe { (*cur).next.get() };
             if std::ptr::eq(next, target) {
+                // SAFETY: `target` and `cur` are both live linked `WaitNode`s while `WAIT_GRAPH` is locked.
                 let after = unsafe { (*target).next.get() };
+                // SAFETY: `cur` is a live linked `WaitNode` under `WAIT_GRAPH` and `next` is a `Cell`.
                 unsafe { (*cur).next.set(after) };
                 return;
             }
@@ -380,6 +382,7 @@ impl WaitGraph {
                 }
                 let mut scan = self.head;
                 while !scan.is_null() {
+                    // SAFETY: Every linked `WaitNode` in `self.head` is live while `WAIT_GRAPH` is locked.
                     let candidate = unsafe { &*scan };
                     if candidate.visit_epoch.get() != epoch
                         && !candidate.is_satisfied()

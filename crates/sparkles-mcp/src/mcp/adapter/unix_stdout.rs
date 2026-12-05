@@ -62,21 +62,23 @@ fn make_nonblocking_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `libc::pipe` succeeded and returned two newly opened owned fds.
-    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     for fd in [r.as_raw_fd(), w.as_raw_fd()] {
         // SAFETY: `fd` is an open owned file descriptor for `fcntl(2)`.
         let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         if fd_flags < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fd` is an open owned file descriptor and `F_SETFD` takes a bitmask `c_int`.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fd` is an open owned file descriptor for `fcntl(2)`.
         let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if fl < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fd` is an open owned file descriptor and `F_SETFL` takes a status flag mask.
         if unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0 {
             return Err(io::Error::last_os_error());
         }

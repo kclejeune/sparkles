@@ -1029,11 +1029,8 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         };
         drop(process);
         // SAFETY: signal 0 only probes whether `pid` exists without delivering a signal.
-        assert_eq!(
-            unsafe { libc::kill(pid, 0) },
-            -1,
-            "fallback must reap the owned provider"
-        );
+        let rc = unsafe { libc::kill(pid, 0) };
+        assert_eq!(rc, -1, "fallback must reap the owned provider");
     }
 
     #[tokio::test]
@@ -1077,11 +1074,8 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         let mut pids = pids.split_whitespace();
         let provider: libc::pid_t = pids.next().unwrap().parse().unwrap();
         // SAFETY: signal 0 only probes whether `provider` exists without delivering a signal.
-        assert_eq!(
-            unsafe { libc::kill(provider, 0) },
-            -1,
-            "provider must be reaped"
-        );
+        let rc = unsafe { libc::kill(provider, 0) };
+        assert_eq!(rc, -1, "provider must be reaped");
         let descendants: Vec<_> = pids.collect();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {

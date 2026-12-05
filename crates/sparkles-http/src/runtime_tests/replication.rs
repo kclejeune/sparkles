@@ -3415,6 +3415,7 @@ async fn p1_6_outbound_policy_client_disables_env_proxy_discovery() {
         .send()
         .await;
 
+    // SAFETY: test runs in its own nextest process and restores the env vars it set above.
     unsafe {
         match prev_upper {
             Some(v) => std::env::set_var("HTTP_PROXY", v),

@@ -1253,10 +1253,9 @@ pub(crate) mod tests {
             let mut state = 0u8;
             // SAFETY: at is a page-aligned offset inside this live owned mapping;
             // state supplies the one initialized output byte for one page.
-            assert_eq!(
-                unsafe { libc::mincore(map.as_ptr().add(at).cast_mut().cast(), ps, &mut state) },
-                0
-            );
+            let rc =
+                unsafe { libc::mincore(map.as_ptr().add(at).cast_mut().cast(), ps, &mut state) };
+            assert_eq!(rc, 0);
             state & 1
         };
         let before = resident();
