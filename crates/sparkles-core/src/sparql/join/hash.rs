@@ -600,12 +600,30 @@ impl Join<'_> {
         rp: &mut Vec<u32>,
     ) -> Result<usize> {
         let checks = self.checks();
+        let max_rows = (at.end - at.row).min(room);
+        let max_pairs = (at.end - at.row).saturating_mul(self.build.len).min(room);
+        let rows_bytes =
+            (max_rows as u64).saturating_mul(std::mem::size_of::<(u32, u32, bool)>() as u64);
+        let pair_bytes = (max_pairs as u64).saturating_mul(8);
+        let merged_bytes = (max_pairs as u64)
+            .saturating_mul(vars.len() as u64)
+            .saturating_mul(8);
+        let scratch_bytes = rows_bytes
+            .saturating_add(pair_bytes)
+            .saturating_add(merged_bytes)
+            .saturating_add(256);
         // The candidate pairs, the rows of the chunk and the merged candidate rows.
-        let _scratch = ctx.charge(room as u64 * (vars.len() as u64 * 8 + 24) + 256)?;
+        let _scratch = ctx.charge(scratch_bytes)?;
         // The rows of the chunk: the row, its first pair, and whether all its candidates
         // were visited.
         let mut rows: Vec<(u32, u32, bool)> = Vec::new();
+        rows.try_reserve_exact(max_rows)
+            .map_err(|_| ctx.memory_exceeded(scratch_bytes))?;
         let (mut cl, mut cr): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        cl.try_reserve_exact(max_pairs)
+            .map_err(|_| ctx.memory_exceeded(scratch_bytes))?;
+        cr.try_reserve_exact(max_pairs)
+            .map_err(|_| ctx.memory_exceeded(scratch_bytes))?;
         let carried = at.matched;
         let first_row = at.row;
         let mut used = 0usize;
@@ -648,6 +666,10 @@ impl Join<'_> {
         }
         // The merged candidate rows, and which of them pass the condition.
         let mut merged = Table::new(vars.to_vec());
+        for col in &mut merged.cols {
+            col.try_reserve_exact(cl.len())
+                .map_err(|_| ctx.memory_exceeded(scratch_bytes))?;
+        }
         gather(&mut merged, columns, self.probe, self.build, &cl, &cr);
         let pass = exec::condition_mask(ctx, &merged, expression)?;
         drop(merged);

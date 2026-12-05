@@ -1864,15 +1864,7 @@ impl<'a> Planner<'a> {
                     .as_ref()
                     .map(|e| self.compile_in_branch(e, g))
                     .transpose()?;
-                let n = left_join(l, r, expr, self.ctx);
-                if self.branch_payload.borrow().is_some()
-                    && let Kind::RangeLeftJoin { spec, .. } = &n.kind
-                    && let Some(credit) = self.planning_scratch(|layout| {
-                        layout.slots::<super::join::inequality::RangeBound>(spec.bounds.len())
-                    })?
-                {
-                    self.retain_planning(credit);
-                }
+                let n = self.plan_left_join(l, r, expr)?;
                 self.apply_filters(n, top)
             }
             GP::Union { .. } => {
@@ -5531,10 +5523,7 @@ impl<'a> Planner<'a> {
             |f: &Expr| filter_binds(f, false, |v| a.vars.contains(&v) || b.vars.contains(&v));
         enum ComponentKey {
             Equality(VarId, VarId),
-            Range {
-                swap: bool,
-                spec: super::join::inequality::RangeSpec,
-            },
+            Range(super::join::inequality::RangePlanChoice),
         }
         let key = if let Some((x, y)) = filters
             .iter()
@@ -5542,10 +5531,12 @@ impl<'a> Planner<'a> {
             .find_map(|f| equality_key(f, &a, &b))
         {
             ComponentKey::Equality(x, y)
-        } else if let Some((swap, spec)) =
-            super::join::inequality::select_inner_range(filters, &a, &b, bound)
+        } else if !filters
+            .iter()
+            .any(|f| super::exprcache::observable(self.ctx, f).is_some())
+            && let Some(choice) = super::join::inequality::plan_inner_range(filters, &a, &b, bound)
         {
-            ComponentKey::Range { swap, spec }
+            ComponentKey::Range(choice)
         } else {
             return self.place_filters(super::joinorder::join_admitted(a, b, self)?, filters);
         };
@@ -5599,15 +5590,17 @@ impl<'a> Planner<'a> {
                     keyed_inner_join(b, a, expr, (y, x), self.ctx)
                 })
             }
-            ComponentKey::Range { swap, spec } => {
+            ComponentKey::Range(choice) => {
                 if self.branch_payload.borrow().is_some()
                     && let Some(credit) = self.planning_scratch(|layout| {
-                        layout.slots::<super::join::inequality::RangeBound>(spec.bounds.len())
+                        layout.slots::<super::join::inequality::RangeBound>(choice.max_bounds)
                     })?
                 {
                     self.retain_planning(credit);
                 }
-                let (probe, build) = if swap { (b, a) } else { (a, b) };
+                let (probe, build) = if choice.swap { (b, a) } else { (a, b) };
+                let spec =
+                    super::join::inequality::build_inner_range_spec(&expr, &probe, &build, choice);
                 Ok(super::join::inequality::range_inner_join(
                     probe, build, expr, spec, self.ctx,
                 ))
@@ -6114,6 +6107,34 @@ impl<'a> Planner<'a> {
             return Ok(n);
         }
         Ok(join(left, n, self.ctx))
+    }
+    fn plan_left_join(&self, l: Node, r: Node, expr: Option<Expr>) -> Result<Node> {
+        if !l.is_empty()
+            && self.ctx.opt.keyed_left_join
+            && !self.ctx.calls_extensions
+            && !l.vars.iter().any(|v| r.vars.contains(v))
+            && let Some(e) = &expr
+            && equality_key(e, &l, &r).is_none()
+            && super::exprcache::observable(self.ctx, e).is_none()
+            && let Some(choice) = super::join::inequality::plan_expr_range(e, &l, &r)
+        {
+            if self.branch_payload.borrow().is_some()
+                && let Some(credit) = self.planning_scratch(|layout| {
+                    layout.slots::<super::join::inequality::RangeBound>(choice.max_bounds)
+                })?
+            {
+                self.retain_planning(credit);
+            }
+            let spec = super::join::inequality::build_expr_range_spec(e, &l, &r, choice);
+            return Ok(super::join::inequality::range_left_join(
+                l,
+                r,
+                expr.unwrap(),
+                spec,
+                self.ctx,
+            ));
+        }
+        Ok(left_join(l, r, expr, self.ctx))
     }
 }
 
@@ -6982,13 +7003,9 @@ fn left_join(l: Node, r: Node, expr: Option<Expr>, ctx: &Ctx) -> Node {
         && ctx.opt.keyed_left_join
         && !ctx.calls_extensions
         && let Some(e) = &expr
+        && let Some((a, b)) = equality_key(e, &l, &r)
     {
-        if let Some((a, b)) = equality_key(e, &l, &r) {
-            return keyed_left_join(l, r, expr.unwrap(), (a, b), ctx);
-        }
-        if let Some(spec) = super::join::inequality::range_spec_for_expr(e, &l, &r) {
-            return super::join::inequality::range_left_join(l, r, expr.unwrap(), spec, ctx);
-        }
+        return keyed_left_join(l, r, expr.unwrap(), (a, b), ctx);
     }
     let est = join_est(&l, &r, &keys).max(l.est);
     let mut vars = l.vars.clone();

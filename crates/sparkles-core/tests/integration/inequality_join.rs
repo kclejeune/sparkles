@@ -569,3 +569,212 @@ fn tight_memory_budget_refuses_skewed_range_build_cleanly() {
         "expected cancellation error, got: {cancel_err}"
     );
 }
+
+#[test]
+fn observable_builtin_functions_bypass_range_join_and_range_left_join() {
+    let store = integer_fixture();
+    let opts = QueryOptions {
+        no_cache: true,
+        service_cache_mgmt: true,
+        ..Default::default()
+    };
+
+    // Both zero-variable (`se:cacheRm() >= 0`) and variable-referencing
+    // (`se:cacheRm() + ?a + ?b >= -1000`) observable built-ins must bypass RangeJoin.
+    for extra in ["(se:cacheRm() >= 0)", "(se:cacheRm() + ?a + ?b >= -1000)"] {
+        let q_inner_cache_rm = format!(
+            "PREFIX ex: <http://example.org/>
+             PREFIX se: <http://jena.apache.org/service-enhancer#>
+             SELECT ?l ?r WHERE {{
+               ?l ex:lv ?a .
+               ?r ex:rv ?b .
+               FILTER(?b >= ?a && ?b <= ?a + 2 && {extra})
+             }}"
+        );
+        let r = query(store.snapshot(), &q_inner_cache_rm, &opts).unwrap();
+        assert!(
+            operators(r.plan(), "RangeJoin").is_empty(),
+            "se:cacheRm() ({extra}) must bypass RangeJoin: {:#?}",
+            r.plan()
+        );
+    }
+
+    let q_opt_cache_rm = "PREFIX ex: <http://example.org/>
+        PREFIX se: <http://jena.apache.org/service-enhancer#>
+        SELECT ?l ?r WHERE {
+          ?l ex:lv ?a .
+          OPTIONAL {
+            ?r ex:rv ?b .
+            FILTER(?b >= ?a && ?b <= ?a + 2 && (se:cacheRm() >= 0))
+          }
+        }";
+    let r_opt = query(store.snapshot(), q_opt_cache_rm, &opts).unwrap();
+    assert!(
+        range_candidate_pairs(r_opt.plan()).is_none(),
+        "se:cacheRm() must bypass RangeLeftJoin: {:#?}",
+        r_opt.plan()
+    );
+
+    // Non-deterministic RAND() must also bypass RangeJoin and RangeLeftJoin.
+    let q_inner_rand = "PREFIX ex: <http://example.org/>
+        SELECT ?l ?r WHERE {
+          ?l ex:lv ?a .
+          ?r ex:rv ?b .
+          FILTER(?b >= ?a && ?b <= ?a + 2 && RAND() >= 0)
+        }";
+    let r_rand = query(store.snapshot(), q_inner_rand, &opts).unwrap();
+    assert!(
+        operators(r_rand.plan(), "RangeJoin").is_empty(),
+        "RAND() must bypass RangeJoin: {:#?}",
+        r_rand.plan()
+    );
+
+    let q_opt_rand = "PREFIX ex: <http://example.org/>
+        SELECT ?l ?r WHERE {
+          ?l ex:lv ?a .
+          OPTIONAL {
+            ?r ex:rv ?b .
+            FILTER(?b >= ?a && ?b <= ?a + 2 && RAND() >= 0)
+          }
+        }";
+    let r_opt_rand = query(store.snapshot(), q_opt_rand, &opts).unwrap();
+    assert!(
+        range_candidate_pairs(r_opt_rand.plan()).is_none(),
+        "RAND() must bypass RangeLeftJoin: {:#?}",
+        r_opt_rand.plan()
+    );
+}
+
+#[test]
+fn dense_eager_range_join_charges_accumulated_pairs_within_budget() {
+    let store = Store::in_memory(StoreOptions {
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    });
+    let mut data = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
+    );
+    // Small inputs (250 rows each, ~12 KiB inputs + RangeIndex) that produce a dense
+    // 62,500-row output (~500 KiB for pair vectors + ~1 MiB for output table).
+    for i in 0..250 {
+        data += &format!(
+            "ex:l{i} ex:t1 \"7\"^^xsd:integer .\n\
+             ex:r{i} ex:t2 \"7\"^^xsd:integer .\n"
+        );
+    }
+    load(&store, data);
+
+    let q = "PREFIX ex: <http://example.org/>
+        SELECT ?l ?r WHERE {
+          ?l ex:t1 ?a .
+          ?r ex:t2 ?b .
+          FILTER(?b >= ?a && ?b <= ?a)
+        }";
+    // 192 KiB easily fits both 250-row inputs and the 250-row RangeIndex, but cannot hold
+    // 62,500 accumulated output pairs + materialized output.
+    let tight = QueryOptions {
+        max_memory_bytes: Some(192 << 10),
+        no_cache: true,
+        ..Default::default()
+    };
+    let err = query(store.snapshot(), q, &tight)
+        .err()
+        .expect("dense eager output pairs must be refused under 192 KiB budget");
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(
+        msg.contains("memory") || msg.contains("budget") || msg.contains("limit"),
+        "expected memory/budget refusal, got: {err}"
+    );
+}
+
+#[test]
+fn empty_probe_short_circuits_build_side_in_eager_and_cursor() {
+    let store = Store::in_memory(StoreOptions {
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    });
+    let mut data = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
+    );
+    for i in 0..500 {
+        data += &format!(
+            "ex:l{i} ex:t1 \"{i}\"^^xsd:integer ; ex:hi \"{}\"^^xsd:integer .\n\
+             ex:r{i} ex:t2 \"{i}\"^^xsd:integer .\n",
+            i + 2
+        );
+    }
+    load(&store, data);
+
+    // Point-in-interval probe [?lo, ?hi] is forced to child 0 (probe) because it yields a
+    // two-sided band on ?b, and returns 0 rows at runtime via `FILTER(?lo < 0)` while the
+    // right side has 500 rows.
+    let q_inner = "PREFIX ex: <http://example.org/>
+        SELECT ?l ?r WHERE {
+          { SELECT ?l ?lo ?hi WHERE { ?l ex:t1 ?lo ; ex:hi ?hi . FILTER(?lo < 0) } }
+          ?r ex:t2 ?b .
+          FILTER(?b >= ?lo && ?b <= ?hi)
+        }";
+    let r = query(store.snapshot(), q_inner, &opts_inner(100_000, true)).unwrap();
+    assert!(r.rows().unwrap().is_empty());
+    // Verify the RangeJoin skipped its build child rather than scanning/indexing 500 rows.
+    let mut found_range = false;
+    let mut todo = vec![r.plan()];
+    while let Some(p) = todo.pop() {
+        if p.operator == "RangeJoin" {
+            found_range = true;
+            assert_eq!(p.children.len(), 2);
+            assert!(
+                p.children[1]
+                    .fidelity
+                    .as_ref()
+                    .and_then(|f| f.skipped.as_deref())
+                    .is_some(),
+                "build child must be skipped on empty probe: {:#?}",
+                p.children[1]
+            );
+            assert_eq!(p.children[1].actual_rows, -1);
+        }
+        todo.extend(&p.children);
+    }
+    assert!(found_range, "expected RangeJoin in plan: {:#?}", r.plan());
+    assert!(strict_cursor_rows(&store, q_inner, &opts_inner(100_000, true), 16).is_empty());
+
+    // OPTIONAL with runtime-empty left side must also skip its build child.
+    let q_opt = "PREFIX ex: <http://example.org/>
+        SELECT ?l ?r WHERE {
+          { SELECT ?l ?a WHERE { ?l ex:t1 ?a . FILTER(?a < 0) } }
+          OPTIONAL {
+            ?r ex:t2 ?b .
+            FILTER(?b >= ?a && ?b <= ?a + 2)
+          }
+        }";
+    let r_opt = query(store.snapshot(), q_opt, &opts_optional(100_000, true)).unwrap();
+    assert!(r_opt.rows().unwrap().is_empty());
+    let mut found_opt = false;
+    let mut todo = vec![r_opt.plan()];
+    while let Some(p) = todo.pop() {
+        if p.operator == "OptionalJoin" {
+            found_opt = true;
+            assert_eq!(p.children.len(), 2);
+            assert!(
+                p.children[1]
+                    .fidelity
+                    .as_ref()
+                    .and_then(|f| f.skipped.as_deref())
+                    .is_some(),
+                "optional build child must be skipped on empty probe: {:#?}",
+                p.children[1]
+            );
+            assert_eq!(p.children[1].actual_rows, -1);
+        }
+        todo.extend(&p.children);
+    }
+    assert!(
+        found_opt,
+        "expected OptionalJoin in plan: {:#?}",
+        r_opt.plan()
+    );
+    assert!(strict_cursor_rows(&store, q_opt, &opts_optional(100_000, true), 16).is_empty());
+}

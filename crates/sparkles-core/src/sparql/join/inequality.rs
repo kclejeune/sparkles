@@ -24,12 +24,12 @@
 //! `exec::condition_mask`, preserving exact SPARQL bag semantics, boundary equality,
 //! mixed-type numeric promotion, and single-row unmatched `OPTIONAL` output.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::id::Tag;
 use crate::sparql::ctx::Ctx;
 use crate::sparql::exec;
 use crate::sparql::expr::{ArithOp, CmpOp, Expr};
-use crate::sparql::join::hash::{Candidates, Join, Mode};
+use crate::sparql::join::hash::{Candidates, Join, Mode, NO_ROW};
 use crate::sparql::plan::{FILTER_SELECTIVITY, Kind, Node, merge_dist};
 use crate::sparql::query_memory::QueryMemoryLease;
 use crate::sparql::table::{Table, VarId};
@@ -279,90 +279,215 @@ fn extract_cmp_bound(
     ))
 }
 
-/// Walk top-level `Expr::And` conjuncts of `e`, collecting all eligible range bounds
-/// grouped by `build_var`.
-fn collect_expr_bounds(e: &Expr, probe: &Node, build: &Node, out: &mut Vec<RangeSpec>) {
+/// Count eligible bounds targeting `target_build_var` in `e` with zero heap allocations,
+/// updating `(has_lower, has_upper, count)`.
+fn count_expr_bounds_for_var(
+    e: &Expr,
+    probe: &Node,
+    build: &Node,
+    target_build_var: VarId,
+    has_lower: &mut bool,
+    has_upper: &mut bool,
+    count: &mut usize,
+) {
     match e {
         Expr::And(a, b) => {
-            collect_expr_bounds(a, probe, build, out);
-            collect_expr_bounds(b, probe, build, out);
+            count_expr_bounds_for_var(
+                a,
+                probe,
+                build,
+                target_build_var,
+                has_lower,
+                has_upper,
+                count,
+            );
+            count_expr_bounds_for_var(
+                b,
+                probe,
+                build,
+                target_build_var,
+                has_lower,
+                has_upper,
+                count,
+            );
         }
         Expr::Cmp(lhs, rhs, op) => {
-            if let Some((build_var, bound)) = extract_cmp_bound(lhs, rhs, *op, probe, build) {
-                if let Some(existing) = out.iter_mut().find(|s| s.build_var == build_var) {
-                    if !existing.bounds.contains(&bound) {
-                        existing.bounds.push(bound);
-                    }
-                } else {
-                    out.push(RangeSpec {
-                        build_var,
-                        bounds: vec![bound],
-                    });
+            if let Some((build_var, bound)) = extract_cmp_bound(lhs, rhs, *op, probe, build)
+                && build_var == target_build_var
+            {
+                match bound.dir {
+                    BoundDir::Lower => *has_lower = true,
+                    BoundDir::Upper => *has_upper = true,
                 }
+                *count += 1;
             }
         }
         _ => {}
     }
 }
 
-/// Choose the strongest [`RangeSpec`] from a list of per-`build_var` candidates: prefer
-/// two-sided bands, then more bounds, then deterministic first-seen order.
-fn pick_best_spec(candidates: Vec<RangeSpec>) -> Option<RangeSpec> {
-    candidates.into_iter().max_by(|a, b| {
-        a.is_band()
-            .cmp(&b.is_band())
-            .then_with(|| a.bounds.len().cmp(&b.bounds.len()))
-    })
+/// Collect eligible bounds targeting `target_build_var` from `e` into `out` (pre-allocated
+/// to at least the count reported by [`count_expr_bounds_for_var`]).
+fn collect_expr_bounds_for_var(
+    e: &Expr,
+    probe: &Node,
+    build: &Node,
+    target_build_var: VarId,
+    out: &mut Vec<RangeBound>,
+) {
+    match e {
+        Expr::And(a, b) => {
+            collect_expr_bounds_for_var(a, probe, build, target_build_var, out);
+            collect_expr_bounds_for_var(b, probe, build, target_build_var, out);
+        }
+        Expr::Cmp(lhs, rhs, op) => {
+            if let Some((build_var, bound)) = extract_cmp_bound(lhs, rhs, *op, probe, build)
+                && build_var == target_build_var
+                && !out.contains(&bound)
+            {
+                out.push(bound);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Zero-allocation summary of the best range target for one `(probe, build)` orientation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RangePlanChoice {
+    pub(crate) swap: bool,
+    pub(crate) build_var: VarId,
+    pub(crate) is_band: bool,
+    pub(crate) max_bounds: usize,
+}
+
+fn best_target_in_exprs<'a>(
+    exprs: impl Iterator<Item = &'a Expr> + Clone,
+    probe: &Node,
+    build: &Node,
+    swap: bool,
+) -> Option<RangePlanChoice> {
+    let mut best: Option<RangePlanChoice> = None;
+    for &bv in &build.certain {
+        let (mut has_lower, mut has_upper, mut count) = (false, false, 0usize);
+        for e in exprs.clone() {
+            count_expr_bounds_for_var(
+                e,
+                probe,
+                build,
+                bv,
+                &mut has_lower,
+                &mut has_upper,
+                &mut count,
+            );
+        }
+        if count == 0 {
+            continue;
+        }
+        let cand = RangePlanChoice {
+            swap,
+            build_var: bv,
+            is_band: has_lower && has_upper,
+            max_bounds: count,
+        };
+        let better =
+            best.is_none_or(|cur| (cand.is_band, cand.max_bounds) > (cur.is_band, cur.max_bounds));
+        if better {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+/// Select the best `(build_var, max_bounds)` for a fixed `(probe, build)` orientation from
+/// one expression with zero heap allocations (used by `OPTIONAL` left joins so checked
+/// planning can admit `RangeBound` storage before allocating it).
+pub(crate) fn plan_expr_range(expr: &Expr, probe: &Node, build: &Node) -> Option<RangePlanChoice> {
+    best_target_in_exprs(std::iter::once(expr), probe, build, false)
+}
+
+/// Materialize a [`RangeSpec`] for a previously chosen [`RangePlanChoice`] from one
+/// expression using a single exact-capacity `Vec<RangeBound>` allocation.
+pub(crate) fn build_expr_range_spec(
+    expr: &Expr,
+    probe: &Node,
+    build: &Node,
+    choice: RangePlanChoice,
+) -> RangeSpec {
+    let mut bounds = Vec::with_capacity(choice.max_bounds);
+    collect_expr_bounds_for_var(expr, probe, build, choice.build_var, &mut bounds);
+    RangeSpec {
+        build_var: choice.build_var,
+        bounds,
+    }
+}
+
+/// Select the best orientation and `(build_var, max_bounds)` for an inner join of disjoint
+/// components `a` and `b` across all bound `filters`, with zero heap allocations.
+pub(crate) fn plan_inner_range(
+    filters: &[Expr],
+    a: &Node,
+    b: &Node,
+    bound: impl Fn(&Expr) -> bool,
+) -> Option<RangePlanChoice> {
+    let ab = best_target_in_exprs(filters.iter().filter(|f| bound(f)), a, b, false);
+    let ba = best_target_in_exprs(filters.iter().filter(|f| bound(f)), b, a, true);
+    match (ab, ba) {
+        (None, None) => None,
+        (Some(c), None) | (None, Some(c)) => Some(c),
+        (Some(c_ab), Some(c_ba)) => {
+            if c_ab.is_band != c_ba.is_band {
+                Some(if c_ab.is_band { c_ab } else { c_ba })
+            } else if a.est >= b.est {
+                Some(c_ab)
+            } else {
+                Some(c_ba)
+            }
+        }
+    }
+}
+
+/// Materialize a [`RangeSpec`] for a previously chosen inner-join [`RangePlanChoice`]
+/// from the combined `expr` using a single exact-capacity `Vec<RangeBound>` allocation.
+pub(crate) fn build_inner_range_spec(
+    expr: &Expr,
+    probe: &Node,
+    build: &Node,
+    choice: RangePlanChoice,
+) -> RangeSpec {
+    build_expr_range_spec(expr, probe, build, choice)
 }
 
 /// Extract the best [`RangeSpec`] for a fixed `(probe, build)` orientation from one
-/// expression (used by `OPTIONAL` left joins).
+/// expression (convenience wrapper used in tests).
+#[cfg(test)]
 pub(crate) fn range_spec_for_expr(expr: &Expr, probe: &Node, build: &Node) -> Option<RangeSpec> {
-    let mut specs = Vec::new();
-    collect_expr_bounds(expr, probe, build, &mut specs);
-    pick_best_spec(specs)
+    let choice = plan_expr_range(expr, probe, build)?;
+    Some(build_expr_range_spec(expr, probe, build, choice))
 }
 
-/// Choose the best orientation and [`RangeSpec`] for an inner join of disjoint components
-/// `a` and `b` across all bound `filters`.
-///
-/// Returns `Some((swap, spec))` where `swap == false` probes with `a` and builds `b`, and
-/// `swap == true` probes with `b` and builds `a`. Prefers an orientation that yields a
-/// two-sided band, breaking ties by indexing the smaller side.
+/// Choose the best orientation and [`RangeSpec`] for an inner join (convenience wrapper
+/// used in tests).
+#[cfg(test)]
 pub(crate) fn select_inner_range(
     filters: &[Expr],
     a: &Node,
     b: &Node,
     bound: impl Fn(&Expr) -> bool,
 ) -> Option<(bool, RangeSpec)> {
-    let mut ab_specs = Vec::new();
-    let mut ba_specs = Vec::new();
+    let choice = plan_inner_range(filters, a, b, &bound)?;
+    let (probe, build) = if choice.swap { (b, a) } else { (a, b) };
+    let mut bounds = Vec::with_capacity(choice.max_bounds);
     for f in filters.iter().filter(|f| bound(f)) {
-        collect_expr_bounds(f, a, b, &mut ab_specs);
-        collect_expr_bounds(f, b, a, &mut ba_specs);
+        collect_expr_bounds_for_var(f, probe, build, choice.build_var, &mut bounds);
     }
-    let ab = pick_best_spec(ab_specs);
-    let ba = pick_best_spec(ba_specs);
-    match (ab, ba) {
-        (None, None) => None,
-        (Some(spec), None) => Some((false, spec)),
-        (None, Some(spec)) => Some((true, spec)),
-        (Some(s_ab), Some(s_ba)) => {
-            let ab_band = s_ab.is_band();
-            let ba_band = s_ba.is_band();
-            if ab_band != ba_band {
-                if ab_band {
-                    Some((false, s_ab))
-                } else {
-                    Some((true, s_ba))
-                }
-            } else if a.est >= b.est {
-                Some((false, s_ab))
-            } else {
-                Some((true, s_ba))
-            }
-        }
-    }
+    Some((
+        choice.swap,
+        RangeSpec {
+            build_var: choice.build_var,
+            bounds,
+        },
+    ))
 }
 
 /// Plan an `OPTIONAL` left join indexed on `spec.build_var` (`r` is built, `l` is probed).
@@ -437,9 +562,10 @@ enum RangeData {
     /// Build table has zero `Tag::Int` rows on `build_var`; fall back to scanning all
     /// build rows without allocating any index memory.
     FallbackAll(usize),
-    /// SoA sorted inline integer keys, parallel build row indices, and non-integer
-    /// fallback build row indices.
+    /// SoA sorted inline integer keys, parallel build row indices, resolved probe bounds,
+    /// and non-integer fallback build row indices. All heap allocations live under `_lease`.
     Sorted {
+        bounds: Vec<ResolvedBound>,
         keys: Vec<i64>,
         rows: Vec<u32>,
         loose: Vec<u32>,
@@ -449,11 +575,10 @@ enum RangeData {
 /// Sorted integer range/band index over the build table of a [`Kind::RangeJoin`] or
 /// [`Kind::RangeLeftJoin`].
 ///
-/// All heap allocations (including the temporary sort array peak) are pre-admitted via
-/// [`Ctx::memory_lease`] against the query memory pool before allocation, and resized down
-/// to the steady-state retained footprint once construction finishes.
+/// All heap allocations (including resolved bounds and the temporary sort array peak) are
+/// pre-admitted via [`Ctx::memory_lease`] against the query memory pool before allocation,
+/// and resized down to the steady-state retained footprint once construction finishes.
 pub(crate) struct RangeIndex {
-    bounds: Vec<ResolvedBound>,
     data: RangeData,
     _lease: Option<QueryMemoryLease>,
 }
@@ -472,20 +597,18 @@ impl RangeIndex {
         let Some(build_col) = build.col_of(spec.build_var) else {
             return Ok(None);
         };
-        let mut bounds = Vec::with_capacity(spec.bounds.len());
-        for b in &spec.bounds {
-            let Some(probe_col) = probe_vars.iter().position(|v| *v == b.probe_var) else {
-                return Ok(None);
-            };
-            bounds.push(ResolvedBound {
-                probe_col,
-                dir: b.dir,
-                offset: b.offset,
-            });
-        }
-        if bounds.is_empty() {
+        if spec.bounds.is_empty()
+            || !spec
+                .bounds
+                .iter()
+                .all(|b| probe_vars.contains(&b.probe_var))
+        {
             return Ok(None);
         }
+        u32::try_from(build.len)
+            .ok()
+            .filter(|&n| n < NO_ROW)
+            .ok_or_else(|| Error::invalid("a range join build input has too many rows"))?;
 
         let values = &build.cols[build_col];
         let mut int_count = 0usize;
@@ -510,15 +633,10 @@ impl RangeIndex {
             } else {
                 RangeData::FallbackAll(values.len())
             };
-            return Ok(Some(Self {
-                bounds,
-                data,
-                _lease: None,
-            }));
+            return Ok(Some(Self { data, _lease: None }));
         }
 
-        let bounds_bytes =
-            (bounds.capacity() as u64).saturating_mul(size_of::<ResolvedBound>() as u64);
+        let bounds_bytes = checked_mul_bytes(ctx, spec.bounds.len(), size_of::<ResolvedBound>())?;
         let pairs_bytes = checked_mul_bytes(ctx, int_count, size_of::<(i64, u32)>())?;
         let keys_bytes = checked_mul_bytes(ctx, int_count, size_of::<i64>())?;
         let rows_bytes = checked_mul_bytes(ctx, int_count, size_of::<u32>())?;
@@ -531,6 +649,18 @@ impl RangeIndex {
             .saturating_add(1024);
         let mut lease = ctx.memory_lease(peak_bytes)?;
 
+        let mut bounds: Vec<ResolvedBound> = Vec::with_capacity(spec.bounds.len());
+        for b in &spec.bounds {
+            let probe_col = probe_vars
+                .iter()
+                .position(|v| *v == b.probe_var)
+                .expect("validated probe column");
+            bounds.push(ResolvedBound {
+                probe_col,
+                dir: b.dir,
+                offset: b.offset,
+            });
+        }
         let mut pairs: Vec<(i64, u32)> = Vec::with_capacity(int_count);
         let mut loose: Vec<u32> = Vec::with_capacity(loose_count);
         for (row, &id) in values.iter().enumerate() {
@@ -558,12 +688,14 @@ impl RangeIndex {
             keys.push(k);
             rows.push(r);
         }
+        let actual_bounds_bytes =
+            (bounds.capacity() as u64).saturating_mul(size_of::<ResolvedBound>() as u64);
         debug_assert!(
             (pairs.capacity() as u64 * size_of::<(i64, u32)>() as u64
                 + keys.capacity() as u64 * size_of::<i64>() as u64
                 + rows.capacity() as u64 * size_of::<u32>() as u64
                 + loose.capacity() as u64 * size_of::<u32>() as u64
-                + bounds_bytes)
+                + actual_bounds_bytes)
                 <= peak_bytes
         );
         drop(pairs);
@@ -572,13 +704,17 @@ impl RangeIndex {
             .saturating_mul(size_of::<i64>() as u64)
             .saturating_add((rows.capacity() as u64).saturating_mul(size_of::<u32>() as u64))
             .saturating_add((loose.capacity() as u64).saturating_mul(size_of::<u32>() as u64))
-            .saturating_add(bounds_bytes)
+            .saturating_add(actual_bounds_bytes)
             .saturating_add(1024);
         lease.resize(ctx.mem_limit, retained_bytes)?;
 
         Ok(Some(Self {
-            bounds,
-            data: RangeData::Sorted { keys, rows, loose },
+            data: RangeData::Sorted {
+                bounds,
+                keys,
+                rows,
+                loose,
+            },
             _lease: Some(lease),
         }))
     }
@@ -592,10 +728,15 @@ impl RangeIndex {
         match &self.data {
             RangeData::Empty => Candidates::Keyed(&[], &[]),
             RangeData::FallbackAll(n) => Candidates::All(*n),
-            RangeData::Sorted { keys, rows, loose } => {
+            RangeData::Sorted {
+                bounds,
+                keys,
+                rows,
+                loose,
+            } => {
                 let mut lo: Option<i128> = None;
                 let mut hi: Option<i128> = None;
-                for bound in &self.bounds {
+                for bound in bounds {
                     let id = probe.cols[bound.probe_col][row];
                     if id.is_undef() {
                         return Candidates::Keyed(&[], &[]);
@@ -711,7 +852,12 @@ pub(crate) fn run_eager(
         equality: None,
         range: Some(&index),
     };
-    let (li, rj, candidates) = exec::hash_condition(ctx, &join, &lay, expr)?;
+    let (li, rj, candidates, _pairs_lease) = exec::hash_condition(ctx, &join, &lay, expr)?;
+    drop(index);
+    let out_bytes = (li.len() as u64)
+        .saturating_mul(lay.vars.len() as u64)
+        .saturating_mul(8);
+    let _out_charge = ctx.charge(out_bytes)?;
     *note = Some(format!(
         "[range on ?{}: {} candidate pairs]",
         ctx.var_name(spec.build_var),
@@ -757,6 +903,7 @@ fn introsort(
     cmp_count: &mut usize,
 ) -> Result<()> {
     while slice.len() > 16 {
+        sort_tick(ctx, cmp_count)?;
         if depth_limit == 0 {
             return heapsort(ctx, slice, cmp_count);
         }
@@ -766,6 +913,7 @@ fn introsort(
         let mut i = 0usize;
         let mut j = slice.len() - 1;
         loop {
+            sort_tick(ctx, cmp_count)?;
             while slice[i] < pivot {
                 sort_tick(ctx, cmp_count)?;
                 i += 1;
@@ -815,6 +963,7 @@ fn median_of_three(slice: &mut [(i64, u32)]) -> (i64, u32) {
 
 fn insertion_sort(ctx: &Ctx, slice: &mut [(i64, u32)], cmp_count: &mut usize) -> Result<()> {
     for i in 1..slice.len() {
+        sort_tick(ctx, cmp_count)?;
         let mut j = i;
         while j > 0 && slice[j] < slice[j - 1] {
             sort_tick(ctx, cmp_count)?;
@@ -1074,5 +1223,50 @@ mod tests {
             .err()
             .expect("tight memory limit must refuse index build");
         assert!(crate::sparql::ctx::is_memory_refusal(&err), "{err:?}");
+    }
+
+    #[test]
+    fn empty_and_non_integer_builds_hold_no_lease_or_bounds() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let spec = RangeSpec {
+            build_var: 1,
+            bounds: vec![RangeBound {
+                probe_var: 0,
+                dir: BoundDir::Lower,
+                offset: 0,
+            }],
+        };
+
+        let empty_build = Table::new(vec![1]);
+        let empty_idx = RangeIndex::new(&ctx, &empty_build, &[0], &spec)
+            .unwrap()
+            .expect("empty index");
+        assert!(empty_idx._lease.is_none());
+        assert!(matches!(empty_idx.data, RangeData::Empty));
+
+        let mut non_int_build = Table::new(vec![1]);
+        non_int_build.push_row(&[Id::from_f64(1.5).unwrap()]);
+        non_int_build.push_row(&[Id::from_f64(2.5).unwrap()]);
+        let fallback_idx = RangeIndex::new(&ctx, &non_int_build, &[0], &spec)
+            .unwrap()
+            .expect("fallback index");
+        assert!(fallback_idx._lease.is_none());
+        assert!(matches!(fallback_idx.data, RangeData::FallbackAll(2)));
+    }
+
+    #[test]
+    fn checked_sort_honors_cancellation() {
+        let store = Store::in_memory(StoreOptions::default());
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.cancellation = Some(crate::task::Cancellation::from_flags([flag]));
+        let mut pairs: Vec<(i64, u32)> = (0..4096).map(|i| (i % 2, i as u32)).collect();
+        let err =
+            checked_sort_pairs(&ctx, &mut pairs).expect_err("cancelled sort must abort cleanly");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("cancel"),
+            "{err}"
+        );
     }
 }

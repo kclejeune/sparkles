@@ -1721,13 +1721,23 @@ fn run_node<'ctx>(
         }
         Kind::RangeLeftJoin { expr, spec } => {
             let l = child(0, infos)?;
-            let r = child(1, infos)?;
-            super::join::inequality::run_eager(ctx, &l, &r, expr, spec, true, &mut note)?
+            if l.is_empty() {
+                infos.push(describe(ctx, &n.children[1]).skip(LEFT_EMPTY));
+                Table::empty(n.vars.clone())
+            } else {
+                let r = child(1, infos)?;
+                super::join::inequality::run_eager(ctx, &l, &r, expr, spec, true, &mut note)?
+            }
         }
         Kind::RangeJoin { expr, spec } => {
             let l = child(0, infos)?;
-            let r = child(1, infos)?;
-            super::join::inequality::run_eager(ctx, &l, &r, expr, spec, false, &mut note)?
+            if l.is_empty() {
+                infos.push(describe(ctx, &n.children[1]).skip(LEFT_EMPTY));
+                Table::empty(n.vars.clone())
+            } else {
+                let r = child(1, infos)?;
+                super::join::inequality::run_eager(ctx, &l, &r, expr, spec, false, &mut note)?
+            }
         }
         Kind::Minus => {
             let l = child(0, infos)?;
@@ -5150,23 +5160,75 @@ pub(super) fn hash_condition(
     join: &Join,
     lay: &JoinLayout,
     expr: &Expr,
-) -> Result<(Vec<u32>, Vec<u32>, u64)> {
+) -> Result<(
+    Vec<u32>,
+    Vec<u32>,
+    u64,
+    super::query_memory::QueryMemoryLease,
+)> {
     let w = lay.vars.len() + 1;
     let columns = hash::columns(&lay.vars, &join.probe.vars, &join.build.vars);
     let per_pair = 8 + w as u64 * 8 + 1;
-    let room = usize::try_from(ctx.memory_room() / 4 / per_pair).unwrap_or(usize::MAX);
-    let cap = KEYED_CHUNK.min(room).max(1);
     let mut at = Probe::new(0..join.probe.len());
-    let (mut lp, mut rp) = (Vec::new(), Vec::new());
+    let (mut lp, mut rp): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+    let mut pairs_lease = ctx.memory_lease(0)?;
     let mut candidates = 0u64;
     while at.row < at.end {
         ctx.check()?;
+        let room = usize::try_from(ctx.memory_room() / 4 / per_pair).unwrap_or(usize::MAX);
+        let cap = KEYED_CHUNK.min(room).max(1);
+        let chunk_max = (at.end - at.row)
+            .saturating_mul(join.build.len.max(1))
+            .min(cap);
+        let chunk_bytes = (chunk_max as u64).saturating_mul(8);
+        let _chunk_charge = ctx.charge(chunk_bytes)?;
+        let mut chunk_lp: Vec<u32> = Vec::new();
+        let mut chunk_rp: Vec<u32> = Vec::new();
+        chunk_lp
+            .try_reserve_exact(chunk_max)
+            .map_err(|_| ctx.memory_exceeded(chunk_bytes))?;
+        chunk_rp
+            .try_reserve_exact(chunk_max)
+            .map_err(|_| ctx.memory_exceeded(chunk_bytes))?;
         candidates += join.condition(
-            ctx, &mut at, &columns, &lay.vars, expr, cap, &mut lp, &mut rp,
+            ctx,
+            &mut at,
+            &columns,
+            &lay.vars,
+            expr,
+            cap,
+            &mut chunk_lp,
+            &mut chunk_rp,
         )? as u64;
-        ctx.check_output(lp.len(), w)?;
+        let added = chunk_lp.len();
+        if added > 0 {
+            let new_len = lp.len().saturating_add(added);
+            ctx.check_output(new_len, w)?;
+            if new_len > lp.capacity() {
+                let old_cap = lp.capacity();
+                let doubled = new_len.max(old_cap.saturating_mul(2));
+                // Peak during Vec reallocation holds old + new buffers for both lp and rp.
+                let doubled_peak = (old_cap.saturating_add(doubled) as u64).saturating_mul(8);
+                let target_cap = if pairs_lease.resize(ctx.mem_limit, doubled_peak).is_ok() {
+                    doubled
+                } else {
+                    let exact_peak = (old_cap.saturating_add(new_len) as u64).saturating_mul(8);
+                    pairs_lease.resize(ctx.mem_limit, exact_peak)?;
+                    new_len
+                };
+                let extra = target_cap - lp.len();
+                lp.try_reserve_exact(extra)
+                    .map_err(|_| ctx.memory_exceeded((target_cap as u64).saturating_mul(8)))?;
+                rp.try_reserve_exact(extra)
+                    .map_err(|_| ctx.memory_exceeded((target_cap as u64).saturating_mul(8)))?;
+            }
+            lp.extend_from_slice(&chunk_lp);
+            rp.extend_from_slice(&chunk_rp);
+            let live_bytes = (lp.capacity().saturating_add(rp.capacity()) as u64).saturating_mul(4);
+            pairs_lease.resize(ctx.mem_limit, live_bytes)?;
+        }
     }
-    Ok((lp, rp, candidates))
+    Ok((lp, rp, candidates, pairs_lease))
 }
 
 /// Which probe rows of `join`, a semi, anti or MINUS join, pass, found in parallel
@@ -6336,12 +6398,12 @@ pub(super) fn left_join(
     }
     let index = hash_index(ctx, l, r, &lay.shared, note)?;
     let join = index.join(Mode::Optional, l, r, &lay.shared);
-    let (li, rj) = match expr {
+    let ((li, rj), _pairs_lease) = match expr {
         Some(e) => {
-            let (li, rj, _) = hash_condition(ctx, &join, &lay, e)?;
-            (li, rj)
+            let (li, rj, _, pairs_lease) = hash_condition(ctx, &join, &lay, e)?;
+            ((li, rj), Some(pairs_lease))
         }
-        None => hash_pairs(ctx, &join, lay.vars.len() + 1)?,
+        None => (hash_pairs(ctx, &join, lay.vars.len() + 1)?, None),
     };
     Ok(materialize(l, r, &lay, &li, &rj))
 }
@@ -6406,7 +6468,12 @@ fn keyed_join(
         equality: Some((lc, &index)),
         range: None,
     };
-    let (li, rj, candidates) = hash_condition(ctx, &join, &lay, expr)?;
+    let (li, rj, candidates, _pairs_lease) = hash_condition(ctx, &join, &lay, expr)?;
+    drop(index);
+    let out_bytes = (li.len() as u64)
+        .saturating_mul(lay.vars.len() as u64)
+        .saturating_mul(8);
+    let _out_charge = ctx.charge(out_bytes)?;
     *note = Some(format!(
         "[keyed on ?{} = ?{}: {} candidate pairs]",
         ctx.var_name(a),
