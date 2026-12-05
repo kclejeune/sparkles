@@ -196,6 +196,9 @@ pub fn parse_schema(
 #[derive(Debug)]
 pub struct CompiledSchema {
     pub(crate) ir: ir::Ir,
+    /// Per-shape flow eligibility precomputed once at compile / `from_ir` time and
+    /// bound to this immutable `CompiledSchema::ir` instance.
+    pub(crate) flow_eligible: Vec<bool>,
     pub(crate) prefixes: PrefixMap,
     pub(crate) base: Option<String>,
 }
@@ -232,13 +235,25 @@ impl CompiledSchema {
         &self.ir
     }
 
+    /// Precomputed per-shape flow eligibility bound to [`Self::ir`].
+    pub(crate) fn flow_eligible(&self) -> &[bool] {
+        &self.flow_eligible
+    }
+
     /// A compiled schema from its compiled form (the compiler; hand-built tests).
     #[doc(hidden)]
-    pub fn from_ir(mut ir: ir::Ir, prefixes: PrefixMap, base: Option<String>) -> CompiledSchema {
-        for shape in &mut ir.shapes {
-            shape.flat_each_of = ir::is_flat_each_of_te(&shape.te, shape.root, shape.tcs.len());
+    pub fn from_ir(ir: ir::Ir, prefixes: PrefixMap, base: Option<String>) -> CompiledSchema {
+        let flow_eligible = ir
+            .shapes
+            .iter()
+            .map(|s| ir::is_flat_each_of_te(&s.te, s.root, s.tcs.len()))
+            .collect();
+        CompiledSchema {
+            ir,
+            flow_eligible,
+            prefixes,
+            base,
         }
-        CompiledSchema { ir, prefixes, base }
     }
 }
 

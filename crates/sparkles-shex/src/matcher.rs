@@ -104,7 +104,9 @@ pub fn matches(
 
 /// [`matches`], charging temporary classification and flow-network buffers to `memory`
 /// before allocation, polling `limits` for cancellation and deadlines, and using the
-/// flow-eligibility flag precomputed from the active IR in [`crate::typing::Env`].
+/// flow-eligibility flag precomputed on [`crate::CompiledSchema`] when bound to the
+/// same IR instance (otherwise deriving per-shape eligibility lazily with memory
+/// admission and control polling).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matches_budgeted(
     shape: &ShapeIr,
@@ -114,7 +116,7 @@ pub(crate) fn matches_budgeted(
     acts: &mut ActCtx<'_>,
     memory: &OutputBudget,
     limits: &Limits,
-    flat_each_of: bool,
+    flat_each_of: Option<bool>,
 ) -> anyhow::Result<Tri> {
     matches_inner(
         shape,
@@ -126,7 +128,7 @@ pub(crate) fn matches_budgeted(
             memory: Some(memory),
             limits: Some(limits),
             use_flow: true,
-            flat_each_of: Some(flat_each_of),
+            flat_each_of,
         },
     )
 }
@@ -416,13 +418,90 @@ fn is_flat(
 }
 
 /// Does `shape`'s root consist solely of independently bounded triple constraints?
-/// Uses the flag precomputed once in [`crate::typing::Env::new`] when available, and
-/// derives directly from `shape`'s IR on raw [`matches`] entry points so mutated IR
-/// never relies on stale cached metadata.
-#[inline]
-fn is_flat_each_of(shape: &ShapeIr, opts: MatchOpts<'_>) -> bool {
-    opts.flat_each_of
-        .unwrap_or_else(|| crate::ir::is_flat_each_of_te(&shape.te, shape.root, shape.tcs.len()))
+/// Uses the flag precomputed once on [`crate::CompiledSchema`] when available; on raw
+/// or rebound IR entry points (`opts.flat_each_of == None`), derives eligibility lazily
+/// for this shape only while pre-admitting temporary buffers to `OutputBudget` and
+/// polling controls every [`CONTROL_CHECK_EVERY`] steps.
+fn is_flat_each_of_checked(
+    shape: &ShapeIr,
+    opts: MatchOpts<'_>,
+    work: &mut usize,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    if let Some(precomputed) = opts.flat_each_of {
+        return Ok(precomputed);
+    }
+    let Some(root) = shape.root else {
+        return Ok(false);
+    };
+    let ntc = shape.tcs.len();
+    let nte = shape.te.len();
+    let root_idx = root.index();
+    if root_idx >= nte {
+        return Ok(false);
+    }
+    let stack_bytes = nte
+        .checked_mul(std::mem::size_of::<TeId>())
+        .ok_or_else(mem_overflow)?;
+    let total_bytes = u64::try_from(
+        ntc.checked_add(nte)
+            .and_then(|n| n.checked_add(stack_bytes))
+            .ok_or_else(mem_overflow)?,
+    )
+    .map_err(|_| mem_overflow())?;
+    // Keep `_res` declared before the scratch Vecs so locals drop in reverse order and
+    // heap buffers are freed before `OutputReservation` releases credit.
+    let _res = match opts.memory {
+        Some(mem) if total_bytes > 0 => Some(mem.reserve(total_bytes)?),
+        _ => None,
+    };
+    let mut seen_tc = Vec::with_capacity(ntc);
+    while seen_tc.len() < ntc {
+        check()?;
+        let next = (seen_tc.len() + CONTROL_CHECK_EVERY).min(ntc);
+        seen_tc.resize(next, false);
+    }
+    let mut seen_te = Vec::with_capacity(nte);
+    while seen_te.len() < nte {
+        check()?;
+        let next = (seen_te.len() + CONTROL_CHECK_EVERY).min(nte);
+        seen_te.resize(next, false);
+    }
+    let mut stack = Vec::with_capacity(nte);
+    let mut visited = 0usize;
+    seen_te[root_idx] = true;
+    stack.push(root);
+    while let Some(id) = stack.pop() {
+        poll_controls(work, check)?;
+        match &shape.te[id.index()] {
+            Te::Tc(tc) => {
+                let idx = tc.index();
+                if idx >= ntc || seen_tc[idx] {
+                    return Ok(false);
+                }
+                seen_tc[idx] = true;
+                visited += 1;
+            }
+            Te::EachOf {
+                kids,
+                min: 1,
+                max: Some(1),
+                ..
+            } => {
+                for &k in kids {
+                    poll_controls(work, check)?;
+                    let kid_idx = k.index();
+                    if kid_idx >= nte || seen_te[kid_idx] {
+                        return Ok(false);
+                    }
+                    seen_te[kid_idx] = true;
+                    stack.push(k);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(visited == ntc)
 }
 
 fn is_extra(
@@ -798,7 +877,7 @@ fn general<A: Acts>(
     // non-advisory flow avoids unused allocations and scans. When semantic actions must
     // still enumerate assignments (`advisory == true`), flow only prunes infeasible
     // shapes and does not charge an extra partition.
-    if match_opts.use_flow && is_flat_each_of(shape, match_opts) {
+    if match_opts.use_flow && is_flat_each_of_checked(shape, match_opts, &mut work, &mut check)? {
         let advisory = arc_acts && !unknown;
         let feasible = flat_each_of_feasible(shape, &fixed, classes, budget, match_opts, advisory)?;
         if !feasible {

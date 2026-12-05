@@ -193,9 +193,8 @@ impl Explainer<'_, '_, '_> {
         if self.out.len() == before {
             // nothing local: the partition, or a semantic action
             let value = |v: Id, tc| env.value(shape, tc, v, self.read, &RefCell::new(None));
-            let flat_each_of = env.is_flat_each_of(sid);
+            let flat_each_of = env.precomputed_flat_each_of(sid);
             let mut cache_gen = env.neigh_cache_reclaim_gen();
-            let mut wait_deadline = None;
             let r = loop {
                 let mut budget = Budget::new(env.max_partitions);
                 w.cx.failure = None;
@@ -217,7 +216,7 @@ impl Explainer<'_, '_, '_> {
                                 if b.kind == sparkles_core::BudgetKind::Memory
                         ) =>
                     {
-                        if !env.reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)? {
+                        if !env.reclaim_or_wait_neigh_cache(&mut cache_gen)? {
                             return Err(err);
                         }
                     }

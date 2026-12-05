@@ -262,7 +262,6 @@ impl<'s> Compiler<'s, '_> {
             preds[at].2.push(TcId(i as u32));
         }
         let class = classify(&b, root, &preds);
-        let flat_each_of = crate::ir::is_flat_each_of_te(&b.te, root, b.tcs.len());
         let id = ShapeId(self.ir.shapes.len() as u32);
         self.ir.shapes.push(ShapeIr {
             closed: s.is_closed(),
@@ -273,7 +272,6 @@ impl<'s> Compiler<'s, '_> {
             preds,
             max_occ: b.max_occ,
             class,
-            flat_each_of,
             sem_acts: s.sem_acts.clone(),
             ext: None,
         });

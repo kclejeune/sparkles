@@ -54,9 +54,6 @@ const PARALLEL_MIN: usize = 512;
 const DEFAULT_NEIGH_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 /// Number of shards when the cache cap is large enough to shard cleanly.
 const NEIGH_CACHE_SHARDS: usize = 16;
-/// Maximum total time a mandatory reservation waits for in-flight pinned cache readers
-/// to drop their `Arc<CachedNeigh>` handles after memory pressure disables the cache.
-const MAX_READER_DRAIN_WAIT: Duration = Duration::from_millis(100);
 /// Control-polling slice while waiting on in-flight pinned cache readers.
 const READER_DRAIN_POLL_SLICE: Duration = Duration::from_millis(5);
 
@@ -69,6 +66,8 @@ enum CachedNeighData {
 /// Shared reclamation generation and wake-up condvar for `NeighCache`.
 struct ReaderDrain {
     reclaim_gen: AtomicU64,
+    #[cfg(test)]
+    wait_entries: AtomicU64,
     mu: Mutex<()>,
     cv: Condvar,
 }
@@ -77,6 +76,8 @@ impl ReaderDrain {
     fn new() -> Self {
         Self {
             reclaim_gen: AtomicU64::new(0),
+            #[cfg(test)]
+            wait_entries: AtomicU64::new(0),
             mu: Mutex::new(()),
             cv: Condvar::new(),
         }
@@ -89,6 +90,16 @@ impl ReaderDrain {
 
     fn notify_reclaimed(&self) {
         let _g = self.mu.lock();
+        self.reclaim_gen.fetch_add(1, Ordering::AcqRel);
+        self.cv.notify_all();
+    }
+
+    /// Atomically publish payload credit release: decrement `cache_live_bytes` and
+    /// advance `reclaim_gen` under `self.mu` AFTER physical reservations have dropped so
+    /// a failed reserver can never observe `live_payload_bytes == 0` with an old generation.
+    fn notify_payload_released(&self, cache_live_bytes: &AtomicU64, bytes: u64) {
+        let _g = self.mu.lock();
+        cache_live_bytes.fetch_sub(bytes, Ordering::AcqRel);
         self.reclaim_gen.fetch_add(1, Ordering::AcqRel);
         self.cv.notify_all();
     }
@@ -125,15 +136,15 @@ struct PayloadAccounting {
 impl Drop for PayloadAccounting {
     fn drop(&mut self) {
         // `CachedNeigh::data` drops before `_accounting`; release payload credit and any
-        // per-shard counter reservation before advancing `reclaim_gen` and waking waiters.
+        // per-shard counter reservation before updating `cache_live_bytes` + `reclaim_gen`
+        // atomically under `drain.mu` and waking waiters.
         drop(self.reservation.take());
         if let Some(shard_live) = self.shard_live_bytes.take() {
             shard_live.bytes.fetch_sub(self.bytes, Ordering::Release);
             drop(shard_live);
         }
-        self.cache_live_bytes
-            .fetch_sub(self.bytes, Ordering::Release);
-        self.drain.notify_reclaimed();
+        self.drain
+            .notify_payload_released(&self.cache_live_bytes, self.bytes);
     }
 }
 
@@ -438,12 +449,22 @@ impl NeighCache {
             for _ in 0..self.num_shards {
                 let counter_res = match memory.reserve(self.counter_bytes) {
                     Ok(res) => res,
-                    Err(sparkles_core::Error::BudgetExceeded(ref b))
-                        if b.kind == BudgetKind::Memory =>
-                    {
-                        return Ok(None);
+                    Err(e) => {
+                        // Roll back all partial reservations while still holding `write`
+                        // and publish a reclamation generation so any concurrent mandatory
+                        // worker that failed against our temporary hold retries cleanly.
+                        drop(shards);
+                        drop(fixed_reservation);
+                        self.drain.notify_reclaimed();
+                        return match e {
+                            sparkles_core::Error::BudgetExceeded(ref b)
+                                if b.kind == BudgetKind::Memory =>
+                            {
+                                Ok(None)
+                            }
+                            other => Err(other),
+                        };
                     }
-                    Err(e) => return Err(e),
                 };
                 self.live_counter_bytes
                     .fetch_add(self.counter_bytes, Ordering::AcqRel);
@@ -654,45 +675,35 @@ impl NeighCache {
         freed_here || self.drain.generation() != gen_before
     }
 
-    /// Wait up to `deadline` (polling `limits` and `memory` every slice) for an in-flight
-    /// pinned `Arc<CachedNeigh>` reader to release its payload credit after the cache has
-    /// been disabled under memory pressure.
+    /// Wait cooperatively (polling `limits` and `memory` every slice) until an in-flight
+    /// pinned `Arc<CachedNeigh>` reader releases credit (advancing `reclaim_gen`) or all
+    /// pinned cache payloads have drained (`live_payload_bytes == 0`), so optional cache
+    /// bytes never cause a false memory refusal while validation time remains.
     fn wait_for_reader_release(
         &self,
         gen_before: u64,
         limits: &Limits,
         memory: &OutputBudget,
-        deadline: Instant,
     ) -> sparkles_core::Result<bool> {
         loop {
             limits.check()?;
             memory.check()?;
-            if self.drain.generation() != gen_before {
-                return Ok(true);
-            }
-            if self.live_payload_bytes.load(Ordering::Acquire) == 0 {
-                return Ok(self.drain.generation() != gen_before);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(false);
-            }
-            let slice = deadline
-                .saturating_duration_since(now)
-                .min(READER_DRAIN_POLL_SLICE);
             let mut g = self.drain.mu.lock();
             if self.drain.generation() != gen_before {
                 return Ok(true);
             }
             if self.live_payload_bytes.load(Ordering::Acquire) == 0 {
-                return Ok(self.drain.generation() != gen_before);
+                return Ok(false);
             }
-            self.drain.cv.wait_for(&mut g, slice);
+            #[cfg(test)]
+            self.drain.wait_entries.fetch_add(1, Ordering::AcqRel);
+            self.drain.cv.wait_for(&mut g, READER_DRAIN_POLL_SLICE);
         }
     }
 
-    fn live_payload_bytes_now(&self) -> u64 {
-        self.live_payload_bytes.load(Ordering::Acquire)
+    #[cfg(test)]
+    fn wait_entries(&self) -> u64 {
+        self.drain.wait_entries.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -952,9 +963,13 @@ pub struct Env<'a> {
     /// per shape expression: no reference or shape below it, so it is evaluated at the
     /// value instead of through a pair
     pure: Vec<bool>,
-    /// per shape: derived from `ir.shapes` at `Env::new` so callers mutating raw `Ir`
-    /// never inherit stale flow eligibility
-    flat_each_of: Vec<bool>,
+    /// Address of the immutable `CompiledSchema::ir` that `compiled_flow_eligible` was
+    /// derived from (`0` for raw `Env::new`). Rebinding `self.ir` to a different `&Ir`
+    /// invalidates `compiled_flow_eligible` so matching falls back to lazy checked derivation.
+    compiled_ir_addr: usize,
+    /// Precomputed flow eligibility slice borrowed from `CompiledSchema` (zero validation-time
+    /// walk or allocation); `None` when constructed via raw `Env::new`.
+    compiled_flow_eligible: Option<&'a [bool]>,
     /// the predicates whose incoming arcs a shape that extends others reads (empty when
     /// no shape does)
     pub(crate) ext_inverse: Vec<Id>,
@@ -1041,11 +1056,8 @@ impl<'a> Env<'a> {
             parallel: opts.parallel,
             pool: opts.pool.clone(),
             pure: pure.into_iter().map(|p| p.unwrap_or(false)).collect(),
-            flat_each_of: ir
-                .shapes
-                .iter()
-                .map(|s| crate::ir::is_flat_each_of_te(&s.te, s.root, s.tcs.len()))
-                .collect(),
+            compiled_ir_addr: 0,
+            compiled_flow_eligible: None,
             ext_inverse: if ir.shapes.iter().any(|s| s.ext.is_some()) {
                 Env::inverse_predicates(ir, snap)
             } else {
@@ -1055,6 +1067,30 @@ impl<'a> Env<'a> {
         }
     }
 
+    /// Construct an [`Env`] bound to an immutable [`crate::CompiledSchema`], reusing its
+    /// precomputed flow-eligibility slice with zero validation-time walk or allocation.
+    pub(crate) fn from_compiled(
+        schema: &'a crate::CompiledSchema,
+        snap: &'a Arc<Snapshot>,
+        data: &'a DataGraph,
+        absent: Vec<sparkles_core::sparql::output::OwnedTerm>,
+        opts: &crate::ValidateOptions,
+        output: &'a sparkles_core::sparql::output::SnapshotOutputRoot,
+    ) -> Env<'a> {
+        let mut env = Env::new(
+            schema.ir(),
+            snap,
+            data,
+            schema.prefixes(),
+            absent,
+            opts,
+            output,
+        );
+        env.compiled_ir_addr = std::ptr::from_ref(schema.ir()) as usize;
+        env.compiled_flow_eligible = Some(schema.flow_eligible());
+        env
+    }
+
     #[cfg(test)]
     fn with_neigh_cache_bytes(mut self, max_bytes: u64) -> Self {
         self.neigh_cache = NeighCache::disabled_empty();
@@ -1062,11 +1098,17 @@ impl<'a> Env<'a> {
         self
     }
 
-    /// Whether shape `sid` is eligible for exact lower-bound flow feasibility (derived
-    /// from the active `Ir` in [`Env::new`]).
+    /// Return the precomputed flow-eligibility flag for `sid` when `self.ir` still points
+    /// to the exact [`crate::CompiledSchema::ir`] this [`Env`] was constructed from;
+    /// otherwise return `None` so matching derives eligibility lazily with control polling
+    /// and memory admission.
     #[inline]
-    pub(crate) fn is_flat_each_of(&self, sid: ShapeId) -> bool {
-        self.flat_each_of[sid.index()]
+    pub(crate) fn precomputed_flat_each_of(&self, sid: ShapeId) -> Option<bool> {
+        let flags = self.compiled_flow_eligible?;
+        if std::ptr::from_ref(self.ir) as usize != self.compiled_ir_addr {
+            return None;
+        }
+        flags.get(sid.index()).copied()
     }
 
     /// Snapshot the cache's reclamation generation before a mandatory memory reservation.
@@ -1077,28 +1119,23 @@ impl<'a> Env<'a> {
 
     /// Disable and drain the optional neighbourhood cache on memory pressure; if no
     /// credit was released yet and in-flight pinned readers still hold cache bytes, wait
-    /// briefly with control polling for a reader to release its handle before failing.
+    /// cooperatively (with cancellation/deadline polling) until a reader releases credit
+    /// or all pinned payloads drain.
     pub(crate) fn reclaim_or_wait_neigh_cache(
         &self,
         cache_gen: &mut u64,
-        wait_deadline: &mut Option<Instant>,
     ) -> sparkles_core::Result<bool> {
         if self.neigh_cache.reclaim_since(*cache_gen) {
             *cache_gen = self.neigh_cache.reclaim_generation();
             return Ok(true);
         }
-        if self.neigh_cache.live_payload_bytes_now() > 0 {
-            let deadline =
-                *wait_deadline.get_or_insert_with(|| Instant::now() + MAX_READER_DRAIN_WAIT);
-            if self.neigh_cache.wait_for_reader_release(
-                *cache_gen,
-                &self.limits,
-                self.output.budget(),
-                deadline,
-            )? {
-                *cache_gen = self.neigh_cache.reclaim_generation();
-                return Ok(true);
-            }
+        if self.neigh_cache.wait_for_reader_release(
+            *cache_gen,
+            &self.limits,
+            self.output.budget(),
+        )? {
+            *cache_gen = self.neigh_cache.reclaim_generation();
+            return Ok(true);
         }
         Ok(false)
     }
@@ -1111,14 +1148,13 @@ impl<'a> Env<'a> {
             return Ok(t.clone());
         }
         let mut cache_gen = self.neigh_cache.reclaim_generation();
-        let mut wait_deadline = None;
         let decoded = loop {
             match self.output.term(id) {
                 Ok(value) => break value,
                 Err(sparkles_core::Error::BudgetExceeded(ref b))
                     if b.kind == BudgetKind::Memory =>
                 {
-                    if !self.reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)? {
+                    if !self.reclaim_or_wait_neigh_cache(&mut cache_gen)? {
                         return Err(sparkles_core::Error::BudgetExceeded(*b));
                     }
                 }
@@ -1129,7 +1165,6 @@ impl<'a> Env<'a> {
             Some(value) => Ok(value),
             None => {
                 let mut cache_gen = self.neigh_cache.reclaim_generation();
-                let mut wait_deadline = None;
                 loop {
                     match self.output.budget().copy_term(
                         oxrdf::NamedNodeRef::new_unchecked("urn:x-sparkles:unknown").into(),
@@ -1138,9 +1173,7 @@ impl<'a> Env<'a> {
                         Err(sparkles_core::Error::BudgetExceeded(ref b))
                             if b.kind == BudgetKind::Memory =>
                         {
-                            if !self
-                                .reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)?
-                            {
+                            if !self.reclaim_or_wait_neigh_cache(&mut cache_gen)? {
                                 return Err(sparkles_core::Error::BudgetExceeded(*b));
                             }
                         }
@@ -1242,9 +1275,8 @@ impl<'a> Env<'a> {
             return self.ext_shape(sid, node, read, w);
         }
         let shape = &self.ir.shapes[sid.index()];
-        let flat_each_of = self.is_flat_each_of(sid);
+        let flat_each_of = self.precomputed_flat_each_of(sid);
         let key = (node, sid);
-        let mut cache_gen = self.neigh_cache.reclaim_generation();
         let fetched = if let Some(entry) = self.neigh_cache.get(key) {
             match &entry.data {
                 CachedNeighData::FailFast => return Ok(Tri::False),
@@ -1259,6 +1291,7 @@ impl<'a> Env<'a> {
             }
             None
         };
+        let mut cache_gen = self.neigh_cache.reclaim_generation();
         let matched = {
             let neigh = match &fetched {
                 Some(entry) => match &entry.data {
@@ -1273,9 +1306,7 @@ impl<'a> Env<'a> {
             Err(err) if is_memory_budget_error(&err) => {
                 let had_cached = fetched.is_some();
                 drop(fetched);
-                let mut wait_deadline = None;
-                let reclaimed =
-                    self.reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)?;
+                let reclaimed = self.reclaim_or_wait_neigh_cache(&mut cache_gen)?;
                 if !had_cached && !reclaimed {
                     return Err(err);
                 }
@@ -1289,9 +1320,7 @@ impl<'a> Env<'a> {
                     match self.match_shape(shape, flat_each_of, &w.neigh, read, &mut w.cx) {
                         Ok(t) => return Ok(t),
                         Err(retry_err) if is_memory_budget_error(&retry_err) => {
-                            if !self
-                                .reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)?
-                            {
+                            if !self.reclaim_or_wait_neigh_cache(&mut cache_gen)? {
                                 return Err(retry_err);
                             }
                         }
@@ -1306,7 +1335,7 @@ impl<'a> Env<'a> {
     fn match_shape(
         &self,
         shape: &crate::ir::ShapeIr,
-        flat_each_of: bool,
+        flat_each_of: Option<bool>,
         neigh: &Neigh,
         read: &Read<'_>,
         cx: &mut ActCtx<'_>,
@@ -2811,15 +2840,22 @@ mod tests {
             .budget()
             .reserve(free_with_pinned - 3000)
             .unwrap();
-        let (drain_ready_tx, drain_ready_rx) = std::sync::mpsc::channel::<()>();
+        // Synchronize deterministically on waiter registration so the main thread is
+        // guaranteed to fail its first reservation and enter `wait_for_reader_release`
+        // BEFORE `reader_big` drops.
+        let env_drain_ref = &env_drain;
         let drain_verdict = std::thread::scope(|scope| {
             let handle = scope.spawn(move || {
-                let _ = drain_ready_tx.send(());
-                drop(drain_ready_tx);
-                std::thread::sleep(Duration::from_millis(15));
+                let start = Instant::now();
+                while env_drain_ref.neigh_cache.wait_entries() == 0 {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "timed out waiting for main thread to register in wait_for_reader_release"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 drop(reader_big);
             });
-            let _ = drain_ready_rx.recv();
             let mut match_w = Worker::new(&env_drain.registry, &snap);
             let res = env_drain.eval(
                 schema.ir().pairs[target_kind.index()].se,
@@ -2830,16 +2866,20 @@ mod tests {
             handle.join().expect("drain peer panicked");
             res
         });
+        assert!(
+            env_drain.neigh_cache.wait_entries() > 0,
+            "expected wait_for_reader_release path to be exercised"
+        );
         assert_eq!(
             drain_verdict.unwrap(),
             Tri::True,
-            "mandatory evaluation should wait briefly for in-flight pinned reader release and succeed"
+            "mandatory evaluation should wait for in-flight pinned reader release and succeed"
         );
         assert_eq!(env_drain.neigh_cache.live_bytes(), 0);
         drop(tight_hold);
 
-        // Part A3: cancellation tripped while waiting on a pinned reader returns Cancelled
-        // promptly instead of hanging.
+        // Part A3: cancellation tripped while registered in `wait_for_reader_release`
+        // returns Cancelled promptly instead of hanging.
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_opts = ValidateOptions {
             parallel: true,
@@ -2878,9 +2918,17 @@ mod tests {
             step /= 2;
         }
         let cancel_ref = Arc::clone(&cancel_flag);
+        let env_cancel_ref = &env_cancel;
         let cancel_res = std::thread::scope(|scope| {
             let handle = scope.spawn(move || {
-                std::thread::sleep(Duration::from_millis(10));
+                let start = Instant::now();
+                while env_cancel_ref.neigh_cache.wait_entries() == 0 {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "timed out waiting for main thread to enter cancel wait path"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 cancel_ref.store(true, Ordering::Relaxed);
             });
             let mut match_w = Worker::new(&env_cancel.registry, &snap);
@@ -2893,6 +2941,7 @@ mod tests {
             handle.join().expect("cancel peer panicked");
             res
         });
+        assert!(env_cancel.neigh_cache.wait_entries() > 0);
         assert!(
             matches!(
                 cancel_res
@@ -2905,6 +2954,51 @@ mod tests {
         );
         drop(pinned_forever);
         drop(cancel_drain);
+
+        // Part A4: mid-initialization `ensure_table` rollback publishes a reclamation
+        // generation under the write guard so concurrent workers never miss released credit.
+        let root_rb = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let cache_rb = NeighCache::new(64 * 1024); // 16 shards
+        let partial_headroom =
+            shard_array_bytes(NEIGH_CACHE_SHARDS).unwrap() + 3 * shard_counter_bytes().unwrap();
+        let free_rb = {
+            let mut lo = 0u64;
+            let mut hi = limit;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if let Ok(r) = root_rb.budget().reserve(mid) {
+                    drop(r);
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        };
+        let rb_blocker = root_rb
+            .budget()
+            .reserve(free_rb - partial_headroom)
+            .unwrap();
+        let gen_before_rb = cache_rb.reclaim_generation();
+        cache_rb
+            .insert(
+                (Id(1), ShapeId(0)),
+                FetchOutcome::FailFast,
+                &Neigh::default(),
+                root_rb.budget(),
+            )
+            .unwrap();
+        assert!(
+            cache_rb.reclaim_generation() > gen_before_rb,
+            "mid-initialization ensure_table rollback must publish a reclamation generation"
+        );
+        assert_eq!(cache_rb.fixed_bytes(), 0);
+        assert_eq!(cache_rb.live_counter_bytes(), 0);
+        assert!(
+            root_rb.budget().reserve(partial_headroom).is_ok(),
+            "all rolled-back reservations must be released back to OutputBudget"
+        );
+        drop(rb_blocker);
 
         // Part B: force refusal specifically on a `FailFast` cache entry (fresh enabled cache
         // with < 64 B free on `OutputBudget`).
@@ -3208,17 +3302,10 @@ mod tests {
         let s_kind = schema.label(&format!("{EX}S")).unwrap();
         let se = ir.pairs[s_kind.index()].se;
 
-        // Sanity: original `EachOf` rejects `ex:oneArc` (1 arc) and accepts `ex:twoArcs` (2 arcs).
-        let env_orig = Env::new(
-            schema.ir(),
-            &snap,
-            &data,
-            schema.prefixes(),
-            Vec::new(),
-            &opts,
-            &root,
-        );
-        assert!(env_orig.is_flat_each_of(ShapeId(0)));
+        // Sanity: original `EachOf` via `Env::from_compiled` uses precomputed eligibility,
+        // rejects `ex:oneArc` (1 arc), and accepts `ex:twoArcs` (2 arcs).
+        let env_orig = Env::from_compiled(&schema, &snap, &data, Vec::new(), &opts, &root);
+        assert_eq!(env_orig.precomputed_flat_each_of(ShapeId(0)), Some(true));
         let mut w_orig = Worker::new(&env_orig.registry, &snap);
         assert_eq!(
             env_orig
@@ -3233,7 +3320,7 @@ mod tests {
             Tri::True
         );
 
-        // (1) Raw `Env::new(&ir, ...)` directly on the mutated IR (bypassing `from_ir`).
+        // (1) Raw `Env::new(&ir, ...)` directly on the mutated IR (no precomputed slice).
         let env_raw = Env::new(
             &ir,
             &snap,
@@ -3243,7 +3330,7 @@ mod tests {
             &opts,
             &root,
         );
-        assert!(!env_raw.is_flat_each_of(ShapeId(0)));
+        assert_eq!(env_raw.precomputed_flat_each_of(ShapeId(0)), None);
         let mut w_raw = Worker::new(&env_raw.registry, &snap);
         assert_eq!(
             env_raw
@@ -3260,7 +3347,33 @@ mod tests {
             "raw Env::new must reject ex:twoArcs under mutated OneOf"
         );
 
-        // (2) Raw `matcher::matches(&ir.shapes[0], ...)` directly on the mutated ShapeIr.
+        // (2) Rebinding `env.ir = &ir` on an `Env::from_compiled(&schema, ...)` invalidates
+        // the precomputed slice via pointer identity check and derives lazily from `&ir`.
+        let mut env_rebound = Env::from_compiled(&schema, &snap, &data, Vec::new(), &opts, &root);
+        assert_eq!(env_rebound.precomputed_flat_each_of(ShapeId(0)), Some(true));
+        env_rebound.ir = &ir;
+        assert_eq!(
+            env_rebound.precomputed_flat_each_of(ShapeId(0)),
+            None,
+            "rebinding env.ir must invalidate CompiledSchema's precomputed slice"
+        );
+        let mut w_rebound = Worker::new(&env_rebound.registry, &snap);
+        assert_eq!(
+            env_rebound
+                .eval(se, iri_id(&snap, "oneArc"), &read, &mut w_rebound)
+                .unwrap(),
+            Tri::True,
+            "rebound env.ir must accept ex:oneArc under mutated OneOf"
+        );
+        assert_eq!(
+            env_rebound
+                .eval(se, iri_id(&snap, "twoArcs"), &read, &mut w_rebound)
+                .unwrap(),
+            Tri::False,
+            "rebound env.ir must reject ex:twoArcs under mutated OneOf"
+        );
+
+        // (3) Raw `matcher::matches(&ir.shapes[0], ...)` directly on the mutated ShapeIr.
         let mut n_one = Neigh::default();
         assert_eq!(
             neigh::fetch(
@@ -3313,22 +3426,17 @@ mod tests {
             "raw matcher::matches must reject ex:twoArcs under mutated OneOf"
         );
 
-        // (3) `CompiledSchema::from_ir` -> `Env::new`.
+        // (4) `CompiledSchema::from_ir` -> `Env::from_compiled`.
         let mutated = crate::CompiledSchema::from_ir(
             ir,
             schema.prefixes().clone(),
             schema.base().map(str::to_string),
         );
-        let env_compiled = Env::new(
-            mutated.ir(),
-            &snap,
-            &data,
-            mutated.prefixes(),
-            Vec::new(),
-            &opts,
-            &root,
+        let env_compiled = Env::from_compiled(&mutated, &snap, &data, Vec::new(), &opts, &root);
+        assert_eq!(
+            env_compiled.precomputed_flat_each_of(ShapeId(0)),
+            Some(false)
         );
-        assert!(!env_compiled.is_flat_each_of(ShapeId(0)));
         let mut w_compiled = Worker::new(&env_compiled.registry, &snap);
         assert_eq!(
             env_compiled

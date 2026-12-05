@@ -161,17 +161,18 @@ pub(crate) fn is_flat_each_of_te(te: &[Te], root: Option<TeId>, ntc: usize) -> b
     let Some(root) = root else {
         return false;
     };
+    let root_idx = root.index();
+    if root_idx >= te.len() {
+        return false;
+    }
     let mut seen_tc = vec![false; ntc];
     let mut seen_te = vec![false; te.len()];
     let mut visited = 0usize;
-    let mut stack = vec![root];
+    let mut stack = Vec::with_capacity(te.len().min(16));
+    seen_te[root_idx] = true;
+    stack.push(root);
     while let Some(id) = stack.pop() {
-        let tid = id.index();
-        if tid >= te.len() || seen_te[tid] {
-            return false;
-        }
-        seen_te[tid] = true;
-        match &te[tid] {
+        match &te[id.index()] {
             Te::Tc(tc) => {
                 let idx = tc.index();
                 if idx >= ntc || seen_tc[idx] {
@@ -185,7 +186,16 @@ pub(crate) fn is_flat_each_of_te(te: &[Te], root: Option<TeId>, ntc: usize) -> b
                 min: 1,
                 max: Some(1),
                 ..
-            } => stack.extend_from_slice(kids),
+            } => {
+                for &k in kids {
+                    let kid_idx = k.index();
+                    if kid_idx >= te.len() || seen_te[kid_idx] {
+                        return false;
+                    }
+                    seen_te[kid_idx] = true;
+                    stack.push(k);
+                }
+            }
             _ => return false,
         }
     }

@@ -101,7 +101,6 @@ impl Builder {
             (true, false) => ShapeClass::Deterministic,
             _ => ShapeClass::Ambiguous,
         };
-        let flat_each_of = crate::ir::is_flat_each_of_te(&self.te, root, self.tcs.len());
         ShapeIr {
             closed,
             extra: extra.iter().map(|s| s.to_string()).collect(),
@@ -111,7 +110,6 @@ impl Builder {
             preds,
             max_occ,
             class,
-            flat_each_of,
             sem_acts: Vec::new(),
             ext: None,
         }

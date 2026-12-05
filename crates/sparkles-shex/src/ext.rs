@@ -205,9 +205,8 @@ impl Cx<'_, '_, '_> {
         let error = &self.error;
         let value = |v: Id, tc: TcId| env.value(shape, tc, v, read, error);
         let saved_budget_used = self.budget.used;
-        let flat_each_of = env.is_flat_each_of(sid);
+        let flat_each_of = env.precomputed_flat_each_of(sid);
         let mut cache_gen = env.neigh_cache_reclaim_gen();
-        let mut wait_deadline = None;
         let t = loop {
             self.budget.used = saved_budget_used;
             match matcher::matches_budgeted(
@@ -228,7 +227,7 @@ impl Cx<'_, '_, '_> {
                             if b.kind == sparkles_core::BudgetKind::Memory
                     ) =>
                 {
-                    if !env.reclaim_or_wait_neigh_cache(&mut cache_gen, &mut wait_deadline)? {
+                    if !env.reclaim_or_wait_neigh_cache(&mut cache_gen)? {
                         return Err(err);
                     }
                 }
