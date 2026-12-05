@@ -830,7 +830,7 @@ impl SpatialKnn {
             .reduce(merge_cursor_run)
             .unwrap_or_else(|| {
                 let mut d = crate::sparql::exec::describe(ctx, template);
-                if ctx.graphs.is_some() {
+                if ctx.should_redact_plan() {
                     d.redact();
                 }
                 plan_info_to_cursor(d.skip("no candidate needed it"))

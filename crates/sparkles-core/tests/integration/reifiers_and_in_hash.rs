@@ -932,6 +932,112 @@ fn ext05_masked_reifier_scan_hides_probed_counts_in_eager_and_cursor_plans() {
                 );
             }
         }
+
+        // Direct pre-masked snapshot route (`GraphAccess::masked` with default `QueryOptions`,
+        // where `ctx.graphs` is None and `ctx.snap.mask` is Some): estimates and raw probe
+        // counts must both be redacted in `plan()` and serialized JSON across eager and
+        // cursor APIs.
+        let pre_masked = masked_opts.graphs.as_ref().unwrap().masked(&snap).unwrap();
+        let plain_opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        let q_pre = format!(
+            "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> }} }}"
+        );
+        let eager_pre = query(pre_masked.clone(), &q_pre, &plain_opts).unwrap();
+        assert_eq!(eager_pre.len(), expected_rows, "{label} pre-masked eager");
+        fn find_reifier_eager(
+            p: &sparkles_core::sparql::PlanInfo,
+        ) -> Option<&sparkles_core::sparql::PlanInfo> {
+            if p.operator == "ReifierScan" {
+                Some(p)
+            } else {
+                p.children.iter().find_map(find_reifier_eager)
+            }
+        }
+        let eager_rs = find_reifier_eager(eager_pre.plan()).unwrap_or_else(|| {
+            panic!(
+                "{label} pre-masked eager missing ReifierScan: {:?}",
+                eager_pre.plan()
+            )
+        });
+        assert_eq!(
+            eager_rs.estimated_rows, -1.0,
+            "{label} pre-masked eager ReifierScan leaked estimated_rows"
+        );
+        assert_eq!(
+            eager_rs.estimated_cost, -1.0,
+            "{label} pre-masked eager ReifierScan leaked estimated_cost"
+        );
+        let eager_json = serde_json::to_string(eager_pre.plan()).unwrap();
+        assert!(
+            !eager_json.contains("probed") && !eager_json.contains("reifier candidates"),
+            "{label} pre-masked eager JSON leaked probed count: {eager_json}"
+        );
+
+        for fallback in [
+            FallbackPolicy::AllowMaterialization,
+            FallbackPolicy::RejectMaterialization,
+        ] {
+            let mut cursor = select_cursor(
+                pre_masked.clone(),
+                &q_pre,
+                &plain_opts,
+                &CursorOptions {
+                    fallback,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut count = 0usize;
+            while let Some(batch) = cursor.next_batch().unwrap() {
+                count += batch.len();
+            }
+            assert_eq!(
+                count, expected_rows,
+                "{label} pre-masked cursor {fallback:?}"
+            );
+            fn find_reifier_cursor(
+                p: &sparkles_core::sparql::CursorPlan,
+            ) -> Option<&sparkles_core::sparql::CursorPlan> {
+                if p.operator.operator == "ReifierScan" {
+                    Some(p)
+                } else {
+                    p.children.iter().find_map(find_reifier_cursor)
+                }
+            }
+            let cursor_rs = find_reifier_cursor(cursor.plan()).unwrap_or_else(|| {
+                panic!(
+                    "{label} pre-masked cursor missing ReifierScan: {:?}",
+                    cursor.plan()
+                )
+            });
+            assert_eq!(
+                cursor_rs.operator.estimated_rows, -1.0,
+                "{label} pre-masked cursor ({fallback:?}) leaked estimated_rows"
+            );
+            assert_eq!(
+                cursor_rs.operator.estimated_cost, -1.0,
+                "{label} pre-masked cursor ({fallback:?}) leaked estimated_cost"
+            );
+            let cursor_json = cursor.plan_json().unwrap();
+            assert!(
+                !cursor_json.contains("probed") && !cursor_json.contains("reifier candidates"),
+                "{label} pre-masked cursor ({fallback:?}) JSON leaked probed count: {cursor_json}"
+            );
+        }
+
+        // Plan redaction must not corrupt user literals containing `[probed ...]`.
+        let literal_q = format!(
+            "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> FILTER(?o = \"value [probed example]\") }} }}"
+        );
+        let lit_eager = query(pre_masked, &literal_q, &plain_opts).unwrap();
+        let lit_json = serde_json::to_string(lit_eager.plan()).unwrap();
+        assert!(
+            lit_json.contains("value [probed example]"),
+            "plan redaction must not strip user literal text: {lit_json}"
+        );
     }
 }
 

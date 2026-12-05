@@ -707,12 +707,6 @@ impl PlanInfo {
             self.description
                 .replace_range(i..i + end + 1, " [from statistics]");
         }
-        const PROBED: &str = " [probed ";
-        if let Some(i) = self.description.find(PROBED)
-            && let Some(end) = self.description[i..].find(']')
-        {
-            self.description.replace_range(i..i + end + 1, "");
-        }
         for c in &mut self.children {
             c.redact();
         }
@@ -1004,6 +998,30 @@ pub(super) fn try_describe(ctx: &Ctx, n: &Node) -> Result<PlanInfo> {
     Ok(info)
 }
 
+/// Fallible [`PlanInfo::skip`] that honors checked `GRAPH` diagnostic admission and
+/// live request controls rather than falling back to unchecked allocations.
+fn try_skip(ctx: &Ctx, n: &Node, why: &str, checked_diagnostics: bool) -> Result<PlanInfo> {
+    if (checked_diagnostics || matches!(n.kind, Kind::GraphBranches(_)))
+        && let Some(preparation) = &ctx.source_preparation
+    {
+        return graph_diagnostics::skipped_tree(ctx, n, why, preparation);
+    }
+    ctx.check()?;
+    let mut info = describe_node(ctx, n);
+    info.fidelity_mut().skipped = Some(why.to_string());
+    info.actual_rows = -1;
+    info.time_ms = 0.0;
+    info.children = match &n.kind {
+        Kind::OrderedTopK(spec) => vec![try_skip(ctx, &spec.fallback, why, checked_diagnostics)?],
+        _ => n
+            .children
+            .iter()
+            .map(|c| try_skip(ctx, c, why, checked_diagnostics))
+            .collect::<Result<_>>()?,
+    };
+    Ok(info)
+}
+
 /// [`describe`] of `n` alone, without its children. A caller that describes each node of
 /// a plan would otherwise describe each subtree once per node above it.
 pub(super) fn describe_node(ctx: &Ctx, n: &Node) -> PlanInfo {
@@ -1279,7 +1297,7 @@ impl Drop for Failing<'_> {
                     }
                 }
                 let mut info = diagnostic.finish(std::mem::take(&mut self.infos));
-                if self.ctx.graphs.is_some() {
+                if self.ctx.should_redact_plan() {
                     info.redact();
                 }
                 self.ctx.set_failed(self.n, info);
@@ -1326,7 +1344,7 @@ fn fail_at(ctx: &Ctx, n: &Node, start: Instant, mut known: Vec<(usize, PlanInfo)
             None => d.skip("the query stopped before it ran"),
         })
         .collect();
-    if ctx.graphs.is_some() {
+    if ctx.should_redact_plan() {
         info.redact();
     }
     ctx.set_failed(n, info);
@@ -1775,7 +1793,7 @@ fn run_node<'ctx>(
         }
         Kind::ReifierScan(spec) => {
             let (t, _, probed) = reifier_scan_limited(ctx, spec, &n.vars, None)?;
-            if ctx.snap.mask.is_none() && ctx.graphs.is_none() {
+            if !ctx.should_redact_plan() {
                 note = Some(format!("[probed {probed} reifier candidates]"));
             }
             let (table, credit) = t.into_fast_parts()?;
@@ -1783,7 +1801,12 @@ fn run_node<'ctx>(
             table
         }
         Kind::Slice { limit: Some(0), .. } => {
-            infos.push(describe(ctx, &n.children[0]).skip("LIMIT 0"));
+            infos.push(try_skip(
+                ctx,
+                &n.children[0],
+                "LIMIT 0",
+                checked_diagnostics,
+            )?);
             Table::empty(n.vars.clone())
         }
         Kind::Slice {
@@ -3284,8 +3307,7 @@ pub(super) fn leaf_rows<'ctx>(
             let (t, complete, probed) = reifier_scan_limited(ctx, spec, &n.vars, Some(want))
                 .inspect_err(|_| fail(ctx, n, start, Vec::new()))?;
             let mut rows = finish(t, Vec::new(), complete)?;
-            if ctx.snap.mask.is_none()
-                && ctx.graphs.is_none()
+            if !ctx.should_redact_plan()
                 && let Some((_, info, _)) = &mut rows
             {
                 info.description =
@@ -5605,29 +5627,26 @@ impl ReifierScanReader {
                 }
             }
             // Check repeated-variable equality against the stored reifier `s` without
-            // interning non-matching terms into `ctx.local`.
+            // interning non-matching terms, rebuilding sibling base entries, or linearly
+            // scanning `dvocab`.
             let matches_reifier_node = |node: &oxrdf::NamedOrBlankNode| -> Result<bool> {
                 match node {
                     oxrdf::NamedOrBlankNode::BlankNode(b) => Ok(s.tag() == crate::id::Tag::BNode
                         && crate::id::parse_bnode_payload(b.as_str()) == Some(s.payload())),
                     oxrdf::NamedOrBlankNode::NamedNode(n) => {
-                        Ok(ctx.lookup_existing_iri_checked(n.as_str())? == Some(s))
+                        ctx.reifier_matches_iri_checked(s, n.as_str())
                     }
                 }
             };
             if reifier_eq_part[0] && !matches_reifier_node(&tr.subject)? {
                 continue;
             }
-            if reifier_eq_part[1]
-                && ctx.lookup_existing_iri_checked(tr.predicate.as_str())? != Some(s)
-            {
+            if reifier_eq_part[1] && !ctx.reifier_matches_iri_checked(s, tr.predicate.as_str())? {
                 continue;
             }
             if reifier_eq_part[2] {
                 let ok = match &tr.object {
-                    oxrdf::Term::NamedNode(n) => {
-                        ctx.lookup_existing_iri_checked(n.as_str())? == Some(s)
-                    }
+                    oxrdf::Term::NamedNode(n) => ctx.reifier_matches_iri_checked(s, n.as_str())?,
                     oxrdf::Term::BlankNode(b) => {
                         s.tag() == crate::id::Tag::BNode
                             && crate::id::parse_bnode_payload(b.as_str()) == Some(s.payload())

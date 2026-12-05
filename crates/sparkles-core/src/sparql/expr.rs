@@ -688,6 +688,10 @@ pub(super) const IRI_IN_HASH_THRESHOLD: usize = 8;
 /// and held until the last `Arc<IriInSet>` drops.
 pub struct IriInSet {
     ids: FxHashSet<Id>,
+    has_base: bool,
+    has_delta: bool,
+    has_local: bool,
+    max_delta_iri_len: usize,
     bytes: u64,
     _charge: BackingCredit,
 }
@@ -719,15 +723,41 @@ impl IriInSet {
         if ctx.check().is_err() {
             return None;
         }
+        let mut has_base = false;
+        let mut has_delta = false;
+        let mut has_local = false;
         for (i, e) in list.iter().enumerate() {
             if i.is_multiple_of(1024) && ctx.check().is_err() {
                 return None;
             }
             match e {
-                Expr::Const(id) if !id.is_undef() && ctx.kind(*id) == TermKind::Iri => {}
+                Expr::Const(id) if !id.is_undef() && ctx.kind(*id) == TermKind::Iri => {
+                    match id.tag() {
+                        Tag::Vocab => has_base = true,
+                        Tag::Delta => has_delta = true,
+                        Tag::Local => has_local = true,
+                        _ => {}
+                    }
+                }
                 _ => return None,
             }
         }
+        let max_delta_iri_len = if has_delta {
+            let mut max_len = 0usize;
+            ctx.snap.generation.dvocab.with(|vocab| {
+                for e in list {
+                    if let Expr::Const(id) = e
+                        && id.tag() == Tag::Delta
+                        && let Some(key) = vocab.get(id.payload())
+                    {
+                        max_len = max_len.max(key.len().saturating_sub(1));
+                    }
+                }
+            });
+            max_len
+        } else {
+            0
+        };
         let bytes = Self::estimated_bytes(list.len());
         let credit = if let Some(prep) = &ctx.source_preparation {
             match prep.reserve(bytes) {
@@ -757,6 +787,10 @@ impl IriInSet {
         }
         Some(Arc::new(Self {
             ids,
+            has_base,
+            has_delta,
+            has_local,
+            max_delta_iri_len,
             bytes,
             _charge: credit,
         }))
@@ -1545,19 +1579,33 @@ pub(super) fn eval_charged<'c>(
                     {
                         return Ok(ChargedVal::uncharged(b(set.contains(*id))));
                     }
-                    Val::V(Value::Iri(iri)) => match ctx.lookup_existing_iri_checked(iri) {
-                        Ok(Some(id)) => return Ok(ChargedVal::uncharged(b(set.contains(id)))),
-                        Ok(None) => return Ok(ChargedVal::uncharged(b(false))),
-                        Err(crate::Error::BudgetExceeded(_)) => {
-                            // Optional probe scratch was refused by the query budget;
-                            // fall through to exact scalar comparison without latching
-                            // a fatal memory failure.
+                    Val::V(Value::Iri(iri)) => {
+                        let need_delta = set.has_delta && iri.len() <= set.max_delta_iri_len;
+                        let over_delta_probe = need_delta
+                            && iri.len().saturating_add(1) > crate::vocab::PREPARED_PROBE_BYTES;
+                        if !over_delta_probe {
+                            match ctx.lookup_existing_iri_checked(
+                                iri,
+                                set.has_base,
+                                need_delta,
+                                set.has_local,
+                            ) {
+                                Ok(Some(id)) => {
+                                    return Ok(ChargedVal::uncharged(b(set.contains(id))));
+                                }
+                                Ok(None) => return Ok(ChargedVal::uncharged(b(false))),
+                                Err(crate::Error::BudgetExceeded(_)) => {
+                                    // Optional probe scratch was refused by the query budget;
+                                    // fall through to exact scalar comparison without latching
+                                    // a fatal memory failure.
+                                }
+                                Err(error) => {
+                                    ctx.fail_memory(&error);
+                                    return Err(TypeError);
+                                }
+                            }
                         }
-                        Err(error) => {
-                            ctx.fail_memory(&error);
-                            return Err(TypeError);
-                        }
-                    },
+                    }
                     _ => {
                         // Non-IRI input (literal, blank node, triple term, etc.):
                         // fall back to exact scalar evaluation.
@@ -5092,5 +5140,139 @@ mod exists_admission_tests {
         assert_eq!(h_not, Id::from_bool(true));
         assert_eq!(h_not, s_not);
         assert!(!ctx.has_memory_failure());
+    }
+
+    #[test]
+    fn long_over_1mib_iri_in_and_reifier_match_do_not_scan_delta_vocab() {
+        use crate::io::Source;
+        use crate::store::{Store, StoreOptions};
+
+        let store = Store::in_memory(StoreOptions::default());
+        // Seed one base vocabulary entry (`Tag::Vocab`) first, then populate 2,000 visible
+        // delta vocabulary entries (`Tag::Delta`) plus one >1 MiB delta IRI via UPDATE.
+        store
+            .load(&[Source::from_bytes(
+                b"<urn:base:0> <urn:p> <urn:v:base> .\n".to_vec(),
+                oxrdfio::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let huge_hit = format!(
+            "urn:huge-hit:{}",
+            "h".repeat(crate::vocab::PREPARED_PROBE_BYTES + 64)
+        );
+        let huge_miss = format!(
+            "urn:huge-miss:{}",
+            "m".repeat(crate::vocab::PREPARED_PROBE_BYTES + 64)
+        );
+        let mut ins = String::from("INSERT DATA {\n");
+        for i in 0..2000 {
+            ins.push_str(&format!("  <urn:delta:{i}> <urn:p> <urn:v:{i}> .\n"));
+        }
+        ins.push_str(&format!("  <{huge_hit}> <urn:p> <urn:v:hit> .\n"));
+        ins.push('}');
+        crate::sparql::update::update(&store, &ins, &crate::sparql::QueryOptions::default())
+            .unwrap();
+
+        let ctx = Ctx::new(store.snapshot());
+        let short_delta_list: Vec<Expr> =
+            (0..16)
+                .map(|i| {
+                    Expr::Const(ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(
+                        format!("urn:delta:{i}"),
+                    ))))
+                })
+                .collect();
+        let mut mixed_huge_list = short_delta_list[..15].to_vec();
+        let huge_hit_id =
+            ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(huge_hit.clone())));
+        assert_eq!(huge_hit_id.tag(), Tag::Delta);
+        mixed_huge_list.push(Expr::Const(huge_hit_id));
+
+        let empty_table = Table::unit();
+        let row = Row {
+            table: &empty_table,
+            i: 0,
+            map: &[],
+            dec: None,
+            exists: None,
+        };
+
+        // 1. >1 MiB computed IRI miss against short delta IriInSet must not traverse dvocab.
+        let lhs_miss = Expr::Call(
+            Func::Builtin(Function::Iri),
+            vec![Expr::Lit(Id::UNDEF, Value::Str(huge_miss.clone().into()))],
+        );
+        let short_in = Expr::in_expr(&ctx, Box::new(lhs_miss.clone()), short_delta_list);
+        assert!(matches!(&short_in, Expr::In(_, _, Some(_))));
+        let short_not_in = Expr::Not(Box::new(short_in.clone()));
+        let before = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        assert_eq!(
+            eval(&short_in, &row, &ctx).unwrap().into_id(&ctx),
+            Id::from_bool(false)
+        );
+        assert_eq!(
+            eval(&short_not_in, &row, &ctx).unwrap().into_id(&ctx),
+            Id::from_bool(true)
+        );
+        let checks_short = super::super::ctx::CHECKS.with(std::cell::Cell::get) - before;
+        assert!(
+            checks_short < 128,
+            ">1 MiB miss over short delta IriInSet ran {checks_short} checks (linear dvocab scan?)"
+        );
+
+        // 2. >1 MiB computed IRI miss and hit against IriInSet containing a >1 MiB delta IRI
+        //    must preserve exact semantics without traversing all 2,000 delta entries.
+        let huge_miss_in = Expr::in_expr(&ctx, Box::new(lhs_miss), mixed_huge_list.clone());
+        assert!(matches!(&huge_miss_in, Expr::In(_, _, Some(_))));
+        let lhs_hit = Expr::Call(
+            Func::Builtin(Function::Iri),
+            vec![Expr::Lit(Id::UNDEF, Value::Str(huge_hit.clone().into()))],
+        );
+        let huge_hit_in = Expr::in_expr(&ctx, Box::new(lhs_hit), mixed_huge_list);
+        assert!(matches!(&huge_hit_in, Expr::In(_, _, Some(_))));
+        let before = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        assert_eq!(
+            eval(&huge_miss_in, &row, &ctx).unwrap().into_id(&ctx),
+            Id::from_bool(false)
+        );
+        assert_eq!(
+            eval(&huge_hit_in, &row, &ctx).unwrap().into_id(&ctx),
+            Id::from_bool(true)
+        );
+        let checks_huge = super::super::ctx::CHECKS.with(std::cell::Cell::get) - before;
+        assert!(
+            checks_huge < 256,
+            ">1 MiB probe over huge delta IriInSet ran {checks_huge} checks (linear dvocab scan?)"
+        );
+
+        // 3. Repeated reifier direct comparison against delta and base reifiers must not scan dvocab.
+        let base_id = ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:base:0")));
+        assert_eq!(base_id.tag(), Tag::Vocab);
+        let delta_short_id =
+            ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:delta:0")));
+        assert_eq!(delta_short_id.tag(), Tag::Delta);
+        let before = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        assert!(
+            !ctx.reifier_matches_iri_checked(base_id, &huge_miss)
+                .unwrap()
+        );
+        assert!(
+            !ctx.reifier_matches_iri_checked(delta_short_id, &huge_miss)
+                .unwrap()
+        );
+        assert!(
+            !ctx.reifier_matches_iri_checked(huge_hit_id, &huge_miss)
+                .unwrap()
+        );
+        assert!(
+            ctx.reifier_matches_iri_checked(huge_hit_id, &huge_hit)
+                .unwrap()
+        );
+        let checks_reifier = super::super::ctx::CHECKS.with(std::cell::Cell::get) - before;
+        assert!(
+            checks_reifier < 128,
+            "reifier_matches_iri_checked ran {checks_reifier} checks (linear dvocab scan?)"
+        );
     }
 }

@@ -3726,20 +3726,53 @@ impl Ctx {
         id.tag() == Tag::Local && !self.local_facts
     }
 
-    /// Look up an IRI's canonical `Id` in the snapshot or query-local vocabulary without
-    /// inserting a new local entry or rebuilding sibling vocabulary entries, checking live
-    /// controls and charging key buffer scratch for IRIs over 255 bytes against this
-    /// query's memory budget.
-    pub(super) fn lookup_existing_iri_checked(&self, iri: &str) -> Result<Option<Id>> {
+    /// Whether plan diagnostics (estimates, counters, and raw candidate counts) must be
+    /// redacted because the query runs over a graph-restricted or pre-masked snapshot.
+    #[inline]
+    pub(super) fn should_redact_plan(&self) -> bool {
+        self.graphs.is_some() || self.snap.mask.is_some()
+    }
+
+    /// Look up an IRI's canonical `Id` in the requested vocabulary tiers without inserting
+    /// a new local entry or rebuilding sibling base vocabulary entries. Callers must only
+    /// pass `check_delta = true` when `iri.len() + 1 <= PREPARED_PROBE_BYTES` so delta
+    /// lookups stay on the indexed O(1) hash path and never traverse `dvocab` linearly.
+    pub(super) fn lookup_existing_iri_checked(
+        &self,
+        iri: &str,
+        check_base: bool,
+        check_delta: bool,
+        check_local: bool,
+    ) -> Result<Option<Id>> {
         self.check()?;
+        if !check_base && !check_delta && !check_local {
+            return Ok(None);
+        }
         let lookup_key_charged = |key: &[u8]| -> Result<Option<Id>> {
-            if let Some(id) =
-                self.snap
-                    .lookup_key_controlled(key, |_, _| Ok(()), |_| Ok(()), || self.check())?
+            if check_base
+                && let Ok(i) = self
+                    .snap
+                    .generation
+                    .vocab
+                    .find_exact_controlled(key, |_| self.check())?
             {
-                return Ok(Some(id));
+                return Ok(Some(Id::vocab(i)));
             }
-            Ok(self.local.read().find(key).map(Id::local))
+            if check_delta {
+                debug_assert!(key.len() <= crate::vocab::PREPARED_PROBE_BYTES);
+                if let Some(i) =
+                    self.snap
+                        .generation
+                        .dvocab
+                        .find_prepared(key, self.snap.dvocab_len, || self.check())?
+                {
+                    return Ok(Some(Id::delta(i)));
+                }
+            }
+            if check_local && let Some(i) = self.local.read().find(key) {
+                return Ok(Some(Id::local(i)));
+            }
+            Ok(None)
         };
 
         let len = iri
@@ -3759,6 +3792,51 @@ impl Ctx {
         key.push(b'<');
         key.extend_from_slice(iri.as_bytes());
         lookup_key_charged(&key)
+    }
+
+    /// Check whether a stored reifier `Id` equals the exact IRI `iri`, without interning
+    /// into `ctx.local`, rebuilding sibling base vocabulary entries, or scanning the delta
+    /// vocabulary linearly.
+    pub(super) fn reifier_matches_iri_checked(&self, reifier_id: Id, iri: &str) -> Result<bool> {
+        self.check()?;
+        match reifier_id.tag() {
+            Tag::Delta => {
+                if reifier_id.payload() >= self.snap.dvocab_len {
+                    return Ok(false);
+                }
+                let expected = iri.as_bytes();
+                let mut matched = false;
+                self.snap.generation.dvocab.with(|vocab| -> Result<()> {
+                    let Some(key) = vocab.get(reifier_id.payload()) else {
+                        return Ok(());
+                    };
+                    if key.first() != Some(&b'<') || key.len() - 1 != expected.len() {
+                        return Ok(());
+                    }
+                    for (a, b) in key[1..].chunks(64 << 10).zip(expected.chunks(64 << 10)) {
+                        self.check()?;
+                        if a != b {
+                            return Ok(());
+                        }
+                    }
+                    matched = true;
+                    Ok(())
+                })?;
+                Ok(matched)
+            }
+            Tag::Local => {
+                let local = self.local.read();
+                let Some(key) = local.get(reifier_id.payload()) else {
+                    return Ok(false);
+                };
+                Ok(key.first() == Some(&b'<') && &key[1..] == iri.as_bytes())
+            }
+            Tag::Vocab => {
+                let found = self.lookup_existing_iri_checked(iri, true, false, false)?;
+                Ok(found == Some(reifier_id))
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Inspect the UTF-8 IRI bytes of `id` (without its leading `'<'` vocabulary tag)

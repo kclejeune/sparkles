@@ -3558,7 +3558,7 @@ fn load_eager(
     vars: &[VarId],
     order: &[VarId],
 ) -> Result<Buffer> {
-    if ctx.graphs.is_some() {
+    if ctx.should_redact_plan() {
         info.redact();
     }
     info.time_ms = current.time_ms;
@@ -3752,7 +3752,7 @@ fn planned_graph_cursor(ctx: &Ctx, mut node: &Node) -> Result<CursorPlan> {
     // Termination can add a fidelity marker without another allocation decision.
     held.grow_by(size_of::<super::PlanFidelity>() as u64)?;
     let mut operator = exec::graph_diagnostics::leaf(ctx, node, &mut held, None)?;
-    if ctx.graphs.is_some() {
+    if ctx.should_redact_plan() {
         operator.redact();
     }
     let mut children = crate::access::PreparationBuffer::new(preparation)?;
@@ -4224,7 +4224,7 @@ impl Operator {
             // the table the scan reads, as the eager plan names it
             info.description = format!("{} {}", info.description, spec.uses.note());
         }
-        if ctx.graphs.is_some() {
+        if ctx.should_redact_plan() {
             info.redact();
         }
         info.actual_rows = 0;
@@ -4769,7 +4769,7 @@ impl Operator {
         shape.sorted.clone_from(&child.order);
         node.children = vec![shape];
         let mut info = exec::describe_node(ctx, &node);
-        if ctx.graphs.is_some() {
+        if ctx.should_redact_plan() {
             info.redact();
         }
         info.actual_rows = 0;
@@ -4918,7 +4918,7 @@ impl Operator {
         }
         let described = |node: &Node| {
             let mut d = exec::describe(ctx, node);
-            if ctx.graphs.is_some() {
+            if ctx.should_redact_plan() {
                 d.redact();
             }
             d.children
@@ -4934,7 +4934,7 @@ impl Operator {
                 .collect(),
             State::SpatialKnn(knn) => {
                 let mut d = exec::describe(ctx, knn.template());
-                if ctx.graphs.is_some() {
+                if ctx.should_redact_plan() {
                     d.redact();
                 }
                 vec![eager(d, "template run per candidate batch", false)]
@@ -5341,7 +5341,7 @@ impl Operator {
             let batch = match &mut self.state {
                 State::Scalar(node) => {
                     let (mut output, mut info) = exec::execute_owned(ctx, node)?;
-                    if ctx.graphs.is_some() {
+                    if ctx.should_redact_plan() {
                         info.redact();
                     }
                     // the scans a count over key runs read itself
@@ -5458,7 +5458,7 @@ impl Operator {
                         self.info.description = description;
                     }
                     // A graph view's plan tells nothing a kernel saw of other graphs.
-                    if ctx.graphs.is_some() {
+                    if ctx.should_redact_plan() {
                         self.info.redact();
                     }
                     self.done = whole.done();
@@ -5472,7 +5472,7 @@ impl Operator {
                     if let Some(description) = expand.description() {
                         self.info.description = description;
                     }
-                    if ctx.graphs.is_some() {
+                    if ctx.should_redact_plan() {
                         self.info.redact();
                     }
                     let input = self.children.last().is_none_or(|c| c.done);
@@ -5564,7 +5564,7 @@ impl Operator {
                 } => {
                     let mut b = Buffer::new(ctx, &self.vars, cap)?;
                     self.done = reader.fill_batch(ctx, spec, &self.vars, &mut b.table, cap)?;
-                    if ctx.snap.mask.is_none() && ctx.graphs.is_none() {
+                    if !ctx.should_redact_plan() {
                         self.info.description =
                             format!("{base_desc} [probed {} reifier candidates]", reader.probed);
                     }
