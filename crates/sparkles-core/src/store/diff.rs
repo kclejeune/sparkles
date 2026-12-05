@@ -2166,6 +2166,7 @@ fn compare_states_streaming(
         let stage_or_probe_u2 = |k_b: Key,
                                  other_staged_len: usize,
                                  from_physical_base: bool,
+                                 allow_exact_tail: bool,
                                  a_to_b_delta: &mut Vec<Key>,
                                  a_to_b_delta_cap: &mut usize,
                                  u2_exact_tail_used: &mut bool,
@@ -2193,15 +2194,20 @@ fn compare_states_streaming(
                             false
                         }
                         Err(ref e) if is_memory_budget_err(e) => {
-                            // Only physical-base rows (whose reverse probe needs a physical
-                            // SPO `Preparation`) try the one-time 1-key exact tail; overlay
-                            // rows (`a.delta.ins`, whether delta-ID or base-ID) probe the
-                            // overlays directly without spending stage credit.
-                            if from_physical_base && !*u2_exact_tail_used {
+                            // Prepass delta-to-delta rows (`allow_exact_tail == false`) probe
+                            // overlays directly without spending stage credit (and already
+                            // admitted `delta_key_buf`). Main-scan rows (`next_regular_a`,
+                            // `allow_exact_tail == true`) try the one-time 1-key exact tail
+                            // when `!already_probing` so a single base-ID overlay row with a
+                            // >32-byte target delta key still fits in 32 bytes when no
+                            // prepass scratch buffer was admitted.
+                            if allow_exact_tail && !*u2_exact_tail_used {
                                 *u2_exact_tail_used = true;
                                 if try_push_one_exact_key(a_to_b_delta, a_to_b_delta_cap, k_b, net)?
                                 {
-                                    *u2_stage_has_base = true;
+                                    if from_physical_base {
+                                        *u2_stage_has_base = true;
+                                    }
                                     false
                                 } else {
                                     true
@@ -2302,6 +2308,7 @@ fn compare_states_streaming(
                 stage_or_probe_u2(
                     k_b,
                     a_delta_to_b_base.len(),
+                    false,
                     false,
                     &mut a_to_b_delta,
                     &mut a_to_b_delta_cap,
@@ -2576,6 +2583,7 @@ fn compare_states_streaming(
                                 k_b,
                                 u1_staged_len,
                                 !from_ins,
+                                true,
                                 &mut a_to_b_delta,
                                 &mut a_to_b_delta_cap,
                                 &mut u2_exact_tail_used,
@@ -8845,5 +8853,107 @@ mod tests {
         let actual_r258: Vec<(QuadKey, bool)> = net_r258.map.into_iter().collect();
         assert_eq!(actual_r258.len(), 1);
         assert_eq!(actual_r258, expected_r258);
+
+        // (2j) Round 7 P2: a single post-compaction base-ID overlay row (`from_ins == true`,
+        //      no prepass delta rows so `ReverseTranslator.key_buf` starts empty) whose moved
+        //      predicate IRI encodes to > 32 bytes must still use the 1-key exact tail (32
+        //      bytes) before `u2_delta_probe_mode` begins, so an empty diff succeeds under a
+        //      tight opaque cap with exactly 32 bytes remaining at the first 64-key request.
+        let r7_dir = tempfile::tempdir().unwrap();
+        let r7_store = open_diff_store(&r7_dir.path().join("db"));
+        let long_pred = "urn:r7:long_predicate_iri_strictly_over_thirty_two_bytes";
+        assert!(
+            crate::id::iri_key(long_pred).len() > size_of::<Key>(),
+            "encoded predicate key must exceed 32 bytes"
+        );
+        let mut r7_init = String::with_capacity(4_100 * 64);
+        for i in 0..4_095usize {
+            r7_init.push_str(&format!(
+                "<urn:r7:a{i:04}> <urn:r7:ap> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+            ));
+        }
+        r7_init.push_str(&format!(
+            "<urn:r7:s> <{long_pred}> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+        ));
+        r7_store
+            .load(&[crate::io::Source::from_bytes(
+                r7_init.into_bytes(),
+                oxrdfio::RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        // Delete the distinct-predicate row and reinsert with a different inline object as
+        // the ONLY overlay insert in source (all base IDs, `dvocab_len == 0`).
+        crate::sparql::update::update(
+            &r7_store,
+            &format!(
+                "DELETE DATA {{ <urn:r7:s> <{long_pred}> 1 . }}; \
+                 INSERT DATA {{ <urn:r7:s> <{long_pred}> 2 . }}"
+            ),
+            &Default::default(),
+        )
+        .unwrap();
+        let sa_r7 = r7_store.snapshot();
+        assert_eq!(sa_r7.dvocab_len, 0);
+        assert_eq!(sa_r7.delta.inserts(), 1);
+        assert_eq!(sa_r7.lookup_iri(long_pred).unwrap().tag(), Tag::Vocab);
+
+        // Compact without the distinct-predicate row, then reinsert it in Gen 2's overlay
+        // so the long predicate receives a target `Tag::Delta` ID.
+        crate::sparql::update::update(
+            &r7_store,
+            &format!("DELETE DATA {{ <urn:r7:s> <{long_pred}> 2 . }}"),
+            &Default::default(),
+        )
+        .unwrap();
+        r7_store.compact().unwrap();
+        crate::sparql::update::update(
+            &r7_store,
+            &format!("INSERT DATA {{ <urn:r7:s> <{long_pred}> 2 . }}"),
+            &Default::default(),
+        )
+        .unwrap();
+        let sb_r7 = r7_store.snapshot();
+        assert_eq!(sb_r7.lookup_iri(long_pred).unwrap().tag(), Tag::Delta);
+        assert!(should_use_streaming_diff(&sa_r7, &sb_r7, &[], &[], false).unwrap());
+
+        let r7_cap = std::cell::Cell::new(None::<u64>);
+        let r7_used = std::cell::Cell::new(0u64);
+        let r7_refused_64 = std::cell::Cell::new(false);
+        let r7_one_key_attempts = std::cell::Cell::new(0usize);
+        let r7_admit = |bytes: u64| {
+            if r7_cap.get().is_none() && bytes == 64 * size_of::<Key>() as u64 {
+                // Freeze opaque cap with exactly 32 bytes (1 Key) remaining.
+                r7_cap.set(Some(r7_used.get() + size_of::<Key>() as u64));
+            }
+            if r7_cap.get().is_some() && bytes == size_of::<Key>() as u64 {
+                r7_one_key_attempts.set(r7_one_key_attempts.get() + 1);
+            }
+            let next = r7_used.get().saturating_add(bytes);
+            if r7_cap.get().is_some_and(|cap| next > cap) {
+                if bytes == 64 * size_of::<Key>() as u64 {
+                    r7_refused_64.set(true);
+                }
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 0,
+                    requested: 0,
+                }));
+            }
+            r7_used.set(next);
+            Ok(())
+        };
+        let mut net_r7 = Net {
+            admission: Some(&r7_admit),
+            map: FxHashMap::default(),
+            opts: &base_opts,
+            readable: FxHashMap::default(),
+        };
+        compare_states_streaming(&sa_r7, &sb_r7, &[], &[], &mut net_r7).expect(
+            "single base-ID overlay row with >32-byte target delta key must fit in 32-byte exact tail",
+        );
+        assert!(r7_refused_64.get());
+        assert_eq!(r7_one_key_attempts.get(), 1);
+        assert!(net_r7.map.is_empty());
     }
 }
