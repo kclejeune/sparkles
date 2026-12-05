@@ -1486,6 +1486,10 @@ where
     else {
         return Ok(());
     };
+    debug_assert!(
+        next_cap <= DEDUP_SHARD_MAX_CAP,
+        "dedup sub-table must never exceed DEDUP_SHARD_MAX_CAP"
+    );
     if abort.load(Ordering::Relaxed) {
         return Err(WorkerErr::Aborted);
     }
@@ -1553,6 +1557,10 @@ where
     else {
         return Ok(());
     };
+    debug_assert!(
+        next_cap <= DEDUP_SHARD_MAX_CAP,
+        "split-pair sub-table must never exceed DEDUP_SHARD_MAX_CAP"
+    );
     if abort.load(Ordering::Relaxed) {
         return Err(WorkerErr::Aborted);
     }
@@ -1666,10 +1674,17 @@ impl<T> ShardedDedupTable<T> {
                 self.shards[idx].insert_unique(h, item, &hasher);
                 return Ok(());
             };
-            if next_cap <= DEDUP_SHARD_MAX_CAP || self.shards.len() >= DEDUP_MAX_SHARDS {
+            if next_cap <= DEDUP_SHARD_MAX_CAP {
                 grow_hash_table_cancellable(ctx, abort, &mut self.shards[idx], mem, &hasher)?;
                 self.shards[idx].insert_unique(h, item, &hasher);
                 return Ok(());
+            }
+            if self.shards.len() >= DEDUP_MAX_SHARDS {
+                // Keep the 65,536-bucket per-sub-table cap strictly enforced even at the
+                // directory ceiling by refusing via the existing fallback path rather than
+                // allocating an unbounded control array between cancellation checks.
+                abort.store(true, Ordering::Relaxed);
+                return Err(WorkerErr::Memory);
             }
             self.double_shards(ctx, abort, mem, &hasher)?;
         }
@@ -1725,6 +1740,12 @@ impl<T> ShardedDedupTable<T> {
 
         for (i, mut old_shard) in old_shards.into_iter().enumerate() {
             if old_shard.is_empty() {
+                let old_bytes = old_shard.allocation_size() as u64;
+                drop(old_shard);
+                if old_bytes > 0 {
+                    let new_total = mem.bytes.saturating_sub(old_bytes);
+                    mem.shrink(new_total);
+                }
                 continue;
             }
             if abort.load(Ordering::Relaxed) {
@@ -1744,51 +1765,16 @@ impl<T> ShardedDedupTable<T> {
             let half_buckets = sparkles_budget::sizes::buckets(old_shard.len().div_ceil(2))
                 .clamp(4, DEDUP_SHARD_MAX_BUCKETS / 2);
             let (half_cap, half_bytes) = hbtable_backing_for_buckets::<T>(half_buckets);
-            let init_pair_bytes = half_bytes.saturating_mul(2);
 
+            // Lazily allocate each child half only when it receives its first entry, so
+            // skewed splits never retain (or transiently allocate) unused empty backings.
             let mut pair_guard = if mem.charge.is_some() {
-                Some(
-                    ctx.charge(init_pair_bytes)
-                        .map_err(|e| WorkerErr::from_error(e, abort))?,
-                )
+                Some(ctx.charge(0).map_err(|e| WorkerErr::from_error(e, abort))?)
             } else {
                 None
             };
-            if abort.load(Ordering::Relaxed) {
-                drop(pair_guard);
-                drop(old_shard);
-                drop(new_shards);
-                drop(vec_guard);
-                return Err(WorkerErr::Aborted);
-            }
-            if let Err(e) = ctx.check() {
-                drop(pair_guard);
-                drop(old_shard);
-                drop(new_shards);
-                drop(vec_guard);
-                return Err(WorkerErr::from_error(e, abort));
-            }
-
-            let mut lo = HashTable::with_capacity(half_cap);
-            debug_assert_eq!(lo.allocation_size() as u64, half_bytes);
-            if abort.load(Ordering::Relaxed) {
-                drop(lo);
-                drop(pair_guard);
-                drop(old_shard);
-                drop(new_shards);
-                drop(vec_guard);
-                return Err(WorkerErr::Aborted);
-            }
-            if let Err(e) = ctx.check() {
-                drop(lo);
-                drop(pair_guard);
-                drop(old_shard);
-                drop(new_shards);
-                drop(vec_guard);
-                return Err(WorkerErr::from_error(e, abort));
-            }
-            let mut hi = HashTable::with_capacity(half_cap);
-            debug_assert_eq!(hi.allocation_size() as u64, half_bytes);
+            let mut lo: HashTable<T> = HashTable::new();
+            let mut hi: HashTable<T> = HashTable::new();
 
             let old_iter = std::mem::take(&mut old_shard).into_iter();
             for (moved, item) in old_iter.enumerate() {
@@ -1816,7 +1802,52 @@ impl<T> ShardedDedupTable<T> {
                 } else {
                     &mut hi
                 };
-                if target.len() == target.capacity() {
+                if target.allocation_size() == 0 {
+                    if abort.load(Ordering::Relaxed) {
+                        drop(lo);
+                        drop(hi);
+                        drop(pair_guard);
+                        drop(new_shards);
+                        drop(vec_guard);
+                        return Err(WorkerErr::Aborted);
+                    }
+                    if let Err(e) = ctx.check() {
+                        drop(lo);
+                        drop(hi);
+                        drop(pair_guard);
+                        drop(new_shards);
+                        drop(vec_guard);
+                        return Err(WorkerErr::from_error(e, abort));
+                    }
+                    if let Some(pg) = pair_guard.as_ref()
+                        && let Err(e) = pg.add(half_bytes)
+                    {
+                        drop(lo);
+                        drop(hi);
+                        drop(pair_guard);
+                        drop(new_shards);
+                        drop(vec_guard);
+                        return Err(WorkerErr::from_error(e, abort));
+                    }
+                    if abort.load(Ordering::Relaxed) {
+                        drop(lo);
+                        drop(hi);
+                        drop(pair_guard);
+                        drop(new_shards);
+                        drop(vec_guard);
+                        return Err(WorkerErr::Aborted);
+                    }
+                    if let Err(e) = ctx.check() {
+                        drop(lo);
+                        drop(hi);
+                        drop(pair_guard);
+                        drop(new_shards);
+                        drop(vec_guard);
+                        return Err(WorkerErr::from_error(e, abort));
+                    }
+                    *target = HashTable::with_capacity(half_cap);
+                    debug_assert_eq!(target.allocation_size() as u64, half_bytes);
+                } else if target.len() == target.capacity() {
                     grow_hash_table_in_guard(ctx, abort, target, &mut pair_guard, hasher)?;
                 }
                 target.insert_unique(h, item, hasher);
@@ -4816,20 +4847,136 @@ mod tests {
         drop(table2);
         drop(mem2);
         assert_eq!(ctx2.live_bytes(), 0);
+
+        // 3. Two consecutive splits with an empty child (all entries share bit 16 == 0,
+        // split on bit 17): verifies empty children hold 0 backing bytes and exact
+        // `PartMemory` == live query ledger credit holds after BOTH splits before teardown.
+        let mut raw3 = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        raw3.mem_limit = 64 * 1024 * 1024;
+        let ctx3 = Arc::new(raw3);
+        ctx3.attach_owner();
+
+        let abort3 = AtomicBool::new(false);
+        let mut mem3 = PartMemory::new(&ctx3, base_bytes, true).unwrap();
+        let mut table3: ShardedDedupTable<Id> = ShardedDedupTable::new();
+        // Force bit 16 (first split bit) to 0 while keeping bit 17 (second split bit)
+        // balanced across entries so split #1 leaves shard 1 empty and split #2 divides
+        // shard 0 across shards 0 and 2 while discarding empty shard 1.
+        let skew_bit16_hash = |&x: &Id| value_hash_single(x) & !(1u64 << DEDUP_SHARD_HASH_SHIFT);
+        for i in 0..DEDUP_SHARD_MAX_CAP as i64 {
+            let id = Id::from_i64(i).unwrap();
+            let h = skew_bit16_hash(&id);
+            table3
+                .insert_unique(&ctx3, &abort3, &mut mem3, h, id, skew_bit16_hash)
+                .unwrap_or_else(|_| panic!("skew fill i={i}"));
+        }
+        assert_eq!(table3.shards.len(), 1);
+        // Trigger split #1 (1 -> 2, shard 1 empty) and split #2 (2 -> 4, shard 0 splits into
+        // shards 0 and 2 while empty shards 1 and 3 stay unallocated).
+        let extra_id = Id::from_i64(DEDUP_SHARD_MAX_CAP as i64).unwrap();
+        let extra_h = skew_bit16_hash(&extra_id);
+        table3
+            .insert_unique(
+                &ctx3,
+                &abort3,
+                &mut mem3,
+                extra_h,
+                extra_id,
+                skew_bit16_hash,
+            )
+            .unwrap_or_else(|_| panic!("two-split insert failed"));
+        assert_eq!(
+            table3.shards.len(),
+            4,
+            "all bit-16==0 entries must split 1 -> 2 (empty child) -> 4"
+        );
+        assert_eq!(table3.shards[1].allocation_size(), 0);
+        assert_eq!(table3.shards[3].allocation_size(), 0);
+        for (idx, shard) in table3.shards.iter().enumerate() {
+            assert!(
+                shard.capacity() <= DEDUP_SHARD_MAX_CAP,
+                "shard {idx} capacity {} exceeds DEDUP_SHARD_MAX_CAP",
+                shard.capacity()
+            );
+        }
+        assert_eq!(
+            mem3.bytes,
+            base_bytes + table3.total_backing_bytes(),
+            "PartMemory must exactly match live directory + sub-table allocations after 2 splits"
+        );
+        assert_eq!(
+            ctx3.live_bytes(),
+            mem3.bytes,
+            "live ledger credit must equal PartMemory after 2 splits with empty children (before teardown)"
+        );
+        drop(table3);
+        drop(mem3);
+        assert_eq!(ctx3.live_bytes(), 0);
+
+        // 4. Directory ceiling with synthetic hash sharing all 16 shard bits (16..32):
+        // must never grow any sub-table past `DEDUP_SHARD_MAX_CAP`, must refuse cleanly
+        // with `WorkerErr::Memory` (triggering sequential fallback), and must leak 0 bytes.
+        let mut raw4 = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        raw4.mem_limit = 64 * 1024 * 1024;
+        let ctx4 = Arc::new(raw4);
+        ctx4.attach_owner();
+
+        let abort4 = AtomicBool::new(false);
+        let mut mem4 = PartMemory::new(&ctx4, base_bytes, true).unwrap();
+        let mut table4: ShardedDedupTable<Id> = ShardedDedupTable::new();
+        let all_shard_bits_zero =
+            |&x: &Id| value_hash_single(x) & !(0xFFFFu64 << DEDUP_SHARD_HASH_SHIFT);
+        for i in 0..DEDUP_SHARD_MAX_CAP as i64 {
+            let id = Id::from_i64(i).unwrap();
+            let h = all_shard_bits_zero(&id);
+            table4
+                .insert_unique(&ctx4, &abort4, &mut mem4, h, id, all_shard_bits_zero)
+                .unwrap_or_else(|_| panic!("ceiling fill i={i}"));
+        }
+        let overflow_id = Id::from_i64(DEDUP_SHARD_MAX_CAP as i64).unwrap();
+        let overflow_h = all_shard_bits_zero(&overflow_id);
+        let overflow_res = table4.insert_unique(
+            &ctx4,
+            &abort4,
+            &mut mem4,
+            overflow_h,
+            overflow_id,
+            all_shard_bits_zero,
+        );
+        assert!(
+            matches!(overflow_res, Err(WorkerErr::Memory)),
+            "full shard at directory ceiling must refuse via WorkerErr::Memory rather than exceeding DEDUP_SHARD_MAX_CAP"
+        );
+        assert!(abort4.load(Ordering::Relaxed));
+        assert_eq!(table4.shards.len(), DEDUP_MAX_SHARDS);
+        for shard in &table4.shards {
+            assert!(shard.capacity() <= DEDUP_SHARD_MAX_CAP);
+        }
+        assert_eq!(mem4.bytes, base_bytes + table4.total_backing_bytes());
+        assert_eq!(ctx4.live_bytes(), mem4.bytes);
+        drop(table4);
+        drop(mem4);
+        assert_eq!(ctx4.live_bytes(), 0);
     }
 
     #[test]
-    fn low_card_distinct_slot_admission_refuses_below_two_full_chunks() {
+    fn low_card_distinct_slot_admission_refuses_deterministically_before_first_chunk() {
         use std::sync::Arc;
 
-        // 2 workers over 2 * (CHUNK_ROWS + 512) rows with a RangeMergeable `SUM` + `COUNT(DISTINCT)`:
-        // each worker pre-admits a full `CHUNK_ROWS * 4 = 256 KiB` slots buffer (512 KiB total).
-        // Under a 384 KiB budget (fits 1 worker's slots, not 2), `run_low_card_distinct` itself
-        // must refuse with `MemoryFallback { during_merge: false }` and leak 0 bytes.
+        // Budget of 192 KiB is strictly below a single worker's full-chunk `slots` buffer
+        // (`CHUNK_ROWS * 4 = 256 KiB`), so refusal in Phase 1 slot admission is 100%
+        // deterministic regardless of Rayon thread scheduling, zero Phase 1/3 chunks run,
+        // and zero live bytes leak.
         let mut raw = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
-        raw.mem_limit = 384 * 1024;
+        raw.mem_limit = 192 * 1024;
         let ctx = Arc::new(raw);
         ctx.attach_owner();
+
+        let observed_chunks = Arc::new(AtomicUsize::new(0));
+        let observed_cb = Arc::clone(&observed_chunks);
+        let _obs = observe_low_card_distinct_slot_chunks(&ctx, move |_, _, _, _| {
+            observed_cb.fetch_add(1, Ordering::Relaxed);
+        });
 
         let n = 2 * (CHUNK_ROWS + 512);
         let mut table = Table::new(vec![0, 1]);
@@ -4883,6 +5030,7 @@ mod tests {
                 )
             })
             .expect("slot admission refusal must return MemoryFallback");
+        drop(_obs);
         assert!(
             matches!(
                 outcome,
@@ -4890,7 +5038,12 @@ mod tests {
                     during_merge: false
                 }
             ),
-            "budget below two CHUNK_ROWS slot buffers must refuse in Phase 1 slot admission"
+            "budget below one CHUNK_ROWS slot buffer must refuse in Phase 1 slot admission"
+        );
+        assert_eq!(
+            observed_chunks.load(Ordering::Relaxed),
+            0,
+            "refusal must occur during Phase 1 slot admission before any chunk executes"
         );
         assert!(ctx.mem_peak() <= ctx.mem_limit);
         assert_eq!(ctx.live_bytes(), 0);
