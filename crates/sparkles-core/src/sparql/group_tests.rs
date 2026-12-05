@@ -6057,20 +6057,78 @@ fn parallel_distinct_full_chunk_and_short_tail_slots_accounting() {
     let seq_live = seq_probe.live_bytes();
 
     // 1. Parallel LowCardDistinct with full chunk + short tail in both Phase 1 and Phase 3.
+    // Directly sample `fit_ctx.live_bytes()` during every chunk (including short tails) so
+    // restoring per-chunk `chunk_len * 4` charging fails immediately.
     let fit_ctx = make_charged_ctx(16 * 1024 * 1024);
+    let fit_setup_live = fit_ctx.live_bytes();
+    let samples = Arc::new(std::sync::Mutex::new(Vec::<(u8, usize, usize, u64)>::new()));
+    let samples_cb = Arc::clone(&samples);
+    let _slot_guard = super::group::par::observe_low_card_distinct_slot_chunks(
+        &fit_ctx,
+        move |phase, chunk_len, slot_cap, live| {
+            samples_cb
+                .lock()
+                .unwrap()
+                .push((phase, chunk_len, slot_cap, live));
+        },
+    );
     let (par, _, _, path) =
         run_parallel_observing_path(2, &fit_ctx, &table, &[v_k], &aggs, true).unwrap();
+    drop(_slot_guard);
     // Capture peak and live bytes immediately after grouping, before the test helper decodes
     // output strings through `fit_ctx` (which grows `fit_ctx`'s decode envelope).
     let fit_peak = fit_ctx.mem_peak();
     let fit_live = fit_ctx.live_bytes();
     assert_eq!(path, DispatchPath::LowCardDistinct);
     assert!(fit_peak <= fit_ctx.mem_limit);
+    let full_slot_bytes = 65_536 * std::mem::size_of::<u32>() as u64;
     // Two workers simultaneously hold a full CHUNK_ROWS u32 slots buffer each (2 * 256 KiB).
     assert!(
-        fit_peak >= 2 * (65_536 * std::mem::size_of::<u32>() as u64),
+        fit_peak >= 2 * full_slot_bytes,
         "peak ({fit_peak}) must reflect full-lifetime CHUNK_ROWS slot buffers across both workers",
     );
+    let recorded = samples.lock().unwrap();
+    let p1_full: Vec<_> = recorded
+        .iter()
+        .copied()
+        .filter(|&(p, len, _, _)| p == 1 && len == 65_536)
+        .collect();
+    let p1_tail: Vec<_> = recorded
+        .iter()
+        .copied()
+        .filter(|&(p, len, _, _)| p == 1 && len == 512)
+        .collect();
+    let p3_full: Vec<_> = recorded
+        .iter()
+        .copied()
+        .filter(|&(p, len, _, _)| p == 3 && len == 65_536)
+        .collect();
+    let p3_tail: Vec<_> = recorded
+        .iter()
+        .copied()
+        .filter(|&(p, len, _, _)| p == 3 && len == 1_024)
+        .collect();
+    assert_eq!(p1_full.len(), 2, "expected 2 Phase 1 full chunks");
+    assert_eq!(p1_tail.len(), 2, "expected 2 Phase 1 short tails");
+    assert_eq!(p3_full.len(), 2, "expected 2 Phase 3 full chunks");
+    assert_eq!(p3_tail.len(), 1, "expected 1 Phase 3 short tail");
+    for &(_, len, cap, live) in &p1_tail {
+        assert_eq!(cap, 65_536);
+        assert!(
+            live >= fit_setup_live + full_slot_bytes,
+            "Phase 1 short tail (len={len}) must still hold full-capacity slot credit ({live} < {})",
+            fit_setup_live + full_slot_bytes
+        );
+    }
+    for &(_, len, cap, live) in &p3_tail {
+        assert_eq!(cap, 65_536);
+        assert!(
+            live >= seq_live + full_slot_bytes,
+            "Phase 3 short tail (len={len}) must still hold full-capacity slot credit ({live} < {})",
+            seq_live + full_slot_bytes
+        );
+    }
+    drop(recorded);
     assert_eq!(
         fit_live, seq_live,
         "parallel run must release all worker, slot, partition, and refold scratch credit"
@@ -6199,4 +6257,85 @@ fn parallel_distinct_full_chunk_and_short_tail_slots_accounting() {
         &seq_fb,
         "full chunk + short tail tight-budget fallback",
     );
+}
+
+#[test]
+fn parallel_distinct_single_group_sum_avg_charged_finite_budget() {
+    use super::group::par::DispatchPath;
+
+    // 1-group `SUM(DISTINCT ?x)` + `AVG(DISTINCT ?x)` (both zero-key and constant-key)
+    // under an attached finite budget: verifies exact pre-admitted partition accumulator
+    // storage (`Running::init_exact(1)`), exact match against sequential, bounded peak,
+    // and zero leaked live bytes.
+    let base_ctx = ctx();
+    let v_k = base_ctx.var("k");
+    let v_x = base_ctx.var("x");
+    let n = 20_000usize;
+    let mut table = Table::new(vec![v_k, v_x]);
+    for i in 0..n {
+        let x = if i % 101 == 0 {
+            Id::UNDEF
+        } else {
+            int(&base_ctx, ((i % 2_000) as i64) - 500)
+        };
+        table.push_row(&[int(&base_ctx, 42), x]);
+    }
+    let aggs = vec![
+        (
+            100,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            101,
+            Agg {
+                func: AggregateFunction::Avg,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+
+    let make_charged_ctx = |limit: u64| {
+        let mut c = ctx();
+        let _ = c.var("k");
+        let _ = c.var("x");
+        c.mem_limit = limit;
+        let shared = Arc::new(c);
+        shared.attach_owner();
+        shared
+    };
+
+    for (label, keys) in [("zero-key", &[][..]), ("single-key-1-group", &[v_k][..])] {
+        let (seq, _) = run_whole_in_pool(1, &base_ctx, &table, keys, &aggs, true).unwrap();
+        let par_ctx = make_charged_ctx(4 * 1024 * 1024);
+        let (par, _, _, path) =
+            run_parallel_observing_path(4, &par_ctx, &table, keys, &aggs, true).unwrap();
+        let peak = par_ctx.mem_peak();
+        let live = par_ctx.live_bytes();
+        assert_eq!(
+            path,
+            DispatchPath::LowCardDistinct,
+            "{label}: expected LowCardDistinct"
+        );
+        assert!(peak <= par_ctx.mem_limit);
+        assert_eq!(
+            live, 0,
+            "{label}: all partition and scratch credit must be released"
+        );
+        assert_tables_exact_eq_cross_ctx(
+            &par_ctx,
+            &par,
+            &base_ctx,
+            &seq,
+            &format!("1-group SUM/AVG DISTINCT ({label})"),
+        );
+    }
 }

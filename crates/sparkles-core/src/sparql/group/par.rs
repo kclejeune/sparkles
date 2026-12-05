@@ -22,7 +22,10 @@
 //!    then folds its disjoint keys in original row order with no cross-partition merge,
 //!    and the finished groups are assembled in exact first-appearance order.
 
-use super::acc::{Accumulator, Arg, Batch, FinishMemory, Running, hbtable_next_backing};
+use super::acc::{
+    Accumulator, Arg, Batch, FinishMemory, Running, hbtable_backing_for_buckets,
+    hbtable_next_backing,
+};
 use super::op::{
     BatchBudget, CHUNK_ROWS, Index, RETAIN_STEP, Source, accumulator, accumulators,
     group_bytes_per_entry, sources_of, whole_sequential_with_computed,
@@ -75,6 +78,23 @@ const DISTINCT_FLUSH_BATCH: usize = 1_024;
 /// Migrated entries processed per cancellation/peer-abort poll during dedup table rehash.
 const REHASH_POLL_STEP: usize = 1_024;
 
+/// Upper bound on buckets per sub-table inside a partition dedup set. Keeping each
+/// sub-table at most 65,536 buckets bounds every `HashTable::with_capacity` control-byte
+/// initialization to ~64 KiB between cancellation/peer-abort checks.
+const DEDUP_SHARD_MAX_BUCKETS: usize = 65_536;
+
+/// Maximum entries a single capped sub-table holds at hashbrown's 7/8 load factor (57,344).
+const DEDUP_SHARD_MAX_CAP: usize = DEDUP_SHARD_MAX_BUCKETS - (DEDUP_SHARD_MAX_BUCKETS / 8);
+
+/// Bit shift selecting the sub-table shard from a 64-bit hash: uses bits `16..32`, which
+/// are disjoint from per-shard bucket indexing (`0..16`), partition routing (`part_of`,
+/// `32..38`), and hashbrown's top-7 `h2` tag (`57..63`).
+const DEDUP_SHARD_HASH_SHIFT: u32 = 16;
+
+/// Maximum directory shard count (`2^16 = 65,536`, covering bits `16..32`), ensuring
+/// directory doubling always terminates even under pathological hash collisions.
+const DEDUP_MAX_SHARDS: usize = 1 << 16;
+
 /// Sentinel partition tag for `Id::UNDEF` arguments routed out of value-hash dedup sets.
 const UNDEF_PART: u8 = u8::MAX;
 
@@ -84,6 +104,60 @@ pub(crate) enum DispatchPath {
     RangeSplit,
     LowCardDistinct,
     KeyHash,
+}
+
+#[cfg(test)]
+mod slot_test_hook {
+    use super::Ctx;
+    use std::sync::{Arc, Mutex};
+
+    type HookFn = Arc<dyn Fn(u8, usize, usize, u64) + Send + Sync>;
+
+    static HOOKS: Mutex<Vec<(usize, HookFn)>> = Mutex::new(Vec::new());
+
+    pub(crate) struct Guard {
+        ctx_addr: usize,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Ok(mut hooks) = HOOKS.lock() {
+                hooks.retain(|(addr, _)| *addr != self.ctx_addr);
+            }
+        }
+    }
+
+    pub(crate) fn install(
+        ctx: &Ctx,
+        f: impl Fn(u8, usize, usize, u64) + Send + Sync + 'static,
+    ) -> Guard {
+        let ctx_addr = std::ptr::from_ref(ctx) as usize;
+        HOOKS.lock().unwrap().push((ctx_addr, Arc::new(f)));
+        Guard { ctx_addr }
+    }
+
+    #[inline]
+    pub(crate) fn observe(ctx: &Ctx, phase: u8, chunk_len: usize, slot_cap: usize) {
+        let ctx_addr = std::ptr::from_ref(ctx) as usize;
+        let hook = {
+            let hooks = HOOKS.lock().unwrap();
+            hooks
+                .iter()
+                .find(|(addr, _)| *addr == ctx_addr)
+                .map(|(_, f)| Arc::clone(f))
+        };
+        if let Some(f) = hook {
+            f(phase, chunk_len, slot_cap, ctx.live_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn observe_low_card_distinct_slot_chunks(
+    ctx: &Ctx,
+    f: impl Fn(u8, usize, usize, u64) + Send + Sync + 'static,
+) -> slot_test_hook::Guard {
+    slot_test_hook::install(ctx, f)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1462,9 +1536,326 @@ where
     Ok(())
 }
 
+/// Like [`grow_hash_table_cancellable`], but reconciles net retained growth into an active
+/// split-pair `Charge` guard while the old unsplit shard remains charged in `PartMemory`.
+fn grow_hash_table_in_guard<T, H>(
+    ctx: &Ctx,
+    abort: &AtomicBool,
+    set: &mut HashTable<T>,
+    pair_guard: &mut Option<Charge<'_>>,
+    hasher: &H,
+) -> std::result::Result<(), WorkerErr>
+where
+    H: Fn(&T) -> u64,
+{
+    let Some((next_cap, next_bytes)) =
+        hbtable_next_backing(ctx, set).map_err(|e| WorkerErr::from_error(e, abort))?
+    else {
+        return Ok(());
+    };
+    if abort.load(Ordering::Relaxed) {
+        return Err(WorkerErr::Aborted);
+    }
+    ctx.check().map_err(|e| WorkerErr::from_error(e, abort))?;
+    let old_bytes = set.allocation_size() as u64;
+    let mut rehash_guard = if pair_guard.is_some() {
+        Some(
+            ctx.charge(next_bytes)
+                .map_err(|e| WorkerErr::from_error(e, abort))?,
+        )
+    } else {
+        None
+    };
+    if abort.load(Ordering::Relaxed) {
+        drop(rehash_guard);
+        return Err(WorkerErr::Aborted);
+    }
+    if let Err(e) = ctx.check() {
+        drop(rehash_guard);
+        return Err(WorkerErr::from_error(e, abort));
+    }
+    let mut next = HashTable::with_capacity(next_cap);
+    debug_assert_eq!(next.allocation_size() as u64, next_bytes);
+    let old_iter = std::mem::take(set).into_iter();
+    for (moved, item) in old_iter.enumerate() {
+        if moved.is_multiple_of(REHASH_POLL_STEP) {
+            if abort.load(Ordering::Relaxed) {
+                drop(next);
+                drop(rehash_guard);
+                return Err(WorkerErr::Aborted);
+            }
+            if let Err(e) = ctx.check() {
+                drop(next);
+                drop(rehash_guard);
+                return Err(WorkerErr::from_error(e, abort));
+            }
+        }
+        let h = hasher(&item);
+        next.insert_unique(h, item, hasher);
+    }
+    *set = next;
+    let delta = next_bytes.saturating_sub(old_bytes);
+    if let Some(pg) = pair_guard.as_ref() {
+        pg.resize_with(pg.bytes().saturating_add(delta), &mut rehash_guard)
+            .map_err(|e| WorkerErr::from_error(e, abort))?;
+    }
+    drop(rehash_guard);
+    Ok(())
+}
+
+/// Partition dedup set sharded into bounded power-of-two `HashTable<T>` sub-tables.
+/// Every sub-table is capped at [`DEDUP_SHARD_MAX_BUCKETS`] (65,536 buckets, ~64 KiB of
+/// control bytes) so no single `HashTable::with_capacity` call initializes an unbounded
+/// control array between cancellation and peer-abort checks. Both the directory `Vec` and
+/// every sub-table backing are accounted in the owning partition's [`PartMemory`].
+struct ShardedDedupTable<T> {
+    shards: Vec<HashTable<T>>,
+}
+
+impl<T> ShardedDedupTable<T> {
+    fn new() -> Self {
+        Self { shards: Vec::new() }
+    }
+
+    #[inline]
+    fn find<F>(&self, h: u64, eq: F) -> Option<&T>
+    where
+        F: FnMut(&T) -> bool,
+    {
+        if self.shards.is_empty() {
+            return None;
+        }
+        let idx = ((h >> DEDUP_SHARD_HASH_SHIFT) as usize) & (self.shards.len() - 1);
+        self.shards[idx].find(h, eq)
+    }
+
+    fn insert_unique<H>(
+        &mut self,
+        ctx: &Ctx,
+        abort: &AtomicBool,
+        mem: &mut PartMemory,
+        h: u64,
+        item: T,
+        hasher: H,
+    ) -> std::result::Result<(), WorkerErr>
+    where
+        H: Fn(&T) -> u64,
+    {
+        if self.shards.is_empty() {
+            if abort.load(Ordering::Relaxed) {
+                return Err(WorkerErr::Aborted);
+            }
+            ctx.check().map_err(|e| WorkerErr::from_error(e, abort))?;
+            mem.retain_exact(size_of::<HashTable<T>>() as u64)
+                .map_err(|e| WorkerErr::from_error(e, abort))?;
+            let mut shards = Vec::with_capacity(1);
+            debug_assert_eq!(shards.capacity(), 1);
+            shards.push(HashTable::new());
+            self.shards = shards;
+        }
+
+        loop {
+            let idx = ((h >> DEDUP_SHARD_HASH_SHIFT) as usize) & (self.shards.len() - 1);
+            if self.shards[idx].len() < self.shards[idx].capacity() {
+                self.shards[idx].insert_unique(h, item, &hasher);
+                return Ok(());
+            }
+            let Some((next_cap, _)) = hbtable_next_backing(ctx, &self.shards[idx])
+                .map_err(|e| WorkerErr::from_error(e, abort))?
+            else {
+                self.shards[idx].insert_unique(h, item, &hasher);
+                return Ok(());
+            };
+            if next_cap <= DEDUP_SHARD_MAX_CAP || self.shards.len() >= DEDUP_MAX_SHARDS {
+                grow_hash_table_cancellable(ctx, abort, &mut self.shards[idx], mem, &hasher)?;
+                self.shards[idx].insert_unique(h, item, &hasher);
+                return Ok(());
+            }
+            self.double_shards(ctx, abort, mem, &hasher)?;
+        }
+    }
+
+    fn double_shards<H>(
+        &mut self,
+        ctx: &Ctx,
+        abort: &AtomicBool,
+        mem: &mut PartMemory,
+        hasher: &H,
+    ) -> std::result::Result<(), WorkerErr>
+    where
+        H: Fn(&T) -> u64,
+    {
+        let old_count = self.shards.len();
+        debug_assert!(old_count.is_power_of_two() && old_count < DEDUP_MAX_SHARDS);
+        let new_count = old_count * 2;
+        let old_vec_bytes =
+            (self.shards.capacity() as u64).saturating_mul(size_of::<HashTable<T>>() as u64);
+        let new_vec_bytes = (new_count as u64).saturating_mul(size_of::<HashTable<T>>() as u64);
+
+        if abort.load(Ordering::Relaxed) {
+            return Err(WorkerErr::Aborted);
+        }
+        ctx.check().map_err(|e| WorkerErr::from_error(e, abort))?;
+
+        let vec_guard = if mem.charge.is_some() {
+            Some(
+                ctx.charge(new_vec_bytes)
+                    .map_err(|e| WorkerErr::from_error(e, abort))?,
+            )
+        } else {
+            None
+        };
+        if abort.load(Ordering::Relaxed) {
+            drop(vec_guard);
+            return Err(WorkerErr::Aborted);
+        }
+        if let Err(e) = ctx.check() {
+            drop(vec_guard);
+            return Err(WorkerErr::from_error(e, abort));
+        }
+
+        let mut new_shards: Vec<HashTable<T>> = Vec::with_capacity(new_count);
+        debug_assert_eq!(new_shards.capacity(), new_count);
+        for _ in 0..new_count {
+            new_shards.push(HashTable::new());
+        }
+
+        let old_shards = std::mem::take(&mut self.shards);
+        let split_bit = DEDUP_SHARD_HASH_SHIFT + old_count.trailing_zeros();
+
+        for (i, mut old_shard) in old_shards.into_iter().enumerate() {
+            if old_shard.is_empty() {
+                continue;
+            }
+            if abort.load(Ordering::Relaxed) {
+                drop(old_shard);
+                drop(new_shards);
+                drop(vec_guard);
+                return Err(WorkerErr::Aborted);
+            }
+            if let Err(e) = ctx.check() {
+                drop(old_shard);
+                drop(new_shards);
+                drop(vec_guard);
+                return Err(WorkerErr::from_error(e, abort));
+            }
+
+            let old_bytes = old_shard.allocation_size() as u64;
+            let half_buckets = sparkles_budget::sizes::buckets(old_shard.len().div_ceil(2))
+                .clamp(4, DEDUP_SHARD_MAX_BUCKETS / 2);
+            let (half_cap, half_bytes) = hbtable_backing_for_buckets::<T>(half_buckets);
+            let init_pair_bytes = half_bytes.saturating_mul(2);
+
+            let mut pair_guard = if mem.charge.is_some() {
+                Some(
+                    ctx.charge(init_pair_bytes)
+                        .map_err(|e| WorkerErr::from_error(e, abort))?,
+                )
+            } else {
+                None
+            };
+            if abort.load(Ordering::Relaxed) {
+                drop(pair_guard);
+                drop(old_shard);
+                drop(new_shards);
+                drop(vec_guard);
+                return Err(WorkerErr::Aborted);
+            }
+            if let Err(e) = ctx.check() {
+                drop(pair_guard);
+                drop(old_shard);
+                drop(new_shards);
+                drop(vec_guard);
+                return Err(WorkerErr::from_error(e, abort));
+            }
+
+            let mut lo = HashTable::with_capacity(half_cap);
+            debug_assert_eq!(lo.allocation_size() as u64, half_bytes);
+            if abort.load(Ordering::Relaxed) {
+                drop(lo);
+                drop(pair_guard);
+                drop(old_shard);
+                drop(new_shards);
+                drop(vec_guard);
+                return Err(WorkerErr::Aborted);
+            }
+            if let Err(e) = ctx.check() {
+                drop(lo);
+                drop(pair_guard);
+                drop(old_shard);
+                drop(new_shards);
+                drop(vec_guard);
+                return Err(WorkerErr::from_error(e, abort));
+            }
+            let mut hi = HashTable::with_capacity(half_cap);
+            debug_assert_eq!(hi.allocation_size() as u64, half_bytes);
+
+            let old_iter = std::mem::take(&mut old_shard).into_iter();
+            for (moved, item) in old_iter.enumerate() {
+                if moved.is_multiple_of(REHASH_POLL_STEP) {
+                    if abort.load(Ordering::Relaxed) {
+                        drop(lo);
+                        drop(hi);
+                        drop(pair_guard);
+                        drop(new_shards);
+                        drop(vec_guard);
+                        return Err(WorkerErr::Aborted);
+                    }
+                    if let Err(e) = ctx.check() {
+                        drop(lo);
+                        drop(hi);
+                        drop(pair_guard);
+                        drop(new_shards);
+                        drop(vec_guard);
+                        return Err(WorkerErr::from_error(e, abort));
+                    }
+                }
+                let h = hasher(&item);
+                let target = if ((h >> split_bit) & 1) == 0 {
+                    &mut lo
+                } else {
+                    &mut hi
+                };
+                if target.len() == target.capacity() {
+                    grow_hash_table_in_guard(ctx, abort, target, &mut pair_guard, hasher)?;
+                }
+                target.insert_unique(h, item, hasher);
+            }
+
+            let new_pair_bytes =
+                (lo.allocation_size() as u64).saturating_add(hi.allocation_size() as u64);
+            new_shards[i] = lo;
+            new_shards[i + old_count] = hi;
+
+            if new_pair_bytes >= old_bytes {
+                mem.commit_rehash(new_pair_bytes - old_bytes, pair_guard)
+                    .map_err(|e| WorkerErr::from_error(e, abort))?;
+            } else {
+                let new_total = mem.bytes.saturating_sub(old_bytes - new_pair_bytes);
+                mem.shrink(new_total);
+                drop(pair_guard);
+            }
+        }
+
+        self.shards = new_shards;
+        let vec_delta = new_vec_bytes.saturating_sub(old_vec_bytes);
+        mem.commit_rehash(vec_delta, vec_guard)
+            .map_err(|e| WorkerErr::from_error(e, abort))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn total_backing_bytes(&self) -> u64 {
+        let vec_bytes =
+            (self.shards.capacity() as u64).saturating_mul(size_of::<HashTable<T>>() as u64);
+        let tables: u64 = self.shards.iter().map(|s| s.allocation_size() as u64).sum();
+        vec_bytes.saturating_add(tables)
+    }
+}
+
 enum ValueSet {
-    Single(HashTable<Id>),
-    Grouped(HashTable<(u32, Id)>),
+    Single(ShardedDedupTable<Id>),
+    Grouped(ShardedDedupTable<(u32, Id)>),
 }
 
 struct ValuePartState {
@@ -1497,12 +1888,12 @@ impl ValuePartState {
         };
         let mem = PartMemory::new(ctx, acc_bytes, charged)?;
         if let Some(r) = &mut acc {
-            r.init(groups);
+            r.init_exact(groups);
         }
         let set = if single_group {
-            ValueSet::Single(HashTable::new())
+            ValueSet::Single(ShardedDedupTable::new())
         } else {
-            ValueSet::Grouped(HashTable::new())
+            ValueSet::Grouped(ShardedDedupTable::new())
         };
         Ok(Self {
             set,
@@ -1526,7 +1917,7 @@ impl ValuePartState {
     }
 
     fn drop_set(&mut self) {
-        self.set = ValueSet::Single(HashTable::new());
+        self.set = ValueSet::Single(ShardedDedupTable::new());
         self.mem.shrink(self.acc_bytes);
     }
 }
@@ -1596,7 +1987,7 @@ fn run_value_distinct_agg(
     // Unbound variable argument (`Arg::Unbound`): every row evaluates to `Id::UNDEF`.
     let Some(vals) = values else {
         let mut acc = Running::new(&non_distinct, charged);
-        acc.init(groups);
+        acc.init_exact(groups);
         if !is_count && table.len > 0 {
             let ones_charge =
                 match ctx.charge((groups as u64).saturating_mul(size_of::<u64>() as u64)) {
@@ -1622,7 +2013,7 @@ fn run_value_distinct_agg(
 
     if table.len == 0 {
         let mut acc = Running::new(&non_distinct, charged);
-        acc.init(groups);
+        acc.init_exact(groups);
         return Ok(DistinctAggOutcome::Done {
             acc: Box::new(acc),
             payload_bytes: 0,
@@ -1932,14 +2323,14 @@ fn run_value_distinct_agg(
                                     if set.find(h, |&x| x == id).is_some() {
                                         false
                                     } else {
-                                        grow_hash_table_cancellable(
+                                        set.insert_unique(
                                             ctx,
                                             &abort,
-                                            set,
                                             &mut part.mem,
+                                            h,
+                                            id,
                                             |&x| value_hash_single(x),
                                         )?;
-                                        set.insert_unique(h, id, |&x| value_hash_single(x));
                                         true
                                     }
                                 }
@@ -1982,16 +2373,14 @@ fn run_value_distinct_agg(
                                     if set.find(h, |&x| x == entry).is_some() {
                                         false
                                     } else {
-                                        grow_hash_table_cancellable(
+                                        set.insert_unique(
                                             ctx,
                                             &abort,
-                                            set,
                                             &mut part.mem,
+                                            h,
+                                            entry,
                                             |&(s, v)| value_hash_grouped(s, v),
                                         )?;
-                                        set.insert_unique(h, entry, |&(s, v)| {
-                                            value_hash_grouped(s, v)
-                                        });
                                         true
                                     }
                                 }
@@ -2068,7 +2457,7 @@ fn run_value_distinct_agg(
         drop(part_states);
         drop(part_vec_charge);
         let mut acc = Running::new(&non_distinct, false);
-        acc.init(groups);
+        acc.init_exact(groups);
         acc.set_counts(&totals);
         drop(totals);
         drop(totals_charge);
@@ -2149,7 +2538,7 @@ fn flush_distinct_sum_batch(
 }
 
 struct StarPartState {
-    set: HashTable<(u32, u64)>,
+    set: ShardedDedupTable<(u32, u64)>,
     counts: Vec<u64>,
     mem: PartMemory,
 }
@@ -2159,7 +2548,7 @@ impl StarPartState {
         let base = (groups as u64).saturating_mul(size_of::<u64>() as u64);
         let mem = PartMemory::new(ctx, base, charged)?;
         Ok(Self {
-            set: HashTable::new(),
+            set: ShardedDedupTable::new(),
             counts: vec![0u64; groups],
             mem,
         })
@@ -2201,7 +2590,7 @@ fn run_star_distinct_agg(
     let non_distinct = non_distinct_agg(agg);
     if table.len == 0 {
         let mut acc = Running::new(&non_distinct, false);
-        acc.init(groups);
+        acc.init_exact(groups);
         return Ok(DistinctAggOutcome::Done {
             acc: Box::new(acc),
             payload_bytes: 0,
@@ -2219,7 +2608,7 @@ fn run_star_distinct_agg(
                 Err(e) => return Err(e),
             };
         let mut acc = Running::new(&non_distinct, false);
-        acc.init(groups);
+        acc.init_exact(groups);
         let counts = vec![1u64; groups];
         acc.set_counts(&counts);
         drop(counts);
@@ -2418,14 +2807,14 @@ fn run_star_distinct_agg(
                             })
                             .is_some();
                         if !found {
-                            grow_hash_table_cancellable(
+                            part.set.insert_unique(
                                 ctx,
                                 &abort,
-                                &mut part.set,
                                 &mut part.mem,
+                                h,
+                                (r, h),
                                 |&(_, eh)| eh,
                             )?;
-                            part.set.insert_unique(h, (r, h), |&(_, eh)| eh);
                             let slot = match group_index {
                                 None => 0usize,
                                 Some(index) => lookup_group_slot(
@@ -2482,7 +2871,7 @@ fn run_star_distinct_agg(
     drop(part_states);
     drop(part_vec_charge);
     let mut acc = Running::new(&non_distinct, false);
-    acc.init(groups);
+    acc.init_exact(groups);
     acc.set_counts(&totals);
     drop(totals);
     drop(totals_charge);
@@ -2720,6 +3109,10 @@ fn run_low_card_distinct(
                         }
                     }
 
+                    #[cfg(test)]
+                    if !range_indices.is_empty() {
+                        slot_test_hook::observe(ctx, 1, chunk_len, slot_cap);
+                    }
                     for (ri, &orig_a) in range_indices.iter().enumerate() {
                         if abort.load(Ordering::Relaxed) {
                             return Err(WorkerErr::Aborted);
@@ -3080,6 +3473,8 @@ fn run_low_card_distinct(
                     ));
                 }
             }
+            #[cfg(test)]
+            slot_test_hook::observe(ctx, 3, chunk_len, slot_cap);
             for (a, &is_refused) in refused.iter().enumerate() {
                 if !is_refused {
                     continue;
@@ -4322,5 +4717,182 @@ mod tests {
             "expr_buf must stay intact for sequential fallback without re-evaluating expressions"
         );
         assert!(ctx.mem_peak() <= ctx.mem_limit);
+    }
+
+    #[test]
+    fn sharded_dedup_table_bounds_subtable_size_splits_exactly_and_cancels_bounded() {
+        use std::sync::Arc;
+
+        // 1. Inserting past `DEDUP_SHARD_MAX_CAP` (57,344) splits into 2 bounded sub-tables,
+        // never allocating any sub-table past `DEDUP_SHARD_MAX_BUCKETS`, keeps exact
+        // `PartMemory` accounting, preserves every entry, and releases 100% of credit.
+        let mut raw = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        raw.mem_limit = 64 * 1024 * 1024;
+        let ctx = Arc::new(raw);
+        ctx.attach_owner();
+
+        let base_bytes = 64u64;
+        let abort = AtomicBool::new(false);
+        let mut mem = PartMemory::new(&ctx, base_bytes, true).unwrap();
+        let mut table: ShardedDedupTable<Id> = ShardedDedupTable::new();
+        let total = DEDUP_SHARD_MAX_CAP + 4_000;
+        for i in 0..total as i64 {
+            let id = Id::from_i64(i).unwrap();
+            let h = value_hash_single(id);
+            table
+                .insert_unique(&ctx, &abort, &mut mem, h, id, |&x| value_hash_single(x))
+                .unwrap_or_else(|_| panic!("insert i={i}"));
+        }
+        assert_eq!(
+            table.shards.len(),
+            2,
+            "exceeding DEDUP_SHARD_MAX_CAP must split the directory into 2 shards"
+        );
+        for (idx, shard) in table.shards.iter().enumerate() {
+            assert!(
+                shard.capacity() <= DEDUP_SHARD_MAX_CAP,
+                "shard {idx} capacity {} must stay bounded by DEDUP_SHARD_MAX_CAP ({DEDUP_SHARD_MAX_CAP})",
+                shard.capacity()
+            );
+        }
+        assert_eq!(
+            mem.bytes,
+            base_bytes + table.total_backing_bytes(),
+            "PartMemory must match exact directory Vec + all sub-table allocations after split"
+        );
+        for i in 0..total as i64 {
+            let id = Id::from_i64(i).unwrap();
+            let h = value_hash_single(id);
+            assert!(
+                table.find(h, |&x| x == id).is_some(),
+                "missing entry i={i} after shard split"
+            );
+        }
+        drop(table);
+        drop(mem);
+        assert_eq!(ctx.live_bytes(), 0);
+
+        // 2. Cancelling mid-split inside `double_shards` stops at the first REHASH_POLL_STEP
+        // boundary and releases 100% of directory, split-pair, and old-shard credit.
+        let mut raw2 = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        raw2.mem_limit = 64 * 1024 * 1024;
+        let cancel = Arc::new(AtomicBool::new(false));
+        raw2.cancel = cancel.clone();
+        let ctx2 = Arc::new(raw2);
+        ctx2.attach_owner();
+
+        let abort2 = AtomicBool::new(false);
+        let mut mem2 = PartMemory::new(&ctx2, base_bytes, true).unwrap();
+        let mut table2: ShardedDedupTable<Id> = ShardedDedupTable::new();
+        for i in 0..DEDUP_SHARD_MAX_CAP as i64 {
+            let id = Id::from_i64(i).unwrap();
+            let h = value_hash_single(id);
+            table2
+                .insert_unique(&ctx2, &abort2, &mut mem2, h, id, |&x| value_hash_single(x))
+                .unwrap_or_else(|_| panic!("fill i={i}"));
+        }
+        assert_eq!(table2.shards.len(), 1);
+        assert_eq!(table2.shards[0].len(), DEDUP_SHARD_MAX_CAP);
+
+        let migrated = AtomicUsize::new(0);
+        let trigger_id = Id::from_i64(DEDUP_SHARD_MAX_CAP as i64).unwrap();
+        let trigger_h = value_hash_single(trigger_id);
+        let res = table2.insert_unique(&ctx2, &abort2, &mut mem2, trigger_h, trigger_id, |&x| {
+            let n = migrated.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 500 {
+                cancel.store(true, Ordering::Release);
+            }
+            value_hash_single(x)
+        });
+        assert!(
+            matches!(res, Err(WorkerErr::Real(Error::Cancelled))),
+            "expected Cancelled during mid-split migration"
+        );
+        assert_eq!(
+            migrated.load(Ordering::Relaxed),
+            REHASH_POLL_STEP,
+            "mid-split cancellation must stop at the first REHASH_POLL_STEP boundary"
+        );
+        drop(table2);
+        drop(mem2);
+        assert_eq!(ctx2.live_bytes(), 0);
+    }
+
+    #[test]
+    fn low_card_distinct_slot_admission_refuses_below_two_full_chunks() {
+        use std::sync::Arc;
+
+        // 2 workers over 2 * (CHUNK_ROWS + 512) rows with a RangeMergeable `SUM` + `COUNT(DISTINCT)`:
+        // each worker pre-admits a full `CHUNK_ROWS * 4 = 256 KiB` slots buffer (512 KiB total).
+        // Under a 384 KiB budget (fits 1 worker's slots, not 2), `run_low_card_distinct` itself
+        // must refuse with `MemoryFallback { during_merge: false }` and leak 0 bytes.
+        let mut raw = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        raw.mem_limit = 384 * 1024;
+        let ctx = Arc::new(raw);
+        ctx.attach_owner();
+
+        let n = 2 * (CHUNK_ROWS + 512);
+        let mut table = Table::new(vec![0, 1]);
+        for i in 0..n as i64 {
+            table.push_row(&[Id::from_i64(i % 8).unwrap(), Id::from_i64(i % 64).unwrap()]);
+        }
+        let aggs = [
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(Expr::Var(1)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            },
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(Expr::Var(1)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ];
+        let agg_kinds: Vec<ParAggKind> = aggs.iter().map(classify_agg).collect();
+        let sources = sources_of(&aggs, &table.vars);
+        let probe = accumulators(&ctx, &aggs, true, false);
+        let per_group = group_bytes_per_entry(1, &probe);
+        let acc_group_bytes: u64 = probe.iter().map(|a| a.group_bytes()).sum();
+        drop(probe);
+
+        let mut expr_buf: ExprScratch<'_> = Some((vec![None, None], None));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let outcome = pool
+            .install(|| {
+                run_low_card_distinct(
+                    &ctx,
+                    &table,
+                    &[Some(0)],
+                    &aggs,
+                    &agg_kinds,
+                    &sources,
+                    &mut expr_buf,
+                    &[0, 2, 3],
+                    true,
+                    true,
+                    per_group,
+                    acc_group_bytes,
+                    2,
+                )
+            })
+            .expect("slot admission refusal must return MemoryFallback");
+        assert!(
+            matches!(
+                outcome,
+                RangeOutcome::MemoryFallback {
+                    during_merge: false
+                }
+            ),
+            "budget below two CHUNK_ROWS slot buffers must refuse in Phase 1 slot admission"
+        );
+        assert!(ctx.mem_peak() <= ctx.mem_limit);
+        assert_eq!(ctx.live_bytes(), 0);
     }
 }

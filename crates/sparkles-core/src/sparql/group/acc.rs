@@ -290,6 +290,21 @@ pub(super) fn hbtable_next_backing<T>(
     Ok(Some((next_cap, next_bytes)))
 }
 
+/// Exact capacity and backing allocation size for a [`hashbrown::HashTable`] sized to a
+/// power-of-two `buckets` count (`>= 4`).
+#[inline]
+pub(super) fn hbtable_backing_for_buckets<T>(buckets: usize) -> (usize, u64) {
+    debug_assert!(buckets.is_power_of_two() && buckets >= 4);
+    let cap = bucket_capacity(buckets);
+    let bytes = sparkles_budget::sizes::table_bytes_for_buckets_with_group(
+        buckets,
+        size_of::<T>(),
+        align_of::<T>(),
+        sparkles_budget::sizes::table_control_group_width(),
+    ) as u64;
+    (cap, bytes)
+}
+
 #[inline]
 fn admit_with_headroom(
     delta: u64,
@@ -834,6 +849,21 @@ impl Running {
             }
         }
         self.merge(ctx, other, into, retain)
+    }
+
+    /// Initialize a fixed number of groups with exact `Vec::with_capacity(groups)`
+    /// allocation, avoiding `Vec::push`'s 4-element minimum growth when `groups < 4` so
+    /// pre-admitted `groups * group_bytes()` always covers the physical backing.
+    pub(super) fn init_exact(&mut self, groups: usize) {
+        debug_assert!(self.states.is_empty());
+        self.states = Vec::with_capacity(groups);
+        for _ in 0..groups {
+            self.states.push(AggState::new(&self.agg));
+        }
+        debug_assert_eq!(self.states.capacity(), groups);
+        if self.track && self.is_best() {
+            self.payload = vec![0; groups];
+        }
     }
 
     fn is_best(&self) -> bool {
@@ -4359,6 +4389,39 @@ mod tests {
             tight_budget.clear_state();
             drop(tight_budget);
             assert_eq!(tight_pool.granted(), 0);
+        }
+    }
+
+    #[test]
+    fn running_init_exact_allocates_exact_capacity_for_small_group_counts() {
+        for func in [
+            AggregateFunction::Sum,
+            AggregateFunction::Avg,
+            AggregateFunction::Count,
+        ] {
+            let agg = Agg {
+                func,
+                expr: Some(Expr::Var(0)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            };
+            for groups in [0usize, 1, 2, 3, 4, 8] {
+                let mut r = Running::new(&agg, true);
+                r.init_exact(groups);
+                assert_eq!(r.states.len(), groups);
+                assert_eq!(
+                    r.states.capacity(),
+                    groups,
+                    "init_exact({groups}) must not over-allocate RawVec min capacity"
+                );
+                let physical = (r.states.capacity() as u64) * (size_of::<AggState>() as u64);
+                let admitted = (groups as u64) * r.group_bytes();
+                assert!(
+                    physical <= admitted,
+                    "physical {physical} must not exceed admitted {admitted} for groups={groups}"
+                );
+            }
         }
     }
 }
