@@ -1855,11 +1855,16 @@ impl<'a> Planner<'a> {
                     .as_ref()
                     .map(|e| self.compile_in_branch(e, g))
                     .transpose()?;
-                let n = super::bound_service::try_plan_left_join(self.ctx, l, r, expr)
-                    .unwrap_or_else(|fallback| {
-                        let (l, r, expr) = *fallback;
-                        left_join(l, r, expr, self.ctx)
-                    });
+                let n = if self.ctx.source_preparation.is_none() {
+                    super::bound_service::try_plan_left_join(self.ctx, l, r, expr).unwrap_or_else(
+                        |fallback| {
+                            let (l, r, expr) = *fallback;
+                            left_join(l, r, expr, self.ctx)
+                        },
+                    )
+                } else {
+                    left_join(l, r, expr, self.ctx)
+                };
                 self.apply_filters(n, top)
             }
             GP::Union { .. } => {
@@ -2415,7 +2420,9 @@ impl<'a> Planner<'a> {
                             ),
                         },
                         None => {
-                            if let NamedNodePattern::NamedNode(url) = name {
+                            if self.ctx.source_preparation.is_none()
+                                && let NamedNodePattern::NamedNode(url) = name
+                            {
                                 plain_const_endpoint = Some(url.clone());
                             }
                             (

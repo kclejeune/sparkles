@@ -14,10 +14,11 @@
 //! # Semantic invariants
 //!
 //! - **Single atomic remote observation:** Automatic pushdown emits at most one `VALUES`
-//!   request (bounded by `service_bulk_size` / `service_bulk_max` and a 64 KiB query-size
-//!   cap). Whenever deduplicated keys exceed a single chunk, execution falls back cleanly
-//!   to the single un-chunked `SERVICE` query. This guarantees single-snapshot atomicity,
-//!   a single blank-node scope, and no partial-failure `SILENT` window.
+//!   request (bounded by `service_bulk_size` / `service_bulk_max` and a 64 KiB serialized
+//!   query-size cap, applied to every tuple including the first). Whenever deduplicated
+//!   keys exceed a single chunk, execution falls back cleanly to the single un-chunked
+//!   `SERVICE` query. This guarantees single-snapshot atomicity, a single blank-node scope,
+//!   and no partial-failure `SILENT` window.
 //! - **Exact bag multiplicity:** Left-side join keys are deduplicated before sending so
 //!   each matching remote solution is returned with its exact remote multiplicity; the
 //!   local join with `L` restores `L`'s multiplicity exactly once.
@@ -27,10 +28,10 @@
 //!   un-chunked `SERVICE` query so SPARQL join compatibility (`UNDEF` matches every remote
 //!   row) is preserved.
 //! - **Strict SPARQL 1.1 key validation:** Every IRI, literal datatype IRI, and language
-//!   tag is validated against SPARQL 1.1 syntax before formatting into `VALUES`; invalid
-//!   lenient IRIs, triple-term keys, and SPARQL 1.2 directional literals (`@en--rtl`) fall
-//!   back cleanly to the un-chunked `SERVICE` query without injecting or emitting
-//!   unsupported syntax.
+//!   tag is validated against SPARQL 1.1 syntax and RFC 3987 (`oxiri::Iri::parse`) before
+//!   formatting into `VALUES`; invalid/relative lenient IRIs, triple-term keys, and
+//!   SPARQL 1.2 directional literals (`@en--rtl`) fall back cleanly to the un-chunked
+//!   `SERVICE` query without injecting or emitting unsupported syntax.
 //! - **Blank nodes & endpoint policy parity:** Local blank nodes are omitted from `VALUES`
 //!   tuples; if all left keys are blank nodes, execution falls back to the un-chunked
 //!   `SERVICE` request so full `OutboundPolicy` (DNS/IP) checks and `SERVICE SILENT`
@@ -38,7 +39,7 @@
 //! - **Cursor & work accounting parity:** Streaming cursor execution preserves
 //!   `cursor/service.rs` strict late-head JSON refusal, `svcread` byte metering, and
 //!   `LocalEndpoints` `call_cursor` memory-parent accounting. Staged remote rows are
-//!   charged by actual column capacity and counted in `ctx.rows_produced`.
+//!   charged by actual column capacity and counted once in `ctx.rows_produced`.
 
 use super::ctx::{Charge, Ctx, TermKind};
 use super::cursor::{CursorOptions, FallbackPolicy};
@@ -48,10 +49,10 @@ use super::plan::{Kind, Node, PathEnd, join_est};
 use super::table::{Table, VarId};
 use crate::error::{Error, Result};
 use crate::id::Id;
-use oxrdf::{NamedNode, Term, Variable};
+use oxrdf::{NamedNode, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{Expression, Function, GraphPattern};
-use spargebra::term::GroundTerm;
+use std::fmt::Write as _;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -59,8 +60,11 @@ use std::sync::atomic::Ordering;
 /// Maximum planned left-side estimated row count for automatic bound-join admission.
 pub(super) const MAX_PLAN_EST_KEYS: f64 = 50_000.0;
 
-/// Target serialized-term byte ceiling for the single `VALUES` request.
+/// Exact serialized-term byte ceiling for the single `VALUES` block.
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
+
+/// `xsd:string` IRI omitted on plain string literals in SPARQL `VALUES` syntax.
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 
 /// Eligibility metadata attached to a plain constant-endpoint `Kind::Service` leaf.
 #[derive(Clone, Debug)]
@@ -161,8 +165,9 @@ impl BoundServiceStats {
 
 // --------------------------------------------------------------- validation ------
 
-/// Validate `iri` against the SPARQL 1.1 `IRIREF` production:
-/// `IRIREF ::= '<' ([^<>"{}|^`\]-[#x00-#x20])* '>'`, plus rejecting DEL and whitespace.
+/// Validate `iri` against both RFC 3987 absolute IRI syntax (`oxiri::Iri::parse`,
+/// rejecting relative IRIs and malformed percent-escapes) and the SPARQL 1.1 `IRIREF`
+/// production (`[^<>"{}|^`\]-[#x00-#x20]`, plus DEL and whitespace).
 pub(super) fn is_valid_sparql_iriref(iri: &str) -> bool {
     !iri.is_empty()
         && iri.chars().all(|c| {
@@ -171,6 +176,7 @@ pub(super) fn is_valid_sparql_iriref(iri: &str) -> bool {
                 && !c.is_whitespace()
                 && !matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\')
         })
+        && oxiri::Iri::parse(iri).is_ok()
 }
 
 /// Validate `lang` against the SPARQL 1.1 `LANGTAG` production:
@@ -206,6 +212,110 @@ pub(super) fn validate_ground_term(term: &Term) -> bool {
         }
         Term::BlankNode(_) | Term::Triple(_) => false,
     }
+}
+
+/// Exact byte length of `s` escaped inside a double-quoted SPARQL 1.1 string literal
+/// (excluding the surrounding quotes).
+fn escaped_literal_bytes(s: &str) -> usize {
+    let mut len = 0usize;
+    for c in s.chars() {
+        len += match c {
+            '\\' | '"' | '\n' | '\r' | '\t' | '\x08' | '\x0C' => 2,
+            c if (c as u32) < 0x20 => 6, // \uXXXX
+            c => c.len_utf8(),
+        };
+    }
+    len
+}
+
+/// Write `s` escaped inside a double-quoted SPARQL 1.1 string literal.
+fn write_escaped_literal(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0C' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+/// Exact serialized SPARQL 1.1 byte length of a validated ground term.
+fn exact_serialized_term_bytes(term: &Term) -> usize {
+    match term {
+        Term::NamedNode(n) => n.as_str().len() + 2, // <iri>
+        Term::Literal(l) => {
+            let quoted = 2 + escaped_literal_bytes(l.value());
+            if let Some(lang) = l.language() {
+                quoted + 1 + lang.len() // "..."@lang
+            } else {
+                let dt = l.datatype().as_str();
+                if dt == XSD_STRING {
+                    quoted
+                } else {
+                    quoted + 4 + dt.len() // "..."^^<dt>
+                }
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Write a validated ground term directly into `out` in exact SPARQL 1.1 syntax,
+/// matching [`exact_serialized_term_bytes`] byte-for-byte.
+fn write_ground_term(out: &mut String, term: &Term) -> Result<()> {
+    if !validate_ground_term(term) {
+        return Err(Error::invalid(
+            "bound SERVICE VALUES tuple contains an invalid or unsupported term",
+        ));
+    }
+    match term {
+        Term::NamedNode(n) => {
+            out.push('<');
+            out.push_str(n.as_str());
+            out.push('>');
+        }
+        Term::Literal(l) => {
+            out.push('"');
+            write_escaped_literal(out, l.value());
+            out.push('"');
+            if let Some(lang) = l.language() {
+                out.push('@');
+                out.push_str(lang);
+            } else {
+                let dt = l.datatype().as_str();
+                if dt != XSD_STRING {
+                    out.push_str("^^<");
+                    out.push_str(dt);
+                    out.push('>');
+                }
+            }
+        }
+        _ => {
+            return Err(Error::invalid(
+                "bound SERVICE VALUES tuple contains a non-ground term",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Exact serialized byte length of one `VALUES` tuple row `( t1 t2 ... )` (with leading space).
+fn exact_serialized_tuple_bytes(terms: &[Term]) -> usize {
+    // " ( " + terms separated by " " + " )"
+    // = 3 + sum(term) + (terms.len().saturating_sub(1)) + 2
+    // = 5 + sum(term) + terms.len().saturating_sub(1)
+    let inner: usize = terms.iter().map(exact_serialized_term_bytes).sum();
+    5usize
+        .saturating_add(inner)
+        .saturating_add(terms.len().saturating_sub(1))
 }
 
 // --------------------------------------------------------------- eligibility ------
@@ -346,14 +456,6 @@ fn connected_components(leaf_vars: &[&[VarId]]) -> usize {
 /// attached as [`Kind::BoundService`] right after `join_order` (and before `paths`,
 /// `unpacks`, and `dependent` operators, so downstream operators keep every variable
 /// bound by the `SERVICE`).
-///
-/// A `SERVICE` leaf is extracted only when:
-/// 1. Checked source preparation is not active (`ctx.source_preparation.is_none()`);
-/// 2. At least one non-service leaf remains in `leaves`;
-/// 3. Removing the `SERVICE` does not increase the number of connected components among
-///    the remaining `leaves` (preventing new Cartesian products);
-/// 4. The `SERVICE` shares at least one certain non-risky variable with the remaining
-///    `leaves`.
 pub(super) fn extract_bound_services(ctx: &Ctx, leaves: &mut Vec<Vec<Node>>) -> Vec<Node> {
     if !ctx.opt.bound_service || ctx.source_preparation.is_some() || leaves.len() <= 1 {
         return Vec::new();
@@ -576,85 +678,110 @@ pub(super) fn attach_next_join(ctx: &Ctx, result: Node, pending: &mut Vec<Node>)
 
 // ------------------------------------------------------------ query rewriting ----
 
-/// Build a standard SPARQL 1.1 `VALUES` bound-join query for a single batch of strictly
-/// validated ground key tuples:
-///
-/// ```sparql
-/// SELECT * WHERE { VALUES ( ?k1 ?k2 ) { ( <urn:a> "1"^^xsd:integer ) ... } { <inner> } }
-/// ```
+/// Compute the exact serialized SPARQL 1.1 query byte length for
+/// [`write_values_query_into`].
+fn exact_values_query_bytes(
+    inner_body: &str,
+    key_names: &[String],
+    total_tuple_bytes: usize,
+) -> usize {
+    // "SELECT * WHERE { VALUES (" + (" ?" + name)* + " ) {" + tuples + " } { " + inner + " } }"
+    let vars_bytes: usize = key_names.iter().map(|n| n.len() + 2).sum();
+    "SELECT * WHERE { VALUES (".len()
+        + vars_bytes
+        + " ) {".len()
+        + total_tuple_bytes
+        + " } { ".len()
+        + inner_body.len()
+        + " } }".len()
+}
+
+/// Serialize a standard SPARQL 1.1 `VALUES` bound-join query directly into a pre-sized
+/// `String` without allocating an intermediate `spargebra::GraphPattern::Values` tree.
+fn write_values_query_into(
+    out: &mut String,
+    inner_body: &str,
+    key_names: &[String],
+    tuples: &[Vec<Term>],
+) -> Result<()> {
+    out.push_str("SELECT * WHERE { VALUES (");
+    for name in key_names {
+        out.push_str(" ?");
+        out.push_str(name);
+    }
+    out.push_str(" ) {");
+    for tuple in tuples {
+        out.push_str(" ( ");
+        for (i, term) in tuple.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            write_ground_term(out, term)?;
+        }
+        out.push_str(" )");
+    }
+    out.push_str(" } { ");
+    out.push_str(inner_body);
+    out.push_str(" } }");
+    Ok(())
+}
+
+/// Build a standard SPARQL 1.1 `VALUES` bound-join query directly into a pre-sized
+/// `String` (used by tests and helpers).
+#[cfg(test)]
 pub(super) fn build_values_query(
     inner: &GraphPattern,
     key_names: &[String],
     tuples: &[Vec<Term>],
 ) -> Result<String> {
-    let variables: Vec<Variable> = key_names.iter().map(Variable::new_unchecked).collect();
-    let mut bindings = Vec::with_capacity(tuples.len());
-    for tuple in tuples {
-        let mut row = Vec::with_capacity(tuple.len());
-        for term in tuple {
-            if !validate_ground_term(term) {
-                return Err(Error::invalid(
-                    "bound SERVICE VALUES tuple contains an invalid or unsupported term",
-                ));
-            }
-            let gt = match term {
-                Term::NamedNode(n) => GroundTerm::NamedNode(n.clone()),
-                Term::Literal(l) => GroundTerm::Literal(l.clone()),
-                _ => {
-                    return Err(Error::invalid(
-                        "bound SERVICE VALUES tuple contains a non-ground term",
-                    ));
-                }
-            };
-            row.push(Some(gt));
-        }
-        bindings.push(row);
-    }
-    let values = GraphPattern::Values {
-        variables,
-        bindings,
-    };
-    Ok(format!("SELECT * WHERE {{ {values} {{ {inner} }} }}"))
+    let inner_body = inner.to_string();
+    let total_tuple_bytes: usize = tuples.iter().map(|t| exact_serialized_tuple_bytes(t)).sum();
+    let exact = exact_values_query_bytes(&inner_body, key_names, total_tuple_bytes);
+    let mut out = String::with_capacity(exact);
+    write_values_query_into(&mut out, &inner_body, key_names, tuples)?;
+    debug_assert_eq!(out.len(), exact);
+    Ok(out)
 }
 
 // ----------------------------------------------------------------- execution -----
 
 /// Whether `err` may be suppressed into `Table::unit()` under `SERVICE SILENT` on the
-/// eager path, matching `exec.rs`'s ordinary `Kind::Service` classification plus
-/// cancellation/timeout/refusal propagation.
-fn is_eager_suppressible(err: &Error) -> bool {
-    !matches!(
+/// eager path, matching `exec.rs`'s ordinary `Kind::Service` classification: refusals,
+/// memory/row budgets, and caller-side cancellation/timeout always propagate, whereas
+/// callee-local errors when the caller is still live are suppressed.
+fn is_eager_suppressible(ctx: &Ctx, err: &Error) -> bool {
+    if matches!(err, Error::NotPermitted(_) | Error::BudgetExceeded(_)) {
+        return false;
+    }
+    if matches!(err, Error::Timeout | Error::Cancelled) && ctx.check().is_err() {
+        return false;
+    }
+    if super::extensions::is_unconfigured(err) {
+        return false;
+    }
+    if matches!(
         err,
-        Error::NotPermitted(_) | Error::BudgetExceeded(_) | Error::Timeout | Error::Cancelled
-    ) && !super::extensions::is_unconfigured(err)
-        && !matches!(
-            err,
-            Error::Component(component)
-                if component
-                    .source
-                    .as_ref()
-                    .and_then(|s| s.downcast_ref::<sparkles_budget::ParentRefused>())
-                    .is_some()
-        )
+        Error::Component(component)
+            if component
+                .source
+                .as_ref()
+                .and_then(|s| s.downcast_ref::<sparkles_budget::ParentRefused>())
+                .is_some()
+    ) {
+        return false;
+    }
+    true
 }
 
 /// Whether `err` may be suppressed under `SERVICE SILENT` on the streaming cursor path,
-/// matching [`super::cursor::service`]'s non-suppressible refusal classification.
-fn is_cursor_suppressible(err: &Error, strict: bool) -> bool {
-    is_eager_suppressible(err)
+/// matching [`super::cursor::service`]: propagates strict cursor materialization refusals
+/// (`REFUSAL`) and strict late-head refusals (`LATE_HEAD`, including from strict local
+/// calls) whenever the caller's pull policy is `RejectMaterialization`.
+fn is_cursor_suppressible(ctx: &Ctx, err: &Error, fallback: FallbackPolicy) -> bool {
+    let strict_policy = fallback.at_pull(ctx) == FallbackPolicy::RejectMaterialization;
+    is_eager_suppressible(ctx, err)
         && !matches!(err, Error::Unsupported(m) if m.starts_with(super::cursor::REFUSAL))
-        && !matches!(err, Error::Service(m) if strict && m.starts_with(super::cursor::LATE_HEAD))
-}
-
-/// Estimated serialized length in SPARQL `VALUES` syntax for query-size budgeting.
-fn estimated_serialized_bytes(term: &Term) -> usize {
-    match term {
-        Term::NamedNode(n) => n.as_str().len() + 3,
-        Term::Literal(l) => {
-            l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len) + 8
-        }
-        _ => 16,
-    }
+        && !matches!(err, Error::Service(m) if strict_policy && m.starts_with(super::cursor::LATE_HEAD))
 }
 
 /// Retained memory bytes of a ground `Vec<Term>` for `QueryPool` charging.
@@ -667,8 +794,9 @@ fn tuple_retained_bytes(terms: &[Term]) -> u64 {
     vec_slots.saturating_add(payload)
 }
 
-/// Charge capacity growth of `remote` before pushing a row, push `row_buf`, reconcile the
-/// charge to actual table capacity, and account the staged row in `ctx.rows_produced`.
+/// Charge capacity growth of `remote` before pushing a row, enforce `max_rows` without
+/// double-counting `rows_produced` or bytes, reconcile the charge to actual table capacity,
+/// and account the staged row once in `ctx.rows_produced`.
 fn push_remote_row(
     ctx: &Ctx,
     remote: &mut Table,
@@ -676,7 +804,7 @@ fn push_remote_row(
     row_buf: &[Id],
 ) -> Result<()> {
     let next_len = remote.len() + 1;
-    ctx.check_output(next_len, remote.width())?;
+    ctx.check_rows(next_len)?;
     let current_cap = remote.cols.first().map_or(0, Vec::capacity);
     if next_len > current_cap && !remote.cols.is_empty() {
         let grown_cap = if current_cap == 0 {
@@ -700,8 +828,24 @@ fn push_remote_row(
     ctx.produced(1)
 }
 
+/// Pre-admit any newly materialized `UNDEF` columns and metadata required by
+/// `table.project(out_vars)` before allocating them.
+fn project_admitted(ctx: &Ctx, table: Table, out_vars: &[VarId]) -> Result<Table> {
+    let missing_cols = out_vars
+        .iter()
+        .filter(|v| table.col_of(**v).is_none())
+        .count();
+    let new_col_bytes = (missing_cols as u64)
+        .saturating_mul(table.len() as u64)
+        .saturating_mul(size_of::<Id>() as u64);
+    let meta_bytes =
+        (out_vars.len() as u64).saturating_mul((size_of::<Vec<Id>>() + size_of::<VarId>()) as u64);
+    let _proj_charge = ctx.charge(new_col_bytes.saturating_add(meta_bytes))?;
+    Ok(table.project(out_vars))
+}
+
 /// Join `left` with fetched `remote` rows according to `spec.optional` and project to
-/// `out_vars`, restoring exact left-side bag multiplicity.
+/// `out_vars`, restoring exact left-side bag multiplicity with pre-admitted projection.
 fn finish_join(
     ctx: &Ctx,
     spec: &BoundServiceSpec,
@@ -713,12 +857,12 @@ fn finish_join(
         let mut note = None;
         let joined =
             super::exec::left_join(ctx, left, remote, spec.optional_expr.as_ref(), &mut note)?;
-        Ok(joined.project(out_vars))
+        project_admitted(ctx, joined, out_vars)
     } else if remote.is_empty() {
         Ok(Table::empty(out_vars.to_vec()))
     } else {
         let joined = super::exec::join_tables(ctx, left, remote, &[], false)?;
-        Ok(joined.project(out_vars))
+        project_admitted(ctx, joined, out_vars)
     }
 }
 
@@ -763,8 +907,6 @@ fn prepare_request<'a>(
         .service_bulk_size
         .clamp(1, ctx.outbound.service_bulk_max.max(1));
 
-    // Scope all deduplication allocations so they are dropped before `key_charge` is
-    // released or any fallback/fetch executes.
     let key_charge = ctx.charge(0)?;
     let width = active_keys.len();
     let id_entry_bytes = (width * size_of::<Id>() + size_of::<Vec<Id>>() + 16) as u64;
@@ -774,7 +916,7 @@ fn prepare_request<'a>(
     let mut seen_terms: FxHashSet<Vec<Term>> = FxHashSet::default();
     let mut tuples: Vec<Vec<Term>> = Vec::new();
     let mut id_buf: Vec<Id> = Vec::with_capacity(width);
-    let mut total_serialized: usize = 0;
+    let mut total_tuple_bytes: usize = 0;
 
     let mut fallback_reason = None;
 
@@ -816,7 +958,6 @@ fn prepare_request<'a>(
         seen_ids.insert(id_buf.clone());
 
         let mut terms: Vec<Term> = Vec::with_capacity(width);
-        let mut serialized = 4usize;
         let mut decoded_bnode = false;
         for &id in &id_buf {
             ctx.check()?;
@@ -826,7 +967,6 @@ fn prepare_request<'a>(
                         fallback_reason = Some(FallbackReason::UnsupportedKeyTerm);
                         break;
                     }
-                    serialized = serialized.saturating_add(estimated_serialized_bytes(&t));
                     terms.push(t);
                 }
                 Some(Term::BlankNode(_)) => {
@@ -849,7 +989,9 @@ fn prepare_request<'a>(
         if decoded_bnode || seen_terms.contains(&terms) {
             continue;
         }
-        if !tuples.is_empty() && total_serialized.saturating_add(serialized) > MAX_CHUNK_BYTES {
+        // Apply the exact escaped 64 KiB byte cap to every tuple, including the first.
+        let tuple_bytes = exact_serialized_tuple_bytes(&terms);
+        if total_tuple_bytes.saturating_add(tuple_bytes) > MAX_CHUNK_BYTES {
             fallback_reason = Some(FallbackReason::ExceedsSingleChunk);
             break;
         }
@@ -857,7 +999,7 @@ fn prepare_request<'a>(
         key_charge.add(extra_bytes)?;
         seen_terms.insert(terms.clone());
         tuples.push(terms);
-        total_serialized = total_serialized.saturating_add(serialized);
+        total_tuple_bytes = total_tuple_bytes.saturating_add(tuple_bytes);
     }
 
     drop(seen_ids);
@@ -880,18 +1022,29 @@ fn prepare_request<'a>(
 
     let distinct_keys = tuples.len();
     let key_names: Vec<String> = active_keys.iter().map(|(v, _)| ctx.var_name(*v)).collect();
-    let key_header_bytes: usize = key_names.iter().map(|n| n.len() + 2).sum();
-    let est_query_bytes = spec
+    // Reuse the already-formatted inner query body from `spec.fallback_query`
+    // (`SELECT * WHERE { <inner> }`) to avoid allocating a second formatted copy.
+    let inner_owned;
+    let inner_body = match spec
         .fallback_query
-        .len()
-        .saturating_add(total_serialized)
-        .saturating_add(key_header_bytes)
-        .saturating_add(128);
+        .strip_prefix("SELECT * WHERE { ")
+        .and_then(|s| s.strip_suffix(" }"))
+    {
+        Some(body) => body,
+        None => {
+            inner_owned = spec.inner.to_string();
+            inner_owned.as_str()
+        }
+    };
 
-    // Pre-admit the query string capacity before formatting, then drop dedup tuples
-    // before returning so no dedup state stays live during network I/O.
-    let query_charge = ctx.charge(est_query_bytes as u64)?;
-    let query = build_values_query(&spec.inner, &key_names, &tuples)?;
+    let exact_bytes = exact_values_query_bytes(inner_body, &key_names, total_tuple_bytes);
+    let query_charge = ctx.charge(exact_bytes as u64)?;
+    let mut query = String::new();
+    query
+        .try_reserve_exact(exact_bytes)
+        .map_err(|_| ctx.memory_exceeded(exact_bytes as u64))?;
+    write_values_query_into(&mut query, inner_body, &key_names, &tuples)?;
+    debug_assert_eq!(query.len(), exact_bytes);
     query_charge.resize(query.capacity() as u64)?;
 
     drop(tuples);
@@ -918,17 +1071,15 @@ fn fetch_eager_table(
     let mut bnodes = FxHashMap::default();
     let mut row_buf = vec![Id::UNDEF; spec.service_vars.len()];
 
-    let fetched = super::enhancer::check_allowed(ctx).and_then(|()| {
-        super::exec::fetch_within(ctx, &spec.endpoint, query, None, &mut |sol| {
-            ctx.check()?;
-            for (slot, name) in row_buf.iter_mut().zip(&service_var_names) {
-                *slot = sol
-                    .get(name.as_str())
-                    .map_or(Id::UNDEF, |term| ctx.intern_remote_term(term, &mut bnodes));
-            }
-            ctx.check()?;
-            push_remote_row(ctx, &mut remote, remote_charge, &row_buf)
-        })
+    let fetched = super::exec::fetch_within(ctx, &spec.endpoint, query, None, &mut |sol| {
+        ctx.check()?;
+        for (slot, name) in row_buf.iter_mut().zip(&service_var_names) {
+            *slot = sol
+                .get(name.as_str())
+                .map_or(Id::UNDEF, |term| ctx.intern_remote_term(term, &mut bnodes));
+        }
+        ctx.check()?;
+        push_remote_row(ctx, &mut remote, remote_charge, &row_buf)
     });
 
     match fetched {
@@ -936,7 +1087,7 @@ fn fetch_eager_table(
             let n = remote.len();
             Ok((remote, n))
         }
-        Err(e) if spec.silent && is_eager_suppressible(&e) => {
+        Err(e) if spec.silent && is_eager_suppressible(ctx, &e) => {
             drop(remote);
             remote_charge.resize(0)?;
             ctx.produced(1)?;
@@ -960,6 +1111,16 @@ pub(super) fn execute(
             Table::empty(out_vars.to_vec()),
             BoundServiceStats::default(),
         ));
+    }
+
+    // Check SERVICE permission / enabled flag BEFORE decoding or charging join keys.
+    if let Err(e) = super::enhancer::check_allowed(ctx) {
+        if spec.silent && is_eager_suppressible(ctx, &e) {
+            ctx.produced(1)?;
+            let out = finish_join(ctx, spec, left, &Table::unit(), out_vars)?;
+            return Ok((out, BoundServiceStats::default()));
+        }
+        return Err(e);
     }
 
     let prepared = if left.is_empty() {
@@ -1022,14 +1183,15 @@ fn fetch_cursor_table(
     fallback: FallbackPolicy,
     remote_charge: &Charge<'_>,
 ) -> Result<(Table, usize)> {
-    let strict = !spec.silent && fallback.at_pull(ctx) == FallbackPolicy::RejectMaterialization;
+    let http_strict =
+        !spec.silent && fallback.at_pull(ctx) == FallbackPolicy::RejectMaterialization;
     let service_var_names: Vec<String> =
         spec.service_vars.iter().map(|v| ctx.var_name(*v)).collect();
     let mut remote = Table::new(spec.service_vars.clone());
     let mut bnodes = FxHashMap::default();
     let mut row_buf = vec![Id::UNDEF; spec.service_vars.len()];
 
-    let fetched = super::enhancer::check_allowed(ctx).and_then(|()| {
+    let fetched: Result<()> = (|| {
         if let Some(target) = ctx
             .local_endpoints
             .as_ref()
@@ -1043,6 +1205,8 @@ fn fetch_cursor_table(
                 ..options.clone()
             };
             let parent = ctx.memory_parent()?;
+            // Declare `_hold` before `cursor` so `cursor` always drops first.
+            let _hold = call.hold;
             let mut cursor = super::cursor::call_cursor(
                 call.snap,
                 query,
@@ -1059,7 +1223,6 @@ fn fetch_cursor_table(
                 }
                 e => e,
             })?;
-            let _hold = call.hold;
             let batch_cap = options.batch_rows.max(1);
             loop {
                 ctx.check()?;
@@ -1089,7 +1252,10 @@ fn fetch_cursor_table(
             return Ok(());
         }
 
-        let meter = Meter { ctx, strict };
+        let meter = Meter {
+            ctx,
+            strict: http_strict,
+        };
         let mut answer = RemoteAnswer::open(ctx, &spec.endpoint, query, Some(meter))?;
         let _entered = answer.span.clone().entered();
         while let Some(solution) = answer.next_solution() {
@@ -1105,14 +1271,14 @@ fn fetch_cursor_table(
             push_remote_row(ctx, &mut remote, remote_charge, &row_buf)?;
         }
         Ok(())
-    });
+    })();
 
     match fetched {
         Ok(()) => {
             let n = remote.len();
             Ok((remote, n))
         }
-        Err(e) if spec.silent && is_cursor_suppressible(&e, strict) => {
+        Err(e) if spec.silent && is_cursor_suppressible(ctx, &e, fallback) => {
             drop(remote);
             remote_charge.resize(0)?;
             ctx.produced(1)?;
@@ -1139,6 +1305,16 @@ pub(super) fn execute_cursor(
             Table::empty(out_vars.to_vec()),
             BoundServiceStats::default(),
         ));
+    }
+
+    // Check SERVICE permission / enabled flag BEFORE decoding or charging join keys.
+    if let Err(e) = super::enhancer::check_allowed(ctx) {
+        if spec.silent && is_cursor_suppressible(ctx, &e, fallback) {
+            ctx.produced(1)?;
+            let out = finish_join(ctx, spec, left, &Table::unit(), out_vars)?;
+            return Ok((out, BoundServiceStats::default()));
+        }
+        return Err(e);
     }
 
     let prepared = if left.is_empty() {
@@ -1296,8 +1472,7 @@ mod tests {
     }
 
     #[test]
-    fn key_validation_rejects_injection_and_directional_literals() {
-        // Valid IRIs & SPARQL 1.1 literals
+    fn key_validation_rejects_injection_relative_iris_and_directional_literals() {
         assert!(validate_ground_term(&Term::NamedNode(
             NamedNode::new("http://example.org/item/1").unwrap()
         )));
@@ -1306,9 +1481,11 @@ mod tests {
             Literal::new_language_tagged_literal("hello", "en-US").unwrap()
         )));
 
-        // Injection / invalid IRIREF characters
+        // Injection, invalid IRIREF characters, relative IRIs, and malformed percent-escapes
         for bad in [
             "",
+            "relative/path",
+            "http://example.org/%ZZ",
             "http://evil.example/a> } UNION { ?s ?p ?o } #",
             "http://evil.example/a b",
             "http://evil.example/a{b}",
@@ -1322,24 +1499,22 @@ mod tests {
         ] {
             assert!(
                 !validate_ground_term(&Term::NamedNode(NamedNode::new_unchecked(bad))),
-                "must reject invalid IRI: {bad:?}"
+                "must reject invalid/relative IRI: {bad:?}"
             );
             assert!(
                 !validate_ground_term(&Term::Literal(Literal::new_typed_literal(
                     "v",
                     NamedNode::new_unchecked(bad),
                 ))),
-                "must reject invalid datatype IRI: {bad:?}"
+                "must reject invalid/relative datatype IRI: {bad:?}"
             );
         }
 
-        // SPARQL 1.2 directional language-tagged literal
         let dir_lit =
             Literal::new_directional_language_tagged_literal("مرحبا", "ar", BaseDirection::Rtl)
                 .unwrap();
         assert!(!validate_ground_term(&Term::Literal(dir_lit)));
 
-        // Malformed language tags
         assert!(!is_valid_sparql_langtag(""));
         assert!(!is_valid_sparql_langtag("en--rtl"));
         assert!(!is_valid_sparql_langtag("en } UNION {"));
@@ -1347,14 +1522,21 @@ mod tests {
     }
 
     #[test]
-    fn values_query_roundtrips_through_sparql_parser() {
+    fn values_query_roundtrips_and_exact_escaped_bytes_match() {
         let inner = parse_service_inner("?s <urn:p> ?o . FILTER(?o != \"skip\")");
         let a: Term = NamedNode::new("urn:a").unwrap().into();
         let b: Term = NamedNode::new("urn:b").unwrap().into();
         let l1: Term = Literal::from(42i64).into();
-        let l2: Term = Literal::new_language_tagged_literal("hello", "en")
+        let l2: Term = Literal::new_language_tagged_literal("hello \"world\"\n\t\\", "en")
             .unwrap()
             .into();
+        let l3: Term = Literal::new_simple_literal("ctrl\x07end").into();
+
+        for term in [&a, &b, &l1, &l2, &l3] {
+            let mut s = String::new();
+            write_ground_term(&mut s, term).unwrap();
+            assert_eq!(s.len(), exact_serialized_term_bytes(term), "{s}");
+        }
 
         let single =
             build_values_query(&inner, &["s".into()], &[vec![a.clone()], vec![b.clone()]]).unwrap();
@@ -1370,7 +1552,7 @@ mod tests {
         )
         .unwrap();
         assert!(multi.contains("VALUES"), "{multi}");
-        assert!(multi.contains("\"hello\"@en"), "{multi}");
+        assert!(multi.contains("@en"), "{multi}");
         spargebra::SparqlParser::new().parse_query(&multi).unwrap();
     }
 

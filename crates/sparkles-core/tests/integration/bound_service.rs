@@ -985,7 +985,8 @@ fn strict_cursor_preserves_late_head_refusal_and_local_memory_parent() {
     );
 }
 
-/// Cumulative `max_rows_produced` work accounting counts staged remote rows on `BoundService`.
+/// Cumulative `max_rows_produced` work accounting counts staged remote rows once (no
+/// double-counting per row) on `BoundService`.
 #[test]
 fn rows_produced_accounts_staged_remote_rows() {
     let mut remote_nt = String::new();
@@ -1000,16 +1001,153 @@ fn rows_produced_accounts_staged_remote_rows() {
         "SELECT ?s ?v WHERE {{ ?s <urn:k> 1 . SERVICE <{}> {{ ?s <urn:p> ?v }} }}",
         mock.url()
     );
-    let mut opts = service_opts();
-    // 1 left row + 50 staged remote rows + 50 joined output rows = 101 > 20.
-    opts.max_rows_produced = Some(20);
-    let err = match query(local_store.snapshot(), &q, &opts) {
+    // 1 left row + 50 staged remote rows + 50 joined rows + 50 projected rows = 151.
+    // Must fail at 50 (while staging remote rows) and succeed at 160 (no quadratic/double count).
+    let mut tight = service_opts();
+    tight.max_rows_produced = Some(50);
+    let err = match query(local_store.snapshot(), &q, &tight) {
         Ok(_) => panic!("expected RowsProduced BudgetExceeded"),
         Err(e) => e,
     };
     assert!(
         matches!(err, Error::BudgetExceeded(ref b) if b.kind == BudgetKind::RowsProduced),
         "expected RowsProduced BudgetExceeded, got {err:?}"
+    );
+    mock.reset();
+
+    let mut exact = service_opts();
+    exact.max_rows_produced = Some(160);
+    let ok = sorted_bag(&local_store, &q, &exact);
+    assert_eq!(ok.len(), 50);
+    mock.reset();
+}
+
+/// An oversized or escape-heavy single first tuple exceeding 64 KiB falls back cleanly
+/// (no first-tuple exemption).
+#[test]
+fn oversized_first_tuple_falls_back_cleanly() {
+    // 40,000 raw control bytes (`\x07`) expand to 240,000 escaped bytes (\u0007 = 6 bytes),
+    // far exceeding the 64 KiB serialized VALUES cap even as a single first tuple.
+    let escape_heavy = "\x07".repeat(20_000);
+    let lit = Literal::new_simple_literal(escape_heavy);
+    let remote_store = Store::in_memory(StoreOptions::default());
+    let local_store = Store::in_memory(StoreOptions::default());
+    for (s, p, store) in [
+        ("urn:r/1", "urn:val", &remote_store),
+        ("urn:l/1", "urn:key", &local_store),
+    ] {
+        let mut w = store.write();
+        let si = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(s)))
+            .unwrap();
+        let pi = w
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(p)))
+            .unwrap();
+        let oi = w.intern(&Term::Literal(lit.clone())).unwrap();
+        w.insert([si, pi, oi, Id::DEFAULT_GRAPH]).unwrap();
+        w.commit().unwrap();
+    }
+    let mock = MockServiceHandler::start(Arc::new(remote_store));
+    let q = format!(
+        "SELECT ?l ?r WHERE {{ ?l <urn:key> ?k . SERVICE <{}> {{ ?r <urn:val> ?k }} }}",
+        mock.url()
+    );
+    let opts = service_opts();
+    let baseline = sorted_bag(&local_store, &q, &opts_without_bound(&opts));
+    mock.reset();
+
+    let res = query(local_store.snapshot(), &q, &opts).unwrap();
+    let reqs = mock.reset();
+    let plan = serde_json::to_string(res.plan()).unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        !reqs[0].query.contains("VALUES"),
+        "escape-heavy first tuple > 64 KiB must fall back cleanly"
+    );
+    assert!(
+        plan.contains("distinct keys exceed single VALUES chunk"),
+        "{plan}"
+    );
+    assert_eq!(sorted_bag(&local_store, &q, &opts), baseline);
+    mock.reset();
+}
+
+/// `check_allowed` runs before decoding join keys so disabled `SERVICE SILENT` is not
+/// masked by key-decoding memory limits, and `SILENT` fallback `project(out_vars)`
+/// pre-admits newly materialized `UNDEF` columns.
+#[test]
+fn check_allowed_precedes_key_decode_and_silent_project_is_admitted() {
+    let remote_store = store_from_nt("<urn:k/0> <urn:a> 1 .\n");
+    let mock = MockServiceHandler::start(remote_store);
+
+    // 1. Disabled SERVICE SILENT with large local keys: with `allow_service = true`, key
+    // decoding exceeds the 12 KiB budget; with `allow_service = false`, `check_allowed`
+    // runs before key decoding and returns unit-joined left rows cleanly.
+    let mut local_big = String::new();
+    let big = "z".repeat(4096);
+    for i in 0..8 {
+        local_big.push_str(&format!("<urn:k/{i}/{big}> <urn:tag> 1 .\n"));
+    }
+    let local_store = store_from_nt(&local_big);
+    let q_disabled = format!(
+        "SELECT ?s ?a WHERE {{ ?s <urn:tag> 1 . SERVICE SILENT <{}> {{ ?s <urn:a> ?a }} }}",
+        mock.url()
+    );
+    let mut enabled_tight = service_opts();
+    enabled_tight.max_memory_bytes = Some(12 * 1024);
+    let err_decode = match query(local_store.snapshot(), &q_disabled, &enabled_tight) {
+        Ok(_) => panic!("expected key decoding to hit 12 KiB budget when SERVICE is enabled"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err_decode, Error::BudgetExceeded(ref b) if b.kind == BudgetKind::Memory),
+        "expected Memory BudgetExceeded during key decode, got {err_decode:?}"
+    );
+    mock.reset();
+
+    let mut disabled = service_opts();
+    disabled.allow_service = false;
+    disabled.max_memory_bytes = Some(12 * 1024);
+    let res = query(local_store.snapshot(), &q_disabled, &disabled).unwrap();
+    assert_eq!(res.table().len(), 8);
+    assert!(
+        res.table()
+            .column(1)
+            .unwrap()
+            .iter()
+            .all(|id| id.is_undef()),
+        "remote-only column ?a must be UNDEF under disabled SERVICE SILENT"
+    );
+    assert!(mock.reset().is_empty());
+
+    // 2. Wide SILENT fallback projection pre-admits new UNDEF columns under tight budget.
+    let mut local_many = String::new();
+    for i in 0..400 {
+        local_many.push_str(&format!("<urn:n/{i}> <urn:tag> 1 .\n"));
+    }
+    let local_many_store = store_from_nt(&local_many);
+    let q_wide = format!(
+        "SELECT ?s ?a ?b ?c ?d ?e ?f ?g ?h WHERE {{ \
+           ?s <urn:tag> 1 . \
+           SERVICE SILENT <{}> {{ \
+             ?s <urn:a> ?a ; <urn:b> ?b ; <urn:c> ?c ; <urn:d> ?d ; \
+                <urn:e> ?e ; <urn:f> ?f ; <urn:g> ?g ; <urn:h> ?h \
+           }} \
+         }}",
+        mock.url()
+    );
+    mock.set_fail_always(true);
+    let mut tight = service_opts();
+    tight.allow_service = false;
+    // 400 rows * 8 missing UNDEF columns * 8 bytes = 25,600 bytes > 16 KiB cap.
+    tight.max_memory_bytes = Some(16 * 1024);
+    let err = match query(local_many_store.snapshot(), &q_wide, &tight) {
+        Ok(_) => panic!("expected Memory BudgetExceeded on wide SILENT projection"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, Error::BudgetExceeded(ref b) if b.kind == BudgetKind::Memory),
+        "expected Memory BudgetExceeded, got {err:?}"
     );
 }
 
