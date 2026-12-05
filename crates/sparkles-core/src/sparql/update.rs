@@ -739,7 +739,7 @@ thread_local! {
 struct Poll<'a> {
     req: Option<&'a Request<'a>>,
     ctx: &'a Ctx,
-    steps: usize,
+    steps: std::cell::Cell<usize>,
 }
 
 impl<'a> Poll<'a> {
@@ -747,7 +747,7 @@ impl<'a> Poll<'a> {
         Self {
             req: Some(req),
             ctx,
-            steps: 0,
+            steps: std::cell::Cell::new(0),
         }
     }
 
@@ -756,13 +756,14 @@ impl<'a> Poll<'a> {
         Self {
             req: None,
             ctx,
-            steps: 0,
+            steps: std::cell::Cell::new(0),
         }
     }
 
     #[inline]
-    fn tick(&mut self) -> Result<()> {
-        self.steps = self.steps.wrapping_add(1);
+    fn tick(&self) -> Result<()> {
+        let next = self.steps.get().wrapping_add(1);
+        self.steps.set(next);
         #[cfg(test)]
         CANCEL_AFTER_TICKS.with(|slot| {
             let mut guard = slot.borrow_mut();
@@ -775,7 +776,7 @@ impl<'a> Poll<'a> {
                 }
             }
         });
-        if self.steps & 1023 == 0 {
+        if next & 1023 == 0 {
             self.check()?;
         }
         Ok(())
@@ -787,6 +788,136 @@ impl<'a> Poll<'a> {
             req.check()?;
         }
         self.ctx.check()
+    }
+}
+
+fn hash_str_checked(s: &str, poll: &Poll<'_>) -> Result<u64> {
+    use std::hash::Hasher;
+    const CHUNK: usize = 256;
+    let mut h = rustc_hash::FxHasher::default();
+    for chunk in s.as_bytes().chunks(CHUNK) {
+        poll.tick()?;
+        h.write(chunk);
+    }
+    h.write_usize(s.len());
+    Ok(h.finish())
+}
+
+fn eq_str_checked(a: &str, b: &str, poll: &Poll<'_>) -> Result<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    const CHUNK: usize = 256;
+    for (ca, cb) in a.as_bytes().chunks(CHUNK).zip(b.as_bytes().chunks(CHUNK)) {
+        poll.tick()?;
+        if ca != cb {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn copy_str_checked_poll(s: &str, poll: &Poll<'_>) -> Result<String> {
+    const CHUNK: usize = 256;
+    let mut out = String::new();
+    out.reserve_exact(s.len());
+    let mut rest = s;
+    while !rest.is_empty() {
+        poll.tick()?;
+        let mut cut = CHUNK.min(rest.len());
+        while cut > 0 && !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let (head, tail) = rest.split_at(cut);
+        out.push_str(head);
+        rest = tail;
+    }
+    Ok(out)
+}
+
+struct BnodeLabelEntry<'a> {
+    hash: u64,
+    label: Cow<'a, str>,
+    slot: usize,
+}
+
+/// Blank-node label map that hashes, compares, and copies arbitrarily long labels in
+/// bounded polled chunks and rehashes in O(1) using stored hashes.
+#[derive(Default)]
+struct BnodeLabelMap<'a> {
+    table: hashbrown::HashTable<BnodeLabelEntry<'a>>,
+}
+
+impl<'a> BnodeLabelMap<'a> {
+    fn table_bytes_for(cap: usize) -> u64 {
+        if cap == 0 {
+            return 0;
+        }
+        let buckets = (cap as u64)
+            .saturating_mul(8)
+            .div_ceil(7)
+            .next_power_of_two();
+        buckets.saturating_mul((std::mem::size_of::<BnodeLabelEntry<'a>>() + 1) as u64)
+    }
+
+    fn table_bytes(&self) -> u64 {
+        Self::table_bytes_for(self.table.capacity())
+    }
+
+    fn get_with_hash_checked(
+        &self,
+        hash: u64,
+        label: &str,
+        poll: &Poll<'_>,
+    ) -> Result<Option<usize>> {
+        let mut poll_err = None;
+        let found = self.table.find(hash, |e| {
+            if e.hash != hash {
+                return false;
+            }
+            match eq_str_checked(e.label.as_ref(), label, poll) {
+                Ok(eq) => eq,
+                Err(err) => {
+                    poll_err = Some(err);
+                    true
+                }
+            }
+        });
+        if let Some(err) = poll_err {
+            return Err(err);
+        }
+        Ok(found.map(|e| e.slot))
+    }
+
+    fn get_checked(&self, label: &str, poll: &Poll<'_>) -> Result<Option<usize>> {
+        let hash = hash_str_checked(label, poll)?;
+        self.get_with_hash_checked(hash, label, poll)
+    }
+
+    fn reserve_one(
+        &mut self,
+        charge: &super::ctx::Charge<'_>,
+        base_other_bytes: u64,
+    ) -> Result<()> {
+        if self.table.len() < self.table.capacity() {
+            return Ok(());
+        }
+        let cur_bytes = Self::table_bytes_for(self.table.capacity());
+        let new_cap = self.table.capacity().saturating_mul(2).max(16);
+        let new_bytes = Self::table_bytes_for(new_cap);
+        charge.resize(
+            base_other_bytes
+                .saturating_add(cur_bytes)
+                .saturating_add(new_bytes),
+        )?;
+        self.table
+            .reserve(new_cap.saturating_sub(self.table.len()), |e| e.hash);
+        charge.resize(base_other_bytes.saturating_add(self.table_bytes()))
+    }
+
+    fn insert_unique_prehashed(&mut self, hash: u64, label: Cow<'a, str>, slot: usize) {
+        self.table
+            .insert_unique(hash, BnodeLabelEntry { hash, label, slot }, |e| e.hash);
     }
 }
 
@@ -1180,7 +1311,7 @@ struct CompiledInsertQuad<'a> {
 struct CompiledInsertTemplate<'a> {
     quads: Vec<CompiledInsertQuad<'a>>,
     consts: Vec<HoistedConst<'a>>,
-    bnode_labels: FxHashMap<Cow<'a, str>, usize>,
+    bnode_labels: BnodeLabelMap<'a>,
     num_bnode_slots: usize,
 }
 
@@ -1246,12 +1377,14 @@ fn register_term_pattern_vars<'q>(
 
 fn insert_bnode_label<'a>(
     label: Cow<'a, str>,
-    bnode_labels: &mut FxHashMap<Cow<'a, str>, usize>,
+    bnode_labels: &mut BnodeLabelMap<'a>,
     num_slots: &mut usize,
     charge: &super::ctx::Charge<'_>,
     retained_other: &mut u64,
+    poll: &Poll<'_>,
 ) -> Result<usize> {
-    if let Some(&slot) = bnode_labels.get(label.as_ref()) {
+    let hash = hash_str_checked(label.as_ref(), poll)?;
+    if let Some(slot) = bnode_labels.get_with_hash_checked(hash, label.as_ref(), poll)? {
         return Ok(slot);
     }
     let owned_add = match &label {
@@ -1259,63 +1392,59 @@ fn insert_bnode_label<'a>(
         Cow::Owned(s) => s.capacity() as u64,
     };
     let next_other = retained_other.saturating_add(owned_add);
-    if bnode_labels.len() < bnode_labels.capacity() {
+    if bnode_labels.table.len() < bnode_labels.table.capacity() {
         if owned_add > 0 {
-            charge.resize(next_other.saturating_add(
-                hash_map_table_bytes::<Cow<'a, str>, usize>(bnode_labels.capacity()),
-            ))?;
+            charge.resize(next_other.saturating_add(bnode_labels.table_bytes()))?;
         }
     } else {
-        reserve_map_one(bnode_labels, charge, next_other)?;
+        bnode_labels.reserve_one(charge, next_other)?;
     }
     *retained_other = next_other;
     let slot = *num_slots;
     *num_slots += 1;
-    bnode_labels.insert(label, slot);
+    bnode_labels.insert_unique_prehashed(hash, label, slot);
     Ok(slot)
 }
 
 /// Insert a blank-node label that must be copied into an owned `String` (such as a label
-/// parsed from a CDT literal), pre-admitting both the string bytes and any hash-table
-/// growth BEFORE allocating the owned `String`.
+/// parsed from a CDT literal), hashing, comparing, and copying in bounded polled chunks
+/// while pre-admitting both the string bytes and any hash-table growth BEFORE allocating.
 fn insert_bnode_label_borrowed<'a>(
     label: &str,
-    bnode_labels: &mut FxHashMap<Cow<'a, str>, usize>,
+    bnode_labels: &mut BnodeLabelMap<'a>,
     num_slots: &mut usize,
     charge: &super::ctx::Charge<'_>,
     retained_other: &mut u64,
+    poll: &Poll<'_>,
 ) -> Result<usize> {
-    if let Some(&slot) = bnode_labels.get(label) {
+    let hash = hash_str_checked(label, poll)?;
+    if let Some(slot) = bnode_labels.get_with_hash_checked(hash, label, poll)? {
         return Ok(slot);
     }
     let owned_add = label.len() as u64;
     let next_other = retained_other.saturating_add(owned_add);
-    if bnode_labels.len() < bnode_labels.capacity() {
+    if bnode_labels.table.len() < bnode_labels.table.capacity() {
         if owned_add > 0 {
-            charge.resize(next_other.saturating_add(
-                hash_map_table_bytes::<Cow<'a, str>, usize>(bnode_labels.capacity()),
-            ))?;
+            charge.resize(next_other.saturating_add(bnode_labels.table_bytes()))?;
         }
     } else {
-        reserve_map_one(bnode_labels, charge, next_other)?;
+        bnode_labels.reserve_one(charge, next_other)?;
     }
-    let mut owned = String::new();
-    owned.reserve_exact(label.len());
-    owned.push_str(label);
+    let owned = copy_str_checked_poll(label, poll)?;
     *retained_other = next_other;
     let slot = *num_slots;
     *num_slots += 1;
-    bnode_labels.insert(Cow::Owned(owned), slot);
+    bnode_labels.insert_unique_prehashed(hash, Cow::Owned(owned), slot);
     Ok(slot)
 }
 
 fn register_term_pattern_bnodes<'a>(
     tp: &'a TermPattern,
-    bnode_labels: &mut FxHashMap<Cow<'a, str>, usize>,
+    bnode_labels: &mut BnodeLabelMap<'a>,
     num_slots: &mut usize,
     charge: &super::ctx::Charge<'_>,
     retained_other: &mut u64,
-    poll: &mut Poll<'_>,
+    poll: &Poll<'_>,
 ) -> Result<()> {
     poll.tick()?;
     match tp {
@@ -1326,6 +1455,7 @@ fn register_term_pattern_bnodes<'a>(
                 num_slots,
                 charge,
                 retained_other,
+                poll,
             )?;
         }
         TermPattern::Triple(t) => {
@@ -1523,7 +1653,7 @@ struct InsertCompiler<'a, 'q, 'c> {
     scratch_owned_bytes: u64,
     consts: Vec<HoistedConst<'a>>,
     consts_cap_bytes: u64,
-    bnode_labels: FxHashMap<Cow<'a, str>, usize>,
+    bnode_labels: BnodeLabelMap<'a>,
     num_bnode_slots: usize,
 }
 
@@ -1532,8 +1662,7 @@ impl<'a, 'q, 'c> InsertCompiler<'a, 'q, 'c> {
         if let Some(&idx) = self.const_index.get(&term) {
             return Ok(idx);
         }
-        let bnode_table_bytes =
-            hash_map_table_bytes::<Cow<'a, str>, usize>(self.bnode_labels.capacity());
+        let bnode_table_bytes = self.bnode_labels.table_bytes();
         let idx_table_bytes =
             hash_map_table_bytes::<ConstTerm<'a>, usize>(self.const_index.capacity());
         let scratch_base = self.scratch_owned_bytes.saturating_add(idx_table_bytes);
@@ -1607,6 +1736,7 @@ impl<'a, 'q, 'c> InsertCompiler<'a, 'q, 'c> {
                     &mut self.num_bnode_slots,
                     self.template_charge,
                     self.retained_bytes,
+                    poll,
                 )?;
                 Ok(InsertTerm::BlankNode(slot))
             }
@@ -1623,10 +1753,11 @@ impl<'a, 'q, 'c> InsertCompiler<'a, 'q, 'c> {
                     let num_bnode_slots = &mut self.num_bnode_slots;
                     let template_charge = self.template_charge;
                     let retained_bytes = &mut *self.retained_bytes;
+                    let poll_ref: &Poll<'_> = poll;
                     let saw_bnode = super::cdt::visit_bnodes_admitted(
                         self.ctx,
                         l,
-                        &mut || poll.tick(),
+                        &mut || poll_ref.tick(),
                         &mut |b| {
                             insert_bnode_label_borrowed(
                                 b,
@@ -1634,6 +1765,7 @@ impl<'a, 'q, 'c> InsertCompiler<'a, 'q, 'c> {
                                 num_bnode_slots,
                                 template_charge,
                                 retained_bytes,
+                                poll_ref,
                             )?;
                             Ok(())
                         },
@@ -1713,7 +1845,7 @@ fn compile_insert_template<'a, 'q>(
         scratch_owned_bytes: 0,
         consts: Vec::new(),
         consts_cap_bytes: 0,
-        bnode_labels: FxHashMap::default(),
+        bnode_labels: BnodeLabelMap::default(),
         num_bnode_slots: 0,
     };
 
@@ -1789,9 +1921,7 @@ fn compile_insert_template<'a, 'q>(
     } = compiler;
     // Fold the final `bnode_labels` table into `retained_bytes` so subsequent callers of
     // `admit_retained` account for it accurately, and drop compile-only scratch now.
-    *retained_bytes = retained_bytes.saturating_add(hash_map_table_bytes::<Cow<'a, str>, usize>(
-        bnode_labels.capacity(),
-    ));
+    *retained_bytes = retained_bytes.saturating_add(bnode_labels.table_bytes());
     drop(const_index);
     drop(key_buf);
     drop(compile_scratch);
@@ -2138,7 +2268,7 @@ fn eval_insert_term<'a>(
     poll: &mut Poll<'_>,
     term: &InsertTerm<'a>,
     consts: &mut [HoistedConst<'a>],
-    bnode_labels: &FxHashMap<Cow<'a, str>, usize>,
+    bnode_labels: &BnodeLabelMap<'a>,
     row_bnodes: &mut [Option<Id>],
     intern_key_buf: &mut Vec<u8>,
     intern_key_charge: &super::ctx::Charge<'_>,
@@ -2172,10 +2302,11 @@ fn eval_insert_term<'a>(
         InsertTerm::CdtLiteral(l) => {
             // The labels inside a composite literal of the template name the
             // template's blank nodes, fresh per solution and shared across the row.
+            let poll_ref: &Poll<'_> = poll;
             let relabeled =
-                super::cdt::relabel_literal_admitted(ctx, l, &mut || poll.tick(), &mut |b| {
-                    let id = match bnode_labels.get(b) {
-                        Some(&slot) => get_bnode_slot(txn, row_bnodes, slot),
+                super::cdt::relabel_literal_admitted(ctx, l, &mut || poll_ref.tick(), &mut |b| {
+                    let id = match bnode_labels.get_checked(b, poll_ref)? {
+                        Some(slot) => get_bnode_slot(txn, row_bnodes, slot),
                         None => txn.new_bnode(),
                     };
                     Ok(crate::id::bnode_label(id.payload()))
@@ -2199,30 +2330,32 @@ fn eval_insert_term<'a>(
         InsertTerm::Triple(pat) => {
             poll.tick()?;
             let _pat_charge = ctx.charge(term_pattern_bytes(pat))?;
+            let decode = ctx.charge(0)?;
+            let decode_err = std::cell::RefCell::new(None);
+            let poll_ref: &Poll<'_> = poll;
             let mut bn = |b: &str| {
-                let id = match bnode_labels.get(b) {
-                    Some(&slot) => get_bnode_slot(txn, row_bnodes, slot),
-                    None => txn.new_bnode(),
+                let id = match bnode_labels.get_checked(b, poll_ref) {
+                    Ok(Some(slot)) => get_bnode_slot(txn, row_bnodes, slot),
+                    Ok(None) => txn.new_bnode(),
+                    Err(err) => {
+                        decode_err.borrow_mut().get_or_insert(err);
+                        Id::bnode(0)
+                    }
                 };
                 Term::BlankNode(crate::store::bnode_for(id))
             };
-            let decode = ctx.charge(0)?;
-            let mut decode_err = None;
-            let term = super::instantiate(
-                pat,
-                &mut |v| {
-                    let id = resolve_var_name(ctx, v, table, col_map, row, bound_ids)?;
-                    match ctx.term_checked_into(id, &decode) {
-                        Ok(t) => t,
-                        Err(err) => {
-                            decode_err.get_or_insert(err);
-                            None
-                        }
+            let mut var_fn = |v: &str| {
+                let id = resolve_var_name(ctx, v, table, col_map, row, bound_ids)?;
+                match ctx.term_checked_into(id, &decode) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        decode_err.borrow_mut().get_or_insert(err);
+                        None
                     }
-                },
-                &mut bn,
-            );
-            if let Some(err) = decode_err {
+                }
+            };
+            let term = super::instantiate(pat, &mut var_fn, &mut bn);
+            if let Some(err) = decode_err.into_inner() {
                 return Err(err);
             }
             match term {
@@ -4902,7 +5035,7 @@ mod hoist_stream_differential_tests {
         {
             let cdt_scratch_only = {
                 let probe_ctx = Ctx::new(store.snapshot());
-                let mut probe_poll = Poll::ctx_only(&probe_ctx);
+                let probe_poll = Poll::ctx_only(&probe_ctx);
                 let _ = crate::sparql::cdt::visit_bnodes_admitted(
                     &probe_ctx,
                     match &big_list {
@@ -5054,7 +5187,7 @@ mod hoist_stream_differential_tests {
             .unwrap();
             // Arm cancellation inside the live `delete × insert` pair loop (at tick 500)
             // and verify it trips on the next 1024-step boundary instead of scanning 2.25M pairs.
-            let steps_before = poll.steps;
+            let steps_before = poll.steps.get();
             CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = Some((500, ctx.cancel.clone())));
             let res = templates_are_disjoint(&ctx, &compiled_del, &compiled_ins, true, &mut poll);
             CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = None);
@@ -5063,9 +5196,9 @@ mod hoist_stream_differential_tests {
                 "expected Cancelled during delete x insert overlap scan, got {res:?}"
             );
             assert!(
-                poll.steps - steps_before <= 2048,
+                poll.steps.get() - steps_before <= 2048,
                 "overlap check must stop within bounded poll steps, ran {}",
-                poll.steps - steps_before
+                poll.steps.get() - steps_before
             );
         }
 
@@ -5341,6 +5474,394 @@ mod hoist_stream_differential_tests {
             query(
                 main.snapshot(),
                 "ASK { <urn:main_only> <urn:status> \"kept_with_exists_ext\" }",
+                &QueryOptions::default(),
+            )
+            .unwrap()
+            .boolean
+        );
+    }
+
+    /// Round 5 Finding 1 (P1): `COALESCE(EXISTS { SERVICE ... }, true)` with
+    /// `allow_service = true` and `forbid_service = true` must preserve `Error::NotPermitted`
+    /// in the query context (without broadcasting to sibling writers) so `COALESCE` cannot
+    /// swallow the refusal and allow the UPDATE to commit.
+    #[test]
+    fn coalesce_exists_service_not_permitted_fails_update_without_committing_or_aborting_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        main.create_branch("sibling", &Default::default()).unwrap();
+        let sibling = main.branch("sibling").unwrap();
+        let sib_head = sibling.head_commit();
+
+        let mut reg = ExtensionRegistry::builder();
+        reg.register_scalar(
+            ScalarDescriptor::new(
+                "urn:test:untakenExt",
+                1..=1,
+                move |_ctx: &ScalarContext<'_>, args: &[Term]| Ok(args[0].clone()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ext_forbid_opts = QueryOptions {
+            allow_service: true,
+            forbid_service: true,
+            extensions: Some(reg.build()),
+            ..Default::default()
+        };
+
+        // Hold both `main_txn` and `sib_txn` open simultaneously on this thread.
+        let mut main_txn = main.write();
+        update_in(
+            &mut main_txn,
+            "INSERT DATA { <urn:main_only> <urn:status> \"kept_after_not_permitted\" }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+
+        let mut sib_txn = sibling.write();
+        let err = update_in(
+            &mut sib_txn,
+            "INSERT DATA { <urn:sib_prior> <urn:p> 1 } ; \
+             INSERT { <urn:should_not_commit> <urn:p> 1 } \
+             WHERE { \
+                 VALUES ?s { <urn:x> } \
+                 FILTER(IF(false, <urn:test:untakenExt>(?s), COALESCE(EXISTS { SERVICE <https://example.org/sparql> { ?a ?p ?b } }, true))) \
+             }",
+            &ext_forbid_opts,
+        );
+        assert!(
+            matches!(err, Err(Error::NotPermitted(_))),
+            "expected NotPermitted from COALESCE(EXISTS {{ SERVICE ... }}, true), got {err:?}"
+        );
+        let sib_commit = sib_txn.commit();
+        assert!(
+            sib_commit.is_err(),
+            "sibling commit after NotPermitted must fail, got {sib_commit:?}"
+        );
+        assert_eq!(sibling.head_commit(), sib_head);
+        assert!(sibling.snapshot().is_empty());
+
+        // `main_txn` must remain unharmed and commit cleanly.
+        main_txn.commit().unwrap();
+        assert!(
+            query(
+                main.snapshot(),
+                "ASK { <urn:main_only> <urn:status> \"kept_after_not_permitted\" }",
+                &QueryOptions::default(),
+            )
+            .unwrap()
+            .boolean
+        );
+
+        // Also verify standalone UPDATE without any registered extension.
+        let plain_forbid = QueryOptions {
+            allow_service: true,
+            forbid_service: true,
+            ..Default::default()
+        };
+        let err = update(
+            &sibling,
+            "INSERT { <urn:should_not_commit2> <urn:p> 1 } \
+             WHERE { VALUES ?s { <urn:x> } FILTER(COALESCE(EXISTS { SERVICE <https://example.org/sparql> { ?a ?p ?b } }, true)) }",
+            &plain_forbid,
+        );
+        assert!(
+            matches!(err, Err(Error::NotPermitted(_))),
+            "expected NotPermitted without extensions too, got {err:?}"
+        );
+        assert!(sibling.snapshot().is_empty());
+    }
+
+    /// Round 5 Finding 2 (P1): An operator-side Memory refusal in `propertyext::run`
+    /// BEFORE dispatching the callback must stay local to this query/transaction and must
+    /// never abort a concurrent sibling writer sharing the same dataset UUID.
+    #[test]
+    fn propertyext_run_memory_refusal_before_dispatch_does_not_abort_sibling() {
+        use crate::sparql::extensions::{
+            ArgumentShape, PropertyContext, PropertyDescriptor, PropertyFunction, PropertyInput,
+            PropertyPosition, PropertyRow, PropertyStream, ScalarError,
+        };
+
+        struct SingleRowStream {
+            emitted: bool,
+        }
+        impl PropertyStream for SingleRowStream {
+            fn next(
+                &mut self,
+                _ctx: &PropertyContext<'_>,
+            ) -> std::result::Result<Option<PropertyRow>, ScalarError> {
+                if self.emitted {
+                    return Ok(None);
+                }
+                self.emitted = true;
+                Ok(Some(PropertyRow {
+                    subject: vec![None],
+                    object: vec![Some(Term::Literal(Literal::from(1i64)))],
+                }))
+            }
+        }
+
+        struct FillMemProp {
+            retain_bytes: u64,
+            opens: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl PropertyFunction for FillMemProp {
+            fn open<'q>(
+                &self,
+                ctx: PropertyContext<'q>,
+                _input: PropertyInput,
+            ) -> std::result::Result<Box<dyn PropertyStream + 'q>, ScalarError> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                ctx.retain(self.retain_bytes)?;
+                Ok(Box::new(SingleRowStream { emitted: false }))
+            }
+        }
+
+        struct CountingProp {
+            opens: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl PropertyFunction for CountingProp {
+            fn open<'q>(
+                &self,
+                _ctx: PropertyContext<'q>,
+                _input: PropertyInput,
+            ) -> std::result::Result<Box<dyn PropertyStream + 'q>, ScalarError> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(SingleRowStream { emitted: false }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let big_input = "a".repeat(16_000);
+        update(
+            &main,
+            &format!("INSERT DATA {{ <urn:seed> <urn:big> \"{big_input}\" }}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        main.create_branch("sibling", &Default::default()).unwrap();
+        let sibling = main.branch("sibling").unwrap();
+        let sib_head = sibling.head_commit();
+
+        let fill_opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mem_opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reg = ExtensionRegistry::builder();
+        reg.register_property(
+            PropertyDescriptor::new(
+                "urn:test:fillMem",
+                ArgumentShape::Term,
+                ArgumentShape::Term,
+                vec![],
+                vec![PropertyPosition::Object(0)],
+                FillMemProp {
+                    retain_bytes: 4_000,
+                    opens: fill_opens.clone(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        reg.register_property(
+            PropertyDescriptor::new(
+                "urn:test:memProp",
+                ArgumentShape::Term,
+                ArgumentShape::Term,
+                vec![PropertyPosition::Subject(0)],
+                vec![PropertyPosition::Object(0)],
+                CountingProp {
+                    opens: mem_opens.clone(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let opts = QueryOptions {
+            max_memory_bytes: Some(16_384),
+            extensions: Some(reg.build()),
+            ..Default::default()
+        };
+
+        // Hold both `main_txn` and `sib_txn` open simultaneously on this thread.
+        let mut main_txn = main.write();
+        update_in(
+            &mut main_txn,
+            "INSERT DATA { <urn:main_only> <urn:status> \"kept_after_prop_mem\" }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+
+        let mut sib_txn = sibling.write();
+        // `fillMem` retains 4,000 B inside a 16 KiB budget; `<urn:seed> <urn:big> ?big`
+        // binds only the 8-byte term ID; entering `EXISTS` plans `memProp` and enters
+        // `propertyext::run`, which hits a Memory refusal admitting the 16 KiB input
+        // BEFORE invoking `memProp::open`.
+        let req = "INSERT DATA { <urn:sib_prior> <urn:p> 1 } ; \
+             INSERT { <urn:sib_out> <urn:p> ?x } \
+             WHERE { \
+                 <urn:s> <urn:test:fillMem> ?x . \
+                 <urn:seed> <urn:big> ?big . \
+                 FILTER EXISTS { ?big <urn:test:memProp> ?y } \
+             }";
+        let err = update_in(&mut sib_txn, req, &opts);
+        assert!(
+            matches!(err, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+            "expected Memory refusal in propertyext::run, got {err:?}"
+        );
+        assert_eq!(
+            fill_opens.load(Ordering::SeqCst),
+            1,
+            "outer fillMem property must have run"
+        );
+        assert_eq!(
+            mem_opens.load(Ordering::SeqCst),
+            0,
+            "memProp callback must never be invoked before table admission succeeds"
+        );
+        let sib_commit = sib_txn.commit();
+        assert!(
+            matches!(sib_commit, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+            "sibling commit must refuse with Memory, got {sib_commit:?}"
+        );
+        assert_eq!(sibling.head_commit(), sib_head);
+
+        main_txn.commit().unwrap();
+        assert!(
+            query(
+                main.snapshot(),
+                "ASK { <urn:main_only> <urn:status> \"kept_after_prop_mem\" }",
+                &QueryOptions::default(),
+            )
+            .unwrap()
+            .boolean
+        );
+    }
+
+    /// Round 5 Finding 3 (P2): Scoping the substituted-EXISTS property-planning hook to
+    /// `Planner` (not a thread-local) ensures a synchronous callback running inside per-row
+    /// `EXISTS` can execute and handle a malformed registered-property query on another
+    /// dataset without poisoning the outer callback/query via `extension_ancestors`.
+    #[test]
+    fn nested_query_property_planning_error_inside_exists_callback_does_not_poison_outer() {
+        use crate::sparql::extensions::{
+            ArgumentShape, PropertyContext, PropertyDescriptor, PropertyFunction, PropertyInput,
+            PropertyPosition, PropertyRow, PropertyStream, ScalarError,
+        };
+
+        struct EmptyProp;
+        impl PropertyFunction for EmptyProp {
+            fn open<'q>(
+                &self,
+                _ctx: PropertyContext<'q>,
+                _input: PropertyInput,
+            ) -> std::result::Result<Box<dyn PropertyStream + 'q>, ScalarError> {
+                struct Done;
+                impl PropertyStream for Done {
+                    fn next(
+                        &mut self,
+                        _ctx: &PropertyContext<'_>,
+                    ) -> std::result::Result<Option<PropertyRow>, ScalarError> {
+                        Ok(None)
+                    }
+                }
+                Ok(Box::new(Done))
+            }
+        }
+
+        let store_a = Store::in_memory(StoreOptions::default());
+        let store_b = Arc::new(Store::in_memory(StoreOptions::default()));
+
+        let mut reg_b = ExtensionRegistry::builder();
+        reg_b
+            .register_property(
+                PropertyDescriptor::new(
+                    "urn:test:reqProp",
+                    ArgumentShape::Term,
+                    ArgumentShape::Term,
+                    vec![PropertyPosition::Subject(0)],
+                    vec![PropertyPosition::Object(0)],
+                    EmptyProp,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        reg_b
+            .register_property(
+                PropertyDescriptor::new(
+                    "urn:test:listProp",
+                    ArgumentShape::List(2..=2),
+                    ArgumentShape::Term,
+                    vec![],
+                    vec![PropertyPosition::Object(0)],
+                    EmptyProp,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let opts_b = QueryOptions {
+            extensions: Some(reg_b.build()),
+            ..Default::default()
+        };
+
+        let store_b_cb = store_b.clone();
+        let opts_b_cb = opts_b.clone();
+        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handled_cb = handled.clone();
+        let mut reg_a = ExtensionRegistry::builder();
+        reg_a
+            .register_scalar(
+                ScalarDescriptor::new(
+                    "urn:test:outerScalar",
+                    1..=1,
+                    move |_ctx: &ScalarContext<'_>, _args: &[Term]| {
+                        // Top-level nested queries on independent dataset B with malformed
+                        // registered-property arguments; both errors are caught and handled.
+                        let missing_err = query(
+                            store_b_cb.snapshot(),
+                            "SELECT ?out { ?missing <urn:test:reqProp> ?out }",
+                            &opts_b_cb,
+                        );
+                        assert!(missing_err.is_err());
+                        let list_err = query(
+                            store_b_cb.snapshot(),
+                            "SELECT ?out { (1) <urn:test:listProp> ?out }",
+                            &opts_b_cb,
+                        );
+                        assert!(list_err.is_err());
+                        // Also a nested EXISTS missing-input property error on dataset B:
+                        // query-local latching must not poison dataset A's outer callback.
+                        let nested_exists_err = query(
+                            store_b_cb.snapshot(),
+                            "SELECT ?x { VALUES ?x { 1 } FILTER EXISTS { ?missing <urn:test:reqProp> ?out } }",
+                            &opts_b_cb,
+                        );
+                        assert!(nested_exists_err.is_err());
+                        handled_cb.fetch_add(1, Ordering::SeqCst);
+                        Ok(Term::Literal(Literal::from(true)))
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let opts_a = QueryOptions {
+            extensions: Some(reg_a.build()),
+            ..Default::default()
+        };
+
+        let stats = update(
+            &store_a,
+            "INSERT { ?s <urn:ok> 1 } \
+             WHERE { VALUES ?s { <urn:a> } FILTER EXISTS { FILTER(<urn:test:outerScalar>(?s)) } }",
+            &opts_a,
+        )
+        .unwrap();
+        assert_eq!(stats.inserted, 1);
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+        assert!(
+            query(
+                store_a.snapshot(),
+                "ASK { <urn:a> <urn:ok> 1 }",
                 &QueryOptions::default(),
             )
             .unwrap()
@@ -5642,7 +6163,7 @@ mod hoist_stream_differential_tests {
         let parse_tick_target = tail_lex.len() + 1_500;
         {
             let ctx = Ctx::new(store.snapshot());
-            let mut poll = Poll::ctx_only(&ctx);
+            let poll = Poll::ctx_only(&ctx);
             let mut bnode_callbacks = 0usize;
             CANCEL_AFTER_TICKS
                 .with(|s| *s.borrow_mut() = Some((parse_tick_target, ctx.cancel.clone())));
@@ -5670,9 +6191,9 @@ mod hoist_stream_differential_tests {
                 "must cancel during CDT parse before reaching tail blank node"
             );
             assert!(
-                poll.steps <= parse_tick_target + 2048,
+                poll.steps.get() <= parse_tick_target + 2048,
                 "CDT parse must stop within bounded poll steps, ran {}",
-                poll.steps
+                poll.steps.get()
             );
         }
 
@@ -5682,7 +6203,7 @@ mod hoist_stream_differential_tests {
         //        after visiting a leading blank node.
         {
             let ctx = Ctx::new(store.snapshot());
-            let mut poll = Poll::ctx_only(&ctx);
+            let poll = Poll::ctx_only(&ctx);
             let mut callbacks = 0usize;
             CANCEL_AFTER_TICKS
                 .with(|s| *s.borrow_mut() = Some((parse_tick_target, ctx.cancel.clone())));
@@ -5715,7 +6236,7 @@ mod hoist_stream_differential_tests {
                 NamedNode::new_unchecked(crate::sparql::cdt::LIST),
             );
             let ctx = Ctx::new(store.snapshot());
-            let mut poll = Poll::ctx_only(&ctx);
+            let poll = Poll::ctx_only(&ctx);
             let cancel_flag = ctx.cancel.clone();
             let mut callbacks = 0usize;
             let res = crate::sparql::cdt::relabel_literal_admitted(
@@ -5753,7 +6274,7 @@ mod hoist_stream_differential_tests {
                 NamedNode::new_unchecked(crate::sparql::cdt::LIST),
             );
             let ctx = Ctx::new(store.snapshot());
-            let mut poll = Poll::ctx_only(&ctx);
+            let poll = Poll::ctx_only(&ctx);
             let cancel_flag = ctx.cancel.clone();
             let res = crate::sparql::cdt::relabel_literal_admitted(
                 &ctx,
@@ -5783,7 +6304,7 @@ mod hoist_stream_differential_tests {
                 NamedNode::new_unchecked(crate::sparql::cdt::MAP),
             );
             let ctx = Ctx::new(store.snapshot());
-            let mut poll = Poll::ctx_only(&ctx);
+            let poll = Poll::ctx_only(&ctx);
             let mut callbacks = 0usize;
             let res = crate::sparql::cdt::visit_bnodes_admitted(
                 &ctx,
@@ -5820,7 +6341,7 @@ mod hoist_stream_differential_tests {
                 NamedNode::new_unchecked(crate::sparql::cdt::LIST),
             );
             let ctx = Ctx::new(store.snapshot());
-            let mut poll = Poll::ctx_only(&ctx);
+            let poll = Poll::ctx_only(&ctx);
             let res = crate::sparql::cdt::visit_bnodes_admitted(
                 &ctx,
                 &no_bnode_lit,
@@ -5867,6 +6388,135 @@ mod hoist_stream_differential_tests {
             "expected Cancelled in end-to-end CDT update, got {res:?}"
         );
         assert!(store.snapshot().is_empty());
+
+        // 5. Round 5 Finding 4 (P2): Long CDT blank-node labels validate, hash, compare,
+        //    and copy in bounded polled chunks.
+        {
+            let long_label = "b".repeat(300_000);
+            let long_list = Literal::new_typed_literal(
+                format!("[_:{long_label}, _:{long_label}]"),
+                NamedNode::new_unchecked(crate::sparql::cdt::LIST),
+            );
+            // (a) Cancel strictly inside `validate_blank_node_id_checked` (`CdtPhase::BnodeValidate`)
+            //     before copying the label or invoking any visitor callback.
+            {
+                let ctx = Ctx::new(store.snapshot());
+                let poll = Poll::ctx_only(&ctx);
+                let mut callbacks = 0usize;
+                let res = crate::sparql::cdt::visit_bnodes_admitted(
+                    &ctx,
+                    &long_list,
+                    &mut || {
+                        if crate::sparql::cdt::last_phase_for_test()
+                            == crate::sparql::cdt::CdtPhase::BnodeValidate
+                        {
+                            ctx.cancel.store(true, Ordering::SeqCst);
+                        }
+                        poll.tick()
+                    },
+                    &mut |_| {
+                        callbacks += 1;
+                        Ok(())
+                    },
+                );
+                assert!(
+                    matches!(res, Err(Error::Cancelled)),
+                    "expected Cancelled during chunked blank-node validation, got {res:?}"
+                );
+                assert_eq!(
+                    crate::sparql::cdt::last_phase_for_test(),
+                    crate::sparql::cdt::CdtPhase::BnodeValidate,
+                    "cancellation must occur specifically inside blank-node label validation"
+                );
+                assert_eq!(callbacks, 0);
+            }
+
+            // (b) Cancel inside `insert_bnode_label_borrowed` (chunked hash/copy) after
+            //     CDT parsing invokes the visitor callback on the 300 KiB label.
+            let ctx = Ctx::new(store.snapshot());
+            let poll = Poll::ctx_only(&ctx);
+            let charge = ctx.charge(0).unwrap();
+            let mut bnode_labels = BnodeLabelMap::default();
+            let mut num_slots = 0usize;
+            let mut retained_other = 0u64;
+            let mut visited = 0usize;
+            let cancel_flag = ctx.cancel.clone();
+            let res = crate::sparql::cdt::visit_bnodes_admitted(
+                &ctx,
+                &long_list,
+                &mut || poll.tick(),
+                &mut |b| {
+                    visited += 1;
+                    // Arm cancellation after 100 ticks so it fires inside chunked
+                    // `hash_str_checked` / `copy_str_checked_poll` on the 300 KiB label
+                    // (~1,172 chunks of 256 B).
+                    CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = Some((100, cancel_flag.clone())));
+                    insert_bnode_label_borrowed(
+                        b,
+                        &mut bnode_labels,
+                        &mut num_slots,
+                        &charge,
+                        &mut retained_other,
+                        &poll,
+                    )?;
+                    Ok(())
+                },
+            );
+            CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = None);
+            assert!(
+                matches!(res, Err(Error::Cancelled)),
+                "expected Cancelled during chunked hash/copy of 300 KiB bnode label, got {res:?}"
+            );
+            assert_eq!(visited, 1);
+            assert_eq!(
+                num_slots, 0,
+                "cancelled label insertion must not allocate a blank-node slot"
+            );
+
+            // (b) End-to-end INSERT with a large duplicate CDT blank-node label rewrites
+            //     both occurrences to the same stored blank node, while an invalid
+            //     trailing-dot label is left unchanged (matching `oxrdf::BlankNode::new`).
+            let medium_label = "m".repeat(4_096);
+            let req = format!(
+                "PREFIX cdt: <http://w3id.org/awslabs/neptune/SPARQL-CDTs/> \
+                 INSERT {{ \
+                     <urn:s> <urn:valid_long> \"[_:{medium_label}, _:{medium_label}]\"^^cdt:List ; \
+                             <urn:invalid_dot> \"[_:{medium_label}.]\"^^cdt:List \
+                 }} WHERE {{}}"
+            );
+            let stats = update(&store, &req, &QueryOptions::default()).unwrap();
+            assert_eq!(stats.inserted, 2);
+            let res = query(
+                store.snapshot(),
+                "SELECT ?v ?inv WHERE { <urn:s> <urn:valid_long> ?v ; <urn:invalid_dot> ?inv }",
+                &QueryOptions::default(),
+            )
+            .unwrap();
+            let rows = res.rows().unwrap();
+            assert_eq!(rows.len(), 1);
+            let Some(Term::Literal(v_lit)) = &rows.row(0).unwrap().values()[0] else {
+                panic!("expected valid_long literal");
+            };
+            let elems = crate::sparql::cdt::parse_list(v_lit.value()).unwrap();
+            assert_eq!(elems.len(), 2);
+            assert_eq!(
+                elems[0], elems[1],
+                "duplicate long CDT bnode label must map to the same stored blank node"
+            );
+            assert_ne!(
+                v_lit.value(),
+                format!("[_:{medium_label}, _:{medium_label}]"),
+                "long CDT bnode label must be rewritten to a fresh stored blank node"
+            );
+            let Some(Term::Literal(inv_lit)) = &rows.row(0).unwrap().values()[1] else {
+                panic!("expected invalid_dot literal");
+            };
+            assert_eq!(
+                inv_lit.value(),
+                format!("[_:{medium_label}.]"),
+                "trailing-dot bnode label is ill-formed CDT and must be stored unchanged"
+            );
+        }
     }
 
     /// Round 3/4 Findings 2, 3, 4 (P2/P3): Serialized CDT `String::capacity()` (including

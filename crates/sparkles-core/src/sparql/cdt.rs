@@ -65,6 +65,7 @@ pub(crate) enum CdtPhase {
     MarkerScan,
     Preflight,
     Parse,
+    BnodeValidate,
     KeyCmp,
     Walk,
     Emit,
@@ -233,7 +234,7 @@ fn push_str_checked<F: FnMut() -> crate::error::Result<()>>(
     s: &str,
     poll: &mut F,
 ) -> crate::error::Result<()> {
-    const CHUNK: usize = 1024;
+    const CHUNK: usize = 256;
     if s.len() <= CHUNK {
         out.push_str(s);
         return Ok(());
@@ -697,12 +698,13 @@ impl<'a> Parser<'a> {
                 if n == 0 {
                     return Ok(None);
                 }
-                let label = copy_str_checked(&rest[..n], poll)?;
-                self.i += 2 + n;
-                let Ok(b) = BlankNode::new(label) else {
+                let slice = &rest[..n];
+                if !validate_blank_node_id_checked(slice, poll)? {
                     return Ok(None);
-                };
-                Term::BlankNode(b)
+                }
+                let label = copy_str_checked(slice, poll)?;
+                self.i += 2 + n;
+                Term::BlankNode(BlankNode::new_unchecked(label))
             }
             '"' | '\'' => {
                 let Some(lex) = self.string_checked(poll)? else {
@@ -965,6 +967,75 @@ fn pn_local_len_checked<F: FnMut() -> crate::error::Result<()>>(
         }
     }
     Ok(last_ok)
+}
+
+/// Validate a blank-node identifier according to N-Triples / Turtle / SPARQL rules
+/// (matching `oxrdf::BlankNode::new`), polling `poll` every 256 characters so huge labels
+/// never block cancellation.
+fn validate_blank_node_id_checked<F: FnMut() -> crate::error::Result<()>>(
+    id: &str,
+    poll: &mut F,
+) -> crate::error::Result<bool> {
+    #[cfg(test)]
+    let prev_phase = last_phase_for_test();
+    #[cfg(test)]
+    set_phase(CdtPhase::BnodeValidate);
+    let mut chars = id.chars();
+    let Some(front) = chars.next() else {
+        #[cfg(test)]
+        set_phase(prev_phase);
+        return Ok(false);
+    };
+    let is_first = |c: char| {
+        matches!(
+            c,
+            '0'..='9'
+                | '_'
+                | ':'
+                | 'A'..='Z'
+                | 'a'..='z'
+                | '\u{00C0}'..='\u{00D6}'
+                | '\u{00D8}'..='\u{00F6}'
+                | '\u{00F8}'..='\u{02FF}'
+                | '\u{0370}'..='\u{037D}'
+                | '\u{037F}'..='\u{1FFF}'
+                | '\u{200C}'..='\u{200D}'
+                | '\u{2070}'..='\u{218F}'
+                | '\u{2C00}'..='\u{2FEF}'
+                | '\u{3001}'..='\u{D7FF}'
+                | '\u{F900}'..='\u{FDCF}'
+                | '\u{FDF0}'..='\u{FFFD}'
+                | '\u{10000}'..='\u{EFFFF}'
+        )
+    };
+    if !is_first(front) {
+        #[cfg(test)]
+        set_phase(prev_phase);
+        return Ok(false);
+    }
+    let mut last = front;
+    let mut chunk_count = 0usize;
+    for c in chars {
+        chunk_count += 1;
+        if chunk_count >= 256 {
+            chunk_count = 0;
+            poll()?;
+        }
+        if !(is_first(c)
+            || matches!(
+                c,
+                '.' | '-' | '\u{00B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'
+            ))
+        {
+            #[cfg(test)]
+            set_phase(prev_phase);
+            return Ok(false);
+        }
+        last = c;
+    }
+    #[cfg(test)]
+    set_phase(prev_phase);
+    Ok(last != '.')
 }
 
 fn literal_checked<F: FnMut() -> crate::error::Result<()>>(

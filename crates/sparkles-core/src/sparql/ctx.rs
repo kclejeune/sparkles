@@ -1568,6 +1568,7 @@ enum ResourceRefusal {
     },
     Cancelled,
     Timeout,
+    NotPermitted(String),
     /// The strict cursor policy's refusal of an eager fallback, met where the operator
     /// decides how to run at its first pull, such as an in-process SERVICE call inside
     /// an EXISTS. It fails the query, as the same refusal does outside an expression.
@@ -1594,6 +1595,7 @@ impl ResourceRefusal {
             Error::BudgetExceeded(budget) => Some(Self::Budget(*budget)),
             Error::Cancelled => Some(Self::Cancelled),
             Error::Timeout => Some(Self::Timeout),
+            Error::NotPermitted(message) => Some(Self::NotPermitted(message.clone())),
             Error::Unsupported(message) if message.starts_with(super::cursor::REFUSAL) => {
                 Some(Self::Refused(message.clone()))
             }
@@ -1618,6 +1620,7 @@ impl ResourceRefusal {
             Self::Budget(budget) => Error::BudgetExceeded(budget),
             Self::Cancelled => Error::Cancelled,
             Self::Timeout => Error::Timeout,
+            Self::NotPermitted(message) => Error::NotPermitted(message),
             Self::Refused(message) => Error::Unsupported(message),
             Self::ServiceRefused(message) => Error::Service(message),
             Self::UnconfiguredExtension => super::extensions::unconfigured(),
@@ -2070,6 +2073,17 @@ impl Ctx {
             {
                 writer.lock().get_or_insert(error.clone());
             }
+        }
+    }
+
+    /// Record an extension contract failure strictly on this query context (without
+    /// broadcasting to ancestor callbacks or sibling writers sharing the dataset UUID).
+    pub(crate) fn fail_extension_local(&self, error: super::extensions::ScalarError) {
+        let error = error.bounded();
+        if !matches!(error, super::extensions::ScalarError::Expression)
+            && let Some(failure) = &self.extension_failure
+        {
+            failure.lock().get_or_insert(error);
         }
     }
 
