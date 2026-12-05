@@ -31,7 +31,7 @@ use sparkles_core::sparql::output::{OutputBudget, OutputReservation};
 use sparkles_core::store::Snapshot;
 use sparkles_core::validation::DataGraph;
 use sparkles_core::{Budget as Exceeded, BudgetKind};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -154,28 +154,96 @@ struct CachedNeigh {
     _accounting: PayloadAccounting,
 }
 
+static NEXT_NEIGH_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Number of nested `NeighCache` pins tracked inline per thread with zero heap allocation.
+const INLINE_PIN_SLOTS: usize = 16;
+
+struct LocalPinStack {
+    slots: [u64; INLINE_PIN_SLOTS],
+    len: usize,
+    overflow: usize,
+}
+
+impl LocalPinStack {
+    const fn new() -> Self {
+        Self {
+            slots: [0; INLINE_PIN_SLOTS],
+            len: 0,
+            overflow: 0,
+        }
+    }
+
+    fn push(&mut self, cache_id: u64) -> bool {
+        if self.len < INLINE_PIN_SLOTS {
+            self.slots[self.len] = cache_id;
+            self.len += 1;
+            true
+        } else {
+            self.overflow = self.overflow.saturating_add(1);
+            false
+        }
+    }
+
+    fn pop(&mut self, cache_id: u64, in_slots: bool) {
+        if in_slots {
+            if let Some(pos) = self.slots[..self.len]
+                .iter()
+                .rposition(|&id| id == cache_id)
+            {
+                self.len -= 1;
+                self.slots[pos] = self.slots[self.len];
+            }
+        } else {
+            self.overflow = self.overflow.saturating_sub(1);
+        }
+    }
+
+    fn has(&self, cache_id: u64) -> bool {
+        self.overflow > 0 || self.slots[..self.len].contains(&cache_id)
+    }
+
+    #[cfg(test)]
+    fn total_depth(&self) -> usize {
+        self.len + self.overflow
+    }
+}
+
 thread_local! {
-    /// Zero-allocation depth counter of borrowed `Arc<CachedNeigh>` pins currently held
-    /// on this thread's stack inside `Env::shape`.
-    static LOCAL_CACHE_PIN_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// Zero-allocation, cache-scoped stack of borrowed `Arc<CachedNeigh>` pins currently
+    /// held on this thread's stack inside `Env::shape`.
+    static LOCAL_CACHE_PINS: RefCell<LocalPinStack> = const { RefCell::new(LocalPinStack::new()) };
 }
 
 #[inline]
-fn local_pin_depth() -> usize {
-    LOCAL_CACHE_PIN_DEPTH.with(Cell::get)
+fn has_local_pin(cache_id: u64) -> bool {
+    LOCAL_CACHE_PINS.with(|pins| pins.borrow().has(cache_id))
 }
 
-/// Panic-safe, zero-allocation RAII guard registering a borrowed `Arc<CachedNeigh>` on
-/// the current thread so reentrant `Read` callbacks (e.g. calling `env.term()`) never
-/// block waiting on pins held by the same thread or by peer threads in a wait cycle.
+#[cfg(test)]
+#[inline]
+fn local_pin_depth() -> usize {
+    LOCAL_CACHE_PINS.with(|pins| pins.borrow().total_depth())
+}
+
+/// Panic-safe, zero-allocation RAII guard registering a borrowed `Arc<CachedNeigh>` for
+/// `cache_id` on the current thread so reentrant `Read` callbacks on the same cache never
+/// wait on pins held by the same thread or by peer threads in a wait cycle, while
+/// independent caches remain free to wait cooperatively for their own peers.
 struct LocalPinGuard {
+    cache_id: u64,
+    in_slots: bool,
     entry: Option<Arc<CachedNeigh>>,
 }
 
 impl LocalPinGuard {
-    fn new(entry: Arc<CachedNeigh>) -> Self {
-        LOCAL_CACHE_PIN_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        Self { entry: Some(entry) }
+    fn new(cache_id: u64, entry: Arc<CachedNeigh>) -> Self {
+        let in_slots = LOCAL_CACHE_PINS.with(|pins| pins.borrow_mut().push(cache_id));
+        Self {
+            cache_id,
+            in_slots,
+            entry: Some(entry),
+        }
     }
 
     fn data(&self) -> &CachedNeighData {
@@ -185,7 +253,7 @@ impl LocalPinGuard {
 
 impl Drop for LocalPinGuard {
     fn drop(&mut self) {
-        LOCAL_CACHE_PIN_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        LOCAL_CACHE_PINS.with(|pins| pins.borrow_mut().pop(self.cache_id, self.in_slots));
         drop(self.entry.take());
     }
 }
@@ -363,6 +431,7 @@ struct ShardTable {
 /// Bounded, memory-charged cache of raw `(node, shape)` neighbourhoods shared across
 /// discovery and refinement waves for one immutable snapshot validation.
 struct NeighCache {
+    id: u64,
     num_shards: usize,
     shard_array_bytes: u64,
     counter_bytes: u64,
@@ -389,6 +458,7 @@ struct NeighCache {
 impl NeighCache {
     fn disabled_empty() -> Self {
         Self {
+            id: NEXT_NEIGH_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             num_shards: 0,
             shard_array_bytes: 0,
             counter_bytes: 0,
@@ -427,6 +497,7 @@ impl NeighCache {
         let usable = max_bytes - fixed_bytes;
         let shard_cap = usable / num_shards as u64;
         Self {
+            id: NEXT_NEIGH_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             num_shards,
             shard_array_bytes: array_bytes,
             counter_bytes,
@@ -441,6 +512,11 @@ impl NeighCache {
             #[cfg(test)]
             misses: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn id(&self) -> u64 {
+        self.id
     }
 
     #[inline]
@@ -728,12 +804,13 @@ impl NeighCache {
             if self.drain.generation() != gen_before {
                 return Ok(true);
             }
-            if local_pin_depth() > 0 || self.live_payload_bytes.load(Ordering::Acquire) == 0 {
-                // Either all pinned cache payloads have drained, or this thread already
-                // holds a borrowed cache pin on its own stack (e.g. a reentrant `Read`
-                // callback calling `env.term()`). Never wait on peer pins that may be
-                // waiting on ours; return immediately so this call unwinds and releases
-                // our pin.
+            if has_local_pin(self.id) || self.live_payload_bytes.load(Ordering::Acquire) == 0 {
+                // Either all pinned cache payloads on this cache have drained, or this
+                // thread already holds a borrowed pin on THIS cache (e.g. a reentrant
+                // `Read` callback calling `env.term()`). Never wait on peer pins of the
+                // same cache that may be waiting on ours; return immediately so this call
+                // unwinds and releases our pin. Pins held on unrelated caches do not
+                // suppress cooperative waiting here.
                 return Ok(false);
             }
             #[cfg(test)]
@@ -1321,7 +1398,7 @@ impl<'a> Env<'a> {
         let fetched = if let Some(entry) = self.neigh_cache.get(key) {
             match &entry.data {
                 CachedNeighData::FailFast => return Ok(Tri::False),
-                CachedNeighData::Ok(_) => Some(LocalPinGuard::new(entry)),
+                CachedNeighData::Ok(_) => Some(LocalPinGuard::new(self.neigh_cache.id(), entry)),
             }
         } else {
             let outcome = neigh::fetch(self.data, &self.plan, node, sid, &mut w.neigh)?;
@@ -3676,10 +3753,10 @@ mod tests {
         let run_peer = |node: Id,
                         ready_tx: std::sync::mpsc::Sender<()>,
                         peer_rx: std::sync::mpsc::Receiver<()>| {
-            let synced = Cell::new(false);
+            let synced = std::cell::Cell::new(false);
             let ready_tx = RefCell::new(Some(ready_tx));
             let kept = RefCell::new(Vec::new());
-            let saw_live_pins = Cell::new(false);
+            let saw_live_pins = std::cell::Cell::new(false);
             let term_err: RefCell<Option<sparkles_core::Error>> = RefCell::new(None);
             let read = |v: Id, _: PairKind| {
                 if !synced.replace(true) {
@@ -3740,6 +3817,172 @@ mod tests {
         );
         assert_eq!(env.neigh_cache.live_bytes(), 0);
         drop(fill);
+    }
+
+    #[test]
+    fn independent_env_b_waits_for_peer_release_while_env_a_pin_is_live() {
+        // Round 8 P2: TLS pin tracking must be scoped to the current `NeighCache::id` so
+        // holding a borrowed pin in independent Env A never suppresses a valid cooperative
+        // reader-drain wait in independent Env B.
+        let mut ttl = String::from("ex:target");
+        for i in 1..=30 {
+            if i == 1 {
+                ttl.push_str(&format!(" ex:p {i}"));
+            } else {
+                ttl.push_str(&format!(" , {i}"));
+            }
+        }
+        ttl.push_str(" .\nex:extra0");
+        for j in 1..=200 {
+            if j == 1 {
+                ttl.push_str(&format!(" ex:r {j}"));
+            } else {
+                ttl.push_str(&format!(" , {j}"));
+            }
+        }
+        ttl.push_str(" .\nex:nodeA ex:q ex:v1 , ex:v2 .\nex:v1 ex:tag 1 .\n");
+        let snap = make_store(&ttl);
+
+        let mut target_tcs = String::new();
+        for i in 0..30 {
+            if i > 0 {
+                target_tcs.push_str(" ;\n");
+            }
+            if i < 15 {
+                target_tcs.push_str("ex:p xsd:integer MAXINCLUSIVE 15 {1,1}");
+            } else {
+                target_tcs.push_str("ex:p xsd:integer {1,1}");
+            }
+        }
+        let schema = make_schema(&format!(
+            "ex:Target {{ {target_tcs} }}\n\
+             ex:Small {{ ex:r xsd:integer {{1,250}} }}\n\
+             ex:OuterA {{ ex:q @ex:Ref {{1,10}} }}\n\
+             ex:Ref {{ ex:tag xsd:integer {{1,1}} }}"
+        ));
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 512 * 1024;
+        let opts = ValidateOptions {
+            parallel: true,
+            timeout: Some(Duration::from_secs(5)),
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Independent SnapshotOutputRoot + Env for A and B.
+        let root_a = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env_a = Env::from_compiled(&schema, &snap, &data, Vec::new(), &opts, &root_a);
+        let root_b = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env_b = Env::from_compiled(&schema, &snap, &data, Vec::new(), &opts, &root_b);
+        assert_ne!(env_a.neigh_cache.id(), env_b.neigh_cache.id());
+
+        let outer_a_se =
+            schema.ir().pairs[schema.label(&format!("{EX}OuterA")).unwrap().index()].se;
+        let small_kind = schema.label(&format!("{EX}Small")).unwrap();
+        let small_se = schema.ir().pairs[small_kind.index()].se;
+        let Se::Shape(small_sid) = schema.ir().ses[small_se.index()] else {
+            panic!("expected shape");
+        };
+        let target_se = schema.ir().pairs[schema.label(&format!("{EX}Target")).unwrap().index()].se;
+        let allow_all = |_: Id, _: PairKind| Tri::True;
+
+        // Warm A's cache so entering A borrows a `LocalPinGuard` for A's cache ID.
+        let mut w_a = Worker::new(&env_a.registry, &snap);
+        assert_eq!(
+            env_a
+                .eval(outer_a_se, iri_id(&snap, "nodeA"), &allow_all, &mut w_a)
+                .unwrap(),
+            Tri::True
+        );
+        assert_eq!(env_a.neigh_cache.entry_count(), 1);
+
+        // Warm B's cache with `ex:extra0`, pin it, drop B's shard table, and clamp B's
+        // OutputBudget so `ex:Target` ONLY fits once B's peer reader drops.
+        let mut w_b_warm = Worker::new(&env_b.registry, &snap);
+        assert_eq!(
+            env_b
+                .eval(small_se, iri_id(&snap, "extra0"), &allow_all, &mut w_b_warm)
+                .unwrap(),
+            Tri::True
+        );
+        let reader_b = env_b
+            .neigh_cache
+            .get((iri_id(&snap, "extra0"), small_sid))
+            .expect("B entry cached");
+        assert!(env_b.neigh_cache.reclaim_since(0));
+        assert!(env_b.neigh_cache.live_bytes() >= 1500);
+
+        let free_b = {
+            let mut lo = 0u64;
+            let mut hi = limit;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if let Ok(r) = root_b.budget().reserve(mid) {
+                    drop(r);
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        };
+        let _hold_b = root_b.budget().reserve(free_b - 3000).unwrap();
+
+        let env_b_ref = &env_b;
+        let b_outcome: RefCell<Option<anyhow::Result<Tri>>> = RefCell::new(None);
+        let a_still_pinned_after_b = std::cell::Cell::new(false);
+        let env_a_eval = std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                let start = Instant::now();
+                while env_b_ref.neigh_cache.wait_entries() == 0 {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "timed out waiting for Env B to register cooperative wait while Env A is pinned"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                drop(reader_b);
+            });
+
+            let read_a = |_: Id, _: PairKind| {
+                if b_outcome.borrow().is_none() {
+                    assert!(has_local_pin(env_a.neigh_cache.id()));
+                    assert!(!has_local_pin(env_b.neigh_cache.id()));
+                    assert!(env_a.neigh_cache.live_payload_bytes() > 0);
+                    let mut w_b = Worker::new(&env_b.registry, &snap);
+                    let res = env_b.eval(target_se, iri_id(&snap, "target"), &allow_all, &mut w_b);
+                    a_still_pinned_after_b.set(
+                        has_local_pin(env_a.neigh_cache.id())
+                            && env_a.neigh_cache.live_payload_bytes() > 0,
+                    );
+                    *b_outcome.borrow_mut() = Some(res);
+                }
+                Tri::True
+            };
+            let eval_a = env_a.eval(outer_a_se, iri_id(&snap, "nodeA"), &read_a, &mut w_a);
+            peer.join().expect("B peer thread panicked");
+            eval_a
+        });
+
+        assert_eq!(env_a_eval.unwrap(), Tri::True);
+        assert!(
+            a_still_pinned_after_b.get(),
+            "Env A's pin must remain live while Env B waits and succeeds"
+        );
+        assert_eq!(
+            b_outcome
+                .into_inner()
+                .expect("callback must run Env B")
+                .unwrap(),
+            Tri::True,
+            "Env B must wait cooperatively for its peer and succeed"
+        );
+        assert!(env_b.neigh_cache.wait_entries() > 0);
+        assert_eq!(env_b.neigh_cache.live_bytes(), 0);
+        assert_eq!(local_pin_depth(), 0);
     }
 
     #[test]
