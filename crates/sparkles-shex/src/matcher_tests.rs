@@ -596,4 +596,625 @@ proptest! {
             Tri::Unknown => prop_assert!(!unknowns.is_empty()),
         }
     }
+
+    /// Differential parity: the flow-accelerated matcher matches the backtracking matcher
+    /// on arbitrary general expressions (including nested and repeating `OneOf`).
+    #[test]
+    fn flow_agrees_with_backtrack_on_general_expressions((g, arc_preds, reads, extra) in case()) {
+        let (s, n, _arcs) = setup(&g, &arc_preds, extra);
+        prop_assume!(s.tcs.len() <= 16);
+        let tri = |v: Id, tc: TcId| match reads[v.0 as usize - 1][tc.index()] {
+            0 => Tri::False,
+            1 => Tri::True,
+            _ => Tri::Unknown,
+        };
+        let mut b_flow = Budget::new(None);
+        let mut b_back = Budget::new(None);
+        let got_flow = matches_with(&s, &n, &tri, &mut b_flow, &mut Recorder::default()).unwrap();
+        let got_back =
+            matches_backtrack(&s, &n, &tri, &mut b_back, &mut Recorder::default()).unwrap();
+        prop_assert_eq!(got_flow, got_back, "{:?}", g);
+    }
+
+    /// Differential parity: flat `EachOf` with overlapping predicates, both directions,
+    /// `EXTRA`, `CLOSED`, invalid/zero cardinalities, and three-valued reads.
+    #[test]
+    fn flow_agrees_with_backtrack_on_flat_each_of(
+        tcs in prop::collection::vec(
+            (0..2usize, any::<bool>(), 0..=3u32, prop_oneof![Just(None), (0..=4u32).prop_map(Some)]),
+            1..=7,
+        ),
+        arc_specs in prop::collection::vec((0..2usize, any::<bool>()), 0..=9),
+        reads in prop::collection::vec(prop::collection::vec(0..3u8, 8), 9),
+        extra in any::<[bool; 2]>(),
+        closed in any::<bool>(),
+        closed_viol in any::<bool>(),
+    ) {
+        let mut b = Builder::default();
+        let kids: Vec<TeId> = tcs
+            .iter()
+            .map(|&(p, inv, min, max)| {
+                let dir = if inv { Dir::In } else { Dir::Out };
+                b.tc(["p", "q"][p], dir, Some(crate::ir::SeId(0)), min, max)
+            })
+            .collect();
+        let root = if kids.len() == 1 {
+            kids[0]
+        } else {
+            b.each(kids, 1, Some(1))
+        };
+        let extra_names: Vec<&str> = ["p", "q"]
+            .iter()
+            .zip(extra)
+            .filter_map(|(name, on)| on.then_some(*name))
+            .collect();
+        let s = b.shape(Some(root), &extra_names, closed);
+        prop_assert!(crate::ir::is_flat_each_of_te(&s.te, s.root, s.tcs.len()));
+
+        let mut values = vec![Vec::new(); s.preds.len()];
+        for (i, &(p, inv)) in arc_specs.iter().enumerate() {
+            let name = ["p", "q"][p];
+            let dir = if inv { Dir::In } else { Dir::Out };
+            if let Some(e) = s.preds.iter().position(|(n, d, _)| n == name && *d == dir) {
+                values[e].push(i as u64 + 1);
+            }
+        }
+        let mut n = neigh(values);
+        if closed && closed_viol {
+            n.closed_violation = Some((Id(999), Id(999)));
+        }
+        let tri = |v: Id, tc: TcId| match reads[v.0 as usize - 1][tc.index()] {
+            0 => Tri::False,
+            1 => Tri::True,
+            _ => Tri::Unknown,
+        };
+        let mut b_flow = Budget::new(None);
+        let mut b_back = Budget::new(None);
+        let got_flow = matches_with(&s, &n, &tri, &mut b_flow, &mut Recorder::default()).unwrap();
+        let got_back =
+            matches_backtrack(&s, &n, &tri, &mut b_back, &mut Recorder::default()).unwrap();
+        prop_assert_eq!(got_flow, got_back);
+    }
+}
+
+#[test]
+fn flow_vs_backtrack_overlapping_directed_arcs_and_extra() {
+    // Same predicate `p` in both outgoing and incoming directions, with overlapping
+    // value constraints and `EXTRA p`.
+    let mut b = Builder::default();
+    let kids = vec![
+        b.tc("p", Dir::Out, Some(crate::ir::SeId(0)), 1, Some(2)),
+        b.tc("p", Dir::Out, Some(crate::ir::SeId(0)), 1, Some(1)),
+        b.tc("p", Dir::In, Some(crate::ir::SeId(0)), 1, Some(1)),
+        b.tc("p", Dir::In, Some(crate::ir::SeId(0)), 1, Some(1)),
+    ];
+    let root = b.each(kids, 1, Some(1));
+    let s = b.shape(Some(root), &["p"], false);
+    assert!(crate::ir::is_flat_each_of_te(&s.te, s.root, s.tcs.len()));
+
+    let read = |v: Id, tc: TcId| match (v.0, tc.0) {
+        // Outgoing values
+        (1, 0) => Tri::True,
+        (1, 1) => Tri::True,
+        (2, 0) => Tri::Unknown,
+        (2, 1) => Tri::False,
+        (3, 0) => Tri::False,
+        (3, 1) => Tri::False, // dropped by EXTRA
+        (4, 0) => Tri::True,
+        (4, 1) => Tri::True,
+        // Incoming values
+        (10, 2) => Tri::True,
+        (10, 3) => Tri::True,
+        (11, 2) => Tri::True,
+        (11, 3) => Tri::False,
+        (12, 2) => Tri::Unknown,
+        (12, 3) => Tri::Unknown,
+        _ => Tri::False,
+    };
+
+    for (out_vals, in_vals, expected) in [
+        (vec![1, 2, 3], vec![10, 11], Tri::Unknown),
+        (vec![1, 4], vec![10, 11], Tri::True),
+        (vec![1, 4, 4, 4], vec![10, 11], Tri::False), // 4 sure arcs > cap 3
+        (vec![1, 4], vec![10, 10, 10], Tri::False),   // 3 incoming sure arcs > cap 2
+        (vec![1, 4], vec![10, 11, 12], Tri::Unknown), // 12 can drop under EXTRA
+    ] {
+        let n = neigh(vec![out_vals, in_vals]);
+        let mut b_flow = Budget::new(None);
+        let mut b_back = Budget::new(None);
+        let got_flow = matches_with(&s, &n, &read, &mut b_flow, &mut Recorder::default()).unwrap();
+        let got_back =
+            matches_backtrack(&s, &n, &read, &mut b_back, &mut Recorder::default()).unwrap();
+        assert_eq!(got_flow, expected);
+        assert_eq!(got_flow, got_back);
+    }
+}
+
+#[test]
+fn flow_vs_backtrack_closed_and_repeating_one_of() {
+    // CLOSED ambiguous flat EachOf
+    let mut b = Builder::default();
+    let kids = vec![b.p("p", 1, Some(1)), b.p("p", 1, Some(1))];
+    let root = b.each(kids, 1, Some(1));
+    let closed_shape = b.shape(Some(root), &[], true);
+    assert!(crate::ir::is_flat_each_of_te(
+        &closed_shape.te,
+        closed_shape.root,
+        closed_shape.tcs.len()
+    ));
+    let mut n = neigh(vec![vec![1, 2]]);
+    assert_eq!(run(&closed_shape, &n, &all_ok), Tri::True);
+    n.closed_violation = Some((Id(50), Id(99)));
+    let mut b_flow = Budget::new(None);
+    let mut b_back = Budget::new(None);
+    assert_eq!(
+        matches_with(
+            &closed_shape,
+            &n,
+            &all_ok,
+            &mut b_flow,
+            &mut Recorder::default()
+        )
+        .unwrap(),
+        Tri::False
+    );
+    assert_eq!(
+        matches_backtrack(
+            &closed_shape,
+            &n,
+            &all_ok,
+            &mut b_back,
+            &mut Recorder::default()
+        )
+        .unwrap(),
+        Tri::False
+    );
+
+    // Repeating OneOf must stay on the backtracking path because two repetitions can
+    // satisfy different alternatives: `(p [1 2] | p [2 3]){2}` on `{1, 3}`.
+    let mut b = Builder::default();
+    let kids = vec![b.p("p", 1, Some(1)), b.p("p", 1, Some(1))];
+    let root = b.one(kids, 2, Some(2));
+    let one_of = b.shape(Some(root), &[], false);
+    assert!(!crate::ir::is_flat_each_of_te(
+        &one_of.te,
+        one_of.root,
+        one_of.tcs.len()
+    ));
+    let read = |v: Id, tc: TcId| match tc.0 {
+        0 => Tri::from(v.0 == 1 || v.0 == 2),
+        _ => Tri::from(v.0 == 2 || v.0 == 3),
+    };
+    for vals in [vec![1, 3], vec![1, 1], vec![1, 2, 3], vec![1]] {
+        let n = neigh(vec![vals]);
+        let mut b_flow = Budget::new(None);
+        let mut b_back = Budget::new(None);
+        let got_flow =
+            matches_with(&one_of, &n, &read, &mut b_flow, &mut Recorder::default()).unwrap();
+        let got_back =
+            matches_backtrack(&one_of, &n, &read, &mut b_back, &mut Recorder::default()).unwrap();
+        assert_eq!(got_flow, got_back);
+    }
+}
+
+#[test]
+fn flow_vs_backtrack_semantic_actions_and_rollback() {
+    // Ambiguous flat EachOf with TC, group, and shape semantic actions.
+    let mut b = Builder::default();
+    let x = b.p("p", 1, Some(1));
+    let y = b.p("p", 1, Some(1));
+    b.acts(x, act("reject 1"));
+    let root = b.each(vec![x, y], 1, Some(1));
+    b.acts(root, act("size 2"));
+    let mut s = b.shape(Some(root), &[], false);
+    s.sem_acts = act("shape");
+    assert!(crate::ir::is_flat_each_of_te(&s.te, s.root, s.tcs.len()));
+
+    // Feasible: first assignment (1->x, 2->y) fails & rolls back, second (2->x, 1->y) passes.
+    let n_ok = neigh(vec![vec![1, 2]]);
+    let (mut rec_flow, mut rec_back) = (Recorder::default(), Recorder::default());
+    let (mut b_flow, mut b_back) = (Budget::new(None), Budget::new(None));
+    let r_flow = matches_with(&s, &n_ok, &all_ok, &mut b_flow, &mut rec_flow).unwrap();
+    let r_back = matches_backtrack(&s, &n_ok, &all_ok, &mut b_back, &mut rec_back).unwrap();
+    assert_eq!(r_flow, Tri::True);
+    assert_eq!(r_flow, r_back);
+    assert_eq!(rec_flow.log, rec_back.log);
+    assert_eq!(rec_flow.log, vec!["tc 2", "group 2", "shape 7"]);
+
+    // Structurally infeasible (only 1 arc for 2 mandatory constraints): zero actions run.
+    let n_bad = neigh(vec![vec![2]]);
+    let (mut rec_flow, mut rec_back) = (Recorder::default(), Recorder::default());
+    let r_flow = matches_with(&s, &n_bad, &all_ok, &mut b_flow, &mut rec_flow).unwrap();
+    let r_back = matches_backtrack(&s, &n_bad, &all_ok, &mut b_back, &mut rec_back).unwrap();
+    assert_eq!(r_flow, Tri::False);
+    assert_eq!(r_flow, r_back);
+    assert!(rec_flow.log.is_empty());
+    assert!(rec_back.log.is_empty());
+
+    // Undecided reads: zero actions run.
+    let (mut rec_flow, mut rec_back) = (Recorder::default(), Recorder::default());
+    let maybe = |_: Id, _: TcId| Tri::Unknown;
+    let r_flow = matches_with(&s, &n_ok, &maybe, &mut b_flow, &mut rec_flow).unwrap();
+    let r_back = matches_backtrack(&s, &n_ok, &maybe, &mut b_back, &mut rec_back).unwrap();
+    assert_eq!(r_flow, Tri::Unknown);
+    assert_eq!(r_flow, r_back);
+    assert!(rec_flow.log.is_empty());
+    assert!(rec_back.log.is_empty());
+}
+
+#[test]
+fn flow_network_pre_admits_memory_budget() {
+    use sparkles_core::sparql::QueryOptions;
+    use sparkles_core::store::{Store, StoreOptions};
+
+    // 20 overlapping constraints on `p` with a Hall/pigeonhole failure (requires FlowNet).
+    let mut b = Builder::default();
+    let kids: Vec<TeId> = (0..20).map(|_| b.p("p", 1, Some(1))).collect();
+    let root = b.each(kids, 1, Some(1));
+    let s = b.shape(Some(root), &[], false);
+    let n = neigh(vec![(1..=20).collect()]);
+    let read = |v: Id, tc: TcId| {
+        if tc.0 < 10 {
+            Tri::from(v.0 <= 9)
+        } else {
+            Tri::True
+        }
+    };
+
+    let store = Store::in_memory(StoreOptions::default());
+    let snap = store.snapshot();
+
+    // Tight remaining memory budget: reserve most of the 64 KiB budget so less than 1 KiB
+    // remains, smaller than FlowNet's ~2.5 KiB buffer requirement.
+    let limit = 64 * 1024;
+    let tight_opts = crate::ValidateOptions {
+        selector_query: Some(QueryOptions {
+            max_memory_bytes: Some(limit),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let tight_root = crate::shapemap::output_root(&snap, &tight_opts, None).unwrap();
+    let _held = tight_root.budget().reserve(54 * 1024).unwrap();
+    let mut budget = Budget::new(Some(100));
+    let err = matches_with_memory(
+        &s,
+        &n,
+        &read,
+        &mut budget,
+        &mut Recorder::default(),
+        tight_root.budget(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded, got {err:?}"
+    );
+    drop(_held);
+
+    // Ample memory budget: succeeds and releases FlowNet reservation on return.
+    let ample_opts = crate::ValidateOptions {
+        selector_query: Some(QueryOptions {
+            max_memory_bytes: Some(limit),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let ample_root = crate::shapemap::output_root(&snap, &ample_opts, None).unwrap();
+    let mut budget = Budget::new(Some(100));
+    let got = matches_with_memory(
+        &s,
+        &n,
+        &read,
+        &mut budget,
+        &mut Recorder::default(),
+        ample_root.budget(),
+    )
+    .unwrap();
+    assert_eq!(got, Tri::False);
+    // Reservation must have been released once the flow solver returned.
+    let probe = ample_root.budget().reserve(54 * 1024);
+    assert!(probe.is_ok(), "flow network leaked memory reservation");
+}
+
+#[test]
+fn hard_negative_flat_each_of_rejects_in_polynomial_time() {
+    // Construct a Hall-violating ambiguous flat EachOf with `k` constraints on `p`:
+    // the first `k/2` constraints can only match `k/2 - 1` values, while the remaining
+    // `k/2` constraints can match all `k` values. Every local count/avail bound passes,
+    // yet no valid partition exists.
+    let make_case = |k: usize| {
+        let mut b = Builder::default();
+        let kids: Vec<TeId> = (0..k).map(|_| b.p("p", 1, Some(1))).collect();
+        let root = b.each(kids, 1, Some(1));
+        let s = b.shape(Some(root), &[], false);
+        let n = neigh(vec![(1..=k as u64).collect()]);
+        let half = k as u32 / 2;
+        let read = move |v: Id, tc: TcId| {
+            if tc.0 < half {
+                Tri::from(v.0 < u64::from(half))
+            } else {
+                Tri::True
+            }
+        };
+        (s, n, read)
+    };
+
+    // At k = 14, verify exact parity with backtracking on a Hall-violating negative instance.
+    let (s14, n14, read14) = make_case(14);
+    let mut back_budget = Budget::new(None);
+    assert_eq!(
+        matches_backtrack(
+            &s14,
+            &n14,
+            &read14,
+            &mut back_budget,
+            &mut Recorder::default(),
+        )
+        .unwrap(),
+        Tri::False
+    );
+    let mut flow_budget = Budget::new(Some(100));
+    assert_eq!(
+        matches_with(
+            &s14,
+            &n14,
+            &read14,
+            &mut flow_budget,
+            &mut Recorder::default(),
+        )
+        .unwrap(),
+        Tri::False
+    );
+    assert_eq!(flow_budget.used, 1);
+
+    // At k = 80 and k = 120 (completely intractable for backtracking: C(80, 39) > 10^22),
+    // the lower-bound flow solver rejects in polynomial time (< 50 ms) with 1 unit of work.
+    for k in [80usize, 120usize] {
+        let (sk, nk, readk) = make_case(k);
+        let t = Instant::now();
+        let mut flow_budget = Budget::new(Some(100));
+        let got =
+            matches_with(&sk, &nk, &readk, &mut flow_budget, &mut Recorder::default()).unwrap();
+        assert_eq!(got, Tri::False);
+        assert_eq!(flow_budget.used, 1);
+        assert!(
+            t.elapsed().as_secs_f64() < 0.25,
+            "k={k} took {:?}",
+            t.elapsed()
+        );
+    }
+
+    // Feasible counterpart at k = 80 (first 40 constraints match 40 values instead of 39):
+    // must accept in polynomial time as well.
+    let mut b = Builder::default();
+    let kids: Vec<TeId> = (0..80).map(|_| b.p("p", 1, Some(1))).collect();
+    let root = b.each(kids, 1, Some(1));
+    let s_ok = b.shape(Some(root), &[], false);
+    let n_ok = neigh(vec![(1..=80).collect()]);
+    let read_ok = |v: Id, tc: TcId| {
+        if tc.0 < 40 {
+            Tri::from(v.0 <= 40)
+        } else {
+            Tri::True
+        }
+    };
+    let t = Instant::now();
+    let mut flow_budget = Budget::new(Some(100));
+    let got_ok = matches_with(
+        &s_ok,
+        &n_ok,
+        &read_ok,
+        &mut flow_budget,
+        &mut Recorder::default(),
+    )
+    .unwrap();
+    assert_eq!(got_ok, Tri::True);
+    assert_eq!(flow_budget.used, 1);
+    assert!(t.elapsed().as_secs_f64() < 0.25, "{:?}", t.elapsed());
+}
+
+#[test]
+fn advisory_flow_precheck_preserves_finite_partition_budget_and_trace() {
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+
+    // P2 #1: flat ambiguous EachOf with resolved TC semantic action under max_partitions = Some(2).
+    // Backtracking uses 2 partitions (1 count vector leaf + 1 assignment); flow is advisory
+    // here and must not charge an extra partition.
+    let mut b = Builder::default();
+    let x = b.tc("p", Dir::Out, None, 1, Some(1));
+    let y = b.tc("p", Dir::Out, None, 1, Some(1));
+    b.acts(x, act("print"));
+    let root = b.each(vec![x, y], 1, Some(1));
+    let s = b.shape(Some(root), &[], false);
+    assert!(crate::ir::is_flat_each_of_te(&s.te, s.root, s.tcs.len()));
+    let n = neigh(vec![vec![1, 2]]);
+
+    let mut b_flow = Budget::new(Some(2));
+    let mut b_back = Budget::new(Some(2));
+    let (mut rec_flow, mut rec_back) = (Recorder::default(), Recorder::default());
+    let r_flow = matches_with(&s, &n, &all_ok, &mut b_flow, &mut rec_flow).unwrap();
+    let r_back = matches_backtrack(&s, &n, &all_ok, &mut b_back, &mut rec_back).unwrap();
+    assert_eq!(r_flow, Tri::True);
+    assert_eq!(r_flow, r_back);
+    assert_eq!(b_flow.used, b_back.used);
+    assert_eq!(b_flow.used, 2);
+    assert_eq!(rec_flow.log, rec_back.log);
+
+    // End-to-end ShExC Test extension print trace with `max_partitions: Some(2)`.
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"@prefix ex: <http://ex.org/> .\nex:n ex:p 1 , 2 .\n".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let schema = crate::Schema::parse_shexc(
+        "PREFIX ex: <http://ex.org/>
+         ex:S { ex:p . %<http://shex.io/extensions/Test/>{ print(o) %} ; ex:p . }",
+        None,
+    )
+    .unwrap();
+    let compiled = crate::compile(&schema, &crate::NoImports).unwrap();
+    let map = crate::ShapeMap::parse("ex:n@ex:S", compiled.prefixes(), None).unwrap();
+    let opts = crate::ValidateOptions {
+        max_partitions: Some(2),
+        semact_trace: true,
+        parallel: false,
+        ..Default::default()
+    };
+    let res = crate::validate(&store.snapshot(), &compiled, &map, &opts).unwrap();
+    assert!(res.conforms);
+    assert_eq!(res.results.len(), 1);
+    assert_eq!(res.results[0].prints.len(), 1);
+}
+
+#[test]
+fn mid_flow_cancellation_and_deadline_propagate_promptly() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    // 1. Mid-classification cancellation: flip cancel flag after 1,500 reads.
+    let mut b = Builder::default();
+    let kids: Vec<TeId> = (0..64).map(|_| b.p("p", 1, Some(1))).collect();
+    let root = b.each(kids, 1, Some(1));
+    let s = b.shape(Some(root), &[], false);
+    let n = neigh(vec![(1..=64).collect()]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let reads = AtomicUsize::new(0);
+    let cancel_in_read = Arc::clone(&cancel);
+    let read = |v: Id, tc: TcId| {
+        if reads.fetch_add(1, Ordering::Relaxed) >= 1500 {
+            cancel_in_read.store(true, Ordering::Relaxed);
+        }
+        Tri::from(tc.0 < 32 && v.0 <= 31 || tc.0 >= 32)
+    };
+    let limits = Limits {
+        cancel: Some(cancel),
+        ..Default::default()
+    };
+    let mut budget = Budget::new(Some(100));
+    let err = matches_with_limits(
+        &s,
+        &n,
+        &read,
+        &mut budget,
+        &mut Recorder::default(),
+        &limits,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::Cancelled)
+        ),
+        "expected Cancelled, got {err:?}"
+    );
+    assert!(reads.load(Ordering::Relaxed) < 64 * 64);
+
+    // 2. Mid-Dinic BFS/DFS cancellation: cancel deterministically inside FlowNet::max_flow.
+    let k = 80usize;
+    let n_nodes = 3 + k + k;
+    let mut n_fwd = k + k + 1;
+    for ci in 0..k {
+        n_fwd += k - ci;
+    }
+    let mut net = FlowNet::new(n_nodes, n_fwd * 2, None, &mut || Ok(())).unwrap();
+    let class_base = 3u32;
+    let tc_base = 3u32 + k as u32;
+    for ci in 0..k {
+        let cn = class_base + ci as u32;
+        net.add_edge(FLOW_SRC, cn, 1);
+        for t in ci..k {
+            net.add_edge(cn, tc_base + t as u32, 1);
+        }
+        net.add_edge(tc_base + ci as u32, FLOW_SNK, 1);
+    }
+    net.add_edge(FLOW_OVERFLOW, FLOW_SNK, 1);
+    let mut polls = 0usize;
+    let err = net
+        .max_flow(&mut || {
+            polls += 1;
+            if polls >= 3 {
+                return Err(sparkles_core::Error::Cancelled.into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<sparkles_core::Error>(),
+        Some(sparkles_core::Error::Cancelled)
+    ));
+    assert_eq!(polls, 3);
+
+    // 3. Expired deadline fails immediately with Timeout.
+    let expired = Limits {
+        deadline: Some(Instant::now() - Duration::from_secs(1)),
+        ..Default::default()
+    };
+    let err = matches_with_limits(
+        &s,
+        &n,
+        &all_ok,
+        &mut budget,
+        &mut Recorder::default(),
+        &expired,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<sparkles_core::Error>(),
+        Some(sparkles_core::Error::Timeout)
+    ));
+}
+
+#[test]
+fn class_index_and_option_lists_pre_admit_memory_before_growth() {
+    use sparkles_core::sparql::QueryOptions;
+    use sparkles_core::store::{Store, StoreOptions};
+
+    // 100 constraints and 60 distinct classes each holding ~40-100 option IDs so
+    // `class_index` and option-list storage grow past 32 KiB.
+    let mut b = Builder::default();
+    let kids: Vec<TeId> = (0..100).map(|_| b.p("p", 0, Some(2))).collect();
+    let root = b.each(kids, 1, Some(1));
+    let s = b.shape(Some(root), &[], false);
+    let n = neigh(vec![(1..=60).collect()]);
+    let read = |v: Id, tc: TcId| Tri::from(u64::from(tc.0) >= v.0 - 1);
+
+    let store = Store::in_memory(StoreOptions::default());
+    let snap = store.snapshot();
+    let limit = 64 * 1024;
+    let opts = crate::ValidateOptions {
+        selector_query: Some(QueryOptions {
+            max_memory_bytes: Some(limit),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+    // Leave only ~4 KiB free so class_index / option-list growth must fail pre-admission.
+    let _held = root.budget().reserve(51 * 1024).unwrap();
+    let mut budget = Budget::new(Some(100));
+    let err = matches_with_memory(
+        &s,
+        &n,
+        &read,
+        &mut budget,
+        &mut Recorder::default(),
+        root.budget(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded on class_index/option-list growth, got {err:?}"
+    );
 }

@@ -153,6 +153,55 @@ pub struct ShapeIr {
     pub ext: Option<ExtPlan>,
 }
 
+/// Does `root` consist solely of independently bounded triple constraints: a single
+/// triple constraint, or a `{1,1}` `EachOf` tree whose leaves cover every constraint in
+/// `0..ntc` once? Nested or repeating `OneOf` and repeating/optional `EachOf` return
+/// `false` so they remain on the exact backtracking path.
+pub(crate) fn is_flat_each_of_te(te: &[Te], root: Option<TeId>, ntc: usize) -> bool {
+    let Some(root) = root else {
+        return false;
+    };
+    let root_idx = root.index();
+    if root_idx >= te.len() {
+        return false;
+    }
+    let mut seen_tc = vec![false; ntc];
+    let mut seen_te = vec![false; te.len()];
+    let mut visited = 0usize;
+    let mut stack = Vec::with_capacity(te.len().min(16));
+    seen_te[root_idx] = true;
+    stack.push(root);
+    while let Some(id) = stack.pop() {
+        match &te[id.index()] {
+            Te::Tc(tc) => {
+                let idx = tc.index();
+                if idx >= ntc || seen_tc[idx] {
+                    return false;
+                }
+                seen_tc[idx] = true;
+                visited += 1;
+            }
+            Te::EachOf {
+                kids,
+                min: 1,
+                max: Some(1),
+                ..
+            } => {
+                for &k in kids {
+                    let kid_idx = k.index();
+                    if kid_idx >= te.len() || seen_te[kid_idx] {
+                        return false;
+                    }
+                    seen_te[kid_idx] = true;
+                    stack.push(k);
+                }
+            }
+            _ => return false,
+        }
+    }
+    visited == ntc
+}
+
 /// How a shape that extends others is matched (ShEx 2.2): its arcs are partitioned over
 /// its own triple expression and the triple expressions of its ancestors (see
 /// [`crate::ext`]).

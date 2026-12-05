@@ -159,7 +159,7 @@ fn validate_impl(
         })
         .collect();
     let ir = schema.ir();
-    let env = Env::new(ir, snap, &data, schema.prefixes(), absent, opts, root);
+    let env = Env::from_compiled(schema, snap, &data, absent, opts, root);
     let seeds: Vec<(Id, PairKind)> = nodes
         .iter()
         .zip(&entries)
