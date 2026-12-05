@@ -890,6 +890,69 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// Evaluate pre-compiled constraints on a complex property path (`Seq`, `Alt`,
+    /// `ZeroOrMore`, `OneOrMore`, `ZeroOrOne`, or inverse compound paths) streaming per
+    /// focus node while reusing bounded suffix and transitive-closure cache entries.
+    pub(crate) fn sweep_complex_property(
+        &self,
+        si: ShapeId,
+        sorted_focus: &[Id],
+        prepared: &[PreparedConstraint<'_>],
+        stack_frames: &[ShapeId],
+        results: &mut Vec<ValidationResult>,
+    ) -> Result<()> {
+        if sorted_focus.is_empty() || prepared.is_empty() {
+            return Ok(());
+        }
+        let has_empty_sensitive = prepared.iter().any(PreparedConstraint::empty_sensitive);
+        let run_chunk = |chunk: &[Id]| -> Result<Vec<ValidationResult>> {
+            let mut out = Out::collect();
+            let mut cx = Cx::default();
+            for (i, &f) in chunk.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    self.check_limits()?;
+                }
+                let values = self.value_nodes_cached(si, f)?;
+                if values.is_empty() && !has_empty_sensitive {
+                    continue;
+                }
+                for &frame in stack_frames {
+                    cx.push_frame(frame, f);
+                }
+                let r = self.eval_prepared_constraints(
+                    si,
+                    f,
+                    values.as_slice(),
+                    prepared,
+                    &mut out,
+                    &mut cx,
+                );
+                for _ in 0..stack_frames.len() {
+                    cx.pop_frame();
+                }
+                r?;
+            }
+            self.check_limits()?;
+            Ok(out.results)
+        };
+        if self.parallel && sorted_focus.len() >= 512 {
+            let par = || -> Vec<Result<Vec<ValidationResult>>> {
+                sorted_focus.par_chunks(1024).map(run_chunk).collect()
+            };
+            let parts = match &self.pool {
+                Some(pool) => pool.install(par),
+                None => par(),
+            };
+            for part in parts {
+                results.extend(part?);
+            }
+        } else {
+            results.extend(run_chunk(sorted_focus)?);
+        }
+        self.check_limits()?;
+        Ok(())
+    }
+
     /// Evaluate pre-compiled constraints on a simple property path (`CPath::Pred(p)` or
     /// `^p`) by sweeping `PSO`/`POS` in sorted order across disjoint parallel focus ranges.
     #[allow(clippy::too_many_arguments)]

@@ -921,6 +921,117 @@ pub(crate) fn prepare_batched_ask(q: &Query) -> Option<(GraphPattern, bool)> {
     Some((wrapped, uses_this))
 }
 
+/// Whether a SPARQL property path can match a zero-length path `(x, x)` without reading
+/// any edge incident to `x`.
+fn path_may_match_zero_length(path: &spargebra::algebra::PropertyPathExpression) -> bool {
+    use spargebra::algebra::PropertyPathExpression as PP;
+    match path {
+        PP::ZeroOrMore(_) | PP::ZeroOrOne(_) => true,
+        PP::Range { path, min, .. } => *min == 0 || path_may_match_zero_length(path),
+        PP::Reverse(a) | PP::OneOrMore(a) => path_may_match_zero_length(a),
+        PP::Alternative(a, b) => path_may_match_zero_length(a) || path_may_match_zero_length(b),
+        PP::Sequence(a, b) => path_may_match_zero_length(a) && path_may_match_zero_length(b),
+        PP::NamedNode(_) | PP::NegatedPropertySet(_) => false,
+        _ => true,
+    }
+}
+
+fn term_is_var(t: &spargebra::term::TermPattern, name: &str) -> bool {
+    matches!(t, spargebra::term::TermPattern::Variable(v) if v.as_str() == name)
+}
+
+/// Whether `root` contains a zero-length property path directly anchored on `$this`.
+/// For a focus node absent from the active graph (e.g. a local `sh:targetNode` or a node
+/// only present in another named graph), SPARQL `ZeroLengthPath` matches `($this, $this)`
+/// under constant pre-binding (`Planner::subst`), whereas joining a variable-endpoint path
+/// scan with an injected `VALUES $this` table only enumerates graph nodes.
+fn pattern_has_this_zero_length_path(root: &GraphPattern) -> bool {
+    use GraphPattern as GP;
+    let mut stack = vec![root];
+    while let Some(gp) = stack.pop() {
+        match gp {
+            GP::Path {
+                subject,
+                path,
+                object,
+            } => {
+                if path_may_match_zero_length(path)
+                    && (term_is_var(subject, "this") || term_is_var(object, "this"))
+                {
+                    return true;
+                }
+            }
+            GP::Join { left, right }
+            | GP::Union { left, right }
+            | GP::LeftJoin { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            GP::Filter { inner, .. } | GP::Extend { inner, .. } | GP::Assign { inner, .. } => {
+                stack.push(inner)
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a SHACL-AF CONSTRUCT rule query is pure and focus-separable across `$this`.
+/// Returns the rewritten rule body pattern (preserving the top-level projection with `$this`
+/// included) when safe to batch with an injected `$this` input table, or `None` when
+/// per-focus execution is required (dataset clauses, graph templates, `ORDER BY`,
+/// `LIMIT`/`OFFSET`, `GROUP BY`/aggregates, subqueries, `GRAPH`, `VALUES`, `MINUS`,
+/// `LATERAL`, `SERVICE`, `UNFOLD`, property functions, zero-length paths directly on
+/// `$this`, or volatile/custom expressions).
+pub(crate) fn prepare_batched_construct(q: &Query) -> Option<GraphPattern> {
+    let Query::Construct {
+        dataset: None,
+        graph_templates,
+        pattern,
+        ..
+    } = q
+    else {
+        return None;
+    };
+    if !graph_templates.is_empty() {
+        return None;
+    }
+    // `spargebra` wraps `CONSTRUCT` bodies in a top-level `Project` via `build_select`.
+    // Preserve that projection (with `$this` ensured) so anonymous BGP blank-node variables
+    // stay hidden identically to per-focus execution, while rejecting any nested `Project`
+    // (subquery) inside `inner`.
+    match pattern {
+        GraphPattern::Project { inner, variables } => {
+            if !body_is_batchable(inner) || pattern_has_this_zero_length_path(inner) {
+                return None;
+            }
+            let mut vars = variables.clone();
+            if !vars.iter().any(|v| v.as_str() == "this") {
+                vars.push(oxrdf::Variable::new_unchecked("this"));
+            }
+            Some(GraphPattern::Project {
+                inner: inner.clone(),
+                variables: vars,
+            })
+        }
+        other => (body_is_batchable(other) && !pattern_has_this_zero_length_path(other))
+            .then(|| other.clone()),
+    }
+}
+
+/// Map from outside-interned `Ctx` IDs back to the caller's original `DataGraph` `Id`s
+/// for any `Tag::Local` focus nodes in a batched chunk.
+pub(crate) type LocalFocusMap = rustc_hash::FxHashMap<Id, Id>;
+
+/// Outcome of [`Engine::run_construct_batch`].
+pub(crate) enum ConstructBatchOutcome {
+    /// Every focus node in the slice was processed in batched chunks.
+    Completed,
+    /// Batching was ineligible (`0`) or hit a recoverable query budget on the chunk
+    /// starting at `offset` (after releasing the batch context and parent reservations).
+    FallbackFrom(usize),
+}
+
 fn body_is_batchable(root: &GraphPattern) -> bool {
     use GraphPattern as GP;
     let mut stack = vec![root];
@@ -1739,27 +1850,122 @@ impl Engine<'_> {
         v_this: sparkles_core::sparql::table::VarId,
         sorted_chunk: &[Id],
     ) -> Result<Table> {
+        let (table, _) = self.build_this_table_with_map(ctx, v_this, sorted_chunk)?;
+        Ok(table)
+    }
+
+    fn build_this_table_with_map(
+        &self,
+        ctx: &Ctx,
+        v_this: sparkles_core::sparql::table::VarId,
+        sorted_chunk: &[Id],
+    ) -> Result<(Table, Option<LocalFocusMap>)> {
         let mut col = Vec::with_capacity(sorted_chunk.len());
-        let mut had_local = false;
+        let mut local_map: Option<LocalFocusMap> = None;
         for (i, &id) in sorted_chunk.iter().enumerate() {
             if i.is_multiple_of(1024) {
                 self.check_limits()?;
             }
             if id.tag() == Tag::Local {
-                had_local = true;
+                let cid = self.to_ctx_id(ctx, id)?;
+                local_map
+                    .get_or_insert_with(LocalFocusMap::default)
+                    .insert(cid, id);
+                col.push(cid);
+            } else {
+                col.push(id);
             }
-            col.push(self.to_ctx_id(ctx, id)?);
         }
-        if had_local {
+        if local_map.is_some() {
             col.sort_unstable();
             col.dedup();
         }
         let len = col.len();
-        Ok(Table {
-            vars: vec![v_this],
-            cols: vec![col],
-            len,
-            sorted: vec![v_this],
+        Ok((
+            Table {
+                vars: vec![v_this],
+                cols: vec![col],
+                len,
+                sorted: vec![v_this],
+            },
+            local_map,
+        ))
+    }
+
+    /// Evaluate a focus-separable SHACL-AF CONSTRUCT rule in bounded sorted-`Id` chunks
+    /// over `sorted_focus`, compiling the query once and reusing the plan across chunks.
+    pub(crate) fn run_construct_batch(
+        &self,
+        q: &Query,
+        sorted_focus: &[Id],
+        mut on_chunk: impl FnMut(&Table, &Ctx, Option<&LocalFocusMap>) -> Result<()>,
+    ) -> Result<ConstructBatchOutcome> {
+        if sorted_focus.len() < 2 {
+            return Ok(ConstructBatchOutcome::FallbackFrom(0));
+        }
+        let Some(chunk_size) = self.sparql_batch_chunk() else {
+            return Ok(ConstructBatchOutcome::FallbackFrom(0));
+        };
+        let Some(pattern) = prepare_batched_construct(q) else {
+            return Ok(ConstructBatchOutcome::FallbackFrom(0));
+        };
+        let depth = depth::check_query(q)?;
+        depth::with_stack(depth, || {
+            let ctx = self.build_query_ctx()?;
+            let v_this = ctx.var("this");
+            let first_end = chunk_size.min(sorted_focus.len());
+            let first_chunk = &sorted_focus[..first_end];
+            let (table0, local_map0) = self.build_this_table_with_map(&ctx, v_this, first_chunk)?;
+            let mut node = {
+                let mut planner = Planner::new(&ctx);
+                match planner.plan_with_input_table(
+                    &pattern,
+                    &ActiveGraph::Default,
+                    Arc::new(table0),
+                ) {
+                    Ok(n) => n,
+                    Err(e) if is_recoverable_core_budget(&e) => {
+                        return Ok(ConstructBatchOutcome::FallbackFrom(0));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            #[cfg(test)]
+            EMBEDDED_PLANS.with(|plans| plans.set(plans.get() + 1));
+            let ctx = ctx.into_shared();
+
+            self.check_limits()?;
+            let table = match exec::execute(&ctx, &node) {
+                Ok((table, _)) => table,
+                Err(e) if is_recoverable_core_budget(&e) => {
+                    return Ok(ConstructBatchOutcome::FallbackFrom(0));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            on_chunk(&table, &ctx, local_map0.as_ref())?;
+            drop(table);
+
+            let mut offset = first_end;
+            while offset < sorted_focus.len() {
+                self.check_limits()?;
+                ctx.reset_rows_produced();
+                let end = (offset + chunk_size).min(sorted_focus.len());
+                let chunk = &sorted_focus[offset..end];
+                let (next_table, next_local_map) =
+                    self.build_this_table_with_map(&ctx, v_this, chunk)?;
+                node.replace_input_table(Arc::new(next_table));
+                match exec::execute(&ctx, &node) {
+                    Ok((table, _)) => {
+                        on_chunk(&table, &ctx, next_local_map.as_ref())?;
+                    }
+                    Err(e) if is_recoverable_core_budget(&e) => {
+                        return Ok(ConstructBatchOutcome::FallbackFrom(offset));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                offset = end;
+            }
+            Ok(ConstructBatchOutcome::Completed)
         })
     }
 
