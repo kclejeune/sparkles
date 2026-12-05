@@ -214,6 +214,7 @@ pub(super) struct CacheStats {
     pub(super) entries: usize,
     pub(super) arena_bytes: usize,
     pub(super) charged_bytes: u64,
+    pub(super) peak_charged_bytes: u64,
 }
 
 /// Bounded per-format escaped representation cache keyed by internal [`Id`].
@@ -224,6 +225,8 @@ pub(super) struct FormatCache<'a> {
     arena: Vec<u8>,
     limits: CacheLimits,
     charged: u64,
+    #[cfg(test)]
+    peak_charged: u64,
     map_sealed: bool,
     arena_sealed: bool,
     charge: CacheCharge<'a>,
@@ -259,6 +262,8 @@ impl<'a> FormatCache<'a> {
                 max_entry_bytes: 0,
             },
             charged: 0,
+            #[cfg(test)]
+            peak_charged: 0,
             map_sealed: true,
             arena_sealed: true,
             charge: CacheCharge::Uncharged,
@@ -278,6 +283,8 @@ impl<'a> FormatCache<'a> {
             arena: Vec::new(),
             limits,
             charged: 0,
+            #[cfg(test)]
+            peak_charged: 0,
             map_sealed: empty,
             arena_sealed: empty,
             charge: match ctx {
@@ -303,6 +310,8 @@ impl<'a> FormatCache<'a> {
             arena: Vec::new(),
             limits,
             charged: 0,
+            #[cfg(test)]
+            peak_charged: 0,
             map_sealed: empty,
             arena_sealed: empty,
             charge: CacheCharge::Owned {
@@ -381,7 +390,32 @@ impl<'a> FormatCache<'a> {
             entries: self.map.len(),
             arena_bytes: self.arena.len(),
             charged_bytes: self.charged,
+            peak_charged_bytes: self.peak_charged,
         }
+    }
+
+    /// Whether this cache currently holds any admitted query memory charge.
+    #[inline]
+    pub(super) fn has_charge(&self) -> bool {
+        self.charged > 0
+    }
+
+    /// Free all cached storage, release its entire query memory charge, and disable
+    /// further caching. Returns `true` if any charged bytes were released.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn release_and_disable(&mut self) -> bool {
+        let had_charge = self.charged > 0;
+        self.map = HashMap::with_hasher(FxBuildHasher);
+        self.arena = Vec::new();
+        self.map_sealed = true;
+        self.arena_sealed = true;
+        if had_charge {
+            self.settle_charge(0);
+        }
+        debug_assert_eq!(self.heap_bytes(), 0);
+        debug_assert_eq!(self.charged, 0);
+        had_charge
     }
 
     #[cfg(test)]
@@ -416,6 +450,10 @@ impl<'a> FormatCache<'a> {
     fn try_resize_charge(&mut self, target: u64) -> bool {
         if self.charge.try_resize(self.charged, target) {
             self.charged = target;
+            #[cfg(test)]
+            {
+                self.peak_charged = self.peak_charged.max(target);
+            }
             true
         } else {
             false
@@ -457,27 +495,27 @@ impl<'a> FormatCache<'a> {
             self.map_sealed = true;
             return false;
         }
-        let arena_cap = self.arena.capacity() as u64;
+        let old_total = self.heap_bytes();
+        debug_assert_eq!(self.charged, old_total);
         let bound_for = |cap: usize| {
             let target = cap.max(old_cap.saturating_add(1));
             table_bound(target, std::mem::size_of::<(Id, CachedSpan)>())
         };
         let mut new_table_bound = bound_for(next_cap);
-        if new_table_bound.saturating_add(arena_cap) > self.limits.max_total_bytes as u64 {
+        if old_total.saturating_add(new_table_bound) > self.limits.max_total_bytes as u64 {
             let minimal = self.map.len().saturating_add(1);
             if minimal < next_cap {
                 next_cap = minimal;
                 new_table_bound = bound_for(next_cap);
             }
-            if new_table_bound.saturating_add(arena_cap) > self.limits.max_total_bytes as u64 {
+            if old_total.saturating_add(new_table_bound) > self.limits.max_total_bytes as u64 {
                 self.map_sealed = true;
                 return false;
             }
         }
         let additional = next_cap - self.map.len();
-        let old_total = self.heap_bytes();
-        debug_assert_eq!(self.charged, old_total);
         let peak = old_total.saturating_add(new_table_bound);
+        debug_assert!(peak <= self.limits.max_total_bytes as u64);
         if !self.try_resize_charge(peak) {
             self.map_sealed = true;
             return false;
@@ -497,16 +535,19 @@ impl<'a> FormatCache<'a> {
     }
 
     /// Try to grow `self.arena` so that at least `min_spare` free bytes are available,
-    /// staying strictly within `max_arena_bytes`, `max_total_bytes`, and query headroom.
+    /// staying strictly within `max_arena_bytes`, `max_total_bytes` (including transient
+    /// old + new arena overlap during reallocation), and query headroom.
     fn grow_arena(&mut self, min_spare: usize) {
         if self.arena_sealed || self.arena.capacity() - self.arena.len() >= min_spare {
             return;
         }
-        let map_bytes = self.map.allocation_size();
-        let max_allowed = self
+        let old_total = self.heap_bytes();
+        debug_assert_eq!(self.charged, old_total);
+        let peak_room = self
             .limits
-            .max_arena_bytes
-            .min(self.limits.max_total_bytes.saturating_sub(map_bytes));
+            .max_total_bytes
+            .saturating_sub(old_total as usize);
+        let max_allowed = self.limits.max_arena_bytes.min(peak_room);
         if self.arena.capacity() >= max_allowed {
             self.arena_sealed = true;
             return;
@@ -522,9 +563,8 @@ impl<'a> FormatCache<'a> {
             self.arena_sealed = true;
             return;
         }
-        let old_total = self.heap_bytes();
-        debug_assert_eq!(self.charged, old_total);
         let peak = old_total.saturating_add(target_cap as u64);
+        debug_assert!(peak <= self.limits.max_total_bytes as u64);
         if !self.try_resize_charge(peak) {
             self.arena_sealed = true;
             return;

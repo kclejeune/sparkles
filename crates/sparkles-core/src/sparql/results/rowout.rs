@@ -851,6 +851,29 @@ impl<'o, 'a> Explicit<'o, 'a> {
         self.0.begin_row()
     }
 
+    /// If the open row failed due to a query memory budget refusal without failing the
+    /// underlying sink, discard the open row's buffered bytes, clear the recorded refusal,
+    /// and return `true` so the caller can release optional cache memory and retry once.
+    #[cold]
+    pub(crate) fn recover_memory_refusal(&mut self) -> bool {
+        if self.0.failed {
+            return false;
+        }
+        if matches!(
+            self.0.refused,
+            Some(Error::BudgetExceeded(crate::error::Budget {
+                kind: crate::error::BudgetKind::Memory,
+                ..
+            }))
+        ) {
+            self.0.refused = None;
+            self.0.drop_open();
+            true
+        } else {
+            false
+        }
+    }
+
     /// See [`RowOut::end_row`].
     #[inline]
     pub(crate) fn end_row(&mut self, n: u64) -> std::io::Result<()> {

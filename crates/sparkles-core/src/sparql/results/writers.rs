@@ -322,6 +322,7 @@ fn select<S: SolutionSource>(
 
 trait RowEncoder {
     fn cache(&self) -> &FormatCache<'_>;
+    fn release_cache(&mut self) -> bool;
     fn row(
         &mut self,
         out: &mut Explicit<'_, '_>,
@@ -334,6 +335,11 @@ impl RowEncoder for Tsv<'_> {
     #[inline]
     fn cache(&self) -> &FormatCache<'_> {
         Tsv::cache(self)
+    }
+
+    #[inline]
+    fn release_cache(&mut self) -> bool {
+        Tsv::cache_mut(self).release_and_disable()
     }
 
     #[inline]
@@ -354,6 +360,11 @@ impl RowEncoder for Csv<'_> {
     }
 
     #[inline]
+    fn release_cache(&mut self) -> bool {
+        Csv::cache_mut(self).release_and_disable()
+    }
+
+    #[inline]
     fn row(
         &mut self,
         out: &mut Explicit<'_, '_>,
@@ -368,6 +379,11 @@ impl RowEncoder for Json<'_> {
     #[inline]
     fn cache(&self) -> &FormatCache<'_> {
         Json::cache(self)
+    }
+
+    #[inline]
+    fn release_cache(&mut self) -> bool {
+        Json::cache_mut(self).release_and_disable()
     }
 
     #[inline]
@@ -388,6 +404,11 @@ impl RowEncoder for Xml<'_> {
     }
 
     #[inline]
+    fn release_cache(&mut self) -> bool {
+        Xml::cache_mut(self).release_and_disable()
+    }
+
+    #[inline]
     fn row(
         &mut self,
         out: &mut Explicit<'_, '_>,
@@ -396,6 +417,17 @@ impl RowEncoder for Xml<'_> {
     ) -> std::io::Result<()> {
         Xml::row(self, out, row, width)
     }
+}
+
+#[inline]
+fn is_memory_budget(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::BudgetExceeded(crate::error::Budget {
+            kind: crate::error::BudgetKind::Memory,
+            ..
+        })
+    )
 }
 
 /// A SELECT in a format the engine encodes, its header, its rows, each marked in the
@@ -437,12 +469,40 @@ struct EncodedRows<'o, 'a, E> {
 impl<E: RowEncoder> BatchVisitor for EncodedRows<'_, '_, E> {
     fn batch<B: RowBatch>(&mut self, batch: &mut B) -> Result<()> {
         for i in 0..batch.len() {
-            let row = batch.row_cached(i, self.encoder.cache())?;
-            self.out.begin_row()?;
-            self.encoder
-                .row(&mut self.out, row, self.width)
-                .map_err(io)?;
-            self.out.end_row(1).map_err(io)?;
+            let mut retried = false;
+            loop {
+                let row = match batch.row_cached(i, self.encoder.cache()) {
+                    Ok(row) => row,
+                    Err(error)
+                        if !retried && is_memory_budget(&error) && self.encoder.release_cache() =>
+                    {
+                        retried = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Err(error) = self.out.begin_row() {
+                    drop(row);
+                    if !retried && is_memory_budget(&error) && self.encoder.release_cache() {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if let Err(err) = self.encoder.row(&mut self.out, row, self.width) {
+                    if !retried
+                        && self.encoder.cache().has_charge()
+                        && self.out.recover_memory_refusal()
+                    {
+                        self.encoder.release_cache();
+                        retried = true;
+                        continue;
+                    }
+                    return Err(io(err));
+                }
+                self.out.end_row(1).map_err(io)?;
+                break;
+            }
         }
         if std::mem::take(&mut self.flush) {
             self.out.flush().map_err(io)?;

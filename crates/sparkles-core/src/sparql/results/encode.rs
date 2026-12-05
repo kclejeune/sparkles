@@ -84,6 +84,11 @@ impl<'a> Tsv<'a> {
         &self.cache
     }
 
+    #[inline]
+    pub(super) fn cache_mut(&mut self) -> &mut FormatCache<'a> {
+        &mut self.cache
+    }
+
     /// The header line, `?` and each name separated by tabs.
     pub(super) fn header(out: &mut Explicit<'_, '_>, variables: &[String]) -> Result<()> {
         out.begin_piece();
@@ -224,6 +229,11 @@ impl<'a> Csv<'a> {
     #[inline]
     pub(super) fn cache(&self) -> &FormatCache<'a> {
         &self.cache
+    }
+
+    #[inline]
+    pub(super) fn cache_mut(&mut self) -> &mut FormatCache<'a> {
+        &mut self.cache
     }
 
     /// The header line, the names separated by commas.
@@ -415,6 +425,11 @@ impl<'a> Json<'a> {
         &self.cache
     }
 
+    #[inline]
+    pub(super) fn cache_mut(&mut self) -> &mut FormatCache<'a> {
+        &mut self.cache
+    }
+
     /// The bytes [`Json::new`] charges for the keys of `variables`: each key's bytes and
     /// the table of their pointers.
     pub(super) fn charged(variables: &[String]) -> u64 {
@@ -444,8 +459,10 @@ impl<'a> Json<'a> {
         row: RowView<'_>,
         _width: usize,
     ) -> Result<()> {
-        let first = std::mem::take(&mut self.first);
-        self.write_row(out, &row, first)
+        let first = self.first;
+        self.write_row(out, &row, first)?;
+        self.first = false;
+        Ok(())
     }
 
     /// Check the exact row size without allocating or writing any of its output.
@@ -920,6 +937,11 @@ impl<'a> Xml<'a> {
     #[inline]
     pub(super) fn cache(&self) -> &FormatCache<'a> {
         &self.cache
+    }
+
+    #[inline]
+    pub(super) fn cache_mut(&mut self) -> &mut FormatCache<'a> {
+        &mut self.cache
     }
 
     fn tag_len(name: &str) -> usize {

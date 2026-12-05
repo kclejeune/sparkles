@@ -214,6 +214,7 @@ impl RowBatch for ChunkRows<'_> {
         }
         match ChunkCachedRow::decode(self.r, self.d, index, cache) {
             Ok(row) => {
+                self.row_failed = false;
                 let row = self.current_cached.insert(row);
                 Ok(RowView::Cells(&row.cells))
             }

@@ -879,3 +879,283 @@ fn cancellation_mid_serialization_with_cache_active_releases_memory() {
         );
     }
 }
+
+/// P2 regression: when early short repeated rows populate `FormatCache` and a later row
+/// with a large literal hits `BudgetExceeded(Memory)` during decode or `RowOut` scratch
+/// growth, the writer releases and disables the optional cache and retries the row once
+/// uncached so an otherwise valid response never fails its memory budget.
+#[test]
+fn cache_releases_on_later_large_row_budget_exceeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let large = "z".repeat(48 << 10);
+    let ttl = format!(
+        "@prefix ex: <http://example.org/> .\n\
+         ex:r0 ex:ord 0 ; ex:v \"short-repeated\" .\n\
+         ex:r1 ex:ord 1 ; ex:v \"short-repeated\" .\n\
+         ex:r2 ex:ord 2 ; ex:v \"short-repeated\" .\n\
+         ex:r3 ex:ord 3 ; ex:v \"short-repeated\" .\n\
+         ex:r4 ex:ord 4 ; ex:v \"{large}\" .\n"
+    );
+    store
+        .load(&[IoSource::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+
+    let q =
+        "PREFIX ex: <http://example.org/> SELECT ?v WHERE { ?s ex:ord ?o ; ex:v ?v } ORDER BY ?o";
+    let opts = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(2 << 20),
+        ..Default::default()
+    };
+
+    for fmt in FORMATS {
+        let r = query(store.snapshot(), q, &opts).unwrap();
+        assert_eq!(r.len(), 5);
+
+        let mut expected = Vec::new();
+        write_select_with_limits(Source::Result(&r), fmt, None, &[], &mut expected).unwrap();
+
+        // Binary-search the exact minimum remaining budget at which uncached serialization
+        // succeeds for this format (covers RowOut + keys/tags + vocab rebuild scratch +
+        // owned literal + RowOut spill scratch).
+        let base_remaining = r.test_context().memory_remaining();
+        let mut lo = 0u64;
+        let mut hi = base_remaining;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let blocker = r.test_context().charge(base_remaining - mid).unwrap();
+            let ok = write_select_with_limits(Source::Result(&r), fmt, None, &[], &mut Vec::new())
+                .is_ok();
+            drop(blocker);
+            if ok {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let exact_uncached_min = lo;
+        // Sanity: the large literal needs well over 25 KiB, so rows 0..3 have plenty of
+        // headroom (> 4 * 5,200 B) to admit FormatCache before row 4 arrives.
+        assert!(
+            exact_uncached_min > 64 << 10,
+            "{fmt:?}: unexpected exact_uncached_min={exact_uncached_min}"
+        );
+
+        // Run with EXACTLY `exact_uncached_min` bytes available (zero spare room for the
+        // 5,200-byte cache once row 4 needs its decode/output peak!). Rows 0..3 populate
+        // and hit the cache; row 4 hits BudgetExceeded, releases the cache, retries once
+        // uncached, and succeeds byte-for-byte identically.
+        let blocker = r
+            .test_context()
+            .charge(base_remaining - exact_uncached_min)
+            .unwrap();
+        let blocked_live = r.test_context().live_bytes();
+
+        let mut cached_out = Vec::new();
+        let (stats, _) = write_select_with_limits(
+            Source::Result(&r),
+            fmt,
+            Some(CacheLimits::default()),
+            &[],
+            &mut cached_out,
+        )
+        .unwrap();
+        assert_eq!(
+            cached_out, expected,
+            "{fmt:?}: recovered output must match uncached byte-for-byte"
+        );
+        assert!(
+            stats.hits >= 3,
+            "{fmt:?}: rows 1..3 should have hit FormatCache before row 4 released it (hits={})",
+            stats.hits
+        );
+        assert_eq!(
+            stats.charged_bytes, 0,
+            "{fmt:?}: FormatCache must have released its charge on row 4 recovery"
+        );
+        assert_eq!(
+            stats.entries, 0,
+            "{fmt:?}: FormatCache must be empty after release"
+        );
+        assert_eq!(r.test_context().live_bytes(), blocked_live);
+        drop(blocker);
+    }
+
+    // Also verify the streaming cursor path (SelectWriter) releases its optional cache
+    // and recovers cleanly when a later large literal row exceeds the remaining budget.
+    for fmt in [SolutionsFormat::Tsv, SolutionsFormat::Json] {
+        let mut uncached_cur = select_cursor(&store, q, &opts, 8);
+        let mut expected = Vec::new();
+        write_select_with_limits(
+            Source::Select(&mut uncached_cur),
+            fmt,
+            None,
+            &[],
+            &mut expected,
+        )
+        .unwrap();
+
+        // Measure exact minimum remaining budget for uncached cursor serialization.
+        let mut lo = 0u64;
+        let mut hi = 1 << 20;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut cur = select_cursor(&store, q, &opts, 8);
+            let ctx = cur.output_ctx();
+            let rem = ctx.memory_remaining();
+            let ok = if rem <= mid {
+                true
+            } else {
+                let blocker = crate::sparql::ctx::OwnedCharge::new(&ctx, rem - mid).unwrap();
+                let res = write_select_with_limits(
+                    Source::Select(&mut cur),
+                    fmt,
+                    None,
+                    &[],
+                    &mut Vec::new(),
+                )
+                .is_ok();
+                drop(blocker);
+                res
+            };
+            if ok {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let cursor_min = lo;
+
+        // Run SelectWriter (write_until + finish) at exact `cursor_min` (with a small
+        // allowance for SelectWriter's extra CursorRows header if needed, still far below
+        // `cursor_min + 5200` so recovery is forced).
+        let cur = select_cursor(&store, q, &opts, 8);
+        let ctx = cur.output_ctx();
+        let rem = ctx.memory_remaining();
+        let budget = cursor_min.saturating_add(512);
+        let blocker = crate::sparql::ctx::OwnedCharge::new(&ctx, rem - budget).unwrap();
+        let mut writer = CursorWriter::<Vec<u8>>::select(cur, cursor_write_options(fmt));
+        let mut out = Some(Vec::new());
+        writer.finish(&mut out).unwrap();
+        drop(blocker);
+        assert_eq!(
+            out.unwrap(),
+            expected,
+            "{fmt:?}: cursor SelectWriter must release optional cache and match uncached"
+        );
+    }
+}
+
+/// P2 regression: a paused 2-row TSV `SelectWriter` whose second row is a cache hit must
+/// immediately observe cancellation on resume (`write_until` or `finish`) instead of
+/// returning `WriteStep::Paused` repeatedly.
+#[test]
+fn paused_select_writer_cancelled_before_resume_observes_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let ttl = "@prefix ex: <http://example.org/> .\n\
+               ex:a ex:p ex:RepeatedValue .\n\
+               ex:b ex:p ex:RepeatedValue .\n";
+    store
+        .load(&[IoSource::from_bytes(
+            ttl.as_bytes().to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let q = "PREFIX ex: <http://example.org/> SELECT ?v WHERE { ?s ex:p ?v }";
+    let opts = QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+
+    // Header is "?v\n" (3 B); each row is "<http://example.org/RepeatedValue>\n" (35 B).
+    // Limit = 40 B fits header + row 0 (38 B), pauses before row 1 (which hits the cache).
+    let cur = select_cursor(&store, q, &opts, 4);
+    let cancel = cur.output_ctx().cancel.clone();
+    let mut writer =
+        CursorWriter::<Vec<u8>>::select(cur, cursor_write_options(SolutionsFormat::Tsv));
+    let mut out = Some(Vec::new());
+    let step = writer.write_until(&mut out, 40).unwrap();
+    assert!(matches!(step, WriteStep::Paused));
+    assert_eq!(writer.rows_written(), 1);
+
+    // Cancel before resuming with the exact same tight limit.
+    cancel.store(true, Ordering::Relaxed);
+    match writer.write_until(&mut out, 40) {
+        Err(Error::Cancelled) => {}
+        Err(other) => panic!("paused SelectWriter must return Cancelled on resume, got {other:?}"),
+        Ok(WriteStep::Paused) => panic!("paused SelectWriter returned Paused after cancellation"),
+        Ok(WriteStep::Done(_)) => panic!("paused SelectWriter returned Done after cancellation"),
+    }
+
+    // Also verify `finish()` observes cancellation after pause on a cache hit.
+    let cur2 = select_cursor(&store, q, &opts, 4);
+    let cancel2 = cur2.output_ctx().cancel.clone();
+    let mut writer2 =
+        CursorWriter::<Vec<u8>>::select(cur2, cursor_write_options(SolutionsFormat::Tsv));
+    let mut out2 = Some(Vec::new());
+    assert!(matches!(
+        writer2.write_until(&mut out2, 40).unwrap(),
+        WriteStep::Paused
+    ));
+    assert_eq!(writer2.rows_written(), 1);
+    cancel2.store(true, Ordering::Relaxed);
+    let err2 = writer2.finish(&mut out2).unwrap_err();
+    assert!(
+        matches!(err2, Error::Cancelled),
+        "paused SelectWriter::finish must return Cancelled, got {err2:?}"
+    );
+}
+
+/// P3 regression: transient peak physical memory (including old + new allocation overlap
+/// during both hash-map and arena reallocations) stays strictly `<= max_total_bytes`.
+#[test]
+fn cache_peak_memory_never_exceeds_max_total_bytes_during_reallocation() {
+    struct RawFmt;
+    impl TermFormatter for RawFmt {
+        fn write_term(out: &mut impl Write, term: oxrdf::TermRef<'_>) -> std::io::Result<()> {
+            match term {
+                oxrdf::TermRef::Literal(l) => out.write_all(l.value().as_bytes()),
+                _ => out.write_all(b"x"),
+            }
+        }
+    }
+
+    for limits in [
+        CacheLimits {
+            max_arena_bytes: 32 << 10,
+            max_entries: 1024,
+            max_total_bytes: 32 << 10,
+            max_entry_bytes: 1024,
+        },
+        CacheLimits::default(),
+    ] {
+        let mut cache = FormatCache::with_limits_borrowed(None, limits);
+        // Insert enough distinct 200-byte terms to force multiple arena & map doublings
+        // all the way to saturation.
+        let payload = "a".repeat(190);
+        for i in 0..4500u64 {
+            let term = Term::Literal(Literal::new_simple_literal(format!("{i:010}{payload}")));
+            let mut sink = Vec::new();
+            cache
+                .write_term::<RawFmt>(&mut sink, Id::vocab(i), term.as_ref())
+                .unwrap();
+            let st = cache.stats();
+            assert!(
+                st.peak_charged_bytes <= limits.max_total_bytes as u64,
+                "transient peak {} exceeded max_total_bytes {} (limits={limits:?})",
+                st.peak_charged_bytes,
+                limits.max_total_bytes
+            );
+            assert!(st.charged_bytes <= limits.max_total_bytes as u64);
+        }
+        assert!(cache.stats().entries > 0);
+        assert!(cache.stats().arena_bytes > 0);
+    }
+}

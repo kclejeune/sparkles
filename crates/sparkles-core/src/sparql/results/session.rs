@@ -179,6 +179,36 @@ impl SelectState {
             SelectState::Pending { .. } | SelectState::Thrift | SelectState::Native { .. } => None,
         }
     }
+
+    fn cache_mut(&mut self) -> Option<&mut FormatCache<'static>> {
+        match self {
+            SelectState::Tsv(enc) => Some(enc.cache_mut()),
+            SelectState::Csv(enc) => Some(enc.cache_mut()),
+            SelectState::Json(enc) => Some(enc.cache_mut()),
+            SelectState::Xml(enc) => Some(enc.cache_mut()),
+            SelectState::Pending { .. } | SelectState::Thrift | SelectState::Native { .. } => None,
+        }
+    }
+
+    fn has_cache_charge(&self) -> bool {
+        self.cache().is_some_and(FormatCache::has_charge)
+    }
+
+    fn release_cache(&mut self) -> bool {
+        self.cache_mut()
+            .is_some_and(FormatCache::release_and_disable)
+    }
+}
+
+#[inline]
+fn is_memory_budget(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::BudgetExceeded(crate::error::Budget {
+            kind: crate::error::BudgetKind::Memory,
+            ..
+        })
+    )
 }
 
 /// Resumable writer for a `SELECT` cursor.
@@ -278,6 +308,7 @@ impl SelectWriter {
         };
         let mut paused = false;
         let result = write_buffered_counted(writer, &count, Some(ctx), &mut |out, _| {
+            self.cursor.check()?;
             self.write_header_if_needed(out)?;
             if self
                 .emitted_bytes
@@ -362,6 +393,7 @@ impl SelectWriter {
             None => RowCount::new(),
         };
         let result = write_buffered_counted(writer, &count, Some(ctx), &mut |out, _| {
+            self.cursor.check()?;
             self.write_header_if_needed(out)?;
             if !self.rows_done {
                 let mut row_charge = RowCharge::default();
@@ -374,20 +406,34 @@ impl SelectWriter {
                 }) = self.pending.take()
                 {
                     let decoded = cache.map(|c| DecodedBatch::new(&batch, c));
-                    let mut rows = CursorRows::new(
+                    let mut rows = match CursorRows::new(
                         &self.cursor,
                         &batch,
                         decoded.as_ref(),
                         &mut row_charge,
                         end_row,
-                    )?;
+                    ) {
+                        Ok(rows) => rows,
+                        Err(error) if is_memory_budget(&error) && self.state.release_cache() => {
+                            CursorRows::new(
+                                &self.cursor,
+                                &batch,
+                                decoded.as_ref(),
+                                &mut row_charge,
+                                end_row,
+                            )?
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let mut explicit = Explicit::new(&mut *out);
                     for i in next_row..end_row {
-                        let row = match self.state.cache() {
-                            Some(cache) => rows.row_cached(i, cache)?,
-                            None => rows.row(i)?,
-                        };
-                        write_select_row(&mut self.state, &mut explicit, row, width)?;
+                        write_batch_select_row(
+                            &mut self.state,
+                            &mut rows,
+                            i,
+                            &mut explicit,
+                            width,
+                        )?;
                         self.remaining -= 1;
                     }
                     drop(rows);
@@ -402,15 +448,36 @@ impl SelectWriter {
                         self.cursor
                             .for_each_decoded(send_left, |cursor, batch, decoded| {
                                 let len = batch.len().min(left);
-                                let mut rows =
-                                    CursorRows::new(cursor, batch, decoded, &mut row_charge, len)?;
+                                let mut rows = match CursorRows::new(
+                                    cursor,
+                                    batch,
+                                    decoded,
+                                    &mut row_charge,
+                                    len,
+                                ) {
+                                    Ok(rows) => rows,
+                                    Err(error)
+                                        if is_memory_budget(&error) && state.release_cache() =>
+                                    {
+                                        CursorRows::new(
+                                            cursor,
+                                            batch,
+                                            decoded,
+                                            &mut row_charge,
+                                            len,
+                                        )?
+                                    }
+                                    Err(error) => return Err(error),
+                                };
                                 let mut explicit = Explicit::new(&mut *out);
                                 for i in 0..len {
-                                    let row = match state.cache() {
-                                        Some(cache) => rows.row_cached(i, cache)?,
-                                        None => rows.row(i)?,
-                                    };
-                                    write_select_row(state, &mut explicit, row, width)?;
+                                    write_batch_select_row(
+                                        state,
+                                        &mut rows,
+                                        i,
+                                        &mut explicit,
+                                        width,
+                                    )?;
                                 }
                                 left -= len;
                                 Ok(())
@@ -501,29 +568,62 @@ impl SelectWriter {
         let width = self.cursor.variables().len();
         let decoded = cache.map(|c| DecodedBatch::new(&batch, c));
         let mut rows =
-            CursorRows::new(&self.cursor, &batch, decoded.as_ref(), row_charge, end_row)?;
+            match CursorRows::new(&self.cursor, &batch, decoded.as_ref(), row_charge, end_row) {
+                Ok(rows) => rows,
+                Err(error) if is_memory_budget(&error) && self.state.release_cache() => {
+                    CursorRows::new(&self.cursor, &batch, decoded.as_ref(), row_charge, end_row)?
+                }
+                Err(error) => return Err(error),
+            };
         let mut explicit = Explicit::new(&mut *out);
         for i in next_row..end_row {
-            let row = match self.state.cache() {
-                Some(cache) => rows.row_cached(i, cache)?,
-                None => rows.row(i)?,
-            };
-            let current = self
-                .emitted_bytes
-                .saturating_add(explicit.written_and_buffered());
-            let available = limit_bytes.saturating_sub(current);
-            if !select_row_fits(&self.state, &row, width, available) {
-                drop(rows);
-                let cache = decoded.map(DecodedBatch::into_cache);
-                self.pending = Some(PendingSelectBatch {
-                    cache,
-                    batch,
-                    next_row: i,
-                    end_row,
-                });
-                return Ok(true);
+            let mut retried = false;
+            loop {
+                let row = match self.state.cache() {
+                    Some(cache) => match rows.row_cached(i, cache) {
+                        Ok(row) => row,
+                        Err(error)
+                            if !retried
+                                && is_memory_budget(&error)
+                                && self.state.release_cache() =>
+                        {
+                            retried = true;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    },
+                    None => rows.row(i)?,
+                };
+                let current = self
+                    .emitted_bytes
+                    .saturating_add(explicit.written_and_buffered());
+                let available = limit_bytes.saturating_sub(current);
+                if !select_row_fits(&self.state, &row, width, available) {
+                    drop(rows);
+                    let cache = decoded.map(DecodedBatch::into_cache);
+                    self.pending = Some(PendingSelectBatch {
+                        cache,
+                        batch,
+                        next_row: i,
+                        end_row,
+                    });
+                    return Ok(true);
+                }
+                match write_select_row(&mut self.state, &mut explicit, row, width) {
+                    Ok(()) => break,
+                    Err(error)
+                        if !retried
+                            && self.state.has_cache_charge()
+                            && (is_memory_budget(&error) || explicit.recover_memory_refusal()) =>
+                    {
+                        let _ = explicit.recover_memory_refusal();
+                        self.state.release_cache();
+                        retried = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            write_select_row(&mut self.state, &mut explicit, row, width)?;
             self.remaining -= 1;
             if self
                 .emitted_bytes
@@ -859,6 +959,43 @@ fn write_native_select_row(
     }
     out.write_all(b"]")?;
     Ok(())
+}
+
+fn write_batch_select_row(
+    state: &mut SelectState,
+    rows: &mut CursorRows<'_>,
+    i: usize,
+    out: &mut Explicit<'_, '_>,
+    width: usize,
+) -> Result<()> {
+    let mut retried = false;
+    loop {
+        let row = match state.cache() {
+            Some(cache) => match rows.row_cached(i, cache) {
+                Ok(row) => row,
+                Err(error) if !retried && is_memory_budget(&error) && state.release_cache() => {
+                    retried = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
+            None => rows.row(i)?,
+        };
+        match write_select_row(state, out, row, width) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if !retried
+                    && state.has_cache_charge()
+                    && (is_memory_budget(&error) || out.recover_memory_refusal()) =>
+            {
+                let _ = out.recover_memory_refusal();
+                state.release_cache();
+                retried = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn write_select_row(
