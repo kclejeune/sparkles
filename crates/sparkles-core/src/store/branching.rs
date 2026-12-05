@@ -5308,6 +5308,83 @@ mod branch_file_format_tests {
     }
 }
 
+/// Bounded test-only pause gate shared across store concurrency regression tests.
+#[cfg(test)]
+pub(in crate::store) struct BoundedGate {
+    state: std::sync::Mutex<(bool, bool)>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl BoundedGate {
+    pub(in crate::store) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new((false, false)),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    pub(in crate::store) fn enter_and_wait(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = true;
+        self.cv.notify_all();
+        while !g.1 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next, res) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    pub(in crate::store) fn wait_entered(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !g.0 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, res) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if res.timed_out() && !g.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(in crate::store) fn release(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+        self.cv.notify_all();
+    }
+
+    #[must_use]
+    pub(in crate::store) fn release_on_drop(self: &Arc<Self>) -> ReleaseOnDrop {
+        ReleaseOnDrop(Arc::clone(self))
+    }
+}
+
+#[cfg(test)]
+pub(in crate::store) struct ReleaseOnDrop(Arc<BoundedGate>);
+
+#[cfg(test)]
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 #[cfg(test)]
 mod source_tests {
     use super::*;
@@ -9089,7 +9166,7 @@ mod source_tests {
     fn checked_and_forced_branch_retirement_do_not_acquire_opening_under_writer() {
         use crate::branch::DeleteOptions;
         use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
-        use std::sync::{Condvar, Mutex, mpsc};
+        use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
         let make_quad = |s: &str, p: &str, o: &str| {
@@ -9102,67 +9179,6 @@ mod source_tests {
                 GraphName::DefaultGraph,
             )
         };
-
-        struct BoundedGate {
-            state: Mutex<(bool, bool)>,
-            cv: Condvar,
-        }
-        impl BoundedGate {
-            fn new() -> Arc<Self> {
-                Arc::new(Self {
-                    state: Mutex::new((false, false)),
-                    cv: Condvar::new(),
-                })
-            }
-            fn enter_and_wait(&self, timeout: Duration) {
-                let deadline = Instant::now() + timeout;
-                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                g.0 = true;
-                self.cv.notify_all();
-                while !g.1 {
-                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                        break;
-                    };
-                    let (next, res) = self
-                        .cv
-                        .wait_timeout(g, rem)
-                        .unwrap_or_else(|e| e.into_inner());
-                    g = next;
-                    if res.timed_out() {
-                        break;
-                    }
-                }
-            }
-            fn wait_entered(&self, timeout: Duration) -> bool {
-                let deadline = Instant::now() + timeout;
-                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                while !g.0 {
-                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                        return false;
-                    };
-                    let (next, res) = self
-                        .cv
-                        .wait_timeout(g, rem)
-                        .unwrap_or_else(|e| e.into_inner());
-                    g = next;
-                    if res.timed_out() && !g.0 {
-                        return false;
-                    }
-                }
-                true
-            }
-            fn release(&self) {
-                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                g.1 = true;
-                self.cv.notify_all();
-            }
-        }
-        struct ReleaseOnDrop(Arc<BoundedGate>);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                self.0.release();
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let main = Arc::new(Store::open(dir.path(), StoreOptions::default()).unwrap());
@@ -9207,7 +9223,7 @@ mod source_tests {
         );
 
         std::thread::scope(|s| {
-            let _release = ReleaseOnDrop(Arc::clone(&gate_a));
+            let _release = gate_a.release_on_drop();
             let m = Arc::clone(&main);
             let (tx, rx) = mpsc::channel();
             let td = s.spawn(move || {
@@ -9289,7 +9305,7 @@ mod source_tests {
         );
 
         std::thread::scope(|s| {
-            let _release = ReleaseOnDrop(Arc::clone(&gate_b));
+            let _release = gate_b.release_on_drop();
             let m = Arc::clone(&main);
             let (tx, rx) = mpsc::channel();
             let td = s.spawn(move || {

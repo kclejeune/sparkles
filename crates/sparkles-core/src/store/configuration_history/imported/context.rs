@@ -695,7 +695,14 @@ impl Pending {
                     "imported legacy base is missing its original physical assignment",
                 ));
             }
-            verify_legacy_unbound_base(&sources, actual.commit.seq, preparation)?;
+            verify_legacy_unbound_base(
+                sources
+                    .nodes
+                    .iter()
+                    .map(|node| (&node.directory, &node.descriptor.value)),
+                actual.commit.seq,
+                preparation,
+            )?;
         } else {
             native.generation(root, preparation, actual.commit.seq, actual.configuration)?;
         }
@@ -1159,23 +1166,22 @@ pub(super) fn resolve_any_source(
 /// Verify that a pre-cutoff compacted `LegacyUnbound` base at `seq` was genuinely
 /// pre-activation in its original source lineage rather than a downgraded bound
 /// commit or clone creation root.
-fn verify_legacy_unbound_base(
-    sources: &Sources,
+pub(super) fn verify_legacy_unbound_base<'a>(
+    nodes: impl IntoIterator<Item = (&'a documents::Opened, &'a Descriptor)>,
     seq: u64,
     preparation: &Preparation,
 ) -> Result<()> {
     let mut covered_by_source = false;
-    for node in &sources.nodes {
+    for (directory, descriptor) in nodes {
         preparation.check()?;
-        let Some(main_root) = node.descriptor.value.roots.get("main") else {
+        let Some(main_root) = descriptor.roots.get("main") else {
             continue;
         };
         if main_root.head < seq {
             continue;
         }
         covered_by_source = true;
-        let mut header =
-            documents::source_header(&node.directory, &node.descriptor.value, "main", preparation)?;
+        let mut header = documents::source_header(directory, descriptor, "main", preparation)?;
         header.generation_using(
             preparation,
             seq,
