@@ -521,13 +521,32 @@ fn reserve_string_growth(
     Ok(())
 }
 
+fn compact_named_or_blank(s: NamedOrBlankNode) -> NamedOrBlankNode {
+    match s {
+        NamedOrBlankNode::NamedNode(n) => {
+            NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(n.as_str().to_owned()))
+        }
+        NamedOrBlankNode::BlankNode(b) => {
+            NamedOrBlankNode::BlankNode(BlankNode::new_unchecked(b.as_str().to_owned()))
+        }
+    }
+}
+
 /// Rebuild an extra (non-IRI, non-blank-node) `Term` with exact-sized string buffers so
 /// retained heap memory never carries uncharged over-capacity slack.
 fn compact_extra_term(t: Term) -> Term {
     match t {
+        Term::NamedNode(n) => Term::NamedNode(NamedNode::new_unchecked(n.as_str().to_owned())),
+        Term::BlankNode(b) => Term::BlankNode(BlankNode::new_unchecked(b.as_str().to_owned())),
         Term::Literal(l) => {
             let val = l.value().to_owned();
-            if let Some(lang) = l.language() {
+            if let (Some(lang), Some(dir)) = (l.language(), l.direction()) {
+                Term::Literal(Literal::new_directional_language_tagged_literal_unchecked(
+                    val,
+                    lang.to_owned(),
+                    dir,
+                ))
+            } else if let Some(lang) = l.language() {
                 Term::Literal(Literal::new_language_tagged_literal_unchecked(
                     val,
                     lang.to_owned(),
@@ -539,7 +558,18 @@ fn compact_extra_term(t: Term) -> Term {
                 Term::Literal(Literal::new_typed_literal(val, dt))
             }
         }
-        other => other,
+        Term::Triple(tr) => {
+            let oxrdf::Triple {
+                subject,
+                predicate,
+                object,
+            } = *tr;
+            Term::Triple(Box::new(oxrdf::Triple::new(
+                compact_named_or_blank(subject),
+                NamedNode::new_unchecked(predicate.as_str().to_owned()),
+                compact_extra_term(object),
+            )))
+        }
     }
 }
 
@@ -557,8 +587,18 @@ fn extra_term_heap_bytes(t: &Term) -> u64 {
             let lang = l.language().map_or(0, str::len);
             (l.value().len() + dt + lang) as u64
         }
-        #[allow(unreachable_patterns)]
-        _ => 64,
+        Term::Triple(tr) => {
+            let subj = match &tr.subject {
+                NamedOrBlankNode::NamedNode(n) => n.as_str().len() as u64,
+                NamedOrBlankNode::BlankNode(b) => b.as_str().len() as u64,
+            };
+            let pred = tr.predicate.as_str().len() as u64;
+            let obj = extra_term_heap_bytes(&tr.object);
+            (std::mem::size_of::<oxrdf::Triple>() as u64)
+                .saturating_add(subj)
+                .saturating_add(pred)
+                .saturating_add(obj)
+        }
     }
 }
 
@@ -649,20 +689,32 @@ impl ParentTable {
         &self.key_arena[self.key_offsets[id]..self.key_offsets[id + 1]]
     }
 
-    fn find_tuple(&self, encoded: &[u8], hash: u64) -> Option<u32> {
+    fn find_tuple(
+        &self,
+        encoded: &[u8],
+        hash: u64,
+        check: Option<&super::Check>,
+    ) -> Result<Option<u32>> {
         if self.buckets.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mask = self.buckets.len() - 1;
         let mut slot = (hash as usize) & mask;
+        let mut scanned = 0u64;
         loop {
+            scanned += 1;
+            if scanned.is_multiple_of(4096)
+                && let Some(c) = check
+            {
+                c()?;
+            }
             let entry = self.buckets[slot];
             if entry == EMPTY_SLOT {
-                return None;
+                return Ok(None);
             }
             let idx = entry as usize;
             if self.key_hashes[idx] == hash && self.tuple_bytes(idx) == encoded {
-                return Some(entry);
+                return Ok(Some(entry));
             }
             slot = (slot + 1) & mask;
         }
@@ -696,18 +748,22 @@ impl ParentTable {
         self.charge.reserve(new_bytes, desc, row_no)?;
         let mut new_buckets = vec![EMPTY_SLOT; new_cap];
         let mask = new_cap - 1;
+        let mut scanned = 0u64;
         for (id, &hash) in self.key_hashes.iter().enumerate() {
-            if id > 0
-                && (id & 4095) == 0
-                && let Some(c) = check
-                && let Err(err) = c()
-            {
-                drop(new_buckets);
-                self.charge.release(new_bytes);
-                return Err(err);
-            }
             let mut slot = (hash as usize) & mask;
-            while new_buckets[slot] != EMPTY_SLOT {
+            loop {
+                scanned += 1;
+                if scanned.is_multiple_of(4096)
+                    && let Some(c) = check
+                    && let Err(err) = c()
+                {
+                    drop(new_buckets);
+                    self.charge.release(new_bytes);
+                    return Err(err);
+                }
+                if new_buckets[slot] == EMPTY_SLOT {
+                    break;
+                }
                 slot = (slot + 1) & mask;
             }
             new_buckets[slot] = id as u32;
@@ -727,7 +783,7 @@ impl ParentTable {
         check: Option<&super::Check>,
     ) -> Result<u32> {
         let hash = hash_tuple(encoded);
-        if let Some(id) = self.find_tuple(encoded, hash) {
+        if let Some(id) = self.find_tuple(encoded, hash, check)? {
             return Ok(id);
         }
         let id = self.key_hashes.len();
@@ -741,6 +797,18 @@ impl ParentTable {
             || ((id as u64) + 1).saturating_mul(10) > (self.buckets.len() as u64).saturating_mul(7)
         {
             self.grow_buckets(desc, row_no, check)?;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        let mut scanned = 0u64;
+        while self.buckets[slot] != EMPTY_SLOT {
+            scanned += 1;
+            if scanned.is_multiple_of(4096)
+                && let Some(c) = check
+            {
+                c()?;
+            }
+            slot = (slot + 1) & mask;
         }
         let offsets_add = if self.key_offsets.is_empty() { 2 } else { 1 };
         reserve_vec_growth(
@@ -768,11 +836,6 @@ impl ParentTable {
         self.key_hashes.push(hash);
         self.heads_tails.push((EMPTY_SLOT, EMPTY_SLOT));
 
-        let mask = self.buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-        while self.buckets[slot] != EMPTY_SLOT {
-            slot = (slot + 1) & mask;
-        }
         self.buckets[slot] = id as u32;
         Ok(id as u32)
     }
@@ -939,7 +1002,7 @@ impl ParentTable {
         mut f: impl FnMut(Term) -> Result<bool>,
     ) -> Result<()> {
         let hash = hash_tuple(encoded);
-        let Some(tuple_id) = self.find_tuple(encoded, hash) else {
+        let Some(tuple_id) = self.find_tuple(encoded, hash, check)? else {
             return Ok(());
         };
         let mut cur = self.heads_tails[tuple_id as usize].0;
@@ -2428,5 +2491,115 @@ mod tests {
         );
         drop(table2);
         assert_eq!(tracker2.used(), 0);
+    }
+
+    #[test]
+    fn bucket_collision_scans_in_find_tuple_and_grow_buckets_honor_cancellation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Construct a single contiguous 5,000-slot collision cluster sharing hash 0.
+        let tracker = MemoryTracker::new(None);
+        let mut table = ParentTable::with_tracker(Rc::clone(&tracker));
+        table.buckets = vec![EMPTY_SLOT; 8192];
+        table.charge.reserve(8192 * 4, "join", 1).unwrap();
+        table.key_offsets.push(0);
+        for i in 0..5000usize {
+            let k = encode_fields(&[Some(&format!("c{i}"))]);
+            table.key_arena.extend_from_slice(&k);
+            table.key_offsets.push(table.key_arena.len());
+            table.key_hashes.push(0);
+            table.heads_tails.push((EMPTY_SLOT, EMPTY_SLOT));
+            table.buckets[i] = i as u32;
+        }
+        let used_before = tracker.used();
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&cancelled);
+        let check: super::super::Check = Arc::new(move || {
+            if flag.load(Ordering::Relaxed) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+
+        // 1. find_tuple scanning past 4,096 colliding slots cancels cleanly.
+        let missing = encode_fields(&[Some("missing")]);
+        let res = table.find_tuple(&missing, 0, Some(&check));
+        assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
+
+        // 2. grow_buckets inner collision scan cancels cleanly and releases peak charge.
+        let res = table.grow_buckets("join", 5001, Some(&check));
+        assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
+        assert_eq!(table.buckets.len(), 8192);
+        assert_eq!(tracker.used(), used_before);
+
+        drop(table);
+        assert_eq!(tracker.used(), 0);
+    }
+
+    #[test]
+    fn compact_extra_term_preserves_directional_literals_and_charges_nested_triples() {
+        let mut big_val = String::with_capacity(4096);
+        big_val.push_str("مرحبا");
+        let mut big_lang = String::with_capacity(4096);
+        big_lang.push_str("ar");
+        let dir_lit = Term::Literal(Literal::new_directional_language_tagged_literal_unchecked(
+            big_val,
+            big_lang,
+            oxrdf::BaseDirection::Rtl,
+        ));
+
+        let mut big_s = String::with_capacity(4096);
+        big_s.push_str("http://ex.org/s");
+        let mut big_p = String::with_capacity(4096);
+        big_p.push_str("http://ex.org/p");
+        let nested_triple = Term::Triple(Box::new(oxrdf::Triple::new(
+            NamedNode::new_unchecked(big_s),
+            NamedNode::new_unchecked(big_p),
+            dir_lit.clone(),
+        )));
+
+        let expected_dir_bytes = "مرحبا".len() as u64 + "ar".len() as u64;
+        assert_eq!(extra_term_heap_bytes(&dir_lit), expected_dir_bytes);
+        let expected_triple_bytes = (std::mem::size_of::<oxrdf::Triple>() as u64)
+            + "http://ex.org/s".len() as u64
+            + "http://ex.org/p".len() as u64
+            + expected_dir_bytes;
+        assert_eq!(extra_term_heap_bytes(&nested_triple), expected_triple_bytes);
+
+        let tracker = MemoryTracker::new(Some(2048));
+        let mut table = ParentTable::with_tracker(Rc::clone(&tracker));
+        let mut row_terms = vec![dir_lit, nested_triple];
+        let range = table.push_terms(&mut row_terms, "join", 1).unwrap();
+        let key = encode_fields(&[Some("k")]);
+        let tid = table.intern_tuple(&key, "join", 1, None).unwrap();
+        table.link_terms(tid, range, "join", 1).unwrap();
+
+        let mut out = Vec::new();
+        table.probe(&key, &mut out);
+        assert_eq!(out.len(), 2);
+        match &out[0] {
+            Term::Literal(l) => {
+                assert_eq!(l.value(), "مرحبا");
+                assert_eq!(l.language(), Some("ar"));
+                assert_eq!(l.direction(), Some(oxrdf::BaseDirection::Rtl));
+            }
+            other => panic!("expected directional literal, got {other:?}"),
+        }
+        match &out[1] {
+            Term::Triple(tr) => {
+                assert_eq!(
+                    tr.subject,
+                    NamedNode::new_unchecked("http://ex.org/s").into()
+                );
+                assert_eq!(tr.predicate, NamedNode::new_unchecked("http://ex.org/p"));
+                assert_eq!(tr.object, out[0]);
+            }
+            other => panic!("expected nested triple term, got {other:?}"),
+        }
+        drop(table);
+        assert_eq!(tracker.used(), 0);
     }
 }
