@@ -236,6 +236,77 @@ fn graph_name(snap: &Snapshot, g: Id) -> Option<String> {
     }
 }
 
+/// Whether a CRS84 envelope `[min_lon, min_lat, max_lon, max_lat]` is finite and lies
+/// within valid WGS 84 geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+#[inline]
+pub(crate) fn wgs84_box_in_bounds(b: [f64; 4]) -> bool {
+    b[0].is_finite()
+        && b[1].is_finite()
+        && b[2].is_finite()
+        && b[3].is_finite()
+        && b[0] >= -180.0
+        && b[2] <= 180.0
+        && b[1] >= -90.0
+        && b[3] <= 90.0
+}
+
+/// Flag bit on [`SlotCert`]: every in-scope base quad on this predicate slot (including
+/// non-vocab inline values, IRIs, blank nodes, non-geometry literals, and skipped
+/// geometries) was indexed as a non-pair `Slot::Geom` entry, and every coordinate of
+/// every such entry (including polygon/multipolygon interior rings and geometry
+/// collections) is non-empty WGS 84 (`CrsId::is_wgs84`), finite, and within valid
+/// geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+///
+/// Uses bit 1 so earlier v4 sidecars written with bit 0 (prior to full-coordinate bounds
+/// certification) are strictly refused and rebuilt.
+pub(crate) const SLOT_CERT_CLEAN_WGS84_BOUNDED: u32 = 1 << 1;
+const SLOT_CERT_FLAGS_MASK: u32 = SLOT_CERT_CLEAN_WGS84_BOUNDED;
+/// Bytes of one [`SlotCert`] record in `rtree.spkg` (v4).
+const SLOT_CERT_BYTES: usize = 16;
+
+/// Per-predicate-slot base completeness and WGS 84 certificate persisted in
+/// `rtree.spkg` (v4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlotCert {
+    /// Total in-scope base quads for this predicate slot (including non-vocab inline
+    /// terms, non-geometry literals, IRIs, blank nodes, and skipped geometries).
+    pub total_in_scope: u64,
+    /// Maximum vertex count across all indexed non-pair base geometries on this slot.
+    pub max_vertices: u32,
+    /// Certificate flags (`SLOT_CERT_CLEAN_WGS84_BOUNDED`).
+    pub flags: u32,
+}
+
+impl SlotCert {
+    #[inline]
+    pub(crate) fn is_clean_wgs84(self) -> bool {
+        self.flags & SLOT_CERT_CLEAN_WGS84_BOUNDED != 0
+    }
+
+    /// Strict validation of a persisted [`SlotCert`] against its slot's indexed row
+    /// count and configuration limits.
+    pub(crate) fn is_valid(self, slot_rows: u64, cfg_max_vertices: u32) -> bool {
+        if (self.flags & !SLOT_CERT_FLAGS_MASK) != 0 {
+            return false;
+        }
+        if self.max_vertices > cfg_max_vertices {
+            return false;
+        }
+        if self.is_clean_wgs84() {
+            if self.total_in_scope != slot_rows {
+                return false;
+            }
+            if self.total_in_scope == 0 && self.max_vertices != 0 {
+                return false;
+            }
+            if self.total_in_scope > 0 && self.max_vertices == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// The base of one generation under one configuration: rows, tree and column.
 pub(crate) struct GeoBase {
     /// `Generation::uid`
@@ -250,6 +321,8 @@ pub(crate) struct GeoBase {
     pub column: Column,
     /// base rows per predicate slot
     pub slot_rows: Vec<u64>,
+    /// per-predicate-slot completeness and WGS 84 certificates
+    pub slot_certs: Vec<SlotCert>,
     pub built_ms: f64,
     /// base rows that are W3C Basic Geo points
     pub pair_rows: u64,
@@ -270,11 +343,18 @@ impl GeoBase {
             tree: None,
             column: Column::empty(),
             slot_rows: vec![0; cfg.predicates.len()],
+            slot_certs: vec![SlotCert::default(); cfg.predicates.len()],
             built_ms: 0.0,
             pair_rows: 0,
             opened: false,
             files_bytes: 0,
         }
+    }
+
+    /// The completeness and WGS 84 certificate for predicate slot `slot`.
+    #[inline]
+    pub(crate) fn slot_cert(&self, slot: u16) -> Option<SlotCert> {
+        self.slot_certs.get(usize::from(slot)).copied()
     }
 
     /// Memory of rows, tree and column (what is read from files in place excluded).
@@ -285,6 +365,7 @@ impl GeoBase {
     fn tree_bytes(&self) -> u64 {
         self.rows.heap_bytes()
             + (self.skipped.len() * std::mem::size_of::<Row>()) as u64
+            + (self.slot_certs.len() * std::mem::size_of::<SlotCert>()) as u64
             + tree_bytes(&self.tree)
     }
 
@@ -332,6 +413,12 @@ impl GeoBase {
                 }
                 for n in &self.slot_rows {
                     sink.put(&n.to_le_bytes())?;
+                }
+                debug_assert_eq!(self.slot_certs.len(), self.slot_rows.len());
+                for cert in &self.slot_certs {
+                    sink.put(&cert.total_in_scope.to_le_bytes())?;
+                    sink.put(&cert.max_vertices.to_le_bytes())?;
+                    sink.put(&cert.flags.to_le_bytes())?;
                 }
                 sink.put(tree)?;
                 sink.align()?;
@@ -383,12 +470,13 @@ impl GeoBase {
         let sections = (|| {
             let skipped_at = n.checked_mul(32)?;
             let slots_at = skipped_at.checked_add(m.checked_mul(32)?)?;
-            let tree_at = slots_at.checked_add(k.checked_mul(8)?)?;
+            let certs_at = slots_at.checked_add(k.checked_mul(8)?)?;
+            let tree_at = certs_at.checked_add(k.checked_mul(SLOT_CERT_BYTES)?)?;
             let pairs_at = persist::pad8(tree_at.checked_add(t)?);
             let end = pairs_at.checked_add(w.checked_mul(PAIR_BYTES)?)?;
-            (end == rt.data().len()).then_some((skipped_at, slots_at, tree_at, pairs_at))
+            (end == rt.data().len()).then_some((skipped_at, slots_at, certs_at, tree_at, pairs_at))
         })();
-        let Some((skipped_at, slots_at, tree_at, pairs_at)) = sections else {
+        let Some((skipped_at, slots_at, certs_at, tree_at, pairs_at)) = sections else {
             return Err(bad("data sections have the wrong length"));
         };
         let rows = Rows::mapped(rt.clone(), 0, n).ok_or_else(|| bad("misaligned rows"))?;
@@ -406,12 +494,56 @@ impl GeoBase {
                 }
             })
             .collect();
-        let slot_rows: Vec<u64> = rt.data()[slots_at..tree_at]
+        let slot_rows: Vec<u64> = rt.data()[slots_at..certs_at]
             .as_chunks::<8>()
             .0
             .iter()
             .map(|b| u64::from_le_bytes(*b))
             .collect();
+        let mut seen_iris = rustc_hash::FxHashSet::default();
+        let mut dup_iris = rustc_hash::FxHashSet::default();
+        for iri in &cfg.predicates {
+            if !seen_iris.insert(iri.as_str()) {
+                dup_iris.insert(iri.as_str());
+            }
+        }
+        let mut slot_certs = Vec::with_capacity(k);
+        for (si, b) in rt.data()[certs_at..tree_at]
+            .as_chunks::<SLOT_CERT_BYTES>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let cert = SlotCert {
+                total_in_scope: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+                max_vertices: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+                flags: u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            };
+            if !cert.is_valid(slot_rows[si], cfg.max_vertices) {
+                return Err(bad("damaged slot certificates"));
+            }
+            if cert.is_clean_wgs84()
+                && (dup_iris.contains(cfg.predicates[si].as_str())
+                    || (cfg.wgs84 && cfg.predicates[si] == wgs84::LAT))
+            {
+                return Err(bad("damaged slot certificates"));
+            }
+            slot_certs.push(cert);
+        }
+        if !skipped.is_empty() {
+            let mut skipped_preds = rustc_hash::FxHashSet::default();
+            for r in &skipped {
+                skipped_preds.insert(r.p);
+            }
+            for (si, iri) in cfg.predicates.iter().enumerate() {
+                if slot_certs[si].is_clean_wgs84()
+                    && let Ok(v) = snap.generation.vocab.find(&crate::id::iri_key(iri))
+                    && skipped_preds.contains(&Id::vocab(v).0)
+                {
+                    return Err(bad("damaged slot certificates"));
+                }
+            }
+        }
         let tree = match n {
             0 if t == 0 => None,
             0 => return Err(bad("a tree without rows")),
@@ -453,6 +585,7 @@ impl GeoBase {
             tree,
             column,
             slot_rows,
+            slot_certs,
             built_ms: t0.elapsed().as_secs_f64() * 1000.0,
             pair_rows: w as u64,
             opened: true,
@@ -514,8 +647,20 @@ pub(crate) fn build_base(
     if n * row_bytes > ctl.budget {
         return Err(over_budget(ctl.budget, n * row_bytes));
     }
+    let mut seen_iris = rustc_hash::FxHashSet::default();
+    let mut dup_iris = rustc_hash::FxHashSet::default();
+    for iri in &cfg.predicates {
+        if !seen_iris.insert(iri.as_str()) {
+            dup_iris.insert(iri.as_str());
+        }
+    }
+    let mut total_in_scope = vec![0u64; cfg.predicates.len()];
+    let mut indexed_non_pair = vec![0u64; cfg.predicates.len()];
+    let mut max_vertices = vec![0u32; cfg.predicates.len()];
+    let mut all_wgs84 = vec![true; cfg.predicates.len()];
     let mut rows: Vec<Row> = Vec::with_capacity(n as usize);
-    for &(p, _) in &preds {
+    for &(p, slot) in &preds {
+        let si = usize::from(slot);
         perm.for_each_range(&snap.cache, &[p], |b, s, e| {
             if (ctl.cancel)() {
                 return Err(Error::Cancelled);
@@ -523,6 +668,7 @@ pub(crate) fn build_base(
             for i in s..e {
                 let k = b.key(i);
                 if lookup.graph(Id(k[3]), snap, cfg) {
+                    total_in_scope[si] += 1;
                     rows.push(Row {
                         s: k[1],
                         p: k[0],
@@ -579,8 +725,48 @@ pub(crate) fn build_base(
     });
     for r in &rows {
         if let Some(&(_, slot)) = preds.iter().find(|(p, _)| *p == r.p) {
-            base.slot_rows[slot as usize] += 1;
+            base.slot_rows[usize::from(slot)] += 1;
         }
+        if !wgs84::is_pair(r.o)
+            && let Some(e) = column.base_entry(r.o)
+        {
+            let verts = e.vertices();
+            let valid_wgs84 = e.crs().known().is_some_and(|c| c.is_wgs84())
+                && e.meta()
+                    .is_some_and(|m| !m.is_empty() && m.wgs84_in_bounds())
+                && verts > 0
+                && wgs84_box_in_bounds(e.bbox84());
+            for &(p, slot) in &preds {
+                if p != r.p {
+                    continue;
+                }
+                let si = usize::from(slot);
+                max_vertices[si] = max_vertices[si].max(verts);
+                if !dup_iris.contains(cfg.predicates[si].as_str()) {
+                    indexed_non_pair[si] += 1;
+                    if !valid_wgs84 {
+                        all_wgs84[si] = false;
+                    }
+                }
+            }
+        }
+    }
+    for (si, iri) in cfg.predicates.iter().enumerate() {
+        let duplicated = dup_iris.contains(iri.as_str());
+        let pair_collision = cfg.wgs84 && iri == wgs84::LAT;
+        let clean = !duplicated
+            && !pair_collision
+            && indexed_non_pair[si] == total_in_scope[si]
+            && all_wgs84[si];
+        base.slot_certs[si] = SlotCert {
+            total_in_scope: total_in_scope[si],
+            max_vertices: max_vertices[si],
+            flags: if clean {
+                SLOT_CERT_CLEAN_WGS84_BOUNDED
+            } else {
+                0
+            },
+        };
     }
     if (ctl.cancel)() {
         return Err(Error::Cancelled);
@@ -1257,5 +1443,66 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn slot_cert_validation_refuses_unknown_flags_and_inconsistencies() {
+        let ok = SlotCert {
+            total_in_scope: 10,
+            max_vertices: 4,
+            flags: SLOT_CERT_CLEAN_WGS84_BOUNDED,
+        };
+        assert!(ok.is_valid(10, 100));
+        assert!(
+            !ok.is_valid(9, 100),
+            "clean cert must match slot_rows exactly"
+        );
+        assert!(
+            !ok.is_valid(10, 3),
+            "max_vertices above config limit must be rejected"
+        );
+        let empty_ok = SlotCert {
+            total_in_scope: 0,
+            max_vertices: 0,
+            flags: SLOT_CERT_CLEAN_WGS84_BOUNDED,
+        };
+        assert!(empty_ok.is_valid(0, 100));
+        let empty_bad_verts = SlotCert {
+            total_in_scope: 0,
+            max_vertices: 1,
+            flags: SLOT_CERT_CLEAN_WGS84_BOUNDED,
+        };
+        assert!(!empty_bad_verts.is_valid(0, 100));
+        let populated_zero_verts = SlotCert {
+            total_in_scope: 10,
+            max_vertices: 0,
+            flags: SLOT_CERT_CLEAN_WGS84_BOUNDED,
+        };
+        assert!(
+            !populated_zero_verts.is_valid(10, 100),
+            "populated clean slot must have max_vertices > 0"
+        );
+        // Earlier pre-bounds v4 bit (1 << 0) must be rejected so older sidecars rebuild.
+        let legacy_bit = SlotCert {
+            total_in_scope: 10,
+            max_vertices: 1,
+            flags: 1 << 0,
+        };
+        assert!(
+            !legacy_bit.is_valid(10, 100),
+            "pre-bounds v4 flag bit 0 must be refused"
+        );
+        let unknown_flag = SlotCert {
+            total_in_scope: 10,
+            max_vertices: 1,
+            flags: SLOT_CERT_CLEAN_WGS84_BOUNDED | (1 << 2),
+        };
+        assert!(!unknown_flag.is_valid(10, 100));
+        let uncertified = SlotCert {
+            total_in_scope: 10,
+            max_vertices: 4,
+            flags: 0,
+        };
+        assert!(uncertified.is_valid(8, 100));
     }
 }

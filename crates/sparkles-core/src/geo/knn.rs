@@ -18,10 +18,13 @@
 //! them.
 
 use super::GeomRef;
-use super::column::{Slot, classify_controlled, round_out};
+use super::column::{
+    ColumnEntry, Slot, classify_controlled, round_out, wgs84_all_coords_in_bounds,
+};
 use super::config::DistanceModel;
 use super::exec::{Counters, config, state};
 use super::geom::Geom;
+use super::index::wgs84_box_in_bounds;
 use super::ops::{distance, in_crs};
 use super::search::{self, Rechecked, SearchStats};
 use super::tree::PackedTree;
@@ -32,12 +35,12 @@ use crate::sparql::ctx::{Charge, Ctx};
 use crate::sparql::exec::{PlanInfo, execute_materialized};
 use crate::sparql::expr::{Expr, Row, ebv, eval};
 use crate::sparql::geojoin::{SpatialKnnJoinSpec, SpatialKnnSpec};
-use crate::sparql::geopf::{ScanShape, number};
-use crate::sparql::plan::{Kind, Node, PathEnd};
+use crate::sparql::geopf::{ScanShape, number, scope_covers};
+use crate::sparql::plan::{GraphFilter, Kind, Node, PathEnd, ScanSpec};
 use crate::sparql::table::Materialized;
 use crate::sparql::table::{Table, VarId};
 use crate::sparql::value::{Value, order_cmp};
-use crate::store::Chunk;
+use crate::store::{Chunk, Delta};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
@@ -310,8 +313,8 @@ pub(crate) fn rows_without_distance(
     )
 }
 
-/// [`rows_without_distance`] with pre-admission of `memo`, `rechecked`, output rows, and
-/// the returned exclusion set before capacity growth.
+/// [`rows_without_distance`] with pre-admission of `memo`, `rechecked`, cached query
+/// transforms, output rows, and the returned exclusion set before capacity growth.
 pub(crate) fn rows_without_distance_charged(
     ctx: &Ctx,
     spec: &SpatialKnnSpec,
@@ -326,6 +329,88 @@ pub(crate) fn rows_without_distance_charged(
         #[cfg(test)]
         |_| {},
     )
+}
+
+/// Whether an indexed `ColumnEntry` is proven to have a transform-free, error-free,
+/// finite distance to `q` on the WGS 84 subset without decoding its geometry coordinates.
+///
+/// `q_in_bounds` must be precomputed once per scan via [`wgs84_all_coords_in_bounds`].
+#[inline]
+fn entry_proven_measurable_wgs84(
+    entry: &ColumnEntry,
+    q: &Geom,
+    q_in_bounds: bool,
+    op_vertices: u64,
+) -> bool {
+    q_in_bounds
+        && entry.crs().known().is_some_and(|c| c.is_wgs84())
+        && entry
+            .meta()
+            .is_some_and(|m| !m.is_empty() && m.wgs84_in_bounds())
+        && wgs84_box_in_bounds(entry.bbox84())
+        && u64::from(entry.vertices()).saturating_add(u64::from(q.vertices)) <= op_vertices
+}
+
+/// Whether the snapshot's spatial index base certifies that every in-scope base quad on
+/// `pred` is a non-empty, full-coordinate in-bounds WGS 84 geometry whose distance to `q`
+/// is transform-free, finite, and within `ctx.geo.op_vertices()`.
+fn base_proven_clean_wgs84_with(
+    ctx: &Ctx,
+    pred: Id,
+    q: &Geom,
+    q_in_bounds: bool,
+    graph: &GraphFilter,
+) -> Result<bool> {
+    if !q_in_bounds {
+        return Ok(false);
+    }
+    let snap = &*ctx.snap;
+    let Some(view) = snap.geo.as_deref() else {
+        return Ok(false);
+    };
+    let Some(base) = view.usable() else {
+        return Ok(false);
+    };
+    if base.generation != snap.generation.uid {
+        return Ok(false);
+    }
+    if Some(pred) == search::wgs84_lat(snap) {
+        return Ok(false);
+    }
+    let Some(slot) = view.predicate_slot(pred) else {
+        return Ok(false);
+    };
+    let Some(cert) = base.slot_cert(slot) else {
+        return Ok(false);
+    };
+    if !cert.is_clean_wgs84() {
+        return Ok(false);
+    }
+    if u64::from(cert.max_vertices).saturating_add(u64::from(q.vertices)) > ctx.geo.op_vertices() {
+        return Ok(false);
+    }
+    scope_covers(&view.config, graph, ctx)
+}
+
+/// Whether `scan` on `pred` is proven to have zero distance-error rows against `q` on the
+/// WGS 84 fast path without scanning the base or decoding geometry coordinates.
+///
+/// Requires both a certified WGS 84 base slot and zero live delta insertions matching
+/// `scan.prefix` (triple access masks are reconciled through `snap.delta.ins` / `del`).
+pub(crate) fn scan_proven_error_free_wgs84(
+    ctx: &Ctx,
+    scan: &ScanSpec,
+    pred: Id,
+    q: &Geom,
+    graph: &GraphFilter,
+) -> Result<bool> {
+    let q_in_bounds = wgs84_all_coords_in_bounds(q);
+    if !base_proven_clean_wgs84_with(ctx, pred, q, q_in_bounds, graph)? {
+        return Ok(false);
+    }
+    let lo = crate::index::pad(&scan.prefix, 0);
+    let hi = crate::index::pad(&scan.prefix, u64::MAX);
+    Ok(!ctx.snap.delta.ins[scan.perm.index()].intersects(lo..=hi))
 }
 
 fn rows_without_distance_inner(
@@ -343,16 +428,38 @@ fn rows_without_distance_inner(
         }
     }
     let snap = &*ctx.snap;
+    let scan = &spec.scan;
+    // Compute the constant's full-coordinate WGS 84 bounds qualification once per scan.
+    let q_wgs84 = spec.q.crs.known().is_some_and(|c| c.is_wgs84());
+    let q_in_bounds = wgs84_all_coords_in_bounds(&spec.q);
+    let base_clean = ScanShape::of(scan)
+        .filter(|shape| shape.pred == spec.pred)
+        .map(|shape| {
+            let gf = shape.graph_filter(scan);
+            base_proven_clean_wgs84_with(ctx, spec.pred, &spec.q, q_in_bounds, &gf)
+        })
+        .transpose()?
+        .unwrap_or(false);
+    let lo = crate::index::pad(&scan.prefix, 0);
+    let hi = crate::index::pad(&scan.prefix, u64::MAX);
+    if base_clean && !snap.delta.ins[scan.perm.index()].intersects(lo..=hi) {
+        return Ok((Vec::new(), FxHashSet::default()));
+    }
     let base = snap.geo.as_deref().and_then(|v| v.base.clone());
     let cfg = config(ctx);
-    let scan = &spec.scan;
     let order = scan.perm.order();
     let col = |c: usize| order.iter().position(|&x| x == c).unwrap_or(usize::MAX);
     let (sc, oc, gc) = (col(S), col(O), col(G));
     let mut test = Measurable {
         q: &spec.q,
+        q_wgs84,
+        q_in_bounds,
+        q_as_wgs84: None,
+        q_as_wgs84_bytes: 0,
         w_first: spec.w_first,
         op_vertices: ctx.geo.op_vertices(),
+        model: cfg.distance,
+        metres_per_unit: spec.metres_per_unit,
         crs: FxHashMap::default(),
     };
     let mut rechecked = Rechecked::new(ctx)?;
@@ -364,12 +471,14 @@ fn rows_without_distance_inner(
     let mut last: Option<[u64; 3]> = None;
     let mut n = 0usize;
     let mut err = None;
-    let bytes_for = |out_cap: usize, memo_cap: usize, re_bytes: u64, taken_cap: usize| -> u64 {
-        (out_cap as u64 * size_of::<[Id; 3]>() as u64)
-            .saturating_add(memo_cap as u64 * (size_of::<u64>() + size_of::<bool>() + 1) as u64)
-            .saturating_add(re_bytes)
-            .saturating_add(taken_cap as u64 * (size_of::<Id>() + 1) as u64)
-    };
+    let bytes_for =
+        |out_cap: usize, memo_cap: usize, re_bytes: u64, taken_cap: usize, q84_bytes: u64| -> u64 {
+            (out_cap as u64 * size_of::<[Id; 3]>() as u64)
+                .saturating_add(memo_cap as u64 * (size_of::<u64>() + size_of::<bool>() + 1) as u64)
+                .saturating_add(re_bytes)
+                .saturating_add(taken_cap as u64 * (size_of::<Id>() + 1) as u64)
+                .saturating_add(q84_bytes)
+        };
     let mut row = |k: [u64; 4]| -> Result<()> {
         n += 1;
         if n.is_multiple_of(4096) {
@@ -398,42 +507,110 @@ fn rows_without_distance_inner(
         let bad = if let Some(&cached) = memo.get(&o.0) {
             cached
         } else {
+            let memo_admitted_cap = next_cap(memo.len(), memo.capacity(), 1);
             if memo.len() == memo.capacity() {
                 admit(bytes_for(
                     out.capacity(),
-                    next_cap(memo.len(), memo.capacity(), 1),
+                    memo_admitted_cap,
                     rechecked.retained_bytes(),
                     0,
+                    test.retained_bytes(),
                 ))?;
             }
             let is_bad = if !matches!(o.tag(), Tag::Vocab | Tag::Delta) {
                 true
+            } else if let Some(slot) = base.as_ref().and_then(|b| b.column.get(o.0)) {
+                match &slot {
+                    Slot::Geom(e)
+                        if entry_proven_measurable_wgs84(
+                            e,
+                            &spec.q,
+                            q_in_bounds,
+                            test.op_vertices,
+                        ) =>
+                    {
+                        false
+                    }
+                    Slot::Geom(e) => match e.geom(snap).ok() {
+                        Some(g) => {
+                            #[cfg(test)]
+                            observe(&g);
+                            !test.measurable(&g, &mut |q84_bytes| {
+                                admit(bytes_for(
+                                    out.capacity(),
+                                    memo_admitted_cap,
+                                    rechecked.retained_bytes(),
+                                    0,
+                                    q84_bytes,
+                                ))
+                            })?
+                        }
+                        None => true,
+                    },
+                    s if s.rechecked() => {
+                        if rechecked.needs_growth(o.0) {
+                            admit(bytes_for(
+                                out.capacity(),
+                                memo_admitted_cap,
+                                rechecked.projected_bytes_after_insert(),
+                                0,
+                                test.retained_bytes(),
+                            ))?;
+                        }
+                        match rechecked.entry(o.0)?.and_then(|e| e.geom(snap).ok()) {
+                            Some(g) => {
+                                #[cfg(test)]
+                                observe(&g);
+                                !test.measurable(&g, &mut |q84_bytes| {
+                                    admit(bytes_for(
+                                        out.capacity(),
+                                        memo_admitted_cap,
+                                        rechecked.retained_bytes(),
+                                        0,
+                                        q84_bytes,
+                                    ))
+                                })?
+                            }
+                            None => true,
+                        }
+                    }
+                    _ => true,
+                }
             } else {
                 let parse_charge = ctx.charge(0)?;
-                let slot = match base.as_ref().and_then(|b| b.column.get(o.0)) {
-                    Some(slot) => slot,
-                    None => classify_controlled(ctx, o, &cfg, false, &parse_charge)?,
-                };
+                let slot = classify_controlled(ctx, o, &cfg, false, &parse_charge)?;
                 let geom = match &slot {
                     Slot::Geom(e) => e.geom(snap).ok(),
                     s if s.rechecked() => {
                         if rechecked.needs_growth(o.0) {
                             admit(bytes_for(
                                 out.capacity(),
-                                memo.capacity(),
+                                memo_admitted_cap,
                                 rechecked.projected_bytes_after_insert(),
                                 0,
+                                test.retained_bytes(),
                             ))?;
                         }
                         rechecked.entry(o.0)?.and_then(|e| e.geom(snap).ok())
                     }
                     _ => None,
                 };
-                let bad = geom.is_none_or(|g| {
-                    #[cfg(test)]
-                    observe(&g);
-                    !test.measurable(&g)
-                });
+                let bad = match geom {
+                    Some(g) => {
+                        #[cfg(test)]
+                        observe(&g);
+                        !test.measurable(&g, &mut |q84_bytes| {
+                            admit(bytes_for(
+                                out.capacity(),
+                                memo_admitted_cap,
+                                rechecked.retained_bytes(),
+                                0,
+                                q84_bytes,
+                            ))
+                        })?
+                    }
+                    None => true,
+                };
                 drop(parse_charge);
                 bad
             };
@@ -451,28 +628,39 @@ fn rows_without_distance_inner(
                     memo.capacity(),
                     rechecked.retained_bytes(),
                     0,
+                    test.retained_bytes(),
                 ))?;
             }
             out.push([s, o, g.unwrap_or(Id::DEFAULT_GRAPH)]);
         }
         Ok(())
     };
-    snap.scan(scan.perm, &scan.prefix, |c| {
-        let r = match c {
-            Chunk::Block(b, s, e) => (s..e).try_for_each(|i| row(b.key(i))),
-            Chunk::Row(k) => row(k),
-        };
-        match r {
-            Ok(()) => Ok(true),
-            Err(e) => {
-                err = Some(e);
-                Ok(false)
-            }
+    if base_clean {
+        // The base is certified clean WGS 84 within `op_vertices`; only live delta
+        // insertions matching `scan.prefix` can contain error rows.
+        for k in Delta::key_range(&snap.delta.ins[scan.perm.index()], lo, hi) {
+            row(*k)?;
         }
-    })?;
-    if let Some(e) = err {
-        return Err(e);
+    } else {
+        snap.scan(scan.perm, &scan.prefix, |c| {
+            let r = match c {
+                Chunk::Block(b, s, e) => (s..e).try_for_each(|i| row(b.key(i))),
+                Chunk::Row(k) => row(k),
+            };
+            match r {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    err = Some(e);
+                    Ok(false)
+                }
+            }
+        })?;
+        if let Some(e) = err {
+            return Err(e);
+        }
     }
+    // Release any cached transformed query geometry before sizing `taken`.
+    drop(test);
     let taken_cap = if bad_lits == 0 {
         0
     } else {
@@ -483,6 +671,7 @@ fn rows_without_distance_inner(
         memo.capacity(),
         rechecked.retained_bytes(),
         taken_cap,
+        0,
     ))?;
     let mut taken: FxHashSet<Id> = FxHashSet::default();
     if bad_lits > 0 {
@@ -497,37 +686,123 @@ fn rows_without_distance_inner(
 }
 
 /// Whether the distance between a geometry and the constant can be computed, as the
-/// function computes it: within the operation limit, and with a transform between the
-/// two CRSs in the direction of the call (the first argument's CRS is the frame).
+/// function computes it: within the operation limit, with a transform between the
+/// two CRSs in the direction of the call (the first argument's CRS is the frame), and
+/// with a finite result (for out-of-range geographic coordinates).
 struct Measurable<'a> {
     q: &'a GeomRef,
+    q_wgs84: bool,
+    /// Precomputed once per scan via [`wgs84_all_coords_in_bounds`] when `q_wgs84`.
+    q_in_bounds: bool,
+    /// Lazily cached `in_crs(q, CRS84)` transform and its [`wgs84_all_coords_in_bounds`]
+    /// result when `!q_wgs84`, computed at most once per scan.
+    q_as_wgs84: Option<Option<(Geom, bool)>>,
+    /// Bytes charged to the scan's admission callback for `q_as_wgs84`.
+    q_as_wgs84_bytes: u64,
     w_first: bool,
     op_vertices: u64,
-    /// CRS IRI → whether the constant has a transform into it
+    model: DistanceModel,
+    metres_per_unit: f64,
+    /// Projected CRS IRI → whether the constant has a transform into it
     crs: FxHashMap<String, bool>,
 }
 
 impl Measurable<'_> {
-    fn measurable(&mut self, g: &Geom) -> bool {
-        if g.empty
-            || g.crs.known().is_none()
-            || u64::from(g.vertices) + u64::from(self.q.vertices) > self.op_vertices
-        {
-            return false;
+    fn retained_bytes(&self) -> u64 {
+        self.q_as_wgs84_bytes
+    }
+
+    /// Check measurability for geographic pairs that `distance_m` shifts to WGS 84 via
+    /// `pair_wgs84`: reserves scan-local credit before transforming and caching the query
+    /// constant once per scan, transforms `g` at most once, and skips exact distance
+    /// evaluation whenever both transformed WGS 84 geometries have all coordinates within
+    /// `[-180, 180]` lon and `[-90, 90]` lat.
+    fn measurable_pair_wgs84(
+        &mut self,
+        g: &Geom,
+        g_wgs84: bool,
+        admit_q84: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<bool> {
+        let wgs84 = super::crs::CrsRef::Known(super::crs::CRS84);
+        let (q84, q84_in_bounds): (&Geom, bool) = if self.q_wgs84 {
+            (self.q, self.q_in_bounds)
+        } else {
+            if self.q_as_wgs84.is_none() {
+                let est = self.q.mem_size() as u64;
+                admit_q84(est)?;
+                match in_crs(self.q, &wgs84) {
+                    Ok(cow) => {
+                        let owned = cow.into_owned();
+                        let in_bounds = wgs84_all_coords_in_bounds(&owned);
+                        let actual = owned.mem_size() as u64;
+                        if actual != est {
+                            admit_q84(actual)?;
+                        }
+                        self.q_as_wgs84_bytes = actual;
+                        self.q_as_wgs84 = Some(Some((owned, in_bounds)));
+                    }
+                    Err(_) => {
+                        admit_q84(0)?;
+                        self.q_as_wgs84_bytes = 0;
+                        self.q_as_wgs84 = Some(None);
+                    }
+                }
+            }
+            let Some((q_geom, in_bounds)) = self.q_as_wgs84.as_ref().and_then(|o| o.as_ref())
+            else {
+                return Ok(false);
+            };
+            (q_geom, *in_bounds)
+        };
+        let g84 = if g_wgs84 {
+            std::borrow::Cow::Borrowed(g)
+        } else {
+            match in_crs(g, &wgs84) {
+                Ok(cow) => cow,
+                Err(_) => return Ok(false),
+            }
+        };
+        if q84_in_bounds && wgs84_all_coords_in_bounds(&g84) {
+            return Ok(true);
         }
-        let wgs84 = g.crs.known().is_some_and(|c| c.is_wgs84());
+        let res = if self.w_first {
+            distance::distance_m(&g84, q84, self.model)
+        } else {
+            distance::distance_m(q84, &g84, self.model)
+        };
+        Ok(res.is_ok_and(|m| (m / self.metres_per_unit).is_finite()))
+    }
+
+    fn measurable(
+        &mut self,
+        g: &Geom,
+        admit_q84: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<bool> {
+        if g.empty
+            || self.q.empty
+            || g.crs.known().is_none()
+            || u64::from(g.vertices).saturating_add(u64::from(self.q.vertices)) > self.op_vertices
+        {
+            return Ok(false);
+        }
+        let g_wgs84 = g.crs.known().is_some_and(|c| c.is_wgs84());
         if self.w_first {
-            // the constant into the row's CRS (nothing to do between WGS 84 geographic CRSs)
-            wgs84 || {
+            if g.crs.known().is_some_and(|c| c.is_geographic()) {
+                // `distance_m` shifts both geographic arguments to WGS 84 (`pair_wgs84`).
+                self.measurable_pair_wgs84(g, g_wgs84, admit_q84)
+            } else {
+                // `distance_m` transforms the constant into the row's projected CRS (`pair`).
                 let q = self.q;
-                *self
+                Ok(*self
                     .crs
                     .entry(g.crs.iri().to_string())
-                    .or_insert_with(|| in_crs(q, &g.crs).is_ok())
+                    .or_insert_with(|| in_crs(q, &g.crs).is_ok()))
             }
+        } else if self.q.crs.known().is_some_and(|c| c.is_geographic()) {
+            // `q` is geographic, so `distance_m` shifts both arguments to WGS 84 (`pair_wgs84`).
+            self.measurable_pair_wgs84(g, g_wgs84, admit_q84)
         } else {
-            // the row into the constant's (geographic) CRS
-            wgs84 || in_crs(g, &self.q.crs).is_ok()
+            Ok(in_crs(g, &self.q.crs).is_ok())
         }
     }
 }
@@ -1790,4 +2065,1133 @@ fn spatial_knn_join_cancels_deterministically_at_active_poll_sites() {
         &proj_right,
         true,
     );
+}
+
+#[cfg(test)]
+mod fastpath_tests {
+    use super::*;
+    use crate::geo::GeoConfig;
+    use crate::geo::persist::{self, Header};
+    use crate::index::Perm;
+    use crate::io::{RdfFormat, Source};
+    use crate::sparql::ctx::Optimizations;
+    use crate::sparql::plan::{ActiveGraph, GraphFilter, Planner, ScanSpec};
+    use crate::sparql::{CursorOptions, FallbackPolicy, QueryOptions, query, select_cursor};
+    use crate::store::{Snapshot, Store, StoreOptions};
+    use oxrdf::{NamedNode, Term};
+    use std::sync::Arc;
+
+    const PFX: &str = "PREFIX ex: <http://example.org/> \
+        PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+        PREFIX geof: <http://www.opengis.net/def/function/geosparql/> \
+        PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/> ";
+
+    fn exec_rows(
+        snap: &Arc<Snapshot>,
+        q: &str,
+        spatial_knn: bool,
+        cursor: bool,
+    ) -> Vec<Vec<Option<Term>>> {
+        let full = format!("{PFX}{q}");
+        let mut opt = Optimizations::ALL;
+        opt.spatial_knn = spatial_knn;
+        let opts = QueryOptions {
+            optimizations: Some(opt),
+            no_cache: true,
+            ..Default::default()
+        };
+        if !cursor {
+            return query(snap.clone(), &full, &opts)
+                .unwrap()
+                .test_application_rows();
+        }
+        let mut cur = select_cursor(
+            snap.clone(),
+            &full,
+            &opts,
+            &CursorOptions {
+                batch_rows: 4,
+                fallback: FallbackPolicy::RejectMaterialization,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        while let Some(batch) = cur.next_batch().unwrap() {
+            for i in 0..batch.len() {
+                out.push(batch.row(i).unwrap().values().to_vec());
+            }
+        }
+        out
+    }
+
+    fn assert_knn_parity(snap: &Arc<Snapshot>, q: &str) -> Vec<Vec<Option<Term>>> {
+        let expected = exec_rows(snap, q, false, false);
+        let fast_eager = exec_rows(snap, q, true, false);
+        let fast_cursor = exec_rows(snap, q, true, true);
+        assert_eq!(fast_eager, expected, "eager mismatch for {q}");
+        assert_eq!(fast_cursor, expected, "cursor mismatch for {q}");
+        expected
+    }
+
+    fn find_knn_spec(snap: &Arc<Snapshot>, q: &str) -> Option<SpatialKnnSpec> {
+        fn walk(n: &Node) -> Option<SpatialKnnSpec> {
+            if let Kind::SpatialKnn(sp) = &n.kind {
+                return Some((**sp).clone());
+            }
+            n.children.iter().find_map(walk)
+        }
+        let parsed = spargebra::SparqlParser::new()
+            .parse_query(&format!("{PFX}{q}"))
+            .unwrap();
+        let spargebra::Query::Select {
+            dataset, pattern, ..
+        } = parsed
+        else {
+            panic!("expected SELECT");
+        };
+        let mut ctx = Ctx::new(snap.clone());
+        ctx.geo.set_op_vertices(snap.geo_op_vertices);
+        if let Some(d) = dataset {
+            ctx.dataset.default =
+                Some(d.default.iter().map(|n| ctx.graph_id(n.as_str())).collect());
+            ctx.dataset.named = Some(
+                d.named
+                    .iter()
+                    .flatten()
+                    .map(|n| ctx.graph_id(n.as_str()))
+                    .collect(),
+            );
+        }
+        let plan = Planner::new(&ctx)
+            .plan(&pattern, &ActiveGraph::Default, Vec::new())
+            .unwrap();
+        walk(&plan)
+    }
+
+    fn base_of(snap: &Snapshot) -> Arc<crate::geo::index::GeoBase> {
+        snap.geo
+            .as_deref()
+            .and_then(|v| v.usable())
+            .cloned()
+            .expect("ready geo base")
+    }
+
+    fn load_trig(store: &Store, data: &str) {
+        store
+            .load(&[Source::from_bytes(
+                data.as_bytes().to_vec(),
+                RdfFormat::TriG,
+                None,
+            )])
+            .unwrap();
+    }
+
+    fn make_wgs84_grid(n: usize) -> String {
+        let mut ttl = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        for i in 0..n {
+            let lon = (i as f64) * 0.01 + 0.01;
+            let lat = ((i % 10) as f64) * 0.01;
+            if i % 5 == 0 {
+                // Mix EPSG:4326 (lat-first WGS 84) with CRS84 to verify both WGS 84 CRSs.
+                ttl.push_str(&format!(
+                    "ex:p{i} geo:asWKT \"<http://www.opengis.net/def/crs/EPSG/0/4326> POINT({lat:.4} {lon:.4})\"^^geo:wktLiteral .\n"
+                ));
+            } else {
+                ttl.push_str(&format!(
+                    "ex:p{i} geo:asWKT \"POINT({lon:.4} {lat:.4})\"^^geo:wktLiteral .\n"
+                ));
+            }
+        }
+        ttl
+    }
+
+    #[test]
+    fn clean_wgs84_reopened_skips_error_scan_and_decodes_zero_base_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = make_wgs84_grid(400);
+        {
+            let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            load_trig(&ds, &data);
+            ds.compact().unwrap();
+            let s = ds.enable_geo(GeoConfig::default()).unwrap();
+            assert_eq!(s.state, "ready");
+        }
+        // Reopen from disk so column.spkg + rtree.spkg v4 are mmap'd with 0 decoded bytes.
+        let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let status = ds.wait_geo().unwrap();
+        assert_eq!(status.state, "ready");
+        assert!(status.files.unwrap().opened, "must reopen from v4 files");
+
+        let snap = ds.snapshot();
+        let base = base_of(&snap);
+        let as_wkt = snap
+            .lookup_term(&Term::NamedNode(NamedNode::new_unchecked(
+                crate::geo::vocab::AS_WKT,
+            )))
+            .unwrap();
+        let slot = snap.geo.as_deref().unwrap().predicate_slot(as_wkt).unwrap();
+        let cert = base.slot_cert(slot).unwrap();
+        assert!(cert.is_clean_wgs84());
+        assert_eq!(cert.total_in_scope, 400);
+        assert_eq!(cert.max_vertices, 1);
+        assert_eq!(base.column.decoded_bytes(), 0);
+
+        // Both argument directions eliminate `errors` at plan time and decode zero rows
+        // in `rows_without_distance`.
+        for q in [
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(0 0)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+        ] {
+            let sp = find_knn_spec(&snap, q).expect("SpatialKnn planned");
+            assert!(
+                !sp.errors,
+                "clean WGS84 fast path must set errors=false: {q}"
+            );
+
+            // Direct call to `rows_without_distance` with `errors = true` also takes O(1)
+            // zero-decode fast path.
+            let ctx = Ctx::new(snap.clone());
+            let mut forced = sp.clone();
+            forced.errors = true;
+            let (err_rows, taken) = rows_without_distance(&ctx, &forced, None, |_| {
+                panic!("clean WGS84 fast path must not decode geometries");
+            })
+            .unwrap();
+            assert!(err_rows.is_empty() && taken.is_empty());
+        }
+        assert_eq!(
+            base.column.decoded_bytes(),
+            0,
+            "rows_without_distance fast path must decode 0 bytes"
+        );
+
+        // Full query execution (eager + cursor) matches unindexed and decodes only a small
+        // nearest subset rather than all 400 geometries. Measure fast-path decoded bytes
+        // BEFORE running the unindexed full scan on the same snapshot.
+        let q = "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3";
+        let got_fast = exec_rows(&snap, q, true, false);
+        assert_eq!(got_fast.len(), 3);
+        let decoded_fast = base.column.decoded_bytes();
+        assert!(decoded_fast > 0);
+        let got = assert_knn_parity(&snap, q);
+        assert_eq!(got_fast, got);
+        // Decode all 400 base geometries in a fresh reopen to compare byte footprint.
+        drop(snap);
+        drop(base);
+        drop(ds);
+        let ds2 = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        ds2.wait_geo().unwrap();
+        let snap2 = ds2.snapshot();
+        let base2 = base_of(&snap2);
+        let _ = exec_rows(&snap2, q, false, false);
+        let decoded_full = base2.column.decoded_bytes();
+        assert!(
+            decoded_fast < decoded_full / 3,
+            "fast path decoded {decoded_fast} bytes vs full scan {decoded_full} bytes"
+        );
+
+        // Tampering with rtree.spkg version (v3 or v5) or slot_certs cleanly refuses and rebuilds.
+        let rtree_path =
+            persist::dir_of(snap2.generation.dir.as_ref().unwrap()).join(persist::RTREE_FILE);
+        drop(snap2);
+        drop(base2);
+        drop(ds2);
+        for bad_ver in [3u32, persist::FILE_VERSION + 1] {
+            let mut raw = std::fs::read(&rtree_path).unwrap();
+            let mut h = Header::decode(&raw).unwrap();
+            h.version = bad_ver;
+            raw[..persist::HEADER_BYTES].copy_from_slice(&h.encode());
+            std::fs::write(&rtree_path, raw).unwrap();
+            let ds3 = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            let st3 = ds3.wait_geo().unwrap();
+            assert_eq!(st3.state, "ready");
+            assert!(
+                !st3.files.unwrap().opened,
+                "version {bad_ver} must be refused and rebuilt"
+            );
+            assert_eq!(assert_knn_parity(&ds3.snapshot(), q), got);
+        }
+    }
+
+    #[test]
+    fn error_ahead_of_k_valid_in_each_argument_direction() {
+        // Case 1 (asymmetric w_first=true failure): EPSG:3857 point + WGS84 points with
+        // query constant at the North Pole (latitude 90°N, outside Web Mercator's domain).
+        // - `geof:metricDistance(?w, POINT(0 90))` (`w_first=true`): transforms query into
+        //   EPSG:3857 -> FAILS -> ex:merc MUST sort FIRST ahead of k-1 valid WGS84 rows!
+        // - `geof:metricDistance(POINT(0 90), ?w)` (`w_first=false`): transforms EPSG:3857
+        //   point into CRS84 -> SUCCEEDS -> no error row!
+        let mut ttl = make_wgs84_grid(40);
+        ttl.push_str(
+            "ex:merc geo:asWKT \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(0 0)\"^^geo:wktLiteral .\n",
+        );
+        let store = Store::in_memory(StoreOptions::default());
+        load_trig(&store, &ttl);
+        store.enable_geo(GeoConfig::default()).unwrap();
+        let snap = store.snapshot();
+
+        let q_w_first = "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 90)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3";
+        let sp = find_knn_spec(&snap, q_w_first).expect("SpatialKnn");
+        assert!(
+            sp.errors,
+            "mixed EPSG:3857 slot must not use WGS84 fast path"
+        );
+        let rows_w_first = assert_knn_parity(&snap, q_w_first);
+        assert_eq!(rows_w_first.len(), 3);
+        assert_eq!(
+            rows_w_first[0][0],
+            Some(Term::NamedNode(NamedNode::new_unchecked(
+                "http://example.org/merc"
+            )))
+        );
+        assert_eq!(
+            rows_w_first[0][1], None,
+            "transform failure must sort first as UNDEF"
+        );
+        assert!(rows_w_first[1][1].is_some() && rows_w_first[2][1].is_some());
+
+        let q_q_first = "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(0 90)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 3";
+        let rows_q_first = assert_knn_parity(&snap, q_q_first);
+        assert_eq!(rows_q_first.len(), 3);
+        assert!(
+            rows_q_first.iter().all(|r| r[1].is_some()),
+            "w_first=false transforms EPSG:3857 POINT(0 0) into CRS84 cleanly: {rows_q_first:?}"
+        );
+
+        // Case 2 (asymmetric w_first=false failure): off-domain UTM 31N point
+        // `POINT(10000000000 0)` overflows `tm::inverse` (UTM -> CRS84 returns None),
+        // while query `POINT(3 0)` succeeds `from_lonlat` (CRS84 -> UTM 31N)!
+        let mut ttl2 = make_wgs84_grid(40);
+        ttl2.push_str(
+            "ex:utm_bad geo:asWKT \"<http://www.opengis.net/def/crs/EPSG/0/32631> POINT(10000000000 0)\"^^geo:wktLiteral .\n",
+        );
+        let store2 = Store::in_memory(StoreOptions::default());
+        load_trig(&store2, &ttl2);
+        store2.enable_geo(GeoConfig::default()).unwrap();
+        let snap2 = store2.snapshot();
+
+        let q2_q_first = "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(3 0)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 3";
+        let rows2_q_first = assert_knn_parity(&snap2, q2_q_first);
+        assert_eq!(rows2_q_first.len(), 3);
+        assert_eq!(
+            rows2_q_first[0][0],
+            Some(Term::NamedNode(NamedNode::new_unchecked(
+                "http://example.org/utm_bad"
+            )))
+        );
+        assert_eq!(
+            rows2_q_first[0][1], None,
+            "off-domain UTM inverse transform failure must sort first in w_first=false"
+        );
+        assert!(rows2_q_first[1][1].is_some() && rows2_q_first[2][1].is_some());
+
+        let q2_w_first = "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(3 0)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3";
+        let rows2_w_first = assert_knn_parity(&snap2, q2_w_first);
+        assert_eq!(rows2_w_first.len(), 3);
+        assert!(
+            rows2_w_first.iter().all(|r| r[1].is_some()),
+            "w_first=true transforms POINT(3 0) into UTM 31N cleanly: {rows2_w_first:?}"
+        );
+
+        // Case 3 (error in BOTH directions): malformed / unknown-CRS literal ahead of k valid rows.
+        let mut ttl3 = make_wgs84_grid(40);
+        ttl3.push_str("ex:bad_wkt geo:asWKT \"POINT(1)\"^^geo:wktLiteral .\n");
+        let store3 = Store::in_memory(StoreOptions::default());
+        load_trig(&store3, &ttl3);
+        store3.enable_geo(GeoConfig::default()).unwrap();
+        let snap3 = store3.snapshot();
+        for q in [
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(0 0)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+        ] {
+            let rows3 = assert_knn_parity(&snap3, q);
+            assert_eq!(rows3.len(), 3);
+            assert_eq!(
+                rows3[0][0],
+                Some(Term::NamedNode(NamedNode::new_unchecked(
+                    "http://example.org/bad_wkt"
+                )))
+            );
+            assert_eq!(rows3[0][1], None);
+        }
+    }
+
+    #[test]
+    fn non_literal_and_non_geom_objects_on_same_predicate_disable_fast_path() {
+        // Test every non-geometry object kind on `geo:asWKT`: inline integer (non-vocab!),
+        // IRI (`Slot::Other`), blank node, and plain string literal (`Slot::Other`).
+        let cases = [
+            ("inline_int", "ex:bad geo:asWKT 42 .\n"),
+            ("iri", "ex:bad geo:asWKT ex:notAGeometry .\n"),
+            ("bnode", "ex:bad geo:asWKT _:b1 .\n"),
+            ("plain_string", "ex:bad geo:asWKT \"hello\" .\n"),
+        ];
+        for (label, extra) in cases {
+            let mut ttl = make_wgs84_grid(30);
+            ttl.push_str(extra);
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+                load_trig(&ds, &ttl);
+                ds.compact().unwrap();
+                ds.enable_geo(GeoConfig::default()).unwrap();
+            }
+            let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            ds.wait_geo().unwrap();
+            let snap = ds.snapshot();
+            let base = base_of(&snap);
+            let as_wkt = snap
+                .lookup_term(&Term::NamedNode(NamedNode::new_unchecked(
+                    crate::geo::vocab::AS_WKT,
+                )))
+                .unwrap();
+            let slot = snap.geo.as_deref().unwrap().predicate_slot(as_wkt).unwrap();
+            assert!(
+                !base.slot_cert(slot).unwrap().is_clean_wgs84(),
+                "{label}: slot cert must be uncertified"
+            );
+            for q in [
+                "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+                "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(0 0)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+            ] {
+                let sp = find_knn_spec(&snap, q).expect("SpatialKnn");
+                assert!(sp.errors, "{label}: errors must stay true");
+                let rows = assert_knn_parity(&snap, q);
+                assert_eq!(rows.len(), 3, "{label}");
+                assert_eq!(
+                    rows[0][0],
+                    Some(Term::NamedNode(NamedNode::new_unchecked(
+                        "http://example.org/bad"
+                    ))),
+                    "{label}: error row must sort first"
+                );
+                assert_eq!(rows[0][1], None, "{label}");
+            }
+        }
+
+        // Per-slot isolation: a non-literal on `geo:asGeoJSON` must NOT taint `geo:asWKT`.
+        let mut ttl = make_wgs84_grid(20);
+        ttl.push_str("ex:badJson geo:asGeoJSON 99 .\n");
+        let store = Store::in_memory(StoreOptions::default());
+        load_trig(&store, &ttl);
+        store.enable_geo(GeoConfig::default()).unwrap();
+        let snap = store.snapshot();
+        let q = "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3";
+        let sp = find_knn_spec(&snap, q).expect("SpatialKnn");
+        assert!(
+            !sp.errors,
+            "dirty geo:asGeoJSON must not prevent geo:asWKT fast path"
+        );
+        assert_knn_parity(&snap, q);
+    }
+
+    #[test]
+    fn merged_graphs_delta_insertions_deletions_and_mask_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trig = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        trig.push_str("ex:g1 {\n");
+        for i in 0..80 {
+            let lon = (i as f64) * 0.02 + 0.1;
+            trig.push_str(&format!(
+                "  ex:p{i} geo:asWKT \"POINT({lon:.4} 0)\"^^geo:wktLiteral .\n"
+            ));
+        }
+        trig.push_str("  ex:shared geo:asWKT \"POINT(0.05 0)\"^^geo:wktLiteral .\n}\n");
+        trig.push_str("ex:g2 {\n");
+        trig.push_str("  ex:shared geo:asWKT \"POINT(0.05 0)\"^^geo:wktLiteral .\n");
+        for i in 80..120 {
+            let lon = (i as f64) * 0.02 + 0.1;
+            trig.push_str(&format!(
+                "  ex:p{i} geo:asWKT \"POINT({lon:.4} 0)\"^^geo:wktLiteral .\n"
+            ));
+        }
+        trig.push_str("}\n");
+
+        {
+            let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            load_trig(&ds, &trig);
+            ds.compact().unwrap();
+            ds.enable_geo(GeoConfig::default()).unwrap();
+        }
+        let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        ds.wait_geo().unwrap();
+
+        // 1. Clean merged default graph (`FROM ex:g1 FROM ex:g2`, dedup=true): fast path engages.
+        let q_merged = "SELECT ?g ?d FROM ex:g1 FROM ex:g2 \
+            { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) } \
+            ORDER BY ?d ?g LIMIT 3";
+        let snap0 = ds.snapshot();
+        let sp0 = find_knn_spec(&snap0, q_merged).expect("SpatialKnn merged");
+        assert!(
+            sp0.scan.dedup,
+            "merged FROM graphs must set scan.dedup=true"
+        );
+        assert!(
+            !sp0.errors,
+            "clean merged graph must eliminate errors at plan time"
+        );
+        let rows0 = assert_knn_parity(&snap0, q_merged);
+        assert_eq!(rows0.len(), 3);
+        assert_eq!(
+            rows0[0][0],
+            Some(Term::NamedNode(NamedNode::new_unchecked(
+                "http://example.org/shared"
+            )))
+        );
+        // `ex:shared` must appear once despite existing in both ex:g1 and ex:g2.
+        assert_ne!(rows0[1][0], rows0[0][0]);
+
+        // 2. Delta deletion of nearest base row (`ex:shared` from both graphs): base stays clean.
+        ds.update(
+            "PREFIX ex: <http://example.org/> PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+             DELETE DATA { \
+               GRAPH ex:g1 { ex:shared geo:asWKT \"POINT(0.05 0)\"^^geo:wktLiteral } \
+               GRAPH ex:g2 { ex:shared geo:asWKT \"POINT(0.05 0)\"^^geo:wktLiteral } \
+             }",
+        )
+        .unwrap();
+        let snap1 = ds.snapshot();
+        let sp1 = find_knn_spec(&snap1, q_merged).expect("SpatialKnn after delete");
+        assert!(
+            sp1.scan.dedup,
+            "merged FROM graphs must set scan.dedup=true"
+        );
+        assert!(
+            !sp1.errors,
+            "pure base deletion with no delta inserts keeps fast path"
+        );
+        let rows1 = assert_knn_parity(&snap1, q_merged);
+        assert_eq!(
+            rows1[0][0],
+            Some(Term::NamedNode(NamedNode::new_unchecked(
+                "http://example.org/p0"
+            )))
+        );
+
+        // 3. Reopen fresh to measure 0 base decodes during delta-only error scan!
+        drop(snap0);
+        drop(snap1);
+        drop(ds);
+        let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        ds.wait_geo().unwrap();
+        let base_before = base_of(&ds.snapshot());
+        assert_eq!(base_before.column.decoded_bytes(), 0);
+
+        // Insert a valid closer WGS84 point into delta.
+        ds.update(
+            "PREFIX ex: <http://example.org/> PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+             INSERT DATA { GRAPH ex:g1 { ex:near_delta geo:asWKT \"POINT(0.01 0)\"^^geo:wktLiteral } }",
+        )
+        .unwrap();
+        let snap2 = ds.snapshot();
+        let sp2 = find_knn_spec(&snap2, q_merged).expect("SpatialKnn with valid delta");
+        assert!(
+            sp2.scan.dedup,
+            "merged FROM graphs must set scan.dedup=true"
+        );
+        assert!(
+            sp2.errors,
+            "non-empty delta.ins runs delta-only error check"
+        );
+        let ctx2 = Ctx::new(snap2.clone());
+        let (err2, taken2) = rows_without_distance(&ctx2, &sp2, None, |_| {
+            panic!("valid WGS84 delta row must not decode geometries");
+        })
+        .unwrap();
+        assert!(err2.is_empty() && taken2.is_empty());
+        assert_eq!(
+            base_of(&snap2).column.decoded_bytes(),
+            0,
+            "delta-only error scan must decode 0 base geometries"
+        );
+        let rows2 = assert_knn_parity(&snap2, q_merged);
+        assert_eq!(
+            rows2[0][0],
+            Some(Term::NamedNode(NamedNode::new_unchecked(
+                "http://example.org/near_delta"
+            )))
+        );
+
+        // 4. Insert a duplicate non-literal error (`42`) into BOTH ex:g1 and ex:g2 via delta!
+        ds.update(
+            "PREFIX ex: <http://example.org/> PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+             INSERT DATA { \
+               GRAPH ex:g1 { ex:bad_delta a ex:Hidden ; geo:asWKT 42 } \
+               GRAPH ex:g2 { ex:bad_delta geo:asWKT 42 } \
+             }",
+        )
+        .unwrap();
+        let snap3 = ds.snapshot();
+        let rows3 = assert_knn_parity(&snap3, q_merged);
+        assert_eq!(rows3.len(), 3);
+        assert_eq!(
+            rows3[0][0],
+            Some(Term::NamedNode(NamedNode::new_unchecked(
+                "http://example.org/bad_delta"
+            )))
+        );
+        assert_eq!(rows3[0][1], None);
+        // Must be deduplicated to ONE error row across ex:g1 and ex:g2, followed by valid rows!
+        assert_eq!(
+            rows3[1][0],
+            Some(Term::NamedNode(NamedNode::new_unchecked(
+                "http://example.org/near_delta"
+            )))
+        );
+        assert!(rows3[1][1].is_some() && rows3[2][1].is_some());
+
+        // 5. Triple access mask hiding `ex:Hidden` (`ex:bad_delta`) reconciles via `snap.delta.ins`!
+        let mut policy = crate::access::GraphAccess::all();
+        let rules = crate::access::TripleRules {
+            rules: vec![crate::access::Rule {
+                protection: Arc::new(crate::access::Protection {
+                    name: "hide-bad".into(),
+                    predicates: Some(vec![crate::geo::vocab::AS_WKT.into()]),
+                    classes: Some(vec!["http://example.org/Hidden".into()]),
+                    subclasses: false,
+                    graphs: None,
+                    pattern: None,
+                    prefixes: Default::default(),
+                    hide_inferences: false,
+                }),
+                read: crate::access::Graphs::none(),
+                write: crate::access::Graphs::All,
+            }],
+            caller: crate::access::Caller::default(),
+            limits: crate::access::Limits::default(),
+        };
+        policy.triples = Some(Arc::new(rules));
+        let masked = policy.masked(&snap3).unwrap();
+        let rows_masked = assert_knn_parity(&masked, q_merged);
+        assert_eq!(rows_masked.len(), 3);
+        assert_eq!(
+            rows_masked[0][0],
+            Some(Term::NamedNode(NamedNode::new_unchecked(
+                "http://example.org/near_delta"
+            )))
+        );
+        assert!(rows_masked.iter().all(|r| r[1].is_some()));
+
+        // 6. Deleting the delta error rows restores clean results.
+        ds.update(
+            "PREFIX ex: <http://example.org/> PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+             DELETE DATA { \
+               GRAPH ex:g1 { ex:bad_delta geo:asWKT 42 } \
+               GRAPH ex:g2 { ex:bad_delta geo:asWKT 42 } \
+             }",
+        )
+        .unwrap();
+        let snap4 = ds.snapshot();
+        let rows4 = assert_knn_parity(&snap4, q_merged);
+        assert_eq!(rows4, rows2);
+    }
+
+    #[test]
+    fn operation_limit_boundaries_in_base_and_delta() {
+        let mut ttl = make_wgs84_grid(30);
+        // Add a 5-vertex WGS 84 linestring far away from POINT(0 0).
+        ttl.push_str(
+            "ex:line5 geo:asWKT \"LINESTRING(50 0, 51 0, 52 0, 53 0, 54 0)\"^^geo:wktLiteral .\n",
+        );
+
+        // Boundary 1: op_vertices = 6 (5 + 1 == 6 <= 6) -> fast path ENGAGES!
+        let store_ok = Store::in_memory(StoreOptions {
+            geo_op_vertices: 6,
+            ..StoreOptions::default()
+        });
+        load_trig(&store_ok, &ttl);
+        store_ok.enable_geo(GeoConfig::default()).unwrap();
+        let snap_ok = store_ok.snapshot();
+        for q in [
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(0 0)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+        ] {
+            let sp = find_knn_spec(&snap_ok, q).expect("SpatialKnn at exact boundary");
+            assert!(
+                !sp.errors,
+                "max_vertices(5) + q.vertices(1) == op_vertices(6) must use fast path"
+            );
+            let rows = assert_knn_parity(&snap_ok, q);
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|r| r[1].is_some()));
+        }
+
+        // Boundary 2: op_vertices = 5 (5 + 1 == 6 > 5) -> fast path REFUSES, ex:line5 sorts FIRST!
+        let store_over = Store::in_memory(StoreOptions {
+            geo_op_vertices: 5,
+            ..StoreOptions::default()
+        });
+        load_trig(&store_over, &ttl);
+        store_over.enable_geo(GeoConfig::default()).unwrap();
+        let snap_over = store_over.snapshot();
+        for q in [
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(0 0)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+        ] {
+            let sp = find_knn_spec(&snap_over, q).expect("SpatialKnn over boundary");
+            assert!(
+                sp.errors,
+                "max_vertices(5) + q.vertices(1) > op_vertices(5) must fall back"
+            );
+            let rows = assert_knn_parity(&snap_over, q);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(
+                rows[0][0],
+                Some(Term::NamedNode(NamedNode::new_unchecked(
+                    "http://example.org/line5"
+                )))
+            );
+            assert_eq!(
+                rows[0][1], None,
+                "oversized geometry must sort first as UNDEF"
+            );
+            assert!(rows[1][1].is_some() && rows[2][1].is_some());
+        }
+
+        // Boundary 3: clean 1-vertex base + oversized 5-vertex delta geometry under op_vertices = 5.
+        let store_delta = Store::in_memory(StoreOptions {
+            geo_op_vertices: 5,
+            ..StoreOptions::default()
+        });
+        load_trig(&store_delta, &make_wgs84_grid(30));
+        store_delta.enable_geo(GeoConfig::default()).unwrap();
+        store_delta
+            .update(
+                "PREFIX ex: <http://example.org/> PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+                 INSERT DATA { ex:delta_line5 geo:asWKT \"LINESTRING(50 0, 51 0, 52 0, 53 0, 54 0)\"^^geo:wktLiteral }",
+            )
+            .unwrap();
+        let snap_delta = store_delta.snapshot();
+        for q in [
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(0 0)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+        ] {
+            let rows = assert_knn_parity(&snap_delta, q);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(
+                rows[0][0],
+                Some(Term::NamedNode(NamedNode::new_unchecked(
+                    "http://example.org/delta_line5"
+                )))
+            );
+            assert_eq!(rows[0][1], None);
+            assert!(rows[1][1].is_some() && rows[2][1].is_some());
+        }
+    }
+
+    #[test]
+    fn scan_proven_error_free_rejects_unindexed_and_non_wgs84_query() {
+        let store = Store::in_memory(StoreOptions::default());
+        load_trig(&store, &make_wgs84_grid(10));
+        store.enable_geo(GeoConfig::default()).unwrap();
+        let snap = store.snapshot();
+        let pred = snap
+            .lookup_term(&Term::NamedNode(NamedNode::new_unchecked(
+                crate::geo::vocab::AS_WKT,
+            )))
+            .unwrap();
+        let order = Perm::Pso.order();
+        let col = |c| order.iter().position(|&x| x == c).unwrap();
+        let scan = ScanSpec {
+            perm: Perm::Pso,
+            prefix: vec![pred.0],
+            cols: vec![(col(S), 0), (col(O), 1)],
+            eqs: Vec::new(),
+            graph: GraphFilter::Default,
+            graph_col: col(G),
+            dedup: false,
+            src: None,
+        };
+        let ctx = Ctx::new(snap.clone());
+        let wgs84_q = super::super::parse("POINT(0 0)", super::super::WKT_LITERAL).unwrap();
+        assert!(
+            scan_proven_error_free_wgs84(&ctx, &scan, pred, &wgs84_q, &GraphFilter::Default)
+                .unwrap()
+        );
+        // Empty query geometry is rejected.
+        let empty_q = super::super::parse("POINT EMPTY", super::super::WKT_LITERAL).unwrap();
+        assert!(
+            !scan_proven_error_free_wgs84(&ctx, &scan, pred, &empty_q, &GraphFilter::Default)
+                .unwrap()
+        );
+        // Projected query geometry is rejected.
+        let proj_q = super::super::parse(
+            "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(0 0)",
+            super::super::WKT_LITERAL,
+        )
+        .unwrap();
+        assert!(
+            !scan_proven_error_free_wgs84(&ctx, &scan, pred, &proj_q, &GraphFilter::Default)
+                .unwrap()
+        );
+        // Out-of-bounds WGS 84 query geometry (latitude > 90°, longitude > 180°, or a
+        // polygon whose interior ring exceeds ±90° even though its exterior is in-bounds)
+        // is rejected.
+        for bad_wkt in [
+            "POINT(0 91)",
+            "POINT(0 -91)",
+            "POINT(181 0)",
+            "POINT(-181 0)",
+            "POLYGON ((0 75, 1 75, 1 76, 0 76, 0 75), (60 91, 60 92, 61 92, 61 91, 60 91))",
+        ] {
+            let bad_q = super::super::parse(bad_wkt, super::super::WKT_LITERAL).unwrap();
+            assert!(
+                !scan_proven_error_free_wgs84(&ctx, &scan, pred, &bad_q, &GraphFilter::Default)
+                    .unwrap(),
+                "out-of-bounds query {bad_wkt} must not use fast path"
+            );
+        }
+        // Non-WGS84 geographic query geometry (NAD83 EPSG:4269 under geo-epsg) is rejected.
+        #[cfg(feature = "geo-epsg")]
+        {
+            let nad83_q = super::super::parse(
+                "<http://www.opengis.net/def/crs/EPSG/0/4269> POINT(40 -105)",
+                super::super::WKT_LITERAL,
+            )
+            .unwrap();
+            assert!(
+                nad83_q
+                    .crs
+                    .known()
+                    .is_some_and(|c| c.is_geographic() && !c.is_wgs84())
+            );
+            assert!(
+                !scan_proven_error_free_wgs84(&ctx, &scan, pred, &nad83_q, &GraphFilter::Default)
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_range_wgs84_coordinates_not_certified_and_sort_first() {
+        // Exact regression fixtures: POINT(0 75), 130 nearby valid WGS 84 points, and:
+        // 1. A distant MULTIPOINT containing out-of-range latitudes 91°, 92°, 93°.
+        // 2. A distant POLYGON whose exterior ring is in-bounds ([60..61, 0..1]) while
+        //    its interior ring has out-of-range latitudes 91°, 92° (which `geo::BoundingRect`
+        //    omits from `bbox84()`).
+        // Both produce non-finite geodesic distances (unbound `?d`), which must sort first
+        // under `ORDER BY ?d LIMIT 1` in both argument directions on reopened bases and deltas.
+        let mut clean_ttl = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        for i in 0..130 {
+            let lon = (i as f64) * 0.005;
+            let lat = 75.0 + ((i % 10) as f64) * 0.005;
+            clean_ttl.push_str(&format!(
+                "ex:near{i} geo:asWKT \"POINT({lon:.4} {lat:.4})\"^^geo:wktLiteral .\n"
+            ));
+        }
+
+        let cases = [
+            (
+                "multipoint",
+                "MULTIPOINT ((60 91), (60 92), (60 93), (60 0))",
+            ),
+            (
+                "polygon_interior_ring",
+                "POLYGON ((60 0, 61 0, 61 1, 60 1, 60 0), (60 91, 60 92, 61 92, 61 91, 60 91))",
+            ),
+        ];
+
+        for (label, bad_wkt) in cases {
+            let mut ttl = clean_ttl.clone();
+            ttl.push_str(&format!(
+                "ex:bad_lat geo:asWKT \"{bad_wkt}\"^^geo:wktLiteral .\n"
+            ));
+
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+                load_trig(&ds, &ttl);
+                ds.compact().unwrap();
+                ds.enable_geo(GeoConfig::default()).unwrap();
+            }
+            let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            ds.wait_geo().unwrap();
+            let snap = ds.snapshot();
+
+            let as_wkt = snap
+                .lookup_term(&Term::NamedNode(NamedNode::new_unchecked(
+                    crate::geo::vocab::AS_WKT,
+                )))
+                .unwrap();
+            let slot = snap.geo.as_deref().unwrap().predicate_slot(as_wkt).unwrap();
+            assert!(
+                !base_of(&snap).slot_cert(slot).unwrap().is_clean_wgs84(),
+                "{label}: slot containing out-of-range WGS 84 coords must not be certified"
+            );
+
+            for q in [
+                "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 75)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 1",
+                "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(0 75)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 1",
+            ] {
+                let sp = find_knn_spec(&snap, q).expect("SpatialKnn");
+                assert!(
+                    sp.errors,
+                    "{label}: out-of-range WGS 84 geometry must keep errors=true: {q}"
+                );
+                let rows = assert_knn_parity(&snap, q);
+                assert_eq!(rows.len(), 1, "{label}: {q}");
+                assert_eq!(
+                    rows[0][0],
+                    Some(Term::NamedNode(NamedNode::new_unchecked(
+                        "http://example.org/bad_lat"
+                    ))),
+                    "{label}: out-of-range latitude row with non-finite distance must sort first: {q}"
+                );
+                assert_eq!(
+                    rows[0][1], None,
+                    "{label}: distance must be unbound (error): {q}"
+                );
+            }
+
+            // Also verify inserting the same out-of-range geometry via delta on a clean base
+            // is caught by the delta-only error scan (both entry shortcut and Measurable).
+            let store_delta = Store::in_memory(StoreOptions::default());
+            load_trig(&store_delta, &clean_ttl);
+            store_delta.enable_geo(GeoConfig::default()).unwrap();
+            store_delta
+                .update(&format!(
+                    "PREFIX ex: <http://example.org/> PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+                     INSERT DATA {{ ex:delta_bad_lat geo:asWKT \"{bad_wkt}\"^^geo:wktLiteral }}"
+                ))
+                .unwrap();
+            let snap_delta = store_delta.snapshot();
+            for q in [
+                "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 75)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 1",
+                "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(0 75)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 1",
+            ] {
+                let rows = assert_knn_parity(&snap_delta, q);
+                assert_eq!(rows.len(), 1, "{label} delta: {q}");
+                assert_eq!(
+                    rows[0][0],
+                    Some(Term::NamedNode(NamedNode::new_unchecked(
+                        "http://example.org/delta_bad_lat"
+                    ))),
+                    "{label}: delta out-of-range latitude row must sort first: {q}"
+                );
+                assert_eq!(rows[0][1], None, "{label} delta: {q}");
+            }
+        }
+    }
+
+    #[cfg(feature = "geo-epsg")]
+    #[test]
+    fn mixed_crs_measurable_caches_transformed_query_and_avoids_retransform() {
+        let q = Arc::new(
+            super::super::parse(
+                "<http://www.opengis.net/def/crs/EPSG/0/4269> POINT(40 -105)",
+                super::super::WKT_LITERAL,
+            )
+            .unwrap(),
+        );
+        let mut m = Measurable {
+            q: &q,
+            q_wgs84: false,
+            q_in_bounds: false,
+            q_as_wgs84: None,
+            q_as_wgs84_bytes: 0,
+            w_first: false,
+            op_vertices: 1000,
+            model: DistanceModel::Geodesic,
+            metres_per_unit: 1.0,
+            crs: FxHashMap::default(),
+        };
+        let merc = super::super::parse(
+            "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(1000 2000)",
+            super::super::WKT_LITERAL,
+        )
+        .unwrap();
+        let nad83 = super::super::parse(
+            "<http://www.opengis.net/def/crs/EPSG/0/4269> POINT(41 -104)",
+            super::super::WKT_LITERAL,
+        )
+        .unwrap();
+        let crs84 = super::super::parse("POINT(-105 40)", super::super::WKT_LITERAL).unwrap();
+        let mut admitted = Vec::new();
+        assert!(m.q_as_wgs84.is_none());
+        assert_eq!(m.retained_bytes(), 0);
+        assert!(
+            m.measurable(&merc, &mut |b| {
+                admitted.push(b);
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(admitted, vec![q.mem_size() as u64]);
+        assert!(m.retained_bytes() > 0);
+        assert!(matches!(m.q_as_wgs84, Some(Some((_, true)))));
+        assert!(
+            m.measurable(&nad83, &mut |b| {
+                admitted.push(b);
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(
+            m.measurable(&crs84, &mut |b| {
+                admitted.push(b);
+                Ok(())
+            })
+            .unwrap()
+        );
+        // Cached after first transform: no further admission calls.
+        assert_eq!(admitted.len(), 1);
+
+        // End-to-end mixed-CRS query parity in both argument directions.
+        let mut ttl = make_wgs84_grid(30);
+        ttl.push_str(
+            "ex:merc geo:asWKT \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(1000 2000)\"^^geo:wktLiteral .\n\
+             ex:nad83 geo:asWKT \"<http://www.opengis.net/def/crs/EPSG/0/4269> POINT(40 -105)\"^^geo:wktLiteral .\n",
+        );
+        let store = Store::in_memory(StoreOptions::default());
+        load_trig(&store, &ttl);
+        store.enable_geo(GeoConfig::default()).unwrap();
+        let snap = store.snapshot();
+        for q_str in [
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"<http://www.opengis.net/def/crs/EPSG/0/4269> POINT(40 -105)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"<http://www.opengis.net/def/crs/EPSG/0/4269> POINT(40 -105)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3",
+        ] {
+            let rows = assert_knn_parity(&snap, q_str);
+            assert_eq!(rows.len(), 3, "{q_str}");
+            assert!(rows.iter().all(|r| r[1].is_some()), "{q_str}: {rows:?}");
+        }
+    }
+
+    #[cfg(feature = "geo-epsg")]
+    #[test]
+    fn mixed_crs_q_as_wgs84_is_charged_and_propagates_admission_error() {
+        use crate::error::{Budget, BudgetKind, Error};
+
+        let budget_err = |limit, requested| {
+            Error::BudgetExceeded(Budget {
+                kind: BudgetKind::Memory,
+                limit,
+                requested,
+            })
+        };
+
+        // Build a large NAD83 linestring so `q.mem_size()` is well above container overhead.
+        let pts: Vec<String> = (0..600)
+            .map(|i| format!("{} {}", 40.0 + f64::from(i) * 0.0001, -105.0))
+            .collect();
+        let wkt = format!(
+            "<http://www.opengis.net/def/crs/EPSG/0/4269> LINESTRING({})",
+            pts.join(", ")
+        );
+        let q = Arc::new(super::super::parse(&wkt, super::super::WKT_LITERAL).unwrap());
+        let q_bytes = q.mem_size() as u64;
+        assert!(q_bytes > 8000, "expected large q_bytes, got {q_bytes}");
+
+        // 1. Unit check: failing admission before transforming `q` propagates as an error
+        //    and leaves `q_as_wgs84` unpopulated with zero retained bytes.
+        let crs84 = super::super::parse("POINT(-105 40)", super::super::WKT_LITERAL).unwrap();
+        let mut m = Measurable {
+            q: &q,
+            q_wgs84: false,
+            q_in_bounds: false,
+            q_as_wgs84: None,
+            q_as_wgs84_bytes: 0,
+            w_first: false,
+            op_vertices: 2000,
+            model: DistanceModel::Geodesic,
+            metres_per_unit: 1.0,
+            crs: FxHashMap::default(),
+        };
+        let err = m
+            .measurable(&crs84, &mut |b| Err(budget_err(1024, b)))
+            .unwrap_err();
+        assert!(matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory));
+        assert!(m.q_as_wgs84.is_none());
+        assert_eq!(m.retained_bytes(), 0);
+
+        // 2. Unit check: if `in_crs(q, CRS84)` fails, the pre-reserved credit is released back to 0.
+        let bad_utm = Arc::new(
+            super::super::parse(
+                "<http://www.opengis.net/def/crs/EPSG/0/32610> POINT(10000000000 0)",
+                super::super::WKT_LITERAL,
+            )
+            .unwrap(),
+        );
+        let mut m_bad = Measurable {
+            q: &bad_utm,
+            q_wgs84: false,
+            q_in_bounds: false,
+            q_as_wgs84: None,
+            q_as_wgs84_bytes: 0,
+            w_first: true,
+            op_vertices: 2000,
+            model: DistanceModel::Geodesic,
+            metres_per_unit: 1.0,
+            crs: FxHashMap::default(),
+        };
+        let mut seen_bad = Vec::new();
+        assert!(
+            !m_bad
+                .measurable(&crs84, &mut |b| {
+                    seen_bad.push(b);
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert_eq!(seen_bad, vec![bad_utm.mem_size() as u64, 0]);
+        assert_eq!(m_bad.retained_bytes(), 0);
+
+        // 3. End-to-end `rows_without_distance_charged`: verifies `q_as_wgs84` is included
+        //    in scan admission while `Measurable` is live, released when `Measurable` drops,
+        //    and rejects the scan when the admission cap is below `q_bytes`.
+        let ttl = "@prefix ex: <http://example.org/> .\n\
+                   @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+                   ex:a geo:asWKT \"POINT(-105 40)\"^^geo:wktLiteral .\n\
+                   ex:b geo:asWKT \"POINT(-104 41)\"^^geo:wktLiteral .\n";
+        let store = Store::in_memory(StoreOptions::default());
+        load_trig(&store, ttl);
+        store.enable_geo(GeoConfig::default()).unwrap();
+        let snap = store.snapshot();
+        let query = format!(
+            "SELECT ?g ?d {{ ?g geo:asWKT ?w BIND(geof:metricDistance(\"{wkt}\"^^geo:wktLiteral, ?w) AS ?d) }} ORDER BY ?d ?g LIMIT 2"
+        );
+        let spec = find_knn_spec(&snap, &query).expect("expected SpatialKnnSpec");
+        let ctx = Ctx::new(snap);
+
+        let mut history = Vec::new();
+        let (rows, taken) = rows_without_distance_charged(&ctx, &spec, None, &mut |b| {
+            history.push(b);
+            Ok(())
+        })
+        .unwrap();
+        assert!(rows.is_empty());
+        assert!(taken.is_empty());
+        let peak = history.iter().copied().max().unwrap_or(0);
+        let final_charge = history.last().copied().unwrap_or(0);
+        assert!(
+            peak >= q_bytes,
+            "scan admission must reserve q_as_wgs84 ({q_bytes} B); history={history:?}"
+        );
+        assert!(
+            final_charge < q_bytes,
+            "q_as_wgs84 credit must be released once Measurable drops; history={history:?}"
+        );
+
+        // Tight cap above initial `memo` growth (80 B) but below `q_bytes`: must error.
+        let cap = 1024;
+        assert!(cap < q_bytes);
+        let err = rows_without_distance_charged(&ctx, &spec, None, &mut |b| {
+            if b > cap {
+                Err(budget_err(cap, b))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory));
+    }
 }

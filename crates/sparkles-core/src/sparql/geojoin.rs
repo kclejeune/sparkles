@@ -1051,9 +1051,10 @@ mod on {
             return Ok(Err("the template lost its placeholder".into()));
         }
         // rows whose distance is an error sort first, unless a filter on the key removes
-        // them
+        // them, or the scan is proven error-free on the WGS 84 fast path.
         let (key_text, call_text) = (key.display(ctx), call.display(ctx));
-        let errors = !chain
+        let graph_filter = shape.graph_filter(&spec);
+        let filter_drops_errors = chain
             .iter()
             .filter_map(|c| match &c.kind {
                 Kind::Filter(es) => Some(es.iter()),
@@ -1063,6 +1064,14 @@ mod on {
             .chain(filters.iter())
             .flat_map(|e| e.clone().conjuncts())
             .any(|e| drops_errors(&e, &key_text, &call_text, ctx));
+        let errors = !filter_drops_errors
+            && !crate::geo::knn::scan_proven_error_free_wgs84(
+                ctx,
+                &spec,
+                shape.pred,
+                &dist.q,
+                &graph_filter,
+            )?;
         let mut h = Fnv::new();
         h.field(format!("{spec:?}").as_bytes());
         h.field(&shape.pred.0.to_le_bytes());
@@ -1830,5 +1839,36 @@ mod tests {
         assert_eq!(rows(&fast), rows(&run(&snap, &q, false)));
         assert_eq!(rows(&fast), rows(&r));
         assert_eq!(run(&snap, JOIN, true).table().len(), 200);
+    }
+
+    #[test]
+    fn clean_wgs84_knn_eliminates_error_scan_at_plan_time() {
+        let s = store();
+        s.enable_geo(GeoConfig::default()).unwrap();
+        let snap = s.snapshot();
+        // Without FILTER(BOUND(?d)), the clean WGS84 grid still sets errors=false.
+        let q = "SELECT ?p ?d { ?p geo:asWKT ?w \
+            BIND(geof:distance(?w, \"POINT(3.2 3.2)\"^^geo:wktLiteral, uom:metre) AS ?d) } \
+            ORDER BY ?d ?p LIMIT 4";
+        let (_, root) = plan(&snap, q);
+        let knn = find_node(&root, "SpatialKnn").expect("SpatialKnn planned");
+        let crate::sparql::plan::Kind::SpatialKnn(spec) = &knn.kind else {
+            panic!("expected SpatialKnn");
+        };
+        assert!(
+            !spec.errors,
+            "clean WGS84 predicate must eliminate error scan"
+        );
+        let fast = run(&snap, q, true);
+        let slow = run(&snap, q, false);
+        assert_eq!(rows(&fast), rows(&slow));
+        assert_eq!(
+            find(fast.plan(), "SpatialKnn")
+                .unwrap()
+                .counters
+                .as_ref()
+                .unwrap()["errorRows"],
+            0
+        );
     }
 }
