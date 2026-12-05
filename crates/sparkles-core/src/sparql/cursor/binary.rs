@@ -124,8 +124,17 @@ impl Binary {
             .enumerate()
             .filter_map(|(p, v)| build.vars.iter().position(|x| x == v).map(|b| (p, b)))
             .collect();
+        let minus_skip = match &node.kind {
+            Kind::Minus { scope: Some(gv) } => {
+                shared.iter().position(|&(p, _)| probe.vars[p] == *gv)
+            }
+            _ => None,
+        };
         let mut preferred = shared.clone();
-        preferred.sort_by_key(|&(p, _)| !probe.certain.contains(&probe.vars[p]));
+        preferred.sort_by_key(|&(p, b)| {
+            let is_scope = minus_skip.is_some_and(|idx| shared[idx] == (p, b));
+            (!is_scope, !probe.certain.contains(&probe.vars[p]))
+        });
         let expression = match &node.kind {
             Kind::LeftJoin { expr } => expr.clone(),
             Kind::KeyedLeftJoin { expr, .. } | Kind::KeyedJoin { expr, .. } => Some(expr.clone()),
@@ -137,12 +146,6 @@ impl Binary {
                 .iter()
                 .position(|v| v == left)
                 .zip(build.vars.iter().position(|v| v == right)),
-            _ => None,
-        };
-        let minus_skip = match &node.kind {
-            Kind::Minus { scope: Some(gv) } => {
-                shared.iter().position(|&(p, _)| probe.vars[p] == *gv)
-            }
             _ => None,
         };
         Ok(Self {

@@ -22,7 +22,7 @@ use crate::error::Result;
 use crate::id::{Id, Tag};
 use crate::index::Perm;
 use crate::store::Chunk;
-use spargebra::algebra::{GraphPattern, PropertyPathExpression};
+use spargebra::algebra::GraphPattern;
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 
 use super::ctx::Ctx;
@@ -141,6 +141,24 @@ fn eligible(planner: &Planner<'_>, inner: &GraphPattern, v: VarId) -> bool {
     {
         return false;
     }
+    // If `FROM NAMED` explicitly includes the physical default graph alias, fall back to
+    // per-graph execution so `ActiveGraph::Var` scans never pull physical default-graph
+    // quads into `GRAPH ?g`.
+    if planner
+        .ctx
+        .dataset
+        .named
+        .as_ref()
+        .is_some_and(|named| named.contains(&Id::DEFAULT_GRAPH))
+    {
+        return false;
+    }
+    // Reject volatile / non-deterministic / side-effecting calls (`UUID()`, `STRUUID()`,
+    // `RAND()`, `BNODE()`, custom functions) so graph-independent operands like
+    // `{ BIND(UUID() AS ?u) }` still execute once per named graph instead of once globally.
+    if super::cursor::pattern_observable(inner) {
+        return false;
+    }
     matches!(
         analyze_inner(planner, inner),
         Support::Supported { binds_graph: true }
@@ -240,13 +258,9 @@ fn analyze_inner(planner: &Planner<'_>, gp: &GraphPattern) -> Support {
                 Support::Unsupported
             }
         }
-        GP::Path { path, .. } => {
-            if !path_has_distinct_or_shortest(path) {
-                Support::Supported { binds_graph: true }
-            } else {
-                Support::Unsupported
-            }
-        }
+        // Conservatively exclude property paths from set-oriented graph groups so path
+        // evaluation does not bypass per-graph admission and cancellation polling.
+        GP::Path { .. } => Support::Unsupported,
         GP::Values { .. } => Support::Supported { binds_graph: false },
         GP::Join { left, right } => {
             if super::enhancer::is_loop(right) || super::spatialsearch::is_spatial_search_gp(right)
@@ -371,25 +385,6 @@ fn is_plain_bgp(ctx: &Ctx, patterns: &[TriplePattern]) -> bool {
         }
     }
     true
-}
-
-/// `PP::Distinct` projects only `[s, o]` and drops `ActiveGraph::Var`; `PP::Shortest` is
-/// unimplemented. Exclude both from set-oriented path planning.
-fn path_has_distinct_or_shortest(path: &PropertyPathExpression) -> bool {
-    use PropertyPathExpression as PP;
-    match path {
-        PP::NamedNode(_) | PP::NegatedPropertySet(_) => false,
-        PP::Distinct(_) | PP::Shortest(_) => true,
-        PP::Reverse(p)
-        | PP::ZeroOrMore(p)
-        | PP::OneOrMore(p)
-        | PP::ZeroOrOne(p)
-        | PP::Multi(p)
-        | PP::Range { path: p, .. } => path_has_distinct_or_shortest(p),
-        PP::Sequence(a, b) | PP::Alternative(a, b) => {
-            path_has_distinct_or_shortest(a) || path_has_distinct_or_shortest(b)
-        }
-    }
 }
 
 /// Complete AST scan checking whether `target` appears anywhere in `gp`, including inside

@@ -713,7 +713,17 @@ impl Join<'_> {
                 }
                 _ if !tests => candidates.len() > 0,
                 _ => {
-                    (0..candidates.len()).any(|k| self.compatible(row, candidates.get(k) as usize))
+                    let mut hit = false;
+                    for k in 0..candidates.len() {
+                        if k & 1023 == 0 {
+                            ctx.check()?;
+                        }
+                        if self.compatible(row, candidates.get(k) as usize) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    hit
                 }
             };
             if found == keep_matched {

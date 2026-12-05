@@ -497,8 +497,125 @@ fn set_oriented_avoids_per_graph_branch_explosion_on_520_graphs() {
 }
 
 #[test]
+fn from_named_default_graph_does_not_leak_physical_default_graph() {
+    let store = build_multi_graph_store(16);
+    let opts = QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+
+    for body in [
+        "SELECT ?g ?s ?v FROM NAMED <urn:x-arq:DefaultGraph> FROM NAMED <http://ex.org/g0> FROM NAMED <http://ex.org/g2> FROM NAMED <http://ex.org/g4> WHERE { GRAPH ?g { { ?s ex:a ?v } UNION { ?s ex:b ?v } } }",
+        "SELECT ?g ?s ?v ?u FROM NAMED <urn:x-arq:DefaultGraph> FROM NAMED <http://ex.org/g0> FROM NAMED <http://ex.org/g2> FROM NAMED <http://ex.org/g4> WHERE { GRAPH ?g { ?s ex:a ?v . OPTIONAL { ?s ex:opt ?u } } }",
+    ] {
+        assert_differential(&store, body, &opts);
+        let q = format!("{PFX}{body}");
+        let res = query(store.snapshot(), &q, &opts).unwrap();
+        let rows = solutions(&res);
+        assert!(!rows.is_empty());
+        assert!(
+            !rows.iter().any(|r| r.contains("def_s")),
+            "physical default graph triple leaked into GRAPH ?g: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn volatile_bind_in_graph_runs_per_graph() {
+    let store = build_multi_graph_store(20);
+    let opts = QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+
+    for expr in ["UUID()", "STRUUID()", "BNODE()", "RAND()"] {
+        let q = format!(
+            "{PFX}SELECT (COUNT(DISTINCT ?u) AS ?n) WHERE {{ GRAPH ?g {{ ?s ex:a ?v . {{ BIND({expr} AS ?u) }} }} }}"
+        );
+        let set_res = {
+            let _g = DisableSetOrientedGuard::new(false);
+            query(store.snapshot(), &q, &opts).unwrap()
+        };
+        let per_graph_res = {
+            let _g = DisableSetOrientedGuard::new(true);
+            query(store.snapshot(), &q, &opts).unwrap()
+        };
+        let set_rows = solutions(&set_res);
+        let per_graph_rows = solutions(&per_graph_res);
+        assert_eq!(
+            set_rows, per_graph_rows,
+            "volatile {expr} must evaluate per graph"
+        );
+        // Must have produced more than 1 distinct value (one per matching graph, not 1 globally).
+        assert_ne!(
+            set_rows,
+            vec!["\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_string()],
+            "volatile {expr} must not collapse to a single global value"
+        );
+    }
+}
+
+#[test]
+fn property_path_in_complex_graph_matches_per_graph() {
+    let store = build_multi_graph_store(32);
+    let opts = QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+    assert_differential(
+        &store,
+        "SELECT ?g ?s ?v ?u WHERE { GRAPH ?g { ?s ex:a+ ?v . OPTIONAL { ?s ex:opt ?u } } }",
+        &opts,
+    );
+}
+
+fn find_cursor_plan_node<'a>(plan: &'a CursorPlan, op: &str) -> Option<&'a CursorPlan> {
+    if plan.operator.operator == op {
+        return Some(plan);
+    }
+    plan.children
+        .iter()
+        .find_map(|c| find_cursor_plan_node(c, op))
+}
+
+#[test]
 fn scoped_minus_spilling_matches_eager_and_per_graph() {
-    let store = build_multi_graph_store(520);
+    // Build a multi-graph store with enough `ex:excl` build rows (~16,000 rows, >384 KiB)
+    // to force the scoped `Minus` cursor operator into `JoinSpill` under a 128 KiB budget.
+    let store = Store::in_memory(StoreOptions::default());
+    let mut nq = String::new();
+    let num_graphs = 400usize;
+    for g in 0..num_graphs {
+        let graph = format!("<http://ex.org/g{g}>");
+        let s = format!("<http://ex.org/s{}>", g % 13);
+        writeln!(
+            nq,
+            "{s} <http://ex.org/a> \"{g}\"^^<http://www.w3.org/2001/XMLSchema#integer> {graph} ."
+        )
+        .unwrap();
+        // Half of graphs bind `?u` via OPTIONAL; the other half leave `?u` UNDEF
+        // (must NOT be cancelled by scoped MINUS even though `ex:excl` is present in the graph).
+        if g % 2 == 0 {
+            let u = format!("<http://ex.org/u{}>", g % 10);
+            writeln!(nq, "{s} <http://ex.org/opt> {u} {graph} .").unwrap();
+        }
+        // Populate 40 `ex:excl` rows per graph (16,000 total build rows across 400 graphs).
+        for k in 0..40 {
+            let u = if k == 0 && g % 4 == 0 {
+                format!("<http://ex.org/u{}>", g % 10)
+            } else {
+                format!("<http://ex.org/other_u_{k}>")
+            };
+            writeln!(
+                nq,
+                "<http://ex.org/blk_{g}_{k}> <http://ex.org/excl> {u} {graph} ."
+            )
+            .unwrap();
+        }
+    }
+    load(&store, &nq, RdfFormat::NQuads);
+    store.compact().unwrap();
+
     let tmp = tempfile::tempdir().unwrap();
     let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
         dir: tmp.path().to_path_buf(),
@@ -527,10 +644,10 @@ fn scoped_minus_spilling_matches_eager_and_per_graph() {
         )
     };
 
-    // Tight memory limit + spill forces Binary -> JoinSpill with scoped MINUS.
+    // Tight memory limit + spill forces `Binary` -> `JoinSpill` specifically on `Minus`.
     let spill_opts = QueryOptions {
         no_cache: true,
-        max_memory_bytes: Some(64 << 10),
+        max_memory_bytes: Some(128 << 10),
         spill: Some(spill.clone()),
         ..Default::default()
     };
@@ -539,10 +656,37 @@ fn scoped_minus_spilling_matches_eager_and_per_graph() {
         fallback: FallbackPolicy::RejectMaterialization,
         ..Default::default()
     };
-    let streamed = {
+    let (streamed, minus_spilled_bytes) = {
         let _g = DisableSetOrientedGuard::new(false);
-        cursor_solutions(&store, &q, &spill_opts, &copts)
+        let mut cursor = select_cursor(store.snapshot(), &q, &spill_opts, &copts).unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            for r in 0..batch.len() {
+                let row = batch.row(r).unwrap();
+                let s: Vec<String> = row
+                    .values()
+                    .iter()
+                    .map(|t| t.as_ref().map_or("UNDEF".to_string(), |t| t.to_string()))
+                    .collect();
+                rows.push(s.join(" "));
+            }
+        }
+        rows.sort();
+        let minus_node = find_cursor_plan_node(cursor.plan(), "Minus")
+            .expect("set-oriented cursor plan must contain a Minus operator");
+        let spilled = minus_node
+            .operator
+            .counters
+            .as_ref()
+            .and_then(|c| c.get("spilledBytes"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        (rows, spilled)
     };
     assert_eq!(streamed, eager_expected);
+    assert!(
+        minus_spilled_bytes > 0,
+        "expected scoped Minus operator to spill into JoinSpill, got spilledBytes={minus_spilled_bytes}"
+    );
     assert_eq!(spill.reserved_bytes(), 0);
 }
