@@ -100,7 +100,9 @@ pub fn nfc(s: &str) -> String {
         .normalize(s)
         .into_owned()
 }
-use oxrdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term, Triple};
+#[cfg(test)]
+use oxrdf::BlankNode;
+use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term, Triple};
 use plan::{ActiveGraph, Planner};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
@@ -2500,12 +2502,110 @@ pub fn instantiate(
 /// blank node, gives nothing for that solution; `urn:x-arq:DefaultGraph` and
 /// `urn:x-arq:DefaultGraphNode` name the default graph. Blank nodes, the graph names'
 /// included, are fresh per solution.
+/// Compact 64-bit same-term identifier used by CONSTRUCT deduplication before decoding.
+///
+/// Top 4 bits use `crate::id::Tag` values `0..=11` verbatim for store/inline/bnode/local
+/// [`Id`]s, and reserve tags `12..=14` for CONSTRUCT-local template constants, synthetic
+/// RDF 1.2 nested triple terms, and orphan local-triple child keys.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(transparent)]
+pub(in crate::sparql) struct ConstructId(u64);
+
+impl ConstructId {
+    const TAG_TEMPLATE_CONST: u64 = 12;
+    const TAG_SYNTH_TRIPLE: u64 = 13;
+    const TAG_EXTRA_KEY: u64 = 14;
+
+    pub(in crate::sparql) const DEFAULT_GRAPH: Self = Self(Id::DEFAULT_GRAPH.0);
+
+    #[inline]
+    fn from_id(id: Id) -> Self {
+        Self(id.0)
+    }
+
+    #[inline]
+    fn template_const(index: u32) -> Self {
+        Self((Self::TAG_TEMPLATE_CONST << crate::id::PAYLOAD_BITS) | u64::from(index))
+    }
+
+    #[inline]
+    fn synth_triple(index: u32) -> Self {
+        Self((Self::TAG_SYNTH_TRIPLE << crate::id::PAYLOAD_BITS) | u64::from(index))
+    }
+
+    #[inline]
+    fn extra_key(index: u32) -> Self {
+        Self((Self::TAG_EXTRA_KEY << crate::id::PAYLOAD_BITS) | u64::from(index))
+    }
+
+    #[inline]
+    fn as_id(self) -> Option<Id> {
+        ((self.0 >> crate::id::PAYLOAD_BITS) < Self::TAG_TEMPLATE_CONST).then_some(Id(self.0))
+    }
+
+    #[inline]
+    fn tag_kind(self) -> u64 {
+        self.0 >> crate::id::PAYLOAD_BITS
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        (self.0 & crate::id::PAYLOAD_MASK) as usize
+    }
+}
+
+pub(in crate::sparql) type ConstructQuadKey = [ConstructId; 4];
+
+/// Common exact-admission interface shared by eager [`ctx::Charge`] and cursor [`ctx::OwnedCharge`].
+pub(in crate::sparql) trait BudgetSink {
+    fn bytes(&self) -> u64;
+    fn add(&mut self, ctx: &Ctx, bytes: u64) -> Result<()>;
+    fn resize(&mut self, bytes: u64) -> Result<()>;
+}
+
+impl BudgetSink for &ctx::Charge<'_> {
+    #[inline]
+    fn bytes(&self) -> u64 {
+        (*self).bytes()
+    }
+    #[inline]
+    fn add(&mut self, _ctx: &Ctx, bytes: u64) -> Result<()> {
+        (*self).add(bytes)
+    }
+    #[inline]
+    fn resize(&mut self, bytes: u64) -> Result<()> {
+        (*self).resize(bytes)
+    }
+}
+
+impl BudgetSink for ctx::OwnedCharge {
+    #[inline]
+    fn bytes(&self) -> u64 {
+        ctx::OwnedCharge::bytes(self)
+    }
+    #[inline]
+    fn add(&mut self, ctx: &Ctx, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let next = self
+            .bytes()
+            .checked_add(bytes)
+            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+        ctx::OwnedCharge::resize(self, next)
+    }
+    #[inline]
+    fn resize(&mut self, bytes: u64) -> Result<()> {
+        ctx::OwnedCharge::resize(self, bytes)
+    }
+}
+
 // Physical output containers precede their guard on every error and final drop.
 struct Constructed<'a> {
     triples: Vec<Triple>,
     quads: Vec<Quad>,
-    seen: FxHashSet<Triple>,
-    seen_quads: FxHashSet<Quad>,
+    seen: FxHashSet<[ConstructId; 3]>,
+    seen_quads: FxHashSet<ConstructQuadKey>,
     seen_storage: u64,
     quad_storage: u64,
     credit: Option<ctx::Charge<'a>>,
@@ -2517,12 +2617,6 @@ impl Drop for Constructed<'_> {
             .iter()
             .map(|t| output::term_depth(&t.object))
             .chain(self.quads.iter().map(|q| output::term_depth(&q.object)))
-            .chain(self.seen.iter().map(|t| output::term_depth(&t.object)))
-            .chain(
-                self.seen_quads
-                    .iter()
-                    .map(|q| output::term_depth(&q.object)),
-            )
             .max()
             .unwrap_or(0);
         depth::with_stack(depth, || {
@@ -2536,7 +2630,7 @@ impl Drop for Constructed<'_> {
 
 // Admit replacement storage while old and new allocations may coexist. The old
 // envelope is released only after reserve has freed the previous allocation.
-fn graph_vec_room<T>(ctx: &Ctx, held: &ctx::Charge<'_>, values: &mut Vec<T>) -> Result<()> {
+fn graph_vec_room<T, B: BudgetSink>(ctx: &Ctx, held: &mut B, values: &mut Vec<T>) -> Result<()> {
     if values.len() < values.capacity() {
         return Ok(());
     }
@@ -2546,7 +2640,7 @@ fn graph_vec_room<T>(ctx: &Ctx, held: &ctx::Charge<'_>, values: &mut Vec<T>) -> 
         .checked_mul(std::mem::size_of::<T>())
         .and_then(|n| u64::try_from(n).ok())
         .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
-    held.add(bytes)?;
+    held.add(ctx, bytes)?;
     values
         .try_reserve_exact(cap - values.len())
         .map_err(|_| ctx.memory_exceeded(bytes))?;
@@ -2596,9 +2690,9 @@ fn set_table_bytes<T>(buckets: usize) -> Option<u64> {
         .checked_next_multiple_of(align)?;
     u64::try_from(values.checked_add(buckets)?.checked_add(GROUP)?).ok()
 }
-fn graph_set_room<T: std::hash::Hash + Eq>(
+pub(in crate::sparql) fn graph_set_room<T: std::hash::Hash + Eq, B: BudgetSink>(
     ctx: &Ctx,
-    held: &ctx::Charge<'_>,
+    held: &mut B,
     values: &mut FxHashSet<T>,
     storage: &mut u64,
 ) -> Result<()> {
@@ -2613,7 +2707,7 @@ fn graph_set_room<T: std::hash::Hash + Eq>(
         .and_then(set_buckets)
         .and_then(set_table_bytes::<T>)
         .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
-    held.add(bytes)?;
+    held.add(ctx, bytes)?;
     values
         .try_reserve(1)
         .map_err(|_| ctx.memory_exceeded(bytes))?;
@@ -2624,6 +2718,36 @@ fn graph_set_room<T: std::hash::Hash + Eq>(
         return Err(Error::invalid("graph set exceeds admission"));
     }
     // The old table is freed, and the new one keeps its actual allocation.
+    held.resize(held.bytes() - *storage - (bytes - actual))?;
+    *storage = actual;
+    Ok(())
+}
+
+fn graph_map_room<K: std::hash::Hash + Eq, V, B: BudgetSink>(
+    ctx: &Ctx,
+    held: &mut B,
+    values: &mut FxHashMap<K, V>,
+    storage: &mut u64,
+) -> Result<()> {
+    if values.len() < values.capacity() {
+        return Ok(());
+    }
+    let bytes = values
+        .capacity()
+        .checked_add(1)
+        .and_then(set_buckets)
+        .and_then(set_table_bytes::<(K, V)>)
+        .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+    held.add(ctx, bytes)?;
+    values
+        .try_reserve(1)
+        .map_err(|_| ctx.memory_exceeded(bytes))?;
+    let actual = set_buckets_of(values.capacity())
+        .and_then(set_table_bytes::<(K, V)>)
+        .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+    if actual > bytes {
+        return Err(Error::invalid("graph map exceeds admission"));
+    }
     held.resize(held.bytes() - *storage - (bytes - actual))?;
     *storage = actual;
     Ok(())
@@ -2682,60 +2806,103 @@ fn construct(
         quad_storage: 0,
         credit: Some(ctx.charge(0)?),
     };
+    // `state` is declared after `out` so its scratch containers drop before `out.credit`.
+    let mut state = ConstructState::new();
     let mut work = 0usize;
-    for i in 0..t.len() {
-        construct_row(
-            ctx,
-            t,
-            &map,
-            i,
-            template,
-            graphs,
-            None,
-            &mut work,
-            &mut |q, incoming| {
-                let held = out.credit.as_ref().expect("live graph credit");
-                if q.graph_name == GraphName::DefaultGraph {
-                    let tr = Triple::new(q.subject, q.predicate, q.object);
-                    if out.seen.contains(&tr) {
+    {
+        struct EagerConstructSink<'a, 'b> {
+            ctx: &'a Ctx,
+            triples: &'b mut Vec<Triple>,
+            quads: &'b mut Vec<Quad>,
+            seen: &'b mut FxHashSet<[ConstructId; 3]>,
+            seen_quads: &'b mut FxHashSet<ConstructQuadKey>,
+            seen_storage: &'b mut u64,
+            quad_storage: &'b mut u64,
+        }
+        impl<'a> ConstructSink<'a, &ctx::Charge<'a>> for EagerConstructSink<'a, '_> {
+            #[inline]
+            fn contains_key(&self, key: ConstructQuadKey) -> bool {
+                if key[0] == ConstructId::DEFAULT_GRAPH {
+                    self.seen.contains(&[key[1], key[2], key[3]])
+                } else {
+                    self.seen_quads.contains(&key)
+                }
+            }
+            fn emit_candidate(
+                &mut self,
+                held: &mut &ctx::Charge<'a>,
+                key: ConstructQuadKey,
+                materialize: &mut ConstructMaterializer<'a, '_>,
+            ) -> Result<()> {
+                if key[0] == ConstructId::DEFAULT_GRAPH {
+                    let tkey = [key[1], key[2], key[3]];
+                    if self.seen.contains(&tkey) {
                         return Ok(());
                     }
-                    ctx.check_rows(
-                        out.triples
+                    self.ctx.check_rows(
+                        self.triples
                             .len()
-                            .saturating_add(out.quads.len())
+                            .saturating_add(self.quads.len())
                             .saturating_add(1),
                     )?;
-                    ctx.produced(1)?;
-                    held.adopt_charge(incoming)?;
-                    // Incoming lexical ownership is moved, not decoded or charged again.
-                    // Only the genuinely additional dedup copy is admitted here.
-                    held.add(graph_triple_bytes(&tr))?;
-                    graph_set_room(ctx, held, &mut out.seen, &mut out.seen_storage)?;
-                    graph_vec_room(ctx, held, &mut out.triples)?;
-                    out.seen.insert(tr.clone());
-                    out.triples.push(tr);
-                } else if !out.seen_quads.contains(&q) {
-                    ctx.check_rows(
-                        out.triples
+                    self.ctx.produced(1)?;
+                    graph_set_room(self.ctx, held, self.seen, self.seen_storage)?;
+                    let (q, mut incoming) = materialize()?;
+                    let tr = Triple::new(q.subject, q.predicate, q.object);
+                    (*held).adopt_charge(&mut incoming)?;
+                    graph_vec_room(self.ctx, held, self.triples)?;
+                    self.seen.insert(tkey);
+                    self.triples.push(tr);
+                } else {
+                    if self.seen_quads.contains(&key) {
+                        return Ok(());
+                    }
+                    self.ctx.check_rows(
+                        self.triples
                             .len()
-                            .saturating_add(out.quads.len())
+                            .saturating_add(self.quads.len())
                             .saturating_add(1),
                     )?;
-                    ctx.produced(1)?;
-                    held.adopt_charge(incoming)?;
-                    held.add(graph_quad_bytes(&q))?;
-                    graph_set_room(ctx, held, &mut out.seen_quads, &mut out.quad_storage)?;
-                    graph_vec_room(ctx, held, &mut out.quads)?;
-                    out.seen_quads.insert(q.clone());
-                    out.quads.push(q);
+                    self.ctx.produced(1)?;
+                    graph_set_room(self.ctx, held, self.seen_quads, self.quad_storage)?;
+                    let (q, mut incoming) = materialize()?;
+                    (*held).adopt_charge(&mut incoming)?;
+                    graph_vec_room(self.ctx, held, self.quads)?;
+                    self.seen_quads.insert(key);
+                    self.quads.push(q);
                 }
                 Ok(())
-            },
-        )?;
+            }
+        }
+        let mut credit_sink = out.credit.as_ref().expect("live graph credit");
+        let mut sink = EagerConstructSink {
+            ctx,
+            triples: &mut out.triples,
+            quads: &mut out.quads,
+            seen: &mut out.seen,
+            seen_quads: &mut out.seen_quads,
+            seen_storage: &mut out.seen_storage,
+            quad_storage: &mut out.quad_storage,
+        };
+        for i in 0..t.len() {
+            construct_row(
+                ctx,
+                t,
+                &map,
+                i,
+                template,
+                graphs,
+                None,
+                &mut state,
+                &mut credit_sink,
+                &mut work,
+                &mut sink,
+            )?;
+        }
     }
     ctx.check()?;
     // Dispose traversal/dedup scratch before reconciling original admission down.
+    state.clear();
     out.seen = FxHashSet::default();
     out.seen_quads = FxHashSet::default();
     let retained = out.triples.iter().try_fold(
@@ -2774,77 +2941,2251 @@ fn construct(
     ))
 }
 
-// Template blank-node identities are row work, not retained output. Their actual
-// map allocation precedes its guard on drop; emitted clones have separate credit.
-struct ConstructRow<'a> {
-    bnodes: FxHashMap<String, BlankNode>,
-    storage: u64,
-    held: ctx::Charge<'a>,
-    mint: Option<&'a dyn Fn(&str) -> BlankNode>,
+#[derive(Copy, Clone, Debug)]
+enum ConstPos {
+    Subject,
+    Predicate,
+    Object,
 }
 
-/// Shared eager/cursor instantiation hands the emitter each quad together with
-/// its preallocation guard. No emitter may retain the payload without adopting it.
+#[derive(Copy, Clone, Debug)]
+enum ConstRoot {
+    DefaultTriple(u32),
+    GraphName(u32),
+    GraphTriple(u32, u32),
+}
+
+#[derive(Copy, Clone, Debug)]
+enum ConstLoc {
+    Direct {
+        root: ConstRoot,
+        pos: Option<ConstPos>,
+    },
+    Nested {
+        root: ConstRoot,
+        start: u32,
+        len: u32,
+    },
+}
+
+#[derive(Copy, Clone, Debug)]
+enum ConstTerm<'a> {
+    Iri(&'a oxrdf::NamedNode),
+    Lit(&'a oxrdf::Literal),
+}
+
+const CONST_KIND_IRI: u8 = 1;
+const CONST_KIND_LIT: u8 = 2;
+const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x100_0000_01b3;
+const CONSTRUCT_KEY_CHUNK_BYTES: usize = 4096;
+const MAX_INLINE_DICT_KEY_BYTES: usize = 512;
+const CANONICAL_NAN_DOUBLE_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+#[inline]
+fn canonical_inline_id(id: Id) -> Id {
+    if id.tag() == crate::id::Tag::Double && id.as_f64().is_nan() {
+        Id::from_f64(f64::from_bits(CANONICAL_NAN_DOUBLE_BITS))
+            .expect("canonical quiet NaN double is inlineable")
+    } else {
+        id
+    }
+}
+
+#[inline]
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV1A_PRIME);
+    }
+    h
+}
+
+#[cfg(test)]
+#[inline]
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    fnv1a_update(FNV1A_OFFSET, bytes)
+}
+
+#[inline]
+fn key_chunk_checkpoint(ctx: &Ctx) -> Result<()> {
+    #[cfg(test)]
+    crate::algo::memory::probe::at(crate::algo::memory::probe::Point::Allocation(
+        "construct-key-chunk",
+        1,
+    ));
+    ctx.check()
+}
+
+fn fnv1a_update_checked(ctx: &Ctx, mut h: u64, bytes: &[u8]) -> Result<u64> {
+    for chunk in bytes.chunks(CONSTRUCT_KEY_CHUNK_BYTES) {
+        key_chunk_checkpoint(ctx)?;
+        h = fnv1a_update(h, chunk);
+    }
+    Ok(h)
+}
+
+fn fnv1a_bytes_checked(ctx: &Ctx, bytes: &[u8]) -> Result<u64> {
+    fnv1a_update_checked(ctx, FNV1A_OFFSET, bytes)
+}
+
+fn bytes_eq_checked(ctx: &Ctx, a: &[u8], b: &[u8]) -> Result<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (ca, cb) in a
+        .chunks(CONSTRUCT_KEY_CHUNK_BYTES)
+        .zip(b.chunks(CONSTRUCT_KEY_CHUNK_BYTES))
+    {
+        key_chunk_checkpoint(ctx)?;
+        if ca != cb {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn hash_local_key_checked(ctx: &Ctx, payload: u64, key_len: usize) -> Result<u64> {
+    let mut h = FNV1A_OFFSET;
+    let mut offset = 0usize;
+    while offset < key_len {
+        key_chunk_checkpoint(ctx)?;
+        let end = (offset + CONSTRUCT_KEY_CHUNK_BYTES).min(key_len);
+        let Some(next) = ctx.with_local_key(payload, |key| {
+            let start = offset.min(key.len());
+            let slice_end = end.min(key.len());
+            fnv1a_update(h, &key[start..slice_end])
+        }) else {
+            break;
+        };
+        h = next;
+        offset = end;
+    }
+    Ok(h)
+}
+
+fn local_key_eq_segments_checked(
+    ctx: &Ctx,
+    payload: u64,
+    expected_len: usize,
+    segments: &[&[u8]],
+) -> Result<bool> {
+    let mut offset = 0usize;
+    for &seg in segments {
+        let mut pos = 0usize;
+        while pos < seg.len() {
+            key_chunk_checkpoint(ctx)?;
+            let step = (seg.len() - pos).min(CONSTRUCT_KEY_CHUNK_BYTES);
+            let expected = &seg[pos..pos + step];
+            let matches = ctx
+                .with_local_key(payload, |key| {
+                    key.len() == expected_len && key.get(offset..offset + step) == Some(expected)
+                })
+                .unwrap_or(false);
+            if !matches {
+                return Ok(false);
+            }
+            offset += step;
+            pos += step;
+        }
+    }
+    Ok(offset == expected_len)
+}
+
+impl<'a> ConstTerm<'a> {
+    fn kind_bit(self) -> u8 {
+        match self {
+            Self::Iri(_) => CONST_KIND_IRI,
+            Self::Lit(_) => CONST_KIND_LIT,
+        }
+    }
+
+    fn key_len(self) -> Option<usize> {
+        match self {
+            Self::Iri(n) => n.as_str().len().checked_add(1),
+            Self::Lit(l) => crate::id::term_key_len(oxrdf::TermRef::Literal(l.as_ref())),
+        }
+    }
+
+    fn key_segments(self) -> ([&'a [u8]; 6], usize) {
+        match self {
+            Self::Iri(n) => ([b"<", n.as_str().as_bytes(), b"", b"", b"", b""], 2),
+            Self::Lit(l) => {
+                let mut segs: [&'a [u8]; 6] = [
+                    b"\"",
+                    l.value().as_bytes(),
+                    &[crate::id::KEY_SEP],
+                    b"",
+                    b"",
+                    b"",
+                ];
+                let mut count = 3usize;
+                if let Some(lang) = l.language() {
+                    segs[3] = b"@";
+                    segs[4] = lang.as_bytes();
+                    count = 5;
+                    if let Some(dir) = l.direction() {
+                        segs[5] = match dir {
+                            oxrdf::BaseDirection::Ltr => b"--ltr",
+                            oxrdf::BaseDirection::Rtl => b"--rtl",
+                        };
+                        count = 6;
+                    }
+                } else if l.datatype() != oxrdf::vocab::xsd::STRING {
+                    segs[3] = b"^";
+                    segs[4] = l.datatype().as_str().as_bytes();
+                    count = 5;
+                }
+                (segs, count)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn key_hash(self) -> u64 {
+        let (segs, count) = self.key_segments();
+        let mut h = FNV1A_OFFSET;
+        for seg in &segs[..count] {
+            h = fnv1a_update(h, seg);
+        }
+        h
+    }
+
+    fn key_hash_checked(self, ctx: &Ctx) -> Result<u64> {
+        let (segs, count) = self.key_segments();
+        let mut h = FNV1A_OFFSET;
+        for seg in &segs[..count] {
+            h = fnv1a_update_checked(ctx, h, seg)?;
+        }
+        Ok(h)
+    }
+
+    #[cfg(test)]
+    fn matches_key(self, key: &[u8]) -> bool {
+        let Some(expected_len) = self.key_len() else {
+            return false;
+        };
+        if key.len() != expected_len {
+            return false;
+        }
+        let (segs, count) = self.key_segments();
+        let mut offset = 0usize;
+        for seg in &segs[..count] {
+            if key.get(offset..offset + seg.len()) != Some(*seg) {
+                return false;
+            }
+            offset += seg.len();
+        }
+        offset == key.len()
+    }
+
+    fn matches_key_checked(self, ctx: &Ctx, key: &[u8]) -> Result<bool> {
+        let Some(expected_len) = self.key_len() else {
+            return Ok(false);
+        };
+        if key.len() != expected_len {
+            return Ok(false);
+        }
+        let (segs, count) = self.key_segments();
+        let mut offset = 0usize;
+        for seg in &segs[..count] {
+            if !bytes_eq_checked(ctx, &key[offset..offset + seg.len()], seg)? {
+                return Ok(false);
+            }
+            offset += seg.len();
+        }
+        Ok(offset == key.len())
+    }
+
+    fn matches_local_key_checked(self, ctx: &Ctx, payload: u64, key_len: usize) -> Result<bool> {
+        let Some(expected_len) = self.key_len() else {
+            return Ok(false);
+        };
+        if key_len != expected_len {
+            return Ok(false);
+        }
+        let (segs, count) = self.key_segments();
+        local_key_eq_segments_checked(ctx, payload, expected_len, &segs[..count])
+    }
+}
+
+fn is_inlineable_datatype(dt: &str) -> bool {
+    use oxrdf::vocab::xsd;
+    dt == xsd::BOOLEAN.as_str()
+        || dt == xsd::INTEGER.as_str()
+        || dt == xsd::DOUBLE.as_str()
+        || dt == xsd::DECIMAL.as_str()
+        || dt == xsd::DATE_TIME.as_str()
+        || dt == xsd::DATE.as_str()
+}
+
+fn try_inline_dict_literal(ctx: &Ctx, id: Id) -> Result<Option<Id>> {
+    ctx.check()?;
+    let mut stack_buf = [0u8; MAX_INLINE_DICT_KEY_BYTES];
+    let mut copied_len: Option<usize> = None;
+    let found = ctx.with_controlled_key(id, |key| {
+        if key.len() > MAX_INLINE_DICT_KEY_BYTES || key.first() != Some(&b'"') {
+            return Ok(());
+        }
+        if let Some(crate::id::TextKey::Typed(_, dt)) = crate::id::TextKey::parse(key)
+            && is_inlineable_datatype(dt)
+        {
+            stack_buf[..key.len()].copy_from_slice(key);
+            copied_len = Some(key.len());
+        }
+        Ok(())
+    })?;
+    let (Some(()), Some(len)) = (found, copied_len) else {
+        return Ok(None);
+    };
+    let key = &stack_buf[..len];
+    let Some(crate::id::TextKey::Typed(lex, dt)) = crate::id::TextKey::parse(key) else {
+        return Ok(None);
+    };
+    let scratch_bytes = inline_datatype_scratch_bytes(dt);
+    let _scratch = if scratch_bytes > 0 {
+        Some(ctx.charge(scratch_bytes as u64)?)
+    } else {
+        None
+    };
+    Ok(crate::id::inline_literal(lex, dt).map(canonical_inline_id))
+}
+
+fn inline_literal_scratch_bytes(l: &oxrdf::Literal) -> usize {
+    use oxrdf::vocab::xsd;
+    if l.language().is_some() {
+        return 0;
+    }
+    let dt = l.datatype().as_str();
+    if dt == xsd::DOUBLE.as_str() {
+        crate::id::INLINE_DOUBLE_DECODE_PEAK_BYTES
+    } else if dt == xsd::INTEGER.as_str()
+        || dt == xsd::DECIMAL.as_str()
+        || dt == xsd::DATE_TIME.as_str()
+        || dt == xsd::DATE.as_str()
+    {
+        crate::id::INLINE_OTHER_DECODE_PEAK_BYTES
+    } else {
+        0
+    }
+}
+
+fn lookup_const_in_snap(ctx: &Ctx, term: ConstTerm<'_>) -> Result<Option<Id>> {
+    ctx.check()?;
+    if ctx.snap.generation.vocab.is_empty() && ctx.snap.dvocab_len == 0 {
+        return Ok(None);
+    }
+    let len = term
+        .key_len()
+        .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+    let bytes = u64::try_from(len).map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+    let _scratch = ctx.charge(bytes)?;
+    let mut key = Vec::new();
+    key.try_reserve_exact(len)
+        .map_err(|_| ctx.memory_exceeded(bytes))?;
+    match term {
+        ConstTerm::Iri(n) => {
+            key.push(b'<');
+            key.extend_from_slice(n.as_str().as_bytes());
+        }
+        ConstTerm::Lit(l) => crate::id::write_literal_ref_key(l.as_ref(), &mut key),
+    }
+    ctx.snap
+        .lookup_key_controlled(&key, |_, _| Ok(()), |_| Ok(()), || ctx.check())
+}
+
+fn resolve_ast_at<'a>(
+    loc: ConstLoc,
+    paths: &[ConstPos],
+    template: &'a [TriplePattern],
+    graphs: &'a [GraphTemplate],
+) -> Result<(Option<&'a TermPattern>, Option<&'a NamedNodePattern>)> {
+    let (root, steps): (ConstRoot, &[ConstPos]) = match loc {
+        ConstLoc::Direct { root, pos: None } => (root, &[]),
+        ConstLoc::Direct {
+            root,
+            pos: Some(pos),
+        } => {
+            return match root {
+                ConstRoot::DefaultTriple(i) => Ok(step_triple(&template[i as usize], pos)),
+                ConstRoot::GraphTriple(g, i) => {
+                    Ok(step_triple(&graphs[g as usize].triples[i as usize], pos))
+                }
+                ConstRoot::GraphName(_) => Err(Error::invalid("invalid graph name constant path")),
+            };
+        }
+        ConstLoc::Nested { root, start, len } => {
+            (root, &paths[start as usize..(start + len) as usize])
+        }
+    };
+    let mut cur_triple: Option<&'a TriplePattern> = None;
+    let mut cur_term: Option<&'a TermPattern> = None;
+    match root {
+        ConstRoot::DefaultTriple(i) => cur_triple = Some(&template[i as usize]),
+        ConstRoot::GraphName(g) => cur_term = Some(&graphs[g as usize].name),
+        ConstRoot::GraphTriple(g, i) => cur_triple = Some(&graphs[g as usize].triples[i as usize]),
+    }
+    if steps.is_empty() {
+        return Ok((cur_term, None));
+    }
+    for (idx, &step) in steps.iter().enumerate() {
+        let tp = match (cur_triple, cur_term) {
+            (Some(tp), _) => tp,
+            (None, Some(TermPattern::Triple(tp))) => tp.as_ref(),
+            _ => return Err(Error::invalid("invalid nested constant path")),
+        };
+        let (next_term, next_pred) = step_triple(tp, step);
+        if idx + 1 == steps.len() {
+            return Ok((next_term, next_pred));
+        }
+        cur_triple = None;
+        cur_term = next_term;
+    }
+    Err(Error::invalid("empty nested constant path"))
+}
+
+#[inline]
+fn step_triple(
+    tp: &TriplePattern,
+    pos: ConstPos,
+) -> (Option<&TermPattern>, Option<&NamedNodePattern>) {
+    match pos {
+        ConstPos::Subject => (Some(&tp.subject), None),
+        ConstPos::Predicate => (None, Some(&tp.predicate)),
+        ConstPos::Object => (Some(&tp.object), None),
+    }
+}
+
+fn resolve_const_term<'a>(
+    loc: ConstLoc,
+    paths: &[ConstPos],
+    template: &'a [TriplePattern],
+    graphs: &'a [GraphTemplate],
+) -> Result<ConstTerm<'a>> {
+    match resolve_ast_at(loc, paths, template, graphs)? {
+        (Some(TermPattern::NamedNode(n)), _) | (_, Some(NamedNodePattern::NamedNode(n))) => {
+            Ok(ConstTerm::Iri(n))
+        }
+        (Some(TermPattern::Literal(l)), _) => Ok(ConstTerm::Lit(l)),
+        _ => Err(Error::invalid("construct constant location mismatch")),
+    }
+}
+
+fn resolve_blank_label<'a>(
+    loc: ConstLoc,
+    paths: &[ConstPos],
+    template: &'a [TriplePattern],
+    graphs: &'a [GraphTemplate],
+) -> Result<&'a str> {
+    match resolve_ast_at(loc, paths, template, graphs)? {
+        (Some(TermPattern::BlankNode(b)), _) => Ok(b.as_str()),
+        _ => Err(Error::invalid("construct blank location mismatch")),
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ConstEntry {
+    loc: ConstLoc,
+    key_len: usize,
+    kind_bit: u8,
+    next: Option<u32>,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum CompiledTerm {
+    Invalid,
+    Var(usize),
+    Const(ConstructId),
+    Blank(u32),
+    Triple(u32),
+}
+
+#[derive(Copy, Clone, Debug)]
+enum CompiledPred {
+    Invalid,
+    Var(usize),
+    Const(ConstructId),
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CompiledTriple {
+    subject: CompiledTerm,
+    predicate: CompiledPred,
+    object: CompiledTerm,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledGraph {
+    name: CompiledTerm,
+    triples: Vec<CompiledTriple>,
+}
+
+/// Reusable compiled template and same-term ID resolution state shared across rows of
+/// an eager CONSTRUCT or across batches of a streaming [`cursor::GraphCursor`].
+///
+/// All growing buffers are admitted into the caller's [`BudgetSink`] before allocation.
+#[derive(Default)]
+pub(in crate::sparql) struct ConstructState {
+    compiled: bool,
+    default_triples: Vec<CompiledTriple>,
+    graphs: Vec<CompiledGraph>,
+    nested_triples: Vec<CompiledTriple>,
+    const_paths: Vec<ConstPos>,
+    consts: Vec<ConstEntry>,
+    const_by_hash: FxHashMap<u64, u32>,
+    const_hash_storage: u64,
+    const_kind_mask: u8,
+    min_const_len: usize,
+    max_const_len: usize,
+    has_long_const: bool,
+    local_const_cache: FxHashMap<u64, ConstructId>,
+    local_const_storage: u64,
+    blank_locs: Vec<ConstLoc>,
+    row_bnodes: Vec<Option<Id>>,
+    snap_default_graph_iri: Option<Id>,
+    snap_default_graph_node_iri: Option<Id>,
+    has_triple_template: bool,
+    triple_by_parts: FxHashMap<[ConstructId; 3], ConstructId>,
+    triple_parts_storage: u64,
+    synth_parts: Vec<[ConstructId; 3]>,
+    local_triple_cache: FxHashMap<u64, ConstructId>,
+    local_triple_storage: u64,
+    extra_keys: Vec<Vec<u8>>,
+    extra_next: Vec<Option<u32>>,
+    extra_by_hash: FxHashMap<u64, u32>,
+    extra_hash_storage: u64,
+    extra_kind_mask: u8,
+    local_var_entries: Vec<(u64, Option<u32>)>,
+    local_var_by_hash: FxHashMap<u64, u32>,
+    local_var_hash_storage: u64,
+    local_var_seen: FxHashSet<u64>,
+    local_var_seen_storage: u64,
+    dict_inline_aliases: FxHashMap<Id, Id>,
+    dict_inline_storage: u64,
+}
+
+impl ConstructState {
+    pub(in crate::sparql) fn new() -> Self {
+        Self {
+            min_const_len: usize::MAX,
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::sparql) fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    #[cfg(test)]
+    pub(in crate::sparql) fn retained_alias_entries(&self) -> usize {
+        self.local_var_seen.len()
+            + self.local_const_cache.len()
+            + self.dict_inline_aliases.len()
+            + self.triple_by_parts.len()
+            + self.synth_parts.len()
+            + self.local_triple_cache.len()
+            + self.extra_keys.len()
+    }
+
+    fn ensure_compiled<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        map: &[Option<usize>],
+        held: &mut B,
+    ) -> Result<()> {
+        if self.compiled {
+            return Ok(());
+        }
+        ctx.check()?;
+        let blank_scratch = ctx.charge(0)?;
+        let mut blank_scratch_storage = 0u64;
+        let mut blank_sink = &blank_scratch;
+        let mut blank_index: FxHashMap<&str, u32> = FxHashMap::default();
+        let mut path_buf: Vec<ConstPos> = Vec::new();
+        let mut need_default_graph_lookup = false;
+
+        for (i, tp) in template.iter().enumerate() {
+            ctx.check()?;
+            let root =
+                ConstRoot::DefaultTriple(u32::try_from(i).map_err(|_| {
+                    Error::invalid("construct template exceeds maximum triple count")
+                })?);
+            let compiled = self.compile_triple(
+                ctx,
+                tp,
+                root,
+                &mut path_buf,
+                template,
+                graphs,
+                map,
+                &mut blank_index,
+                &mut blank_sink,
+                &mut blank_scratch_storage,
+                held,
+            )?;
+            graph_vec_room(ctx, held, &mut self.default_triples)?;
+            self.default_triples.push(compiled);
+        }
+
+        for (g_idx, graph) in graphs.iter().enumerate() {
+            ctx.check()?;
+            let g_u32 = u32::try_from(g_idx)
+                .map_err(|_| Error::invalid("construct template exceeds maximum graph count"))?;
+            let name_root = ConstRoot::GraphName(g_u32);
+            let name = match &graph.name {
+                TermPattern::NamedNode(n)
+                    if n.as_str() == ctx::DEFAULT_GRAPH_IRI
+                        || n.as_str() == ctx::DEFAULT_GRAPH_NODE_IRI =>
+                {
+                    CompiledTerm::Const(ConstructId::DEFAULT_GRAPH)
+                }
+                TermPattern::NamedNode(n) => {
+                    let loc = ConstLoc::Direct {
+                        root: name_root,
+                        pos: None,
+                    };
+                    let cid =
+                        self.compile_const(ctx, ConstTerm::Iri(n), loc, template, graphs, held)?;
+                    CompiledTerm::Const(cid)
+                }
+                TermPattern::BlankNode(b) => {
+                    let loc = ConstLoc::Direct {
+                        root: name_root,
+                        pos: None,
+                    };
+                    let bidx = self.compile_blank(
+                        ctx,
+                        b.as_str(),
+                        loc,
+                        &mut blank_index,
+                        &mut blank_sink,
+                        &mut blank_scratch_storage,
+                        held,
+                    )?;
+                    CompiledTerm::Blank(bidx)
+                }
+                TermPattern::Variable(v) => {
+                    need_default_graph_lookup = true;
+                    match resolve_var_col(ctx, map, v.as_str()) {
+                        Some(col) => CompiledTerm::Var(col),
+                        None => CompiledTerm::Invalid,
+                    }
+                }
+                TermPattern::Literal(_) | TermPattern::Triple(_) => CompiledTerm::Invalid,
+            };
+            let mut compiled_triples = Vec::new();
+            if !matches!(name, CompiledTerm::Invalid) {
+                for (i, tp) in graph.triples.iter().enumerate() {
+                    ctx.check()?;
+                    let root = ConstRoot::GraphTriple(
+                        g_u32,
+                        u32::try_from(i).map_err(|_| {
+                            Error::invalid("construct graph template exceeds maximum triple count")
+                        })?,
+                    );
+                    let compiled = self.compile_triple(
+                        ctx,
+                        tp,
+                        root,
+                        &mut path_buf,
+                        template,
+                        graphs,
+                        map,
+                        &mut blank_index,
+                        &mut blank_sink,
+                        &mut blank_scratch_storage,
+                        held,
+                    )?;
+                    graph_vec_room(ctx, held, &mut compiled_triples)?;
+                    compiled_triples.push(compiled);
+                }
+            }
+            graph_vec_room(ctx, held, &mut self.graphs)?;
+            self.graphs.push(CompiledGraph {
+                name,
+                triples: compiled_triples,
+            });
+        }
+
+        drop(path_buf);
+        drop(blank_index);
+        drop(blank_scratch);
+
+        if need_default_graph_lookup
+            && (!ctx.snap.generation.vocab.is_empty() || ctx.snap.dvocab_len > 0)
+        {
+            let scratch = ctx.charge(0)?;
+            let mut admit = |need: usize| {
+                let bytes = u64::try_from(need).map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+                scratch.resize(bytes)
+            };
+            let mut check = || ctx.check();
+            self.snap_default_graph_iri =
+                ctx.snap
+                    .lookup_iri_controlled(ctx::DEFAULT_GRAPH_IRI, &mut admit, &mut check)?;
+            self.snap_default_graph_node_iri = ctx.snap.lookup_iri_controlled(
+                ctx::DEFAULT_GRAPH_NODE_IRI,
+                &mut admit,
+                &mut check,
+            )?;
+        }
+
+        if !self.blank_locs.is_empty() {
+            let n = self.blank_locs.len();
+            let bytes = n
+                .checked_mul(std::mem::size_of::<Option<Id>>())
+                .and_then(|v| u64::try_from(v).ok())
+                .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+            held.add(ctx, bytes)?;
+            self.row_bnodes
+                .try_reserve_exact(n)
+                .map_err(|_| ctx.memory_exceeded(bytes))?;
+            self.row_bnodes.resize(n, None);
+        }
+
+        self.compiled = true;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_triple<'a, B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        tp: &'a TriplePattern,
+        root: ConstRoot,
+        path_buf: &mut Vec<ConstPos>,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        map: &[Option<usize>],
+        blank_index: &mut FxHashMap<&'a str, u32>,
+        blank_sink: &mut &ctx::Charge<'_>,
+        blank_storage: &mut u64,
+        held: &mut B,
+    ) -> Result<CompiledTriple> {
+        ctx.check()?;
+        stacker::maybe_grow(exec::PLAN_RED_ZONE, exec::PLAN_STACK_SEGMENT, || {
+            graph_vec_room(ctx, blank_sink, path_buf)?;
+            path_buf.push(ConstPos::Subject);
+            let subject = self.compile_term(
+                ctx,
+                &tp.subject,
+                true,
+                root,
+                path_buf,
+                template,
+                graphs,
+                map,
+                blank_index,
+                blank_sink,
+                blank_storage,
+                held,
+            )?;
+            path_buf.pop();
+
+            graph_vec_room(ctx, blank_sink, path_buf)?;
+            path_buf.push(ConstPos::Predicate);
+            let predicate = match &tp.predicate {
+                NamedNodePattern::NamedNode(n) => {
+                    let loc = self.make_loc(ctx, root, path_buf, held)?;
+                    let cid =
+                        self.compile_const(ctx, ConstTerm::Iri(n), loc, template, graphs, held)?;
+                    CompiledPred::Const(cid)
+                }
+                NamedNodePattern::Variable(v) => match resolve_var_col(ctx, map, v.as_str()) {
+                    Some(col) => CompiledPred::Var(col),
+                    None => CompiledPred::Invalid,
+                },
+            };
+            path_buf.pop();
+
+            graph_vec_room(ctx, blank_sink, path_buf)?;
+            path_buf.push(ConstPos::Object);
+            let object = self.compile_term(
+                ctx,
+                &tp.object,
+                false,
+                root,
+                path_buf,
+                template,
+                graphs,
+                map,
+                blank_index,
+                blank_sink,
+                blank_storage,
+                held,
+            )?;
+            path_buf.pop();
+
+            Ok(CompiledTriple {
+                subject,
+                predicate,
+                object,
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_term<'a, B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        tp: &'a TermPattern,
+        subject_only: bool,
+        root: ConstRoot,
+        path_buf: &mut Vec<ConstPos>,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        map: &[Option<usize>],
+        blank_index: &mut FxHashMap<&'a str, u32>,
+        blank_sink: &mut &ctx::Charge<'_>,
+        blank_storage: &mut u64,
+        held: &mut B,
+    ) -> Result<CompiledTerm> {
+        ctx.check()?;
+        match tp {
+            TermPattern::Variable(v) => Ok(match resolve_var_col(ctx, map, v.as_str()) {
+                Some(col) => CompiledTerm::Var(col),
+                None => CompiledTerm::Invalid,
+            }),
+            TermPattern::NamedNode(n) => {
+                let loc = self.make_loc(ctx, root, path_buf, held)?;
+                let cid =
+                    self.compile_const(ctx, ConstTerm::Iri(n), loc, template, graphs, held)?;
+                Ok(CompiledTerm::Const(cid))
+            }
+            TermPattern::Literal(l) => {
+                if subject_only {
+                    return Ok(CompiledTerm::Invalid);
+                }
+                let loc = self.make_loc(ctx, root, path_buf, held)?;
+                let cid =
+                    self.compile_const(ctx, ConstTerm::Lit(l), loc, template, graphs, held)?;
+                Ok(CompiledTerm::Const(cid))
+            }
+            TermPattern::BlankNode(b) => {
+                let loc = self.make_loc(ctx, root, path_buf, held)?;
+                let bidx = self.compile_blank(
+                    ctx,
+                    b.as_str(),
+                    loc,
+                    blank_index,
+                    blank_sink,
+                    blank_storage,
+                    held,
+                )?;
+                Ok(CompiledTerm::Blank(bidx))
+            }
+            TermPattern::Triple(inner) => {
+                if subject_only {
+                    return Ok(CompiledTerm::Invalid);
+                }
+                self.has_triple_template = true;
+                let compiled = self.compile_triple(
+                    ctx,
+                    inner,
+                    root,
+                    path_buf,
+                    template,
+                    graphs,
+                    map,
+                    blank_index,
+                    blank_sink,
+                    blank_storage,
+                    held,
+                )?;
+                let idx = u32::try_from(self.nested_triples.len()).map_err(|_| {
+                    Error::invalid("construct template exceeds nested triple limit")
+                })?;
+                graph_vec_room(ctx, held, &mut self.nested_triples)?;
+                self.nested_triples.push(compiled);
+                Ok(CompiledTerm::Triple(idx))
+            }
+        }
+    }
+
+    fn make_loc<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        root: ConstRoot,
+        path_buf: &[ConstPos],
+        held: &mut B,
+    ) -> Result<ConstLoc> {
+        if path_buf.len() == 1 {
+            return Ok(ConstLoc::Direct {
+                root,
+                pos: Some(path_buf[0]),
+            });
+        }
+        let start = u32::try_from(self.const_paths.len())
+            .map_err(|_| Error::invalid("construct constant path table overflow"))?;
+        let len = u32::try_from(path_buf.len())
+            .map_err(|_| Error::invalid("construct constant nesting overflow"))?;
+        for &step in path_buf {
+            graph_vec_room(ctx, held, &mut self.const_paths)?;
+            self.const_paths.push(step);
+        }
+        Ok(ConstLoc::Nested { root, start, len })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_blank<'a, B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        label: &'a str,
+        loc: ConstLoc,
+        blank_index: &mut FxHashMap<&'a str, u32>,
+        blank_sink: &mut &ctx::Charge<'_>,
+        blank_storage: &mut u64,
+        held: &mut B,
+    ) -> Result<u32> {
+        if let Some(&idx) = blank_index.get(label) {
+            return Ok(idx);
+        }
+        let idx = u32::try_from(self.blank_locs.len())
+            .map_err(|_| Error::invalid("construct template exceeds blank node limit"))?;
+        graph_vec_room(ctx, held, &mut self.blank_locs)?;
+        self.blank_locs.push(loc);
+        graph_map_room(ctx, blank_sink, blank_index, blank_storage)?;
+        blank_index.insert(label, idx);
+        Ok(idx)
+    }
+
+    fn compile_const<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        term: ConstTerm<'_>,
+        loc: ConstLoc,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        held: &mut B,
+    ) -> Result<ConstructId> {
+        if let ConstTerm::Lit(l) = term {
+            let scratch_bytes = inline_literal_scratch_bytes(l);
+            let _scratch = if scratch_bytes > 0 {
+                Some(ctx.charge(scratch_bytes as u64)?)
+            } else {
+                None
+            };
+            if let Some(id) = crate::id::inline_literal(l.value(), l.datatype().as_str()) {
+                return Ok(ConstructId::from_id(canonical_inline_id(id)));
+            }
+        }
+        if let Some(id) = lookup_const_in_snap(ctx, term)? {
+            return Ok(ConstructId::from_id(id));
+        }
+        let hash = term.key_hash_checked(ctx)?;
+        let key_len = term
+            .key_len()
+            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+        let kind_bit = term.kind_bit();
+        if let Some(&head) = self.const_by_hash.get(&hash) {
+            let mut cur = Some(head);
+            while let Some(idx) = cur {
+                ctx.check()?;
+                let entry = self.consts[idx as usize];
+                if entry.key_len == key_len && entry.kind_bit == kind_bit {
+                    let existing =
+                        resolve_const_term(entry.loc, &self.const_paths, template, graphs)?;
+                    if const_terms_equal_checked(ctx, existing, term)? {
+                        return Ok(ConstructId::template_const(idx));
+                    }
+                }
+                cur = entry.next;
+            }
+        }
+        let idx = u32::try_from(self.consts.len())
+            .map_err(|_| Error::invalid("construct template exceeds constant limit"))?;
+        graph_vec_room(ctx, held, &mut self.consts)?;
+        let prev = self.const_by_hash.get(&hash).copied();
+        if prev.is_none() {
+            graph_map_room(
+                ctx,
+                held,
+                &mut self.const_by_hash,
+                &mut self.const_hash_storage,
+            )?;
+        }
+        self.consts.push(ConstEntry {
+            loc,
+            key_len,
+            kind_bit,
+            next: prev,
+        });
+        self.const_by_hash.insert(hash, idx);
+        self.const_kind_mask |= kind_bit;
+        self.min_const_len = self.min_const_len.min(key_len);
+        self.max_const_len = self.max_const_len.max(key_len);
+        if key_len >= 128 {
+            self.has_long_const = true;
+        }
+        Ok(ConstructId::template_const(idx))
+    }
+
+    fn find_const_by_key(
+        &self,
+        ctx: &Ctx,
+        key: &[u8],
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+    ) -> Result<Option<ConstructId>> {
+        if self.consts.is_empty() {
+            return Ok(None);
+        }
+        let kind_bit = match key.first() {
+            Some(b'<') => CONST_KIND_IRI,
+            Some(b'"') => CONST_KIND_LIT,
+            _ => return Ok(None),
+        };
+        if (self.const_kind_mask & kind_bit) == 0
+            || key.len() < self.min_const_len
+            || key.len() > self.max_const_len
+        {
+            return Ok(None);
+        }
+        let hash = fnv1a_bytes_checked(ctx, key)?;
+        let mut cur = self.const_by_hash.get(&hash).copied();
+        while let Some(idx) = cur {
+            ctx.check()?;
+            let entry = self.consts[idx as usize];
+            if entry.key_len == key.len() && entry.kind_bit == kind_bit {
+                let term = resolve_const_term(entry.loc, &self.const_paths, template, graphs)?;
+                if term.matches_key_checked(ctx, key)? {
+                    return Ok(Some(ConstructId::template_const(idx)));
+                }
+            }
+            cur = entry.next;
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_const_by_local_hash(
+        &self,
+        ctx: &Ctx,
+        payload: u64,
+        key_len: usize,
+        kind_bit: u8,
+        hash: u64,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+    ) -> Result<Option<ConstructId>> {
+        if self.consts.is_empty()
+            || (self.const_kind_mask & kind_bit) == 0
+            || key_len < self.min_const_len
+            || key_len > self.max_const_len
+        {
+            return Ok(None);
+        }
+        let mut cur = self.const_by_hash.get(&hash).copied();
+        while let Some(idx) = cur {
+            ctx.check()?;
+            let entry = self.consts[idx as usize];
+            if entry.key_len == key_len && entry.kind_bit == kind_bit {
+                let term = resolve_const_term(entry.loc, &self.const_paths, template, graphs)?;
+                if term.matches_local_key_checked(ctx, payload, key_len)? {
+                    return Ok(Some(ConstructId::template_const(idx)));
+                }
+            }
+            cur = entry.next;
+        }
+        Ok(None)
+    }
+
+    fn find_extra_by_key(&self, ctx: &Ctx, key: &[u8]) -> Result<Option<ConstructId>> {
+        if self.extra_keys.is_empty() {
+            return Ok(None);
+        }
+        let kind_bit = match key.first() {
+            Some(b'<') => CONST_KIND_IRI,
+            Some(b'"') => CONST_KIND_LIT,
+            _ => return Ok(None),
+        };
+        if (self.extra_kind_mask & kind_bit) == 0 {
+            return Ok(None);
+        }
+        let hash = fnv1a_bytes_checked(ctx, key)?;
+        let mut cur = self.extra_by_hash.get(&hash).copied();
+        while let Some(idx) = cur {
+            ctx.check()?;
+            if bytes_eq_checked(ctx, self.extra_keys[idx as usize].as_slice(), key)? {
+                return Ok(Some(ConstructId::extra_key(idx)));
+            }
+            cur = self.extra_next[idx as usize];
+        }
+        Ok(None)
+    }
+
+    fn find_extra_by_local_hash(
+        &self,
+        ctx: &Ctx,
+        payload: u64,
+        key_len: usize,
+        kind_bit: u8,
+        hash: u64,
+    ) -> Result<Option<ConstructId>> {
+        if self.extra_keys.is_empty() || (self.extra_kind_mask & kind_bit) == 0 {
+            return Ok(None);
+        }
+        let mut cur = self.extra_by_hash.get(&hash).copied();
+        while let Some(idx) = cur {
+            ctx.check()?;
+            let candidate = self.extra_keys[idx as usize].as_slice();
+            if candidate.len() == key_len
+                && local_key_eq_segments_checked(ctx, payload, key_len, &[candidate])?
+            {
+                return Ok(Some(ConstructId::extra_key(idx)));
+            }
+            cur = self.extra_next[idx as usize];
+        }
+        Ok(None)
+    }
+
+    fn intern_extra_key<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        key: &[u8],
+        held: &mut B,
+    ) -> Result<ConstructId> {
+        if let Some(cid) = self.find_extra_by_key(ctx, key)? {
+            return Ok(cid);
+        }
+        let idx = u32::try_from(self.extra_keys.len())
+            .map_err(|_| Error::invalid("construct extra key table overflow"))?;
+        let key_bytes = u64::try_from(key.len()).map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+        held.add(ctx, key_bytes)?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(key.len())
+            .map_err(|_| ctx.memory_exceeded(key_bytes))?;
+        owned.extend_from_slice(key);
+        graph_vec_room(ctx, held, &mut self.extra_keys)?;
+        graph_vec_room(ctx, held, &mut self.extra_next)?;
+        let hash = fnv1a_bytes_checked(ctx, key)?;
+        let prev = self.extra_by_hash.get(&hash).copied();
+        if prev.is_none() {
+            graph_map_room(
+                ctx,
+                held,
+                &mut self.extra_by_hash,
+                &mut self.extra_hash_storage,
+            )?;
+        }
+        self.extra_keys.push(owned);
+        self.extra_next.push(prev);
+        self.extra_by_hash.insert(hash, idx);
+        match key.first() {
+            Some(b'<') => self.extra_kind_mask |= CONST_KIND_IRI,
+            Some(b'"') => self.extra_kind_mask |= CONST_KIND_LIT,
+            _ => {}
+        }
+        Ok(ConstructId::extra_key(idx))
+    }
+
+    fn is_default_graph_iri(&self, ctx: &Ctx, id: Id) -> bool {
+        match id.tag() {
+            crate::id::Tag::Vocab | crate::id::Tag::Delta => {
+                self.snap_default_graph_iri == Some(id)
+                    || self.snap_default_graph_node_iri == Some(id)
+            }
+            crate::id::Tag::Local => ctx
+                .with_local_key(id.payload(), |key| {
+                    key.first() == Some(&b'<')
+                        && (&key[1..] == ctx::DEFAULT_GRAPH_IRI.as_bytes()
+                            || &key[1..] == ctx::DEFAULT_GRAPH_NODE_IRI.as_bytes())
+                })
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn remember_local_var<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        payload: u64,
+        key_hash: u64,
+        held: &mut B,
+    ) -> Result<()> {
+        if self.local_var_seen.contains(&payload) {
+            return Ok(());
+        }
+        let idx = u32::try_from(self.local_var_entries.len())
+            .map_err(|_| Error::invalid("construct local variable table overflow"))?;
+        graph_set_room(
+            ctx,
+            held,
+            &mut self.local_var_seen,
+            &mut self.local_var_seen_storage,
+        )?;
+        graph_vec_room(ctx, held, &mut self.local_var_entries)?;
+        let prev = self.local_var_by_hash.get(&key_hash).copied();
+        if prev.is_none() {
+            graph_map_room(
+                ctx,
+                held,
+                &mut self.local_var_by_hash,
+                &mut self.local_var_hash_storage,
+            )?;
+        }
+        self.local_var_seen.insert(payload);
+        self.local_var_entries.push((payload, prev));
+        self.local_var_by_hash.insert(key_hash, idx);
+        Ok(())
+    }
+
+    fn find_local_var_by_key(&self, ctx: &Ctx, key: &[u8]) -> Result<Option<Id>> {
+        if self.local_var_entries.is_empty() {
+            return Ok(None);
+        }
+        let hash = fnv1a_bytes_checked(ctx, key)?;
+        let mut cur = self.local_var_by_hash.get(&hash).copied();
+        while let Some(idx) = cur {
+            ctx.check()?;
+            let (payload, next) = self.local_var_entries[idx as usize];
+            if local_key_eq_segments_checked(ctx, payload, key.len(), &[key])? {
+                return Ok(Some(Id::local(payload)));
+            }
+            cur = next;
+        }
+        Ok(None)
+    }
+
+    fn normalize_dict_inline_literal<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        id: Id,
+        held: &mut B,
+    ) -> Result<Option<Id>> {
+        if let Some(&inline_id) = self.dict_inline_aliases.get(&id) {
+            return Ok(Some(inline_id));
+        }
+        if let Some(inline_id) = try_inline_dict_literal(ctx, id)? {
+            graph_map_room(
+                ctx,
+                held,
+                &mut self.dict_inline_aliases,
+                &mut self.dict_inline_storage,
+            )?;
+            self.dict_inline_aliases.insert(id, inline_id);
+            return Ok(Some(inline_id));
+        }
+        Ok(None)
+    }
+
+    fn normalize_var_id<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        id: Id,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        held: &mut B,
+    ) -> Result<ConstructId> {
+        match id.tag() {
+            crate::id::Tag::Vocab | crate::id::Tag::Delta => {
+                if ctx.kind(id) == ctx::TermKind::Literal
+                    && let Some(inline_id) = self.normalize_dict_inline_literal(ctx, id, held)?
+                {
+                    return Ok(ConstructId::from_id(inline_id));
+                }
+                return Ok(ConstructId::from_id(id));
+            }
+            crate::id::Tag::Local => {}
+            _ => return Ok(ConstructId::from_id(canonical_inline_id(id))),
+        }
+        let kind = ctx.kind(id);
+        if kind == ctx::TermKind::Literal
+            && let Some(inline_id) = self.normalize_dict_inline_literal(ctx, id, held)?
+        {
+            return Ok(ConstructId::from_id(inline_id));
+        }
+        if self.has_triple_template && kind == ctx::TermKind::Triple {
+            return self.normalize_local_triple_id(ctx, id, template, graphs, held);
+        }
+        if self.consts.is_empty() && self.extra_keys.is_empty() && !self.has_triple_template {
+            return Ok(ConstructId::from_id(id));
+        }
+        if let Some(&cached) = self.local_const_cache.get(&id.payload()) {
+            return Ok(cached);
+        }
+        let Some((key_len, first_byte)) =
+            ctx.with_local_key(id.payload(), |key| (key.len(), key.first().copied()))
+        else {
+            return Ok(ConstructId::from_id(id));
+        };
+        let kind_bit = match first_byte {
+            Some(b'<') => CONST_KIND_IRI,
+            Some(b'"') => CONST_KIND_LIT,
+            _ => 0,
+        };
+        let may_match_const = !self.consts.is_empty()
+            && (self.const_kind_mask & kind_bit) != 0
+            && key_len >= self.min_const_len
+            && key_len <= self.max_const_len;
+        let may_match_extra = !self.extra_keys.is_empty() && (self.extra_kind_mask & kind_bit) != 0;
+        let need_local_var =
+            self.has_triple_template && !self.local_var_seen.contains(&id.payload());
+        if !may_match_const && !may_match_extra && !need_local_var {
+            return Ok(ConstructId::from_id(id));
+        }
+        let hash = hash_local_key_checked(ctx, id.payload(), key_len)?;
+        let mut matched = if may_match_const {
+            self.find_const_by_local_hash(
+                ctx,
+                id.payload(),
+                key_len,
+                kind_bit,
+                hash,
+                template,
+                graphs,
+            )?
+        } else {
+            None
+        };
+        if matched.is_none() && may_match_extra {
+            matched = self.find_extra_by_local_hash(ctx, id.payload(), key_len, kind_bit, hash)?;
+        }
+        if let Some(cid) = matched {
+            if self.has_long_const && key_len >= 128 {
+                graph_map_room(
+                    ctx,
+                    held,
+                    &mut self.local_const_cache,
+                    &mut self.local_const_storage,
+                )?;
+                self.local_const_cache.insert(id.payload(), cid);
+            }
+            return Ok(cid);
+        }
+        if need_local_var {
+            self.remember_local_var(ctx, id.payload(), hash, held)?;
+        }
+        Ok(ConstructId::from_id(id))
+    }
+
+    fn normalize_local_triple_id<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        id: Id,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        held: &mut B,
+    ) -> Result<ConstructId> {
+        if let Some(&cached) = self.local_triple_cache.get(&id.payload()) {
+            return Ok(cached);
+        }
+        let Some(len) = ctx.with_local_key(id.payload(), <[u8]>::len) else {
+            return Ok(ConstructId::from_id(id));
+        };
+        let bytes = u64::try_from(len).map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+        let _scratch = ctx.charge(bytes)?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)
+            .map_err(|_| ctx.memory_exceeded(bytes))?;
+        let copied = ctx.with_local_key(id.payload(), |key| buf.extend_from_slice(key));
+        if copied.is_none() {
+            return Ok(ConstructId::from_id(id));
+        }
+        crate::id::validate_key_framing(&buf)?;
+        let parts = self.resolve_triple_key_parts(ctx, &buf, template, graphs, held)?;
+        let cid = if let Some(&existing) = self.triple_by_parts.get(&parts) {
+            existing
+        } else {
+            let cid = ConstructId::from_id(id);
+            graph_map_room(
+                ctx,
+                held,
+                &mut self.triple_by_parts,
+                &mut self.triple_parts_storage,
+            )?;
+            self.triple_by_parts.insert(parts, cid);
+            cid
+        };
+        graph_map_room(
+            ctx,
+            held,
+            &mut self.local_triple_cache,
+            &mut self.local_triple_storage,
+        )?;
+        self.local_triple_cache.insert(id.payload(), cid);
+        Ok(cid)
+    }
+
+    fn resolve_triple_key_parts<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        key: &[u8],
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        held: &mut B,
+    ) -> Result<[ConstructId; 3]> {
+        ctx.check()?;
+        let children = parse_triple_key_children(key)?;
+        let mut out = [ConstructId::DEFAULT_GRAPH; 3];
+        for (slot, child) in out.iter_mut().zip(children) {
+            *slot = self.resolve_encoded_child_key(ctx, child, template, graphs, held)?;
+        }
+        Ok(out)
+    }
+
+    fn resolve_encoded_child_key<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        key: &[u8],
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        held: &mut B,
+    ) -> Result<ConstructId> {
+        ctx.check()?;
+        stacker::maybe_grow(
+            exec::PLAN_RED_ZONE,
+            exec::PLAN_STACK_SEGMENT,
+            || match key.first() {
+                Some(b'_') => {
+                    if key.len() != 9 {
+                        return Err(Error::Corrupt(
+                            "invalid blank node key in triple term".into(),
+                        ));
+                    }
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(&key[1..9]);
+                    Ok(ConstructId::from_id(Id::bnode(u64::from_be_bytes(raw))))
+                }
+                Some(b'(') => {
+                    if let Some(snap_id) = ctx.snap.lookup_key_controlled(
+                        key,
+                        |_, _| Ok(()),
+                        |_| Ok(()),
+                        || ctx.check(),
+                    )? {
+                        return Ok(ConstructId::from_id(snap_id));
+                    }
+                    let parts = self.resolve_triple_key_parts(ctx, key, template, graphs, held)?;
+                    self.intern_triple_parts(ctx, parts, template, graphs, held)
+                }
+                Some(b'"') => {
+                    if let Some(crate::id::TextKey::Typed(lex, dt)) = crate::id::TextKey::parse(key)
+                    {
+                        let scratch_bytes = inline_datatype_scratch_bytes(dt);
+                        let _scratch = if scratch_bytes > 0 {
+                            Some(ctx.charge(scratch_bytes as u64)?)
+                        } else {
+                            None
+                        };
+                        if let Some(inline) = crate::id::inline_literal(lex, dt) {
+                            return Ok(ConstructId::from_id(canonical_inline_id(inline)));
+                        }
+                    }
+                    if let Some(snap_id) = ctx.snap.lookup_key_controlled(
+                        key,
+                        |_, _| Ok(()),
+                        |_| Ok(()),
+                        || ctx.check(),
+                    )? {
+                        return Ok(ConstructId::from_id(snap_id));
+                    }
+                    if let Some(cid) = self.find_const_by_key(ctx, key, template, graphs)? {
+                        return Ok(cid);
+                    }
+                    if let Some(cid) = self.find_extra_by_key(ctx, key)? {
+                        return Ok(cid);
+                    }
+                    if let Some(local_id) = self.find_local_var_by_key(ctx, key)? {
+                        return Ok(ConstructId::from_id(local_id));
+                    }
+                    self.intern_extra_key(ctx, key, held)
+                }
+                Some(b'<') => {
+                    if let Some(snap_id) = ctx.snap.lookup_key_controlled(
+                        key,
+                        |_, _| Ok(()),
+                        |_| Ok(()),
+                        || ctx.check(),
+                    )? {
+                        return Ok(ConstructId::from_id(snap_id));
+                    }
+                    if let Some(cid) = self.find_const_by_key(ctx, key, template, graphs)? {
+                        return Ok(cid);
+                    }
+                    if let Some(cid) = self.find_extra_by_key(ctx, key)? {
+                        return Ok(cid);
+                    }
+                    if let Some(local_id) = self.find_local_var_by_key(ctx, key)? {
+                        return Ok(ConstructId::from_id(local_id));
+                    }
+                    self.intern_extra_key(ctx, key, held)
+                }
+                _ => Err(Error::Corrupt("invalid child key in triple term".into())),
+            },
+        )
+    }
+
+    fn cid_can_exist_in_snap(&self, cid: ConstructId) -> bool {
+        if let Some(id) = cid.as_id() {
+            return match id.tag() {
+                crate::id::Tag::Undef | crate::id::Tag::Special => false,
+                crate::id::Tag::BNode => (id.payload() & Id::LOCAL_BNODE_BIT) == 0,
+                _ => true,
+            };
+        }
+        if cid.tag_kind() == ConstructId::TAG_SYNTH_TRIPLE {
+            let parts = self.synth_parts[cid.index()];
+            return parts.iter().all(|&p| self.cid_can_exist_in_snap(p));
+        }
+        true
+    }
+
+    fn measure_cid_encoded_key(
+        &self,
+        ctx: &Ctx,
+        cid: ConstructId,
+        lens: &mut Vec<usize>,
+        scratch: &mut &ctx::Charge<'_>,
+    ) -> Result<Option<usize>> {
+        ctx.check()?;
+        stacker::maybe_grow(exec::PLAN_RED_ZONE, exec::PLAN_STACK_SEGMENT, || {
+            if let Some(id) = cid.as_id() {
+                return Ok(match id.tag() {
+                    crate::id::Tag::BNode => Some(9),
+                    crate::id::Tag::Vocab | crate::id::Tag::Delta | crate::id::Tag::Local => {
+                        ctx.with_controlled_key(id, |k| Ok(k.len()))?
+                    }
+                    crate::id::Tag::Undef | crate::id::Tag::Special => None,
+                    _ => {
+                        // Scope inline leaf decode credit strictly to this leaf's lifetime.
+                        let _leaf =
+                            ctx.charge(crate::id::inline_decode_peak_bytes(id.tag()) as u64)?;
+                        let Some(lit) = crate::id::inline_to_literal(id) else {
+                            return Ok(None);
+                        };
+                        let len = crate::id::term_key_len(oxrdf::TermRef::Literal(lit.as_ref()))
+                            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+                        Some(len)
+                    }
+                });
+            }
+            match cid.tag_kind() {
+                ConstructId::TAG_TEMPLATE_CONST => Ok(Some(self.consts[cid.index()].key_len)),
+                ConstructId::TAG_EXTRA_KEY => Ok(Some(self.extra_keys[cid.index()].len())),
+                ConstructId::TAG_SYNTH_TRIPLE => {
+                    let parts = self.synth_parts[cid.index()];
+                    let base = lens.len();
+                    for _ in 0..3 {
+                        graph_vec_room(ctx, scratch, lens)?;
+                        lens.push(0);
+                    }
+                    let mut total = 1usize;
+                    for (offset, p) in parts.into_iter().enumerate() {
+                        let Some(len) = self.measure_cid_encoded_key(ctx, p, lens, scratch)? else {
+                            return Ok(None);
+                        };
+                        lens[base + offset] = len;
+                        total = total
+                            .checked_add(varint_len(len))
+                            .and_then(|n| n.checked_add(len))
+                            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+                    }
+                    Ok(Some(total))
+                }
+                _ => Ok(None),
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_cid_encoded_key(
+        &self,
+        ctx: &Ctx,
+        cid: ConstructId,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        lens: &[usize],
+        cursor: &mut usize,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        ctx.check()?;
+        stacker::maybe_grow(exec::PLAN_RED_ZONE, exec::PLAN_STACK_SEGMENT, || {
+            if let Some(id) = cid.as_id() {
+                return match id.tag() {
+                    crate::id::Tag::BNode => {
+                        out.push(b'_');
+                        out.extend_from_slice(&id.payload().to_be_bytes());
+                        Ok(true)
+                    }
+                    crate::id::Tag::Vocab | crate::id::Tag::Delta | crate::id::Tag::Local => {
+                        let written = ctx.with_controlled_key(id, |bytes| {
+                            out.extend_from_slice(bytes);
+                            Ok(())
+                        })?;
+                        Ok(written.is_some())
+                    }
+                    crate::id::Tag::Undef | crate::id::Tag::Special => Ok(false),
+                    _ => {
+                        // Scope inline leaf decode credit strictly to this leaf's lifetime.
+                        let _leaf =
+                            ctx.charge(crate::id::inline_decode_peak_bytes(id.tag()) as u64)?;
+                        let Some(lit) = crate::id::inline_to_literal(id) else {
+                            return Ok(false);
+                        };
+                        crate::id::write_literal_ref_key(lit.as_ref(), out);
+                        Ok(true)
+                    }
+                };
+            }
+            match cid.tag_kind() {
+                ConstructId::TAG_TEMPLATE_CONST => {
+                    let loc = self.consts[cid.index()].loc;
+                    match resolve_const_term(loc, &self.const_paths, template, graphs)? {
+                        ConstTerm::Iri(n) => {
+                            out.push(b'<');
+                            out.extend_from_slice(n.as_str().as_bytes());
+                        }
+                        ConstTerm::Lit(l) => crate::id::write_literal_ref_key(l.as_ref(), out),
+                    }
+                    Ok(true)
+                }
+                ConstructId::TAG_EXTRA_KEY => {
+                    out.extend_from_slice(&self.extra_keys[cid.index()]);
+                    Ok(true)
+                }
+                ConstructId::TAG_SYNTH_TRIPLE => {
+                    let parts = self.synth_parts[cid.index()];
+                    let base = *cursor;
+                    *cursor += 3;
+                    out.push(b'(');
+                    for (offset, p) in parts.into_iter().enumerate() {
+                        let len = lens[base + offset];
+                        crate::vocab::write_varint(out, len as u64);
+                        if !self
+                            .write_cid_encoded_key(ctx, p, template, graphs, lens, cursor, out)?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        })
+    }
+
+    fn lookup_triple_parts_in_snap(
+        &self,
+        ctx: &Ctx,
+        parts: [ConstructId; 3],
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+    ) -> Result<Option<Id>> {
+        ctx.check()?;
+        if (ctx.snap.generation.vocab.is_empty() && ctx.snap.dvocab_len == 0)
+            || !parts.iter().all(|&c| self.cid_can_exist_in_snap(c))
+        {
+            return Ok(None);
+        }
+        let scratch = ctx.charge(0)?;
+        let mut scratch_sink = &scratch;
+        let mut lens: Vec<usize> = Vec::new();
+        let mut part_lens = [0usize; 3];
+        let mut total = 1usize;
+        for (slot, &part) in part_lens.iter_mut().zip(&parts) {
+            let Some(len) =
+                self.measure_cid_encoded_key(ctx, part, &mut lens, &mut scratch_sink)?
+            else {
+                return Ok(None);
+            };
+            *slot = len;
+            total = total
+                .checked_add(varint_len(len))
+                .and_then(|n| n.checked_add(len))
+                .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+        }
+        let total_bytes = u64::try_from(total).map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+        scratch.add(total_bytes)?;
+        let mut key = Vec::new();
+        key.try_reserve_exact(total)
+            .map_err(|_| ctx.memory_exceeded(total_bytes))?;
+        key.push(b'(');
+        let mut cursor = 0usize;
+        for (&part, &len) in parts.iter().zip(&part_lens) {
+            crate::vocab::write_varint(&mut key, len as u64);
+            if !self.write_cid_encoded_key(
+                ctx,
+                part,
+                template,
+                graphs,
+                &lens,
+                &mut cursor,
+                &mut key,
+            )? {
+                return Ok(None);
+            }
+        }
+        debug_assert_eq!(cursor, lens.len());
+        debug_assert_eq!(key.len(), total);
+        drop(lens);
+        ctx.snap
+            .lookup_key_controlled(&key, |_, _| Ok(()), |_| Ok(()), || ctx.check())
+    }
+
+    fn intern_triple_parts<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        parts: [ConstructId; 3],
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        held: &mut B,
+    ) -> Result<ConstructId> {
+        if let Some(&cid) = self.triple_by_parts.get(&parts) {
+            return Ok(cid);
+        }
+        let cid = if let Some(snap_id) =
+            self.lookup_triple_parts_in_snap(ctx, parts, template, graphs)?
+        {
+            ConstructId::from_id(snap_id)
+        } else {
+            let idx = u32::try_from(self.synth_parts.len())
+                .map_err(|_| Error::invalid("construct synthetic triple table overflow"))?;
+            graph_vec_room(ctx, held, &mut self.synth_parts)?;
+            self.synth_parts.push(parts);
+            ConstructId::synth_triple(idx)
+        };
+        graph_map_room(
+            ctx,
+            held,
+            &mut self.triple_by_parts,
+            &mut self.triple_parts_storage,
+        )?;
+        self.triple_by_parts.insert(parts, cid);
+        Ok(cid)
+    }
+
+    fn resolve_row_blank(
+        &mut self,
+        ctx: &Ctx,
+        bidx: u32,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        mint: Option<&BlankMint<'_>>,
+    ) -> Result<ConstructId> {
+        let slot = &mut self.row_bnodes[bidx as usize];
+        if let Some(id) = *slot {
+            return Ok(ConstructId::from_id(id));
+        }
+        let id = match mint {
+            Some(f) => {
+                let label = resolve_blank_label(
+                    self.blank_locs[bidx as usize],
+                    &self.const_paths,
+                    template,
+                    graphs,
+                )?;
+                f(label)?
+            }
+            None => ctx.fresh_bnode(),
+        };
+        *slot = Some(id);
+        Ok(ConstructId::from_id(id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_triple_cids<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        t: &Table,
+        row: usize,
+        tp: CompiledTriple,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        mint: Option<&BlankMint<'_>>,
+        held: &mut B,
+    ) -> Result<Option<[ConstructId; 3]>> {
+        ctx.check()?;
+        let p_cid = match tp.predicate {
+            CompiledPred::Invalid => return Ok(None),
+            CompiledPred::Const(cid) => cid,
+            CompiledPred::Var(col) => {
+                let id = t.cols[col][row];
+                if id.is_undef() || ctx.kind(id) != ctx::TermKind::Iri {
+                    return Ok(None);
+                }
+                self.normalize_var_id(ctx, id, template, graphs, held)?
+            }
+        };
+        let Some(s_cid) =
+            self.resolve_term_cid(ctx, t, row, tp.subject, true, template, graphs, mint, held)?
+        else {
+            return Ok(None);
+        };
+        let Some(o_cid) =
+            self.resolve_term_cid(ctx, t, row, tp.object, false, template, graphs, mint, held)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some([s_cid, p_cid, o_cid]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_term_cid<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        t: &Table,
+        row: usize,
+        term: CompiledTerm,
+        subject_only: bool,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        mint: Option<&BlankMint<'_>>,
+        held: &mut B,
+    ) -> Result<Option<ConstructId>> {
+        ctx.check()?;
+        match term {
+            CompiledTerm::Invalid => Ok(None),
+            CompiledTerm::Const(cid) => Ok(Some(cid)),
+            CompiledTerm::Var(col) => {
+                let id = t.cols[col][row];
+                if id.is_undef() || id.tag() == crate::id::Tag::Special {
+                    return Ok(None);
+                }
+                if subject_only
+                    && !matches!(ctx.kind(id), ctx::TermKind::Iri | ctx::TermKind::BNode)
+                {
+                    return Ok(None);
+                }
+                Ok(Some(
+                    self.normalize_var_id(ctx, id, template, graphs, held)?,
+                ))
+            }
+            CompiledTerm::Blank(bidx) => Ok(Some(
+                self.resolve_row_blank(ctx, bidx, template, graphs, mint)?,
+            )),
+            CompiledTerm::Triple(tidx) => {
+                if subject_only {
+                    return Ok(None);
+                }
+                let inner = self.nested_triples[tidx as usize];
+                stacker::maybe_grow(exec::PLAN_RED_ZONE, exec::PLAN_STACK_SEGMENT, || {
+                    let Some(parts) =
+                        self.resolve_triple_cids(ctx, t, row, inner, template, graphs, mint, held)?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some(
+                        self.intern_triple_parts(ctx, parts, template, graphs, held)?,
+                    ))
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_graph_cid<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        t: &Table,
+        row: usize,
+        name: CompiledTerm,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+        mint: Option<&BlankMint<'_>>,
+        held: &mut B,
+    ) -> Result<Option<ConstructId>> {
+        ctx.check()?;
+        match name {
+            CompiledTerm::Invalid | CompiledTerm::Triple(_) => Ok(None),
+            CompiledTerm::Const(cid) => Ok(Some(cid)),
+            CompiledTerm::Blank(bidx) => Ok(Some(
+                self.resolve_row_blank(ctx, bidx, template, graphs, mint)?,
+            )),
+            CompiledTerm::Var(col) => {
+                let id = t.cols[col][row];
+                if id.is_undef() || id.tag() == crate::id::Tag::Special {
+                    return Ok(None);
+                }
+                match ctx.kind(id) {
+                    ctx::TermKind::Iri => {
+                        if self.is_default_graph_iri(ctx, id) {
+                            Ok(Some(ConstructId::DEFAULT_GRAPH))
+                        } else {
+                            Ok(Some(
+                                self.normalize_var_id(ctx, id, template, graphs, held)?,
+                            ))
+                        }
+                    }
+                    ctx::TermKind::BNode => Ok(Some(ConstructId::from_id(id))),
+                    _ => Ok(None),
+                }
+            }
+        }
+    }
+}
+
+fn is_graph_name_valid(ctx: &Ctx, t: &Table, row: usize, name: CompiledTerm) -> Result<bool> {
+    ctx.check()?;
+    Ok(match name {
+        CompiledTerm::Invalid | CompiledTerm::Triple(_) => false,
+        CompiledTerm::Const(_) | CompiledTerm::Blank(_) => true,
+        CompiledTerm::Var(col) => {
+            let id = t.cols[col][row];
+            !id.is_undef()
+                && id.tag() != crate::id::Tag::Special
+                && matches!(ctx.kind(id), ctx::TermKind::Iri | ctx::TermKind::BNode)
+        }
+    })
+}
+
+fn is_triple_valid(
+    ctx: &Ctx,
+    t: &Table,
+    row: usize,
+    tp: CompiledTriple,
+    nested: &[CompiledTriple],
+) -> Result<bool> {
+    ctx.check()?;
+    let pred_ok = match tp.predicate {
+        CompiledPred::Invalid => false,
+        CompiledPred::Const(_) => true,
+        CompiledPred::Var(col) => {
+            let id = t.cols[col][row];
+            !id.is_undef() && ctx.kind(id) == ctx::TermKind::Iri
+        }
+    };
+    if !pred_ok {
+        return Ok(false);
+    }
+    if !is_term_valid(ctx, t, row, tp.subject, true, nested)? {
+        return Ok(false);
+    }
+    is_term_valid(ctx, t, row, tp.object, false, nested)
+}
+
+fn is_term_valid(
+    ctx: &Ctx,
+    t: &Table,
+    row: usize,
+    term: CompiledTerm,
+    subject_only: bool,
+    nested: &[CompiledTriple],
+) -> Result<bool> {
+    ctx.check()?;
+    match term {
+        CompiledTerm::Invalid => Ok(false),
+        CompiledTerm::Const(_) | CompiledTerm::Blank(_) => Ok(true),
+        CompiledTerm::Var(col) => {
+            let id = t.cols[col][row];
+            if id.is_undef() || id.tag() == crate::id::Tag::Special {
+                return Ok(false);
+            }
+            if subject_only {
+                Ok(matches!(
+                    ctx.kind(id),
+                    ctx::TermKind::Iri | ctx::TermKind::BNode
+                ))
+            } else {
+                Ok(true)
+            }
+        }
+        CompiledTerm::Triple(tidx) => {
+            if subject_only {
+                return Ok(false);
+            }
+            stacker::maybe_grow(exec::PLAN_RED_ZONE, exec::PLAN_STACK_SEGMENT, || {
+                is_triple_valid(ctx, t, row, nested[tidx as usize], nested)
+            })
+        }
+    }
+}
+
+#[inline]
+fn try_raw_term_cid(t: &Table, row: usize, term: CompiledTerm) -> Option<ConstructId> {
+    match term {
+        CompiledTerm::Const(cid) => Some(cid),
+        CompiledTerm::Var(col) => Some(ConstructId::from_id(t.cols[col][row])),
+        _ => None,
+    }
+}
+
+#[inline]
+fn try_raw_quad_key(
+    t: &Table,
+    row: usize,
+    g_raw: ConstructId,
+    tp: CompiledTriple,
+) -> Option<ConstructQuadKey> {
+    let p = match tp.predicate {
+        CompiledPred::Const(cid) => cid,
+        CompiledPred::Var(col) => ConstructId::from_id(t.cols[col][row]),
+        CompiledPred::Invalid => return None,
+    };
+    let s = try_raw_term_cid(t, row, tp.subject)?;
+    let o = try_raw_term_cid(t, row, tp.object)?;
+    Some([g_raw, s, p, o])
+}
+
+fn const_terms_equal_checked(ctx: &Ctx, a: ConstTerm<'_>, b: ConstTerm<'_>) -> Result<bool> {
+    match (a, b) {
+        (ConstTerm::Iri(x), ConstTerm::Iri(y)) => {
+            bytes_eq_checked(ctx, x.as_str().as_bytes(), y.as_str().as_bytes())
+        }
+        (ConstTerm::Lit(x), ConstTerm::Lit(y)) => {
+            if x.direction() != y.direction() {
+                return Ok(false);
+            }
+            if !bytes_eq_checked(
+                ctx,
+                x.datatype().as_str().as_bytes(),
+                y.datatype().as_str().as_bytes(),
+            )? {
+                return Ok(false);
+            }
+            match (x.language(), y.language()) {
+                (Some(lx), Some(ly)) => {
+                    if !bytes_eq_checked(ctx, lx.as_bytes(), ly.as_bytes())? {
+                        return Ok(false);
+                    }
+                }
+                (None, None) => {}
+                _ => return Ok(false),
+            }
+            bytes_eq_checked(ctx, x.value().as_bytes(), y.value().as_bytes())
+        }
+        _ => Ok(false),
+    }
+}
+
+fn inline_datatype_scratch_bytes(dt: &str) -> usize {
+    use oxrdf::vocab::xsd;
+    if dt == xsd::DOUBLE.as_str() {
+        crate::id::INLINE_DOUBLE_DECODE_PEAK_BYTES
+    } else if dt == xsd::INTEGER.as_str()
+        || dt == xsd::DECIMAL.as_str()
+        || dt == xsd::DATE_TIME.as_str()
+        || dt == xsd::DATE.as_str()
+    {
+        crate::id::INLINE_OTHER_DECODE_PEAK_BYTES
+    } else {
+        0
+    }
+}
+
+fn resolve_var_col(ctx: &Ctx, map: &[Option<usize>], name: &str) -> Option<usize> {
+    let var = { ctx.var_names.read().iter().position(|v| v == name) };
+    var.and_then(|v| map.get(v).copied().flatten())
+}
+
+fn parse_triple_key_children(key: &[u8]) -> Result<[&[u8]; 3]> {
+    let malformed = || Error::Corrupt("invalid vocabulary triple-term key".into());
+    if key.first() != Some(&b'(') {
+        return Err(malformed());
+    }
+    let mut pos = 1usize;
+    let mut parts: [&[u8]; 3] = [&[], &[], &[]];
+    for part in &mut parts {
+        let mut len = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let next = *key.get(pos).ok_or_else(malformed)?;
+            pos += 1;
+            if shift == 63 && next > 1 {
+                return Err(malformed());
+            }
+            len |= u64::from(next & 0x7f) << shift;
+            if next & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let len = usize::try_from(len).map_err(|_| malformed())?;
+        let end = pos.checked_add(len).ok_or_else(malformed)?;
+        *part = key.get(pos..end).ok_or_else(malformed)?;
+        pos = end;
+    }
+    if pos != key.len() {
+        return Err(malformed());
+    }
+    Ok(parts)
+}
+
+fn varint_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 128 {
+        len += 1;
+        n >>= 7;
+    }
+    len
+}
+
+pub(in crate::sparql) type BlankMint<'a> = dyn Fn(&str) -> Result<Id> + 'a;
+
+pub(in crate::sparql) type ConstructMaterializer<'a, 'b> =
+    dyn FnMut() -> Result<(Quad, Option<ctx::Charge<'a>>)> + 'b;
+
+pub(in crate::sparql) trait ConstructSink<'a, B: BudgetSink> {
+    fn contains_key(&self, key: ConstructQuadKey) -> bool;
+    fn emit_candidate(
+        &mut self,
+        dedup_charge: &mut B,
+        key: ConstructQuadKey,
+        materialize: &mut ConstructMaterializer<'a, '_>,
+    ) -> Result<()>;
+}
+
+/// Shared eager/cursor CONSTRUCT row instantiation.
+///
+/// Validates each candidate triple/quad before mutating any alias state, checks a zero-cost
+/// raw-ID fast path against already-seen canonical keys, and hands the canonical
+/// [`ConstructQuadKey`] to `sink` *before* decoding variable terms or cloning template
+/// literals. The sink invokes the supplied `materialize` closure only for unique outputs.
 #[allow(clippy::too_many_arguments)]
-fn construct_row<'a>(
+pub(in crate::sparql) fn construct_row<'a, B: BudgetSink, S: ConstructSink<'a, B>>(
     ctx: &'a Ctx,
     t: &Table,
     map: &[Option<usize>],
     row: usize,
     template: &[TriplePattern],
     graphs: &[GraphTemplate],
-    mint: Option<&'a dyn Fn(&str) -> BlankNode>,
+    mint: Option<&'a BlankMint<'a>>,
+    state: &mut ConstructState,
+    dedup_charge: &mut B,
     work: &mut usize,
-    emit: &mut dyn FnMut(Quad, &mut Option<ctx::Charge<'a>>) -> Result<()>,
+    sink: &mut S,
 ) -> Result<()> {
     let mut check = || {
         *work = work.wrapping_add(1);
         ctx.check()
     };
     check()?;
-    let mut state = ConstructRow {
-        bnodes: FxHashMap::default(),
-        storage: 0,
-        held: ctx.charge(0)?,
-        mint,
-    };
-    for tp in template {
+    state.ensure_compiled(ctx, template, graphs, map, dedup_charge)?;
+    state.row_bnodes.fill(None);
+
+    let default_count = state.default_triples.len();
+    for idx in 0..default_count {
         check()?;
-        let mut held = Some(ctx.charge(0)?);
-        if let Some(triple) =
-            template_triple(ctx, t, map, row, tp, &mut state, held.as_ref().unwrap())?
-        {
-            emit(triple.in_graph(GraphName::DefaultGraph), &mut held)?;
+        let tp = state.default_triples[idx];
+        if !is_triple_valid(ctx, t, row, tp, &state.nested_triples)? {
+            continue;
         }
-    }
-    for graph in graphs {
-        check()?;
-        let name_credit = ctx.charge(0)?;
-        let name = match template_term(ctx, t, map, row, &graph.name, &mut state, &name_credit)? {
-            Some(Term::NamedNode(n))
-                if n.as_str() == ctx::DEFAULT_GRAPH_IRI
-                    || n.as_str() == ctx::DEFAULT_GRAPH_NODE_IRI =>
-            {
-                GraphName::DefaultGraph
-            }
-            Some(Term::NamedNode(n)) => GraphName::NamedNode(n),
-            Some(Term::BlankNode(b)) => GraphName::BlankNode(b),
-            _ => continue,
+        if let Some(raw_key) = try_raw_quad_key(t, row, ConstructId::DEFAULT_GRAPH, tp)
+            && sink.contains_key(raw_key)
+        {
+            continue;
+        }
+        let Some([s_cid, p_cid, o_cid]) =
+            state.resolve_triple_cids(ctx, t, row, tp, template, graphs, mint, dedup_charge)?
+        else {
+            continue;
         };
-        for tp in &graph.triples {
+        let key = [ConstructId::DEFAULT_GRAPH, s_cid, p_cid, o_cid];
+        let raw_tp = &template[idx];
+        let nested = &state.nested_triples;
+        let row_bnodes = &state.row_bnodes;
+        sink.emit_candidate(dedup_charge, key, &mut || {
+            let held = Some(ctx.charge(0)?);
+            let triple = materialize_triple(
+                ctx,
+                t,
+                row,
+                tp,
+                raw_tp,
+                nested,
+                row_bnodes,
+                held.as_ref().unwrap(),
+            )?;
+            Ok((triple.in_graph(GraphName::DefaultGraph), held))
+        })?;
+    }
+
+    let graph_count = state.graphs.len();
+    for g_idx in 0..graph_count {
+        check()?;
+        let g_name = state.graphs[g_idx].name;
+        if !is_graph_name_valid(ctx, t, row, g_name)? {
+            continue;
+        }
+        let g_raw = try_raw_term_cid(t, row, g_name);
+        let mut resolved_g_cid: Option<ConstructId> = None;
+        let name_credit = ctx.charge(0)?;
+        let mut decoded_graph_name: Option<GraphName> = None;
+        let raw_graph = &graphs[g_idx];
+        let triple_count = state.graphs[g_idx].triples.len();
+        for t_idx in 0..triple_count {
             check()?;
-            let mut held = Some(ctx.charge(0)?);
-            if let Some(triple) =
-                template_triple(ctx, t, map, row, tp, &mut state, held.as_ref().unwrap())?
-            {
-                let bytes = match &name {
-                    GraphName::NamedNode(n) => n.as_str().len() as u64 + 64,
-                    GraphName::BlankNode(b) => b.as_str().len() as u64 + 64,
-                    GraphName::DefaultGraph => 0,
-                };
-                held.as_ref().unwrap().add(bytes)?;
-                emit(triple.in_graph(name.clone()), &mut held)?;
+            let tp = state.graphs[g_idx].triples[t_idx];
+            if !is_triple_valid(ctx, t, row, tp, &state.nested_triples)? {
+                continue;
             }
+            if let Some(g_fast) = resolved_g_cid.or(g_raw)
+                && let Some(raw_key) = try_raw_quad_key(t, row, g_fast, tp)
+                && sink.contains_key(raw_key)
+            {
+                continue;
+            }
+            let g_cid = match resolved_g_cid {
+                Some(cid) => cid,
+                None => {
+                    let Some(cid) = state.resolve_graph_cid(
+                        ctx,
+                        t,
+                        row,
+                        g_name,
+                        template,
+                        graphs,
+                        mint,
+                        dedup_charge,
+                    )?
+                    else {
+                        break;
+                    };
+                    resolved_g_cid = Some(cid);
+                    cid
+                }
+            };
+            let Some([s_cid, p_cid, o_cid]) =
+                state.resolve_triple_cids(ctx, t, row, tp, template, graphs, mint, dedup_charge)?
+            else {
+                continue;
+            };
+            let key = [g_cid, s_cid, p_cid, o_cid];
+            let raw_tp = &raw_graph.triples[t_idx];
+            let nested = &state.nested_triples;
+            let row_bnodes = &state.row_bnodes;
+            sink.emit_candidate(dedup_charge, key, &mut || {
+                let held = Some(ctx.charge(0)?);
+                let triple = materialize_triple(
+                    ctx,
+                    t,
+                    row,
+                    tp,
+                    raw_tp,
+                    nested,
+                    row_bnodes,
+                    held.as_ref().unwrap(),
+                )?;
+                let graph_name = if g_cid == ConstructId::DEFAULT_GRAPH {
+                    GraphName::DefaultGraph
+                } else {
+                    if decoded_graph_name.is_none() {
+                        decoded_graph_name = Some(materialize_graph_name(
+                            ctx,
+                            t,
+                            row,
+                            g_name,
+                            &raw_graph.name,
+                            row_bnodes,
+                            &name_credit,
+                        )?);
+                    }
+                    let name = decoded_graph_name
+                        .as_ref()
+                        .expect("materialized graph name");
+                    let bytes = match name {
+                        GraphName::NamedNode(n) => n.as_str().len() as u64 + 64,
+                        GraphName::BlankNode(b) => b.as_str().len() as u64 + 64,
+                        GraphName::DefaultGraph => 0,
+                    };
+                    held.as_ref().unwrap().add(bytes)?;
+                    name.clone()
+                };
+                Ok((triple.in_graph(graph_name), held))
+            })?;
         }
     }
     Ok(())
@@ -2864,57 +5205,106 @@ fn graph_allocation(ctx: &Ctx, label: &'static str) -> Result<()> {
     ctx.check()
 }
 
-fn template_variable(
+fn materialize_variable(
     ctx: &Ctx,
     t: &Table,
-    map: &[Option<usize>],
+    col: usize,
     row: usize,
-    name: &str,
     held: &ctx::Charge<'_>,
-) -> Result<Option<Term>> {
-    // Release the name read lock before accounting or any callback can reenter.
-    let var = { ctx.var_names.read().iter().position(|v| v == name) };
-    let Some(col) = var.and_then(|v| map.get(v).copied().flatten()) else {
-        return Ok(None);
-    };
+) -> Result<Term> {
     let id = t.cols[col][row];
-    if id.is_undef() {
-        return Ok(None);
-    }
     // Admit the conservative decode bound before decoding, then keep only the
-    // decoded term's actual graph bytes. A literal's lexical form is one copy.
-    let estimate = ctx.decoded_bytes(id)?;
+    // decoded term's actual graph bytes. Inline literals use their proven peak bound
+    // so retained lexical + datatype bytes never exceed the pre-decode reservation.
+    let mut estimate = ctx.decoded_bytes(id)?;
+    if id.is_inline() || id.tag() == crate::id::Tag::BNode {
+        estimate = estimate.max(crate::id::inline_decode_peak_bytes(id.tag()) as u64);
+    }
     held.add(estimate)?;
     graph_allocation(ctx, "construct-decode")?;
-    let term = ctx.reserved_batch_term(id)?;
-    let actual = term
-        .as_ref()
-        .map_or(0, |term| graph_term_bytes(term.as_ref()))
-        .min(estimate);
-    held.resize(held.bytes() - estimate + actual)?;
+    let term = ctx
+        .reserved_batch_term(id)?
+        .ok_or_else(|| Error::invalid("construct variable vanished during materialization"))?;
+    let actual = graph_term_bytes(term.as_ref());
+    if actual > estimate {
+        held.add(actual - estimate)?;
+    } else {
+        held.resize(held.bytes() - (estimate - actual))?;
+    }
     Ok(term)
 }
-#[allow(clippy::too_many_arguments)]
-fn template_term(
+
+fn materialize_blank_node(ctx: &Ctx, id: Id, held: &ctx::Charge<'_>) -> Result<oxrdf::BlankNode> {
+    let peak = crate::id::INLINE_OTHER_DECODE_PEAK_BYTES as u64;
+    held.add(peak)?;
+    graph_allocation(ctx, "construct-bnode")?;
+    let node = crate::store::bnode_for(id);
+    let actual = node.as_str().len() as u64 + 64;
+    if actual > peak {
+        held.add(actual - peak)?;
+    } else {
+        held.resize(held.bytes() - (peak - actual))?;
+    }
+    Ok(node)
+}
+
+fn materialize_graph_name(
     ctx: &Ctx,
     t: &Table,
-    map: &[Option<usize>],
     row: usize,
-    tp: &TermPattern,
-    state: &mut ConstructRow<'_>,
+    compiled: CompiledTerm,
+    raw: &TermPattern,
+    row_bnodes: &[Option<Id>],
     held: &ctx::Charge<'_>,
-) -> Result<Option<Term>> {
+) -> Result<GraphName> {
+    match (compiled, raw) {
+        (CompiledTerm::Var(col), TermPattern::Variable(_)) => {
+            match materialize_variable(ctx, t, col, row, held)? {
+                Term::NamedNode(n)
+                    if n.as_str() == ctx::DEFAULT_GRAPH_IRI
+                        || n.as_str() == ctx::DEFAULT_GRAPH_NODE_IRI =>
+                {
+                    Ok(GraphName::DefaultGraph)
+                }
+                Term::NamedNode(n) => Ok(GraphName::NamedNode(n)),
+                Term::BlankNode(b) => Ok(GraphName::BlankNode(b)),
+                _ => Err(Error::invalid("invalid graph name during materialization")),
+            }
+        }
+        (CompiledTerm::Const(_), TermPattern::NamedNode(n)) => {
+            held.add(n.as_str().len() as u64 + 64)?;
+            Ok(GraphName::NamedNode(n.clone()))
+        }
+        (CompiledTerm::Blank(bidx), TermPattern::BlankNode(_)) => {
+            let id = row_bnodes[bidx as usize].expect("resolved row blank node");
+            Ok(GraphName::BlankNode(materialize_blank_node(ctx, id, held)?))
+        }
+        _ => Err(Error::invalid("graph name pattern mismatch")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_term(
+    ctx: &Ctx,
+    t: &Table,
+    row: usize,
+    compiled: CompiledTerm,
+    raw: &TermPattern,
+    nested: &[CompiledTriple],
+    row_bnodes: &[Option<Id>],
+    held: &ctx::Charge<'_>,
+) -> Result<Term> {
     ctx.check()?;
     stacker::maybe_grow(exec::PLAN_RED_ZONE, exec::PLAN_STACK_SEGMENT, || {
-        Ok(Some(match tp {
-            TermPattern::Variable(v) => {
-                return template_variable(ctx, t, map, row, v.as_str(), held);
+        match (compiled, raw) {
+            (CompiledTerm::Var(col), TermPattern::Variable(_)) => {
+                materialize_variable(ctx, t, col, row, held)
             }
-            TermPattern::NamedNode(n) => {
+            (CompiledTerm::Const(_), TermPattern::NamedNode(n)) => {
                 held.add(n.as_str().len() as u64 + 64)?;
-                Term::NamedNode(n.clone())
+                Ok(Term::NamedNode(n.clone()))
             }
-            TermPattern::Literal(l) => {
+            (CompiledTerm::Const(_), TermPattern::Literal(l)) => {
                 held.add(
                     (l.value().len() as u64)
                         .checked_add(l.datatype().as_str().len() as u64)
@@ -2923,84 +5313,81 @@ fn template_term(
                         .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?,
                 )?;
                 graph_allocation(ctx, "construct-literal")?;
-                Term::Literal(l.clone())
+                Ok(Term::Literal(l.clone()))
             }
-            TermPattern::BlankNode(b) => {
-                if !state.bnodes.contains_key(b.as_str()) {
-                    state.held.add(b.as_str().len() as u64 + 128)?;
-                    if state.bnodes.len() == state.bnodes.capacity() {
-                        let slots = state
-                            .bnodes
-                            .len()
-                            .checked_add(1)
-                            .and_then(|n| n.checked_mul(8))
-                            .and_then(usize::checked_next_power_of_two)
-                            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
-                        let bytes = (slots as u64)
-                            .checked_mul((std::mem::size_of::<(String, BlankNode)>() + 16) as u64)
-                            .and_then(|n| n.checked_add(128))
-                            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
-                        state.held.add(bytes)?;
-                        state
-                            .bnodes
-                            .try_reserve(1)
-                            .map_err(|_| ctx.memory_exceeded(bytes))?;
-                        if state.bnodes.capacity() > slots {
-                            return Err(Error::invalid("blank node map exceeds admission"));
-                        }
-                        state.held.resize(state.held.bytes() - state.storage)?;
-                        state.storage = bytes;
-                    }
-                    state.bnodes.insert(
-                        b.as_str().to_owned(),
-                        state.mint.map_or_else(
-                            || crate::store::bnode_for(ctx.fresh_bnode()),
-                            |mint| mint(b.as_str()),
-                        ),
-                    );
-                }
-                let node = state.bnodes.get(b.as_str()).expect("row blank node");
-                held.add(node.as_str().len() as u64 + 64)?;
-                Term::BlankNode(node.clone())
+            (CompiledTerm::Blank(bidx), TermPattern::BlankNode(_)) => {
+                let id = row_bnodes[bidx as usize].expect("resolved row blank node");
+                Ok(Term::BlankNode(materialize_blank_node(ctx, id, held)?))
             }
-            TermPattern::Triple(triple) => {
-                let Some(value) = template_triple(ctx, t, map, row, triple, state, held)? else {
-                    return Ok(None);
-                };
+            (CompiledTerm::Triple(tidx), TermPattern::Triple(inner_raw)) => {
+                let value = materialize_triple(
+                    ctx,
+                    t,
+                    row,
+                    nested[tidx as usize],
+                    inner_raw,
+                    nested,
+                    row_bnodes,
+                    held,
+                )?;
                 held.add(std::mem::size_of::<Triple>() as u64 + 64)?;
-                Term::Triple(Box::new(value))
+                Ok(Term::Triple(Box::new(value)))
             }
-        }))
+            _ => Err(Error::invalid("construct term pattern mismatch")),
+        }
     })
 }
+
 #[allow(clippy::too_many_arguments)]
-fn template_triple(
+fn materialize_triple(
     ctx: &Ctx,
     t: &Table,
-    map: &[Option<usize>],
     row: usize,
-    tp: &TriplePattern,
-    state: &mut ConstructRow<'_>,
+    compiled: CompiledTriple,
+    raw: &TriplePattern,
+    nested: &[CompiledTriple],
+    row_bnodes: &[Option<Id>],
     held: &ctx::Charge<'_>,
-) -> Result<Option<Triple>> {
-    let s = template_term(ctx, t, map, row, &tp.subject, state, held)?;
-    let p = match &tp.predicate {
-        NamedNodePattern::NamedNode(n) => {
+) -> Result<Triple> {
+    let s = materialize_term(
+        ctx,
+        t,
+        row,
+        compiled.subject,
+        &raw.subject,
+        nested,
+        row_bnodes,
+        held,
+    )?;
+    let p = match (compiled.predicate, &raw.predicate) {
+        (CompiledPred::Const(_), NamedNodePattern::NamedNode(n)) => {
             held.add(n.as_str().len() as u64 + 64)?;
-            Some(Term::NamedNode(n.clone()))
+            n.clone()
         }
-        NamedNodePattern::Variable(v) => template_variable(ctx, t, map, row, v.as_str(), held)?,
+        (CompiledPred::Var(col), NamedNodePattern::Variable(_)) => {
+            match materialize_variable(ctx, t, col, row, held)? {
+                Term::NamedNode(n) => n,
+                _ => return Err(Error::invalid("non-IRI predicate during materialization")),
+            }
+        }
+        _ => return Err(Error::invalid("construct predicate pattern mismatch")),
     };
-    let o = template_term(ctx, t, map, row, &tp.object, state, held)?;
-    let (Some(s), Some(Term::NamedNode(p)), Some(o)) = (s, p, o) else {
-        return Ok(None);
-    };
+    let o = materialize_term(
+        ctx,
+        t,
+        row,
+        compiled.object,
+        &raw.object,
+        nested,
+        row_bnodes,
+        held,
+    )?;
     let subject = match s {
         Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
         Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
-        _ => return Ok(None),
+        _ => return Err(Error::invalid("invalid subject during materialization")),
     };
-    Ok(Some(Triple::new(subject, p, o)))
+    Ok(Triple::new(subject, p, o))
 }
 
 fn graph_quad_bytes(q: &Quad) -> u64 {
@@ -3497,6 +5884,77 @@ mod eager_graph_lifecycle_tests {
         drop(last);
         assert!(weak.upgrade().is_none());
         assert_eq!(pool.granted(), 0);
+    }
+
+    #[test]
+    fn const_term_key_hash_and_matching_agree_with_vocab_keys() {
+        use oxrdf::vocab::xsd;
+        use oxrdf::{BaseDirection, Literal, NamedNode};
+
+        let iri = NamedNode::new_unchecked("urn:example:pred/1");
+        let simple = Literal::new_simple_literal("hello world");
+        let typed = Literal::new_typed_literal("+01", xsd::INTEGER);
+        let custom = Literal::new_typed_literal("payload", NamedNode::new_unchecked("urn:dt:x"));
+        let lang = Literal::new_language_tagged_literal_unchecked("bonjour", "fr");
+        let dir_ltr = Literal::new_directional_language_tagged_literal_unchecked(
+            "hello",
+            "en",
+            BaseDirection::Ltr,
+        );
+        let dir_rtl = Literal::new_directional_language_tagged_literal_unchecked(
+            "مرحبا",
+            "ar",
+            BaseDirection::Rtl,
+        );
+        let cases: [(ConstTerm<'_>, Term); 7] = [
+            (ConstTerm::Iri(&iri), Term::NamedNode(iri.clone())),
+            (ConstTerm::Lit(&simple), Term::Literal(simple.clone())),
+            (ConstTerm::Lit(&typed), Term::Literal(typed.clone())),
+            (ConstTerm::Lit(&custom), Term::Literal(custom.clone())),
+            (ConstTerm::Lit(&lang), Term::Literal(lang.clone())),
+            (ConstTerm::Lit(&dir_ltr), Term::Literal(dir_ltr.clone())),
+            (ConstTerm::Lit(&dir_rtl), Term::Literal(dir_rtl.clone())),
+        ];
+        let keys: Vec<Vec<u8>> = cases.iter().map(|(_, t)| crate::id::term_key(t)).collect();
+        for (i, (ct, _)) in cases.iter().enumerate() {
+            assert_eq!(ct.key_len(), Some(keys[i].len()));
+            assert_eq!(ct.key_hash(), fnv1a_bytes(&keys[i]));
+            assert!(ct.matches_key(&keys[i]));
+            for (j, other_key) in keys.iter().enumerate() {
+                assert_eq!(ct.matches_key(other_key), i == j);
+            }
+        }
+    }
+
+    #[test]
+    fn construct_inline_literals_above_128_bytes_preserve_original_admission() {
+        let store = Store::in_memory(StoreOptions::default());
+        let q = r#"
+            PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+            CONSTRUCT { <urn:s> <urn:p> ?v }
+            WHERE {
+                VALUES ?v {
+                    "2024-01-01T12:34:56.789+05:30"^^xsd:dateTime
+                    "1234567890123456.78"^^xsd:decimal
+                    "5e-324"^^xsd:double
+                    "2024-01-01T12:34:56.789+05:30"^^xsd:dateTime
+                }
+            }
+        "#;
+        let eager = query(store.snapshot(), q, &QueryOptions::default()).unwrap();
+        assert_eq!(eager.triples().len(), 3);
+        let mut cursor = graph_cursor(
+            store.snapshot(),
+            q,
+            &QueryOptions::default(),
+            &CursorOptions::default(),
+        )
+        .unwrap();
+        let mut count = 0;
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            count += batch.len();
+        }
+        assert_eq!(count, 3);
     }
 }
 
