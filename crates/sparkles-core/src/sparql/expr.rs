@@ -1367,7 +1367,7 @@ pub(super) fn eval_charged<'c>(
             if x == Ok(true) {
                 return Ok(ChargedVal::uncharged(b(true)));
             }
-            if x.is_err() && ctx.has_memory_failure() {
+            if x.is_err() && (ctx.has_memory_failure() || ctx.has_extension_failure()) {
                 return Err(TypeError);
             }
             let y = ebv(c, row, ctx);
@@ -1382,7 +1382,7 @@ pub(super) fn eval_charged<'c>(
             if x == Ok(false) {
                 return Ok(ChargedVal::uncharged(b(false)));
             }
-            if x.is_err() && ctx.has_memory_failure() {
+            if x.is_err() && (ctx.has_memory_failure() || ctx.has_extension_failure()) {
                 return Err(TypeError);
             }
             let y = ebv(c, row, ctx);
@@ -1431,7 +1431,7 @@ pub(super) fn eval_charged<'c>(
                     Ok(true) => return Ok(ChargedVal::uncharged(b(true))),
                     Ok(false) => {}
                     Err(_) => {
-                        if ctx.has_memory_failure() {
+                        if ctx.has_memory_failure() || ctx.has_extension_failure() {
                             return Err(TypeError);
                         }
                         err = true;
@@ -1506,7 +1506,9 @@ pub(super) fn eval_charged<'c>(
             for e in l {
                 match eval_charged(e, row, ctx) {
                     Ok(v) => return Ok(v),
-                    Err(_) if ctx.has_memory_failure() => return Err(TypeError),
+                    Err(_) if ctx.has_memory_failure() || ctx.has_extension_failure() => {
+                        return Err(TypeError);
+                    }
                     Err(_) => {}
                 }
             }

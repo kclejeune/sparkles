@@ -2087,6 +2087,16 @@ impl Ctx {
         }
     }
 
+    /// Whether a fatal extension failure has been latched on this query context.
+    #[inline]
+    pub(crate) fn has_extension_failure(&self) -> bool {
+        self.calls_extensions
+            && self
+                .extension_failure
+                .as_ref()
+                .is_some_and(|f| f.lock().is_some())
+    }
+
     pub(crate) fn configure_extensions(&mut self, pattern: &spargebra::algebra::GraphPattern) {
         self.calls_extensions = self
             .extensions

@@ -2331,33 +2331,21 @@ fn eval_insert_term<'a>(
             poll.tick()?;
             let _pat_charge = ctx.charge(term_pattern_bytes(pat))?;
             let decode = ctx.charge(0)?;
-            let decode_err = std::cell::RefCell::new(None);
             let poll_ref: &Poll<'_> = poll;
-            let mut bn = |b: &str| {
-                let id = match bnode_labels.get_checked(b, poll_ref) {
-                    Ok(Some(slot)) => get_bnode_slot(txn, row_bnodes, slot),
-                    Ok(None) => txn.new_bnode(),
-                    Err(err) => {
-                        decode_err.borrow_mut().get_or_insert(err);
-                        Id::bnode(0)
-                    }
+            let mut bn = |b: &str| -> Result<Term> {
+                let id = match bnode_labels.get_checked(b, poll_ref)? {
+                    Some(slot) => get_bnode_slot(txn, row_bnodes, slot),
+                    None => txn.new_bnode(),
                 };
-                Term::BlankNode(crate::store::bnode_for(id))
+                Ok(Term::BlankNode(crate::store::bnode_for(id)))
             };
-            let mut var_fn = |v: &str| {
-                let id = resolve_var_name(ctx, v, table, col_map, row, bound_ids)?;
-                match ctx.term_checked_into(id, &decode) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        decode_err.borrow_mut().get_or_insert(err);
-                        None
-                    }
-                }
+            let mut var_fn = |v: &str| -> Result<Option<Term>> {
+                let Some(id) = resolve_var_name(ctx, v, table, col_map, row, bound_ids) else {
+                    return Ok(None);
+                };
+                ctx.term_checked_into(id, &decode)
             };
-            let term = super::instantiate(pat, &mut var_fn, &mut bn);
-            if let Some(err) = decode_err.into_inner() {
-                return Err(err);
-            }
+            let term = super::try_instantiate(pat, &mut var_fn, &mut bn)?;
             match term {
                 Some(term) => {
                     let stored = minted.stored(txn, ctx, minted_charge, poll, &term)?;
@@ -2842,16 +2830,19 @@ impl Minted {
             // the labels inside a composite literal name blank nodes as the labels
             // outside it do. A label of no stored or minted node stays as it is.
             Term::Literal(l) => {
-                let relabeled =
-                    super::cdt::relabel_literal_admitted(ctx, l, &mut || poll.tick(), &mut |b| {
-                        match crate::id::parse_bnode_payload(b) {
-                            Some(p) => {
-                                let stored = self.id(txn, charge, Id::bnode(p))?;
-                                Ok(crate::id::bnode_label(stored.payload()))
-                            }
-                            None => Ok(b.to_string()),
+                let poll_ref: &Poll<'_> = poll;
+                let relabeled = super::cdt::relabel_literal_admitted(
+                    ctx,
+                    l,
+                    &mut || poll_ref.tick(),
+                    &mut |b| match crate::id::parse_bnode_payload(b) {
+                        Some(p) => {
+                            let stored = self.id(txn, charge, Id::bnode(p))?;
+                            Ok(crate::id::bnode_label(stored.payload()))
                         }
-                    })?;
+                        None => copy_str_checked_poll(b, poll_ref),
+                    },
+                )?;
                 match relabeled {
                     Some(admitted) => Ok(AdmittedTerm {
                         term: Cow::Owned(Term::Literal(admitted.literal)),
@@ -5738,6 +5729,125 @@ mod hoist_stream_differential_tests {
         );
     }
 
+    /// Round 6 Finding 1 (P1): A >1 MiB literal bound to a required property argument
+    /// inside `COALESCE(EXISTS { ... }, true)` must fail the UPDATE (cannot be swallowed
+    /// by `COALESCE`) while keeping the latch query-local so concurrent sibling writers
+    /// sharing the dataset UUID still commit cleanly.
+    #[test]
+    fn coalesce_exists_oversized_property_input_fails_without_aborting_sibling() {
+        use crate::sparql::extensions::{
+            ArgumentShape, PropertyContext, PropertyDescriptor, PropertyFunction, PropertyInput,
+            PropertyPosition, PropertyRow, PropertyStream, ScalarError,
+        };
+
+        struct CountingProp {
+            opens: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl PropertyFunction for CountingProp {
+            fn open<'q>(
+                &self,
+                _ctx: PropertyContext<'q>,
+                _input: PropertyInput,
+            ) -> std::result::Result<Box<dyn PropertyStream + 'q>, ScalarError> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                struct Empty;
+                impl PropertyStream for Empty {
+                    fn next(
+                        &mut self,
+                        _ctx: &PropertyContext<'_>,
+                    ) -> std::result::Result<Option<PropertyRow>, ScalarError> {
+                        Ok(None)
+                    }
+                }
+                Ok(Box::new(Empty))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let huge = "x".repeat(1_200_000);
+        update(
+            &main,
+            &format!("INSERT DATA {{ <urn:seed> <urn:huge> \"{huge}\" }}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        main.create_branch("sibling", &Default::default()).unwrap();
+        let sibling = main.branch("sibling").unwrap();
+        let sib_head = sibling.head_commit();
+
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reg = ExtensionRegistry::builder();
+        reg.register_property(
+            PropertyDescriptor::new(
+                "urn:test:reqProp",
+                ArgumentShape::Term,
+                ArgumentShape::Term,
+                vec![PropertyPosition::Subject(0)],
+                vec![PropertyPosition::Object(0)],
+                CountingProp {
+                    opens: opens.clone(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let opts = QueryOptions {
+            extensions: Some(reg.build()),
+            ..Default::default()
+        };
+
+        let mut main_txn = main.write();
+        update_in(
+            &mut main_txn,
+            "INSERT DATA { <urn:main_only> <urn:status> \"kept_after_oversized_input\" }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+
+        let mut sib_txn = sibling.write();
+        let err = update_in(
+            &mut sib_txn,
+            "INSERT DATA { <urn:sib_prior> <urn:p> 1 } ; \
+             INSERT { <urn:should_not_commit> <urn:p> 1 } \
+             WHERE { \
+                 <urn:seed> <urn:huge> ?big . \
+                 FILTER(COALESCE(EXISTS { ?big <urn:test:reqProp> ?y }, true)) \
+             }",
+            &opts,
+        );
+        assert!(
+            err.is_err(),
+            "oversized property input inside COALESCE(EXISTS {{ ... }}, true) must fail, got {err:?}"
+        );
+        assert!(
+            err.as_ref().unwrap_err().to_string().contains("ceiling"),
+            "expected batch byte ceiling refusal, got {err:?}"
+        );
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "property callback must not be invoked for oversized input"
+        );
+        assert!(
+            sib_txn.commit().is_err(),
+            "sibling commit after prior INSERT DATA + oversized input refusal must fail"
+        );
+        assert_eq!(sibling.head_commit(), sib_head);
+
+        // Concurrent `main_txn` sharing the dataset UUID must still commit cleanly.
+        main_txn.commit().unwrap();
+        assert!(
+            query(
+                main.snapshot(),
+                "ASK { <urn:main_only> <urn:status> \"kept_after_oversized_input\" }",
+                &QueryOptions::default(),
+            )
+            .unwrap()
+            .boolean
+        );
+    }
+
     /// Round 5 Finding 3 (P2): Scoping the substituted-EXISTS property-planning hook to
     /// `Planner` (not a thread-local) ensures a synchronous callback running inside per-row
     /// `EXISTS` can execute and handle a malformed registered-property query on another
@@ -6516,6 +6626,155 @@ mod hoist_stream_differential_tests {
                 format!("[_:{medium_label}.]"),
                 "trailing-dot bnode label is ill-formed CDT and must be stored unchanged"
             );
+
+            // (c) Round 6 Finding 2 (P2): Cancelling during a long subject blank-node
+            //     lookup inside an RDF 1.2 triple term `<<( _:long <urn:p> _:short )>>`
+            //     must short-circuit immediately without allocating `_:short` on `txn`.
+            {
+                let long_subj = "s".repeat(300_000);
+                let pat = TermPattern::Triple(Box::new(spargebra::term::TriplePattern {
+                    subject: TermPattern::BlankNode(oxrdf::BlankNode::new_unchecked(
+                        long_subj.clone(),
+                    )),
+                    predicate: NamedNodePattern::NamedNode(NamedNode::new_unchecked("urn:p")),
+                    object: TermPattern::BlankNode(oxrdf::BlankNode::new_unchecked("short_obj")),
+                }));
+                let ctx = Ctx::new(store.snapshot());
+                let mut poll = Poll::ctx_only(&ctx);
+                let mut bnode_labels = BnodeLabelMap::default();
+                let mut num_slots = 0usize;
+                let mut retained_other = 0u64;
+                let charge = ctx.charge(0).unwrap();
+                let s_slot = insert_bnode_label(
+                    Cow::Borrowed(&long_subj),
+                    &mut bnode_labels,
+                    &mut num_slots,
+                    &charge,
+                    &mut retained_other,
+                    &poll,
+                )
+                .unwrap();
+                let o_slot = insert_bnode_label(
+                    Cow::Borrowed("short_obj"),
+                    &mut bnode_labels,
+                    &mut num_slots,
+                    &charge,
+                    &mut retained_other,
+                    &poll,
+                )
+                .unwrap();
+                let mut row_bnodes = vec![None; num_slots];
+                let mut txn = store.write();
+                let mark = txn.mutation_mark();
+                let mut minted = Minted::default();
+                let minted_charge = ctx.charge(0).unwrap();
+                let mut intern_key_buf = Vec::new();
+                let intern_key_charge = ctx.charge(0).unwrap();
+                let empty_table = Table::unit();
+                let mut consts = Vec::new();
+                let mut initial_store = Vec::new();
+
+                // Arm cancellation mid-hash of `long_subj` (~1,172 chunks of 256 B).
+                CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = Some((100, ctx.cancel.clone())));
+                let res = eval_insert_term(
+                    &mut txn,
+                    &mut minted,
+                    &minted_charge,
+                    &ctx,
+                    &mut poll,
+                    &InsertTerm::Triple(&pat),
+                    &mut consts,
+                    &bnode_labels,
+                    &mut row_bnodes,
+                    &mut intern_key_buf,
+                    &intern_key_charge,
+                    &empty_table,
+                    &[],
+                    0,
+                    &[],
+                    &mut initial_store,
+                );
+                CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = None);
+                assert!(
+                    matches!(res, Err(Error::Cancelled)),
+                    "expected Cancelled during triple-term subject bnode lookup, got {res:?}"
+                );
+                assert_eq!(row_bnodes[s_slot], None);
+                assert_eq!(
+                    row_bnodes[o_slot], None,
+                    "short object blank node must not be allocated after subject lookup cancelled"
+                );
+                assert!(
+                    !txn.mutated_since(mark),
+                    "cancelled triple-term lookup must not mutate txn blank-node counter"
+                );
+            }
+
+            // (d) Round 6 Finding 3 (P2): `Minted::stored` copies unmapped long CDT
+            //     blank-node labels inside dynamic triple terms using chunked polling.
+            {
+                let long_unmapped = "u".repeat(300_000);
+                let cdt_term = Term::Literal(Literal::new_typed_literal(
+                    format!("[_:{long_unmapped}]"),
+                    NamedNode::new_unchecked(crate::sparql::cdt::LIST),
+                ));
+                let triple = Term::Triple(Box::new(oxrdf::Triple::new(
+                    NamedNode::new_unchecked("urn:s"),
+                    NamedNode::new_unchecked("urn:p"),
+                    cdt_term,
+                )));
+                let ctx = Ctx::new(store.snapshot());
+                let mut poll = Poll::ctx_only(&ctx);
+                let mut minted = Minted::default();
+                let minted_charge = ctx.charge(0).unwrap();
+                let mut txn = store.write();
+                // Arm cancellation after `CdtPhase::Walk` starts copying `long_unmapped`.
+                let res = {
+                    let cancel_flag = ctx.cancel.clone();
+                    let mut armed = false;
+                    // Run `Minted::stored` directly with a pre-armed tick target right
+                    // inside `copy_str_checked_poll` after preflight + parse (~2*300k/256 + 300k).
+                    // First probe how many ticks preflight + parse take on `[_:{long_unmapped}]`:
+                    let probe_ctx = Ctx::new(store.snapshot());
+                    let probe_poll = Poll::ctx_only(&probe_ctx);
+                    let _ = crate::sparql::cdt::visit_bnodes_admitted(
+                        &probe_ctx,
+                        match &triple {
+                            Term::Triple(tr) => match &tr.object {
+                                Term::Literal(l) => l,
+                                _ => unreachable!(),
+                            },
+                            _ => unreachable!(),
+                        },
+                        &mut || probe_poll.tick(),
+                        &mut |_| {
+                            armed = true;
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    assert!(armed);
+                    // `probe_poll.steps.get()` is right when the relabel callback enters
+                    // `copy_str_checked_poll` (which takes ~1,172 ticks on 300 KiB).
+                    let target = probe_poll.steps.get() + 100;
+                    CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = Some((target, cancel_flag)));
+                    let r = minted.stored(&mut txn, &ctx, &minted_charge, &mut poll, &triple);
+                    CANCEL_AFTER_TICKS.with(|s| *s.borrow_mut() = None);
+                    r
+                };
+                assert!(
+                    matches!(res, Err(Error::Cancelled)),
+                    "expected Cancelled inside Minted::stored chunked copy of unmapped CDT bnode label, got {:?}",
+                    res.err()
+                );
+                assert!(
+                    matches!(
+                        crate::sparql::cdt::last_phase_for_test(),
+                        crate::sparql::cdt::CdtPhase::Walk
+                    ),
+                    "cancellation must occur during Walk relabel copy, not Emit"
+                );
+            }
         }
     }
 

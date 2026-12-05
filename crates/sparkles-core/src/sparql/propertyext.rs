@@ -748,21 +748,32 @@ fn run_inner(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Ta
                         return Ok(None);
                     }
                     let decode_charge = ctx.charge(0)?;
-                    let term = ctx
-                        .term_checked_into(*id, &decode_charge)?
-                        .ok_or_else(|| Error::invalid("invalid property input RDF term"))?;
+                    let term = ctx.term_checked_into(*id, &decode_charge)?.ok_or_else(|| {
+                        let err = Error::invalid("invalid property input RDF term");
+                        ctx.fail_extension_local(ScalarError::from_engine(&err));
+                        err
+                    })?;
                     // term_bytes includes this value's inline RDF slot; add only
                     // its remainder because even None slots were charged up front.
                     let cost = term_bytes(&term)
-                        .map_err(|e| e.engine())?
+                        .map_err(|e| {
+                            ctx.fail_extension_local(e.clone());
+                            e.engine()
+                        })?
                         .saturating_sub(slot_bytes);
                     bytes = bytes.saturating_add(cost);
                     if bytes > MAX_BATCH_BYTES {
-                        return Err(Error::invalid("property input exceeds batch byte ceiling"));
+                        let err = Error::invalid("property input exceeds batch byte ceiling");
+                        ctx.fail_extension_local(ScalarError::from_engine(&err));
+                        return Err(err);
                     }
                     args_charge.add(cost)?;
                     drop(decode_charge);
-                    context.remember(&term)?;
+                    context.remember(&term).inspect_err(|e| {
+                        if matches!(e, Error::Invalid(_)) {
+                            ctx.fail_extension_local(ScalarError::from_engine(e));
+                        }
+                    })?;
                     Ok(Some(term))
                 })
                 .collect()
@@ -772,7 +783,9 @@ fn run_inner(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Ta
             object: decode(&object)?,
         };
         if bytes > MAX_BATCH_BYTES {
-            return Err(Error::invalid("property input exceeds batch byte ceiling"));
+            let err = Error::invalid("property input exceeds batch byte ceiling");
+            ctx.fail_extension_local(ScalarError::from_engine(&err));
+            return Err(err);
         }
 
         let mut owned = OwnedStream { ctx, inner: None };

@@ -2495,6 +2495,42 @@ pub fn instantiate(
     })
 }
 
+/// Fallible [`instantiate`] that short-circuits on the first variable or blank-node error
+/// before instantiating later subterms or allocating further blank nodes.
+pub(crate) fn try_instantiate(
+    tp: &TermPattern,
+    var: &mut dyn FnMut(&str) -> Result<Option<Term>>,
+    bnode: &mut dyn FnMut(&str) -> Result<Term>,
+) -> Result<Option<Term>> {
+    Ok(Some(match tp {
+        TermPattern::Variable(v) => match var(v.as_str())? {
+            Some(t) => t,
+            None => return Ok(None),
+        },
+        TermPattern::BlankNode(b) => bnode(b.as_str())?,
+        TermPattern::NamedNode(n) => Term::NamedNode(n.clone()),
+        TermPattern::Literal(l) => Term::Literal(l.clone()),
+        TermPattern::Triple(t) => {
+            let s = match try_instantiate(&t.subject, var, bnode)? {
+                Some(Term::NamedNode(n)) => NamedOrBlankNode::NamedNode(n),
+                Some(Term::BlankNode(b)) => NamedOrBlankNode::BlankNode(b),
+                _ => return Ok(None),
+            };
+            let p = match &t.predicate {
+                NamedNodePattern::NamedNode(n) => n.clone(),
+                NamedNodePattern::Variable(v) => match var(v.as_str())? {
+                    Some(Term::NamedNode(n)) => n,
+                    _ => return Ok(None),
+                },
+            };
+            let Some(o) = try_instantiate(&t.object, var, bnode)? else {
+                return Ok(None);
+            };
+            Term::Triple(Box::new(Triple::new(s, p, o)))
+        }
+    }))
+}
+
 /// Instantiate a CONSTRUCT template per solution: the default graph's triples, and the
 /// quads of Jena ARQ's `GRAPH` blocks. A block whose name is unbound, or not an IRI or a
 /// blank node, gives nothing for that solution; `urn:x-arq:DefaultGraph` and
