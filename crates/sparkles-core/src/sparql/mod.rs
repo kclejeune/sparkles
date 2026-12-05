@@ -2810,13 +2810,80 @@ fn construct(
     let mut state = ConstructState::new();
     let mut work = 0usize;
     {
+        struct EagerConstructSink<'a, 'b> {
+            ctx: &'a Ctx,
+            triples: &'b mut Vec<Triple>,
+            quads: &'b mut Vec<Quad>,
+            seen: &'b mut FxHashSet<[ConstructId; 3]>,
+            seen_quads: &'b mut FxHashSet<ConstructQuadKey>,
+            seen_storage: &'b mut u64,
+            quad_storage: &'b mut u64,
+        }
+        impl<'a> ConstructSink<'a, &ctx::Charge<'a>> for EagerConstructSink<'a, '_> {
+            #[inline]
+            fn contains_key(&self, key: ConstructQuadKey) -> bool {
+                if key[0] == ConstructId::DEFAULT_GRAPH {
+                    self.seen.contains(&[key[1], key[2], key[3]])
+                } else {
+                    self.seen_quads.contains(&key)
+                }
+            }
+            fn emit_candidate(
+                &mut self,
+                held: &mut &ctx::Charge<'a>,
+                key: ConstructQuadKey,
+                materialize: &mut ConstructMaterializer<'a, '_>,
+            ) -> Result<()> {
+                if key[0] == ConstructId::DEFAULT_GRAPH {
+                    let tkey = [key[1], key[2], key[3]];
+                    if self.seen.contains(&tkey) {
+                        return Ok(());
+                    }
+                    self.ctx.check_rows(
+                        self.triples
+                            .len()
+                            .saturating_add(self.quads.len())
+                            .saturating_add(1),
+                    )?;
+                    self.ctx.produced(1)?;
+                    graph_set_room(self.ctx, held, self.seen, self.seen_storage)?;
+                    let (q, mut incoming) = materialize()?;
+                    let tr = Triple::new(q.subject, q.predicate, q.object);
+                    (*held).adopt_charge(&mut incoming)?;
+                    graph_vec_room(self.ctx, held, self.triples)?;
+                    self.seen.insert(tkey);
+                    self.triples.push(tr);
+                } else {
+                    if self.seen_quads.contains(&key) {
+                        return Ok(());
+                    }
+                    self.ctx.check_rows(
+                        self.triples
+                            .len()
+                            .saturating_add(self.quads.len())
+                            .saturating_add(1),
+                    )?;
+                    self.ctx.produced(1)?;
+                    graph_set_room(self.ctx, held, self.seen_quads, self.quad_storage)?;
+                    let (q, mut incoming) = materialize()?;
+                    (*held).adopt_charge(&mut incoming)?;
+                    graph_vec_room(self.ctx, held, self.quads)?;
+                    self.seen_quads.insert(key);
+                    self.quads.push(q);
+                }
+                Ok(())
+            }
+        }
         let mut credit_sink = out.credit.as_ref().expect("live graph credit");
-        let triples = &mut out.triples;
-        let quads = &mut out.quads;
-        let seen = &mut out.seen;
-        let seen_quads = &mut out.seen_quads;
-        let seen_storage = &mut out.seen_storage;
-        let quad_storage = &mut out.quad_storage;
+        let mut sink = EagerConstructSink {
+            ctx,
+            triples: &mut out.triples,
+            quads: &mut out.quads,
+            seen: &mut out.seen,
+            seen_quads: &mut out.seen_quads,
+            seen_storage: &mut out.seen_storage,
+            quad_storage: &mut out.quad_storage,
+        };
         for i in 0..t.len() {
             construct_row(
                 ctx,
@@ -2829,40 +2896,7 @@ fn construct(
                 &mut state,
                 &mut credit_sink,
                 &mut work,
-                &mut |held, key, materialize| {
-                    if key[0] == ConstructId::DEFAULT_GRAPH {
-                        let tkey = [key[1], key[2], key[3]];
-                        if seen.contains(&tkey) {
-                            return Ok(());
-                        }
-                        ctx.check_rows(
-                            triples.len().saturating_add(quads.len()).saturating_add(1),
-                        )?;
-                        ctx.produced(1)?;
-                        graph_set_room(ctx, held, seen, seen_storage)?;
-                        let (q, mut incoming) = materialize()?;
-                        let tr = Triple::new(q.subject, q.predicate, q.object);
-                        (*held).adopt_charge(&mut incoming)?;
-                        graph_vec_room(ctx, held, triples)?;
-                        seen.insert(tkey);
-                        triples.push(tr);
-                    } else {
-                        if seen_quads.contains(&key) {
-                            return Ok(());
-                        }
-                        ctx.check_rows(
-                            triples.len().saturating_add(quads.len()).saturating_add(1),
-                        )?;
-                        ctx.produced(1)?;
-                        graph_set_room(ctx, held, seen_quads, quad_storage)?;
-                        let (q, mut incoming) = materialize()?;
-                        (*held).adopt_charge(&mut incoming)?;
-                        graph_vec_room(ctx, held, quads)?;
-                        seen_quads.insert(key);
-                        quads.push(q);
-                    }
-                    Ok(())
-                },
+                &mut sink,
             )?;
         }
     }
@@ -2944,6 +2978,8 @@ const CONST_KIND_IRI: u8 = 1;
 const CONST_KIND_LIT: u8 = 2;
 const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x100_0000_01b3;
+const CONSTRUCT_KEY_CHUNK_BYTES: usize = 4096;
+const MAX_INLINE_DICT_KEY_BYTES: usize = 512;
 
 #[inline]
 fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
@@ -2954,9 +2990,95 @@ fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+#[cfg(test)]
 #[inline]
 fn fnv1a_bytes(bytes: &[u8]) -> u64 {
     fnv1a_update(FNV1A_OFFSET, bytes)
+}
+
+#[inline]
+fn key_chunk_checkpoint(ctx: &Ctx) -> Result<()> {
+    #[cfg(test)]
+    crate::algo::memory::probe::at(crate::algo::memory::probe::Point::Allocation(
+        "construct-key-chunk",
+        1,
+    ));
+    ctx.check()
+}
+
+fn fnv1a_update_checked(ctx: &Ctx, mut h: u64, bytes: &[u8]) -> Result<u64> {
+    for chunk in bytes.chunks(CONSTRUCT_KEY_CHUNK_BYTES) {
+        key_chunk_checkpoint(ctx)?;
+        h = fnv1a_update(h, chunk);
+    }
+    Ok(h)
+}
+
+fn fnv1a_bytes_checked(ctx: &Ctx, bytes: &[u8]) -> Result<u64> {
+    fnv1a_update_checked(ctx, FNV1A_OFFSET, bytes)
+}
+
+fn bytes_eq_checked(ctx: &Ctx, a: &[u8], b: &[u8]) -> Result<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (ca, cb) in a
+        .chunks(CONSTRUCT_KEY_CHUNK_BYTES)
+        .zip(b.chunks(CONSTRUCT_KEY_CHUNK_BYTES))
+    {
+        key_chunk_checkpoint(ctx)?;
+        if ca != cb {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn hash_local_key_checked(ctx: &Ctx, payload: u64, key_len: usize) -> Result<u64> {
+    let mut h = FNV1A_OFFSET;
+    let mut offset = 0usize;
+    while offset < key_len {
+        key_chunk_checkpoint(ctx)?;
+        let end = (offset + CONSTRUCT_KEY_CHUNK_BYTES).min(key_len);
+        let Some(next) = ctx.with_local_key(payload, |key| {
+            let start = offset.min(key.len());
+            let slice_end = end.min(key.len());
+            fnv1a_update(h, &key[start..slice_end])
+        }) else {
+            break;
+        };
+        h = next;
+        offset = end;
+    }
+    Ok(h)
+}
+
+fn local_key_eq_segments_checked(
+    ctx: &Ctx,
+    payload: u64,
+    expected_len: usize,
+    segments: &[&[u8]],
+) -> Result<bool> {
+    let mut offset = 0usize;
+    for &seg in segments {
+        let mut pos = 0usize;
+        while pos < seg.len() {
+            key_chunk_checkpoint(ctx)?;
+            let step = (seg.len() - pos).min(CONSTRUCT_KEY_CHUNK_BYTES);
+            let expected = &seg[pos..pos + step];
+            let matches = ctx
+                .with_local_key(payload, |key| {
+                    key.len() == expected_len && key.get(offset..offset + step) == Some(expected)
+                })
+                .unwrap_or(false);
+            if !matches {
+                return Ok(false);
+            }
+            offset += step;
+            pos += step;
+        }
+    }
+    Ok(offset == expected_len)
 }
 
 impl<'a> ConstTerm<'a> {
@@ -2974,70 +3096,148 @@ impl<'a> ConstTerm<'a> {
         }
     }
 
-    fn key_hash(self) -> u64 {
+    fn key_segments(self) -> ([&'a [u8]; 6], usize) {
         match self {
-            Self::Iri(n) => fnv1a_update(fnv1a_update(FNV1A_OFFSET, b"<"), n.as_str().as_bytes()),
+            Self::Iri(n) => ([b"<", n.as_str().as_bytes(), b"", b"", b"", b""], 2),
             Self::Lit(l) => {
-                let mut h = fnv1a_update(FNV1A_OFFSET, b"\"");
-                h = fnv1a_update(h, l.value().as_bytes());
-                h = fnv1a_update(h, &[crate::id::KEY_SEP]);
+                let mut segs: [&'a [u8]; 6] = [
+                    b"\"",
+                    l.value().as_bytes(),
+                    &[crate::id::KEY_SEP],
+                    b"",
+                    b"",
+                    b"",
+                ];
+                let mut count = 3usize;
                 if let Some(lang) = l.language() {
-                    h = fnv1a_update(h, b"@");
-                    h = fnv1a_update(h, lang.as_bytes());
+                    segs[3] = b"@";
+                    segs[4] = lang.as_bytes();
+                    count = 5;
                     if let Some(dir) = l.direction() {
-                        h = fnv1a_update(
-                            h,
-                            match dir {
-                                oxrdf::BaseDirection::Ltr => b"--ltr",
-                                oxrdf::BaseDirection::Rtl => b"--rtl",
-                            },
-                        );
+                        segs[5] = match dir {
+                            oxrdf::BaseDirection::Ltr => b"--ltr",
+                            oxrdf::BaseDirection::Rtl => b"--rtl",
+                        };
+                        count = 6;
                     }
                 } else if l.datatype() != oxrdf::vocab::xsd::STRING {
-                    h = fnv1a_update(h, b"^");
-                    h = fnv1a_update(h, l.datatype().as_str().as_bytes());
+                    segs[3] = b"^";
+                    segs[4] = l.datatype().as_str().as_bytes();
+                    count = 5;
                 }
-                h
+                (segs, count)
             }
         }
     }
 
-    fn matches_key(self, key: &[u8]) -> bool {
-        match self {
-            Self::Iri(n) => key.first() == Some(&b'<') && &key[1..] == n.as_str().as_bytes(),
-            Self::Lit(l) => {
-                let val = l.value().as_bytes();
-                if key.len() < 2 + val.len()
-                    || key[0] != b'"'
-                    || &key[1..1 + val.len()] != val
-                    || key[1 + val.len()] != crate::id::KEY_SEP
-                {
-                    return false;
-                }
-                let suffix = &key[2 + val.len()..];
-                if let Some(lang) = l.language() {
-                    let lang_bytes = lang.as_bytes();
-                    if suffix.first() != Some(&b'@')
-                        || suffix.len() < 1 + lang_bytes.len()
-                        || &suffix[1..1 + lang_bytes.len()] != lang_bytes
-                    {
-                        return false;
-                    }
-                    let tail = &suffix[1 + lang_bytes.len()..];
-                    match l.direction() {
-                        Some(oxrdf::BaseDirection::Ltr) => tail == b"--ltr",
-                        Some(oxrdf::BaseDirection::Rtl) => tail == b"--rtl",
-                        None => tail.is_empty(),
-                    }
-                } else if l.datatype() != oxrdf::vocab::xsd::STRING {
-                    suffix.first() == Some(&b'^')
-                        && &suffix[1..] == l.datatype().as_str().as_bytes()
-                } else {
-                    suffix.is_empty()
-                }
-            }
+    #[cfg(test)]
+    fn key_hash(self) -> u64 {
+        let (segs, count) = self.key_segments();
+        let mut h = FNV1A_OFFSET;
+        for seg in &segs[..count] {
+            h = fnv1a_update(h, seg);
         }
+        h
     }
+
+    fn key_hash_checked(self, ctx: &Ctx) -> Result<u64> {
+        let (segs, count) = self.key_segments();
+        let mut h = FNV1A_OFFSET;
+        for seg in &segs[..count] {
+            h = fnv1a_update_checked(ctx, h, seg)?;
+        }
+        Ok(h)
+    }
+
+    #[cfg(test)]
+    fn matches_key(self, key: &[u8]) -> bool {
+        let Some(expected_len) = self.key_len() else {
+            return false;
+        };
+        if key.len() != expected_len {
+            return false;
+        }
+        let (segs, count) = self.key_segments();
+        let mut offset = 0usize;
+        for seg in &segs[..count] {
+            if key.get(offset..offset + seg.len()) != Some(*seg) {
+                return false;
+            }
+            offset += seg.len();
+        }
+        offset == key.len()
+    }
+
+    fn matches_key_checked(self, ctx: &Ctx, key: &[u8]) -> Result<bool> {
+        let Some(expected_len) = self.key_len() else {
+            return Ok(false);
+        };
+        if key.len() != expected_len {
+            return Ok(false);
+        }
+        let (segs, count) = self.key_segments();
+        let mut offset = 0usize;
+        for seg in &segs[..count] {
+            if !bytes_eq_checked(ctx, &key[offset..offset + seg.len()], seg)? {
+                return Ok(false);
+            }
+            offset += seg.len();
+        }
+        Ok(offset == key.len())
+    }
+
+    fn matches_local_key_checked(self, ctx: &Ctx, payload: u64, key_len: usize) -> Result<bool> {
+        let Some(expected_len) = self.key_len() else {
+            return Ok(false);
+        };
+        if key_len != expected_len {
+            return Ok(false);
+        }
+        let (segs, count) = self.key_segments();
+        local_key_eq_segments_checked(ctx, payload, expected_len, &segs[..count])
+    }
+}
+
+fn is_inlineable_datatype(dt: &str) -> bool {
+    use oxrdf::vocab::xsd;
+    dt == xsd::BOOLEAN.as_str()
+        || dt == xsd::INTEGER.as_str()
+        || dt == xsd::DOUBLE.as_str()
+        || dt == xsd::DECIMAL.as_str()
+        || dt == xsd::DATE_TIME.as_str()
+        || dt == xsd::DATE.as_str()
+}
+
+fn try_inline_dict_literal(ctx: &Ctx, id: Id) -> Result<Option<Id>> {
+    ctx.check()?;
+    let mut stack_buf = [0u8; MAX_INLINE_DICT_KEY_BYTES];
+    let mut copied_len: Option<usize> = None;
+    let found = ctx.with_controlled_key(id, |key| {
+        if key.len() > MAX_INLINE_DICT_KEY_BYTES || key.first() != Some(&b'"') {
+            return Ok(());
+        }
+        if let Some(crate::id::TextKey::Typed(_, dt)) = crate::id::TextKey::parse(key)
+            && is_inlineable_datatype(dt)
+        {
+            stack_buf[..key.len()].copy_from_slice(key);
+            copied_len = Some(key.len());
+        }
+        Ok(())
+    })?;
+    let (Some(()), Some(len)) = (found, copied_len) else {
+        return Ok(None);
+    };
+    let key = &stack_buf[..len];
+    let Some(crate::id::TextKey::Typed(lex, dt)) = crate::id::TextKey::parse(key) else {
+        return Ok(None);
+    };
+    let scratch_bytes = inline_datatype_scratch_bytes(dt);
+    let _scratch = if scratch_bytes > 0 {
+        Some(ctx.charge(scratch_bytes as u64)?)
+    } else {
+        None
+    };
+    Ok(crate::id::inline_literal(lex, dt))
 }
 
 fn inline_literal_scratch_bytes(l: &oxrdf::Literal) -> usize {
@@ -3249,6 +3449,8 @@ pub(in crate::sparql) struct ConstructState {
     local_var_hash_storage: u64,
     local_var_seen: FxHashSet<u64>,
     local_var_seen_storage: u64,
+    dict_inline_aliases: FxHashMap<Id, Id>,
+    dict_inline_storage: u64,
 }
 
 impl ConstructState {
@@ -3261,6 +3463,17 @@ impl ConstructState {
 
     pub(in crate::sparql) fn clear(&mut self) {
         *self = Self::new();
+    }
+
+    #[cfg(test)]
+    pub(in crate::sparql) fn retained_alias_entries(&self) -> usize {
+        self.local_var_seen.len()
+            + self.local_const_cache.len()
+            + self.dict_inline_aliases.len()
+            + self.triple_by_parts.len()
+            + self.synth_parts.len()
+            + self.local_triple_cache.len()
+            + self.extra_keys.len()
     }
 
     fn ensure_compiled<B: BudgetSink>(
@@ -3650,7 +3863,7 @@ impl ConstructState {
         if let Some(id) = lookup_const_in_snap(ctx, term)? {
             return Ok(ConstructId::from_id(id));
         }
-        let hash = term.key_hash();
+        let hash = term.key_hash_checked(ctx)?;
         let key_len = term
             .key_len()
             .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
@@ -3658,11 +3871,12 @@ impl ConstructState {
         if let Some(&head) = self.const_by_hash.get(&hash) {
             let mut cur = Some(head);
             while let Some(idx) = cur {
+                ctx.check()?;
                 let entry = self.consts[idx as usize];
                 if entry.key_len == key_len && entry.kind_bit == kind_bit {
                     let existing =
                         resolve_const_term(entry.loc, &self.const_paths, template, graphs)?;
-                    if const_terms_equal(existing, term) {
+                    if const_terms_equal_checked(ctx, existing, term)? {
                         return Ok(ConstructId::template_const(idx));
                     }
                 }
@@ -3699,6 +3913,7 @@ impl ConstructState {
 
     fn find_const_by_key(
         &self,
+        ctx: &Ctx,
         key: &[u8],
         template: &[TriplePattern],
         graphs: &[GraphTemplate],
@@ -3717,13 +3932,14 @@ impl ConstructState {
         {
             return Ok(None);
         }
-        let hash = fnv1a_bytes(key);
+        let hash = fnv1a_bytes_checked(ctx, key)?;
         let mut cur = self.const_by_hash.get(&hash).copied();
         while let Some(idx) = cur {
+            ctx.check()?;
             let entry = self.consts[idx as usize];
             if entry.key_len == key.len() && entry.kind_bit == kind_bit {
                 let term = resolve_const_term(entry.loc, &self.const_paths, template, graphs)?;
-                if term.matches_key(key) {
+                if term.matches_key_checked(ctx, key)? {
                     return Ok(Some(ConstructId::template_const(idx)));
                 }
             }
@@ -3732,27 +3948,86 @@ impl ConstructState {
         Ok(None)
     }
 
-    fn find_extra_by_key(&self, key: &[u8]) -> Option<ConstructId> {
+    #[allow(clippy::too_many_arguments)]
+    fn find_const_by_local_hash(
+        &self,
+        ctx: &Ctx,
+        payload: u64,
+        key_len: usize,
+        kind_bit: u8,
+        hash: u64,
+        template: &[TriplePattern],
+        graphs: &[GraphTemplate],
+    ) -> Result<Option<ConstructId>> {
+        if self.consts.is_empty()
+            || (self.const_kind_mask & kind_bit) == 0
+            || key_len < self.min_const_len
+            || key_len > self.max_const_len
+        {
+            return Ok(None);
+        }
+        let mut cur = self.const_by_hash.get(&hash).copied();
+        while let Some(idx) = cur {
+            ctx.check()?;
+            let entry = self.consts[idx as usize];
+            if entry.key_len == key_len && entry.kind_bit == kind_bit {
+                let term = resolve_const_term(entry.loc, &self.const_paths, template, graphs)?;
+                if term.matches_local_key_checked(ctx, payload, key_len)? {
+                    return Ok(Some(ConstructId::template_const(idx)));
+                }
+            }
+            cur = entry.next;
+        }
+        Ok(None)
+    }
+
+    fn find_extra_by_key(&self, ctx: &Ctx, key: &[u8]) -> Result<Option<ConstructId>> {
         if self.extra_keys.is_empty() {
-            return None;
+            return Ok(None);
         }
         let kind_bit = match key.first() {
             Some(b'<') => CONST_KIND_IRI,
             Some(b'"') => CONST_KIND_LIT,
-            _ => return None,
+            _ => return Ok(None),
         };
         if (self.extra_kind_mask & kind_bit) == 0 {
-            return None;
+            return Ok(None);
         }
-        let hash = fnv1a_bytes(key);
+        let hash = fnv1a_bytes_checked(ctx, key)?;
         let mut cur = self.extra_by_hash.get(&hash).copied();
         while let Some(idx) = cur {
-            if self.extra_keys[idx as usize].as_slice() == key {
-                return Some(ConstructId::extra_key(idx));
+            ctx.check()?;
+            if bytes_eq_checked(ctx, self.extra_keys[idx as usize].as_slice(), key)? {
+                return Ok(Some(ConstructId::extra_key(idx)));
             }
             cur = self.extra_next[idx as usize];
         }
-        None
+        Ok(None)
+    }
+
+    fn find_extra_by_local_hash(
+        &self,
+        ctx: &Ctx,
+        payload: u64,
+        key_len: usize,
+        kind_bit: u8,
+        hash: u64,
+    ) -> Result<Option<ConstructId>> {
+        if self.extra_keys.is_empty() || (self.extra_kind_mask & kind_bit) == 0 {
+            return Ok(None);
+        }
+        let mut cur = self.extra_by_hash.get(&hash).copied();
+        while let Some(idx) = cur {
+            ctx.check()?;
+            let candidate = self.extra_keys[idx as usize].as_slice();
+            if candidate.len() == key_len
+                && local_key_eq_segments_checked(ctx, payload, key_len, &[candidate])?
+            {
+                return Ok(Some(ConstructId::extra_key(idx)));
+            }
+            cur = self.extra_next[idx as usize];
+        }
+        Ok(None)
     }
 
     fn intern_extra_key<B: BudgetSink>(
@@ -3761,7 +4036,7 @@ impl ConstructState {
         key: &[u8],
         held: &mut B,
     ) -> Result<ConstructId> {
-        if let Some(cid) = self.find_extra_by_key(key) {
+        if let Some(cid) = self.find_extra_by_key(ctx, key)? {
             return Ok(cid);
         }
         let idx = u32::try_from(self.extra_keys.len())
@@ -3775,7 +4050,7 @@ impl ConstructState {
         owned.extend_from_slice(key);
         graph_vec_room(ctx, held, &mut self.extra_keys)?;
         graph_vec_room(ctx, held, &mut self.extra_next)?;
-        let hash = fnv1a_bytes(key);
+        let hash = fnv1a_bytes_checked(ctx, key)?;
         let prev = self.extra_by_hash.get(&hash).copied();
         if prev.is_none() {
             graph_map_room(
@@ -3847,20 +4122,43 @@ impl ConstructState {
         Ok(())
     }
 
-    fn find_local_var_by_key(&self, ctx: &Ctx, key: &[u8]) -> Option<Id> {
+    fn find_local_var_by_key(&self, ctx: &Ctx, key: &[u8]) -> Result<Option<Id>> {
         if self.local_var_entries.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let hash = fnv1a_bytes(key);
+        let hash = fnv1a_bytes_checked(ctx, key)?;
         let mut cur = self.local_var_by_hash.get(&hash).copied();
         while let Some(idx) = cur {
+            ctx.check()?;
             let (payload, next) = self.local_var_entries[idx as usize];
-            if ctx.with_local_key(payload, |k| k == key).unwrap_or(false) {
-                return Some(Id::local(payload));
+            if local_key_eq_segments_checked(ctx, payload, key.len(), &[key])? {
+                return Ok(Some(Id::local(payload)));
             }
             cur = next;
         }
-        None
+        Ok(None)
+    }
+
+    fn normalize_dict_inline_literal<B: BudgetSink>(
+        &mut self,
+        ctx: &Ctx,
+        id: Id,
+        held: &mut B,
+    ) -> Result<Option<Id>> {
+        if let Some(&inline_id) = self.dict_inline_aliases.get(&id) {
+            return Ok(Some(inline_id));
+        }
+        if let Some(inline_id) = try_inline_dict_literal(ctx, id)? {
+            graph_map_room(
+                ctx,
+                held,
+                &mut self.dict_inline_aliases,
+                &mut self.dict_inline_storage,
+            )?;
+            self.dict_inline_aliases.insert(id, inline_id);
+            return Ok(Some(inline_id));
+        }
+        Ok(None)
     }
 
     fn normalize_var_id<B: BudgetSink>(
@@ -3871,50 +4169,86 @@ impl ConstructState {
         graphs: &[GraphTemplate],
         held: &mut B,
     ) -> Result<ConstructId> {
-        if id.tag() != crate::id::Tag::Local {
-            return Ok(ConstructId::from_id(id));
+        match id.tag() {
+            crate::id::Tag::Vocab | crate::id::Tag::Delta => {
+                if ctx.kind(id) == ctx::TermKind::Literal
+                    && let Some(inline_id) = self.normalize_dict_inline_literal(ctx, id, held)?
+                {
+                    return Ok(ConstructId::from_id(inline_id));
+                }
+                return Ok(ConstructId::from_id(id));
+            }
+            crate::id::Tag::Local => {}
+            _ => return Ok(ConstructId::from_id(id)),
         }
-        if self.has_triple_template && ctx.kind(id) == ctx::TermKind::Triple {
+        let kind = ctx.kind(id);
+        if kind == ctx::TermKind::Literal
+            && let Some(inline_id) = self.normalize_dict_inline_literal(ctx, id, held)?
+        {
+            return Ok(ConstructId::from_id(inline_id));
+        }
+        if self.has_triple_template && kind == ctx::TermKind::Triple {
             return self.normalize_local_triple_id(ctx, id, template, graphs, held);
         }
         if self.consts.is_empty() && self.extra_keys.is_empty() && !self.has_triple_template {
             return Ok(ConstructId::from_id(id));
         }
-        if self.has_long_const
-            && let Some(&cached) = self.local_const_cache.get(&id.payload())
-        {
+        if let Some(&cached) = self.local_const_cache.get(&id.payload()) {
             return Ok(cached);
         }
-        let need_hash = self.has_triple_template && !self.local_var_seen.contains(&id.payload());
-        let lookup = ctx.with_local_key(id.payload(), |key| {
-            let len = key.len();
-            let matched = self.find_const_by_key(key, template, graphs)?;
-            let matched = match matched {
-                Some(cid) => Some(cid),
-                None => self.find_extra_by_key(key),
-            };
-            let key_hash = (matched.is_none() && need_hash).then(|| fnv1a_bytes(key));
-            Ok::<_, Error>((len, matched, key_hash))
-        });
-        let (key_len, matched, key_hash) = match lookup {
-            Some(Ok(triple)) => triple,
-            Some(Err(err)) => return Err(err),
-            None => return Ok(ConstructId::from_id(id)),
+        let Some((key_len, first_byte)) =
+            ctx.with_local_key(id.payload(), |key| (key.len(), key.first().copied()))
+        else {
+            return Ok(ConstructId::from_id(id));
         };
-        if let Some(h) = key_hash {
-            self.remember_local_var(ctx, id.payload(), h, held)?;
+        let kind_bit = match first_byte {
+            Some(b'<') => CONST_KIND_IRI,
+            Some(b'"') => CONST_KIND_LIT,
+            _ => 0,
+        };
+        let may_match_const = !self.consts.is_empty()
+            && (self.const_kind_mask & kind_bit) != 0
+            && key_len >= self.min_const_len
+            && key_len <= self.max_const_len;
+        let may_match_extra = !self.extra_keys.is_empty() && (self.extra_kind_mask & kind_bit) != 0;
+        let need_local_var =
+            self.has_triple_template && !self.local_var_seen.contains(&id.payload());
+        if !may_match_const && !may_match_extra && !need_local_var {
+            return Ok(ConstructId::from_id(id));
         }
-        let cid = matched.unwrap_or_else(|| ConstructId::from_id(id));
-        if self.has_long_const && key_len >= 128 {
-            graph_map_room(
+        let hash = hash_local_key_checked(ctx, id.payload(), key_len)?;
+        let mut matched = if may_match_const {
+            self.find_const_by_local_hash(
                 ctx,
-                held,
-                &mut self.local_const_cache,
-                &mut self.local_const_storage,
-            )?;
-            self.local_const_cache.insert(id.payload(), cid);
+                id.payload(),
+                key_len,
+                kind_bit,
+                hash,
+                template,
+                graphs,
+            )?
+        } else {
+            None
+        };
+        if matched.is_none() && may_match_extra {
+            matched = self.find_extra_by_local_hash(ctx, id.payload(), key_len, kind_bit, hash)?;
         }
-        Ok(cid)
+        if let Some(cid) = matched {
+            if self.has_long_const && key_len >= 128 {
+                graph_map_room(
+                    ctx,
+                    held,
+                    &mut self.local_const_cache,
+                    &mut self.local_const_storage,
+                )?;
+                self.local_const_cache.insert(id.payload(), cid);
+            }
+            return Ok(cid);
+        }
+        if need_local_var {
+            self.remember_local_var(ctx, id.payload(), hash, held)?;
+        }
+        Ok(ConstructId::from_id(id))
     }
 
     fn normalize_local_triple_id<B: BudgetSink>(
@@ -4038,13 +4372,13 @@ impl ConstructState {
                     )? {
                         return Ok(ConstructId::from_id(snap_id));
                     }
-                    if let Some(cid) = self.find_const_by_key(key, template, graphs)? {
+                    if let Some(cid) = self.find_const_by_key(ctx, key, template, graphs)? {
                         return Ok(cid);
                     }
-                    if let Some(cid) = self.find_extra_by_key(key) {
+                    if let Some(cid) = self.find_extra_by_key(ctx, key)? {
                         return Ok(cid);
                     }
-                    if let Some(local_id) = self.find_local_var_by_key(ctx, key) {
+                    if let Some(local_id) = self.find_local_var_by_key(ctx, key)? {
                         return Ok(ConstructId::from_id(local_id));
                     }
                     self.intern_extra_key(ctx, key, held)
@@ -4058,13 +4392,13 @@ impl ConstructState {
                     )? {
                         return Ok(ConstructId::from_id(snap_id));
                     }
-                    if let Some(cid) = self.find_const_by_key(key, template, graphs)? {
+                    if let Some(cid) = self.find_const_by_key(ctx, key, template, graphs)? {
                         return Ok(cid);
                     }
-                    if let Some(cid) = self.find_extra_by_key(key) {
+                    if let Some(cid) = self.find_extra_by_key(ctx, key)? {
                         return Ok(cid);
                     }
-                    if let Some(local_id) = self.find_local_var_by_key(ctx, key) {
+                    if let Some(local_id) = self.find_local_var_by_key(ctx, key)? {
                         return Ok(ConstructId::from_id(local_id));
                     }
                     self.intern_extra_key(ctx, key, held)
@@ -4089,11 +4423,12 @@ impl ConstructState {
         true
     }
 
-    fn cid_encoded_key_len(
+    fn measure_cid_encoded_key(
         &self,
         ctx: &Ctx,
         cid: ConstructId,
-        scratch: &ctx::Charge<'_>,
+        lens: &mut Vec<usize>,
+        scratch: &mut &ctx::Charge<'_>,
     ) -> Result<Option<usize>> {
         ctx.check()?;
         stacker::maybe_grow(exec::PLAN_RED_ZONE, exec::PLAN_STACK_SEGMENT, || {
@@ -4105,7 +4440,9 @@ impl ConstructState {
                     }
                     crate::id::Tag::Undef | crate::id::Tag::Special => None,
                     _ => {
-                        scratch.add(crate::id::inline_decode_peak_bytes(id.tag()) as u64)?;
+                        // Scope inline leaf decode credit strictly to this leaf's lifetime.
+                        let _leaf =
+                            ctx.charge(crate::id::inline_decode_peak_bytes(id.tag()) as u64)?;
                         let Some(lit) = crate::id::inline_to_literal(id) else {
                             return Ok(None);
                         };
@@ -4120,11 +4457,17 @@ impl ConstructState {
                 ConstructId::TAG_EXTRA_KEY => Ok(Some(self.extra_keys[cid.index()].len())),
                 ConstructId::TAG_SYNTH_TRIPLE => {
                     let parts = self.synth_parts[cid.index()];
+                    let base = lens.len();
+                    for _ in 0..3 {
+                        graph_vec_room(ctx, scratch, lens)?;
+                        lens.push(0);
+                    }
                     let mut total = 1usize;
-                    for p in parts {
-                        let Some(len) = self.cid_encoded_key_len(ctx, p, scratch)? else {
+                    for (offset, p) in parts.into_iter().enumerate() {
+                        let Some(len) = self.measure_cid_encoded_key(ctx, p, lens, scratch)? else {
                             return Ok(None);
                         };
+                        lens[base + offset] = len;
                         total = total
                             .checked_add(varint_len(len))
                             .and_then(|n| n.checked_add(len))
@@ -4137,13 +4480,15 @@ impl ConstructState {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_cid_encoded_key(
         &self,
         ctx: &Ctx,
         cid: ConstructId,
         template: &[TriplePattern],
         graphs: &[GraphTemplate],
-        scratch: &ctx::Charge<'_>,
+        lens: &[usize],
+        cursor: &mut usize,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
         ctx.check()?;
@@ -4164,7 +4509,9 @@ impl ConstructState {
                     }
                     crate::id::Tag::Undef | crate::id::Tag::Special => Ok(false),
                     _ => {
-                        scratch.add(crate::id::inline_decode_peak_bytes(id.tag()) as u64)?;
+                        // Scope inline leaf decode credit strictly to this leaf's lifetime.
+                        let _leaf =
+                            ctx.charge(crate::id::inline_decode_peak_bytes(id.tag()) as u64)?;
                         let Some(lit) = crate::id::inline_to_literal(id) else {
                             return Ok(false);
                         };
@@ -4191,13 +4538,15 @@ impl ConstructState {
                 }
                 ConstructId::TAG_SYNTH_TRIPLE => {
                     let parts = self.synth_parts[cid.index()];
+                    let base = *cursor;
+                    *cursor += 3;
                     out.push(b'(');
-                    for p in parts {
-                        let Some(len) = self.cid_encoded_key_len(ctx, p, scratch)? else {
-                            return Ok(false);
-                        };
+                    for (offset, p) in parts.into_iter().enumerate() {
+                        let len = lens[base + offset];
                         crate::vocab::write_varint(out, len as u64);
-                        if !self.write_cid_encoded_key(ctx, p, template, graphs, scratch, out)? {
+                        if !self
+                            .write_cid_encoded_key(ctx, p, template, graphs, lens, cursor, out)?
+                        {
                             return Ok(false);
                         }
                     }
@@ -4222,10 +4571,14 @@ impl ConstructState {
             return Ok(None);
         }
         let scratch = ctx.charge(0)?;
+        let mut scratch_sink = &scratch;
+        let mut lens: Vec<usize> = Vec::new();
         let mut part_lens = [0usize; 3];
         let mut total = 1usize;
         for (slot, &part) in part_lens.iter_mut().zip(&parts) {
-            let Some(len) = self.cid_encoded_key_len(ctx, part, &scratch)? else {
+            let Some(len) =
+                self.measure_cid_encoded_key(ctx, part, &mut lens, &mut scratch_sink)?
+            else {
                 return Ok(None);
             };
             *slot = len;
@@ -4240,13 +4593,24 @@ impl ConstructState {
         key.try_reserve_exact(total)
             .map_err(|_| ctx.memory_exceeded(total_bytes))?;
         key.push(b'(');
+        let mut cursor = 0usize;
         for (&part, &len) in parts.iter().zip(&part_lens) {
             crate::vocab::write_varint(&mut key, len as u64);
-            if !self.write_cid_encoded_key(ctx, part, template, graphs, &scratch, &mut key)? {
+            if !self.write_cid_encoded_key(
+                ctx,
+                part,
+                template,
+                graphs,
+                &lens,
+                &mut cursor,
+                &mut key,
+            )? {
                 return Ok(None);
             }
         }
+        debug_assert_eq!(cursor, lens.len());
         debug_assert_eq!(key.len(), total);
+        drop(lens);
         ctx.snap
             .lookup_key_controlled(&key, |_, _| Ok(()), |_| Ok(()), || ctx.check())
     }
@@ -4289,7 +4653,7 @@ impl ConstructState {
         bidx: u32,
         template: &[TriplePattern],
         graphs: &[GraphTemplate],
-        mint: Option<&dyn Fn(&str) -> Id>,
+        mint: Option<&BlankMint<'_>>,
     ) -> Result<ConstructId> {
         let slot = &mut self.row_bnodes[bidx as usize];
         if let Some(id) = *slot {
@@ -4303,7 +4667,7 @@ impl ConstructState {
                     template,
                     graphs,
                 )?;
-                f(label)
+                f(label)?
             }
             None => ctx.fresh_bnode(),
         };
@@ -4320,7 +4684,7 @@ impl ConstructState {
         tp: CompiledTriple,
         template: &[TriplePattern],
         graphs: &[GraphTemplate],
-        mint: Option<&dyn Fn(&str) -> Id>,
+        mint: Option<&BlankMint<'_>>,
         held: &mut B,
     ) -> Result<Option<[ConstructId; 3]>> {
         ctx.check()?;
@@ -4358,7 +4722,7 @@ impl ConstructState {
         subject_only: bool,
         template: &[TriplePattern],
         graphs: &[GraphTemplate],
-        mint: Option<&dyn Fn(&str) -> Id>,
+        mint: Option<&BlankMint<'_>>,
         held: &mut B,
     ) -> Result<Option<ConstructId>> {
         ctx.check()?;
@@ -4410,7 +4774,7 @@ impl ConstructState {
         name: CompiledTerm,
         template: &[TriplePattern],
         graphs: &[GraphTemplate],
-        mint: Option<&dyn Fn(&str) -> Id>,
+        mint: Option<&BlankMint<'_>>,
         held: &mut B,
     ) -> Result<Option<ConstructId>> {
         ctx.check()?;
@@ -4443,11 +4807,123 @@ impl ConstructState {
     }
 }
 
-fn const_terms_equal(a: ConstTerm<'_>, b: ConstTerm<'_>) -> bool {
+fn is_graph_name_valid(ctx: &Ctx, t: &Table, row: usize, name: CompiledTerm) -> Result<bool> {
+    ctx.check()?;
+    Ok(match name {
+        CompiledTerm::Invalid | CompiledTerm::Triple(_) => false,
+        CompiledTerm::Const(_) | CompiledTerm::Blank(_) => true,
+        CompiledTerm::Var(col) => {
+            let id = t.cols[col][row];
+            !id.is_undef()
+                && id.tag() != crate::id::Tag::Special
+                && matches!(ctx.kind(id), ctx::TermKind::Iri | ctx::TermKind::BNode)
+        }
+    })
+}
+
+fn is_triple_valid(
+    ctx: &Ctx,
+    t: &Table,
+    row: usize,
+    tp: CompiledTriple,
+    nested: &[CompiledTriple],
+) -> Result<bool> {
+    ctx.check()?;
+    let pred_ok = match tp.predicate {
+        CompiledPred::Invalid => false,
+        CompiledPred::Const(_) => true,
+        CompiledPred::Var(col) => {
+            let id = t.cols[col][row];
+            !id.is_undef() && ctx.kind(id) == ctx::TermKind::Iri
+        }
+    };
+    if !pred_ok {
+        return Ok(false);
+    }
+    if !is_term_valid(ctx, t, row, tp.subject, true, nested)? {
+        return Ok(false);
+    }
+    is_term_valid(ctx, t, row, tp.object, false, nested)
+}
+
+fn is_term_valid(
+    ctx: &Ctx,
+    t: &Table,
+    row: usize,
+    term: CompiledTerm,
+    subject_only: bool,
+    nested: &[CompiledTriple],
+) -> Result<bool> {
+    ctx.check()?;
+    match term {
+        CompiledTerm::Invalid => Ok(false),
+        CompiledTerm::Const(_) | CompiledTerm::Blank(_) => Ok(true),
+        CompiledTerm::Var(col) => {
+            let id = t.cols[col][row];
+            if id.is_undef() || id.tag() == crate::id::Tag::Special {
+                return Ok(false);
+            }
+            if subject_only {
+                Ok(matches!(
+                    ctx.kind(id),
+                    ctx::TermKind::Iri | ctx::TermKind::BNode
+                ))
+            } else {
+                Ok(true)
+            }
+        }
+        CompiledTerm::Triple(tidx) => {
+            if subject_only {
+                return Ok(false);
+            }
+            stacker::maybe_grow(exec::PLAN_RED_ZONE, exec::PLAN_STACK_SEGMENT, || {
+                is_triple_valid(ctx, t, row, nested[tidx as usize], nested)
+            })
+        }
+    }
+}
+
+#[inline]
+fn try_raw_term_cid(t: &Table, row: usize, term: CompiledTerm) -> Option<ConstructId> {
+    match term {
+        CompiledTerm::Const(cid) => Some(cid),
+        CompiledTerm::Var(col) => Some(ConstructId::from_id(t.cols[col][row])),
+        _ => None,
+    }
+}
+
+#[inline]
+fn try_raw_quad_key(
+    t: &Table,
+    row: usize,
+    g_raw: ConstructId,
+    tp: CompiledTriple,
+) -> Option<ConstructQuadKey> {
+    let p = match tp.predicate {
+        CompiledPred::Const(cid) => cid,
+        CompiledPred::Var(col) => ConstructId::from_id(t.cols[col][row]),
+        CompiledPred::Invalid => return None,
+    };
+    let s = try_raw_term_cid(t, row, tp.subject)?;
+    let o = try_raw_term_cid(t, row, tp.object)?;
+    Some([g_raw, s, p, o])
+}
+
+fn const_terms_equal_checked(ctx: &Ctx, a: ConstTerm<'_>, b: ConstTerm<'_>) -> Result<bool> {
     match (a, b) {
-        (ConstTerm::Iri(x), ConstTerm::Iri(y)) => x == y,
-        (ConstTerm::Lit(x), ConstTerm::Lit(y)) => x == y,
-        _ => false,
+        (ConstTerm::Iri(x), ConstTerm::Iri(y)) => {
+            bytes_eq_checked(ctx, x.as_str().as_bytes(), y.as_str().as_bytes())
+        }
+        (ConstTerm::Lit(x), ConstTerm::Lit(y)) => {
+            if x.datatype() != y.datatype()
+                || x.language() != y.language()
+                || x.direction() != y.direction()
+            {
+                return Ok(false);
+            }
+            bytes_eq_checked(ctx, x.value().as_bytes(), y.value().as_bytes())
+        }
+        _ => Ok(false),
     }
 }
 
@@ -4513,31 +4989,40 @@ fn varint_len(mut n: usize) -> usize {
     len
 }
 
-type ConstructMaterializer<'a, 'b> = dyn FnMut() -> Result<(Quad, Option<ctx::Charge<'a>>)> + 'b;
+pub(in crate::sparql) type BlankMint<'a> = dyn Fn(&str) -> Result<Id> + 'a;
+
+pub(in crate::sparql) type ConstructMaterializer<'a, 'b> =
+    dyn FnMut() -> Result<(Quad, Option<ctx::Charge<'a>>)> + 'b;
+
+pub(in crate::sparql) trait ConstructSink<'a, B: BudgetSink> {
+    fn contains_key(&self, key: ConstructQuadKey) -> bool;
+    fn emit_candidate(
+        &mut self,
+        dedup_charge: &mut B,
+        key: ConstructQuadKey,
+        materialize: &mut ConstructMaterializer<'a, '_>,
+    ) -> Result<()>;
+}
 
 /// Shared eager/cursor CONSTRUCT row instantiation.
 ///
-/// Resolves each template triple/quad into a compact [`ConstructQuadKey`] and hands it to
-/// `on_candidate` *before* decoding variable terms or cloning template literals. The caller
-/// checks its ID dedup set and invokes the supplied `materialize` closure only for unique
-/// outputs; every materialized payload comes with its preallocation guard.
+/// Validates each candidate triple/quad before mutating any alias state, checks a zero-cost
+/// raw-ID fast path against already-seen canonical keys, and hands the canonical
+/// [`ConstructQuadKey`] to `sink` *before* decoding variable terms or cloning template
+/// literals. The sink invokes the supplied `materialize` closure only for unique outputs.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::sparql) fn construct_row<'a, B: BudgetSink>(
+pub(in crate::sparql) fn construct_row<'a, B: BudgetSink, S: ConstructSink<'a, B>>(
     ctx: &'a Ctx,
     t: &Table,
     map: &[Option<usize>],
     row: usize,
     template: &[TriplePattern],
     graphs: &[GraphTemplate],
-    mint: Option<&'a dyn Fn(&str) -> Id>,
+    mint: Option<&'a BlankMint<'a>>,
     state: &mut ConstructState,
     dedup_charge: &mut B,
     work: &mut usize,
-    on_candidate: &mut dyn for<'b> FnMut(
-        &mut B,
-        ConstructQuadKey,
-        &'b mut ConstructMaterializer<'a, 'b>,
-    ) -> Result<()>,
+    sink: &mut S,
 ) -> Result<()> {
     let mut check = || {
         *work = work.wrapping_add(1);
@@ -4551,6 +5036,14 @@ pub(in crate::sparql) fn construct_row<'a, B: BudgetSink>(
     for idx in 0..default_count {
         check()?;
         let tp = state.default_triples[idx];
+        if !is_triple_valid(ctx, t, row, tp, &state.nested_triples)? {
+            continue;
+        }
+        if let Some(raw_key) = try_raw_quad_key(t, row, ConstructId::DEFAULT_GRAPH, tp)
+            && sink.contains_key(raw_key)
+        {
+            continue;
+        }
         let Some([s_cid, p_cid, o_cid]) =
             state.resolve_triple_cids(ctx, t, row, tp, template, graphs, mint, dedup_charge)?
         else {
@@ -4560,7 +5053,7 @@ pub(in crate::sparql) fn construct_row<'a, B: BudgetSink>(
         let raw_tp = &template[idx];
         let nested = &state.nested_triples;
         let row_bnodes = &state.row_bnodes;
-        on_candidate(dedup_charge, key, &mut || {
+        sink.emit_candidate(dedup_charge, key, &mut || {
             let held = Some(ctx.charge(0)?);
             let triple = materialize_triple(
                 ctx,
@@ -4580,11 +5073,11 @@ pub(in crate::sparql) fn construct_row<'a, B: BudgetSink>(
     for g_idx in 0..graph_count {
         check()?;
         let g_name = state.graphs[g_idx].name;
-        let Some(g_cid) =
-            state.resolve_graph_cid(ctx, t, row, g_name, template, graphs, mint, dedup_charge)?
-        else {
+        if !is_graph_name_valid(ctx, t, row, g_name)? {
             continue;
-        };
+        }
+        let g_raw = try_raw_term_cid(t, row, g_name);
+        let mut resolved_g_cid: Option<ConstructId> = None;
         let name_credit = ctx.charge(0)?;
         let mut decoded_graph_name: Option<GraphName> = None;
         let raw_graph = &graphs[g_idx];
@@ -4592,6 +5085,35 @@ pub(in crate::sparql) fn construct_row<'a, B: BudgetSink>(
         for t_idx in 0..triple_count {
             check()?;
             let tp = state.graphs[g_idx].triples[t_idx];
+            if !is_triple_valid(ctx, t, row, tp, &state.nested_triples)? {
+                continue;
+            }
+            if let Some(g_fast) = resolved_g_cid.or(g_raw)
+                && let Some(raw_key) = try_raw_quad_key(t, row, g_fast, tp)
+                && sink.contains_key(raw_key)
+            {
+                continue;
+            }
+            let g_cid = match resolved_g_cid {
+                Some(cid) => cid,
+                None => {
+                    let Some(cid) = state.resolve_graph_cid(
+                        ctx,
+                        t,
+                        row,
+                        g_name,
+                        template,
+                        graphs,
+                        mint,
+                        dedup_charge,
+                    )?
+                    else {
+                        break;
+                    };
+                    resolved_g_cid = Some(cid);
+                    cid
+                }
+            };
             let Some([s_cid, p_cid, o_cid]) =
                 state.resolve_triple_cids(ctx, t, row, tp, template, graphs, mint, dedup_charge)?
             else {
@@ -4601,7 +5123,7 @@ pub(in crate::sparql) fn construct_row<'a, B: BudgetSink>(
             let raw_tp = &raw_graph.triples[t_idx];
             let nested = &state.nested_triples;
             let row_bnodes = &state.row_bnodes;
-            on_candidate(dedup_charge, key, &mut || {
+            sink.emit_candidate(dedup_charge, key, &mut || {
                 let held = Some(ctx.charge(0)?);
                 let triple = materialize_triple(
                     ctx,
@@ -4688,6 +5210,20 @@ fn materialize_variable(
     Ok(term)
 }
 
+fn materialize_blank_node(ctx: &Ctx, id: Id, held: &ctx::Charge<'_>) -> Result<oxrdf::BlankNode> {
+    let peak = crate::id::INLINE_OTHER_DECODE_PEAK_BYTES as u64;
+    held.add(peak)?;
+    graph_allocation(ctx, "construct-bnode")?;
+    let node = crate::store::bnode_for(id);
+    let actual = node.as_str().len() as u64 + 64;
+    if actual > peak {
+        held.add(actual - peak)?;
+    } else {
+        held.resize(held.bytes() - (peak - actual))?;
+    }
+    Ok(node)
+}
+
 fn materialize_graph_name(
     ctx: &Ctx,
     t: &Table,
@@ -4717,9 +5253,7 @@ fn materialize_graph_name(
         }
         (CompiledTerm::Blank(bidx), TermPattern::BlankNode(_)) => {
             let id = row_bnodes[bidx as usize].expect("resolved row blank node");
-            let node = crate::store::bnode_for(id);
-            held.add(node.as_str().len() as u64 + 64)?;
-            Ok(GraphName::BlankNode(node))
+            Ok(GraphName::BlankNode(materialize_blank_node(ctx, id, held)?))
         }
         _ => Err(Error::invalid("graph name pattern mismatch")),
     }
@@ -4759,9 +5293,7 @@ fn materialize_term(
             }
             (CompiledTerm::Blank(bidx), TermPattern::BlankNode(_)) => {
                 let id = row_bnodes[bidx as usize].expect("resolved row blank node");
-                let node = crate::store::bnode_for(id);
-                held.add(node.as_str().len() as u64 + 64)?;
-                Ok(Term::BlankNode(node))
+                Ok(Term::BlankNode(materialize_blank_node(ctx, id, held)?))
             }
             (CompiledTerm::Triple(tidx), TermPattern::Triple(inner_raw)) => {
                 let value = materialize_triple(

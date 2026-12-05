@@ -499,6 +499,9 @@ impl GraphCursor {
                         .saturating_add(crate::sparql::graph_quad_bytes(&quad).saturating_add(256));
                     charge.resize(bytes)?;
                     quads.push(quad);
+                    if pending.quads.len() == 0 {
+                        self.pending = None;
+                    }
                     continue;
                 }
                 self.pending = None;
@@ -554,10 +557,79 @@ impl GraphCursor {
                             blanks.occurrence(&ctx, batch.owned_table(), self.row, &scratch)
                         })
                         .transpose()?;
-                    let mint = |label: &str| {
+                    let mint = |label: &str| -> Result<crate::id::Id> {
+                        let _mint_scratch =
+                            ctx.charge(crate::id::INLINE_OTHER_DECODE_PEAK_BYTES as u64)?;
                         let (keys, occurrence) = skolem.as_ref().expect("view blank solution");
                         let b = crate::incr::ops::template::skolem("", label, keys, *occurrence);
-                        crate::id::Id::bnode(crate::id::default_bnode_id(&b))
+                        Ok(crate::id::Id::bnode(crate::id::default_bnode_id(&b)))
+                    };
+                    struct CursorConstructSink<'a> {
+                        ctx: &'a crate::sparql::ctx::Ctx,
+                        seen: &'a mut FxHashSet<crate::sparql::ConstructQuadKey>,
+                        seen_storage: &'a mut u64,
+                        pending: &'a mut Vec<Quad>,
+                        pending_charge: &'a mut OwnedCharge,
+                        pending_storage: &'a mut u64,
+                    }
+                    impl<'a> crate::sparql::ConstructSink<'a, OwnedCharge> for CursorConstructSink<'_> {
+                        #[inline]
+                        fn contains_key(&self, key: crate::sparql::ConstructQuadKey) -> bool {
+                            self.seen.contains(&key)
+                        }
+                        fn emit_candidate(
+                            &mut self,
+                            seen_charge: &mut OwnedCharge,
+                            key: crate::sparql::ConstructQuadKey,
+                            materialize: &mut crate::sparql::ConstructMaterializer<'a, '_>,
+                        ) -> Result<()> {
+                            if self.seen.contains(&key) {
+                                return Ok(());
+                            }
+                            self.ctx.check_rows(self.seen.len().saturating_add(1))?;
+                            self.ctx.produced(1)?;
+                            crate::sparql::graph_set_room(
+                                self.ctx,
+                                seen_charge,
+                                self.seen,
+                                self.seen_storage,
+                            )?;
+                            let (quad, mut incoming) = materialize()?;
+                            self.pending_charge.adopt_charge(&mut incoming)?;
+                            if self.pending.len() == self.pending.capacity() {
+                                let cap = self.pending.capacity().saturating_mul(2).max(4);
+                                let storage = cap
+                                    .checked_mul(std::mem::size_of::<Quad>())
+                                    .and_then(|n| u64::try_from(n).ok())
+                                    .ok_or_else(|| self.ctx.memory_exceeded(u64::MAX))?;
+                                self.pending_charge.resize(
+                                    self.pending_charge
+                                        .bytes()
+                                        .checked_add(storage)
+                                        .ok_or_else(|| self.ctx.memory_exceeded(u64::MAX))?,
+                                )?;
+                                self.pending
+                                    .try_reserve_exact(cap - self.pending.len())
+                                    .map_err(|_| self.ctx.memory_exceeded(storage))?;
+                                if self.pending.capacity() > cap {
+                                    return Err(Error::invalid("pending graph exceeds admission"));
+                                }
+                                self.pending_charge
+                                    .resize(self.pending_charge.bytes() - *self.pending_storage)?;
+                                *self.pending_storage = storage;
+                            }
+                            self.seen.insert(key);
+                            self.pending.push(quad);
+                            Ok(())
+                        }
+                    }
+                    let mut sink = CursorConstructSink {
+                        ctx: &ctx,
+                        seen: &mut self.seen,
+                        seen_storage: &mut self.seen_storage,
+                        pending: &mut pending,
+                        pending_charge: &mut pending_charge,
+                        pending_storage: &mut pending_storage,
                     };
                     crate::sparql::construct_row(
                         &ctx,
@@ -568,49 +640,11 @@ impl GraphCursor {
                         graphs,
                         skolem
                             .as_ref()
-                            .map(|_| &mint as &dyn Fn(&str) -> crate::id::Id),
+                            .map(|_| &mint as &crate::sparql::BlankMint<'_>),
                         &mut self.dedup,
                         &mut self.seen_charge,
                         &mut self.template_work,
-                        &mut |seen_charge, key, materialize| {
-                            if self.seen.contains(&key) {
-                                return Ok(());
-                            }
-                            ctx.check_rows(self.seen.len().saturating_add(1))?;
-                            ctx.produced(1)?;
-                            crate::sparql::graph_set_room(
-                                &ctx,
-                                seen_charge,
-                                &mut self.seen,
-                                &mut self.seen_storage,
-                            )?;
-                            let (quad, mut incoming) = materialize()?;
-                            pending_charge.adopt_charge(&mut incoming)?;
-                            if pending.len() == pending.capacity() {
-                                let cap = pending.capacity().saturating_mul(2).max(4);
-                                let storage = cap
-                                    .checked_mul(std::mem::size_of::<Quad>())
-                                    .and_then(|n| u64::try_from(n).ok())
-                                    .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
-                                pending_charge.resize(
-                                    pending_charge
-                                        .bytes()
-                                        .checked_add(storage)
-                                        .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?,
-                                )?;
-                                pending
-                                    .try_reserve_exact(cap - pending.len())
-                                    .map_err(|_| ctx.memory_exceeded(storage))?;
-                                if pending.capacity() > cap {
-                                    return Err(Error::invalid("pending graph exceeds admission"));
-                                }
-                                pending_charge.resize(pending_charge.bytes() - pending_storage)?;
-                                pending_storage = storage;
-                            }
-                            self.seen.insert(key);
-                            pending.push(quad);
-                            Ok(())
-                        },
+                        &mut sink,
                     )?;
                     self.row += 1;
                     if !pending.is_empty() {
@@ -1448,40 +1482,68 @@ mod construct_id_dedup_tests {
         drop(cursor);
         assert_eq!(cursor_ctx.live_bytes(), 0);
 
-        // Tight memory budget on many unique quads must refuse before growing the ID dedup set
-        // and release all charges on failure/drop.
+        // Exact set-resize admission boundary: open succeeds, emits batches until `seen` is full,
+        // then refuses the next `seen` table resize BEFORE allocating, fuses cursor, and releases all charges.
         let unique_q = "CONSTRUCT { ?d <urn:out> ?d } WHERE { ?d <urn:ref> ?u }";
-        let tiny = QueryOptions {
-            max_memory_bytes: Some(16 << 10),
-            ..Default::default()
-        };
-        if let Ok(mut cursor) = graph_cursor(
+        let limit = 1 << 20;
+        let mut cursor = graph_cursor(
             store.snapshot(),
             unique_q,
-            &tiny,
+            &QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            },
             &CursorOptions {
                 batch_rows: 1,
                 ..Default::default()
             },
-        ) {
-            let ctx = cursor.output_ctx();
-            let mut saw_mem_err = false;
-            loop {
-                match cursor.next_batch() {
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory => {
-                        saw_mem_err = true;
-                        break;
-                    }
-                    Err(other) => panic!("unexpected error: {other}"),
-                }
-            }
-            assert!(saw_mem_err, "tight budget must reject growing ID dedup set");
-            assert_eq!(cursor.status(), CursorStatus::Failed);
-            drop(cursor);
-            assert_eq!(ctx.live_bytes(), 0);
+        )
+        .unwrap();
+        let ctx = cursor.output_ctx();
+        let mut emitted = 0usize;
+        while cursor.seen.is_empty() || cursor.seen.len() < cursor.seen.capacity() {
+            let batch = cursor
+                .next_batch()
+                .unwrap()
+                .expect("must emit before seen resize boundary");
+            emitted += batch.len();
         }
+        assert!(emitted >= 1, "must emit at least one batch before refusal");
+        let full_cap = cursor.seen.capacity();
+        let full_len = cursor.seen.len();
+        assert_eq!(full_len, full_cap);
+        // Next resize of `seen` needs the replacement table allocation (8 buckets of ConstructQuadKey).
+        let next_buckets = if full_cap + 1 < 8 {
+            8usize
+        } else {
+            ((full_cap + 1) * 8 / 7).next_power_of_two()
+        };
+        let next_table_bytes = (next_buckets
+            * std::mem::size_of::<crate::sparql::ConstructQuadKey>())
+        .next_multiple_of(16)
+            + next_buckets
+            + 16;
+        // Leave enough room for `pull`'s 128-byte batch guard, but 1 byte shy of `seen`'s resize!
+        let remaining_allowed = 128 + (next_table_bytes as u64) - 1;
+        let hold_bytes = limit
+            .checked_sub(ctx.live_bytes())
+            .and_then(|avail| avail.checked_sub(remaining_allowed))
+            .expect("headroom for boundary hold");
+        let hold = ctx.charge(hold_bytes).unwrap();
+        let err = cursor
+            .next_batch()
+            .err()
+            .expect("seen resize past budget must refuse");
+        assert!(
+            matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory),
+            "expected Memory budget refusal, got {err:?}"
+        );
+        assert_eq!(cursor.status(), CursorStatus::Failed);
+        assert_eq!(cursor.seen.len(), 0, "finish must clear seen on failure");
+        assert!(cursor.next_batch().unwrap().is_none());
+        drop(hold);
+        drop(cursor);
+        assert_eq!(ctx.live_bytes(), 0);
 
         // Cancellation mid-stream returns Error::Cancelled and leaves 0 live bytes.
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1544,5 +1606,414 @@ mod construct_id_dedup_tests {
         assert_eq!(cursor.status(), CursorStatus::Failed);
         drop(cursor);
         assert_eq!(ctx.live_bytes(), 0);
+    }
+
+    #[test]
+    fn construct_dict_and_inline_literals_dedup_identically() {
+        use crate::id::Tag;
+        use oxrdf::vocab::xsd;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let s = txn
+            .intern(&NamedNode::new_unchecked("urn:s").into())
+            .unwrap();
+        let p = txn
+            .intern(&NamedNode::new_unchecked("urn:p").into())
+            .unwrap();
+        let p_lex = txn
+            .intern(&NamedNode::new_unchecked("urn:p_lex").into())
+            .unwrap();
+        let raw_one_key = crate::id::term_key(&Term::Literal(oxrdf::Literal::new_typed_literal(
+            "1",
+            xsd::INTEGER,
+        )));
+        let dict_one = txn.intern_key(&raw_one_key).unwrap();
+        assert_eq!(dict_one.tag(), Tag::Delta);
+        let plus_one_key = crate::id::term_key(&Term::Literal(oxrdf::Literal::new_typed_literal(
+            "+1",
+            xsd::INTEGER,
+        )));
+        let dict_plus_one = txn.intern_key(&plus_one_key).unwrap();
+        assert_eq!(dict_plus_one.tag(), Tag::Delta);
+        txn.insert([s, p, dict_one, Id::DEFAULT_GRAPH]).unwrap();
+        txn.insert([s, p_lex, dict_plus_one, Id::DEFAULT_GRAPH])
+            .unwrap();
+        txn.commit().unwrap();
+
+        let queries = [
+            // Dictionary-stored "1"^^xsd:integer vs constant 1 vs computed inline (0 + 1), both orders,
+            // plus nested RDF 1.2 triple terms and distinct lexical "+1"^^xsd:integer.
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+            CONSTRUCT {
+                <urn:s> <urn:eq> ?v .
+                <urn:s> <urn:eq> 1 .
+                <urn:s> <urn:eq> ?c .
+                <urn:s> <urn:eq> ?plus .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?v )>> .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> 1 )>> .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?c )>> .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?plus )>> .
+            } WHERE {
+                <urn:s> <urn:p> ?v .
+                <urn:s> <urn:p_lex> ?plus .
+                VALUES ?dup { 1 2 3 }
+                BIND(0 + 1 AS ?c)
+            }",
+            // Reverse order: inline constant & computed binding first, dictionary binding second!
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+            CONSTRUCT {
+                <urn:s> <urn:eq> 1 .
+                <urn:s> <urn:eq> ?c .
+                <urn:s> <urn:eq> ?v .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> 1 )>> .
+                <urn:box> <urn:t> <<( <urn:s> <urn:p> ?v )>> .
+            } WHERE {
+                <urn:s> <urn:p> ?v .
+                VALUES ?dup { 1 2 3 }
+                BIND(0 + 1 AS ?c)
+            }",
+        ];
+        for q in queries {
+            assert_matches_reference(store.snapshot(), q);
+        }
+        // Verify row limits count deduplicated unique triples (2 for `eq` + 2 for `t` = 4), not duplicates.
+        let eager = query(
+            store.snapshot(),
+            queries[0],
+            &QueryOptions {
+                max_rows: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(eager.triples().len(), 4);
+    }
+
+    #[test]
+    fn construct_template_blank_node_refuses_before_bnode_for_allocation() {
+        use crate::algo::memory::probe;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let queries = [
+            (
+                "CONSTRUCT { _:b <urn:p> <urn:o> } WHERE { VALUES ?x { 1 2 } }",
+                128u64 + 200,
+            ),
+            (
+                "CONSTRUCT { GRAPH _:b { <urn:s> <urn:p> <urn:o> } } WHERE { VALUES ?x { 1 2 } }",
+                128u64 + 3 * (5 + 64) + 200,
+            ),
+        ];
+        for (q, room) in queries {
+            // Probe-injected failure before `bnode_for` in eager and cursor modes must fail cleanly
+            // and leave 0 live bytes.
+            for streaming in [false, true] {
+                let hits = Arc::new(AtomicUsize::new(0));
+                let observed = hits.clone();
+                let hook = probe::install(
+                    move |point| {
+                        if let probe::Point::Allocation("construct-bnode", 1) = point {
+                            observed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                    Some("construct-bnode"),
+                );
+                if streaming {
+                    let mut cursor = graph_cursor(
+                        store.snapshot(),
+                        q,
+                        &QueryOptions::default(),
+                        &CursorOptions {
+                            batch_rows: 1,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    let ctx = cursor.output_ctx();
+                    let res = cursor.next_batch();
+                    drop(hook);
+                    assert!(matches!(res, Err(Error::Invalid(_))));
+                    assert_eq!(hits.load(Ordering::Relaxed), 1);
+                    drop(cursor);
+                    assert_eq!(ctx.live_bytes(), 0);
+                } else {
+                    let res = query(store.snapshot(), q, &QueryOptions::default());
+                    drop(hook);
+                    assert!(matches!(res, Err(Error::Invalid(_))));
+                    assert_eq!(hits.load(Ordering::Relaxed), 1);
+                }
+            }
+
+            // Tight memory cap right below the 256-byte blank-node peak must refuse BEFORE
+            // reaching `construct-bnode` on the second row (keeping the 2-row WHERE batch live
+            // so dropping it does not free headroom between rows).
+            let limit = 1 << 20;
+            let mut cursor = graph_cursor(
+                store.snapshot(),
+                q,
+                &QueryOptions {
+                    max_memory_bytes: Some(limit),
+                    ..Default::default()
+                },
+                &CursorOptions {
+                    batch_rows: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let ctx = cursor.output_ctx();
+            let first = cursor.next_at_most(1).unwrap().expect("first row succeeds");
+            assert_eq!(first.len(), 1);
+            drop(first);
+            let hold = ctx.charge(limit - ctx.live_bytes() - room).unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let observed = hits.clone();
+            let hook = probe::install(
+                move |point| {
+                    if let probe::Point::Allocation("construct-bnode", 1) = point {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+                None,
+            );
+            let res = cursor.next_at_most(1);
+            drop(hook);
+            assert!(
+                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                "expected Memory refusal before blank node allocation for {q}, got {:?}",
+                res.map(|b| b.map(|x| x.len()))
+            );
+            assert_eq!(
+                hits.load(Ordering::Relaxed),
+                0,
+                "must refuse BEFORE bnode_for allocation for {q}"
+            );
+            drop(hold);
+            drop(cursor);
+            assert_eq!(ctx.live_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn construct_discarded_rows_do_not_grow_retained_alias_state() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::new();
+        for i in 0..200 {
+            writeln!(ttl, "<urn:r{i}> <urn:n> {i} .").unwrap();
+        }
+        store
+            .load(&[Source::from_bytes(
+                ttl.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+
+        let long_const = "c".repeat(200);
+        let q = format!(
+            "CONSTRUCT {{
+                <urn:fixed> <urn:p> \"{long_const}\" .
+                <urn:box> <urn:rej1> <<( ?local_iri <urn:p> ?missing )>> .
+                ?bad_subj <urn:rej2> <<( ?local_iri <urn:p> ?local_lit )>> .
+                GRAPH ?local_iri {{ ?bad_subj <urn:rej3> ?local_lit }}
+            }} WHERE {{
+                ?r <urn:n> ?n .
+                BIND(IRI(CONCAT(\"urn:dyn:\", STR(?n))) AS ?local_iri)
+                BIND(CONCAT(\"{}\", STR(?n)) AS ?local_lit)
+                BIND(\"not_a_subject\" AS ?bad_subj)
+            }}",
+            "m".repeat(200)
+        );
+        let mut cursor = graph_cursor(
+            store.snapshot(),
+            &q,
+            &QueryOptions::default(),
+            &CursorOptions {
+                batch_rows: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let batch = cursor
+            .next_batch()
+            .unwrap()
+            .expect("single constant triple emitted");
+        assert_eq!(batch.len(), 1);
+        let charge_after_first = cursor.seen_charge.bytes();
+        assert_eq!(cursor.dedup.retained_alias_entries(), 0);
+        assert!(cursor.next_batch().unwrap().is_none());
+        assert_eq!(
+            cursor.dedup.retained_alias_entries(),
+            0,
+            "discarded rows must not add retained CONSTRUCT alias entries"
+        );
+        assert!(
+            cursor.seen_charge.bytes() <= charge_after_first,
+            "discarded rows must not grow retained seen_charge"
+        );
+    }
+
+    #[test]
+    fn construct_deep_nested_template_inline_double_under_tight_cap() {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                b"<urn:seed> <urn:p> <urn:o> .\n".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        // Build a 16-level nested triple pattern whose leaf is an inline subnormal xsd:double.
+        let mut expr = String::from("\"5e-324\"^^<http://www.w3.org/2001/XMLSchema#double>");
+        for depth in 0..16 {
+            expr = format!("<<( <urn:n{depth}> <urn:p> {expr} )>>");
+        }
+        let q = format!(
+            "CONSTRUCT {{ <urn:root> <urn:nested> {expr} }} WHERE {{ VALUES ?i {{ 1 2 3 }} }}"
+        );
+        // Tight cap: far below 16 * 1024 * 2 (~32 KiB) of accumulated dead leaf charges, yet
+        // comfortably covers one scoped leaf decode + single encoded key buffer + final triple.
+        let tight = QueryOptions {
+            max_memory_bytes: Some(20 << 10),
+            ..Default::default()
+        };
+        let eager = query(store.snapshot(), &q, &tight).unwrap();
+        assert_eq!(eager.triples().len(), 1);
+        let eager_ctx = eager.test_context().clone();
+        drop(eager);
+        assert_eq!(eager_ctx.live_bytes(), 0);
+
+        let limit = 1 << 20;
+        let mut cursor = graph_cursor(
+            store.snapshot(),
+            &q,
+            &QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            },
+            &CursorOptions {
+                batch_rows: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cursor_ctx = cursor.output_ctx();
+        // Leave only 16 KiB above open cursor baseline (well below 16 * 1024 * 2 dead-leaf peak).
+        let hold = cursor_ctx
+            .charge(limit - cursor_ctx.live_bytes() - (16 << 10))
+            .unwrap();
+        let mut count = 0;
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            count += batch.len();
+        }
+        assert_eq!(count, 1);
+        drop(hold);
+        drop(cursor);
+        assert_eq!(cursor_ctx.live_bytes(), 0);
+    }
+
+    #[test]
+    fn construct_cancels_mid_large_local_key_normalization() {
+        use crate::algo::memory::probe;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let big = "k".repeat(64 << 10);
+        // Template has a 64 KiB constant; WHERE synthesizes a matching 64 KiB Tag::Local literal.
+        // The first chunk checkpoint during compilation finishes (we arm cancellation only during
+        // row normalization by triggering after compilation or cancelling on chunk #20).
+        let q = format!(
+            "CONSTRUCT {{ <urn:s> <urn:p> \"{big}\" . <urn:s> <urn:p> ?o }}
+             WHERE {{ BIND(CONCAT(\"{}\", \"{}\") AS ?o) }}",
+            &big[..32 << 10],
+            &big[32 << 10..]
+        );
+
+        for streaming in [false, true] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let in_norm = Arc::new(AtomicBool::new(false));
+            let norm_chunks = Arc::new(AtomicUsize::new(0));
+            let c_flag = cancel.clone();
+            let c_norm = in_norm.clone();
+            let c_count = norm_chunks.clone();
+            // Arm cancellation only after Triple 1 emits ("construct-literal"), then cancel
+            // on chunk #2 of normalizing the single 64 KiB Tag::Local key `?o` (out of 16+ chunks).
+            let hook = probe::install(
+                move |point| match point {
+                    probe::Point::Allocation("construct-literal", 1) => {
+                        c_norm.store(true, Ordering::Relaxed);
+                    }
+                    probe::Point::Allocation("construct-key-chunk", 1)
+                        if c_norm.load(Ordering::Relaxed)
+                            && c_count.fetch_add(1, Ordering::Relaxed) + 1 == 2 =>
+                    {
+                        c_flag.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                },
+                None,
+            );
+            if streaming {
+                let pool = crate::sparql::pool::QueryPool::new(16 << 20);
+                let mut cursor = graph_cursor(
+                    store.snapshot(),
+                    &q,
+                    &QueryOptions {
+                        cancel: Some(cancel.clone()),
+                        pool: Some(pool.clone()),
+                        ..Default::default()
+                    },
+                    &CursorOptions {
+                        batch_rows: 1,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let mut saw_cancel = false;
+                loop {
+                    match cursor.next_batch() {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(Error::Cancelled) => {
+                            saw_cancel = true;
+                            break;
+                        }
+                        Err(other) => panic!("expected Cancelled, got {other}"),
+                    }
+                }
+                drop(hook);
+                assert!(saw_cancel, "streaming CONSTRUCT must cancel mid-local-key");
+                assert_eq!(
+                    norm_chunks.load(Ordering::Relaxed),
+                    2,
+                    "cancellation must stop immediately on chunk 2 of the 64 KiB local key"
+                );
+                assert_eq!(cursor.status(), CursorStatus::Failed);
+                drop(cursor);
+                assert_eq!(pool.granted(), 0);
+            } else {
+                let pool = crate::sparql::pool::QueryPool::new(16 << 20);
+                let res = query(
+                    store.snapshot(),
+                    &q,
+                    &QueryOptions {
+                        cancel: Some(cancel.clone()),
+                        pool: Some(pool.clone()),
+                        ..Default::default()
+                    },
+                );
+                drop(hook);
+                assert!(
+                    matches!(res, Err(Error::Cancelled)),
+                    "eager CONSTRUCT must cancel mid-local-key"
+                );
+                assert_eq!(
+                    norm_chunks.load(Ordering::Relaxed),
+                    2,
+                    "cancellation must stop immediately on chunk 2 of the 64 KiB local key"
+                );
+                assert_eq!(pool.granted(), 0);
+            }
+        }
     }
 }
