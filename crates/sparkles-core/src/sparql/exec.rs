@@ -1325,6 +1325,29 @@ fn fail(ctx: &Ctx, n: &Node, start: Instant, infos: Vec<PlanInfo>) {
 /// never run. The node's own counts are unknown, and it is marked incomplete.
 #[cold]
 fn fail_at(ctx: &Ctx, n: &Node, start: Instant, mut known: Vec<(usize, PlanInfo)>) {
+    if ctx.source_preparation.is_some() {
+        // Under a prepared source, never rebuild child diagnostic subtrees or call
+        // infallible `PlanInfo::skip` outside Preparation reservations after a failure
+        // (which may itself be a diagnostic budget refusal or cancellation). Keep only
+        // this shallow header and any already-admitted child failure plans.
+        let mut info = describe_node(ctx, n);
+        info.time_ms = start.elapsed().as_secs_f64() * 1000.0;
+        info.fidelity_mut().incomplete = true;
+        for (i, c) in n.children.iter().enumerate() {
+            if !known.iter().any(|(k, _)| *k == i)
+                && let Some(p) = ctx.take_failed(c)
+            {
+                known.push((i, p));
+            }
+        }
+        known.sort_by_key(|(i, _)| *i);
+        info.children = known.into_iter().map(|(_, p)| p).collect();
+        if ctx.should_redact_plan() {
+            info.redact();
+        }
+        ctx.set_failed(n, info);
+        return;
+    }
     let mut info = describe(ctx, n);
     info.time_ms = start.elapsed().as_secs_f64() * 1000.0;
     info.fidelity_mut().incomplete = true;
@@ -5634,19 +5657,19 @@ impl ReifierScanReader {
                     oxrdf::NamedOrBlankNode::BlankNode(b) => Ok(s.tag() == crate::id::Tag::BNode
                         && crate::id::parse_bnode_payload(b.as_str()) == Some(s.payload())),
                     oxrdf::NamedOrBlankNode::NamedNode(n) => {
-                        ctx.reifier_matches_iri_checked(s, n.as_str())
+                        ctx.iri_id_matches_checked(s, n.as_str())
                     }
                 }
             };
             if reifier_eq_part[0] && !matches_reifier_node(&tr.subject)? {
                 continue;
             }
-            if reifier_eq_part[1] && !ctx.reifier_matches_iri_checked(s, tr.predicate.as_str())? {
+            if reifier_eq_part[1] && !ctx.iri_id_matches_checked(s, tr.predicate.as_str())? {
                 continue;
             }
             if reifier_eq_part[2] {
                 let ok = match &tr.object {
-                    oxrdf::Term::NamedNode(n) => ctx.reifier_matches_iri_checked(s, n.as_str())?,
+                    oxrdf::Term::NamedNode(n) => ctx.iri_id_matches_checked(s, n.as_str())?,
                     oxrdf::Term::BlankNode(b) => {
                         s.tag() == crate::id::Tag::BNode
                             && crate::id::parse_bnode_payload(b.as_str()) == Some(s.payload())
@@ -13835,14 +13858,18 @@ fn optional_probe(ctx: &Ctx, l: &Table, right: &Node) -> Result<Option<(Table, P
         return Ok(None);
     };
     let mut info = describe(ctx, right);
-    info.description = format!(
-        "{} [probed for the left side's keys: {}]",
-        right.desc,
-        stats.note().trim_start_matches('[').trim_end_matches(']')
-    );
+    if !ctx.should_redact_plan() {
+        info.description = format!(
+            "{} [probed for the left side's keys: {}]",
+            right.desc,
+            stats.note().trim_start_matches('[').trim_end_matches(']')
+        );
+    }
     info.actual_rows = t.len() as i64;
     info.time_ms = start.elapsed().as_secs_f64() * 1000.0;
-    info.counters = Some(stats.counters());
+    if !ctx.should_redact_plan() {
+        info.counters = Some(stats.counters());
+    }
     info.children = std::mem::take(&mut info.children)
         .into_iter()
         .map(|c| c.skip("the OPTIONAL probed the pattern for its left side's keys"))

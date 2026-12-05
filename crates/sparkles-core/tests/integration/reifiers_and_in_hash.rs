@@ -1032,11 +1032,20 @@ fn ext05_masked_reifier_scan_hides_probed_counts_in_eager_and_cursor_plans() {
         let literal_q = format!(
             "SELECT ?c ?o WHERE {{ GRAPH <urn:g1> {{ ?c <{RDF_REIFIES}> <<( <urn:rare> <urn:p> ?o )>> FILTER(?o = \"value [probed example]\") }} }}"
         );
-        let lit_eager = query(pre_masked, &literal_q, &plain_opts).unwrap();
+        let lit_eager = query(pre_masked.clone(), &literal_q, &plain_opts).unwrap();
         let lit_json = serde_json::to_string(lit_eager.plan()).unwrap();
         assert!(
             lit_json.contains("value [probed example]"),
             "plan redaction must not strip user literal text: {lit_json}"
+        );
+
+        // OPTIONAL probe notes must also be suppressed on restricted/pre-masked plans.
+        let opt_q = "SELECT ?s ?o WHERE { GRAPH <urn:g1> { ?s <urn:tag> \"visible\" . OPTIONAL { ?s <urn:p> ?o } } }";
+        let opt_eager = query(pre_masked, opt_q, &plain_opts).unwrap();
+        let opt_json = serde_json::to_string(opt_eager.plan()).unwrap();
+        assert!(
+            !opt_json.contains("probed for the left side"),
+            "OPTIONAL probe note must not appear on redacted/pre-masked plans: {opt_json}"
         );
     }
 }

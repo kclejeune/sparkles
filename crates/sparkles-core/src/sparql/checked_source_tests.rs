@@ -2570,12 +2570,34 @@ fn checked_graph_r12_eager_limit_zero_admits_and_refuses_skipped_diagnostics() {
         .masked_controlled(&store.snapshot(), &prep_tight)
         .unwrap();
     let before_tight = prep_tight.inner_used();
-    let res_tight = query_prepared_source(view_tight.read_source(), q, &opts());
+    let parsed_tight = parse_query(q, None, &[]).unwrap();
+    let source_tight = view_tight.read_source();
+    let snap_tight = source_tight.query_input().0.clone();
+    let prepared_tight = prepare_query_input(
+        snap_tight,
+        &parsed_tight,
+        &opts(),
+        None,
+        None,
+        Some(source_tight),
+    )
+    .unwrap();
+    let failure = execute_prepared(&parsed_tight, &opts(), 0.0, 0.0, prepared_tight)
+        .err()
+        .expect("expected BudgetExceeded when skipped diagnostics exceed tight cap");
     assert!(
-        matches!(res_tight, Err(Error::BudgetExceeded(_))),
+        matches!(failure.error, Error::BudgetExceeded(_)),
         "expected BudgetExceeded when skipped diagnostics exceed cap {tight_cap}, got {:?}",
-        res_tight.as_ref().map(|r| r.len())
+        failure.error
     );
+    // Failure plan must NOT rebuild unchecked GraphBranches skip subtrees after refusal.
+    if let Some(failed_plan) = &failure.plan {
+        assert!(
+            eager_group(failed_plan).is_none(),
+            "refused LIMIT 0 failure path must not rebuild unchecked GraphBranches skip tree: {failed_plan:?}"
+        );
+    }
+    drop(failure);
     assert_eq!(prep_tight.inner_used(), before_tight);
 
     // 3. Cancellation while marking skipped checked graph diagnostics must propagate

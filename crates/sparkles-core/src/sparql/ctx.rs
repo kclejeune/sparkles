@@ -3794,20 +3794,20 @@ impl Ctx {
         lookup_key_charged(&key)
     }
 
-    /// Check whether a stored reifier `Id` equals the exact IRI `iri`, without interning
-    /// into `ctx.local`, rebuilding sibling base vocabulary entries, or scanning the delta
-    /// vocabulary linearly.
-    pub(super) fn reifier_matches_iri_checked(&self, reifier_id: Id, iri: &str) -> Result<bool> {
+    /// Check whether a stored IRI `Id` equals the exact string `iri`, without interning
+    /// into `ctx.local`, decoding an owned value, rebuilding sibling base vocabulary
+    /// entries, or scanning the delta vocabulary linearly.
+    pub(super) fn iri_id_matches_checked(&self, id: Id, iri: &str) -> Result<bool> {
         self.check()?;
-        match reifier_id.tag() {
+        match id.tag() {
             Tag::Delta => {
-                if reifier_id.payload() >= self.snap.dvocab_len {
+                if id.payload() >= self.snap.dvocab_len {
                     return Ok(false);
                 }
                 let expected = iri.as_bytes();
                 let mut matched = false;
                 self.snap.generation.dvocab.with(|vocab| -> Result<()> {
-                    let Some(key) = vocab.get(reifier_id.payload()) else {
+                    let Some(key) = vocab.get(id.payload()) else {
                         return Ok(());
                     };
                     if key.first() != Some(&b'<') || key.len() - 1 != expected.len() {
@@ -3825,15 +3825,25 @@ impl Ctx {
                 Ok(matched)
             }
             Tag::Local => {
+                let expected = iri.as_bytes();
                 let local = self.local.read();
-                let Some(key) = local.get(reifier_id.payload()) else {
+                let Some(key) = local.get(id.payload()) else {
                     return Ok(false);
                 };
-                Ok(key.first() == Some(&b'<') && &key[1..] == iri.as_bytes())
+                if key.first() != Some(&b'<') || key.len() - 1 != expected.len() {
+                    return Ok(false);
+                }
+                for (a, b) in key[1..].chunks(64 << 10).zip(expected.chunks(64 << 10)) {
+                    self.check()?;
+                    if a != b {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
             Tag::Vocab => {
                 let found = self.lookup_existing_iri_checked(iri, true, false, false)?;
-                Ok(found == Some(reifier_id))
+                Ok(found == Some(id))
             }
             _ => Ok(false),
         }

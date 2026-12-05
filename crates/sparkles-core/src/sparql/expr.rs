@@ -1583,7 +1583,45 @@ pub(super) fn eval_charged<'c>(
                         let need_delta = set.has_delta && iri.len() <= set.max_delta_iri_len;
                         let over_delta_probe = need_delta
                             && iri.len().saturating_add(1) > crate::vocab::PREPARED_PROBE_BYTES;
-                        if !over_delta_probe {
+                        if over_delta_probe {
+                            // Compare directly against the constant set's borrowed delta
+                            // and local keys in bounded chunks: zero owned value decoding
+                            // (avoiding the scalar 8x decode envelope) and zero linear
+                            // delta-vocab walk.
+                            for e in list {
+                                if let Expr::Const(id) = e
+                                    && matches!(id.tag(), Tag::Delta | Tag::Local)
+                                {
+                                    match ctx.iri_id_matches_checked(*id, iri) {
+                                        Ok(true) => {
+                                            return Ok(ChargedVal::uncharged(b(true)));
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            ctx.fail_memory(&error);
+                                            return Err(TypeError);
+                                        }
+                                    }
+                                }
+                            }
+                            if !set.has_base {
+                                return Ok(ChargedVal::uncharged(b(false)));
+                            }
+                            match ctx.lookup_existing_iri_checked(iri, true, false, false) {
+                                Ok(Some(id)) => {
+                                    return Ok(ChargedVal::uncharged(b(set.contains(id))));
+                                }
+                                Ok(None) => return Ok(ChargedVal::uncharged(b(false))),
+                                Err(crate::Error::BudgetExceeded(_)) => {
+                                    // Optional base key-copy scratch was refused; fall
+                                    // through to exact scalar comparison.
+                                }
+                                Err(error) => {
+                                    ctx.fail_memory(&error);
+                                    return Err(TypeError);
+                                }
+                            }
+                        } else {
                             match ctx.lookup_existing_iri_checked(
                                 iri,
                                 set.has_base,
@@ -5222,23 +5260,46 @@ mod exists_admission_tests {
         );
 
         // 2. >1 MiB computed IRI miss and hit against IriInSet containing a >1 MiB delta IRI
-        //    must preserve exact semantics without traversing all 2,000 delta entries.
-        let huge_miss_in = Expr::in_expr(&ctx, Box::new(lhs_miss), mixed_huge_list.clone());
+        //    must compare borrowed delta keys directly without owned decoding (staying well
+        //    below the 8x ~8.8 MiB decode envelope) and without traversing all 2,000 delta entries.
+        let mut tight_ctx = Ctx::new(store.snapshot());
+        let huge_miss_in = Expr::in_expr(&tight_ctx, Box::new(lhs_miss), mixed_huge_list.clone());
         assert!(matches!(&huge_miss_in, Expr::In(_, _, Some(_))));
+        let huge_miss_not_in = Expr::Not(Box::new(huge_miss_in.clone()));
         let lhs_hit = Expr::Call(
             Func::Builtin(Function::Iri),
             vec![Expr::Lit(Id::UNDEF, Value::Str(huge_hit.clone().into()))],
         );
-        let huge_hit_in = Expr::in_expr(&ctx, Box::new(lhs_hit), mixed_huge_list);
+        let huge_hit_in = Expr::in_expr(&tight_ctx, Box::new(lhs_hit), mixed_huge_list);
         assert!(matches!(&huge_hit_in, Expr::In(_, _, Some(_))));
+        let huge_hit_not_in = Expr::Not(Box::new(huge_hit_in.clone()));
+        // 2 MiB headroom fits evaluating the 1 MiB LHS IRI itself but is far below the
+        // 8x (~8.8 MiB) owned decode envelope that generic scalar fallback would require.
+        tight_ctx.mem_limit = tight_ctx.live_bytes().saturating_add(2 << 20);
         let before = super::super::ctx::CHECKS.with(std::cell::Cell::get);
         assert_eq!(
-            eval(&huge_miss_in, &row, &ctx).unwrap().into_id(&ctx),
+            eval(&huge_miss_in, &row, &tight_ctx)
+                .unwrap()
+                .into_id(&tight_ctx),
             Id::from_bool(false)
         );
         assert_eq!(
-            eval(&huge_hit_in, &row, &ctx).unwrap().into_id(&ctx),
+            eval(&huge_miss_not_in, &row, &tight_ctx)
+                .unwrap()
+                .into_id(&tight_ctx),
             Id::from_bool(true)
+        );
+        assert_eq!(
+            eval(&huge_hit_in, &row, &tight_ctx)
+                .unwrap()
+                .into_id(&tight_ctx),
+            Id::from_bool(true)
+        );
+        assert_eq!(
+            eval(&huge_hit_not_in, &row, &tight_ctx)
+                .unwrap()
+                .into_id(&tight_ctx),
+            Id::from_bool(false)
         );
         let checks_huge = super::super::ctx::CHECKS.with(std::cell::Cell::get) - before;
         assert!(
@@ -5253,26 +5314,17 @@ mod exists_admission_tests {
             ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:delta:0")));
         assert_eq!(delta_short_id.tag(), Tag::Delta);
         let before = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        assert!(!ctx.iri_id_matches_checked(base_id, &huge_miss).unwrap());
         assert!(
-            !ctx.reifier_matches_iri_checked(base_id, &huge_miss)
+            !ctx.iri_id_matches_checked(delta_short_id, &huge_miss)
                 .unwrap()
         );
-        assert!(
-            !ctx.reifier_matches_iri_checked(delta_short_id, &huge_miss)
-                .unwrap()
-        );
-        assert!(
-            !ctx.reifier_matches_iri_checked(huge_hit_id, &huge_miss)
-                .unwrap()
-        );
-        assert!(
-            ctx.reifier_matches_iri_checked(huge_hit_id, &huge_hit)
-                .unwrap()
-        );
+        assert!(!ctx.iri_id_matches_checked(huge_hit_id, &huge_miss).unwrap());
+        assert!(ctx.iri_id_matches_checked(huge_hit_id, &huge_hit).unwrap());
         let checks_reifier = super::super::ctx::CHECKS.with(std::cell::Cell::get) - before;
         assert!(
             checks_reifier < 128,
-            "reifier_matches_iri_checked ran {checks_reifier} checks (linear dvocab scan?)"
+            "iri_id_matches_checked ran {checks_reifier} checks (linear dvocab scan?)"
         );
     }
 }
