@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
-mod binary;
+pub(super) mod binary;
 mod bind;
 mod countjoin;
 mod distinct;
@@ -3957,7 +3957,7 @@ pub(super) fn value_ordered(node: &Node) -> bool {
         | Kind::Unfold { .. }
         | Kind::Unpack { .. }
         | Kind::HalfJoin { .. }
-        | Kind::Minus
+        | Kind::Minus { .. }
         | Kind::LeftJoin { .. }
         | Kind::KeyedLeftJoin { .. }
         | Kind::KeyedJoin { .. }
@@ -3992,7 +3992,7 @@ fn output_order(
         _ if binary::eligible(node) => {
             let probe = binary::probe_side(node);
             let mut order = child(probe);
-            if !matches!(node.kind, Kind::HalfJoin { .. } | Kind::Minus) {
+            if !matches!(node.kind, Kind::HalfJoin { .. } | Kind::Minus { .. }) {
                 // Filling an unbound input value can move the row out of order.
                 let side = &node.children[probe];
                 let other = &node.children[1 - probe];

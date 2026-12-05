@@ -406,8 +406,15 @@ pub(crate) struct Join<'a> {
     /// in place of the probe column the index names. The shared columns are then checked
     /// on every candidate, since keys of other rows can share the hash.
     pub probe_keys: Option<&'a [Id]>,
+    /// Probe columns to hash on demand via [`composite_key`] when the index is keyed on
+    /// a composite hash without materializing a probe-key buffer.
+    pub probe_key_cols: Option<&'a [usize]>,
     /// A keyed join's equality: the probe column and the index of the build values.
     pub equality: Option<(usize, &'a EqualityIndex)>,
+    /// Index in `shared` of an implicit active-graph partition column for scoped `MINUS`.
+    /// That column must still agree on both sides, but does not count as a shared user
+    /// variable in SPARQL's `MINUS` domain-intersection check.
+    pub minus_skip: Option<usize>,
 }
 
 impl Join<'_> {
@@ -429,8 +436,10 @@ impl Join<'_> {
         });
         agree
             && (self.mode != Mode::Minus
-                || self.shared.iter().any(|&(pc, bc)| {
-                    !probe.cols[pc][p].is_undef() && !build.cols[bc][b].is_undef()
+                || self.shared.iter().enumerate().any(|(idx, &(pc, bc))| {
+                    Some(idx) != self.minus_skip
+                        && !probe.cols[pc][p].is_undef()
+                        && !build.cols[bc][b].is_undef()
                 }))
     }
 
@@ -441,9 +450,12 @@ impl Join<'_> {
         }
         Ok(match self.index {
             Some(index) => {
-                let key = match self.probe_keys {
-                    Some(keys) => keys[row],
-                    None => self.probe.cols[index.probe][row],
+                let key = if let Some(keys) = self.probe_keys {
+                    keys[row]
+                } else if let Some(cols) = self.probe_key_cols {
+                    composite_key(cols, |c| self.probe.cols[c][row])
+                } else {
+                    self.probe.cols[index.probe][row]
                 };
                 if key.is_undef() {
                     Candidates::All(self.build.len)
@@ -687,6 +699,7 @@ impl Join<'_> {
         let tests = self.checks() || self.mode == Mode::Minus;
         let simple = !tests
             || (self.mode == Mode::Minus
+                && self.minus_skip.is_none()
                 && self.shared.len() == 1
                 && self.index.is_some_and(|i| i.unbound.is_empty()));
         let limit = lp.len().saturating_add(room);
@@ -706,7 +719,17 @@ impl Join<'_> {
                 }
                 _ if !tests => candidates.len() > 0,
                 _ => {
-                    (0..candidates.len()).any(|k| self.compatible(row, candidates.get(k) as usize))
+                    let mut hit = false;
+                    for k in 0..candidates.len() {
+                        if k & 1023 == 0 {
+                            ctx.check()?;
+                        }
+                        if self.compatible(row, candidates.get(k) as usize) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    hit
                 }
             };
             if found == keep_matched {
@@ -715,6 +738,27 @@ impl Join<'_> {
             at.advance();
         }
         Ok(())
+    }
+}
+
+/// Compute a composite hash key across `cols`, returning `Id::UNDEF` if any column is
+/// unbound and remapping any hash that collides with `Id::UNDEF`.
+#[inline]
+pub(crate) fn composite_key(cols: &[usize], get: impl Fn(usize) -> Id) -> Id {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    for &c in cols {
+        let id = get(c);
+        if id.is_undef() {
+            return Id::UNDEF;
+        }
+        id.0.hash(&mut h);
+    }
+    let raw = h.finish();
+    if raw == Id::UNDEF.0 {
+        Id(raw ^ 1)
+    } else {
+        Id(raw)
     }
 }
 

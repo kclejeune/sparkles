@@ -582,7 +582,7 @@ impl<'a> Layout<'a> {
             Kind::Empty
             | Kind::GraphNames(_)
             | Kind::GraphBranches(_)
-            | Kind::Minus
+            | Kind::Minus { .. }
             | Kind::HalfJoin { .. }
             | Kind::Union
             | Kind::Distinct

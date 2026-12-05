@@ -31,7 +31,7 @@
 //! probe rows, writes the output of every pass with the probe row's number, and merges
 //! those files by number at the end, which restores the probe input's order. A join
 //! whose order nothing above relies on emits each partition's output as it is made.
-use super::binary::{Binary, HashIndex, Mode, NO_ROW, gather};
+use super::binary::{Binary, JoinKey, Mode, NO_ROW, gather};
 use super::{Buffer, CursorOptions, Operator, merge};
 use crate::error::{Error, Result};
 use crate::id::Id;
@@ -89,11 +89,41 @@ pub(in crate::sparql) fn row_hash(depth: u64, key: impl IntoIterator<Item = Id>)
     state
 }
 
+/// Partition a row by a [`JoinKey`] at `level`, returning `None` when any key column is
+/// unbound. Composite keys use per-column seeded [`row_hash`] so colliding hashes separate
+/// across repartition levels.
+fn partition_key(
+    key: &JoinKey,
+    probe_side: bool,
+    get: impl Fn(usize) -> Id,
+    level: u64,
+    fanout: usize,
+) -> Option<usize> {
+    match key {
+        JoinKey::Single(p, b) => {
+            let id = get(if probe_side { *p } else { *b });
+            (!id.is_undef()).then(|| partition(id, level, fanout))
+        }
+        JoinKey::Composite {
+            probe_cols,
+            build_cols,
+        } => {
+            let cols = if probe_side { probe_cols } else { build_cols };
+            if cols.iter().any(|&c| get(c).is_undef()) {
+                return None;
+            }
+            let h = row_hash(level, cols.iter().map(|&c| get(c)));
+            Some((h >> 58) as usize % fanout)
+        }
+    }
+}
+
 /// The bytes a table of `rows` rows of `width` columns and a hash index over it may
-/// take while they are built: the columns, the index's grouped rows and slots, and its
-/// key table with the old buckets of a growth.
-fn chunk_row_bytes(width: usize) -> u64 {
-    width as u64 * 8 + 12 + 51
+/// take while they are built: the columns, the index's grouped rows and slots, its
+/// key table with the old buckets of a growth, and (for composite keys) the temporary
+/// 8-byte build key buffer per row.
+fn chunk_row_bytes(width: usize, composite: bool) -> u64 {
+    width as u64 * 8 + 12 + 51 + if composite { 8 } else { 0 }
 }
 
 /// Rows buffered for one spill file until they fill a frame.
@@ -584,8 +614,8 @@ pub(super) struct Stats {
 
 pub(super) struct JoinSpill {
     query: Arc<QuerySpill>,
-    /// The probe column and the build column of the key.
-    key: (usize, usize),
+    /// The probe/build key definition (single column or composite for scoped `MINUS`).
+    key: JoinKey,
     fanout: usize,
     /// The memory the join plans for once it has spilled.
     budget: u64,
@@ -624,7 +654,7 @@ impl JoinSpill {
     pub(super) fn start(
         ctx: &Arc<Ctx>,
         binary: &mut Binary,
-        key: (usize, usize),
+        key: JoinKey,
         build: Buffer,
         pending: Option<Buffer>,
         child: &mut Operator,
@@ -638,7 +668,8 @@ impl JoinSpill {
         let width = binary.build_vars.len();
         // The estimated build bytes over the memory for one partition's table, as a
         // power of two between the bounds, fewer when their buffers would not fit.
-        let row = chunk_row_bytes(width);
+        let composite = key.is_composite();
+        let row = chunk_row_bytes(width, composite);
         let estimate = (binary.build_est.max(0.0) as u64)
             .max(build.table.len as u64 * 2 + pending.as_ref().map_or(0, |p| p.table.len as u64))
             .saturating_mul(row);
@@ -666,7 +697,7 @@ impl JoinSpill {
             budget,
             frame_rows,
             unbound: Buffer::new(ctx, &binary.build_vars, 0)?,
-            unbound_rows: ((budget / 2) / chunk_row_bytes(width) / 4).max(1),
+            unbound_rows: ((budget / 2) / chunk_row_bytes(width, composite) / 4).max(1),
             unbound_writer: None,
             unbound_run: None,
             builds: Vec::new(),
@@ -707,13 +738,11 @@ impl JoinSpill {
     /// the key unbound.
     fn route_build(&mut self, ctx: &Arc<Ctx>, parts: &mut Parts, table: &Table) -> Result<()> {
         ctx.check()?;
-        let keys = &table.cols[self.key.1];
         let mut unbound = Vec::new();
-        for (row, &key) in keys.iter().enumerate() {
-            if key.is_undef() {
-                unbound.push(row);
-            } else {
-                parts.push(partition(key, 0, self.fanout), &table.cols, row, None)?;
+        for row in 0..table.len {
+            match partition_key(&self.key, false, |c| table.cols[c][row], 0, self.fanout) {
+                None => unbound.push(row),
+                Some(part) => parts.push(part, &table.cols, row, None)?,
             }
         }
         if unbound.is_empty() {
@@ -835,13 +864,9 @@ impl JoinSpill {
         from: usize,
     ) -> Result<()> {
         ctx.check()?;
-        let keys = &table.cols[self.key.0];
-        for (row, &key) in keys.iter().enumerate().skip(from) {
-            let part = if key.is_undef() {
-                self.fanout
-            } else {
-                partition(key, 0, self.fanout)
-            };
+        for row in from..table.len {
+            let part = partition_key(&self.key, true, |c| table.cols[c][row], 0, self.fanout)
+                .unwrap_or(self.fanout);
             let seq = binary.ordered.then(|| {
                 self.seq += 1;
                 Id(self.seq)
@@ -855,7 +880,7 @@ impl JoinSpill {
     /// of the room left with no chunk held when that is more.
     fn chunk_rows(&self, ctx: &Ctx, width: usize) -> u64 {
         let bytes = (self.budget / 2).max(ctx.memory_room() / 4);
-        (bytes / chunk_row_bytes(width)).max(MIN_FRAME_ROWS as u64)
+        (bytes / chunk_row_bytes(width, self.key.is_composite())).max(MIN_FRAME_ROWS as u64)
     }
 
     /// Partition a job's build and probe files again with the next seed.
@@ -870,7 +895,9 @@ impl JoinSpill {
             while let Some((columns, rows)) = reader.next_frame()? {
                 ctx.check()?;
                 for row in 0..rows {
-                    let part = partition(columns[self.key.1][row], level, self.fanout);
+                    let part =
+                        partition_key(&self.key, false, |c| columns[c][row], level, self.fanout)
+                            .expect("repartitioned build row has bound key");
                     builds.push(part, &columns, row, None)?;
                 }
             }
@@ -884,7 +911,9 @@ impl JoinSpill {
             while let Some((columns, rows)) = reader.next_frame()? {
                 ctx.check()?;
                 for row in 0..rows {
-                    let part = partition(columns[self.key.0][row], level, self.fanout);
+                    let part =
+                        partition_key(&self.key, true, |c| columns[c][row], level, self.fanout)
+                            .expect("repartitioned probe row has bound key");
                     probes.push(part, &columns, row, None)?;
                 }
             }
@@ -921,7 +950,7 @@ impl JoinSpill {
     /// Read the next chunk of a job's build rows into the kernel, with the unbound build
     /// rows in the first. False when the job's build rows are spent.
     fn load_chunk(&mut self, ctx: &Arc<Ctx>, binary: &mut Binary) -> Result<bool> {
-        binary.index = None;
+        binary.clear_index();
         binary.build = None;
         let width = binary.build_vars.len();
         let limit = self.chunk_rows(ctx, width) as usize;
@@ -982,7 +1011,7 @@ impl JoinSpill {
             merge::append(ctx, &mut table, &self.unbound.table, 0..n)?;
         }
         if pass.job.keyed && table.table.len > 1 {
-            binary.index = Some(HashIndex::new(ctx, &table.table, self.key.1, self.key.0)?);
+            binary.build_index(ctx, &table.table, self.key.clone())?;
         }
         binary.build = Some(table);
         self.stats.chunks += u64::from(pass.deferred);
@@ -997,7 +1026,7 @@ impl JoinSpill {
                 return Ok(false);
             };
             let width = binary.build_vars.len();
-            binary.index = None;
+            binary.clear_index();
             binary.build = None;
             let chunk = self.chunk_rows(ctx, width);
             // The rows of the partition and the unbound rows in memory: only these may
@@ -1064,7 +1093,7 @@ impl JoinSpill {
         pass.probe_at = 0;
         pass.base = 0;
         pass.read = 0;
-        binary.probe = None;
+        binary.set_probe(None);
         binary.row = 0;
         binary.offset = 0;
         binary.matched = false;
@@ -1078,7 +1107,7 @@ impl JoinSpill {
         ctx.check()?;
         let Some((mut columns, n)) = pass.reader.as_mut().expect("a probe reader").next_frame()?
         else {
-            binary.probe = None;
+            binary.set_probe(None);
             if pass.probe_at + 1 < pass.job.probes.len() {
                 pass.probe_at += 1;
                 pass.reader = Some(pass.job.probes[pass.probe_at].reader()?);
@@ -1100,7 +1129,7 @@ impl JoinSpill {
         buffer.reconcile()?;
         pass.base = pass.read;
         pass.read += n as u64;
-        binary.probe = Some(buffer);
+        binary.set_probe(Some(buffer));
         binary.row = 0;
         binary.offset = 0;
         binary.matched = false;
@@ -1219,15 +1248,15 @@ impl JoinSpill {
         let pass = self.pass.as_mut().expect("a running pass");
         if !pass.finishing && pass.deferred && binary.mode != Mode::Inner {
             pass.finishing = true;
-            binary.index = None;
+            binary.clear_index();
             binary.build = None;
             return self.restart_probe(binary);
         }
         // The job is done, and its files close.
         self.pass = None;
-        binary.index = None;
+        binary.clear_index();
         binary.build = None;
-        binary.probe = None;
+        binary.set_probe(None);
         binary.deferred = false;
         Ok(())
     }
@@ -1582,7 +1611,7 @@ mod tests {
 
     fn binary(kind: Kind, left: Node, right: Node) -> Node {
         let mut vars = left.vars.clone();
-        if !matches!(kind, Kind::HalfJoin { .. } | Kind::Minus) {
+        if !matches!(kind, Kind::HalfJoin { .. } | Kind::Minus { .. }) {
             for &var in &right.vars {
                 if !vars.contains(&var) {
                     vars.push(var);
@@ -1871,7 +1900,7 @@ mod tests {
             Kind::LeftJoin { expr: None },
             Kind::HalfJoin { anti: false },
             Kind::HalfJoin { anti: true },
-            Kind::Minus,
+            Kind::Minus { scope: None },
         ];
         // Under the larger budget the unbound build rows fit in memory but not in a chunk.
         // Under the smaller one they outgrow memory. One build row in ten unbound fills a
@@ -2091,7 +2120,7 @@ mod tests {
             },
             Kind::HalfJoin { anti: false },
             Kind::HalfJoin { anti: true },
-            Kind::Minus,
+            Kind::Minus { scope: None },
         ];
         let mut spilled = 0;
         let mut cases = 0;
