@@ -440,6 +440,23 @@ fn is_flat_each_of_checked(
     if root_idx >= nte {
         return Ok(false);
     }
+    // Inspect the root operator before reserving scratch memory: reject `OneOf` and
+    // non-unit `EachOf` with zero allocation, and resolve single-constraint / empty
+    // roots directly.
+    match &shape.te[root_idx] {
+        Te::Tc(tc) => return Ok(ntc == 1 && tc.index() == 0),
+        Te::EachOf {
+            kids,
+            min: 1,
+            max: Some(1),
+            ..
+        } => {
+            if kids.is_empty() {
+                return Ok(ntc == 0);
+            }
+        }
+        _ => return Ok(false),
+    }
     let stack_bytes = nte
         .checked_mul(std::mem::size_of::<TeId>())
         .ok_or_else(mem_overflow)?;

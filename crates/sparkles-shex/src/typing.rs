@@ -154,6 +154,72 @@ struct CachedNeigh {
     _accounting: PayloadAccounting,
 }
 
+static NEXT_NEIGH_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Active `(cache_id, Arc::as_ptr(&CachedNeigh) as usize, payload_bytes)` pins
+    /// currently borrowed on this thread's stack inside `Env::shape`.
+    static LOCAL_CACHE_PINS: RefCell<Vec<(u64, usize, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn local_pinned_bytes(cache_id: u64) -> u64 {
+    LOCAL_CACHE_PINS.with(|pins| {
+        let pins = pins.borrow();
+        let mut total = 0u64;
+        for (i, &(cid, ptr, bytes)) in pins.iter().enumerate() {
+            if cid != cache_id {
+                continue;
+            }
+            if pins[..i].iter().any(|&(c, p, _)| c == cid && p == ptr) {
+                continue;
+            }
+            total = total.saturating_add(bytes);
+        }
+        total
+    })
+}
+
+/// Panic-safe RAII guard registering a borrowed `Arc<CachedNeigh>` on the current
+/// thread so reentrant `Read` callbacks (e.g. calling `env.term()`) never wait on a pin
+/// held by the same thread.
+struct LocalPinGuard {
+    cache_id: u64,
+    ptr: usize,
+    entry: Option<Arc<CachedNeigh>>,
+}
+
+impl LocalPinGuard {
+    fn new(cache_id: u64, entry: Arc<CachedNeigh>) -> Self {
+        let ptr = Arc::as_ptr(&entry) as usize;
+        let bytes = entry._accounting.bytes;
+        LOCAL_CACHE_PINS.with(|pins| pins.borrow_mut().push((cache_id, ptr, bytes)));
+        Self {
+            cache_id,
+            ptr,
+            entry: Some(entry),
+        }
+    }
+
+    fn data(&self) -> &CachedNeighData {
+        &self.entry.as_ref().expect("local pin live").data
+    }
+}
+
+impl Drop for LocalPinGuard {
+    fn drop(&mut self) {
+        LOCAL_CACHE_PINS.with(|pins| {
+            let mut pins = pins.borrow_mut();
+            if let Some(pos) = pins
+                .iter()
+                .rposition(|&(c, p, _)| c == self.cache_id && p == self.ptr)
+            {
+                pins.swap_remove(pos);
+            }
+        });
+        drop(self.entry.take());
+    }
+}
+
 struct NeighShard {
     map: FxHashMap<(Id, ShapeId), Arc<CachedNeigh>>,
     /// Monotonic physical capacity high-water mark of the current `map` allocation;
@@ -327,6 +393,7 @@ struct ShardTable {
 /// Bounded, memory-charged cache of raw `(node, shape)` neighbourhoods shared across
 /// discovery and refinement waves for one immutable snapshot validation.
 struct NeighCache {
+    id: u64,
     num_shards: usize,
     shard_array_bytes: u64,
     counter_bytes: u64,
@@ -353,6 +420,7 @@ struct NeighCache {
 impl NeighCache {
     fn disabled_empty() -> Self {
         Self {
+            id: NEXT_NEIGH_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             num_shards: 0,
             shard_array_bytes: 0,
             counter_bytes: 0,
@@ -391,6 +459,7 @@ impl NeighCache {
         let usable = max_bytes - fixed_bytes;
         let shard_cap = usable / num_shards as u64;
         Self {
+            id: NEXT_NEIGH_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             num_shards,
             shard_array_bytes: array_bytes,
             counter_bytes,
@@ -405,6 +474,11 @@ impl NeighCache {
             #[cfg(test)]
             misses: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn id(&self) -> u64 {
+        self.id
     }
 
     #[inline]
@@ -692,7 +766,10 @@ impl NeighCache {
             if self.drain.generation() != gen_before {
                 return Ok(true);
             }
-            if self.live_payload_bytes.load(Ordering::Acquire) == 0 {
+            let live = self.live_payload_bytes.load(Ordering::Acquire);
+            if live <= local_pinned_bytes(self.id) {
+                // Only pins held on this thread's own stack remain; waiting would
+                // self-deadlock, so return immediately and let the nested call unwind.
                 return Ok(false);
             }
             #[cfg(test)]
@@ -1280,7 +1357,7 @@ impl<'a> Env<'a> {
         let fetched = if let Some(entry) = self.neigh_cache.get(key) {
             match &entry.data {
                 CachedNeighData::FailFast => return Ok(Tri::False),
-                CachedNeighData::Ok(_) => Some(entry),
+                CachedNeighData::Ok(_) => Some(LocalPinGuard::new(self.neigh_cache.id(), entry)),
             }
         } else {
             let outcome = neigh::fetch(self.data, &self.plan, node, sid, &mut w.neigh)?;
@@ -1294,7 +1371,7 @@ impl<'a> Env<'a> {
         let mut cache_gen = self.neigh_cache.reclaim_generation();
         let matched = {
             let neigh = match &fetched {
-                Some(entry) => match &entry.data {
+                Some(pin) => match pin.data() {
                     CachedNeighData::Ok(n) => n,
                     CachedNeighData::FailFast => unreachable!(),
                 },
@@ -2629,9 +2706,12 @@ mod tests {
         ));
         let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
         // 512 KiB budget -> 64 KiB cache sub-budget -> 16 shards (~2.6+ KiB fixed table).
+        // Use a generous 5 s safety timeout so a regression fails cleanly instead of hanging,
+        // while still asserting that matching succeeds before `release_tx` fires.
         let limit = 512 * 1024;
         let opts = ValidateOptions {
             parallel: true,
+            timeout: Some(Duration::from_secs(5)),
             selector_query: Some(QueryOptions {
                 max_memory_bytes: Some(limit),
                 ..Default::default()
@@ -3451,6 +3531,180 @@ mod tests {
                 .unwrap(),
             Tri::False,
             "CompiledSchema::from_ir must reject ex:twoArcs under mutated OneOf"
+        );
+    }
+
+    #[test]
+    fn single_thread_reentrant_read_term_does_not_self_deadlock_on_local_pin() {
+        // Round 6 P2 #1: when a single-threaded `Read` callback calls `env.term()` while
+        // `Env::shape` holds a borrowed cache pin on the SAME thread, `wait_for_reader_release`
+        // must recognize `live <= local_pinned_bytes` and unwind immediately instead of
+        // waiting forever on its own pin.
+        let mut ttl = String::from("ex:node");
+        for i in 1..=80 {
+            if i == 1 {
+                ttl.push_str(&format!(" ex:p ex:v{i}"));
+            } else {
+                ttl.push_str(&format!(" , ex:v{i}"));
+            }
+        }
+        ttl.push_str(" .\nex:v1 ex:tag 1 .\n");
+        let snap = make_store(&ttl);
+        let schema = make_schema(
+            "ex:S { ex:p @ex:Ref {1,100} }\n\
+             ex:Ref { ex:tag xsd:integer {1,1} }",
+        );
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 64 * 1024;
+        let opts = ValidateOptions {
+            parallel: false,
+            timeout: Some(Duration::from_secs(5)),
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env = Env::from_compiled(&schema, &snap, &data, Vec::new(), &opts, &root);
+        let s_kind = schema.label(&format!("{EX}S")).unwrap();
+        let s_se = schema.ir().pairs[s_kind.index()].se;
+        let node_id = iri_id(&snap, "node");
+
+        // Warm the cache so the second evaluation borrows `ex:node` as a `LocalPinGuard`.
+        let mut w = Worker::new(&env.registry, &snap);
+        let allow_all = |_: Id, _: PairKind| Tri::True;
+        assert_eq!(
+            env.eval(s_se, node_id, &allow_all, &mut w).unwrap(),
+            Tri::True
+        );
+        assert_eq!(env.neigh_cache.entry_count(), 1);
+
+        // Drain spare budget to < 64 B so `env.term(v)` inside the reentrant `Read`
+        // callback cannot fit even after the shard table drops (only this thread's own
+        // `LocalPinGuard` remains live).
+        let mut fill = Vec::new();
+        let mut step = 32 * 1024u64;
+        while step >= 32 {
+            while let Ok(r) = root.budget().reserve(step) {
+                fill.push(r);
+            }
+            step /= 2;
+        }
+
+        let kept_terms = RefCell::new(Vec::new());
+        let saw_live_pin_on_err = RefCell::new(false);
+        let term_err: RefCell<Option<sparkles_core::Error>> = RefCell::new(None);
+        let reentrant_read = |v: Id, _: PairKind| {
+            if term_err.borrow().is_none() {
+                match env.term(v) {
+                    Ok(t) => kept_terms.borrow_mut().push(t),
+                    Err(e) => {
+                        *saw_live_pin_on_err.borrow_mut() =
+                            env.neigh_cache.live_payload_bytes() > 0;
+                        *term_err.borrow_mut() = Some(e);
+                    }
+                }
+            }
+            Tri::True
+        };
+        let eval_res = env.eval(s_se, node_id, &reentrant_read, &mut w);
+        assert_eq!(eval_res.unwrap(), Tri::True);
+        assert!(
+            *saw_live_pin_on_err.borrow(),
+            "expected this thread's own cache pin to still be live when env.term() hit BudgetExceeded"
+        );
+        assert!(
+            matches!(
+                term_err.borrow().as_ref(),
+                Some(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+            ),
+            "expected nested env.term() to fail immediately with Memory rather than deadlocking or timing out, got {:?}",
+            term_err.borrow()
+        );
+        assert_eq!(
+            env.neigh_cache.wait_entries(),
+            0,
+            "single-thread self-pin must never enter the peer wait loop"
+        );
+        assert_eq!(
+            local_pinned_bytes(env.neigh_cache.id()),
+            0,
+            "LocalPinGuard must clean up thread-local pin state on exit"
+        );
+        drop(kept_terms);
+        drop(fill);
+    }
+
+    #[test]
+    fn raw_env_one_of_rejects_flow_eligibility_without_reserving_scratch() {
+        // Round 6 P2 #2: on a raw `Env::new` (no `CompiledSchema` precomputed slice),
+        // `is_flat_each_of_checked` must inspect the root operator first so a large
+        // `OneOf` shape is rejected with zero scratch reservation instead of reserving
+        // `ntc + nte * (1 + size_of::<TeId>())` bytes under a tight OutputBudget.
+        let mut branches = String::new();
+        for i in 0..200 {
+            if i > 0 {
+                branches.push_str(" | ");
+            }
+            branches.push_str(&format!("ex:p{i} xsd:integer {{1,1}}"));
+        }
+        let schema = make_schema(&format!("ex:BigOneOf {{ ({branches}) }}"));
+        assert_ne!(schema.ir().shapes[0].class, crate::ir::ShapeClass::Flat);
+        // Unchecked scratch would need `200 + 201 * 5 = 1205 B`.
+        let ntc = schema.ir().shapes[0].tcs.len();
+        let nte = schema.ir().shapes[0].te.len();
+        assert!(ntc + nte * (1 + std::mem::size_of::<crate::ir::TeId>()) > 1000);
+
+        let snap = make_store("ex:n ex:p0 1 .\n");
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 64 * 1024;
+        let opts = ValidateOptions {
+            parallel: false,
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        )
+        .with_neigh_cache_bytes(0);
+        assert_eq!(env.precomputed_flat_each_of(ShapeId(0)), None);
+
+        // Drain spare budget down to 64 B free — far smaller than the >1 KiB eligibility
+        // scratch, yet enough for `OneOf` matching when root inspection avoids reserving it.
+        let free_now = {
+            let mut lo = 0u64;
+            let mut hi = limit;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if let Ok(r) = root.budget().reserve(mid) {
+                    drop(r);
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        };
+        let _hold = root.budget().reserve(free_now - 64).unwrap();
+        let kind = schema.label(&format!("{EX}BigOneOf")).unwrap();
+        let se = schema.ir().pairs[kind.index()].se;
+        let read = |_: Id, _: PairKind| Tri::True;
+        let mut w = Worker::new(&env.registry, &snap);
+        assert_eq!(
+            env.eval(se, iri_id(&snap, "n"), &read, &mut w).unwrap(),
+            Tri::True,
+            "raw Env::new OneOf must conform under 64 B headroom without reserving eligibility scratch"
         );
     }
 }
