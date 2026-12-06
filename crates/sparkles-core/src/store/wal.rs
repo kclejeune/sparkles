@@ -1003,6 +1003,7 @@ impl WalNextBnodes {
     }
 
     /// The bytes the walk holds for reading.
+    #[cfg(any(test, feature = "failpoints"))]
     pub(crate) fn buffer_bytes(&self) -> usize {
         self.r.capacity()
     }
