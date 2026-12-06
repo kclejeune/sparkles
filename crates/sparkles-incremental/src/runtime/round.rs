@@ -885,24 +885,64 @@ impl Runtime {
         let mut detached = DeferredDrops::default();
         {
             let mut reg = self.reg.lock();
+            // One walk of the catalog gives each cell's contribution and the smallest
+            // budget among its views, so a cell whose state fits every view's budget
+            // under a pool that is not exceeded costs one lookup, not a catalog scan.
             let mut contributions = FxHashMap::default();
-            for cell in reg.views.values().filter_map(|entry| entry.cell.as_ref()) {
+            let mut min_budget: FxHashMap<u64, u64> = FxHashMap::default();
+            #[cfg(test)]
+            self.budget_scans.fetch_add(1, Ordering::Relaxed);
+            for entry in reg.views.values() {
+                let Some(cell) = entry.cell.as_ref() else {
+                    continue;
+                };
                 contributions.entry(cell.key).or_insert_with(|| {
                     let info = cell.info.lock();
                     info.bytes.saturating_sub(info.published_bytes)
                 });
+                min_budget
+                    .entry(cell.key)
+                    .and_modify(|m| *m = (*m).min(entry.def.memory_bytes))
+                    .or_insert(entry.def.memory_bytes);
             }
             let mut state: u64 = contributions.values().sum();
             let pool = self.opts.read().views_memory;
+            // the names of each cell's views in catalog order, grouped by a second walk
+            // only when some cell has a view to suspend
+            let mut groups: Option<FxHashMap<u64, Vec<String>>> = None;
             for (cell, bytes) in cells {
                 let total = state.saturating_add(self.published_views.load(Ordering::Relaxed));
-                let names: Vec<String> = reg
-                    .views
-                    .iter()
-                    .filter(|(_, e)| e.cell.as_ref().is_some_and(|c| c.key == cell.key))
-                    .filter(|(_, e)| *bytes > e.def.memory_bytes || pool.is_some_and(|p| total > p))
-                    .map(|(n, _)| n.clone())
-                    .collect();
+                let pooled_over = pool.is_some_and(|p| total > p);
+                let Some(&smallest) = min_budget.get(&cell.key) else {
+                    continue;
+                };
+                if !pooled_over && *bytes <= smallest {
+                    continue;
+                }
+                let groups = groups.get_or_insert_with(|| {
+                    #[cfg(test)]
+                    self.budget_scans.fetch_add(1, Ordering::Relaxed);
+                    let mut groups: FxHashMap<u64, Vec<String>> = FxHashMap::default();
+                    for (name, entry) in &reg.views {
+                        if let Some(c) = entry.cell.as_ref() {
+                            groups.entry(c.key).or_default().push(name.clone());
+                        }
+                    }
+                    groups
+                });
+                let Some(group) = groups.get_mut(&cell.key) else {
+                    continue;
+                };
+                // Decide every view of the cell before suspending any, in catalog order,
+                // and keep the others for a later entry of the same cell.
+                let (names, keep): (Vec<String>, Vec<String>) =
+                    std::mem::take(group).into_iter().partition(|n| {
+                        reg.views.get(n).is_some_and(|e| {
+                            e.cell.as_ref().is_some_and(|c| c.key == cell.key)
+                                && (*bytes > e.def.memory_bytes || pooled_over)
+                        })
+                    });
+                *group = keep;
                 for n in names {
                     let e = reg.views.get_mut(&n).expect("listed");
                     let why = if *bytes > e.def.memory_bytes {

@@ -2004,3 +2004,136 @@ fn timed_observers_honor_bounds_when_the_epoch_advances_at_expiry() {
 
     assert_eq!(waits.load(Ordering::Acquire), 2, "one wait per call");
 }
+
+/// Budget enforcement walks the catalog once when every view fits, and at most once
+/// more to group the names of the cells that have a view to suspend. Aliases of one
+/// cell with different budgets are decided one by one, a pool that the views' state
+/// passes suspends the cells in the order the round finished them, and a cell's
+/// contribution leaves the total only with its last view.
+#[test]
+fn budgets_group_the_views_of_each_cell() {
+    let s = Store::in_memory(StoreOptions::default());
+    let mut data = String::from("INSERT DATA { ");
+    for i in 0..64 {
+        data.push_str(&format!(
+            "<urn:s{i}> <urn:p> <urn:o{i}> . <urn:s{i}> <urn:q> <urn:o{i}> . <urn:s{i}> <urn:r> <urn:o{i}> . "
+        ));
+    }
+    data.push('}');
+    sparkles_core::sparql::update::update(
+        &s,
+        &data,
+        &sparkles_core::sparql::QueryOptions::default(),
+    )
+    .unwrap();
+    let rt = Runtime::open(None, s.dataset_id(), RuntimeOptions::default());
+    rt.set_host(Arc::new(OpenHost));
+    let big = 1u64 << 40;
+    let define = |name: &str, q: &str, budget: u64| {
+        let mut def = crate::views::ViewDef::table(q);
+        def.memory_bytes = budget;
+        rt.put(&s, name, def).unwrap();
+    };
+    let q1 = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
+    define("a1", q1, big);
+    define("a2", q1, 64);
+    define("a3", q1, big);
+    define("b", "SELECT ?s ?o WHERE { ?s <urn:q> ?o }", big);
+    define("c", "SELECT ?s ?o WHERE { ?s <urn:r> ?o }", big);
+    // more cells that fit, so that a scan per cell would show
+    for i in 0..16 {
+        define(
+            &format!("d{i:02}"),
+            &format!("SELECT ?s WHERE {{ ?s <urn:p> <urn:o{i}> }}"),
+            big,
+        );
+    }
+    let scans = || rt.budget_scans.load(Ordering::Relaxed);
+    rt.round(&s);
+    let cell = |name: &str| rt.reg.lock().views.get(name).unwrap().cell.clone();
+    let suspended = |name: &str| rt.reg.lock().views.get(name).unwrap().suspended.clone();
+    let (c1, c2, c3) = (cell("a1").unwrap(), cell("b").unwrap(), cell("c").unwrap());
+    assert_eq!(c1.key, cell("a3").unwrap().key, "aliases share a cell");
+    // the round's own enforcement suspended a2 alone
+    assert!(
+        suspended("a2").is_some_and(|w| w.contains("memoryBytes 64")),
+        "{:?}",
+        suspended("a2")
+    );
+    for name in ["a1", "a3", "b", "c"] {
+        assert!(cell(name).is_some(), "{name} stays attached");
+    }
+
+    // every view fits: one walk for 19 cells
+    let before = scans();
+    let fits: Vec<(Arc<Cell>, u64)> = rt
+        .reg
+        .lock()
+        .cells
+        .values()
+        .map(|c| (c.clone(), 0))
+        .collect();
+    assert!(fits.len() >= 19, "{}", fits.len());
+    rt.budgets(&fits);
+    assert_eq!(scans() - before, 1);
+    let before = scans();
+    rt.round(&s);
+    assert_eq!(scans() - before, 1, "a round whose views fit walks once");
+
+    // aliases with different budgets: only the one its state passes is suspended
+    let middle = big / 2;
+    define("a4", q1, middle);
+    rt.round(&s);
+    assert!(cell("a4").is_some());
+    let before = scans();
+    rt.budgets(&[(c1.clone(), middle + 1), (c1.clone(), middle + 1)]);
+    assert_eq!(scans() - before, 2, "one more walk to group the names");
+    assert!(suspended("a4").is_some_and(|w| w.contains(&format!("memoryBytes {middle}"))));
+    for name in ["a1", "a3"] {
+        assert!(cell(name).is_some(), "{name} stays attached");
+    }
+
+    // a pool the views' state passes by one byte: the first finished cell goes, its
+    // contribution leaves the total, and the cells after it stay
+    let contribution = |c: &Cell| {
+        let info = c.info.lock();
+        info.bytes.saturating_sub(info.published_bytes)
+    };
+    let others: u64 = rt
+        .reg
+        .lock()
+        .views
+        .values()
+        .filter_map(|e| e.cell.as_ref())
+        .map(|c| (c.key, contribution(c)))
+        .collect::<FxHashMap<_, _>>()
+        .values()
+        .sum();
+    assert!(contribution(&c2) > 0 && contribution(&c1) > 0);
+    let pool = others + rt.published_views.load(Ordering::Relaxed) - 1;
+    rt.opts.write().views_memory = Some(pool);
+    rt.budgets(&[(c2.clone(), 0), (c1.clone(), 0), (c3.clone(), 0)]);
+    assert!(
+        suspended("b").is_some_and(|w| w.contains(&format!("--views-memory {pool}"))),
+        "{:?}",
+        suspended("b")
+    );
+    for name in ["a1", "a3", "c"] {
+        assert!(cell(name).is_some(), "{name} stays attached");
+    }
+
+    // a pool every cell passes: both aliases go together, decided before either is
+    // released, and a view detached by a delete is not listed
+    rt.delete("d00").unwrap();
+    rt.opts.write().views_memory = Some(0);
+    rt.budgets(&[(c1.clone(), 0), (c3.clone(), 0)]);
+    for name in ["a1", "a3", "c"] {
+        assert!(
+            suspended(name).is_some_and(|w| w.contains("--views-memory 0")),
+            "{name}: {:?}",
+            suspended(name)
+        );
+        assert!(cell(name).is_none(), "{name} is detached");
+    }
+    assert!(suspended("d01").is_none());
+}

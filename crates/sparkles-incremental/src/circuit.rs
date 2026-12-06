@@ -21,8 +21,12 @@ use sparkles_core::sparql::pool::QueryPool;
 use sparkles_core::sparql::viewsvc::{PublishedBytes, ViewPatterns, ViewTable, ViewVersion};
 use sparkles_core::store::{ChangesOptions, Snapshot, Store};
 use sparkles_core::task::Control;
+use std::borrow::Cow;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
+
+/// Quads of a delta, borrowed from the shared delta or filtered into a copy.
+type Quads<'a> = Cow<'a, [[Id; 4]]>;
 
 /// The most net changes a pass applies; more are cheaper to evaluate from scratch.
 pub const MAX_PASS_CHANGES: usize = 1_000_000;
@@ -1988,7 +1992,10 @@ impl Circuit {
         self.applied = commit;
         self.snap = Some(snap.clone());
         self.last = stats;
-        let published = if out.is_empty() && !remapped && !self.ordered() {
+        // An unchanged bag proves an unordered table unchanged. An ordered table also
+        // needs the window's own proof that no row entered, left or moved, since rows
+        // can change places while the bag stays.
+        let published = if out.is_empty() && !remapped && (!self.ordered() || self.window_still()) {
             self.bump_version_budgeted(commit, snap)
         } else {
             self.publish_updated_version_budgeted(remapped)
@@ -2164,20 +2171,26 @@ impl Circuit {
             self.managed_generation = new_gen;
             return Ok(out);
         }
-        let (added, removed): (Vec<[Id; 4]>, Vec<[Id; 4]>) = if vis.everything() {
-            (d.added.clone(), d.removed.clone())
+        // An unrestricted view reads the shared delta in place, so a view whose
+        // footprint the changes miss copies none of them.
+        let (added, removed): (Quads<'_>, Quads<'_>) = if vis.everything() {
+            (Cow::Borrowed(&d.added), Cow::Borrowed(&d.removed))
         } else {
             (
-                d.added
-                    .iter()
-                    .filter(|q| vis.visible(&eval_snap, q))
-                    .copied()
-                    .collect(),
-                d.removed
-                    .iter()
-                    .filter(|q| vis.visible(&eval_snap, q))
-                    .copied()
-                    .collect(),
+                Cow::Owned(
+                    d.added
+                        .iter()
+                        .filter(|q| vis.visible(&eval_snap, q))
+                        .copied()
+                        .collect(),
+                ),
+                Cow::Owned(
+                    d.removed
+                        .iter()
+                        .filter(|q| vis.visible(&eval_snap, q))
+                        .copied()
+                        .collect(),
+                ),
             )
         };
         if !self.resolved.as_ref().is_some_and(|r| r.current(&snap)) {
@@ -2435,6 +2448,16 @@ impl Circuit {
                 .collect()
         };
         Some((side(&m.removed), side(&m.added)))
+    }
+
+    /// The latest pass reached the result's ordered window and left every row at its
+    /// place: no copy entered or left the window, and the rows that stay keep their
+    /// relative order, so the window reads as before.
+    fn window_still(&self) -> bool {
+        self.root
+            .result_window()
+            .and_then(|(w, _)| w.moves.as_ref())
+            .is_some_and(|m| m.removed.is_empty() && m.added.is_empty())
     }
 
     fn clear_moves(&mut self) {

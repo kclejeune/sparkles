@@ -846,3 +846,37 @@ fn wide_empty_projection_stays_within_publication_ceiling() {
         assert_eq!(tight_decode_pool.granted(), 0);
     }
 }
+
+/// An unrestricted view reads the shared delta in place: a pass whose footprint the
+/// changes miss skips without copying the added or removed quads.
+#[test]
+fn an_unrestricted_disjoint_view_skips_without_copying_the_delta() {
+    use crate::compile::compile;
+    use sparkles_core::store::StoreOptions;
+    let store = Store::in_memory(StoreOptions::default());
+    let parsed = parse_query("SELECT ?s ?o WHERE { ?s <urn:p> ?o }", None, &[]).unwrap();
+    let mut circuit = Circuit::new(compile(&parsed, None).unwrap(), None);
+    circuit.build(store.snapshot(), &Control::none()).unwrap();
+    let mut data = String::from("INSERT DATA { ");
+    for i in 0..4096 {
+        data.push_str(&format!("<urn:s{i}> <urn:other> <urn:o{i}> . "));
+    }
+    data.push('}');
+    update::update(&store, &data, &QueryOptions::default()).unwrap();
+    let delta = DeltaSet::read(&store, circuit.applied, &Control::none());
+    assert!(delta.complete);
+    assert_eq!(delta.added.len(), 4096);
+    let whole = std::mem::size_of_val(delta.added.as_slice());
+    let mut skipped = false;
+    let largest = crate::test_alloc::record_largest(|| {
+        skipped = matches!(
+            circuit.advance(&delta, &Control::none()),
+            Ok(Advance::Skipped)
+        );
+    });
+    assert!(skipped, "a disjoint view skips the pass");
+    assert!(
+        largest < whole,
+        "the pass allocated a {largest}-byte buffer for a {whole}-byte delta"
+    );
+}

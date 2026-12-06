@@ -320,6 +320,9 @@ pub struct Runtime {
     /// Test counter incremented whenever `round` waits on a busy cell in Pass 2.
     #[cfg(test)]
     busy_waits: AtomicUsize,
+    /// Test counter incremented for every walk of the view catalog that `budgets` makes.
+    #[cfg(test)]
+    budget_scans: AtomicUsize,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -381,6 +384,8 @@ impl Runtime {
             after_info_hook: Mutex::new(None),
             #[cfg(test)]
             busy_waits: AtomicUsize::new(0),
+            #[cfg(test)]
+            budget_scans: AtomicUsize::new(0),
             #[cfg(test)]
             observer_wait_hook: Mutex::new(None),
             #[cfg(test)]

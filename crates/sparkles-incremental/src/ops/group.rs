@@ -336,27 +336,59 @@ impl Group {
             emitted.insert(k);
             out.push((row, w, a));
         }
-        for (k, old) in before {
-            if emitted.contains(&k) {
+        for (k, old) in &before {
+            if emitted.contains(k) {
                 continue;
             }
             let Some(row) = self
                 .index
-                .get(&k)
+                .get(k)
                 .and_then(|&s| self.slots[s as usize].out.clone())
             else {
                 continue;
             };
-            let d = self.row_ann(p, &k).sub(&old);
+            let d = self.row_ann(p, k).sub(old);
             if !d.is_zero() {
                 out.push((row, 0, d));
             }
         }
+        // Only the touched keys can have gained an annotation or lost their group, so
+        // dropping the annotations of those without a group keeps the map's keys within
+        // the groups, and its byte total follows each removal.
         if let Some(m) = self.gann.as_mut() {
-            m.retain(|k, _| self.index.contains_key(k));
+            for k in before.keys() {
+                if !self.index.contains_key(k) {
+                    m.remove(k);
+                }
+            }
             m.shrink_unused();
         }
+        #[cfg(test)]
+        self.check_annotations();
         Ok(out)
+    }
+
+    /// The number of annotated groups and the byte total of their annotations.
+    #[cfg(test)]
+    pub(crate) fn annotation_totals(&self) -> (usize, u64) {
+        self.gann
+            .as_ref()
+            .map_or((0, 0), |m| (m.len(), m.tracked_bytes()))
+    }
+
+    /// Every annotation belongs to a group, and the map's byte total is the sum of its
+    /// annotations' sizes.
+    #[cfg(test)]
+    pub(crate) fn check_annotations(&self) {
+        if let Some(m) = self.gann.as_ref() {
+            for k in m.keys() {
+                assert!(
+                    self.index.contains_key(k),
+                    "annotation of a group that is gone: {k:?}"
+                );
+            }
+            assert_eq!(m.tracked_bytes(), m.recounted_bytes(), "annotation bytes");
+        }
     }
 
     pub fn init_a(&mut self, p: &mut Pass) -> Result<AChanges> {
