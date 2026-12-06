@@ -474,3 +474,752 @@ fn cone_estimates_follow_the_statistics_and_the_bound_positions() {
     );
     assert!(r.is_finite() && r >= 1000.0, "{r}");
 }
+
+/// Differential oracle: runs the original two-pass `visit_visible_graph` collection
+/// for `refine_schema` and returns `(critical, schema_seen, facts_set)`.
+fn oracle_collect_abstract(
+    rules: &[CRule],
+    vocab: &Vocab,
+    terms: &Terms,
+    graph: &crate::graph::Graph,
+    rdf_type: u64,
+    facts_cap: usize,
+) -> (FxHashSet<u64>, FxHashSet<Triple>, FxHashSet<AbstractFact>) {
+    let full = crate::specialize::closed(vocab, rdf_type);
+    let mut critical = FxHashSet::default();
+    let mut schema_seen = FxHashSet::default();
+    for r in rules {
+        for a in &r.atoms {
+            for s in [a.s, a.p, a.o] {
+                if let Slot::Const(c) = s {
+                    critical.insert(c);
+                }
+            }
+        }
+        for h in &r.head {
+            let (s, p, o) = head_slots(h);
+            for s in [s, p, o] {
+                if let Slot::Const(c) = s {
+                    critical.insert(c);
+                }
+            }
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    let ok1 = collect_pass1_full_scan(
+        graph,
+        &full,
+        terms,
+        facts_cap,
+        &cancel,
+        &mut critical,
+        &mut schema_seen,
+    )
+    .unwrap();
+    assert!(ok1, "oracle pass 1 unexpectedly hit cap");
+    let mut facts = Vec::new();
+    let mut seen = FxHashSet::default();
+    let ok2 = collect_pass2_full_scan(
+        graph, rdf_type, facts_cap, &cancel, &critical, &mut facts, &mut seen,
+    )
+    .unwrap();
+    assert!(ok2, "oracle pass 2 unexpectedly hit cap");
+    (critical, schema_seen, seen)
+}
+
+/// Runs the indexed Pass 1 + Pass 2 directly (bypassing the small-graph heuristic)
+/// and returns `(critical, schema_seen, facts_set, outcome)`.
+fn indexed_collect_abstract(
+    rules: &[CRule],
+    vocab: &Vocab,
+    terms: &Terms,
+    graph: &crate::graph::Graph,
+    rdf_type: u64,
+    facts_cap: usize,
+    max_probes: usize,
+) -> (
+    FxHashSet<u64>,
+    FxHashSet<Triple>,
+    FxHashSet<AbstractFact>,
+    PassOutcome,
+) {
+    let full = crate::specialize::closed(vocab, rdf_type);
+    let mut critical = FxHashSet::default();
+    let mut schema_seen = FxHashSet::default();
+    for r in rules {
+        for a in &r.atoms {
+            for s in [a.s, a.p, a.o] {
+                if let Slot::Const(c) = s {
+                    critical.insert(c);
+                }
+            }
+        }
+        for h in &r.head {
+            let (s, p, o) = head_slots(h);
+            for s in [s, p, o] {
+                if let Slot::Const(c) = s {
+                    critical.insert(c);
+                }
+            }
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    let p1 = collect_pass1_indexed(
+        graph,
+        vocab,
+        &full,
+        terms,
+        rdf_type,
+        facts_cap,
+        &cancel,
+        &mut critical,
+        &mut schema_seen,
+    )
+    .unwrap();
+    assert_eq!(p1, PassOutcome::Complete, "indexed pass 1 did not complete");
+    let mut facts = Vec::new();
+    let mut seen = FxHashSet::default();
+    let outcome = collect_pass2_indexed(
+        graph, vocab, terms, rdf_type, facts_cap, max_probes, &cancel, &critical, &mut facts,
+        &mut seen,
+    )
+    .unwrap();
+    (critical, schema_seen, seen, outcome)
+}
+
+#[test]
+fn refine_schema_indexed_matches_oracle_across_base_delta_hidden_lists_critical_and_derived() {
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+
+    // Base compacted data: schema, meta-classes, RDF lists, critical subject/object on
+    // ordinary predicates, instance triples, and predicates/classes that will be deleted
+    // in the delta.
+    let nt = "\
+<urn:Sub> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:Super> .\n\
+<urn:DeletedSub> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:Super> .\n\
+<urn:Sub> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .\n\
+<urn:L1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <urn:Elem1> .\n\
+<urn:L1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <urn:L2> .\n\
+<urn:L2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <urn:Elem2> .\n\
+<urn:L2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .\n\
+<urn:i1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Sub> .\n\
+<urn:i2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:OnlyDeletedClass> .\n\
+<urn:i1> <urn:ordP> <urn:i2> .\n\
+<urn:i1> <urn:deletedPred> <urn:i2> .\n\
+<urn:i1> <urn:hiddenPred> <urn:i2> .\n\
+<urn:CritConst> <urn:ordWithCritSubj> <urn:i3> .\n\
+<urn:i4> <urn:ordWithCritObj> <urn:CritConst> .\n\
+<urn:CritConst> <urn:onlyCritPred> <urn:Sub> .\n\
+<urn:i5> <urn:ordWithCritObj> <urn:i6> .\n\
+";
+    store
+        .load(&[Source::from_bytes(
+            nt.as_bytes().to_vec(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+
+    // Delta mutations: delete a predicate completely, delete a class completely, delete a
+    // schema triple, insert a brand-new predicate, a brand-new class, a new schema triple,
+    // a new list link, and a new critical-object triple.
+    {
+        let mut txn = store.write();
+        let mut labels = Default::default();
+        let quad = |s: &str, p: &str, o: &str| {
+            oxrdf::Quad::new(
+                oxrdf::NamedNode::new_unchecked(s),
+                oxrdf::NamedNode::new_unchecked(p),
+                oxrdf::NamedNode::new_unchecked(o),
+                oxrdf::GraphName::DefaultGraph,
+            )
+        };
+        for q in [
+            quad("urn:i1", "urn:deletedPred", "urn:i2"),
+            quad(
+                "urn:i2",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "urn:OnlyDeletedClass",
+            ),
+            quad(
+                "urn:DeletedSub",
+                "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+                "urn:Super",
+            ),
+        ] {
+            let enc = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.delete(enc).unwrap();
+        }
+        for q in [
+            quad("urn:i7", "urn:deltaOnlyPred", "urn:i8"),
+            quad(
+                "urn:i7",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "urn:DeltaOnlyClass",
+            ),
+            quad(
+                "urn:DeltaSub",
+                "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+                "urn:Super",
+            ),
+            quad(
+                "urn:L3",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#first",
+                "urn:Elem3",
+            ),
+            quad("urn:i9", "urn:deltaCritObjPred", "urn:CritConst"),
+        ] {
+            let enc = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.insert(enc).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let snap = store.snapshot();
+    let id = |iri: &str| snap.lookup_iri(iri).unwrap().0;
+    let rdf_type = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let sub_class_of = id("http://www.w3.org/2000/01/rdf-schema#subClassOf");
+    let owl_class = id("http://www.w3.org/2002/07/owl#Class");
+    let hidden_pred = id("urn:hiddenPred");
+    let crit_const = id("urn:CritConst");
+    let ord_p = id("urn:ordP");
+
+    let terms = Terms::new(snap.clone());
+    let base = Arc::new(crate::facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap());
+    let mut graph = crate::graph::Graph::with_base(base);
+
+    // Hide one predicate.
+    graph.set_hidden(Arc::new([hidden_pred].into_iter().collect()));
+
+    // Add live derived rows AND a dead derived row that must be ignored.
+    let derived_pred = id("urn:ordP");
+    let live_derived = [id("urn:i9"), derived_pred, id("urn:DeltaSub")];
+    let dead_derived = [id("urn:i9"), id("urn:deletedPred"), id("urn:i8")];
+    graph.add_batch([live_derived, dead_derived]);
+    assert!(graph.kill(&dead_derived).unwrap());
+
+    let vocab = Vocab {
+        schema: [sub_class_of].into_iter().collect(),
+        meta: [owl_class].into_iter().collect(),
+    };
+    let rules = vec![
+        CRule {
+            name: "crit-const-rule".into(),
+            nvars: 2,
+            atoms: vec![Atom {
+                s: Slot::Var(0),
+                p: Slot::Const(ord_p),
+                o: Slot::Const(crit_const),
+            }],
+            builtins: vec![],
+            head: vec![CHead::Triple(
+                Slot::Var(0),
+                Slot::Const(sub_class_of),
+                Slot::Var(1),
+            )],
+        },
+        declaration_rule(),
+    ];
+
+    let (o_crit, o_schema, o_facts) =
+        oracle_collect_abstract(&rules, &vocab, &terms, &graph, rdf_type, 1 << 14);
+    let (i_crit, i_schema, i_facts, outcome) = indexed_collect_abstract(
+        &rules,
+        &vocab,
+        &terms,
+        &graph,
+        rdf_type,
+        1 << 14,
+        MAX_INDEXED_PROBES,
+    );
+    assert_eq!(outcome, PassOutcome::Complete);
+    assert_eq!(i_crit, o_crit);
+    assert_eq!(i_schema, o_schema);
+    assert_eq!(i_facts, o_facts);
+
+    // Confirm deleted/hidden predicates and deleted classes are absent, while delta-only
+    // ones are present.
+    assert!(!i_facts.iter().any(|f| f[1] == Some(id("urn:deletedPred"))));
+    assert!(!i_facts.iter().any(|f| f[1] == Some(hidden_pred)));
+    assert!(
+        !i_facts
+            .iter()
+            .any(|f| f[1] == Some(rdf_type) && f[2] == Some(id("urn:OnlyDeletedClass")))
+    );
+    assert!(
+        i_facts
+            .iter()
+            .any(|f| f[1] == Some(id("urn:deltaOnlyPred")))
+    );
+    assert!(
+        i_facts
+            .iter()
+            .any(|f| f[1] == Some(rdf_type) && f[2] == Some(id("urn:DeltaOnlyClass")))
+    );
+}
+
+#[test]
+fn refine_schema_indexed_matches_oracle_on_named_graph_subsets() {
+    use sparkles_core::store::{Store, StoreOptions};
+
+    let store = Store::in_memory(StoreOptions::default());
+    {
+        let mut txn = store.write();
+        let mut labels = Default::default();
+        let quad = |s: &str, p: &str, o: &str, g: Option<&str>| {
+            oxrdf::Quad::new(
+                oxrdf::NamedNode::new_unchecked(s),
+                oxrdf::NamedNode::new_unchecked(p),
+                oxrdf::NamedNode::new_unchecked(o),
+                match g {
+                    Some(iri) => oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(iri)),
+                    None => oxrdf::GraphName::DefaultGraph,
+                },
+            )
+        };
+        for q in [
+            // Graph g1
+            quad(
+                "urn:C1",
+                "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+                "urn:Base",
+                Some("urn:g1"),
+            ),
+            quad(
+                "urn:x1",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "urn:C1",
+                Some("urn:g1"),
+            ),
+            quad("urn:x1", "urn:p_g1", "urn:y1", Some("urn:g1")),
+            quad("urn:x1", "urn:p_shared", "urn:C1", Some("urn:g1")),
+            // Graph g2 (excluded in g1-only and g1+g3 views)
+            quad(
+                "urn:C2",
+                "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+                "urn:Base",
+                Some("urn:g2"),
+            ),
+            quad(
+                "urn:x2",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "urn:C2",
+                Some("urn:g2"),
+            ),
+            quad("urn:x2", "urn:p_g2_only", "urn:y2", Some("urn:g2")),
+            quad("urn:x2", "urn:p_g2_crit", "urn:C1", Some("urn:g2")),
+            // Graph g3
+            quad("urn:x1", "urn:p_shared", "urn:C1", Some("urn:g3")),
+            quad("urn:x3", "urn:p_g3", "urn:y3", Some("urn:g3")),
+            // Default graph
+            quad("urn:d1", "urn:p_default", "urn:d2", None),
+        ] {
+            let enc = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.insert(enc).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let snap = store.snapshot();
+    let id = |iri: &str| snap.lookup_iri(iri).unwrap();
+    let rdf_type = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#type").0;
+    let sub_class_of = id("http://www.w3.org/2000/01/rdf-schema#subClassOf").0;
+    let terms = Terms::new(snap.clone());
+    let vocab = Vocab {
+        schema: [sub_class_of].into_iter().collect(),
+        meta: FxHashSet::default(),
+    };
+    let rules = vec![declaration_rule()];
+
+    for graphs in [
+        vec![id("urn:g1")],
+        vec![id("urn:g1"), id("urn:g3")],
+        vec![Id::DEFAULT_GRAPH],
+    ] {
+        let base = Arc::new(crate::facts::Base::new(snap.clone(), &graphs).unwrap());
+        let graph = crate::graph::Graph::with_base(base);
+        let (o_crit, o_schema, o_facts) =
+            oracle_collect_abstract(&rules, &vocab, &terms, &graph, rdf_type, 1 << 14);
+        let (i_crit, i_schema, i_facts, outcome) = indexed_collect_abstract(
+            &rules,
+            &vocab,
+            &terms,
+            &graph,
+            rdf_type,
+            1 << 14,
+            MAX_INDEXED_PROBES,
+        );
+        assert_eq!(outcome, PassOutcome::Complete);
+        assert_eq!(i_crit, o_crit);
+        assert_eq!(i_schema, o_schema);
+        assert_eq!(i_facts, o_facts);
+    }
+}
+
+#[test]
+fn refine_schema_indexed_witness_cap_is_conservative_and_probe_cap_falls_back() {
+    use sparkles_core::store::{Store, StoreOptions};
+
+    let store = Store::in_memory(StoreOptions::default());
+    {
+        let mut txn = store.write();
+        let mut labels = Default::default();
+        let quad = |s: &str, p: &str, o: &str| {
+            oxrdf::Quad::new(
+                oxrdf::NamedNode::new_unchecked(s),
+                oxrdf::NamedNode::new_unchecked(p),
+                oxrdf::NamedNode::new_unchecked(o),
+                oxrdf::GraphName::DefaultGraph,
+            )
+        };
+        // > WITNESS_SCAN_LIMIT (64) triples of `urn:critOnlyPred` all having critical
+        // object `urn:CritObj`, so Pass 2's witness check hits WITNESS_SCAN_LIMIT and
+        // conservatively emits `[None, Some(urn:critOnlyPred), None]`.
+        for i in 0..80u64 {
+            let q = quad(&format!("urn:s{i}"), "urn:critOnlyPred", "urn:CritObj");
+            let enc = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.insert(enc).unwrap();
+        }
+        // > WITNESS_SCAN_LIMIT (64) triples of `urn:lateWitnessPred` with critical object
+        // `urn:CritObj`, followed by a non-critical witness after row 64.
+        for i in 0..70u64 {
+            let q = quad(
+                &format!("urn:ls{i:03}"),
+                "urn:lateWitnessPred",
+                "urn:CritObj",
+            );
+            let enc = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.insert(enc).unwrap();
+        }
+        let late_q = quad("urn:z_late_subj", "urn:lateWitnessPred", "urn:z_late_obj");
+        let enc = txn.encode_quad(&late_q, &mut labels).unwrap();
+        txn.insert(enc).unwrap();
+        // Plus a normal schema triple.
+        let sq = quad(
+            "urn:CritObj",
+            "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+            "urn:Top",
+        );
+        let enc = txn.encode_quad(&sq, &mut labels).unwrap();
+        txn.insert(enc).unwrap();
+        txn.commit().unwrap();
+    }
+
+    let snap = store.snapshot();
+    let id = |iri: &str| snap.lookup_iri(iri).unwrap().0;
+    let terms = Terms::new(snap.clone());
+    let rdf_type = terms
+        .id_for(&oxrdf::Term::NamedNode(
+            oxrdf::vocab::rdf::TYPE.into_owned(),
+        ))
+        .unwrap();
+    let sub_class_of = id("http://www.w3.org/2000/01/rdf-schema#subClassOf");
+    let crit_only_pred = id("urn:critOnlyPred");
+    let late_witness_pred = id("urn:lateWitnessPred");
+    let vocab = Vocab {
+        schema: [sub_class_of].into_iter().collect(),
+        meta: FxHashSet::default(),
+    };
+    let base = Arc::new(crate::facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap());
+    let graph = crate::graph::Graph::with_base(base);
+
+    let (o_crit, o_schema, o_facts) =
+        oracle_collect_abstract(&[], &vocab, &terms, &graph, rdf_type, 1 << 14);
+    let (i_crit, i_schema, i_facts, outcome) = indexed_collect_abstract(
+        &[],
+        &vocab,
+        &terms,
+        &graph,
+        rdf_type,
+        1 << 14,
+        MAX_INDEXED_PROBES,
+    );
+    assert_eq!(outcome, PassOutcome::Complete);
+    assert_eq!(i_crit, o_crit);
+    assert_eq!(i_schema, o_schema);
+    // Soundness invariant: indexed facts MUST be a superset of oracle facts.
+    assert!(
+        o_facts.is_subset(&i_facts),
+        "missing oracle facts: {:?}",
+        o_facts.difference(&i_facts).collect::<Vec<_>>()
+    );
+    // Explicitly assert conservative wildcard emission on `urn:critOnlyPred` (which has
+    // no non-critical witness in the oracle).
+    assert!(!o_facts.contains(&[None, Some(crit_only_pred), None]));
+    assert!(i_facts.contains(&[None, Some(crit_only_pred), None]));
+    // Explicitly assert the late non-critical witness after row 64 is emitted by both.
+    assert!(o_facts.contains(&[None, Some(late_witness_pred), None]));
+    assert!(i_facts.contains(&[None, Some(late_witness_pred), None]));
+
+    // Probe cap exceeded -> clean FallbackScan.
+    let (_, _, _, fb_outcome) =
+        indexed_collect_abstract(&[], &vocab, &terms, &graph, rdf_type, 1 << 14, 1);
+    assert_eq!(fb_outcome, PassOutcome::FallbackScan);
+}
+
+#[test]
+fn refine_schema_indexed_handles_local_ids_in_snapshot_overlay() {
+    use sparkles_core::store::{Store, StoreOptions};
+
+    let store = Store::in_memory(StoreOptions::default());
+    {
+        let mut txn = store.write();
+        let mut labels = Default::default();
+        let quad = |s: &str, p: &str, o: &str| {
+            oxrdf::Quad::new(
+                oxrdf::NamedNode::new_unchecked(s),
+                oxrdf::NamedNode::new_unchecked(p),
+                oxrdf::NamedNode::new_unchecked(o),
+                oxrdf::GraphName::DefaultGraph,
+            )
+        };
+        for q in [
+            quad(
+                "urn:list",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil",
+            ),
+            quad("urn:s", "urn:p", "urn:o"),
+            quad("urn:s", "urn:q", "urn:o"),
+            quad(
+                "urn:Sub",
+                "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+                "urn:Super",
+            ),
+        ] {
+            let enc = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.insert(enc).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let base_snap = store.snapshot();
+    let id = |iri: &str| base_snap.lookup_iri(iri).unwrap();
+    let terms_base = Terms::new(base_snap.clone());
+    let rdf_first = Id(terms_base.rdf_first);
+    let local_val = Id::local(42);
+    let overlay_quads = [
+        [id("urn:list"), rdf_first, local_val, Id::DEFAULT_GRAPH],
+        [id("urn:s"), id("urn:p"), local_val, Id::DEFAULT_GRAPH],
+        [local_val, id("urn:q"), id("urn:o"), Id::DEFAULT_GRAPH],
+    ];
+    let snap = Arc::new(base_snap.with_overlay(&overlay_quads, false).unwrap());
+    let terms = Terms::new(snap.clone());
+    let rdf_type = terms
+        .id_for(&oxrdf::Term::NamedNode(
+            oxrdf::vocab::rdf::TYPE.into_owned(),
+        ))
+        .unwrap();
+    let vocab = Vocab {
+        schema: [id("http://www.w3.org/2000/01/rdf-schema#subClassOf").0]
+            .into_iter()
+            .collect(),
+        meta: FxHashSet::default(),
+    };
+    let base = Arc::new(crate::facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap());
+    let graph = crate::graph::Graph::with_base(base);
+
+    let (o_crit, o_schema, o_facts) =
+        oracle_collect_abstract(&[], &vocab, &terms, &graph, rdf_type, 1 << 14);
+    let (i_crit, i_schema, i_facts, outcome) = indexed_collect_abstract(
+        &[],
+        &vocab,
+        &terms,
+        &graph,
+        rdf_type,
+        1 << 14,
+        MAX_INDEXED_PROBES,
+    );
+    assert_eq!(outcome, PassOutcome::Complete);
+    assert!(i_crit.contains(&local_val.0));
+    assert_eq!(i_crit, o_crit);
+    assert_eq!(i_schema, o_schema);
+    assert_eq!(i_facts, o_facts);
+    assert!(i_facts.contains(&[None, Some(id("urn:p").0), Some(local_val.0)]));
+    assert!(i_facts.contains(&[Some(local_val.0), Some(id("urn:q").0), None]));
+}
+
+#[test]
+fn refine_schema_indexed_bounds_excluded_graph_raw_scans_and_honors_cancel() {
+    use sparkles_core::store::{Store, StoreOptions};
+
+    let store = Store::in_memory(StoreOptions::default());
+    {
+        let mut txn = store.write();
+        let mut labels = Default::default();
+        let quad = |s: &str, p: &str, o: &str, g: &str| {
+            oxrdf::Quad::new(
+                oxrdf::NamedNode::new_unchecked(s),
+                oxrdf::NamedNode::new_unchecked(p),
+                oxrdf::NamedNode::new_unchecked(o),
+                oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(g)),
+            )
+        };
+        // Small target graphs g1 and g2 (5 triples each).
+        for i in 0..5u64 {
+            let q1 = quad(&format!("urn:gs{i}"), "urn:g1Pred", "urn:go", "urn:g1");
+            let enc1 = txn.encode_quad(&q1, &mut labels).unwrap();
+            txn.insert(enc1).unwrap();
+            let q2 = quad(&format!("urn:gs{i}"), "urn:g2Pred", "urn:go", "urn:g2");
+            let enc2 = txn.encode_quad(&q2, &mut labels).unwrap();
+            txn.insert(enc2).unwrap();
+        }
+        // Large target graph g_large (5,000 triples > WITNESS_RAW_LIMIT = 4,096) so
+        // `total_raw_limit` (5,000) exceeds `WITNESS_RAW_LIMIT` (4,096).
+        for i in 0..5_000u64 {
+            let q = quad(
+                &format!("urn:ls{i}"),
+                "urn:gLargePred",
+                "urn:lo",
+                "urn:g_large",
+            );
+            let enc = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.insert(enc).unwrap();
+        }
+        // Excluded graph with 6,000 triples on `urn:excludedOnlyPred`.
+        for i in 0..6_000u64 {
+            let q = quad(
+                &format!("urn:ex{i}"),
+                "urn:excludedOnlyPred",
+                "urn:exo",
+                "urn:g_excluded",
+            );
+            let enc = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.insert(enc).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let snap = store.snapshot();
+    let id = |iri: &str| snap.lookup_iri(iri).unwrap();
+    let terms = Terms::new(snap.clone());
+    let rdf_type = terms
+        .id_for(&oxrdf::Term::NamedNode(
+            oxrdf::vocab::rdf::TYPE.into_owned(),
+        ))
+        .unwrap();
+    let vocab = Vocab {
+        schema: FxHashSet::default(),
+        meta: FxHashSet::default(),
+    };
+    let cancel = AtomicBool::new(false);
+
+    // 1) Single-graph small subset hits total_raw_limit -> FallbackScan.
+    let base_g1 = Arc::new(crate::facts::Base::new(snap.clone(), &[id("urn:g1")]).unwrap());
+    let graph_g1 = crate::graph::Graph::with_base(base_g1);
+    let mut facts = Vec::new();
+    let mut seen = FxHashSet::default();
+    let outcome = collect_pass2_indexed(
+        &graph_g1,
+        &vocab,
+        &terms,
+        rdf_type,
+        1 << 14,
+        MAX_INDEXED_PROBES,
+        &cancel,
+        &FxHashSet::default(),
+        &mut facts,
+        &mut seen,
+    )
+    .unwrap();
+    assert_eq!(outcome, PassOutcome::FallbackScan);
+
+    // 2) Multi-graph small subset [g1, g2] also hits total_raw_limit -> FallbackScan,
+    // and per-graph GSPO full-scan fallback excludes g_excluded and g_large.
+    let base_multi =
+        Arc::new(crate::facts::Base::new(snap.clone(), &[id("urn:g1"), id("urn:g2")]).unwrap());
+    let graph_multi = crate::graph::Graph::with_base(base_multi);
+    let mut m_facts = Vec::new();
+    let mut m_seen = FxHashSet::default();
+    let m_outcome = collect_pass2_indexed(
+        &graph_multi,
+        &vocab,
+        &terms,
+        rdf_type,
+        1 << 14,
+        MAX_INDEXED_PROBES,
+        &cancel,
+        &FxHashSet::default(),
+        &mut m_facts,
+        &mut m_seen,
+    )
+    .unwrap();
+    assert_eq!(m_outcome, PassOutcome::FallbackScan);
+    m_facts.clear();
+    m_seen.clear();
+    assert!(
+        collect_pass2_full_scan(
+            &graph_multi,
+            rdf_type,
+            1 << 14,
+            &cancel,
+            &FxHashSet::default(),
+            &mut m_facts,
+            &mut m_seen,
+        )
+        .unwrap()
+    );
+    assert!(m_seen.contains(&[None, Some(id("urn:g1Pred").0), None]));
+    assert!(m_seen.contains(&[None, Some(id("urn:g2Pred").0), None]));
+    assert!(!m_seen.contains(&[None, Some(id("urn:excludedOnlyPred").0), None]));
+    assert!(!m_seen.contains(&[None, Some(id("urn:gLargePred").0), None]));
+
+    // 3) Per-witness raw-row cap (`WITNESS_RAW_LIMIT = 4096`) triggers BEFORE
+    // `total_raw_limit` (5,000) on `g_large`: stops probing `urn:excludedOnlyPred` at
+    // 4,096 raw rows and conservatively emits `[None, Some(excludedOnlyPred), None]`.
+    let base_large = Arc::new(crate::facts::Base::new(snap.clone(), &[id("urn:g_large")]).unwrap());
+    let graph_large = crate::graph::Graph::with_base(base_large);
+    let mut l_facts = Vec::new();
+    let mut l_seen = FxHashSet::default();
+    let l_outcome = collect_pass2_indexed(
+        &graph_large,
+        &vocab,
+        &terms,
+        rdf_type,
+        1 << 14,
+        MAX_INDEXED_PROBES,
+        &cancel,
+        &FxHashSet::default(),
+        &mut l_facts,
+        &mut l_seen,
+    )
+    .unwrap();
+    assert_eq!(l_outcome, PassOutcome::Complete);
+    assert!(l_seen.contains(&[None, Some(id("urn:gLargePred").0), None]));
+    assert!(l_seen.contains(&[None, Some(id("urn:excludedOnlyPred").0), None]));
+
+    // 4) Cancellation aborts both indexed and GSPO full-scan paths cleanly.
+    let cancelled = AtomicBool::new(true);
+    let mut c_facts = Vec::new();
+    let mut c_seen = FxHashSet::default();
+    let c_outcome = collect_pass2_indexed(
+        &graph_g1,
+        &vocab,
+        &terms,
+        rdf_type,
+        1 << 14,
+        MAX_INDEXED_PROBES,
+        &cancelled,
+        &FxHashSet::default(),
+        &mut c_facts,
+        &mut c_seen,
+    )
+    .unwrap();
+    assert_eq!(c_outcome, PassOutcome::Aborted);
+    assert!(
+        !collect_pass2_full_scan(
+            &graph_multi,
+            rdf_type,
+            1 << 14,
+            &cancelled,
+            &FxHashSet::default(),
+            &mut c_facts,
+            &mut c_seen,
+        )
+        .unwrap()
+    );
+}
