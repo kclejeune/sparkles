@@ -980,9 +980,12 @@ fn whole_inner(
         return Ok((out, false));
     }
     let has_observable_agg_expr = aggs.iter().any(|(_, a)| {
-        a.expr
-            .as_ref()
-            .is_some_and(|expr| crate::sparql::exprcache::observable(ctx, expr).is_some())
+        a.fold.is_none()
+            && a.registered.is_none()
+            && a.expr.as_ref().is_some_and(|expr| {
+                !matches!(expr, Expr::Var(_))
+                    && crate::sparql::exprcache::observable(ctx, expr).is_some()
+            })
     });
     if !keys.is_empty()
         && table.sorted.starts_with(keys)
@@ -994,6 +997,7 @@ fn whole_inner(
     }
     if eager
         && !only_counts
+        && !has_observable_agg_expr
         && table.len >= super::par::PAR_GROUP_THRESHOLD
         && table.len <= u32::MAX as usize
         && rayon::current_num_threads() > 1
@@ -2171,10 +2175,9 @@ mod tests {
         ];
 
         // 1. Tight 1,200 KiB cap + spill enabled on 20,000 singleton groups:
-        //    - On 1 thread, skipping `whole_sorted_runs` routes to baseline `Grouping::add`,
-        //      which admits groups before `compute_column` and refuses with 0 callback calls.
-        //    - On 4 threads, baseline `par.rs` evaluates `compute_column` at most once
-        //      (never double-evaluating on sequential fallback) before refusing.
+        //    Both 1-thread and 4-thread skip `whole_sorted_runs` and `par::whole` for
+        //    observable `Source::Expr` arguments, routing to sequential `Grouping::add`
+        //    which refuses on memory BEFORE calling `compute_column` (0 callback calls).
         let spill_dir = tempfile::tempdir().unwrap();
         let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
             dir: spill_dir.path().to_path_buf(),
@@ -2188,52 +2191,78 @@ mod tests {
             .num_threads(1)
             .build()
             .unwrap();
-        let mut obs_seq_ctx = Ctx::new(snap.clone());
-        let ok_var = obs_seq_ctx.var("k");
-        let ov_var = obs_seq_ctx.var("v");
-        debug_assert_eq!((ok_var, ov_var), (0, 1));
-        obs_seq_ctx.calls_extensions = true;
-        obs_seq_ctx.extension_failure = Some(Default::default());
-        obs_seq_ctx.mem_limit = 1_200 * 1024;
-        obs_seq_ctx.spill = Some(Arc::new(spill.query(None)));
-        let obs_seq_ctx = Arc::new(obs_seq_ctx);
-        obs_seq_ctx.attach_owner();
-        let obs_seq_err = pool1
-            .install(|| whole(&obs_seq_ctx, &t, &[0], &obs_aggs, true, true, &mut report))
-            .unwrap_err();
-        assert!(
-            memory_refused(&obs_seq_err),
-            "expected memory refusal, got {obs_seq_err:?}"
-        );
+        for (threads, pool) in [(1usize, &pool1), (4usize, &pool4)] {
+            let mut obs_spill_ctx = Ctx::new(snap.clone());
+            let ok_var = obs_spill_ctx.var("k");
+            let ov_var = obs_spill_ctx.var("v");
+            debug_assert_eq!((ok_var, ov_var), (0, 1));
+            obs_spill_ctx.calls_extensions = true;
+            obs_spill_ctx.extension_failure = Some(Default::default());
+            obs_spill_ctx.mem_limit = 1_200 * 1024;
+            obs_spill_ctx.spill = Some(Arc::new(spill.query(None)));
+            let obs_spill_ctx = Arc::new(obs_spill_ctx);
+            obs_spill_ctx.attach_owner();
+            let obs_err = pool
+                .install(|| whole(&obs_spill_ctx, &t, &[0], &obs_aggs, true, true, &mut report))
+                .unwrap_err();
+            assert!(
+                memory_refused(&obs_err),
+                "expected memory refusal on {threads} threads, got {obs_err:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                0,
+                "volatile callback must not run before eager memory refusal on {threads} threads"
+            );
+        }
+
+        // 2. Full spilling Grouping retry after eager refusal evaluates the volatile
+        //    callback strictly once per input row (20,000 calls across all passes).
+        let mut obs_retry_ctx = Ctx::new(snap.clone());
+        let ok_var_r = obs_retry_ctx.var("k");
+        let ov_var_r = obs_retry_ctx.var("v");
+        debug_assert_eq!((ok_var_r, ov_var_r), (0, 1));
+        obs_retry_ctx.calls_extensions = true;
+        obs_retry_ctx.extension_failure = Some(Default::default());
+        obs_retry_ctx.mem_limit = 2 << 20;
+        obs_retry_ctx.spill = Some(Arc::new(spill.query(None)));
+        let obs_retry_ctx = Arc::new(obs_retry_ctx);
+        obs_retry_ctx.attach_owner();
+        let out_vars = [0u32, 10, 11];
+        let mut spilling =
+            Grouping::new(&obs_retry_ctx, &[0], &obs_aggs, &t.vars, true, true).unwrap();
+        spilling.start_pass(&obs_retry_ctx);
+        spilling.add(&obs_retry_ctx, &t, &mut report).unwrap();
+        spilling.end_input().unwrap();
+        let mut total_emitted = 0usize;
+        loop {
+            while let Some(batch) = spilling.output(&obs_retry_ctx, &out_vars, 4_096).unwrap() {
+                total_emitted += batch.len;
+            }
+            let Some(mut reader) = spilling.next_pass(&obs_retry_ctx).unwrap() else {
+                break;
+            };
+            spilling.start_pass(&obs_retry_ctx);
+            while let Some((cols, len)) = reader.next_frame().unwrap() {
+                let chunk = Table {
+                    vars: t.vars.clone(),
+                    cols,
+                    len,
+                    sorted: Vec::new(),
+                };
+                spilling.add(&obs_retry_ctx, &chunk, &mut report).unwrap();
+            }
+            spilling.end_input().unwrap();
+        }
+        assert_eq!(total_emitted, 20_000);
+        assert!(spilling.spilled > 0, "expected spilling passes");
         assert_eq!(
             calls.load(Ordering::Relaxed),
-            0,
-            "sequential baseline must refuse before invoking volatile callback when spill is enabled"
+            20_000,
+            "spilling retry must evaluate volatile callback strictly once per input row"
         );
 
-        let mut obs_par_ctx = Ctx::new(snap.clone());
-        let ok_var_p = obs_par_ctx.var("k");
-        let ov_var_p = obs_par_ctx.var("v");
-        debug_assert_eq!((ok_var_p, ov_var_p), (0, 1));
-        obs_par_ctx.calls_extensions = true;
-        obs_par_ctx.extension_failure = Some(Default::default());
-        obs_par_ctx.mem_limit = 1_200 * 1024;
-        obs_par_ctx.spill = Some(Arc::new(spill.query(None)));
-        let obs_par_ctx = Arc::new(obs_par_ctx);
-        obs_par_ctx.attach_owner();
-        let obs_par_err = pool4
-            .install(|| whole(&obs_par_ctx, &t, &[0], &obs_aggs, true, true, &mut report))
-            .unwrap_err();
-        assert!(
-            memory_refused(&obs_par_err),
-            "expected memory refusal, got {obs_par_err:?}"
-        );
-        assert!(
-            calls.load(Ordering::Relaxed) <= 20_000,
-            "volatile callback must never be evaluated more than once per row"
-        );
-
-        // 2. Fitting budget on 20,000 singleton groups: callback runs strictly once per row.
+        // 3. Fitting budget on 20,000 singleton groups: callback runs strictly once per row.
         calls.store(0, Ordering::Relaxed);
         let mut obs_ok_ctx = Ctx::new(snap.clone());
         let ok_var2 = obs_ok_ctx.var("k");
