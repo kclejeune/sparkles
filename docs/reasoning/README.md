@@ -223,6 +223,7 @@ Sparkles reads openCAESAR's OWL 2 exports from files or named graphs (following 
 |---|---|
 | Materialization, imports, RDFS on read, and query-time reasoning | [Input graphs and imports](../API.md#input-graphs-and-imports), [RDFS on read](../API.md#rdfs-on-read), [Query-time reasoning](../API.md#query-time-reasoning) |
 | Explanations, entailment diffs, and minimal justifications | [Explanations](../API.md#explanations), [Entailment diffs](../API.md#entailment-diffs), [Minimal justifications](../API.md#minimal-justifications) |
+| Reasoning and classification fast paths | [Reasoning and OWL classification fast paths](../internals/OPTIMIZATIONS.md#reasoning-and-owl-classification-fast-paths) |
 | SHACL Compact Syntax, ShEx, and ontology API | [SHACLC](../API.md#shacl-compact-syntax-shaclc), [ShEx validation](../API.md#shex-validation), [Ontology](../API.md#ontology) |
 | Schema discovery, profiles, and drafted shapes | [Constraints layer](../API.md#constraints-layer), [Schema from statistics](../API.md#schema-reports-from-statistics), [Class profiles](../API.md#class-profiles), [Drafted shapes](../API.md#drafted-shapes) |
 

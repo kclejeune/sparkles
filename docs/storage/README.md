@@ -162,6 +162,7 @@ Moving a tracked entry requires atomic no-replace rename on Linux, macOS or Wind
 |---|---|
 | CLI commands, `git`, `vocab-index`, and database integrity checks | [Command-line tools](../USAGE.md#command-line-tools), [Checking a database](../USAGE.md#checking-a-database) |
 | Memory caches, warm-up, and I/O profiling | [Memory and caches](../USAGE.md#memory-and-caches), [The I/O profile](../API.md#the-io-profile) |
+| Bulk loading and mapping optimizations | [Bulk loading and mapping optimizations](../internals/OPTIMIZATIONS.md#bulk-loading-and-mapping-optimizations) |
 | Tabular CSV/TSV and R2RML/RML/YARRRML imports | [Loading CSV and TSV](../USAGE.md#loading-csv-and-tsv), [Mappings](../USAGE.md#mappings-r2rml-rml-and-yarrrml), [Stored mappings](../API.md#stored-mappings) |
 | Automatic compaction and write previews | [Automatic compaction](../API.md#automatic-compaction), [Write previews](../API.md#write-previews) |
 | Diffs, query diffs, history queries, branches, and RDF Patch | [Diffs](../API.md#diffs-between-commits), [Query diffs](../API.md#comparing-a-query-between-two-states), [History queries](../API.md#history-queries), [Branches](../API.md#branches-and-merges), [RDF Patch](../API.md#applying-rdf-patch) |

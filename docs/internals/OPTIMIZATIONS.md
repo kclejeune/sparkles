@@ -548,3 +548,89 @@ are outside the page cache, such as on the first queries after a restart.
   the heap's worst row, which only improves as rows enter, so it stays rejected. Dates,
   times and durations can form cycles, where a value rejected once ranks ahead of a
   later worst row, so their rows are screened one by one.
+
+
+## Execution, filter and serialization fast paths
+
+These execution and serialization paths target general relational, type-tag and
+representation patterns rather than dataset-specific shapes. Each falls back to exact
+scalar or generic evaluation when its precondition or memory budget does not hold.
+
+* **Integer range and band inequality joins** (`sparql/inequality.rs`). Joins constrained
+  by numeric order or band predicates such as `FILTER(?x <= ?y && ?y <= ?x + k)` sort the
+  probe side and scan only the matching window instead of materializing a quadratic cross
+  product. Non-inline values, mixed datatypes and tight memory caps fall back cleanly to
+  standard join evaluation.
+* **Mandatory-literal and raw-block vocabulary prefiltering** (`sparql/keyfilter.rs`).
+  `CONTAINS`, `STRSTARTS`, `STRENDS` and `REGEX` conjuncts extract mandatory literal runs
+  of at least three bytes and compile a fixed-size raw-byte check over vocabulary blocks.
+  On FSST-compressed blocks, rejecting a block skips decompression for all entries in the
+  block. On small uncompressed front-coded blocks (at most 8 KiB), an adaptive cutoff stops
+  redundant pre-scans if the first 16 blocks yield zero skips while preserving prefiltering
+  on larger blocks and 64 KiB byte-bounded cancellation polling.
+* **Homogeneous columnar filter kernels** (`sparql/colfilter.rs`). Filter expressions over
+  inline-typed columns (integers, booleans and IEEE doubles) evaluate in fixed-size chunks
+  without per-row `Value` boxing when a chunk's tags match the expected inline family. Any
+  chunk containing mixed tags, delta terms or errors falls back to exact scalar evaluation.
+  String-order comparisons (`?x < ?y`) stay on `string_order_mask` ahead of columnar
+  dispatch so vocabulary-ID comparisons incur zero extra ledger operations.
+* **Batched `LATERAL` and correlated `EXISTS`** (`sparql/lateral_batch.rs`). Non-trivial
+  `LATERAL` subqueries (such as per-key top-k `ORDER BY ... LIMIT k`) and correlated
+  `EXISTS` filters group outer bindings and probe the inner plan in batches instead of
+  re-planning per outer row. Simple `LATERAL` patterns without slicing or aggregation
+  continue to decorrelate into direct joins through `lateral::join_equivalent`.
+* **Set-oriented `GRAPH ?g` and hash-set `IN (...)`** (`sparql/exec.rs`, `sparql/expr.rs`).
+  Eligible `GRAPH ?g` algebra executes set-oriented over quad indexes instead of iterating
+  named graphs one by one, and large constant `IN (...)` lists probe a hashed ID set in
+  O(1) per row rather than scanning the list linearly.
+* **Federated `SERVICE` bound-join `VALUES` pushdown** (`sparql/plan.rs`, `sparql/exec.rs`).
+  Correlated `SERVICE` calls batch bound outer keys into `VALUES` clauses on the remote
+  query rather than issuing one HTTP round trip per outer solution.
+* **Bounded per-format `SELECT` serialization cache** (`sparql/results/cache.rs`). Result
+  writers keep a bounded arena and hash table (capped in entries, arena bytes and total
+  heap, and released immediately under memory pressure) that caches escaped JSON, XML, TSV
+  and CSV renderings for snapshot-immutable and inline term IDs so repeated terms are
+  escaped once per query.
+
+## Spatial and full-text optimizations
+
+* **Proven-clean WGS 84 zero-decode k-NN** (`geo/knn.rs`). When a spatial predicate slot is
+  proven clean WGS 84 with no dirty delta overrides and the query geometry fits the vertex
+  limit, nearest-neighbour search ranks candidates directly from index metadata without
+  decoding full geometry payloads.
+* **Precomputed `v3` metrics and complexity-gated spatial joins** (`geo/column.rs`,
+  `geo/join.rs`). Spatial index format `v3` stores precomputed area and envelope metrics in
+  `column.spkg` so area and bounding filters avoid full geometry decoding. Spatial joins
+  dispatch complex polygons (at least 16 vertices) to dual-tree Hilbert R-tree traversal
+  with a bounded per-worker `PreparedCache`, while simple geometries (fewer than 16
+  vertices) take a direct one-tree probe fast path with no prepared-cache allocation and
+  batched candidate-budget accounting. Unindexed fallback scans skip `build_approx` and
+  `EntryMeta` computation that only index construction uses.
+* **Bounded parallel full-text document production** (`text.rs`). Full-text bulk index
+  builds parallelize Tantivy document construction across bounded producer queues with
+  pre-materialization byte admission, keeping peak memory bounded even on multi-MiB
+  literals.
+
+## Bulk loading and mapping optimizations
+
+* **Bounded parallel bulk parsing for compressed N-Triples and N-Quads**
+  (`sparkles-io/src/io.rs`). Bulk loads read decompressed line-aligned chunks on the
+  calling thread under a shared in-flight byte cap and dispatch non-blocking parse tasks to
+  Rayon workers with pooled sinks, falling back to inline streaming when called from inside
+  Rayon or with a single thread.
+* **Mapping parent-table tuple interning** (`sparkles-mapping/src/mapping/exec.rs`). RML
+  and R2RML join mappings intern repeated parent-table tuples so multi-child referencing
+  object maps avoid duplicate term materialization and allocation.
+
+## Reasoning and OWL classification fast paths
+
+* **Constant-predicate `owl:sameAs` specialization** (`sparkles-reasoner/src/equiv.rs`,
+  `tier/join.rs`). Rules and joins whose predicate is statically bound to `owl:sameAs`
+  route directly through the equivalence-class table rather than generic triple probes.
+* **Derived-table cache for query-time reasoning** (`sparkles-reasoner/src/tables.rs`).
+  Derivation-on-demand queries retain bounded derived relation tables across repeated
+  subgoals and requests within a configurable memory budget.
+* **Unit-clause and vacuity shortcuts in OWL classification**
+  (`sparkles-owl/src/classify/dl_clause.rs`, `dl_norm.rs`). Disjunctive and EL saturation
+  bypass full clause-bucket traversal for unit clauses and prune vacuous bottom-filler
+  restrictions directly during normalization.

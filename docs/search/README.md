@@ -78,6 +78,7 @@ GeoSPARQL 1.1 and Apache Jena spatial functions run over an exact per-dataset sp
 | Local index and dictionary commands | [Command-line tools](../USAGE.md#command-line-tools) |
 | Full-text and ontology entity search | [Full-text search](../API.md#full-text-search), [Ontology](../API.md#ontology) |
 | Vector indexes, embeddings on write, and hybrid search | [Vector indexes](../API.md#vector-indexes), [Embeddings on write](../API.md#embeddings-on-write), [Model providers](../API.md#model-providers), [Hybrid search](../API.md#hybrid-text-and-vector-search) |
+| Spatial and full-text optimizations | [Spatial and full-text optimizations](../internals/OPTIMIZATIONS.md#spatial-and-full-text-optimizations) |
 | Path search and graph algorithms | [Path search](../API.md#path-search), [Graph algorithms](../API.md#graph-algorithms) |
 | GeoSPARQL functions, joins, and query rewrite | [GeoSPARQL](../API.md#geosparql), [Hulls and aggregates](../API.md#hulls-aggregates-jena-filter-functions-utm-and-conversion), [Spatial joins and k-NN](../API.md#spatial-joins-and-nearest-neighbours), [Query rewrite](../API.md#query-rewrite-spatialequals-and-rdfs-entailment) |
 
