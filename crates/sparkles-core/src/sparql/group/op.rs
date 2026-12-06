@@ -1527,7 +1527,16 @@ fn whole_sorted_runs(
         .collect::<Result<Vec<Option<Vec<Id>>>>>()?;
     let mut computed_state = Some((computed, expr_scratch));
 
-    if eager && table.len >= super::par::PAR_GROUP_THRESHOLD && rayon::current_num_threads() > 1 {
+    let has_observable_expr = sources.iter().any(|source| match source {
+        Source::Expr(expr) => crate::sparql::exprcache::observable(ctx, expr).is_some(),
+        _ => false,
+    });
+
+    if eager
+        && !has_observable_expr
+        && table.len >= super::par::PAR_GROUP_THRESHOLD
+        && rayon::current_num_threads() > 1
+    {
         let workers = rayon::current_num_threads()
             .min(table.len / crate::sparql::exec::PAR_MIN_LEN)
             .max(1);
@@ -2120,6 +2129,57 @@ mod tests {
         assert_eq!(comp_out.sorted, vec![0]);
         assert_eq!(comp_out.cols[2][0], Id::from_i64(1).unwrap());
         assert_eq!(comp_ctx.live_bytes(), comp_baseline);
+
+        // Observable scalar callback in a computed aggregate argument must run strictly
+        // once per row (skipping the parallel-plus-retry path) even under a tight budget.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let mut desc = crate::sparql::extensions::ScalarDescriptor::new(
+            "urn:test:obs_inc",
+            1..=1,
+            move |_: &crate::sparql::extensions::ScalarContext<'_>,
+                  args: &[oxrdf::Term]|
+                  -> crate::sparql::extensions::ScalarResult {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let Term::Literal(lit) = &args[0] else {
+                    return Ok(Term::Literal(Literal::from(0i64)));
+                };
+                let n: i64 = lit.value().parse().unwrap_or(0);
+                Ok(Term::Literal(Literal::from(n + 1)))
+            },
+        )
+        .unwrap();
+        desc.volatility = crate::sparql::extensions::Volatility::Volatile;
+        let desc = Arc::new(desc);
+
+        let mut obs_ctx = Ctx::new(snap.clone());
+        let ok_var = obs_ctx.var("k");
+        let ov_var = obs_ctx.var("v");
+        debug_assert_eq!((ok_var, ov_var), (0, 1));
+        obs_ctx.calls_extensions = true;
+        obs_ctx.extension_failure = Some(Default::default());
+        obs_ctx.mem_limit = 1_200 * 1024;
+        let obs_ctx = Arc::new(obs_ctx);
+        obs_ctx.attach_owner();
+        let obs_aggs = vec![
+            (10, make_agg(AggregateFunction::Count, None, false)),
+            (
+                11,
+                make_agg(
+                    AggregateFunction::Sum,
+                    Some(Expr::Call(
+                        crate::sparql::expr::Func::Registered(desc),
+                        vec![Expr::Var(1)],
+                    )),
+                    false,
+                ),
+            ),
+        ];
+        let obs_out = pool4
+            .install(|| whole(&obs_ctx, &comp_t, &[0], &obs_aggs, true, true, &mut report))
+            .unwrap();
+        assert_eq!(obs_out.len, 16_385);
+        assert_eq!(calls.load(Ordering::Relaxed), 16_385);
 
         // NaN canonicalization in sorted-run fast path: [INF, -INF] must produce the exact
         // same canonical NaN Id as the generic hash path.

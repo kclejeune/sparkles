@@ -693,29 +693,37 @@ pub fn retractable(agg: &Agg, row_width: usize) -> Result<Box<dyn Accumulator>> 
 }
 
 /// Whether `into` contains an out-of-bounds (`>= limit`) or repeated destination.
-fn has_invalid_or_duplicate_dest(into: &[u32], limit: usize) -> bool {
+/// Polls `ctx.check()` every 4,096 entries on large inputs.
+fn has_invalid_or_duplicate_dest(ctx: &Ctx, into: &[u32], limit: usize) -> Result<bool> {
     if into.len() <= 1 {
-        return into.first().is_some_and(|&to| to as usize >= limit);
+        return Ok(into.first().is_some_and(|&to| to as usize >= limit));
     }
     if limit <= 4_096 {
         let mut seen = [0u64; 64];
         for &to in into {
             let idx = to as usize;
             if idx >= limit {
-                return true;
+                return Ok(true);
             }
             let bit = 1u64 << (idx & 63);
             let word = &mut seen[idx >> 6];
             if (*word & bit) != 0 {
-                return true;
+                return Ok(true);
             }
             *word |= bit;
         }
-        false
+        Ok(false)
     } else {
         let mut seen = FxHashSet::with_capacity_and_hasher(into.len(), Default::default());
-        into.iter()
-            .any(|&to| to as usize >= limit || !seen.insert(to))
+        for (i, &to) in into.iter().enumerate() {
+            if i.is_multiple_of(4_096) {
+                ctx.check()?;
+            }
+            if to as usize >= limit || !seen.insert(to) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -1055,7 +1063,17 @@ impl Running {
     /// transitions `SUM`/`AVG` to `HardError` while adding to both `rows` and `errs`.
     pub(super) fn add_undef_counts(&mut self, ctx: &Ctx, undef_counts: &[u64]) -> Result<()> {
         debug_assert_eq!(self.len(), undef_counts.len());
-        if undef_counts.iter().all(|&c| c == 0) {
+        let mut any_nonzero = false;
+        for (i, &c) in undef_counts.iter().enumerate() {
+            if i.is_multiple_of(4_096) {
+                ctx.check()?;
+            }
+            if c != 0 {
+                any_nonzero = true;
+                break;
+            }
+        }
+        if !any_nonzero {
             return Ok(());
         }
         if matches!(
@@ -1113,7 +1131,7 @@ impl Running {
         }
         match (&mut self.storage, &mut other.storage) {
             (RunningStorage::IntSum(a), RunningStorage::IntSum(b)) => {
-                if has_invalid_or_duplicate_dest(into, a.len()) {
+                if has_invalid_or_duplicate_dest(ctx, into, a.len())? {
                     return Err(Error::unsupported("this aggregate cannot be merged"));
                 }
                 let mut all_fit_i64 = true;
@@ -1148,7 +1166,7 @@ impl Running {
                 // At least one group overflows i64 (still fits in i128): promote and merge.
             }
             (RunningStorage::DoubleSum(a), RunningStorage::DoubleSum(b)) => {
-                if has_invalid_or_duplicate_dest(into, a.len()) {
+                if has_invalid_or_duplicate_dest(ctx, into, a.len())? {
                     return Err(Error::unsupported("this aggregate cannot be merged"));
                 }
                 for (i, (r, &to)) in b.iter().zip(into).enumerate() {
@@ -1628,7 +1646,7 @@ impl Accumulator for Running {
             .as_any()
             .downcast_mut::<Running>()
             .expect("an accumulator of the same kind");
-        if other.len() != into.len() || has_invalid_or_duplicate_dest(into, self.len()) {
+        if other.len() != into.len() || has_invalid_or_duplicate_dest(ctx, into, self.len())? {
             return Err(Error::unsupported("this aggregate cannot be merged"));
         }
         match (&mut self.storage, &mut other.storage) {
@@ -1753,7 +1771,10 @@ impl Accumulator for Running {
             unreachable!("promoted to Generic")
         };
         if is_best {
-            for (from, &to) in other.payload.iter().zip(into) {
+            for (i, (from, &to)) in other.payload.iter().zip(into).enumerate() {
+                if i.is_multiple_of(4_096) {
+                    ctx.check()?;
+                }
                 let held = &mut self.payload[to as usize];
                 if *from > *held {
                     let delta = *from - *held;
@@ -1768,7 +1789,10 @@ impl Accumulator for Running {
         }
         if self.track && is_sum {
             let mut need_total = 0u64;
-            for (state, &to) in rs.iter().zip(into) {
+            for (i, (state, &to)) in rs.iter().zip(into).enumerate() {
+                if i.is_multiple_of(4_096) {
+                    ctx.check()?;
+                }
                 let held_now = ls[to as usize].merged_sum_heap_bytes(state);
                 let held = self.payload.get(to as usize).copied().unwrap_or(0);
                 if held_now > held {
@@ -1780,7 +1804,10 @@ impl Accumulator for Running {
                 if self.payload.len() < ls.len() {
                     self.payload.resize(ls.len(), 0);
                 }
-                for (state, &to) in rs.iter().zip(into) {
+                for (i, (state, &to)) in rs.iter().zip(into).enumerate() {
+                    if i.is_multiple_of(4_096) {
+                        ctx.check()?;
+                    }
                     let held_now = ls[to as usize].merged_sum_heap_bytes(state);
                     let held = &mut self.payload[to as usize];
                     if held_now > *held {
@@ -1790,7 +1817,10 @@ impl Accumulator for Running {
                 self.growth = self.growth.saturating_add(need_total);
             }
         }
-        for (state, &to) in std::mem::take(rs).into_iter().zip(into) {
+        for (i, (state, &to)) in std::mem::take(rs).into_iter().zip(into).enumerate() {
+            if i.is_multiple_of(4_096) {
+                ctx.check()?;
+            }
             let merged = ls[to as usize].merge(ctx, &self.agg, state);
             debug_assert!(merged, "validated by can_merge");
             if self.track && is_sum {
@@ -3944,7 +3974,7 @@ impl Accumulator for Concat {
             .downcast_mut::<Concat>()
             .expect("an accumulator of the same kind");
         if other.groups.len() != into.len()
-            || has_invalid_or_duplicate_dest(into, self.groups.len())
+            || has_invalid_or_duplicate_dest(ctx, into, self.groups.len())?
         {
             return Err(Error::unsupported("this aggregate cannot be merged"));
         }
