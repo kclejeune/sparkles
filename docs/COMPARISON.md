@@ -9,7 +9,7 @@ what each engine has that Sparkles lacks and the places where Sparkles departs f
 and QLever on purpose. [ARCHITECTURE.md](ARCHITECTURE.md) explains the engine's design,
 and the [query optimization reference](internals/OPTIMIZATIONS.md) records its detailed
 fast paths. Benchmark results, including the
-queries Sparkles loses, are in [BENCHMARKS.md](BENCHMARKS.md#where-sparkles-loses). The
+queries Sparkles loses, are in [BENCHMARKS.md](BENCHMARKS.md#known-tradeoffs). The
 full feature list is in [FEATURES.md](FEATURES.md).
 
 Sparkles is an unreleased development build. Comparisons describe the scope documented

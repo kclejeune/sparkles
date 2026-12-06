@@ -1429,7 +1429,7 @@ QLever where it has the feature, and on Oxigraph for the functions that need no 
 * Memory in Phase 1, in memory: ≤ 150 bytes per point row and ≤ `16 · vertices + 200`
   bytes per polygon row. Report RSS next to Jena's.
 
-Results go to a "GeoSPARQL" section of `docs/BENCHMARKS.md`. The "Where Sparkles loses"
+Results go to a "GeoSPARQL" section of `docs/BENCHMARKS.md`. The "Known tradeoffs"
 list gets updated too, since QLever's libspatialjoin is likely faster on huge self-joins.
 
 ## 10. Rejected alternatives

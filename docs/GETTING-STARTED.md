@@ -132,7 +132,7 @@ tradeoffs across these references:
   Jena/Fuseki, QLever, Fluree, and Oxigraph, including deliberate divergences from Jena
   and QLever.
 * **[Benchmark summary](BENCHMARKS.md)** reports measured query, load, write, and memory
-  results alongside [measured losses](BENCHMARKS.md#where-sparkles-loses) and coverage
+  results alongside [measured losses](BENCHMARKS.md#known-tradeoffs) and coverage
   limits.
 
 ## Secure a server

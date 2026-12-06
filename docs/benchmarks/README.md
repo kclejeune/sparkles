@@ -7,7 +7,7 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 This directory holds the methodology pages, result reports, charts and immutable run
 catalogs for Sparkles. Start with the [benchmark summary](../BENCHMARKS.md) for headline
 results, measurement coverage and the full list of
-[where Sparkles loses](../BENCHMARKS.md#where-sparkles-loses). The
+[known tradeoffs](../BENCHMARKS.md#known-tradeoffs). The
 [reference setup](reference/README.md) defines the shared hardware, engine versions,
 timing rules and answer checks.
 

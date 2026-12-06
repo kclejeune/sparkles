@@ -63,7 +63,7 @@ the refresh protocol and the regression tracking.
    1.24 billion triples.
 2. Keep the rules of the current suite for every new one: each engine runs alone, no
    result cache, every answer is checked before anything is timed, and every loss above
-   10% is listed under "Where Sparkles loses".
+   10% is listed under "Known tradeoffs".
 3. Make every run reproducible from the repository: generators and data pinned by
    checksum, engines pinned by version and checksum, seeds fixed, and the commands in
    [BENCHMARKING.md](../BENCHMARKING.md).
@@ -436,7 +436,7 @@ Rules:
    in nixpkgs or upstream, and the change is listed.
 3. BENCHMARKS.md is updated from the records of one refresh, with the measurement
    window in its context table, as now.
-4. A loss found in a refresh goes into "Where Sparkles loses" in the same change, with
+4. A loss found in a refresh goes into "Known tradeoffs" in the same change, with
    a link to the roadmap item or spec that addresses it, or a statement that none does.
 
 ## 9. Regression tracking
@@ -757,7 +757,7 @@ and q6. QLever still differs on q6 (1,959 rows against 1,769) and q8 (0 rows aga
 which looks like the engine's own behavior. The synthetic data and WatDiv contain no blank
 nodes, and the DBpedia load already read standard input, so no published Oxigraph result
 needs a rerun. Sparkles was slow on q5a and q12a at this size, which a run on the
-reference host should confirm before it is listed under "Where Sparkles loses".
+reference host should confirm before it is listed under "Known tradeoffs".
 
 **Phase 2 tooling.** Built on 2026-10-18 under roadmap item 1, with no published figures
 yet.
@@ -1248,7 +1248,7 @@ losses remain documented and deferred. This work is separate from refreshing the
 comparison records in item 1.
 
 The first step rebuilds the loss inventory from the full benchmark tables as well as
-[Where Sparkles loses](../BENCHMARKS.md#where-sparkles-loses). A case already brought
+[Known tradeoffs](../BENCHMARKS.md#known-tradeoffs). A case already brought
 within the comparison's ten-percent tie band needs a matching measurement and an updated
 record. Prioritize material persistent costs among the losses that remain, using both
 the relative gap and its absolute cost. Roughly 10–25% gaps and 1–2 ms differences

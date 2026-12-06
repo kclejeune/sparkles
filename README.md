@@ -120,7 +120,7 @@ running alone, result caches disabled, and answer checks qualifying the reported
 * **Measured losses.** Other engines lead on unsynchronized serial writes, writes under
   mixed load, peak RSS under 16 readers, selected cold queries, and small FFI lookups in
   the JVM, Python, and Node.js bindings. See
-  [where Sparkles loses](docs/BENCHMARKS.md#where-sparkles-loses) and the
+  [known tradeoffs](docs/BENCHMARKS.md#known-tradeoffs) and the
   [benchmark summary](docs/BENCHMARKS.md).
 
 ## How Sparkles compares
