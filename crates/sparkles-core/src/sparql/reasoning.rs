@@ -1544,6 +1544,44 @@ struct Overlay {
     attached_overlays: Vec<std::sync::Weak<crate::store::SharedOverlay>>,
 }
 
+/// Query-ledger-backed [`crate::budgeted::Control`] for transient RDF-star vocabulary
+/// key decodes during overlay application, reserving against the live query/pool ledger
+/// rather than a point-in-time headroom snapshot.
+struct OverlayLedgerControl<'a> {
+    ctx: &'a Ctx,
+}
+
+static NO_OVERLAY_HISTORY_OPTS: crate::history::HistoryOptions = crate::history::HistoryOptions {
+    cancel: None,
+    deadline: None,
+};
+
+impl crate::budgeted::Control for OverlayLedgerControl<'_> {
+    const CHECKS: bool = true;
+    const ACCOUNTS: bool = true;
+
+    fn check(&self, bytes: u64) -> Result<()> {
+        self.ctx.check()?;
+        if bytes > 0 {
+            let _lease = self.ctx.output_lease(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn remaining(&self) -> u64 {
+        self.ctx.memory_room()
+    }
+
+    fn read_limit(&self) -> crate::history::ReadLimit<'_> {
+        let room = self.ctx.memory_room();
+        crate::history::ReadLimit {
+            options: &NO_OVERLAY_HISTORY_OPTS,
+            memory: (room < u64::MAX / 2).then_some(room),
+            held: 0,
+        }
+    }
+}
+
 /// The bytes one derived quad holds in the overlay: a 32-byte key in each of the seven
 /// permutations of the delta, with the node overhead of the persistent sets.
 const OVERLAY_QUAD_BYTES: u64 = 7 * 64;
@@ -1617,16 +1655,13 @@ impl Overlay {
                     }
                     Ok(())
                 };
-                let decode_cap = {
-                    let room = ctx.memory_room();
-                    (room < u64::MAX / 2).then_some(room)
-                };
+                let control = OverlayLedgerControl { ctx };
                 let mut check = || ctx.check();
-                let snap = self.snap.with_shared_overlay(
+                let snap = self.snap.with_shared_overlay_with(
                     &st.overlay,
                     d.absent_from_default,
                     st.hold,
-                    decode_cap,
+                    &control,
                     &mut check,
                     &mut charge,
                 )?;
@@ -1672,14 +1707,11 @@ impl Overlay {
         drop(seen);
         let bytes = |n: usize| (n as u64).saturating_mul(OVERLAY_QUAD_BYTES);
         let mut lease = ctx.output_lease(bytes(upper))?;
-        let decode_cap = {
-            let room = ctx.memory_room();
-            (room < u64::MAX / 2).then_some(room)
-        };
+        let control = OverlayLedgerControl { ctx };
         let before = held.len();
         let snap = self
             .snap
-            .with_overlay_bounded(&quads, d.absent_from_default, decode_cap)?;
+            .with_overlay_with(&quads, d.absent_from_default, &control)?;
         let grown = snap.delta.ins[spo].len().saturating_sub(before);
         if grown < upper {
             drop(lease);

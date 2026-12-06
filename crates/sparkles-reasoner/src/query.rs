@@ -2448,16 +2448,13 @@ impl Session {
             let overlay_workspace = chunk.len().saturating_mul(512).saturating_add(8192);
             let overlay = if keys.is_empty() && overlay_upper < cap {
                 if let Ok(_overlay_held) = Held::try_new(&self.budget, overlay_workspace) {
-                    let avail = self.budget.available();
-                    let max_decode = (avail < usize::MAX / 2)
-                        .then_some((avail as u64).saturating_add(overlay_workspace as u64));
                     let mut check = || (self.stop)();
-                    Some(Arc::new(SharedOverlay::from_sorted_pos_triples_bounded(
+                    SharedOverlay::try_from_sorted_pos_triples(
                         &self.snap.generation,
                         chunk.clone(),
-                        max_decode,
                         &mut check,
-                    )?))
+                    )?
+                    .map(Arc::new)
                 } else {
                     None
                 }

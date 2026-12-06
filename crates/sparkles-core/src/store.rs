@@ -1078,35 +1078,36 @@ impl std::fmt::Debug for SharedOverlay {
 impl SharedOverlay {
     /// Build a [`SharedOverlay`] from strictly ascending, deduplicated POS-ordered
     /// `[s, p, o]` triples (ordered by `(t[1], t[2], t[0])`) whose IDs are store-stable.
-    pub fn from_sorted_pos_triples(
+    ///
+    /// Returns `Ok(None)` when any triple has predicate `rdf:reifies`, so optional cache
+    /// indexing never decodes stored RDF-star triple terms outside a query's ledger.
+    pub fn try_from_sorted_pos_triples(
         generation: &Generation,
         facts: Arc<Vec<[u64; 3]>>,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<SharedOverlay> {
-        Self::from_sorted_pos_triples_bounded(generation, facts, None, check)
-    }
-
-    /// Like [`from_sorted_pos_triples`](Self::from_sorted_pos_triples), bounding any
-    /// stored RDF-star vocabulary key decode during reifier indexing to `max_decode_bytes`.
-    pub fn from_sorted_pos_triples_bounded(
-        generation: &Generation,
-        facts: Arc<Vec<[u64; 3]>>,
-        max_decode_bytes: Option<u64>,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<SharedOverlay> {
+    ) -> Result<Option<SharedOverlay>> {
         check()?;
         if facts.is_empty() {
-            return Ok(SharedOverlay {
+            return Ok(Some(SharedOverlay {
                 facts,
                 delta: Delta::default(),
                 delta_bytes: 0,
-            });
+            }));
         }
         debug_assert!(
             facts
                 .windows(2)
                 .all(|w| (w[0][1], w[0][2], w[0][0]) < (w[1][1], w[1][2], w[1][0]))
         );
+        // Skip optional SharedOverlay when any fact uses `rdf:reifies` so we never decode
+        // stored RDF-star triple terms during cache construction.
+        let mut reifies_id = generation.rdf_reifies.load(Ordering::Acquire);
+        if reifies_id == RDF_REIFIES_UNRESOLVED {
+            reifies_id = generation.resolve_rdf_reifies_with(&crate::budgeted::Unlimited, 0)?;
+        }
+        if reifies_id != Id::UNDEF.0 && facts.binary_search_by_key(&reifies_id, |t| t[1]).is_ok() {
+            return Ok(None);
+        }
         let g = Id::DEFAULT_GRAPH.0;
         let mut buf: Vec<Key> = Vec::with_capacity(facts.len());
         let mut ins: [KeySet; 7] = std::array::from_fn(|_| KeySet::new());
@@ -1253,55 +1254,27 @@ impl SharedOverlay {
         }
         delta_bytes = delta_bytes.saturating_add(predicates.retained_bytes());
 
-        // Maintain `reifiers_ins` for any derived `rdf:reifies` triple-term quads,
-        // bounding stored vocab-key decodes against the remaining headroom after the
-        // live overlay indexes (`delta_bytes`).
-        drop(buf);
-        drop(preds);
-        let decode_opts = crate::history::HistoryOptions::default();
-        let decode_limit = crate::history::ReadLimit {
-            options: &decode_opts,
-            memory: max_decode_bytes.map(|cap| cap.saturating_sub(delta_bytes)),
-            held: 0,
-        };
-        let mut reifier_keys: Vec<Key> = Vec::new();
-        for (i, t) in facts.iter().enumerate() {
-            if i.is_multiple_of(4096) {
-                check()?;
-            }
-            let reifier_held = (reifier_keys.capacity() * std::mem::size_of::<Key>()) as u64;
-            if let Some((hs, ho)) = generation.is_rdf_reifies_triple_with(
-                Id(t[1]),
-                Id(t[2]),
-                &decode_limit,
-                reifier_held,
-            )? {
-                for h in [hs, ho].into_iter().flatten() {
-                    reifier_keys.push([g, h, t[0], t[2]]);
-                }
-            }
-        }
-        let (reifiers_ins, rb) = if reifier_keys.is_empty() {
-            (KeySet::new(), 0)
-        } else {
-            check()?;
-            reifier_keys.sort_unstable();
-            reifier_keys.dedup();
-            check()?;
-            KeySet::from_sorted_dedup_checked(&reifier_keys, check)?
-        };
-        delta_bytes = delta_bytes.saturating_add(rb);
-
-        Ok(SharedOverlay {
+        Ok(Some(SharedOverlay {
             facts,
             delta: Delta {
                 ins,
                 del: Default::default(),
-                reifiers_ins,
+                reifiers_ins: KeySet::new(),
                 predicates,
             },
             delta_bytes,
-        })
+        }))
+    }
+
+    /// Build a [`SharedOverlay`] from strictly ascending, deduplicated POS-ordered
+    /// `[s, p, o]` triples without `rdf:reifies` facts (convenience wrapper for tests).
+    pub fn from_sorted_pos_triples(
+        generation: &Generation,
+        facts: Arc<Vec<[u64; 3]>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<SharedOverlay> {
+        Ok(Self::try_from_sorted_pos_triples(generation, facts, check)?
+            .expect("from_sorted_pos_triples called without rdf:reifies facts"))
     }
 
     pub fn len(&self) -> usize {
@@ -2332,42 +2305,29 @@ impl Snapshot {
     /// deleted it there, so no base probe is made. Ids tagged local are the query's own
     /// terms, which only the query that made them reads.
     pub fn with_overlay(&self, quads: &[[Id; 4]], absent: bool) -> Result<Snapshot> {
-        self.with_overlay_bounded(quads, absent, None)
+        self.with_overlay_with(quads, absent, &crate::budgeted::Unlimited)
     }
 
-    /// Like [`with_overlay`](Self::with_overlay), bounding stored RDF-star vocabulary
-    /// key decodes during reifier indexing to `max_decode_bytes` (`None`: unbounded).
-    pub fn with_overlay_bounded(
+    /// Like [`with_overlay`](Self::with_overlay), governing stored RDF-star vocabulary
+    /// key decodes during reifier indexing through `control` (e.g., a query's live memory
+    /// ledger).
+    pub(crate) fn with_overlay_with<C: crate::budgeted::Control>(
         &self,
         quads: &[[Id; 4]],
         absent: bool,
-        max_decode_bytes: Option<u64>,
+        control: &C,
     ) -> Result<Snapshot> {
         let mut delta = self.delta.clone();
         let spo = Perm::Spo.index();
         let mut probe_base = !absent || self.restored_base;
         let mut restored_base = self.restored_base;
-        let decode_opts = crate::history::HistoryOptions::default();
-        let decode_limit = crate::history::ReadLimit {
-            options: &decode_opts,
-            memory: max_decode_bytes,
-            held: 0,
-        };
         for q in quads {
             let k = Perm::Spo.to_key(q);
             if delta.ins[spo].contains(&k) {
                 continue;
             }
             if delta.del[spo].contains(&k) {
-                apply_with(
-                    &self.generation,
-                    &mut delta,
-                    q,
-                    true,
-                    true,
-                    &decode_limit,
-                    0,
-                )?;
+                apply_with(&self.generation, &mut delta, q, true, true, control, 0)?;
                 restored_base = true;
                 probe_base = true;
                 continue;
@@ -2375,15 +2335,7 @@ impl Snapshot {
             if probe_base && self.perm(Perm::Spo).contains(&self.cache, &k)? {
                 continue;
             }
-            apply_with(
-                &self.generation,
-                &mut delta,
-                q,
-                true,
-                false,
-                &decode_limit,
-                0,
-            )?;
+            apply_with(&self.generation, &mut delta, q, true, false, control, 0)?;
         }
         Ok(Snapshot {
             delta,
@@ -2399,14 +2351,33 @@ impl Snapshot {
     ///
     /// `charge` is called with the cumulative metered CoW node-copy bytes allocated by
     /// merging into the persistent delta (0 on an O(1) zero-copy attach), so callers
-    /// can enforce memory budgets while the merge runs. `max_decode_bytes` bounds any
-    /// stored RDF-star vocabulary key decode during reifier indexing (`None`: unbounded).
+    /// can enforce memory budgets while the merge runs.
     pub fn with_shared_overlay(
         &self,
         overlay: &SharedOverlay,
         absent: bool,
         hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
-        max_decode_bytes: Option<u64>,
+        check: &mut dyn FnMut() -> Result<()>,
+        charge: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<Snapshot> {
+        self.with_shared_overlay_with(
+            overlay,
+            absent,
+            hold,
+            &crate::budgeted::Unlimited,
+            check,
+            charge,
+        )
+    }
+
+    /// Like [`with_shared_overlay`](Self::with_shared_overlay), governing stored RDF-star
+    /// vocabulary key decodes through `control`.
+    pub(crate) fn with_shared_overlay_with<C: crate::budgeted::Control>(
+        &self,
+        overlay: &SharedOverlay,
+        absent: bool,
+        hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        control: &C,
         check: &mut dyn FnMut() -> Result<()>,
         charge: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<Snapshot> {
@@ -2445,12 +2416,6 @@ impl Snapshot {
             });
         }
         const CHARGE_STEP: u64 = 64 << 10;
-        let decode_opts = crate::history::HistoryOptions::default();
-        let decode_limit = crate::history::ReadLimit {
-            options: &decode_opts,
-            memory: max_decode_bytes,
-            held: 0,
-        };
         let mut metered = 0u64;
         let mut last_charged = 0u64;
         let mut report_charge = |metered: u64, force: bool| -> Result<()> {
@@ -2487,7 +2452,7 @@ impl Snapshot {
                         &q,
                         true,
                         false,
-                        &decode_limit,
+                        control,
                         &mut metered,
                     )?;
                     report_charge(metered, false)?;
@@ -2509,7 +2474,7 @@ impl Snapshot {
                         &q,
                         false,
                         false,
-                        &decode_limit,
+                        control,
                         &mut metered,
                     )?;
                     apply_metered(
@@ -2518,7 +2483,7 @@ impl Snapshot {
                         &q,
                         true,
                         true,
-                        &decode_limit,
+                        control,
                         &mut metered,
                     )?;
                     restored_base = true;
@@ -2556,7 +2521,7 @@ impl Snapshot {
                     &q,
                     true,
                     true,
-                    &decode_limit,
+                    control,
                     &mut metered,
                 )?;
                 restored_base = true;
@@ -2573,7 +2538,7 @@ impl Snapshot {
                 &q,
                 true,
                 false,
-                &decode_limit,
+                control,
                 &mut metered,
             )?;
             report_charge(metered, false)?;
