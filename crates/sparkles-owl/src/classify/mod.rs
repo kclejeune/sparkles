@@ -2273,6 +2273,13 @@ struct Held {
     ran: u32,
 }
 
+impl Held {
+    /// Whether the axiom's count differs from its count at the last run.
+    fn changed(&self) -> bool {
+        self.count != self.ran
+    }
+}
+
 /// An incremental OWL 2 EL classifier that keeps its own copy of the axioms. See the
 /// [module documentation](self), and [`Saturation`] for a classifier over axioms that
 /// the caller keeps.
@@ -2282,6 +2289,10 @@ pub struct Classifier {
     axioms: FxHashMap<AxiomKind, Held>,
     /// the axioms held now
     live: usize,
+    /// the entries of `axioms` whose count differs from their count at the last run, so
+    /// that [`describe`](Self::describe) and [`realization`](Self::realization) see
+    /// whether anything changed since without reading every axiom
+    changed: usize,
     /// the estimated bytes of the held axioms
     held_bytes: usize,
     sat: Saturation,
@@ -5336,6 +5347,7 @@ impl Classifier {
         Classifier {
             axioms: FxHashMap::default(),
             live: 0,
+            changed: 0,
             held_bytes: 0,
             sat: Saturation::new(),
         }
@@ -5372,10 +5384,13 @@ impl Classifier {
                 if h.count == 0 {
                     self.live += 1;
                 }
+                let was = h.changed();
                 h.count += 1;
+                self.changed = self.changed + usize::from(h.changed()) - usize::from(was);
             }
             None => {
                 self.live += 1;
+                self.changed += 1;
                 self.axioms.insert(ax.clone(), Held { count: 1, ran: 0 });
             }
         }
@@ -5393,11 +5408,26 @@ impl Classifier {
         if let Some(h) = self.axioms.get_mut(ax)
             && h.count > 0
         {
+            let was = h.changed();
             h.count -= 1;
             if h.count == 0 {
                 self.live -= 1;
             }
+            self.changed = self.changed + usize::from(h.changed()) - usize::from(was);
         }
+    }
+
+    /// Whether axioms were added or removed since the last run, an axiom added and then
+    /// removed again, or the reverse, counting as no change.
+    fn changed_since_run(&self) -> bool {
+        self.changed != 0
+    }
+
+    /// The count of changed entries, read off every axiom, for the tests to check
+    /// `changed` against.
+    #[cfg(test)]
+    fn changed_by_scan(&self) -> usize {
+        self.axioms.values().filter(|h| h.changed()).count()
     }
 
     /// The number of distinct axioms held, changes not yet classified included.
@@ -5449,7 +5479,7 @@ impl Classifier {
     /// What the last run says about the class `c` ([`Saturation::describe`]), or `None`
     /// also when axioms were added or removed since.
     pub fn describe(&self, c: &Class) -> Option<Description> {
-        if self.axioms.values().any(|h| h.ran != h.count) {
+        if self.changed_since_run() {
             return None;
         }
         self.sat.describe(c)
@@ -5458,7 +5488,7 @@ impl Classifier {
     /// The realized named-class assertions of the last run ([`Saturation::realization`]),
     /// or `None` also when axioms were added or removed since.
     pub fn realization(&self) -> Option<Realization> {
-        if self.axioms.values().any(|h| h.ran != h.count) {
+        if self.changed_since_run() {
             return None;
         }
         self.sat.realization()
@@ -5521,6 +5551,7 @@ impl Classifier {
         for h in self.axioms.values_mut() {
             h.ran = h.count;
         }
+        self.changed = 0;
         r
     }
 }
@@ -26182,6 +26213,89 @@ mod admission_handoff_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The classifier keeps the number of axioms whose count changed since the last run,
+    /// so `describe` answers without reading every axiom. An edit undone before the next
+    /// run leaves it clean, duplicates count by multiplicity, and a run that fails still
+    /// leaves no answer.
+    #[test]
+    fn describe_checks_for_changes_by_a_kept_count() {
+        let parse = |body: &str| {
+            crate::ofn_read::parse(&format!("Prefix(:=<http://ex.org/>) Ontology( {body} )"))
+                .unwrap()
+                .axioms
+        };
+        let base = parse("SubClassOf(:A :B) SubClassOf(:B :C)");
+        let extra = parse("SubClassOf(:A :D)");
+        let a = Class::new("http://ex.org/A");
+        let check = |k: &Classifier, changed: usize| {
+            assert_eq!(k.changed, changed);
+            assert_eq!(k.changed, k.changed_by_scan());
+            assert_eq!(k.describe(&a).is_some(), changed == 0);
+            assert_eq!(k.realization().is_some(), changed == 0);
+        };
+        let supers = |k: &Classifier| k.describe(&a).unwrap().superclasses;
+        let mut k = Classifier::new();
+        k.add(&base);
+        k.add(&base);
+        assert_eq!(k.len(), 2);
+        check(&k, 2);
+        k.classify(&Limits::default()).unwrap();
+        check(&k, 0);
+        let first = supers(&k);
+        assert!(first.contains(&Class::new("http://ex.org/C")));
+
+        // an axiom added twice is held until it is removed twice
+        k.remove(&base);
+        assert_eq!(k.len(), 2);
+        check(&k, 2);
+        // adding it back returns each count to that of the last run
+        k.add(&base);
+        check(&k, 0);
+        assert_eq!(supers(&k), first);
+
+        // an axiom added and removed again before a run is no change
+        k.add(&extra);
+        check(&k, 1);
+        k.add(&extra);
+        check(&k, 1);
+        k.remove(&extra);
+        k.remove(&extra);
+        check(&k, 0);
+        // removing an axiom the classifier does not hold does nothing
+        k.remove(&extra);
+        check(&k, 0);
+        assert_eq!(supers(&k), first);
+
+        // a run that fails takes the changes but leaves no answer
+        k.add(&extra);
+        check(&k, 1);
+        let err = k
+            .classify(&Limits {
+                cancelled: Some(Arc::new(|| true)),
+                ..Limits::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
+        assert_eq!(k.changed, 0);
+        assert_eq!(k.changed_by_scan(), 0);
+        assert!(k.describe(&a).is_none());
+        assert!(k.realization().is_none());
+        // the next run answers for the axioms held
+        k.classify(&Limits::default()).unwrap();
+        check(&k, 0);
+        assert!(supers(&k).contains(&Class::new("http://ex.org/D")));
+
+        // removing every copy and running drops the entries
+        k.remove(&base);
+        k.remove(&base);
+        k.remove(&extra);
+        assert_eq!(k.len(), 0);
+        check(&k, 3);
+        k.classify(&Limits::default()).unwrap();
+        assert_eq!(k.changed, 0);
+        assert!(k.axioms.is_empty());
+    }
+
     /// A check that sees Tier D's bound passed sets `dl_worked` before it publishes its
     /// stop, and the caller's cancellation, deadline or memory refusal can win the stop
     /// instead. The run then follows the stop that won: the partial answer the caller
