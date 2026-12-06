@@ -583,6 +583,19 @@ impl QueryResult {
         &self.inner.plan
     }
 
+    /// The triples and quads of a CONSTRUCT or DESCRIBE result, moved out when this is
+    /// the result's only handle and copied otherwise. The graph leaves the result's
+    /// memory account either way, as an application copy does.
+    pub fn into_graph(mut self) -> (Vec<Triple>, Vec<Quad>) {
+        match Arc::get_mut(&mut self.inner) {
+            Some(backing) => (
+                std::mem::take(&mut backing.triples),
+                std::mem::take(&mut backing.quads),
+            ),
+            None => (self.inner.triples.clone(), self.inner.quads.clone()),
+        }
+    }
+
     /// Whether this query actually called an algorithm.
     pub fn uses_algorithms(&self) -> bool {
         self.inner.ctx.calls_algorithm()
@@ -654,6 +667,16 @@ impl QueryResult {
             .decode_rows(range.len(), self.inner.table.width(), |row, column| {
                 self.inner.table.get(range.start + row, column)
             })
+    }
+
+    /// Decode `ids` as one column under this result's receiving account, one row per
+    /// id, for a binding that decodes each distinct id of a page once. Like
+    /// [`QueryResult::rows_range`] it checks the query's controls first, even when
+    /// `ids` is empty.
+    pub fn decode_ids(&self, ids: &[Id]) -> Result<output::OwnedRows> {
+        self.inner.ctx.check()?;
+        self.output_budget()
+            .decode_rows(ids.len(), 1, |row, _| ids[row])
     }
 }
 
