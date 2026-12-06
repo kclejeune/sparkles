@@ -2023,23 +2023,57 @@ fn visit_visible_graph(
     mut f: impl FnMut(Triple) -> bool,
 ) -> anyhow::Result<bool> {
     if let Some(base) = graph.base() {
-        let mut memo = crate::facts::Memo::default();
-        let mut total_raw = 0u64;
-        let res = probe_base_metered(
-            base,
-            &mut memo,
-            None,
-            None,
-            None,
-            cancel,
-            &mut total_raw,
-            None,
-            None,
-            |t| graph.is_hidden(t[1]) || f(t),
-        )?;
-        base.add_scans(memo.scans);
-        if matches!(res, ProbeResult::Stopped | ProbeResult::Cancelled) {
-            return Ok(false);
+        let mut stopped = false;
+        let check = || -> sparkles_core::Result<()> {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(sparkles_core::Error::Cancelled);
+            }
+            Ok(())
+        };
+        for g in base.graph_ids() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            let lo = sparkles_core::index::pad(&[g.0], 0);
+            let hi = sparkles_core::index::pad(&[g.0], u64::MAX);
+            let res = base.snap.scan_between_checked(
+                sparkles_core::index::Perm::Gspo,
+                lo,
+                hi,
+                check,
+                |chunk| {
+                    match chunk {
+                        sparkles_core::store::Chunk::Block(b, s, e) => {
+                            let cols = &b.cols;
+                            for ((&subj, &pred), &obj) in
+                                cols[1][s..e].iter().zip(&cols[2][s..e]).zip(&cols[3][s..e])
+                            {
+                                let t = [subj, pred, obj];
+                                if !graph.is_hidden(t[1]) && !f(t) {
+                                    stopped = true;
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        sparkles_core::store::Chunk::Row(k) => {
+                            let t = [k[1], k[2], k[3]];
+                            if !graph.is_hidden(t[1]) && !f(t) {
+                                stopped = true;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    Ok(true)
+                },
+            );
+            match res {
+                Ok(()) => {}
+                Err(sparkles_core::Error::Cancelled) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
+            if stopped {
+                return Ok(false);
+            }
         }
     }
     for row in graph.offset()..graph.len() {
@@ -2118,8 +2152,7 @@ fn collect_pass1_indexed(
     {
         let mut memo = crate::facts::Memo::default();
         let mut total_raw = 0u64;
-        let total_raw_limit = base
-            .one_graph()
+        let total_raw_limit = (base.one_graph() || base.snap.len() > base.len() as u64)
             .then_some((base.len() as u64).max(WITNESS_RAW_LIMIT));
         let mut preds: Vec<u64> = Vec::with_capacity(vocab.schema.len() + 2);
         preds.extend(vocab.schema.iter().copied());
@@ -2259,8 +2292,7 @@ fn collect_pass2_indexed(
         let mut memo = crate::facts::Memo::default();
         let mut probes = 0usize;
         let mut total_raw = 0u64;
-        let total_raw_limit = base
-            .one_graph()
+        let total_raw_limit = (base.one_graph() || base.snap.len() > base.len() as u64)
             .then_some((base.len() as u64).max(WITNESS_RAW_LIMIT));
         let is_schema_or_list_pred =
             |p: u64| vocab.schema.contains(&p) || p == terms.rdf_first || p == terms.rdf_rest;
@@ -2635,9 +2667,7 @@ pub(crate) fn refine_schema(
         }
     }
     let prefer_full_scan = graph.base().is_some_and(|base| {
-        base.one_graph()
-            && base.len() <= 4096
-            && base.snap.len() > (base.len() as u64).saturating_mul(2)
+        base.len() <= 4096 && base.snap.len() > (base.len() as u64).saturating_mul(2)
     });
     let pass1 = if prefer_full_scan {
         PassOutcome::FallbackScan

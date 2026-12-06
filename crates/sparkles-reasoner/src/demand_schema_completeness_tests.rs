@@ -1059,13 +1059,28 @@ fn refine_schema_indexed_bounds_excluded_graph_raw_scans_and_honors_cancel() {
                 oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(g)),
             )
         };
-        // Small target graph g1 (5 triples) inside a store with 6,000 excluded-graph
-        // triples on `urn:excludedOnlyPred`.
+        // Small target graphs g1 and g2 (5 triples each).
         for i in 0..5u64 {
-            let q = quad(&format!("urn:gs{i}"), "urn:g1Pred", "urn:go", "urn:g1");
+            let q1 = quad(&format!("urn:gs{i}"), "urn:g1Pred", "urn:go", "urn:g1");
+            let enc1 = txn.encode_quad(&q1, &mut labels).unwrap();
+            txn.insert(enc1).unwrap();
+            let q2 = quad(&format!("urn:gs{i}"), "urn:g2Pred", "urn:go", "urn:g2");
+            let enc2 = txn.encode_quad(&q2, &mut labels).unwrap();
+            txn.insert(enc2).unwrap();
+        }
+        // Large target graph g_large (5,000 triples > WITNESS_RAW_LIMIT = 4,096) so
+        // `total_raw_limit` (5,000) exceeds `WITNESS_RAW_LIMIT` (4,096).
+        for i in 0..5_000u64 {
+            let q = quad(
+                &format!("urn:ls{i}"),
+                "urn:gLargePred",
+                "urn:lo",
+                "urn:g_large",
+            );
             let enc = txn.encode_quad(&q, &mut labels).unwrap();
             txn.insert(enc).unwrap();
         }
+        // Excluded graph with 6,000 triples on `urn:excludedOnlyPred`.
         for i in 0..6_000u64 {
             let q = quad(
                 &format!("urn:ex{i}"),
@@ -1091,17 +1106,15 @@ fn refine_schema_indexed_bounds_excluded_graph_raw_scans_and_honors_cancel() {
         schema: FxHashSet::default(),
         meta: FxHashSet::default(),
     };
-    let base = Arc::new(crate::facts::Base::new(snap.clone(), &[id("urn:g1")]).unwrap());
-    let graph = crate::graph::Graph::with_base(base);
-
-    // Direct call to `collect_pass2_indexed` hits total_raw_limit (base.len() = 5)
-    // during the excluded-graph probe and triggers FallbackScan instead of scanning
-    // all 6,000 excluded rows.
     let cancel = AtomicBool::new(false);
+
+    // 1) Single-graph small subset hits total_raw_limit -> FallbackScan.
+    let base_g1 = Arc::new(crate::facts::Base::new(snap.clone(), &[id("urn:g1")]).unwrap());
+    let graph_g1 = crate::graph::Graph::with_base(base_g1);
     let mut facts = Vec::new();
     let mut seen = FxHashSet::default();
     let outcome = collect_pass2_indexed(
-        &graph,
+        &graph_g1,
         &vocab,
         &terms,
         rdf_type,
@@ -1115,12 +1128,76 @@ fn refine_schema_indexed_bounds_excluded_graph_raw_scans_and_honors_cancel() {
     .unwrap();
     assert_eq!(outcome, PassOutcome::FallbackScan);
 
-    // Pre-set cancellation aborts cleanly.
+    // 2) Multi-graph small subset [g1, g2] also hits total_raw_limit -> FallbackScan,
+    // and per-graph GSPO full-scan fallback excludes g_excluded and g_large.
+    let base_multi =
+        Arc::new(crate::facts::Base::new(snap.clone(), &[id("urn:g1"), id("urn:g2")]).unwrap());
+    let graph_multi = crate::graph::Graph::with_base(base_multi);
+    let mut m_facts = Vec::new();
+    let mut m_seen = FxHashSet::default();
+    let m_outcome = collect_pass2_indexed(
+        &graph_multi,
+        &vocab,
+        &terms,
+        rdf_type,
+        1 << 14,
+        MAX_INDEXED_PROBES,
+        &cancel,
+        &FxHashSet::default(),
+        &mut m_facts,
+        &mut m_seen,
+    )
+    .unwrap();
+    assert_eq!(m_outcome, PassOutcome::FallbackScan);
+    m_facts.clear();
+    m_seen.clear();
+    assert!(
+        collect_pass2_full_scan(
+            &graph_multi,
+            rdf_type,
+            1 << 14,
+            &cancel,
+            &FxHashSet::default(),
+            &mut m_facts,
+            &mut m_seen,
+        )
+        .unwrap()
+    );
+    assert!(m_seen.contains(&[None, Some(id("urn:g1Pred").0), None]));
+    assert!(m_seen.contains(&[None, Some(id("urn:g2Pred").0), None]));
+    assert!(!m_seen.contains(&[None, Some(id("urn:excludedOnlyPred").0), None]));
+    assert!(!m_seen.contains(&[None, Some(id("urn:gLargePred").0), None]));
+
+    // 3) Per-witness raw-row cap (`WITNESS_RAW_LIMIT = 4096`) triggers BEFORE
+    // `total_raw_limit` (5,000) on `g_large`: stops probing `urn:excludedOnlyPred` at
+    // 4,096 raw rows and conservatively emits `[None, Some(excludedOnlyPred), None]`.
+    let base_large = Arc::new(crate::facts::Base::new(snap.clone(), &[id("urn:g_large")]).unwrap());
+    let graph_large = crate::graph::Graph::with_base(base_large);
+    let mut l_facts = Vec::new();
+    let mut l_seen = FxHashSet::default();
+    let l_outcome = collect_pass2_indexed(
+        &graph_large,
+        &vocab,
+        &terms,
+        rdf_type,
+        1 << 14,
+        MAX_INDEXED_PROBES,
+        &cancel,
+        &FxHashSet::default(),
+        &mut l_facts,
+        &mut l_seen,
+    )
+    .unwrap();
+    assert_eq!(l_outcome, PassOutcome::Complete);
+    assert!(l_seen.contains(&[None, Some(id("urn:gLargePred").0), None]));
+    assert!(l_seen.contains(&[None, Some(id("urn:excludedOnlyPred").0), None]));
+
+    // 4) Cancellation aborts both indexed and GSPO full-scan paths cleanly.
     let cancelled = AtomicBool::new(true);
     let mut c_facts = Vec::new();
     let mut c_seen = FxHashSet::default();
     let c_outcome = collect_pass2_indexed(
-        &graph,
+        &graph_g1,
         &vocab,
         &terms,
         rdf_type,
@@ -1133,4 +1210,16 @@ fn refine_schema_indexed_bounds_excluded_graph_raw_scans_and_honors_cancel() {
     )
     .unwrap();
     assert_eq!(c_outcome, PassOutcome::Aborted);
+    assert!(
+        !collect_pass2_full_scan(
+            &graph_multi,
+            rdf_type,
+            1 << 14,
+            &cancelled,
+            &FxHashSet::default(),
+            &mut c_facts,
+            &mut c_seen,
+        )
+        .unwrap()
+    );
 }
