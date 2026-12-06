@@ -87,6 +87,23 @@ The linked-data front end resolves IRIs under hosted vocabulary namespaces and c
 
 Authentication is disabled by default. When enabled via `serve --auth-config`, access is denied unless explicitly granted ([API.md](../API.md#authentication-and-access-control), [C09](../specs/C09-dataset-access-control.md)).
 
+With authentication enabled, every request resolves its caller, checks the grants for
+the dataset and endpoint, and runs against a view that hides the graphs and triples the
+caller may not read. Queries, search and writes then share one engine, so no read path
+bypasses the view. Rust callers prepare the same view under memory and deadline limits
+as a `PreparedView`, as [read-view preparation limits](#read-view-preparation-limits)
+describes.
+
+```mermaid
+flowchart TB
+    request["HTTP, MCP or GraphQL request"] --> authn["Authenticate the caller"]
+    authn --> grants{"Grants cover dataset and endpoint?"}
+    grants -->|"no"| refuse["Refuse · hidden datasets answer 404"]
+    grants -->|"yes"| view["Graph and triple view"]
+    view --> engine["Shared engine · query, search, write"]
+    engine --> response["Response from visible triples"]
+```
+
 ### Authentication, sessions, and transport
 
 * **Access levels and principals.** Grants assign `read`, `write`, or `admin` per dataset name or pattern, plus server-wide `metrics`, `federate`, and `server-admin` permissions. Datasets hidden from a caller answer `404`.

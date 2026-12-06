@@ -116,6 +116,22 @@ Jena's service enhancer options work on `SERVICE` clauses ([API.md](../API.md#se
 
 Queries compile to a single plan shape regardless of execution mode ([X05](../specs/X05-streaming-query-execution.md)). Automatic execution, the default across HTTP, CLI, Node.js, and the JVM, streams scans estimated at 1,000 rows or more, groupings estimated at 20,000 input rows or more, plans expected to exceed half the query memory budget when spill is enabled, and every `ASK` without initial bindings. Smaller plans run eagerly. Pass `execution=eager` or `execution=streaming` to override automatic selection.
 
+```mermaid
+flowchart TB
+    plan["One plan shape"] --> mode{"execution mode"}
+    mode -->|"eager"| eager["Eager · columnar tables"]
+    mode -->|"streaming"| cursor["Cursor · pulled batches"]
+    mode -->|"auto, the default"| auto{"Large scan, grouping or ASK?"}
+    auto -->|"no"| eager
+    auto -->|"yes"| cursor
+    eager -->|"over budget, spill on"| cursor
+    cursor -->|"outgrows memory"| spill["Spill runs and partitions"]
+    spill --> files["CRC-checked spill files"]
+    files --> results["Results"]
+    cursor --> results
+    eager --> results
+```
+
 * **Early-stop `ASK` and unordered `LIMIT`.** `ASK` and `LIMIT` without `ORDER BY` pull batches through cursor operators in every execution mode and stop once enough rows are produced. A `LIMIT` over a single scan, `spk:hasPredicate`, or `VALUES` reads rows directly. Small plans (at most 4,096 rows per operator, no `FILTER`, `BIND`, or keyed join condition, no produced-row budget, and lower estimated cost than cursor setup) run eagerly instead, falling back to pull if a budget refuses eager execution. Under `ASK` or unordered `LIMIT`, a pure `UNION` runs its cheapest branch first, keyed joins read both sides incrementally, and side-effect-free `FILTER`s ramp their input batch size by 4× up to 8 batches (disable with the `grow_input` switch). A `LIMIT` above an inner hash join still builds one whole hash side first (about 7 MB for 65,537 rows; roadmap [item 947](../ROADMAP.md)), and pulled small `LIMIT`s over medium joins can cost slightly more than eager evaluation due to memory-ledger locking (roadmap [item 952](../ROADMAP.md)).
 * **Shared join and grouping operators.** Both eager and cursor modes share the same hash, keyed, and merge join kernels and the same grouping operator. `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `SAMPLE`, `GROUP_CONCAT`, and ARQ variance/standard-deviation aggregates (including `DISTINCT` forms) maintain incremental per-group state and appear as `[incremental]` in `EXPLAIN`. `FOLD`, `MEDIAN`, `MODE`, and registered custom aggregates sort their input by group key (spilling if needed) and process one group at a time.
 * **Conditional merge `OPTIONAL`.** When `merge_pair_conditions` is enabled (the default), eligible single-key conditional merge `OPTIONAL` cursors evaluate the condition over right-batch pairs before copying output rows, excluding queries with registered callbacks, volatile or timezone-sensitive expressions, `SERVICE`, or unknown functions inside `EXISTS`. This reduces streamed `OPTIONAL` runtime by roughly 6% to 26% on measured workloads at the cost of up to one output batch plus pair-testing scratch memory.
@@ -139,6 +155,8 @@ Disk spill lets large queries finish within their memory budget ([X08](../specs/
 * **Unified plan output.** Every plan node carries an id and a path from the root, with identical shapes across estimated, eager, and streamed plans ([USAGE.md](../USAGE.md#explaining-a-query), [API.md](../API.md#explaining-a-query)). The Rust estimator applies initial bindings from `QueryOptions` before planning scans and joins. Nodes report skipped execution, `LIMIT` stops, re-execution counts, pushed-down scan filters, and cache hits. A query stopped by a budget or timeout includes its partial plan in the `application/x-sparkles+json` error body.
 * **Automated plan diagnostics.** `POST /{ds}/sparql/explain` inspects an estimated plan, a read-only run, or a client-supplied plan without calling a language model. Its notes identify the slowest operator, cardinality misestimates, join blowups, late filters, large sorts, open property paths, skipped nodes, and budget pressure, plus a summary of what the query asks. When an `explain` model role is configured, the server can rewrite those notes into prose and check the result against the plan. The MCP `explain_query` tool accepts `profile`, `notes`, and `useServerModel` (requiring the `serverModels` grant).
 * **HTTP stream timeouts and result-size truncation.** Finite streamed query, Graph Store, diff, and change responses enforce a 60-second idle timeout (`--stream-idle-timeout`), which ticks only while ready output goes unread, and an optional total transfer ceiling (`--stream-transfer-timeout`). Expiry aborts the transfer and requests query cancellation. If the response-size budget halts output after the first bytes are sent, the server flushes buffered bytes before aborting and records only the rows handed to the transport in access logs and metrics.
+
+![The Pattern tab of a query that ran with Plan on pattern, each edge labelled with its estimated and actual rows, ex:memberOf marked as a misestimate, numbered join badges on the variables and the plan tree beside it](../images/plan-pattern.png)
 
 ### Incremental views and live queries
 

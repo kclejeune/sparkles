@@ -93,6 +93,23 @@ Read paths are tuned for queries running against data that is not resident in th
 
 ### Transactions and durability
 
+A write takes the bulk path or the transactional path by its size and kind. A
+transactional commit on a persistent dataset is acknowledged once its WAL fence makes
+it durable, and concurrent commits share one fence unless group commit is off.
+
+```mermaid
+flowchart TB
+    write["Load, upload, patch or update"] --> size{"Above 250,000 quads?"}
+    size -->|"yes, bulk-eligible"| bulk["Bulk path · build a generation"]
+    bulk --> switch["Switch CURRENT atomically"]
+    size -->|"no, or must stay transactional"| txn["Transaction · delta and WAL records"]
+    txn --> group{"Group commit on?"}
+    group -->|"yes, the default"| shared["Concurrent commits share a fence"]
+    group -->|"no"| solo["Each commit takes its own fence"]
+    shared --> durable["Durable · acknowledge and publish"]
+    solo --> durable
+```
+
 * **MVCC and write-ahead logging.** Readers observe consistent MVCC snapshots while a single writer serializes commits into a checksummed WAL. Every WAL starts with a header record and every commit carries metadata; torn tails are trimmed on open while mid-log damage is refused as corruption. A WAL commit is acknowledged after its fence makes the WAL records, checksummed delta-vocabulary chunks, and any annotation durable. Recovery drops a torn tail commit whose required annotation is missing. A snapshot shares the delta's predicate statistics and the control keyspace with the writer through a persistent map, so a commit copies the path to each entry it changes, with a neighbouring node at some levels of a removal, rather than the whole map ([X16](../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome)).
 * **Exclusive local locking.** Persistent datasets take an advisory process lock on `sparkles.lock` at the dataset root, shared across the main store, branch stores, and branch set until every retained handle is destroyed. Because every open writes `sparkles.lock` and memory-maps index files, data directories must reside on a writable local file system rather than NFS or a read-only mount. To serve a copy, restore a backup or clone into a local directory.
 * **Group commit.** Persistent WAL transactions use the same fence for individual and grouped commits. Concurrent writers share a fence by default. Use `--no-group-commit`, `SPARKLES_GROUP_COMMIT=off`, or the Python and Node options `group_commit` and `groupCommit` to give each WAL commit its own fence. Batching covers SPARQL updates, Graph Store writes, uploads, RDF Patch, commit messages and digests, preconditions, graph-restricted writes, SHACL guards, writes during compaction, and datasets with full-text, spatial, or embedding indexes. WAL commits use one commit per fence on ShEx-guarded datasets, during full-text recovery or rebuilding, and while the spatial view is unavailable. Eligible writes of up to 64 KiB within preallocated space use write-through handles to avoid device cache flushes on FUA drives. The fallback uses buffered I/O with `fdatasync`. See the [group-commit design](../specs/X09-group-commit-by-default.md) and [write-through measurements](../benchmarks/writes/RESULTS.md#written-through-annotation-records). Each persistent dataset queues up to 64 commits or 4 MiB of staged log/full-text data plus in-flight snapshots (raising peak RSS by 15 to 21 MiB under 16 concurrent writers on a 10.5M-triple indexed dataset). Metrics appear in `/$/metrics` and `/$/stats/{ds}`.
@@ -130,6 +147,8 @@ Every committed write advances a gap-free commit sequence, keeping historical st
 * **Change feed.** `GET /{ds}/changes` and `Store::changes` stream commits after a starting sequence as JSON or per-commit RDF Patch in bounded pages, supporting long-polling (`wait=`) and SSE resume via `Last-Event-ID`.
 * **History queries.** `SERVICE hist:changes`, `GET /{ds}/history`, `sparkles history`, and `Store::history_changes` search quad additions and removals across commits with commit number, timestamp, kind, author, and message, matching triple patterns written as RDF 1.2 reifiers ([API.md](../API.md#history-queries)). Terms and commit ranges can be driven by join inputs, and unrecorded gaps inside a requested window are reported explicitly. HTTP history filters accept nested RDF 1.2 triple terms with numeric objects and return `400` on malformed terms. History queries read an off-commit-path per-dataset change log indexed by S, P, O, and G that survives compaction, recovers from the WAL, trims by count/age/size, and enforces graph and triple protections. Streamed history queries without `hist:limit` or join input page whole commits under the query memory budget and temporarily pin retention until closed.
 
+![The diff graph of one commit, drawing a new employee, a new job title and a move to Los Angeles in green and the removed job title, home city and acquaintance as dashed red ghosts](../images/diff-graph.png)
+
 ### Branches and merges
 
 Branches provide git-like isolated workspaces over the quad store ([F09](../specs/F09-branches-and-merges.md), [API.md](../API.md#branches-and-merges)).
@@ -139,6 +158,8 @@ Branches provide git-like isolated workspaces over the quad store ([F09](../spec
 * **Administration and concurrency.** Manage branches through `/$/branches`, `/$/merge`, `/$/revert`, `/$/cherry-pick`, `sparkles branch|merge|revert|cherry-pick`, and the web UI. Branches support protection rules, renaming, deletion (re-parenting child branches), grant restrictions, and independent backup restores. Direct Rust `Store` and `Dataset` calls to delete, rename, inspect, or edit notes on a branch return `conflict` without mutating state when the calling thread holds a conflicting write transaction, while other threads wait normally. Deleting an unrelated branch can defer old-generation cleanup on an open transaction's store until the next compaction or reopen. Python `branches.update` clears a branch note when passed explicit `note=None` and leaves the existing note unchanged when `note` is omitted. Further worker-mediated branch ownership checks remain in roadmap [item 754](../ROADMAP.md).
 * **Required gate suites.** A protected branch can require gate suites of SHACL, ShEx, diagnostic and query checks on its merges. A merge that fails them is refused with each failed check unless an administrator overrides it for the exact branches and heads, and each gated merge records its run in the merge commit ([API.md](../API.md#required-gate-suites)).
 * **Change requests.** A governed vocabulary puts a protected release branch under editor, reviewer and approver roles, and the branch then takes merges only through change requests that enough approvers approved at the source's current head. Every merge surface refuses other merges, and a change-request merge meets the branch's gate suites ([API.md](../API.md#change-requests)). Governance metadata lives in `governance.json` in the data directory as format 1 for plain files and format 2 when carrying `pendingForgets` entries or slot-bound (`targetBound`) merge intents. Each change request records its branch identities so visibility and mutations resolve current and deleted branch names from core's branch table and tombstones, each slot-bound merge intent records the admitted release branch head under `target` with `targetBound` and baseline reachability under `baseline` so crash reconciliation matches direct merge records for commit `target + 1` while retaining upgrade-compatible recovery for earlier un-bound intents without misattributing another request's merge, and `pendingForgets` journals identity-replacing restores so startup replays cleanup only for confirmed retired dataset identities.
+
+![The merge page previewing a merge of one branch into main, with two conflicts and a choice of which side to take for each](../images/merge.png)
 
 ### RDF Patch
 

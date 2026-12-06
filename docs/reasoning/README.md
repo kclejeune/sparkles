@@ -98,6 +98,27 @@ operand when they are all equal.
 | **Horn-SHIQ** | Inverses, universal restrictions, positive `≤1` maxima and `2 ≤ n ≤ 64` simple-role object minima even beside individuals, property characteristics, dualizable complements, and OWL 2 DL datatypes via a datatype checker. | Active by default, budgeted at 64× index and axioms with a 1 GiB floor. Unresolved finite data covers report as partial, and budget overflow falls back to EL with `Stats::horn_over_budget`. |
 | **Disjunctive Tier D** | Unions, complements, left-hand object universals, self restrictions, reflexive properties and supported data restrictions, domains, ranges, functionality and datatype definitions. Unrooted data attempts also cover disjoint data properties and universal, maximum and exact data restrictions on the left. Tier D uses minimized property-chain automata and cautious or eager expansion. | Active by default up to 384 conclusions/class (min 2,097,152, `dl_attempt_work`) and single-thread width 1,048,576 (`dl_attempt_width`); falls back to Horn (`dl_over_budget`, `dl_attempt_over`). The bound can end an attempt that would finish (roadmap [item 1011](../ROADMAP.md)). |
 
+The classifier takes the OWL 2 EL rules for every input and adds the Horn and
+disjunctive rules only when the input needs them. A tier that exceeds its budget falls
+back to the result of the tier below and records the overflow in its statistics.
+
+```mermaid
+flowchart TB
+    input["Ontology and assertions"] --> el["OWL 2 EL rules · always on"]
+    el --> needsHorn{"Horn constructs present?"}
+    needsHorn -->|"no, or EL-only"| result["Taxonomy and consistency"]
+    needsHorn -->|"yes"| horn["Horn-SHIQ rules · budgeted"]
+    horn -->|"over budget"| elFallback["EL result · horn_over_budget"]
+    horn --> needsD{"Disjunctive constructs present?"}
+    needsD -->|"no"| result
+    needsD -->|"yes"| tierD["Tier D attempt · bounded work"]
+    tierD -->|"over budget"| hornFallback["Horn result · dl_over_budget"]
+    tierD --> result
+    elFallback --> report["Coverage and completeness report"]
+    hornFallback --> report
+    result --> report
+```
+
 Tier D can retain supported axioms when the original ontology contains a
 standalone named-class inclusion whose only superclass restriction is an
 existential over one ordinary named data property with a single

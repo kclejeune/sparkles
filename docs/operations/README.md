@@ -87,6 +87,31 @@ in [F10](../specs/F10-replication.md), [API.md](../API.md#replication), and
 blank-node identities, annotations and optional change digests while refusing local data
 writes and followed-settings mutations with `403`.
 
+A replica bootstraps once, then follows the primary's commit stream under the
+primary's own commit numbers. A reader that needs its own write passes `minCommit`, and
+promotion starts a new lineage that followers at or before the fork adopt.
+
+```mermaid
+sequenceDiagram
+    participant P as Primary
+    participant R as Replica
+    participant C as Reader
+    R->>P: Bootstrap from a digest-checked capture
+    P-->>R: Generation, history and identity
+    loop Continuous follow
+        R->>P: Long-poll commits after its head
+        P-->>R: Commits with original numbers
+        R->>R: Apply, or adopt a new generation
+    end
+    C->>R: Read with minCommit=N
+    alt Replica has commit N
+        R-->>C: Answer at or after N
+    else Wait times out
+        R-->>C: 503 commit-not-visible
+    end
+    Note over P,R: Promotion mints a new UUID and lineage
+```
+
 Empty replicas bootstrap from a consistent primary capture checked piece by piece with RFC
 9530 digests, or from an identity-verified F05 backup repository with preserved dataset
 identity. Online generation adoption handles bulk commits and history gaps without reducing
