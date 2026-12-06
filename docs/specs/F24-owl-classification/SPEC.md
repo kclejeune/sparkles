@@ -3963,17 +3963,18 @@ that an edit adds or removes has its filler among the changed parts, so every co
 that takes it from the index is cleared, and a kept context renumbers the disjointness
 sets it meets only when the run's sets differ from the last run's (item 1256).
 
-An edit that only adds OWL 2 EL axioms to a run whose contexts converged under the
+An eligible edit that only adds OWL 2 EL axioms to a run whose contexts converged under the
 OWL 2 EL rules clears no context, since those rules are monotone and every conclusion a
 kept context holds stays valid. The run compares the rules of the last index with the
 new one, or reads them from the index patch, and seeds only the kept contexts that the
 new rules reach with the conclusions those rules give, which the saturation then
 completes. This differential saturation covers added subsumptions, conjunctions and
 existential restrictions, disjointness, and additions to the property hierarchy, chains,
-transitivity, reflexivity, ranges, nominals, keys and self restrictions, when every
+transitivity, reflexivity, ranges, nominals and keys, when every
 chain still meets the range restriction of OWL 2 EL Profiles §2.2.6. The run admits
 its comparison, its seeding plan and the growth of the kept contexts on the memory
-budget before it allocates them. A removal, an added axiom outside OWL 2 EL, a chain
+budget before it allocates them. A removal, an added axiom outside OWL 2 EL, a self
+restriction addition, a chain
 that breaks the range restriction, a new index that lacks a rule of the last one, or a
 seeding that the memory budget refuses takes the invalidation above or starts the run
 again. Outside differential saturation, a change to the property hierarchy, chains,

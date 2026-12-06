@@ -1090,39 +1090,49 @@ pub(super) fn seed_monotone_diff(
     // Deduplicate planned updates and filter already-known conclusions on initialized targets.
     concls.sort_unstable();
     concls.dedup();
-    concls.retain(|&(target, concl)| {
-        let Some(c) = ctx.get(target as usize).and_then(|s| s.get()) else {
-            return true;
+    let mut write_idx = 0usize;
+    for read_idx in 0..concls.len() {
+        tick(1)?;
+        let item @ (target, concl) = concls[read_idx];
+        let keep = match ctx.get(target as usize).and_then(|s| s.get()) {
+            None => true,
+            Some(c) => {
+                let st = c.st.lock();
+                if !st.init {
+                    true
+                } else if st.bottom {
+                    // A bottom context answers a new backward link `Back(e, r)` with `Sub(BOTTOM)`
+                    // to `e`, so it keeps that link (for example when a range edit points an
+                    // existing successor at a conjunction that is already unsatisfiable). Every
+                    // other conclusion is already held by a bottom context.
+                    match concl {
+                        Concl::Back(e, r) => !st
+                            .back
+                            .iter()
+                            .any(|(br, srcs)| *br == r && srcs.contains_ex(e)),
+                        _ => false,
+                    }
+                } else {
+                    match concl {
+                        Concl::Sub(d) => !st.subs.contains(&d),
+                        Concl::Loop(r) => !st.loops.contains(&r),
+                        Concl::Fwd(r, f) => !st.fwd.list.contains(&(r, f)),
+                        Concl::Back(e, r) => !st
+                            .back
+                            .iter()
+                            .any(|(br, srcs)| *br == r && srcs.contains_ex(e)),
+                        Concl::Real(_) => !st.real,
+                        _ => true,
+                    }
+                }
+            }
         };
-        let st = c.st.lock();
-        if !st.init {
-            return true;
+        if keep {
+            concls[write_idx] = item;
+            write_idx += 1;
         }
-        if st.bottom {
-            // A bottom context answers a new backward link `Back(e, r)` with `Sub(BOTTOM)`
-            // to `e`, so it keeps that link (for example when a range edit points an
-            // existing successor at a conjunction that is already unsatisfiable). Every
-            // other conclusion is already held by a bottom context.
-            return match concl {
-                Concl::Back(e, r) => !st
-                    .back
-                    .iter()
-                    .any(|(br, srcs)| *br == r && srcs.list.contains(&e)),
-                _ => false,
-            };
-        }
-        match concl {
-            Concl::Sub(d) => !st.subs.contains(&d),
-            Concl::Loop(r) => !st.loops.contains(&r),
-            Concl::Fwd(r, f) => !st.fwd.list.contains(&(r, f)),
-            Concl::Back(e, r) => !st
-                .back
-                .iter()
-                .any(|(br, srcs)| *br == r && srcs.list.contains(&e)),
-            Concl::Real(_) => !st.real,
-            _ => true,
-        }
-    });
+    }
+    concls.truncate(write_idx);
     prop_adds.sort_unstable();
     prop_adds.dedup();
     disj_adds.sort_unstable();
