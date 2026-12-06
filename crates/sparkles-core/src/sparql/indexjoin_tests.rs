@@ -223,12 +223,14 @@ fn forced(
     FORCE_INDEX_JOIN.with(|f| f.set(true));
     FORCE_WALK.with(|f| f.set(walk));
     // Keep the physical join this helper forces. The cost-selected branch still
-    // compares all optimizations, including point-pattern elimination.
+    // compares all optimizations, including point-pattern elimination and
+    // factorized aggregation.
     let r = run(
         snap,
         q,
         Optimizations {
             point_patterns: false,
+            factorized_agg: false,
             ..opt
         },
     );

@@ -392,9 +392,14 @@ fn automatic_immutable_scan_releases_its_transient_contribution() {
 fn a_retained_small_result_leaves_its_peak_to_other_queries() {
     let s = store();
     let small = "SELECT DISTINCT ?x WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y FILTER(?y >= 0) }";
+    let no_dsj = Some(sparkles_core::sparql::Optimizations {
+        distinct_semi_join: false,
+        ..sparkles_core::sparql::Optimizations::ALL
+    });
     let peak = {
         let opts = QueryOptions {
             no_cache: true,
+            optimizations: no_dsj,
             ..Default::default()
         };
         let r = query(s.snapshot(), small, &opts).unwrap();
@@ -405,6 +410,7 @@ fn a_retained_small_result_leaves_its_peak_to_other_queries() {
     let opts = QueryOptions {
         pool: Some(pool.clone()),
         no_cache: true,
+        optimizations: no_dsj,
         ..Default::default()
     };
     let first = query(s.snapshot(), small, &opts).unwrap();

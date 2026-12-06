@@ -453,6 +453,11 @@ impl LocalState {
         Ok(())
     }
 
+    fn refresh_group_bytes(&mut self, key_count: usize) {
+        self.acc_group_bytes = self.accs.iter().map(|a| a.group_bytes()).sum();
+        self.per_group = group_bytes_per_entry(key_count, &self.accs);
+    }
+
     fn reset_acc(&mut self, agg: usize, acc: Box<dyn Accumulator>) {
         let prev = std::mem::take(&mut self.acc_growth[agg]);
         self.bytes = self.bytes.saturating_sub(prev);
@@ -1098,6 +1103,7 @@ fn run_range_split(
                     let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
                     let _ = acc.take_growth();
                     local.accs[a] = acc;
+                    local.refresh_group_bytes(nk);
                     add_res.map_err(|e| WorkerErr::from_error(e, &abort))?;
                 }
                 base = chunk_end;
@@ -1194,6 +1200,7 @@ fn run_range_split(
             let merge_res = acc.merge(ctx, &mut *part.accs[a], &into, &mut retain);
             let _ = acc.take_growth();
             merged.accs[a] = acc;
+            merged.refresh_group_bytes(nk);
             match merge_res {
                 Ok(()) => {}
                 Err(Error::Unsupported(_)) => {
@@ -1295,6 +1302,7 @@ fn run_range_split(
                 let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
                 let _ = acc.take_growth();
                 merged.accs[a] = acc;
+                merged.refresh_group_bytes(nk);
                 if let Err(e) = add_res {
                     if is_memory_budget_error(&e) {
                         return Ok(RangeOutcome::MemoryFallback {
@@ -2003,7 +2011,11 @@ fn run_value_distinct_agg(
 
     // Unbound variable argument (`Arg::Unbound`): every row evaluates to `Id::UNDEF`.
     let Some(vals) = values else {
-        let mut acc = Running::new(&non_distinct, charged);
+        let mut acc = if !is_count && table.len > 0 {
+            Running::new_generic(&non_distinct, charged)
+        } else {
+            Running::new(&non_distinct, charged)
+        };
         acc.init_exact(groups);
         if !is_count && table.len > 0 {
             let ones_charge =
@@ -2018,7 +2030,7 @@ fn run_value_distinct_agg(
                 };
             // Every discovered group has at least one row, and every row is `Id::UNDEF`.
             let ones = vec![1u64; groups];
-            acc.add_undef_counts(ctx, &ones)?;
+            acc.add_undef_counts(ctx, &ones, &mut |_| Ok(()))?;
             drop(ones);
             drop(ones_charge);
         }
@@ -2499,7 +2511,13 @@ fn run_value_distinct_agg(
     let mut iter = part_states.into_iter();
     let mut base = iter.next().expect("at least one partition");
     let mut base_acc = base.acc.take().expect("SUM/AVG accumulator");
-    base_acc.add_undef_counts(ctx, &undef_counts)?;
+    match base_acc.add_undef_counts(ctx, &undef_counts, &mut |delta| base.retain_acc(delta)) {
+        Ok(()) => {}
+        Err(e) if is_memory_budget_error(&e) => {
+            return Ok(DistinctAggOutcome::MemoryFallback { during_merge: true });
+        }
+        Err(e) => return Err(e),
+    }
     drop(undef_counts);
     drop(undef_charge);
 
@@ -3160,6 +3178,7 @@ fn run_low_card_distinct(
                         let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
                         let _ = acc.take_growth();
                         local.accs[ri] = acc;
+                        local.refresh_group_bytes(nk);
                         add_res.map_err(|e| WorkerErr::from_error(e, &abort))?;
                     }
                     base = chunk_end;
@@ -3273,6 +3292,7 @@ fn run_low_card_distinct(
                 let merge_res = acc.merge(ctx, &mut *part.accs[ri], &into, &mut retain);
                 let _ = acc.take_growth();
                 state.accs[ri] = acc;
+                state.refresh_group_bytes(nk);
                 match merge_res {
                     Ok(()) => {}
                     Err(Error::Unsupported(_)) => {
@@ -3339,7 +3359,7 @@ fn run_low_card_distinct(
         }
         return Err(e);
     }
-    merged.acc_group_bytes = acc_group_bytes;
+    merged.refresh_group_bytes(nk);
 
     // Phase 2: parallel hash-partitioned DISTINCT per `ValueDistinct` / `StarDistinct`
     // aggregate, dropping each aggregate's partition buffers and dedup sets immediately
@@ -3371,8 +3391,13 @@ fn run_low_card_distinct(
                     workers,
                 )? {
                     DistinctAggOutcome::Done { acc, payload_bytes } => {
-                        if payload_bytes > 0
-                            && let Err(e) = merged.record_growth(a, payload_bytes)
+                        let extra_acc = (merged.groups as u64).saturating_mul(
+                            acc.group_bytes()
+                                .saturating_sub(merged.accs[a].group_bytes()),
+                        );
+                        let delta = payload_bytes.saturating_add(extra_acc);
+                        if delta > 0
+                            && let Err(e) = merged.record_growth(a, delta)
                         {
                             if is_memory_budget_error(&e) {
                                 return Ok(RangeOutcome::MemoryFallback { during_merge: true });
@@ -3380,6 +3405,7 @@ fn run_low_card_distinct(
                             return Err(e);
                         }
                         merged.accs[a] = acc;
+                        merged.refresh_group_bytes(nk);
                     }
                     DistinctAggOutcome::Refused => {
                         refused[a] = true;
@@ -3520,6 +3546,7 @@ fn run_low_card_distinct(
                 let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
                 let _ = acc.take_growth();
                 merged.accs[a] = acc;
+                merged.refresh_group_bytes(nk);
                 if let Err(e) = add_res {
                     if is_memory_budget_error(&e) {
                         return Ok(RangeOutcome::MemoryFallback {
@@ -3951,6 +3978,7 @@ fn run_hash_partitioned(
                         let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
                         let _ = acc.take_growth();
                         local.accs[a] = acc;
+                        local.refresh_group_bytes(nk);
                         add_res.map_err(|e| WorkerErr::from_error(e, &abort))?;
                     }
                 }

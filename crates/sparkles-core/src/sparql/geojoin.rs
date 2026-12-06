@@ -671,6 +671,7 @@ mod on {
                 | Kind::LeftJoin { .. }
                 | Kind::KeyedLeftJoin { .. }
                 | Kind::RangeLeftJoin { .. }
+                | Kind::HalfJoin { .. }
         ) {
             chain.push(n);
             n = &n.children[0];

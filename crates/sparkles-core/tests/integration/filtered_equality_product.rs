@@ -310,7 +310,10 @@ fn matching_output_and_produced_row_limits_are_still_real() {
         store.snapshot(),
         Q5A,
         &QueryOptions {
-            optimizations: Some(legacy_optimizations()),
+            optimizations: Some(Optimizations {
+                distinct_semi_join: false,
+                ..legacy_optimizations()
+            }),
             max_rows: Some(512),
             max_rows_produced: Some(1_200),
             no_cache: true,
@@ -372,7 +375,10 @@ fn equality_index_is_charged_and_empty_products_and_cancellation_stay_safe() {
         store.snapshot(),
         Q5A,
         &QueryOptions {
-            optimizations: Some(legacy_optimizations()),
+            optimizations: Some(Optimizations {
+                distinct_semi_join: false,
+                ..legacy_optimizations()
+            }),
             max_rows: Some(10_000),
             max_memory_bytes: Some(memory),
             no_cache: true,

@@ -24,7 +24,7 @@
 
 use super::acc::{
     Accumulator, Arg, Batch, Concat, Distinct, RowIndex, Rows, Running,
-    finish_compact_double_sum_raw, finish_compact_int_sum_raw,
+    finish_compact_double_sum_raw, finish_compact_int_sum_raw, vec_overlap,
 };
 use super::deferred::{Deferred, subtotal};
 use crate::error::{Error, Result};
@@ -513,6 +513,31 @@ impl Grouping {
         }
     }
 
+    /// Peak transient old-buffer overlap held concurrently with newly grown
+    /// backing storage if inserting one group reallocates `index`, `order`, or an
+    /// accumulator vector.
+    fn insert_overlap_bytes(&self, key_len: usize) -> u64 {
+        let index_overlap = match &self.index {
+            Index::One(index) if index.capacity() > 0 && index.len() >= index.capacity() => {
+                let buckets = ((index.capacity() * 8) / 7).next_power_of_two() as u64;
+                buckets.saturating_mul(13)
+            }
+            Index::Many(index) if index.capacity() > 0 && index.len() >= index.capacity() => {
+                let buckets = ((index.capacity() * 8) / 7).next_power_of_two() as u64;
+                buckets.saturating_mul(21)
+            }
+            _ => 0,
+        };
+        let order_overlap = vec_overlap(&self.order, key_len);
+        let acc_overlap = self
+            .accs
+            .iter()
+            .map(|a| a.init_overlap(1))
+            .max()
+            .unwrap_or(0);
+        index_overlap.max(order_overlap).max(acc_overlap)
+    }
+
     /// Add a group with these keys and return its number.
     fn insert(&mut self, ctx: &Ctx, key: &[Id]) -> Result<u32> {
         let at = self.groups as u32;
@@ -521,6 +546,16 @@ impl Grouping {
             EagerCheck::Off => ctx.check_rows(next)?,
             EagerCheck::RowsOnly | EagerCheck::Full => ctx.check_output_rows(next)?,
         }
+        let overlap = if self.memory.charge.is_some() {
+            self.insert_overlap_bytes(key.len())
+        } else {
+            0
+        };
+        let _overlap = if overlap > 0 {
+            Some(self.memory.charge_scratch(ctx, overlap)?)
+        } else {
+            None
+        };
         self.memory.retain(self.per_group)?;
         match &mut self.index {
             Index::One(index) => {
@@ -745,6 +780,7 @@ impl Grouping {
                 }
                 ctx.check()?;
                 let _ = self.accs[a].take_growth();
+                self.per_group = group_bytes_per_entry(self.keys.len(), &self.accs);
                 base = end;
                 if base >= slots.len() {
                     break;

@@ -7906,6 +7906,10 @@ mod tests {
                 ] {
                     let options = QueryOptions {
                         no_cache,
+                        optimizations: Some(super::super::ctx::Optimizations {
+                            half_join_lower: false,
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     };
                     let mut p =
@@ -9843,6 +9847,10 @@ mod retained_variable_tests {
         let opts = QueryOptions {
             max_memory_bytes: Some(512 << 10),
             pool: Some(pool.clone()),
+            optimizations: Some(super::super::ctx::Optimizations {
+                half_join_lower: false,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let mut p =
@@ -10152,14 +10160,16 @@ mod retained_variable_tests {
         let parsed = super::super::parse_query(&q, None, &[]).unwrap();
 
         // Measure one cached plan's retained and cloned bytes: must cover the full Vec<Expr>.
-        let probe_p = super::super::prepare_query(
-            store.snapshot(),
-            &parsed,
-            &QueryOptions::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let probe_opts = QueryOptions {
+            optimizations: Some(super::super::ctx::Optimizations {
+                half_join_lower: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let probe_p =
+            super::super::prepare_query(store.snapshot(), &parsed, &probe_opts, None, None)
+                .unwrap();
         let mut group = &probe_p.node;
         while !matches!(group.kind, Kind::Group { .. }) {
             group = &group.children[0];
@@ -10193,6 +10203,10 @@ mod retained_variable_tests {
         let low_opts = QueryOptions {
             max_memory_bytes: Some(low_limit),
             pool: Some(low_pool.clone()),
+            optimizations: Some(super::super::ctx::Optimizations {
+                half_join_lower: false,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let mut low_p =
@@ -10244,6 +10258,7 @@ mod retained_variable_tests {
             pool: Some(tight_pool.clone()),
             optimizations: Some(super::super::ctx::Optimizations {
                 sampled_filters: false,
+                half_join_lower: false,
                 ..Default::default()
             }),
             ..Default::default()
@@ -10298,6 +10313,7 @@ mod retained_variable_tests {
             pool: Some(single_pool.clone()),
             optimizations: Some(super::super::ctx::Optimizations {
                 sampled_filters: false,
+                half_join_lower: false,
                 ..Default::default()
             }),
             ..Default::default()
@@ -10339,6 +10355,7 @@ mod retained_variable_tests {
             pool: Some(roomy_pool.clone()),
             optimizations: Some(super::super::ctx::Optimizations {
                 sampled_filters: false,
+                half_join_lower: false,
                 ..Default::default()
             }),
             ..Default::default()
@@ -10953,6 +10970,10 @@ mod retained_variable_tests {
             let parsed = super::super::parse_query(q, None, &[]).unwrap();
             let opts = QueryOptions {
                 max_memory_bytes: limit,
+                optimizations: Some(super::super::ctx::Optimizations {
+                    half_join_lower: false,
+                    ..Default::default()
+                }),
                 ..Default::default()
             };
             let prepared =
@@ -11055,6 +11076,10 @@ mod retained_variable_tests {
         let admit_opts = QueryOptions {
             max_memory_bytes: Some(admit_limit),
             pool: Some(admit_pool.clone()),
+            optimizations: Some(super::super::ctx::Optimizations {
+                half_join_lower: false,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let admit_p =
@@ -11292,6 +11317,10 @@ mod retained_variable_tests {
         let limit = 2 << 20;
         let opts = QueryOptions {
             max_memory_bytes: Some(limit),
+            optimizations: Some(super::super::ctx::Optimizations {
+                half_join_lower: false,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let prepare =
@@ -11366,6 +11395,10 @@ mod retained_variable_tests {
         assert!(padded.len() as u64 * 16 > limit);
         let opts = QueryOptions {
             max_memory_bytes: Some(limit),
+            optimizations: Some(super::super::ctx::Optimizations {
+                half_join_lower: false,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let cursor = CursorOptions::default();

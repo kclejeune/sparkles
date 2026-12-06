@@ -6227,6 +6227,7 @@ fn plain_cross_input(ctx: &Ctx, n: &Node) -> Result<bool> {
                 | Kind::Project(_)
                 | Kind::Sort(_)
                 | Kind::Join { .. }
+                | Kind::HalfJoin { .. }
         ) {
             return Ok(false);
         }
