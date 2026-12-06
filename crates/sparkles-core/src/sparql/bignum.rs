@@ -812,14 +812,18 @@ impl BigInt {
     }
 
     pub fn checked_mul(&self, rhs: &Self) -> Option<Self> {
+        self.checked_mul_with_limit(rhs, MAX_DIGITS)
+    }
+
+    pub(crate) fn checked_mul_with_limit(&self, rhs: &Self, max_digits: usize) -> Option<Self> {
         if self.is_zero() || rhs.is_zero() {
             return Some(Self::zero());
         }
-        if self.decimal_digits() + rhs.decimal_digits() > MAX_DIGITS + 1 {
+        if self.decimal_digits() + rhs.decimal_digits() > max_digits + 1 {
             return None;
         }
         let limbs = mul_mag(&self.limbs, &rhs.limbs);
-        Self::from_parts(self.neg != rhs.neg, limbs)
+        Self::from_parts_limit(self.neg != rhs.neg, limbs, max_digits)
     }
 
     /// Truncating division towards zero: `self = q * rhs + r`, `|r| < |rhs|`, `r` carries
@@ -1333,15 +1337,24 @@ impl BigDec {
     }
 
     pub fn checked_mul(&self, rhs: &Self) -> Option<Self> {
+        self.checked_mul_with_limit(rhs, MAX_DIGITS)
+    }
+
+    pub(crate) fn checked_mul_with_limit(&self, rhs: &Self, max_digits: usize) -> Option<Self> {
         if self.is_zero() || rhs.is_zero() {
             return Some(Self::zero());
         }
         let scale = self.scale.checked_add(rhs.scale)?;
-        if self.mantissa.decimal_digits() + rhs.mantissa.decimal_digits() > MAX_DIGITS * 2 {
+        if self.mantissa.decimal_digits() + rhs.mantissa.decimal_digits() > max_digits * 2 {
             return None;
         }
         let limbs = mul_mag(&self.mantissa.limbs, &rhs.mantissa.limbs);
-        Self::normalize(self.mantissa.neg != rhs.mantissa.neg, limbs, scale)
+        Self::normalize_limit(
+            self.mantissa.neg != rhs.mantissa.neg,
+            limbs,
+            scale,
+            max_digits,
+        )
     }
 
     /// Attempt an exact terminating decimal quotient within `(MAX_DIGITS, MAX_SCALE)`.
@@ -1523,6 +1536,42 @@ impl BigDec {
         let digits = limbs_digits(&quotient);
         // An exact halfway value terminates, so a discarded 5 here has a nonzero
         // digit after it. Rounding the magnitude works for both signs.
+        let round_up =
+            digits >= discarded && digit_from_msb(&quotient, digits, digits - discarded) >= 5;
+        let (mut rounded, _) = div_rem_mag_pow10(&quotient, discarded);
+        if round_up {
+            rounded = add_mag(&rounded, &[1]);
+        }
+        Self::normalize(self.mantissa.neg, rounded, AVG_DIV_SCALE)
+    }
+
+    /// Divide an exact aggregate subtotal by an arbitrary-precision positive row count
+    /// using the same 24-place ARQ rounding rule as [`Self::checked_avg`].
+    pub(crate) fn checked_avg_bigint(&self, rows: &BigInt) -> Option<Self> {
+        if rows.is_zero() || rows.is_negative() {
+            return None;
+        }
+        if let Some(r) = rows.to_i64().and_then(|v| u64::try_from(v).ok()) {
+            return self.checked_avg(r);
+        }
+        let (_rem, tz, p2, p5) = factor_out_2_5(&rows.limbs);
+        let extra = u32::try_from(tz.saturating_add(p2.max(p5))).unwrap_or(MAX_SCALE);
+        let scale = self
+            .scale
+            .saturating_add(extra)
+            .clamp(AVG_DIV_SCALE + 1, MAX_SCALE + 1);
+        let shift = (scale.saturating_sub(self.scale)) as usize;
+        if self.mantissa.decimal_digits().saturating_add(shift) > AGG_MAX_DEC_DIGITS * 2 {
+            return None;
+        }
+        let numerator = shift_mag_pow10(&self.mantissa.limbs, shift);
+        let (quotient, remainder) = div_rem_mag(&numerator, &rows.limbs);
+        drop(numerator);
+        if remainder.is_empty() {
+            return Self::normalize(self.mantissa.neg, quotient, scale);
+        }
+        let discarded = (scale - AVG_DIV_SCALE) as usize;
+        let digits = limbs_digits(&quotient);
         let round_up =
             digits >= discarded && digit_from_msb(&quotient, digits, digits - discarded) >= 5;
         let (mut rounded, _) = div_rem_mag_pow10(&quotient, discarded);

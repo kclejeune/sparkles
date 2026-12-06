@@ -920,10 +920,13 @@ pub struct Optimizations {
     /// execute `DISTINCT` over a `UNION` of branches sorted on the projected columns via a
     /// zero-hash k-way sorted merge-dedup
     pub sorted_union_distinct: bool,
+    /// factorize aggregations over branching inner joins by pre-aggregating dead-variable
+    /// branches into per-key multiplicities or semi-joins
+    pub factorized_agg: bool,
 }
 
 impl Optimizations {
-    pub const NAMES: [&str; 44] = [
+    pub const NAMES: [&str; 45] = [
         "range_pushdown",
         "incremental_group",
         "count_join_runs",
@@ -968,6 +971,7 @@ impl Optimizations {
         "half_join_lower",
         "distinct_semi_join",
         "sorted_union_distinct",
+        "factorized_agg",
     ];
 
     /// Everything on.
@@ -1026,6 +1030,7 @@ impl Optimizations {
         half_join_lower: true,
         distinct_semi_join: true,
         sorted_union_distinct: true,
+        factorized_agg: true,
     };
 
     /// All named optimizations off, using the generic operators.
@@ -1084,6 +1089,7 @@ impl Optimizations {
         half_join_lower: false,
         distinct_semi_join: false,
         sorted_union_distinct: false,
+        factorized_agg: false,
     };
 
     fn flag(&mut self, name: &str) -> Option<&mut bool> {
@@ -1132,6 +1138,7 @@ impl Optimizations {
             "half_join_lower" => &mut self.half_join_lower,
             "distinct_semi_join" => &mut self.distinct_semi_join,
             "sorted_union_distinct" => &mut self.sorted_union_distinct,
+            "factorized_agg" => &mut self.factorized_agg,
             _ => return None,
         })
     }

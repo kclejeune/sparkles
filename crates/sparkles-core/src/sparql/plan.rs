@@ -568,6 +568,14 @@ pub enum Kind {
         keys: Vec<VarId>,
         aggs: Vec<(VarId, Agg)>,
     },
+    /// Factorized `GROUP BY` whose input rows carry one or more positive integer
+    /// multiplicity columns (`weight_vars`) produced by pre-aggregated join branches.
+    /// Each input row's effective multiplicity is the product of its `weight_vars` values.
+    WeightedGroup {
+        keys: Vec<VarId>,
+        aggs: Vec<(VarId, Agg)>,
+        weight_vars: Vec<VarId>,
+    },
     /// `COUNT(*)` over a single scan answered from index metadata
     /// `COUNT(*)` over a join: counts matching pairs without materializing them. `keys`
     /// are the join's, so that a cursor can run the join itself and count its rows.
@@ -880,6 +888,7 @@ impl Node {
             Kind::Distinct => "Distinct",
             Kind::Slice { .. } => "Limit",
             Kind::Group { .. } => "GroupBy",
+            Kind::WeightedGroup { .. } => "WeightedGroupBy",
             Kind::CountScan { .. } => "CountFromIndex",
             Kind::CountDistinctScan {
                 metadata: Some(_), ..
@@ -8725,7 +8734,7 @@ fn limit_into(n: &mut Node, k: usize) {
     }
 }
 
-fn group(child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, ctx: &Ctx) -> Node {
+pub(super) fn group(mut child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, ctx: &Ctx) -> Node {
     // COUNT(*) over a single scan without grouping → index metadata (QLever)
     if keys.is_empty()
         && aggs.len() == 1
@@ -8900,6 +8909,15 @@ fn group(child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, ctx: &Ctx) -> N
                 children: hj.children,
             };
         }
+    }
+    // Factorized aggregation: pre-aggregate dead-variable inner-join branches into per-key
+    // multiplicities (or semi-joins for multiplicity-insensitive aggregates) to avoid
+    // materializing Cartesian join fan-outs before grouping.
+    if ctx.opt.factorized_agg
+        && let Some(weight_vars) =
+            super::factorize::try_factorize_group(&mut child, &keys, &aggs, ctx)
+    {
+        return super::factorize::weighted_group_node(child, keys, aggs, weight_vars, ctx);
     }
     // COUNT(*) over a plain join: count pairs
     if keys.is_empty()
@@ -9226,7 +9244,7 @@ fn sorted_union_distinct_eligible(distinct: &Node) -> bool {
 /// Narrow top-down variable liveness under `DISTINCT`: lower any binary `Join(L, R)`
 /// whose right child contributes zero live variables (and has no observable side effects)
 /// into `HalfJoin { anti: false }(L, R)` so right-side duplicates never multiply left rows.
-fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) {
+pub(super) fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) {
     match &node.kind {
         Kind::Project(vars) if node.children.len() == 1 => {
             let next: FxHashSet<VarId> =
@@ -9360,10 +9378,14 @@ fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) 
                 .take_while(|v| live.contains(v))
                 .copied()
                 .collect();
-            let right_ok = {
+            let both_non_observable = {
                 let (l, r) = (&node.children[0], &node.children[1]);
-                !super::join::inequality::node_observable(ctx, r)
-                    && l.sorted.starts_with(&live_sorted)
+                !super::join::inequality::node_observable(ctx, l)
+                    && !super::join::inequality::node_observable(ctx, r)
+            };
+            let right_ok = both_non_observable && {
+                let (l, r) = (&node.children[0], &node.children[1]);
+                l.sorted.starts_with(&live_sorted)
                     && live
                         .iter()
                         .filter(|v| node.vars.contains(v))
@@ -9373,10 +9395,9 @@ fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) 
                         .filter(|v| r.vars.contains(v))
                         .all(|v| l.certain.contains(v))
             };
-            let left_ok = {
+            let left_ok = both_non_observable && {
                 let (l, r) = (&node.children[0], &node.children[1]);
-                !super::join::inequality::node_observable(ctx, l)
-                    && r.sorted.starts_with(&live_sorted)
+                r.sorted.starts_with(&live_sorted)
                     && live
                         .iter()
                         .filter(|v| node.vars.contains(v))

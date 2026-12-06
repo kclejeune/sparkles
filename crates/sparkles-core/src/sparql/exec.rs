@@ -2033,6 +2033,14 @@ fn run_node<'ctx>(
             }
             out
         }
+        Kind::WeightedGroup {
+            keys,
+            aggs,
+            weight_vars,
+        } => {
+            let t = child(0, infos)?;
+            super::factorize::exec_weighted_group(ctx, &t, keys, aggs, weight_vars, true)?
+        }
         Kind::Path {
             spec,
             bound_from_left,

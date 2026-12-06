@@ -842,7 +842,7 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
             let _ = write!(s, "limit={limit:?}");
             keys.iter().all(|(e, _)| deterministic(e))
         }
-        Kind::Group { aggs, .. } => {
+        Kind::Group { aggs, .. } | Kind::WeightedGroup { aggs, .. } => {
             for (v, a) in aggs {
                 let _ = write!(
                     s,

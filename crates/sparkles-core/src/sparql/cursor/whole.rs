@@ -44,6 +44,9 @@ pub(super) fn eligible(node: &Node) -> bool {
         // Federated bound join collects left input under the memory budget, deduplicates
         // keys, sends chunked VALUES queries, and serves the joined rows batch by batch.
         Kind::BoundService(_) => node.children.len() == 1,
+        // Factorized weighted grouping collects its pre-aggregated input under the memory
+        // budget, folds weighted groups once, and serves the output batch by batch.
+        Kind::WeightedGroup { .. } => node.children.len() == 1,
         _ => false,
     }
 }
@@ -231,6 +234,22 @@ impl Whole {
                 )?;
                 self.note = Some(st.note());
                 (t, st.counters(), None)
+            }
+            Kind::WeightedGroup {
+                keys,
+                aggs,
+                weight_vars,
+            } => {
+                let input = take(0);
+                let t = crate::sparql::factorize::exec_weighted_group(
+                    ctx,
+                    &input,
+                    keys,
+                    aggs,
+                    weight_vars,
+                    false,
+                )?;
+                (t, serde_json::Map::new(), None)
             }
             _ => unreachable!("{} is not a whole-input operator", self.node.operator()),
         };
