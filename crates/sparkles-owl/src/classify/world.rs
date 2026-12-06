@@ -1461,6 +1461,72 @@ impl<'b, 'a> PostingStorage<'b, 'a> {
     }
 }
 
+/// In-place, zero-allocation heapsort that polls `bound` every `POSTING_POLL_STRIDE`
+/// sift steps and returns `Err(Halt::Stopped)` immediately upon cancellation without
+/// ever violating a comparator's total-order contract.
+fn fallible_heapsort_by<T>(
+    slice: &mut [T],
+    mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+    bound: &(dyn Fn(isize) -> bool + Sync),
+) -> Result<(), Halt> {
+    let len = slice.len();
+    if len <= 1 {
+        return Ok(());
+    }
+    let mut steps = 0usize;
+    let mut sift_down = |slice: &mut [T], mut root: usize, end: usize| -> Result<(), Halt> {
+        loop {
+            steps += 1;
+            if steps.is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+            let left = 2 * root + 1;
+            if left >= end {
+                break;
+            }
+            let mut largest = root;
+            if cmp(&slice[left], &slice[largest]) == std::cmp::Ordering::Greater {
+                largest = left;
+            }
+            let right = left + 1;
+            if right < end && cmp(&slice[right], &slice[largest]) == std::cmp::Ordering::Greater {
+                largest = right;
+            }
+            if largest == root {
+                break;
+            }
+            slice.swap(root, largest);
+            root = largest;
+        }
+        Ok(())
+    };
+    for start in (0..len / 2).rev() {
+        sift_down(slice, start, len)?;
+    }
+    for end in (1..len).rev() {
+        slice.swap(0, end);
+        sift_down(slice, 0, end)?;
+    }
+    key_poll(bound)
+}
+
+/// Sorts `slice` in place using `sort_unstable_by` for small slices (`<= POSTING_POLL_STRIDE`)
+/// and [`fallible_heapsort_by`] for larger slices so cancellation is polled every
+/// `POSTING_POLL_STRIDE` steps without violating comparator totality.
+fn sort_posting_by<T>(
+    slice: &mut [T],
+    cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+    bound: &(dyn Fn(isize) -> bool + Sync),
+) -> Result<(), Halt> {
+    key_poll(bound)?;
+    if slice.len() <= POSTING_POLL_STRIDE {
+        slice.sort_unstable_by(cmp);
+        key_poll(bound)
+    } else {
+        fallible_heapsort_by(slice, cmp, bound)
+    }
+}
+
 /// Returns whether `a_rows` and `b_rows` (each sorted ascending by value) share any
 /// value strictly less than `bucket_val` on property `prop`. Used to emit each
 /// multi-valued candidate pair `(a, b)` once, at its minimum shared value on `prop`,
@@ -1654,27 +1720,15 @@ fn for_each_key_candidate_pair<'b, 'a, ObjRow, DataRow>(
                             posting.push(idx as u32)?;
                         }
                     }
-                    key_poll(bound)?;
-                    let cmp_count = Cell::new(0usize);
-                    let cancelled = Cell::new(false);
-                    posting.rows.sort_unstable_by(|&a, &b| {
-                        if cancelled.get() {
-                            return std::cmp::Ordering::Equal;
-                        }
-                        let n = cmp_count.get().wrapping_add(1);
-                        cmp_count.set(n);
-                        if n.is_multiple_of(POSTING_POLL_STRIDE) && !bound(0) {
-                            cancelled.set(true);
-                            return std::cmp::Ordering::Equal;
-                        }
-                        let (oa, _, va) = obj_fields(&objects[a as usize]);
-                        let (ob, _, vb) = obj_fields(&objects[b as usize]);
-                        va.cmp(vb).then_with(|| oa.cmp(&ob))
-                    });
-                    if cancelled.get() {
-                        return Err(Halt::Stopped);
-                    }
-                    key_poll(bound)?;
+                    sort_posting_by(
+                        &mut posting.rows,
+                        |&a, &b| {
+                            let (oa, _, va) = obj_fields(&objects[a as usize]);
+                            let (ob, _, vb) = obj_fields(&objects[b as usize]);
+                            va.cmp(vb).then_with(|| oa.cmp(&ob))
+                        },
+                        bound,
+                    )?;
                     if !posting.rows.is_empty() {
                         let mut write = 1usize;
                         for read in 1..posting.rows.len() {
@@ -1793,27 +1847,15 @@ fn for_each_key_candidate_pair<'b, 'a, ObjRow, DataRow>(
                             posting.push(idx as u32)?;
                         }
                     }
-                    key_poll(bound)?;
-                    let cmp_count = Cell::new(0usize);
-                    let cancelled = Cell::new(false);
-                    posting.rows.sort_unstable_by(|&a, &b| {
-                        if cancelled.get() {
-                            return std::cmp::Ordering::Equal;
-                        }
-                        let n = cmp_count.get().wrapping_add(1);
-                        cmp_count.set(n);
-                        if n.is_multiple_of(POSTING_POLL_STRIDE) && !bound(0) {
-                            cancelled.set(true);
-                            return std::cmp::Ordering::Equal;
-                        }
-                        let (oa, _, va) = data_fields(&data[a as usize]);
-                        let (ob, _, vb) = data_fields(&data[b as usize]);
-                        va.cmp(vb).then_with(|| oa.cmp(&ob))
-                    });
-                    if cancelled.get() {
-                        return Err(Halt::Stopped);
-                    }
-                    key_poll(bound)?;
+                    sort_posting_by(
+                        &mut posting.rows,
+                        |&a, &b| {
+                            let (oa, _, va) = data_fields(&data[a as usize]);
+                            let (ob, _, vb) = data_fields(&data[b as usize]);
+                            va.cmp(vb).then_with(|| oa.cmp(&ob))
+                        },
+                        bound,
+                    )?;
                     if !posting.rows.is_empty() {
                         let mut write = 1usize;
                         for read in 1..posting.rows.len() {
@@ -6483,9 +6525,24 @@ mod numeric_resource_tests {
         };
         let mut totals = Totals::default();
         let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
-        // Hold the full remaining sibling mandatory allocation concurrently across
-        // `key_merges_reported`: mandatory key storage + sibling allocation exactly
-        // reaches `cap`, and refusing optional posting ensures zero `WORLD_MEMORY` halt.
+        // (1) Large headroom (> 16x posting size; 1 MiB = 4,096x the 256 B posting):
+        //     must still refuse optional posting on a finite-cap parallel budget.
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert_eq!(merges.len(), 1);
+        assert_eq!(
+            stats.posting_used, 0,
+            "parallel finite-cap budget must refuse optional posting even with >16x headroom"
+        );
+        assert!(stats.budget_fallback >= 1);
+        assert_eq!(stats.dense_fallback, 2);
+        drop(merges);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // (2) Hold the full remaining sibling mandatory allocation concurrently across
+        //     `key_merges_reported`: mandatory key storage + sibling allocation exactly
+        //     reaches `cap`, and refusing optional posting ensures zero `WORLD_MEMORY` halt.
         assert!(budget.tell(sibling_mandatory as isize));
         let (merges, stats) = key_match_test_hooks::with_stats(|| {
             key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
@@ -6502,6 +6559,36 @@ mod numeric_resource_tests {
         budget.finish(&mut totals);
         assert_eq!(budget.held.load(Ordering::Relaxed), 0);
         assert!(totals.peak <= cap);
+
+        // (3) Charge-only parallel budget (`max_memory: None, charge: Some(...)`):
+        //     must also refuse optional posting so siblings' mandatory pool draws are safe.
+        let charge_limits = Limits {
+            threads: 4,
+            max_memory: None,
+            charge: Some(Arc::new(|_| true)),
+            ..Limits::default()
+        };
+        let charge_fn = charge_limits
+            .charge
+            .as_deref()
+            .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+        let mut charge_totals = Totals::default();
+        let charge_budget =
+            WorldBudget::start(&charge_limits, charge_fn, 0, &mut charge_totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&charge_budget))
+                .unwrap()
+        });
+        assert_eq!(merges.len(), 1);
+        assert_eq!(
+            stats.posting_used, 0,
+            "parallel charge-only budget must refuse optional posting"
+        );
+        assert!(stats.budget_fallback >= 1);
+        assert_eq!(stats.dense_fallback, 2);
+        drop(merges);
+        charge_budget.finish(&mut charge_totals);
+        assert_eq!(charge_budget.held.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -6633,5 +6720,86 @@ mod numeric_resource_tests {
         drop(merges);
         budget.finish(&mut totals);
         assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn key_posting_sort_cancellation_stops_cleanly_for_object_and_data() {
+        // Direct check of `fallible_heapsort_by`: sorts correctly when uncancelled and
+        // halts mid-sort with `Halt::Stopped` on cancellation without panicking.
+        let mut xs: Vec<u32> = (0..5_000u32).rev().collect();
+        fallible_heapsort_by(&mut xs, |a, b| a.cmp(b), &|_| true).unwrap();
+        assert!(xs.windows(2).all(|w| w[0] <= w[1]));
+
+        let mut ys: Vec<u32> = (0..5_000u32).rev().collect();
+        let polls = AtomicUsize::new(0);
+        let stop_after_one = |_: isize| polls.fetch_add(1, Ordering::Relaxed) < 1;
+        assert!(matches!(
+            fallible_heapsort_by(&mut ys, |a, b| a.cmp(b), &stop_after_one),
+            Err(Halt::Stopped)
+        ));
+        assert!(polls.load(Ordering::Relaxed) >= 1);
+
+        // End-to-end cancellation during `sort_posting_by` (> POSTING_POLL_STRIDE rows)
+        // for both object-property and data-property postings.
+        let members = 40usize;
+        let vals_per_member = 110usize; // 4,400 posting rows > 4,096
+        let mut obj_body = String::from("HasKey(:K (:r) ()) ");
+        let mut data_body = String::from("HasKey(:K () (:d)) ");
+        for i in 0..members {
+            obj_body.push_str(&format!("ClassAssertion(:K :i{i}) "));
+            data_body.push_str(&format!("ClassAssertion(:K :i{i}) "));
+            for v in 0..vals_per_member {
+                let id = i * vals_per_member + v;
+                obj_body.push_str(&format!("ObjectPropertyAssertion(:r :i{i} :t{id}) "));
+                data_body.push_str(&format!(
+                    "DataPropertyAssertion(:d :i{i} \"{id}\"^^xsd:integer) "
+                ));
+            }
+        }
+        for (label, body) in [("object posting", obj_body), ("data posting", data_body)] {
+            let sat = before_keys_many(&body);
+            let ix = sat.index.as_ref().unwrap();
+            let count_polls = Arc::new(AtomicUsize::new(0));
+            let cp = count_polls.clone();
+            let probe_limits = Limits {
+                threads: 1,
+                cancelled: Some(Arc::new(move || {
+                    cp.fetch_add(1, Ordering::Relaxed);
+                    false
+                })),
+                ..Limits::default()
+            };
+            let mut totals = Totals::default();
+            let budget = WorldBudget::start(&probe_limits, None, 0, &mut totals).unwrap();
+            let (merges, stats) = key_match_test_hooks::with_stats(|| {
+                key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+            });
+            assert!(merges.is_empty(), "{label}: unique values merge nothing");
+            assert_eq!(stats.posting_used, 2, "{label}: posting must be used");
+            drop(merges);
+            budget.finish(&mut totals);
+            assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+            // Cancel mid-way through Pass 1 (inside `fallible_heapsort_by` / posting loop).
+            let half_polls = (count_polls.load(Ordering::Relaxed) / 2).max(1);
+            let seen = Arc::new(AtomicUsize::new(0));
+            let sc = seen.clone();
+            let cancel_limits = Limits {
+                threads: 1,
+                cancelled: Some(Arc::new(move || {
+                    sc.fetch_add(1, Ordering::Relaxed) >= half_polls
+                })),
+                ..Limits::default()
+            };
+            let mut c_totals = Totals::default();
+            let c_budget = WorldBudget::start(&cancel_limits, None, 0, &mut c_totals).unwrap();
+            let res = key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&c_budget));
+            assert!(
+                matches!(res, Err(Halt::Stopped)),
+                "{label}: mid-sort cancellation must halt cleanly"
+            );
+            c_budget.finish(&mut c_totals);
+            assert_eq!(c_budget.held.load(Ordering::Relaxed), 0);
+        }
     }
 }
