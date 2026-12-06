@@ -1311,6 +1311,9 @@ impl<'a> Parser<'a> {
         self.header(primary);
         self.compat();
         self.declarations();
+        if self.refused.get() {
+            return;
+        }
         if !self.strict {
             self.infer();
             if self.refused.get() {
@@ -1560,7 +1563,12 @@ impl<'a> Parser<'a> {
     /// Table 7 with Table 6's additions: the declared kinds of IRIs, and the
     /// declarations Table 6 implies.
     fn declarations(&mut self) {
-        for &i in self.idx.pred(v::RDF_TYPE) {
+        let rdf_type_len = self.idx.pred(v::RDF_TYPE).len();
+        for pos in 0..rdf_type_len {
+            if self.refused.get() {
+                return;
+            }
+            let i = self.idx.pred(v::RDF_TYPE)[pos];
             let tr = &self.idx.t[i];
             let (NamedOrBlankNode::NamedNode(s), Term::NamedNode(o)) = (&tr.subject, &tr.object)
             else {
@@ -1580,17 +1588,15 @@ impl<'a> Parser<'a> {
                     let ax =
                         Axiom::declaration(Entity::of_kind(EntityKind::ObjectProperty, s.clone()));
                     let g = self.idx.g[i];
-                    self.axioms_pending.push((
+                    self.push_axiom(
                         ax,
                         Origin {
                             graph: g,
                             triples: Vec::new(),
                             main: None,
                         },
-                    ));
-                    self.axioms_pending_bytes = self
-                        .axioms_pending_bytes
-                        .saturating_add(size_of::<(Axiom, Origin)>() + s.as_str().len());
+                        s.as_str().len(),
+                    );
                     None
                 }
                 o => EntityKind::of_rdf_type(o),
@@ -2024,6 +2030,70 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parse the annotation(s) for a single annotation triple `i` on `x` into `out`.
+    /// Returns `false` if admission refused the parse.
+    fn annotation_for_triple(
+        &self,
+        x: KeyRef<'a>,
+        i: usize,
+        depth: usize,
+        has_ann_nodes: bool,
+        out: &mut Vec<Parsed<Annotation>>,
+    ) -> bool {
+        if self.used[i] {
+            return true;
+        }
+        let tr = &self.idx.t[i];
+        if !self.admit(512 + triple_payload(tr).saturating_mul(4)) {
+            return false;
+        }
+        let Some(value) = annotation_value(tr.object.as_ref()) else {
+            return true;
+        };
+        let property = AnnotationProperty(tr.predicate.clone());
+        let ws = if has_ann_nodes {
+            self.ann_nodes
+                .get(&(x, tr.predicate.as_str(), tr.object.as_ref()))
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        } else {
+            &[]
+        };
+        if ws.is_empty() {
+            out.push(Parsed {
+                value: Annotation::new(property, value),
+                triples: vec![i],
+            });
+            return true;
+        }
+        for &w in ws {
+            if !self.admit(512 + triple_payload(tr).saturating_mul(2)) {
+                return false;
+            }
+            let wk = KeyRef::BlankNode(w);
+            let mut triples = vec![i];
+            for p in [
+                v::OWL_ANNOTATED_SOURCE,
+                v::OWL_ANNOTATED_PROPERTY,
+                v::OWL_ANNOTATED_TARGET,
+            ] {
+                triples.extend(self.idx.sp(wk, p));
+            }
+            if let Some(t) = self.idx.has_type(wk, v::OWL_ANNOTATION) {
+                triples.push(t);
+            }
+            let mut nested = Vec::new();
+            self.annotations_of_into(wk, depth + 1, &mut nested);
+            let mut a = Annotation::new(property.clone(), value.clone());
+            for n in nested {
+                a.annotations.insert(n.value);
+                triples.extend(n.triples);
+            }
+            out.push(Parsed { value: a, triples });
+        }
+        true
+    }
+
     /// ANN(x): append the annotations of a node, with the triples they consume, into `out`.
     fn annotations_of_into(&self, x: KeyRef<'a>, depth: usize, out: &mut Vec<Parsed<Annotation>>) {
         if depth > 32 {
@@ -2031,56 +2101,8 @@ impl<'a> Parser<'a> {
         }
         let has_ann_nodes = !self.ann_nodes.is_empty();
         for &i in self.ann_triples.get(&x).map(Vec::as_slice).unwrap_or(&[]) {
-            if self.used[i] {
-                continue;
-            }
-            let tr = &self.idx.t[i];
-            if !self.admit(512 + triple_payload(tr).saturating_mul(4)) {
+            if !self.annotation_for_triple(x, i, depth, has_ann_nodes, out) {
                 break;
-            }
-            let Some(value) = annotation_value(tr.object.as_ref()) else {
-                continue;
-            };
-            let property = AnnotationProperty(tr.predicate.clone());
-            let ws = if has_ann_nodes {
-                self.ann_nodes
-                    .get(&(x, tr.predicate.as_str(), tr.object.as_ref()))
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-            } else {
-                &[]
-            };
-            if ws.is_empty() {
-                out.push(Parsed {
-                    value: Annotation::new(property, value),
-                    triples: vec![i],
-                });
-                continue;
-            }
-            for &w in ws {
-                if !self.admit(512 + triple_payload(tr).saturating_mul(2)) {
-                    break;
-                }
-                let wk = KeyRef::BlankNode(w);
-                let mut triples = vec![i];
-                for p in [
-                    v::OWL_ANNOTATED_SOURCE,
-                    v::OWL_ANNOTATED_PROPERTY,
-                    v::OWL_ANNOTATED_TARGET,
-                ] {
-                    triples.extend(self.idx.sp(wk, p));
-                }
-                if let Some(t) = self.idx.has_type(wk, v::OWL_ANNOTATION) {
-                    triples.push(t);
-                }
-                let mut nested = Vec::new();
-                self.annotations_of_into(wk, depth + 1, &mut nested);
-                let mut a = Annotation::new(property.clone(), value.clone());
-                for n in nested {
-                    a.annotations.insert(n.value);
-                    triples.extend(n.triples);
-                }
-                out.push(Parsed { value: a, triples });
             }
         }
     }
@@ -2856,16 +2878,14 @@ impl<'a> Parser<'a> {
         if self.admission.is_none() {
             return Some(sorted.into_iter().collect());
         }
-        let mut count = 0usize;
-        let map: BTreeMap<Axiom, Vec<Origin>> = sorted
-            .into_iter()
-            .take_while(|_| {
-                let ok = count & 255 != 0 || self.admit(0);
-                count += 1;
-                ok
-            })
-            .collect();
-        if self.refused.get() {
+        let mut map = BTreeMap::new();
+        for (i, (ax, origins)) in sorted.into_iter().enumerate() {
+            if i % 256 == 0 && !self.admit(0) {
+                return None;
+            }
+            map.insert(ax, origins);
+        }
+        if !self.admit(0) {
             return None;
         }
         Some(map)
@@ -3569,6 +3589,7 @@ impl<'a> Parser<'a> {
             .filter_map(|(&k, ts)| ts.first().map(|&first| (k, first)))
             .collect();
         subjects.sort_unstable_by(|a, b| cmp_key_display(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+        let has_ann_nodes = !self.ann_nodes.is_empty();
         let mut anns = Vec::new();
         for (x, _) in subjects {
             if self.refused.get() {
@@ -3582,36 +3603,55 @@ impl<'a> Parser<'a> {
             {
                 continue;
             }
-            anns.clear();
-            self.annotations_of_into(x, 0, &mut anns);
-            if anns.is_empty() {
-                continue;
-            }
-            let mut subject = Some(match x {
-                NamedOrBlankNodeRef::NamedNode(n) => AnnotationSubject::Iri(n.into_owned()),
-                NamedOrBlankNodeRef::BlankNode(b) => {
-                    AnnotationSubject::Anonymous(AnonymousIndividual::new(b.as_str()))
+            let triple_count = self.ann_triples.get(&x).map_or(0, Vec::len);
+            let mut subject: Option<AnnotationSubject> = None;
+            for pos in 0..triple_count {
+                if self.refused.get() {
+                    return;
                 }
-            });
-            let mut iter = anns.drain(..).peekable();
-            while let Some(a) = iter.next() {
-                let Annotation {
-                    property,
-                    value,
-                    annotations,
-                } = a.value;
-                let main = a.triples.first().copied();
-                let subj = if iter.peek().is_none() {
-                    subject.take().expect("subject")
-                } else {
-                    subject.as_ref().expect("subject").clone()
-                };
-                self.commit(
-                    AxiomKind::AnnotationAssertion(property, subj, value),
-                    annotations,
-                    a.triples,
-                    main,
-                );
+                let i = self.ann_triples[&x][pos];
+                anns.clear();
+                if !self.annotation_for_triple(x, i, 0, has_ann_nodes, &mut anns) {
+                    return;
+                }
+                if anns.is_empty() {
+                    continue;
+                }
+                if subject.is_none() {
+                    subject = Some(match x {
+                        NamedOrBlankNodeRef::NamedNode(n) => AnnotationSubject::Iri(n.into_owned()),
+                        NamedOrBlankNodeRef::BlankNode(b) => {
+                            AnnotationSubject::Anonymous(AnonymousIndividual::new(b.as_str()))
+                        }
+                    });
+                }
+                let is_last_triple = pos + 1 == triple_count;
+                let mut iter = anns.drain(..).peekable();
+                while let Some(a) = iter.next() {
+                    if self.refused.get() {
+                        return;
+                    }
+                    let Annotation {
+                        property,
+                        value,
+                        annotations,
+                    } = a.value;
+                    let main = a.triples.first().copied();
+                    let subj = if is_last_triple && iter.peek().is_none() {
+                        subject.take().expect("subject")
+                    } else {
+                        subject.as_ref().expect("subject").clone()
+                    };
+                    self.commit(
+                        AxiomKind::AnnotationAssertion(property, subj, value),
+                        annotations,
+                        a.triples,
+                        main,
+                    );
+                    if self.refused.get() {
+                        return;
+                    }
+                }
             }
         }
     }
