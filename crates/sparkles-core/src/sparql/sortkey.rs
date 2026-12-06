@@ -726,6 +726,23 @@ where
     if n < 2 {
         return Ok(());
     }
+
+    // Linear orderedness check with bounded cancellation polling: preserves O(N)
+    // behavior on already-ordered or identical equal-key runs with zero allocation.
+    let mut ordered = true;
+    for (idx, w) in run.windows(2).enumerate() {
+        if idx.is_multiple_of(RADIX_CHECK_INTERVAL) {
+            ctx.check()?;
+        }
+        if cmp(&w[0], &w[1]) == Ordering::Greater {
+            ordered = false;
+            break;
+        }
+    }
+    if ordered {
+        return Ok(());
+    }
+
     let mut steps = 0usize;
 
     let sift_down =

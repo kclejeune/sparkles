@@ -1264,6 +1264,63 @@ fn radix_mid_run_cancellation_in_tiebreak_and_scan() {
             "run scan must abort before sorting the 16,384-row run"
         );
     }
+
+    // 4. Inline Tag::Decimal colliding run (16,384 rows): verify both the O(N)
+    // already-ordered shortcut and prompt mid-run cancellation during tie-break.
+    {
+        let (_store, ctx) = test_ctx();
+        let base_mantissa = 1i128 << 54;
+        // All 4 values share the exact same f64 coarse key (54+ bits > 53-bit significand).
+        let ids: Vec<Id> = (0..n)
+            .map(|i| {
+                let raw = (base_mantissa + (3 - (i % 4)) as i128) * 1_000_000_000_000_000_000;
+                let d = oxsdatatypes::Decimal::from_be_bytes(raw.to_be_bytes());
+                Id::new(Tag::Decimal, crate::id::pack_decimal(d).unwrap())
+            })
+            .collect();
+        let got = sort_positions_by_ids(&ctx, &ids, true)
+            .unwrap()
+            .expect("inline Tag::Decimal colliding run should use radix fast path");
+        let mut expected: Vec<usize> = (0..n).collect();
+        expected.sort_by(|&a, &b| {
+            let va = i128::from_be_bytes(crate::id::unpack_decimal(ids[a].payload()).to_be_bytes());
+            let vb = i128::from_be_bytes(crate::id::unpack_decimal(ids[b].payload()).to_be_bytes());
+            va.cmp(&vb).then(a.cmp(&b))
+        });
+        assert_eq!(got, expected, "colliding inline Tag::Decimal sort");
+
+        // Mid-run cancellation inside heapsort_entries_fallible on the 16,384 colliding
+        // inline Tag::Decimal entries.
+        let mut entries: Vec<RadixEntry> = (0..n)
+            .map(|i| RadixEntry {
+                key: 0,
+                pos: i as u32,
+            })
+            .collect();
+        let comps = AtomicUsize::new(0);
+        let res = heapsort_entries_fallible(&ctx, &mut entries, &|a, b| {
+            let c = comps.fetch_add(1, AtomicOrdering::Relaxed);
+            if c == 250 {
+                ctx.cancel.store(true, AtomicOrdering::Relaxed);
+            }
+            let va = i128::from_be_bytes(
+                crate::id::unpack_decimal(ids[a.pos as usize].payload()).to_be_bytes(),
+            );
+            let vb = i128::from_be_bytes(
+                crate::id::unpack_decimal(ids[b.pos as usize].payload()).to_be_bytes(),
+            );
+            va.cmp(&vb).then(a.pos.cmp(&b.pos))
+        });
+        assert!(
+            res.is_err(),
+            "expected mid-run cancellation on colliding inline Tag::Decimal"
+        );
+        let total = comps.load(AtomicOrdering::Relaxed);
+        assert!(
+            total < 16_000,
+            "inline Tag::Decimal cancellation should stop promptly, ran {total} comparisons"
+        );
+    }
 }
 
 #[test]
@@ -1379,7 +1436,7 @@ fn e2e_select_order_by_5000_rows() {
 
     // 5. String ORDER BY ?label ASC (exercises decoded Str radix + tie-break path)
     let got_str: Vec<String> = query(
-        snap,
+        snap.clone(),
         "SELECT ?l WHERE { ?x <http://example.org/label> ?l } ORDER BY ?l",
         &opts,
     )
@@ -1394,4 +1451,35 @@ fn e2e_select_order_by_5000_rows() {
     let mut want_str: Vec<String> = expected_str.into_iter().map(|(l, _)| l).collect();
     want_str.sort();
     assert_eq!(got_str, want_str, "ORDER BY ?l ASC");
+
+    // 6. Cursor SELECT ... ORDER BY ?s LIMIT 5000 (exercises TopK::into_sorted_with_ctx)
+    let cursor_opts = crate::sparql::cursor::CursorOptions {
+        batch_rows: 256,
+        ..crate::sparql::cursor::CursorOptions::default()
+    };
+    let mut cursor = crate::sparql::cursor::select_cursor(
+        snap,
+        "SELECT ?s WHERE { ?x <http://example.org/score> ?s } ORDER BY ?s LIMIT 5000",
+        &opts,
+        &cursor_opts,
+    )
+    .unwrap();
+    let mut got_cursor_int = Vec::with_capacity(n);
+    while let Some(batch) = cursor.next_batch().unwrap() {
+        for row_idx in 0..batch.len() {
+            let owned = batch.term(row_idx, 0).unwrap();
+            match owned.as_ref().map(|t| t.as_term()) {
+                Some(Term::Literal(l)) => {
+                    got_cursor_int.push(l.value().parse::<i64>().unwrap());
+                }
+                other => panic!("unexpected cursor term: {other:?}"),
+            }
+        }
+    }
+    let mut want_int_asc: Vec<i64> = expected_int.iter().map(|&(s, _)| s).collect();
+    want_int_asc.sort();
+    assert_eq!(
+        got_cursor_int, want_int_asc,
+        "cursor ORDER BY ?s LIMIT 5000"
+    );
 }
