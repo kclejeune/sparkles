@@ -1153,6 +1153,7 @@ impl WireDecoded {
                 reconstruction.resize(reconstruction.bytes().max(bytes))
             },
             |_, key| {
+                ctx.check()?;
                 if entries.len() == entries.capacity() {
                     return Err(Error::invalid("chunk decoded count exceeds admission"));
                 }
@@ -1285,6 +1286,7 @@ impl WireDecoded {
         let mut entries = chunk_storage(ctx, distinct, &final_credit, "chunk-final-terms")?;
         let mut arenas = chunk_storage(ctx, tasks, &final_credit, "chunk-wire-arenas")?;
         let mut fallback = ChunkTerms::default();
+        let mut freed_worker_fallback = 0u64;
         if distinct < PAR_DECODE_MIN {
             let mut part = Self::decode_part(r, &ids, fmt, &final_credit, ahead)?;
             final_credit.absorb_charge(&mut part.credit)?;
@@ -1344,9 +1346,15 @@ impl WireDecoded {
                 let arena_idx = arenas.len() as u16;
                 arenas.push(std::mem::take(&mut part.arena));
                 let fb_base = fallback.values.len() as u32;
+                let worker_fb_cap = part.fallback.values.capacity();
                 if !part.fallback.values.is_empty() {
                     fallback.depth = fallback.depth.max(part.fallback.depth);
                     fallback.values.append(&mut part.fallback.values);
+                }
+                if worker_fb_cap > 0 {
+                    freed_worker_fallback = freed_worker_fallback
+                        .checked_add(chunk_bytes::<Term>(ctx, worker_fb_cap)?)
+                        .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
                 }
                 for entry in &mut part.entries {
                     if entry.arena == WireEntry::FALLBACK_ARENA {
@@ -1369,6 +1377,7 @@ impl WireDecoded {
             .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
         let workspace = containers
             .checked_sub(retained)
+            .and_then(|w| w.checked_add(freed_worker_fallback))
             .ok_or_else(|| Error::invalid("chunk workspace accounting mismatch"))?;
         final_credit.resize(
             final_credit

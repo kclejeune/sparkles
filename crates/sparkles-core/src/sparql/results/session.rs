@@ -333,7 +333,11 @@ impl SelectWriter {
                     let Some(batch) = self.cursor.next_batch_at_most(self.remaining)? else {
                         break;
                     };
-                    let cache = batch.term_cache()?;
+                    let cache = if self.state.cache().is_some() {
+                        None
+                    } else {
+                        batch.term_cache()?
+                    };
                     let end_row = batch.len().min(self.remaining);
                     let pending = PendingSelectBatch {
                         cache,
@@ -446,31 +450,44 @@ impl SelectWriter {
                     let send_left = self.send.map(|_| self.remaining);
                     let mut left = self.remaining;
                     let state = &mut self.state;
-                    let remaining =
+                    let remaining = if state.cache().is_some() {
+                        while left > 0 {
+                            let Some(batch) = self.cursor.next_batch_at_most(left)? else {
+                                break;
+                            };
+                            let len = batch.len().min(left);
+                            let mut rows = match CursorRows::new(
+                                &self.cursor,
+                                &batch,
+                                None,
+                                &mut row_charge,
+                                len,
+                            ) {
+                                Ok(rows) => rows,
+                                Err(error) if is_memory_budget(&error) && state.release_cache() => {
+                                    CursorRows::new(
+                                        &self.cursor,
+                                        &batch,
+                                        None,
+                                        &mut row_charge,
+                                        len,
+                                    )?
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            let mut explicit = Explicit::new(&mut *out);
+                            for i in 0..len {
+                                write_batch_select_row(state, &mut rows, i, &mut explicit, width)?;
+                            }
+                            left -= len;
+                        }
+                        left
+                    } else {
                         self.cursor
                             .for_each_decoded(send_left, |cursor, batch, decoded| {
                                 let len = batch.len().min(left);
-                                let mut rows = match CursorRows::new(
-                                    cursor,
-                                    batch,
-                                    decoded,
-                                    &mut row_charge,
-                                    len,
-                                ) {
-                                    Ok(rows) => rows,
-                                    Err(error)
-                                        if is_memory_budget(&error) && state.release_cache() =>
-                                    {
-                                        CursorRows::new(
-                                            cursor,
-                                            batch,
-                                            decoded,
-                                            &mut row_charge,
-                                            len,
-                                        )?
-                                    }
-                                    Err(error) => return Err(error),
-                                };
+                                let mut rows =
+                                    CursorRows::new(cursor, batch, decoded, &mut row_charge, len)?;
                                 let mut explicit = Explicit::new(&mut *out);
                                 for i in 0..len {
                                     write_batch_select_row(
@@ -483,7 +500,8 @@ impl SelectWriter {
                                 }
                                 left -= len;
                                 Ok(())
-                            })?;
+                            })?
+                    };
                     self.remaining = remaining;
                 }
                 drop(row_charge);

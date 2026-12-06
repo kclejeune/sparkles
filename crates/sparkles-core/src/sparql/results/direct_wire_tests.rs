@@ -1,7 +1,8 @@
 //! Differential and edge-case tests for zero-`Term`-allocation direct vocab-key and
 //! inline-ID wire formatting on cache misses across TSV, CSV, JSON, and XML.
 
-use super::encode::{WireFormat, text_key_as_term_ref, with_inline_term_ref};
+use super::encode::{Csv, Json, Tsv, WireFormat, Xml, text_key_as_term_ref, with_inline_term_ref};
+use super::source::{CellView, RowView};
 use super::writers::write_select_with_limits;
 use super::{
     CursorWriteOptions, CursorWriter, DECODE_ROWS, Decoded, Format, PAR_DECODE_MIN, RowCount,
@@ -202,6 +203,10 @@ fn direct_text_key_and_inline_match_term_decoder_byte_for_byte() {
         -0.0,
         1.5,
         -1.25e100,
+        2.0_f64.powi(400),
+        -2.0_f64.powi(400),
+        f64::MIN_POSITIVE,
+        5e-324,
         f64::INFINITY,
         f64::NEG_INFINITY,
         f64::NAN,
@@ -252,6 +257,77 @@ fn direct_text_key_and_inline_match_term_decoder_byte_for_byte() {
                 direct_bytes, owned_bytes,
                 "{fmt:?}: inline mismatch for id {id:?}"
             );
+        }
+    }
+
+    // Verify P1 regression: long inline doubles whose decimal spelling exceeds 96 bytes
+    // (`2^400` = 121 bytes, `5e-324` = ~326 bytes) format identically to `inline_to_literal`
+    // and report exact `row_fits` boundaries across TSV, CSV, JSON, and XML.
+    let long_doubles: Vec<Id> = [
+        2.0_f64.powi(400),
+        -2.0_f64.powi(400),
+        f64::MIN_POSITIVE,
+        5e-324,
+    ]
+    .into_iter()
+    .filter_map(Id::from_f64)
+    .collect();
+    assert!(
+        long_doubles
+            .iter()
+            .any(|&id| id::inline_to_literal(id).unwrap().value().len() > 96),
+        "expected at least one inline double with >96-byte decimal spelling"
+    );
+    let vars = vec!["d".to_string()];
+    for id in long_doubles {
+        let cell = [(0usize, CellView::Inline(id))];
+        let row = RowView::Cells(&cell);
+        let owned = Term::Literal(id::inline_to_literal(id).unwrap());
+        for fmt in FORMATS {
+            let wf = WireFormat::from_solutions(fmt).unwrap();
+            let mut direct_bytes = Vec::new();
+            let mut owned_bytes = Vec::new();
+            with_inline_term_ref(id, |t| wf.write_term(&mut direct_bytes, t))
+                .expect("long inline double must format directly")
+                .unwrap();
+            wf.write_term(&mut owned_bytes, owned.as_ref()).unwrap();
+            assert_eq!(direct_bytes, owned_bytes, "{fmt:?}: long double mismatch");
+            assert!(!direct_bytes.is_empty());
+
+            let exact_row_len = match fmt {
+                SolutionsFormat::Tsv => direct_bytes.len() + 1,
+                SolutionsFormat::Csv => direct_bytes.len() + 2,
+                SolutionsFormat::Json => 1 + "\"d\":".len() + direct_bytes.len() + 1,
+                SolutionsFormat::Xml => {
+                    "<result><binding name=\"d\">".len()
+                        + direct_bytes.len()
+                        + "</binding></result>".len()
+                }
+                SolutionsFormat::Sparkles => unreachable!(),
+            } as u64;
+            match fmt {
+                SolutionsFormat::Tsv => {
+                    let enc = Tsv::new(None);
+                    assert!(enc.row_fits(&row, 1, exact_row_len));
+                    assert!(!enc.row_fits(&row, 1, exact_row_len - 1));
+                }
+                SolutionsFormat::Csv => {
+                    let enc = Csv::new(None);
+                    assert!(enc.row_fits(&row, 1, exact_row_len));
+                    assert!(!enc.row_fits(&row, 1, exact_row_len - 1));
+                }
+                SolutionsFormat::Json => {
+                    let enc = Json::new(None, &vars).unwrap();
+                    assert!(enc.row_fits(&row, exact_row_len));
+                    assert!(!enc.row_fits(&row, exact_row_len - 1));
+                }
+                SolutionsFormat::Xml => {
+                    let enc = Xml::new(None, &vars).unwrap();
+                    assert!(enc.row_fits(&row, exact_row_len));
+                    assert!(!enc.row_fits(&row, exact_row_len - 1));
+                }
+                SolutionsFormat::Sparkles => unreachable!(),
+            }
         }
     }
 }
@@ -349,7 +425,22 @@ fn high_cardinality_cache_misses_match_sparesults_across_all_paths() {
             "{fmt:?}: streaming small-batch mismatch against sparesults"
         );
 
-        // 4. Resumable CursorWriter with tight max_bytes (exercises select_row_fits on RawKey/Inline).
+        // 4. Resumable CursorWriter with tight max_bytes and short-write sink
+        //    (exercises select_row_fits on RawKey/Inline and checks rows_written).
+        struct ShortBuf {
+            out: Vec<u8>,
+            step: usize,
+        }
+        impl Write for ShortBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.step);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
         let mut cw = CursorWriter::select(
             select_cursor(&store, q, &opts, 32),
             CursorWriteOptions {
@@ -360,19 +451,63 @@ fn high_cardinality_cache_misses_match_sparesults_across_all_paths() {
                 ledger: None,
             },
         );
-        let mut resumed = Some(Vec::new());
+        let mut resumed = Some(ShortBuf {
+            out: Vec::new(),
+            step: 19,
+        });
         match cw.write_until(&mut resumed, 2048).unwrap() {
             WriteStep::Paused => {
+                assert!(cw.rows_written() > 0 && cw.rows_written() < 4_600);
                 cw.finish(&mut resumed).unwrap();
             }
             WriteStep::Done(_) => {}
         }
+        assert_eq!(cw.rows_written(), 4_600);
         assert_eq!(
-            resumed.unwrap(),
+            resumed.unwrap().out,
             oracle,
             "{fmt:?}: resumable CursorWriter mismatch against sparesults"
         );
     }
+
+    // Verify mid-run cancellation during small eager ScratchRows serialization.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_opts = QueryOptions {
+        no_cache: true,
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let r_cancel = query(store.snapshot(), q, &cancel_opts).unwrap();
+    struct CancelAfterFirstWrite {
+        writes: usize,
+        cancel: Arc<AtomicBool>,
+    }
+    impl Write for CancelAfterFirstWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            if self.writes == 1 {
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let err = write_solutions(
+        &r_cancel,
+        SolutionsFormat::Tsv,
+        CancelAfterFirstWrite {
+            writes: 0,
+            cancel: cancel.clone(),
+        },
+        None,
+    )
+    .expect_err("mid-run cancellation in ScratchRows must fail");
+    assert!(
+        matches!(err, Error::Cancelled),
+        "expected Error::Cancelled on mid-run ScratchRows cancel, got {err:?}"
+    );
 }
 
 /// High-cardinality large chunked eager export (`> DECODE_ROWS` rows and `> PAR_DECODE_MIN`
@@ -384,12 +519,13 @@ fn large_chunked_parallel_wire_arena_matches_sparesults_and_short_writes() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
 
-    // 8,400 distinct entities (> PAR_DECODE_MIN = 8,192) cross-joined with 9 tags = 75,600
-    // rows (> DECODE_ROWS = 65,536) so WireDecoded runs parallel rayon workers across chunks!
+    // 11,000 entities where 5/6 (~9,167 > PAR_DECODE_MIN = 8,192) are distinct base-vocab
+    // IRIs/literals/triple-terms, cross-joined with 7 tags = 77,000 rows (> DECODE_ROWS = 65,536)
+    // so WireDecoded genuinely runs parallel rayon workers and parallel fallback merge!
     let mut ttl = String::from(
         "@prefix ex: <http://example.org/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
     );
-    for i in 0..8_400usize {
+    for i in 0..11_000usize {
         match i % 6 {
             0 => ttl.push_str(&format!(
                 "ex:a{i} ex:k {i} ; ex:v <http://example.org/u/{i}> .\n"
@@ -405,7 +541,7 @@ fn large_chunked_parallel_wire_arena_matches_sparesults_and_short_writes() {
             )),
         }
     }
-    for j in 0..9usize {
+    for j in 0..7usize {
         ttl.push_str(&format!("ex:b{j} ex:tag {j} .\n"));
     }
     store
@@ -424,10 +560,24 @@ fn large_chunked_parallel_wire_arena_matches_sparesults_and_short_writes() {
     };
     let r = query(store.snapshot(), q, &opts).unwrap();
     assert!(r.len() > DECODE_ROWS);
-    assert_eq!(r.len(), 8_400 * 9);
-    const {
-        assert!(8_400 > PAR_DECODE_MIN);
-    }
+    assert_eq!(r.len(), 11_000 * 7);
+    // Confirm chunk 0 genuinely exceeds PAR_DECODE_MIN distinct Tag::Vocab IDs.
+    let mut distinct_vocab: Vec<u64> = r
+        .inner
+        .table
+        .cols
+        .iter()
+        .flat_map(|col| col[..DECODE_ROWS].iter())
+        .filter(|id| id.tag() == Tag::Vocab)
+        .map(|id| id.payload())
+        .collect();
+    distinct_vocab.sort_unstable();
+    distinct_vocab.dedup();
+    assert!(
+        distinct_vocab.len() >= 9_000 && distinct_vocab.len() > PAR_DECODE_MIN,
+        "expected >= 9,000 distinct vocab IDs in chunk 0, got {}",
+        distinct_vocab.len()
+    );
 
     // Short-write sink accepting at most 17 bytes per write() call.
     struct ShortSink {

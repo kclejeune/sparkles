@@ -131,7 +131,11 @@ impl<const N: usize> std::fmt::Write for StackBuf<N> {
 }
 
 #[inline]
-fn fmt_packed_date_time(buf: &mut StackBuf<96>, p: u64, date_only: bool) -> std::fmt::Result {
+fn fmt_packed_date_time<const N: usize>(
+    buf: &mut StackBuf<N>,
+    p: u64,
+    date_only: bool,
+) -> std::fmt::Result {
     let year = ((p >> 43) & 0x3FFF) as i64 - 8192;
     let month = (p >> 39) & 0xF;
     let day = (p >> 34) & 0x1F;
@@ -180,43 +184,80 @@ fn fmt_packed_date_time(buf: &mut StackBuf<96>, p: u64, date_only: bool) -> std:
 }
 
 /// Invoke `f` with a stack-borrowed [`TermRef`] for an inline literal or blank-node [`Id`]
-/// without heap allocation. Returns `None` for non-inline tags.
+/// without heap allocation. Uses a 384-byte stack buffer (covering every finite `f64`
+/// decimal spelling up to 326 bytes) and falls back defensively to a heap `String` if any
+/// formatter ever overflows the stack buffer, so every inline ID always formats. Returns
+/// `None` only for non-inline tags.
 #[inline]
 pub(super) fn with_inline_term_ref<R>(id: Id, f: impl FnOnce(TermRef<'_>) -> R) -> Option<R> {
-    let mut buf = StackBuf::<96>::new();
+    let mut buf = StackBuf::<384>::new();
+    let owned: String;
     let term = match id.tag() {
         Tag::Bool => TermRef::Literal(LiteralRef::new_typed_literal(
             if id.as_bool() { "true" } else { "false" },
             xsd::BOOLEAN,
         )),
         Tag::Int => {
-            write!(buf, "{}", id.as_i64()).ok()?;
-            TermRef::Literal(LiteralRef::new_typed_literal(buf.as_str(), xsd::INTEGER))
+            let lex = if write!(buf, "{}", id.as_i64()).is_ok() {
+                buf.as_str()
+            } else {
+                owned = id.as_i64().to_string();
+                owned.as_str()
+            };
+            TermRef::Literal(LiteralRef::new_typed_literal(lex, xsd::INTEGER))
         }
         Tag::Double => {
-            write!(buf, "{}", oxsdatatypes::Double::from(id.as_f64())).ok()?;
-            TermRef::Literal(LiteralRef::new_typed_literal(buf.as_str(), xsd::DOUBLE))
+            let d = oxsdatatypes::Double::from(id.as_f64());
+            let lex = if write!(buf, "{d}").is_ok() {
+                buf.as_str()
+            } else {
+                owned = d.to_string();
+                owned.as_str()
+            };
+            TermRef::Literal(LiteralRef::new_typed_literal(lex, xsd::DOUBLE))
         }
         Tag::Decimal => {
-            write!(buf, "{}", crate::id::unpack_decimal(id.payload())).ok()?;
-            TermRef::Literal(LiteralRef::new_typed_literal(buf.as_str(), xsd::DECIMAL))
+            let d = crate::id::unpack_decimal(id.payload());
+            let lex = if write!(buf, "{d}").is_ok() {
+                buf.as_str()
+            } else {
+                owned = d.to_string();
+                owned.as_str()
+            };
+            TermRef::Literal(LiteralRef::new_typed_literal(lex, xsd::DECIMAL))
         }
         Tag::DateTime => {
-            fmt_packed_date_time(&mut buf, id.payload(), false).ok()?;
-            TermRef::Literal(LiteralRef::new_typed_literal(buf.as_str(), xsd::DATE_TIME))
+            let lex = if fmt_packed_date_time(&mut buf, id.payload(), false).is_ok() {
+                buf.as_str()
+            } else {
+                owned = crate::id::unpack_date_time(id.payload(), false);
+                owned.as_str()
+            };
+            TermRef::Literal(LiteralRef::new_typed_literal(lex, xsd::DATE_TIME))
         }
         Tag::Date => {
-            fmt_packed_date_time(&mut buf, id.payload(), true).ok()?;
-            TermRef::Literal(LiteralRef::new_typed_literal(buf.as_str(), xsd::DATE))
+            let lex = if fmt_packed_date_time(&mut buf, id.payload(), true).is_ok() {
+                buf.as_str()
+            } else {
+                owned = crate::id::unpack_date_time(id.payload(), true);
+                owned.as_str()
+            };
+            TermRef::Literal(LiteralRef::new_typed_literal(lex, xsd::DATE))
         }
         Tag::BNode => {
             let p = id.payload();
-            if p & Id::LOCAL_BNODE_BIT != 0 {
-                write!(buf, "q{:x}", p & !Id::LOCAL_BNODE_BIT).ok()?;
+            let ok = if p & Id::LOCAL_BNODE_BIT != 0 {
+                write!(buf, "q{:x}", p & !Id::LOCAL_BNODE_BIT).is_ok()
             } else {
-                write!(buf, "b{p:x}").ok()?;
-            }
-            TermRef::BlankNode(BlankNodeRef::new_unchecked(buf.as_str()))
+                write!(buf, "b{p:x}").is_ok()
+            };
+            let label = if ok {
+                buf.as_str()
+            } else {
+                owned = crate::id::bnode_label(p);
+                owned.as_str()
+            };
+            TermRef::BlankNode(BlankNodeRef::new_unchecked(label))
         }
         _ => return None,
     };

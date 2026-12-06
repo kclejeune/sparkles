@@ -470,6 +470,14 @@ struct EncodedRows<'o, 'a, E> {
 }
 
 impl<E: RowEncoder> BatchVisitor for EncodedRows<'_, '_, E> {
+    fn release_optional_cache(&mut self) -> bool {
+        self.encoder.release_cache()
+    }
+
+    fn prefers_direct_keys(&self) -> bool {
+        true
+    }
+
     fn batch<B: RowBatch>(&mut self, batch: &mut B) -> Result<()> {
         for i in 0..batch.len() {
             let mut retried = false;

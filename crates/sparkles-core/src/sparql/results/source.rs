@@ -94,6 +94,29 @@ pub(super) trait RowBatch {
 /// each source with no dynamic call per row.
 pub(super) trait BatchVisitor {
     fn batch<B: RowBatch>(&mut self, batch: &mut B) -> Result<()>;
+
+    /// Release any optional format cache charge when the source hits a memory budget
+    /// error between chunks or batches, returning `true` if any charged bytes were freed.
+    fn release_optional_cache(&mut self) -> bool {
+        false
+    }
+
+    /// Whether this visitor formats rows directly from raw vocabulary keys and inline
+    /// IDs, so a streaming cursor source can skip eagerly building a batch `TermCache`.
+    fn prefers_direct_keys(&self) -> bool {
+        false
+    }
+}
+
+#[inline]
+fn is_memory_budget(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::BudgetExceeded(crate::error::Budget {
+            kind: crate::error::BudgetKind::Memory,
+            ..
+        })
+    )
 }
 
 /// The solutions of a SELECT or the boolean of an ASK, with the checks, the accounting
@@ -191,7 +214,7 @@ impl<const CONTROLS: bool> RowBatch for ScratchRows<'_, CONTROLS> {
     #[inline]
     fn row_cached(&mut self, i: usize, cache: &FormatCache<'_>) -> Result<RowView<'_>> {
         let ctx = &self.r.inner.ctx;
-        if CONTROLS {
+        if CONTROLS || i.is_multiple_of(1024) {
             ctx.check()?;
         }
         let view = self.row.load_cached(i, cache)?;
@@ -300,7 +323,11 @@ impl SolutionSource for EagerSolutions<'_> {
             if ahead >= 2 && crate::index::io_hints() {
                 prefetch_answer(r, ahead)?;
             }
-            let row = if matches!(self.mode, EagerMode::Chunks(_)) {
+            let is_wire = matches!(self.mode, EagerMode::Chunks(_));
+            if is_wire {
+                r.inner.ctx.check()?;
+            }
+            let row = if is_wire {
                 output::ScratchRow::new_cached(r)?
             } else {
                 output::ScratchRow::new(r)?
@@ -308,7 +335,11 @@ impl SolutionSource for EagerSolutions<'_> {
             let mut rows = ScratchRows::<false> { row, r, n };
             visitor.batch(&mut rows)?;
             drop(rows);
-            return r.inner.ctx.check_memory_failure();
+            return if is_wire {
+                r.inner.ctx.check()
+            } else {
+                r.inner.ctx.check_memory_failure()
+            };
         }
         let EagerMode::Chunks(wire_fmt) = self.mode else {
             unreachable!("non-chunk eager modes returned above");
@@ -328,7 +359,15 @@ impl SolutionSource for EagerSolutions<'_> {
             let mut start = 0;
             while start < n {
                 let end = n.min(start + DECODE_ROWS);
-                let d = WireDecoded::try_new(r, cells.take().expect("owned next chunk"), wire_fmt)?;
+                let next_cells = cells.take().expect("owned next chunk");
+                let d = match WireDecoded::try_new(r, next_cells, wire_fmt) {
+                    Ok(d) => d,
+                    Err(error) if is_memory_budget(&error) && visitor.release_optional_cache() => {
+                        let retry_cells = Cells::try_new(r, chunk(start), true)?;
+                        WireDecoded::try_new(r, retry_cells, wire_fmt)?
+                    }
+                    Err(error) => return Err(error),
+                };
                 packet = if end < n {
                     Some(r.inner.ctx.charge(4096)?)
                 } else {
@@ -376,6 +415,7 @@ impl SolutionSource for EagerSolutions<'_> {
                 let (_at, row_failed) = (rows.at, rows.row_failed);
                 // the last row's terms and credit go before the join
                 drop(rows);
+                let written_ok = written.is_ok();
                 if let Err(error) = written {
                     // the first failure wins, so a row's own error, or the prefetch
                     // thread's, is kept over the one the writer returned for it
@@ -398,6 +438,16 @@ impl SolutionSource for EagerSolutions<'_> {
                 });
                 drop(packet.take());
                 if let Some(error) = failure.take() {
+                    if written_ok
+                        && end < n
+                        && is_memory_budget(&error)
+                        && visitor.release_optional_cache()
+                    {
+                        drop(d);
+                        cells = Some(Cells::try_new(r, chunk(end), true)?);
+                        start = end;
+                        continue;
+                    }
                     return Err(error);
                 }
                 if end < n {
@@ -697,16 +747,37 @@ impl SolutionSource for CursorSolutions<'_> {
     fn drive<V: BatchVisitor>(&mut self, send: Option<usize>, visitor: &mut V) -> Result<()> {
         let mut left = send.unwrap_or(usize::MAX);
         let mut row_charge = RowCharge::default();
-        let remaining = self
-            .cursor
-            .for_each_decoded(send, |cursor, batch, decoded| {
-                // the slots of one row's bound cells, held for the batch
+        let remaining = if visitor.prefers_direct_keys() {
+            while left > 0 {
+                let Some(batch) = self.cursor.next_batch_at_most(left)? else {
+                    break;
+                };
                 let len = batch.len().min(left);
-                let mut rows = CursorRows::new(cursor, batch, decoded, &mut row_charge, len)?;
+                let mut rows =
+                    match CursorRows::new(self.cursor, &batch, None, &mut row_charge, len) {
+                        Ok(rows) => rows,
+                        Err(error)
+                            if is_memory_budget(&error) && visitor.release_optional_cache() =>
+                        {
+                            CursorRows::new(self.cursor, &batch, None, &mut row_charge, len)?
+                        }
+                        Err(error) => return Err(error),
+                    };
                 visitor.batch(&mut rows)?;
                 left -= len;
-                Ok(())
-            })?;
+            }
+            left
+        } else {
+            self.cursor
+                .for_each_decoded(send, |cursor, batch, decoded| {
+                    // the slots of one row's bound cells, held for the batch
+                    let len = batch.len().min(left);
+                    let mut rows = CursorRows::new(cursor, batch, decoded, &mut row_charge, len)?;
+                    visitor.batch(&mut rows)?;
+                    left -= len;
+                    Ok(())
+                })?
+        };
         if remaining == 0 {
             self.cursor.close();
         }
