@@ -9164,9 +9164,11 @@ the index in memory when the files do not fit. The files are derived data. Backu
 clones leave them out, and they are deleted with their generation or by
 `DELETE /$/geo/{ds}`.
 
-**W3C Basic Geo.** With `"wgs84": true`, the default of a new configuration, a subject with `wgs84_pos:lat` and
+**W3C Basic Geo.** With `"wgs84": true`, a subject with `wgs84_pos:lat` and
 `wgs84_pos:long` (`http://www.w3.org/2003/01/geo/wgs84_pos#`) in the same graph is also a
-point of the index. A subject with several of either gives every combination, as in
+point of the index. A configuration that a request, `serve --geo NAME` or `sparkles index
+geo build` creates has it on unless it says `"wgs84": false`. A dataset's existing
+`geo.json` and a file of `serve --geo NAME=FILE` that leave the member out keep it off. A subject with several of either gives every combination, as in
 Jena. Values are numbers of any XSD numeric type, or strings that hold one, within ±90°
 and ±180°. Other pairs are not points. A point lives while both of its quads do. The
 `spatial:` functions find such a subject as a feature without a feature link, and the map
@@ -9201,7 +9203,7 @@ type GeoConfig = {
   distance?: "geodesic" | "haversine";   // default "geodesic"
   maxGeometryBytes?: number;    // default 16 MiB: longer literals are not indexed
   maxVertices?: number;         // default 1000000 per geometry: not indexed, and a type error in functions
-  wgs84?: boolean;              // W3C Basic Geo lat/long pairs as points (default true)
+  wgs84?: boolean;              // W3C Basic Geo lat/long pairs as points (default true in a request)
   queryRewrite?: boolean;       // default false: match the topological geo: properties against geometries too
   formatVersion?: 1;
 };

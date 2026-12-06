@@ -125,10 +125,12 @@ pub fn run(a: IndexArgs, opts: StoreOptions) -> Result<()> {
             .transpose()?
     };
     // status and disable read or change an existing database, and never create one
-    if a.status || a.disable {
-        crate::cli::common::require_database(&a.loc)?;
-    }
-    let geo = sparkles::Dataset::open_with(&a.loc, opts)?.indexes().geo();
+    let ds = if a.status || a.disable {
+        crate::cli::common::open_dataset(&a.loc, opts)?
+    } else {
+        sparkles::Dataset::open_with(&a.loc, opts)?
+    };
+    let geo = ds.indexes().geo();
     if a.disable {
         geo.disable()?;
         eprintln!("spatial index disabled");

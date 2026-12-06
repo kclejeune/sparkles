@@ -392,10 +392,17 @@ pub(crate) fn require_database(loc: &Path) -> Result<()> {
 
 /// The dataset of an existing database directory, set up as the server sets it up
 /// (`sparkles::Dataset::open_with`). A directory that is not a database is an error,
-/// and nothing is created.
+/// and nothing is created, also when the directory goes away between the check and
+/// the open (`Dataset::open_existing_with`).
 pub(crate) fn open_dataset(loc: &Path, opts: StoreOptions) -> Result<sparkles::Dataset> {
     require_database(loc)?;
-    Ok(sparkles::Dataset::open_with(loc, opts)?)
+    Ok(sparkles::Dataset::open_existing_with(loc, opts)?)
+}
+
+/// The store of an existing database directory, as [`open_dataset`] opens it.
+pub(crate) fn open_store(loc: &Path, opts: StoreOptions) -> Result<sparkles::store::Store> {
+    require_database(loc)?;
+    Ok(sparkles::store::Store::open_existing(loc, opts, None)?)
 }
 
 /// A database directory, or the given files loaded into an in-memory store.

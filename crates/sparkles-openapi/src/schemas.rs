@@ -216,14 +216,28 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         "ds.services": array(any_obj()),
     }};
     put_obj! { put, "DatasetList" => { *"datasets": sref_array("DatasetInfo") }};
-    put_obj! { put, "CreateDataset" => {
-        "dbName": string().pattern("^[A-Za-z0-9_.-]+$") => "The dataset name (Fuseki's field). One of `dbName` and `name` is needed.",
-        "name": string().pattern("^[A-Za-z0-9_.-]+$") => "The dataset name, as `dbName`. Both may be given only with the same value.",
-        "dbType": string_enum(&["persistent", "mem", "tdb2", "tdb"]).default_val("persistent"),
-        "type": string_enum(&["persistent", "mem", "tdb2", "tdb"]).default_val("persistent") => "The kind of dataset, as `dbType`. Both may be given only with the same value.",
-        "geo": one_of([boolean(), any_obj()]) => "`true` for a spatial index with the defaults, or a `GeoConfig`.",
-        "text": one_of([boolean(), any_obj()]) => "`true` for full-text search with the defaults, or a `TextConfig`.",
-    }};
+    // `dbType` and `type` state their default in prose, since a schema `default` makes a
+    // generated client require the member. One of `dbName` and `name` is required.
+    put(
+        "CreateDataset",
+        obj_schema! {
+            "dbName": string().pattern("^[A-Za-z0-9_.-]+$") => "The dataset name (Fuseki's field). One of `dbName` and `name` is needed.",
+            "name": string().pattern("^[A-Za-z0-9_.-]+$") => "The dataset name, as `dbName`. Both may be given only with the same value.",
+            "dbType": string_enum(&["persistent", "mem", "tdb2", "tdb"]) => "The kind of dataset (Fuseki's field), `persistent` when neither `dbType` nor `type` is given.",
+            "type": string_enum(&["persistent", "mem", "tdb2", "tdb"]) => "The kind of dataset, as `dbType`. Both may be given only with the same value.",
+            "geo": one_of([boolean(), any_obj()]) => "`true` for a spatial index with the defaults, or a `GeoConfig`.",
+            "text": one_of([boolean(), any_obj()]) => "`true` for full-text search with the defaults, or a `TextConfig`.",
+        }
+        // inside `allOf`, so that a generated TypeScript client intersects the members
+        // with "one of the names" instead of offering a union that accepts `{}`
+        .extra(
+            "allOf",
+            json!([{ "anyOf": [
+                { "type": "object", "required": ["dbName"], "properties": { "dbName": { "type": "string" } } },
+                { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" } } },
+            ] }]),
+        ),
+    );
     put_obj! { put, "CloneRequest" => {
         *"name": string(),
         "inferences": string_enum(&["copy", "drop"]).default_val("copy"),

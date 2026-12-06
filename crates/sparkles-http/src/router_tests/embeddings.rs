@@ -175,3 +175,54 @@ fn the_api_checks_endpoints_against_the_outbound_policy() {
     e.api_key = Some(sparkles::vector::embed::ApiKey::File("/etc/passwd".into()));
     assert!(sparkles_runtime::vector::check_embedding(&strict, &e).is_err());
 }
+
+/// `PUT /$/vector/{ds}/{name}` without a `dimension` takes that of the vectors the
+/// predicate holds at the head, including ones a SPARQL update inserted that no
+/// compaction has folded in. A duplicate member is still refused, with or without a
+/// dimension to infer.
+#[tokio::test(flavor = "multi_thread")]
+async fn vector_put_infers_the_dimension_from_the_live_head() {
+    let s = server_with_type(DbType::Persistent);
+    let put_raw = |name: &str, body: &str| json_req("PUT", &format!("/$/vector/ds/{name}"), body);
+    // no vectors yet, and no model to ask
+    let r = send(
+        &s.app,
+        put_raw("v", r#"{"predicate": "http://example.org/vec"}"#),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(r.json()["code"], "vector-dimension", "{}", r.text());
+
+    let r = send(
+        &s.app,
+        Request::post("/ds/update")
+            .header(header::CONTENT_TYPE, "application/sparql-update")
+            .body(Body::from(
+                "INSERT DATA { <http://example.org/a> <http://example.org/vec> \"[1, 0, 0]\"^^<urn:x-sparkles:vector> }",
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.text());
+
+    // duplicate members are refused, whether or not the dimension is inferred
+    for body in [
+        r#"{"predicate": "http://example.org/vec", "dimension": 3, "dimension": 2}"#,
+        r#"{"predicate": "http://example.org/vec", "predicate": "http://example.org/other"}"#,
+    ] {
+        let r = send(&s.app, put_raw("v", body)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.text());
+        assert!(r.text().contains("duplicate field"), "{body}: {}", r.text());
+    }
+
+    let r = send(
+        &s.app,
+        put_raw(
+            "v",
+            r#"{"predicate": "http://example.org/vec", "dimension": null}"#,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert_eq!(r.json()["index"]["dimension"], 3, "{}", r.text());
+}

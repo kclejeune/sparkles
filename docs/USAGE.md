@@ -697,11 +697,13 @@ when memory matters more than the last bit of speed, and read the resolved value
 log line that `serve` writes at start.
 
 The `default` profile sizes its caches for the memory of the host, or of the container
-when a cgroup v2 limit is set. Its five caches take 2,112 MiB together, and when that is
-more than a quarter of the memory available to the process, each cache that no flag sets
-shrinks in the same proportion, but never below its `small` size. A host with 8.3 GiB or
-more keeps the sizes above. In a 4 GiB container the block cache is about 496 MiB, and on
-a 2 GiB host every cache has its `small` size. A cache flag always sets its cache
+when a cgroup v2 limit is set. Its five caches take 2,112 MiB together, or 1,856 MiB in a
+build without reasoning, which has no derived table cache. When that is more than a
+quarter of the memory available to the process, each cache that no flag sets shrinks in
+the same proportion, but never below its `small` size. A host with 8.3 GiB or more keeps
+the sizes above, or with 7.3 GiB or more in a build without reasoning. In a 4 GiB
+container the block cache is about 496 MiB, and on a 2 GiB host every cache has its
+`small` size. A cache flag always sets its cache
 exactly, and `--memory-profile small` keeps the `small` sizes on every host.
 
 `--prewarm` lets a restarted server start with the blocks and pages that the last run
@@ -2116,21 +2118,24 @@ runs on a quarter of the cores at a lower priority, and at most one automatic co
 runs on the server at a time. [API.md](API.md#automatic-compaction) describes when a due
 compaction waits and the status at `/$/compaction/{ds}`.
 
+`sparkles serve --help` lists only `--no-auto-compact` and `--auto-compact-max-running`
+of the flags below. The others are advanced settings that still parse.
+
 | Flag | Default | Meaning |
 |---|---|---|
-| `--no-auto-compact` | | Turn automatic compaction off for every dataset. |
-| `--auto-compact-min-quads N` | `10000` | Advanced, and left out of `--help`. The floor. The quad-count and idle triggers need a delta at least this large. |
-| `--auto-compact-ratio R` | `0.05` | Advanced, and left out of `--help`. Compact when the delta reaches the floor plus this share of the base index's quads. |
-| `--auto-compact-max-quads N` | `1000000` | Advanced, and left out of `--help`. Compact at this delta size, whatever the base; `0` means no limit. |
-| `--auto-compact-max-delta-mb N` | `512` | Advanced, and left out of `--help`. Compact when the delta takes about this much memory; `0` means no limit. |
-| `--auto-compact-max-wal-mb N` | `1024` | Advanced, and left out of `--help`. Compact when the write-ahead log passes this size; `0` means no limit. |
-| `--auto-compact-idle S` | `300` | Advanced, and left out of `--help`. Compact a delta of at least the floor after this many seconds without a commit; `0` turns it off. |
-| `--auto-compact-max-age S` | `86400` | Advanced, and left out of `--help`. Compact when the oldest change not yet compacted is this old; `0` turns it off. |
-| `--auto-compact-min-interval S` | `60` | Advanced, and left out of `--help`. Seconds between the end of a compaction and the start of the next automatic one. |
-| `--auto-compact-threads N` | a quarter of the cores | Advanced, and left out of `--help`. Threads of an automatic compaction's build. On Linux they run at nice 10. |
-| `--auto-compact-io-mb N` | `0` | Advanced, and left out of `--help`. The average rate, in MiB per second, at which an automatic compaction may write its new index; `0` means no limit. |
-| `--auto-compact-max-running N` | `1` | Automatic compactions that may run on the server at once. |
-| `--auto-compact-partial MODE` | `auto` | Advanced, and left out of `--help`. Whether a compaction, automatic or not, may rewrite only the index blocks its delta touches: `auto`, `off` or `always`. |
+| `--no-auto-compact` | | Automatic compaction is off for every dataset. |
+| `--auto-compact-min-quads N` | `10000` | The quad-count and idle triggers need a delta at least this large, which the other rows call the floor. |
+| `--auto-compact-ratio R` | `0.05` | A dataset is compacted when its delta reaches the floor plus this share of the base index's quads. |
+| `--auto-compact-max-quads N` | `1000000` | A dataset is compacted at this delta size, whatever its base. `0` means no limit. |
+| `--auto-compact-max-delta-mb N` | `512` | A dataset is compacted when its delta takes about this much memory. `0` means no limit. |
+| `--auto-compact-max-wal-mb N` | `1024` | A dataset is compacted when its write-ahead log passes this size. `0` means no limit. |
+| `--auto-compact-idle S` | `300` | A delta of at least the floor is compacted after this many seconds without a commit. `0` turns the trigger off. |
+| `--auto-compact-max-age S` | `86400` | A dataset is compacted when its oldest change not yet compacted is this old. `0` turns the trigger off. |
+| `--auto-compact-min-interval S` | `60` | The next automatic compaction starts at least this many seconds after the last one ends. |
+| `--auto-compact-threads N` | a quarter of the cores | An automatic compaction builds with this many threads, which run at nice 10 on Linux. |
+| `--auto-compact-io-mb N` | `0` | An automatic compaction writes its new index at no more than this average rate in MiB per second. `0` means no limit. |
+| `--auto-compact-max-running N` | `1` | At most this many automatic compactions run on the server at once. |
+| `--auto-compact-partial MODE` | `auto` | The mode `auto`, `off` or `always` decides whether a compaction, automatic or not, may rewrite only the index blocks its delta touches. |
 
 A dataset can override every setting but the threads, the rate and the running limit.
 The settings are stored in `compaction.json` in its directory:
@@ -7975,8 +7980,10 @@ minutes. The chart mounts each ConfigMap and Secret as a directory, because Kube
 never updates a file mounted with `subPath`.
 
 The watch works outside Kubernetes too. `--watch-config=false`, `--no-watch-config` or
-`SPARKLES_WATCH_CONFIG=0` turns it off, and the chart passes `--no-watch-config` when
-`server.watchConfig=false`. `restartOnConfigChange=true` adds a checksum
+`SPARKLES_WATCH_CONFIG=0` turns it off. `--no-watch-config` overrides the variable, and
+only `--watch-config` on the same command line conflicts with it. The chart passes
+`--no-watch-config` whenever `server.watchConfig=false`, including when the only
+reloadable file comes through `server.extraArgs`. `restartOnConfigChange=true` adds a checksum
 of the rendered ConfigMap and inline Secrets to the pod's annotations instead, so that a
 changed value restarts the pod. It does not cover existing Secrets and ConfigMaps.
 

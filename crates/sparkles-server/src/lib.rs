@@ -114,6 +114,13 @@ fn run() -> Result<ExitCode> {
             .subcommand_matches("settings")
             .is_some_and(|m| m.value_source("server") == Some(ValueSource::CommandLine))
     };
+    if let Some(serve) = matches.subcommand_matches("serve")
+        && let Err(message) = commands::serve::check_watch_flags(serve)
+    {
+        command
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
     #[cfg(feature = "auth")]
     let remote_query_flags = matches
         .subcommand_matches("query")

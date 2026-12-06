@@ -27,10 +27,11 @@ pub struct GeoConfig {
     /// graphs whose quads are indexed (as in `text.json`)
     #[serde(default)]
     pub graphs: GraphScope,
-    /// index W3C Basic Geo `lat`/`long` pairs as points (on by default; a dataset
-    /// without such pairs pays nothing for it). Every `geo.json` written carries the
-    /// field, so the default applies only to new configurations.
-    #[serde(default = "default_wgs84")]
+    /// index W3C Basic Geo `lat`/`long` pairs as points. A new configuration
+    /// ([`GeoConfig::default`], [`GeoConfig::from_request`]) turns it on, since a
+    /// dataset without such pairs pays nothing for it. A `geo.json` that leaves it out
+    /// keeps the meaning it had when written, off.
+    #[serde(default)]
     pub wgs84: bool,
     /// match the topological `geo:` properties against geometries as well as asserted
     /// triples (GeoSPARQL's query rewrite; off by default)
@@ -70,6 +71,7 @@ fn default_feature_links() -> Vec<String> {
         .map(String::from)
         .to_vec()
 }
+/// `wgs84` of a new configuration.
 fn default_wgs84() -> bool {
     true
 }
@@ -100,6 +102,17 @@ impl Default for GeoConfig {
 }
 
 impl GeoConfig {
+    /// A new configuration from the JSON object of a request or command: the members
+    /// it leaves out take the values of [`GeoConfig::default`], so `wgs84` is on unless
+    /// the object turns it off. A dataset's `geo.json` is read with plain
+    /// deserialization instead, where a missing `wgs84` stays off.
+    pub fn from_request(mut v: serde_json::Value) -> serde_json::Result<GeoConfig> {
+        if let Some(o) = v.as_object_mut() {
+            o.entry("wgs84").or_insert(default_wgs84().into());
+        }
+        serde_json::from_value(v)
+    }
+
     /// Check the configuration; the error names the offending field.
     pub fn validate(&self) -> Result<()> {
         self.validate_controlled(|| Ok(()))
@@ -338,14 +351,52 @@ mod tests {
 
     #[test]
     fn empty_object_is_the_default() {
-        let c: GeoConfig = serde_json::from_str("{}").unwrap();
+        let c = GeoConfig::from_request(serde_json::json!({})).unwrap();
         assert_eq!(c, GeoConfig::default());
+        assert!(c.wgs84);
         assert!(c.validate().is_ok());
         assert_eq!(c.predicates.len(), 5);
         assert_eq!(c.feature_links.len(), 2);
         assert_eq!(c.distance, DistanceModel::Geodesic);
         assert_eq!(c.max_geometry_bytes, 16 << 20);
         assert_eq!(c.max_vertices, 1_000_000);
+    }
+
+    /// A `geo.json` written before `wgs84` was on for new configurations, which left it
+    /// out, keeps it off, and so keeps its index hash. A configuration written now
+    /// carries the member and reads back as written.
+    #[test]
+    fn geo_json_without_wgs84_keeps_it_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::super::CONFIG_FILE);
+        std::fs::write(&path, r#"{"distance":"haversine","formatVersion":1}"#).unwrap();
+        let old = super::super::read_config(dir.path()).unwrap().unwrap();
+        assert!(!old.wgs84);
+        let off = GeoConfig {
+            wgs84: false,
+            distance: DistanceModel::Haversine,
+            ..GeoConfig::default()
+        };
+        assert_eq!(old, off);
+        assert_eq!(old.index_hash(), off.index_hash());
+        // a request that leaves it out gets the new default, and one that gives it
+        // keeps its value
+        assert!(
+            GeoConfig::from_request(serde_json::json!({"distance": "haversine"}))
+                .unwrap()
+                .wgs84
+        );
+        assert!(
+            !GeoConfig::from_request(serde_json::json!({"wgs84": false}))
+                .unwrap()
+                .wgs84
+        );
+        for c in [GeoConfig::default(), off] {
+            let j = serde_json::to_value(&c).unwrap();
+            assert_eq!(j["wgs84"], c.wgs84, "{j}");
+            std::fs::write(&path, serde_json::to_vec(&c).unwrap()).unwrap();
+            assert_eq!(super::super::read_config(dir.path()).unwrap().unwrap(), c);
+        }
     }
 
     #[test]

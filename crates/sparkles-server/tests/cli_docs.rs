@@ -197,6 +197,22 @@ fn help_and_unknown_option_exit_codes() {
             assert!(!help.contains("--branch"), "{command}: {help}");
         }
     }
+    // the flattened file tools and the nested repository commands, too
+    let mut nested: Vec<&[&str]> = vec![&["convert"], &["compare"]];
+    if cfg!(feature = "backup") {
+        nested.extend([&["backup", "repo", "list"][..], &["repo", "list"]]);
+    }
+    for path in nested {
+        let help = out(&run(&[path, &["--help"]].concat()));
+        assert!(!help.contains("--cache-mb"), "{path:?}: {help}");
+        assert!(
+            !help.contains("Store and engine options"),
+            "{path:?}: {help}"
+        );
+    }
+    // `backup` itself opens a database, and lists them
+    let backup = out(&run(&["backup", "--help"]));
+    assert!(backup.contains("Store and engine options"), "{backup}");
     // a hidden flag still parses where it is ignored
     assert_eq!(run(&["openapi", "--cache-mb", "64"]).status.code(), Some(0));
     assert!(out(&run(&["query", "--help"])).contains("--outbound-block-private"));

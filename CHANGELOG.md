@@ -3088,7 +3088,7 @@ is not reported as removed, and its later removal is.
 `--watch-config=false`, `--no-watch-config` or `SPARKLES_WATCH_CONFIG=0` restores the
 previous behaviour, and the Helm chart passes `--no-watch-config` when
 `server.watchConfig=false`. A new spatial index configuration defaults to `"wgs84": true`,
-and existing `geo.json` files keep their explicit value. The `default` memory profile's
+and a `geo.json` that leaves `wgs84` out keeps it off as before. The `default` memory profile's
 caches are smaller on hosts with less than about 8.3 GiB unless a flag sets them, and
 `--memory-profile small` lowers the derived table cache from 256 MiB to 64 MiB. An empty
 dataset name in `POST /$/datasets` answers with a message that names `dbName`.

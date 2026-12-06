@@ -59,29 +59,41 @@ const STORE_FLAGS: &[&str] = &[
 /// The help heading of [`STORE_FLAGS`] on the commands that read them.
 const STORE_HEADING: &str = "Store and engine options";
 
-/// Top-level commands that open no database of their own and so ignore [`STORE_FLAGS`]
-/// and `--branch`. `log` takes `--branch`.
-const NO_STORE_COMMANDS: &[&str] = &[
-    "auth",
-    "check",
-    "completions",
-    "config",
-    "csv",
-    "fmt",
-    "lint",
-    "log",
-    "lsp",
-    "man",
-    "migrate",
-    "models",
-    "notify",
-    "openapi",
-    "ping",
-    "replication",
-    "repo",
-    "secrets",
-    "source",
-    "text-dict",
+/// Command paths that open no database of their own and so ignore [`STORE_FLAGS`] and
+/// `--branch`, with every command below them. `log` takes `--branch`. The file tools
+/// that [`tools::ToolCmd`] flattens into the top level are listed by their own names,
+/// except `qparse`, whose physical plan reads the store options.
+const NO_STORE_COMMANDS: &[&[&str]] = &[
+    &["auth"],
+    &["backup", "repo"],
+    &["check"],
+    &["compare"],
+    &["completions"],
+    &["config"],
+    &["convert"],
+    &["csv"],
+    &["fmt"],
+    &["iri"],
+    &["langtag"],
+    &["lint"],
+    &["log"],
+    &["lsp"],
+    &["man"],
+    &["migrate"],
+    &["models"],
+    &["notify"],
+    &["openapi"],
+    &["ping"],
+    &["rdfpatch"],
+    &["replication"],
+    &["repo"],
+    &["rset"],
+    &["rsparql"],
+    &["rupdate"],
+    &["secrets"],
+    &["source"],
+    &["text-dict"],
+    &["uparse"],
 ];
 
 /// The command line definition as `sparkles` parses it and prints its help: [`Cli`]
@@ -113,8 +125,6 @@ fn scoped(mut cmd: clap::Command) -> clap::Command {
     })
     .mut_subcommands(|c| {
         let name = c.get_name().to_string();
-        let ignores = NO_STORE_COMMANDS.contains(&name.as_str());
-        let branch = name != "log";
         // A server refuses private destinations already, so `--outbound-block-private`
         // changes nothing on `serve` and `mcp`. It still parses there.
         let c = if matches!(name.as_str(), "serve" | "mcp") {
@@ -128,23 +138,34 @@ fn scoped(mut cmd: clap::Command) -> clap::Command {
         } else {
             c
         };
-        map_global_args(c, &|a| {
-            let id = a.get_id().as_str();
-            if ignores && (STORE_FLAGS.contains(&id) || (branch && id == "branch")) {
-                a.hide(true)
-            } else if STORE_FLAGS.contains(&id) {
-                a.help_heading(STORE_HEADING)
-            } else {
-                a
-            }
-        })
+        scope_global_args(c, &[])
     })
 }
 
-/// Apply `f` to the global arguments of `cmd` and of each of its subcommands.
-fn map_global_args(cmd: clap::Command, f: &dyn Fn(clap::Arg) -> clap::Arg) -> clap::Command {
-    cmd.mut_args(|a| if a.is_global_set() { f(a) } else { a })
-        .mut_subcommands(|c| map_global_args(c, f))
+/// Hide the store flags of `cmd`, whose parent commands are `parents`, and of the
+/// commands below it when [`NO_STORE_COMMANDS`] lists its path, and give them their
+/// heading otherwise.
+fn scope_global_args(cmd: clap::Command, parents: &[String]) -> clap::Command {
+    let mut path = parents.to_vec();
+    path.push(cmd.get_name().to_string());
+    let ignores = NO_STORE_COMMANDS
+        .iter()
+        .any(|p| p.len() <= path.len() && p.iter().zip(&path).all(|(a, b)| a == b));
+    let branch = path[0] != "log";
+    cmd.mut_args(|a| {
+        if !a.is_global_set() {
+            return a;
+        }
+        let id = a.get_id().as_str();
+        if ignores && (STORE_FLAGS.contains(&id) || (branch && id == "branch")) {
+            a.hide(true)
+        } else if STORE_FLAGS.contains(&id) {
+            a.help_heading(STORE_HEADING)
+        } else {
+            a
+        }
+    })
+    .mut_subcommands(|c| scope_global_args(c, &path))
 }
 
 #[derive(Parser)]

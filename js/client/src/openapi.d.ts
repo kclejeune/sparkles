@@ -6767,10 +6767,10 @@ export interface components {
             /** @description The dataset name (Fuseki's field). One of `dbName` and `name` is needed. */
             dbName?: string;
             /**
-             * @default persistent
+             * @description The kind of dataset (Fuseki's field), `persistent` when neither `dbType` nor `type` is given.
              * @enum {string}
              */
-            dbType: "persistent" | "mem" | "tdb2" | "tdb";
+            dbType?: "persistent" | "mem" | "tdb2" | "tdb";
             /** @description `true` for a spatial index with the defaults, or a `GeoConfig`. */
             geo?: boolean | Record<string, never>;
             /** @description The dataset name, as `dbName`. Both may be given only with the same value. */
@@ -6779,11 +6779,14 @@ export interface components {
             text?: boolean | Record<string, never>;
             /**
              * @description The kind of dataset, as `dbType`. Both may be given only with the same value.
-             * @default persistent
              * @enum {string}
              */
-            type: "persistent" | "mem" | "tdb2" | "tdb";
-        };
+            type?: "persistent" | "mem" | "tdb2" | "tdb";
+        } & ({
+            dbName: string;
+        } | {
+            name: string;
+        });
         CursorPlan: {
             children: components["schemas"]["CursorPlan"][];
             complete: boolean;

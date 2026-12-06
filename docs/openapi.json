@@ -7315,6 +7315,34 @@
         "type": "object"
       },
       "CreateDataset": {
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "dbName": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "dbName"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        ],
         "properties": {
           "dbName": {
             "description": "The dataset name (Fuseki's field). One of `dbName` and `name` is needed.",
@@ -7322,7 +7350,7 @@
             "type": "string"
           },
           "dbType": {
-            "default": "persistent",
+            "description": "The kind of dataset (Fuseki's field), `persistent` when neither `dbType` nor `type` is given.",
             "enum": [
               "persistent",
               "mem",
@@ -7359,7 +7387,6 @@
             ]
           },
           "type": {
-            "default": "persistent",
             "description": "The kind of dataset, as `dbType`. Both may be given only with the same value.",
             "enum": [
               "persistent",

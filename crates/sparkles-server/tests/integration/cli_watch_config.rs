@@ -182,3 +182,36 @@ fn without_watch_config_a_change_is_not_read() {
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(s.providers(), ["first"]);
 }
+
+/// `--no-watch-config` overrides `SPARKLES_WATCH_CONFIG` whatever it says, and is
+/// refused only beside `--watch-config` on the command line.
+#[test]
+fn no_watch_config_takes_the_environment_as_a_fallback() {
+    for value in ["0", "1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let cfg = dir.path().join("models.json");
+        std::fs::write(&cfg, models(&["first"])).unwrap();
+        let log = dir.path().join("server.log");
+        let s = Server::start(
+            &data,
+            &["--model-config", cfg.to_str().unwrap(), "--no-watch-config"],
+            &log,
+            &[("SPARKLES_WATCH_CONFIG", value)],
+        );
+        std::fs::write(&cfg, models(&["second"])).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(s.providers(), ["first"], "SPARKLES_WATCH_CONFIG={value}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = common::serve()
+        .arg("--data")
+        .arg(dir.path().join("data"))
+        .args(["--watch-config", "--no-watch-config"])
+        .env_remove("SPARKLES_WATCH_CONFIG")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot be used with"), "{err}");
+}

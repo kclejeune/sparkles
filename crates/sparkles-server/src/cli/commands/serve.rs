@@ -704,13 +704,10 @@ pub struct ServeArgs {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     pub watch_config: Option<bool>,
-    /// Do not reload changed configuration files (as --watch-config=false)
-    #[arg(
-        long,
-        hide = true,
-        conflicts_with = "watch_config",
-        help_heading = "Datasets and storage"
-    )]
+    /// Do not reload changed configuration files (as --watch-config=false). It
+    /// overrides SPARKLES_WATCH_CONFIG and conflicts only with --watch-config on the
+    /// command line (`check_watch_flags`)
+    #[arg(long, hide = true, help_heading = "Datasets and storage")]
     pub no_watch_config: bool,
     /// Serve without --auth-config on a non-loopback --host, which is refused
     /// otherwise: every client that can reach the port may then read, write and
@@ -792,6 +789,19 @@ pub struct ServeContext<'a> {
 /// Whether `serve` watches its configuration files: as `--watch-config` (or
 /// `SPARKLES_WATCH_CONFIG`) says when given, off with `--no-watch-config`, and otherwise
 /// on wherever the watcher runs (Unix) when there is a file to watch.
+/// Refuse `--no-watch-config` beside `--watch-config` on the command line. Clap counts
+/// an environment value as given, so a `conflicts_with` would also refuse
+/// `SPARKLES_WATCH_CONFIG=0 serve --no-watch-config`. The environment is a fallback
+/// that `--no-watch-config` overrides, as [`watch_config_enabled`] applies.
+pub(crate) fn check_watch_flags(serve: &clap::ArgMatches) -> std::result::Result<(), String> {
+    if serve.get_flag("no_watch_config")
+        && serve.value_source("watch_config") == Some(clap::parser::ValueSource::CommandLine)
+    {
+        return Err("the argument '--no-watch-config' cannot be used with '--watch-config'".into());
+    }
+    Ok(())
+}
+
 fn watch_config_enabled(flag: Option<bool>, off: bool, any_file: bool) -> bool {
     if off {
         return false;
@@ -2120,14 +2130,21 @@ mod watch_config_tests {
         assert!(!watch_config_enabled(None, true, true));
     }
 
-    fn parsed(args: &[&str]) -> (Option<bool>, bool) {
+    fn checked(args: &[&str]) -> Result<(Option<bool>, bool), String> {
         let mut argv = vec!["sparkles", "serve"];
         argv.extend_from_slice(args);
-        let matches = crate::cli::command().try_get_matches_from(argv).unwrap();
+        let matches = crate::cli::command()
+            .try_get_matches_from(argv)
+            .map_err(|e| e.to_string())?;
+        super::check_watch_flags(matches.subcommand_matches("serve").unwrap())?;
         match Cli::from_arg_matches(&matches).unwrap().cmd {
-            Cmd::Serve(a) => (a.watch_config, a.no_watch_config),
+            Cmd::Serve(a) => Ok((a.watch_config, a.no_watch_config)),
             _ => unreachable!(),
         }
+    }
+
+    fn parsed(args: &[&str]) -> (Option<bool>, bool) {
+        checked(args).unwrap()
     }
 
     #[test]
@@ -2141,11 +2158,15 @@ mod watch_config_tests {
         assert_eq!(parsed(&["--watch-config=false"]), (Some(false), false));
         assert_eq!(parsed(&["--watch-config=1"]), (Some(true), false));
         assert_eq!(parsed(&["--no-watch-config"]), (None, true));
-        assert!(
-            crate::cli::command()
-                .try_get_matches_from(["sparkles", "serve", "--watch-config", "--no-watch-config"])
-                .is_err()
-        );
+        for both in [
+            &["--watch-config", "--no-watch-config"][..],
+            &["--no-watch-config", "--watch-config=false"],
+        ] {
+            assert!(
+                checked(both).unwrap_err().contains("cannot be used with"),
+                "{both:?}"
+            );
+        }
         let _ = Cli::try_parse_from(["sparkles", "serve"]).unwrap();
     }
 }

@@ -727,7 +727,8 @@ mod search;
 
 pub use cache::{CacheStats, FilterSignature, VectorCacheKey, VectorResultCache};
 pub use config::{
-    HnswConfig, Quantization, SearchMode, VectorConfigFile, VectorIndexConfig, VectorIndexStatus,
+    HnswConfig, Quantization, SearchMode, VectorConfigFile, VectorIndexConfig, VectorIndexRequest,
+    VectorIndexStatus,
 };
 pub(crate) use index::{BuildCtl, Carry, Outcome, build_index, first_dimension};
 pub use index::{Built, GenerationVectors, PackedStatus, PredicateVectors, Segment, check_files};

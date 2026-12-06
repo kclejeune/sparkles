@@ -64,9 +64,11 @@ async fn create_takes_name_and_type_beside_db_name_and_db_type() {
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    // each was created as the short field says, not as the `persistent` default
     for name in ["j1", "q1", "f1"] {
         let d = get(&s.app, &format!("/$/datasets/{name}"), "*/*").await;
         assert_eq!(d.status, StatusCode::OK, "{name}");
+        assert_eq!(d.json()["type"], "mem", "{name}: {}", d.text());
     }
     // the same value under both spellings is accepted, different ones are not
     let r = call(
@@ -92,6 +94,35 @@ async fn create_takes_name_and_type_beside_db_name_and_db_type() {
         "{}",
         r.text()
     );
+    // disputed kinds, in a JSON body and in the query string, create nothing
+    let r = call(
+        &s.app,
+        "POST",
+        "/$/datasets",
+        json,
+        br#"{"name":"j3","dbType":"persistent","type":"mem"}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert!(
+        r.text()
+            .contains("dbType 'persistent' and type 'mem' differ"),
+        "{}",
+        r.text()
+    );
+    let r = call(
+        &s.app,
+        "POST",
+        "/$/datasets?name=q3&dbType=mem&type=tdb2",
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    for name in ["j3", "q3"] {
+        let d = get(&s.app, &format!("/$/datasets/{name}"), "*/*").await;
+        assert_eq!(d.status, StatusCode::NOT_FOUND, "{name}");
+    }
     let r = call(
         &s.app,
         "POST",

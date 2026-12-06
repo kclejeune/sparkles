@@ -47,7 +47,7 @@ fn parse_config(v: J) -> ApiResult<GeoConfig> {
             format!("invalid geo configuration: {m}"),
         )
     };
-    let c: GeoConfig = serde_json::from_value(v).map_err(|e| invalid(e.to_string()))?;
+    let c = GeoConfig::from_request(v).map_err(|e| invalid(e.to_string()))?;
     c.validate().map_err(|e| invalid(e.to_string()))?;
     Ok(c)
 }

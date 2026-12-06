@@ -370,6 +370,47 @@ pub struct VectorIndexConfig {
     pub quantization: Quantization,
 }
 
+/// The body of `PUT /$/vector/{ds}/{name}` as a client sends it: a
+/// [`VectorIndexConfig`] whose `dimension` may be left out for the server to infer. Its
+/// members and their defaults are those of the configuration, so a duplicate or unknown
+/// member is refused as it is there.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VectorIndexRequest {
+    pub predicate: String,
+    #[serde(default)]
+    pub dimension: Option<usize>,
+    #[serde(default = "default_metric")]
+    pub metric: Metric,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_hnsw", with = "hnsw_option")]
+    pub hnsw: Option<HnswConfig>,
+    #[serde(default = "default_exact_threshold")]
+    pub exact_threshold: usize,
+    #[serde(default)]
+    pub embedding: Option<super::embed::EmbeddingConfig>,
+    #[serde(default)]
+    pub quantization: Quantization,
+}
+
+impl VectorIndexRequest {
+    /// The configuration with `dimension`, which the server takes when the request
+    /// gives none.
+    pub fn into_config(self, dimension: usize) -> VectorIndexConfig {
+        VectorIndexConfig {
+            predicate: self.predicate,
+            dimension: self.dimension.unwrap_or(dimension),
+            metric: self.metric,
+            model: self.model,
+            hnsw: self.hnsw,
+            exact_threshold: self.exact_threshold,
+            embedding: self.embedding,
+            quantization: self.quantization,
+        }
+    }
+}
+
 impl VectorIndexConfig {
     /// A configuration with the defaults.
     pub fn new(predicate: &str, dimension: usize) -> VectorIndexConfig {

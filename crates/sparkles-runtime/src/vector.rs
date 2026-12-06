@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value as J, json};
 use sparkles::id::Id;
-use sparkles::vector::{VectorIndexConfig, VectorIndexStatus};
+use sparkles::vector::{VectorIndexRequest, VectorIndexStatus};
 use std::sync::Arc;
 
 type St = State<Arc<crate::state::AppState>>;
@@ -125,23 +125,20 @@ async fn create(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &ds_name)?;
-    let invalid = |e: &dyn std::fmt::Display| {
+    let request: VectorIndexRequest = serde_json::from_slice(&body).map_err(|e| {
         err(
             StatusCode::BAD_REQUEST,
             format!("invalid vector index configuration: {e}"),
         )
+    })?;
+    let dimension = match request.dimension {
+        Some(d) => d,
+        None => {
+            let (st, ds, request) = (st.clone(), ds.clone(), request.clone());
+            blocking(move || infer_dimension(&st, &ds, &request)).await?
+        }
     };
-    let mut raw: J = serde_json::from_slice(&body).map_err(|e| invalid(&e))?;
-    if let Some(obj) = raw.as_object_mut()
-        && obj.get("dimension").is_none_or(J::is_null)
-    {
-        let dimension = {
-            let (st, ds, raw) = (st.clone(), ds.clone(), J::Object(obj.clone()));
-            blocking(move || infer_dimension(&st, &ds, &raw)).await?
-        };
-        obj.insert("dimension".into(), dimension.into());
-    }
-    let cfg: VectorIndexConfig = serde_json::from_value(raw).map_err(|e| invalid(&e))?;
+    let cfg = request.into_config(dimension);
     cfg.validate().map_err(|e| {
         err(
             StatusCode::BAD_REQUEST,
@@ -184,7 +181,7 @@ async fn create(
 fn infer_dimension(
     st: &crate::state::AppState,
     ds: &crate::state::Dataset,
-    cfg: &J,
+    cfg: &VectorIndexRequest,
 ) -> ApiResult<usize> {
     let bad = |m: String| {
         err_code(
@@ -193,9 +190,10 @@ fn infer_dimension(
             format!("invalid vector index configuration: {m}"),
         )
     };
+    let embedding = cfg.embedding.as_ref();
     let model = match (
-        cfg["embedding"]["provider"].as_str(),
-        cfg["embedding"]["model"].as_str(),
+        embedding.and_then(|e| e.provider.as_deref()),
+        embedding.map(|e| e.model.as_str()),
         &st.local_models,
         st.models(),
     ) {
@@ -205,10 +203,7 @@ fn infer_dimension(
             .map(|d| d as usize),
         _ => None,
     };
-    let data = match cfg["predicate"].as_str() {
-        Some(p) => ds.dataset.indexes().vector().dimension_of(p)?,
-        None => return Err(bad("predicate: missing".into())),
-    };
+    let data = ds.dataset.indexes().vector().dimension_of(&cfg.predicate)?;
     match (model, data) {
         (Some(m), Some(d)) if m != d => Err(bad(format!(
             "dimension: the embedding model makes {m}-dimensional vectors, but the predicate \
