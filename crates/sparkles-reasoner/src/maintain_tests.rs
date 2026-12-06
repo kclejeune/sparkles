@@ -368,3 +368,277 @@ fn r4_p2_rollback_respects_slot_generation_and_preserves_contended_retained_cred
     assert_eq!(pool.domain_stats().retained_reserved, 0);
     assert_eq!(pool.granted(), 0);
 }
+
+/// The scan `delta_changes` replaced: every key of the four delta sets, checked against
+/// both snapshots. It is the reference the ranged walk must agree with.
+fn four_set_scan(old: &Snapshot, new: &Snapshot, inputs: &[GraphRef]) -> Changes {
+    let i = Perm::Gspo.index();
+    let inferred = new
+        .lookup_iri(INFERRED_GRAPH)
+        .or_else(|| old.lookup_iri(INFERRED_GRAPH));
+    let ids = input_ids(new, Some(old), inputs);
+    let in_union = |s: &Snapshot, t: &Triple| {
+        ids.iter()
+            .any(|g| s.contains(&[Id(t[0]), Id(t[1]), Id(t[2]), *g]).unwrap())
+    };
+    let mut c = Changes::default();
+    let mut seen: FxHashSet<[u64; 4]> = FxHashSet::default();
+    let mut seen_base: FxHashSet<Triple> = FxHashSet::default();
+    for set in [
+        &old.delta.ins[i],
+        &old.delta.del[i],
+        &new.delta.ins[i],
+        &new.delta.del[i],
+    ] {
+        for k in set.iter() {
+            let base = ids.binary_search(&Id(k[0])).is_ok();
+            if !(base || inferred.is_some_and(|g| g.0 == k[0])) || !seen.insert(*k) {
+                continue;
+            }
+            let q = Perm::Gspo.to_quad(k);
+            let t = [q[0].0, q[1].0, q[2].0];
+            if base {
+                if !seen_base.insert(t) {
+                    continue;
+                }
+                match (in_union(old, &t), in_union(new, &t)) {
+                    (false, true) => c.base_added.push(t),
+                    (true, false) => c.base_removed.push(t),
+                    _ if ids.len() > 1
+                        && ids.iter().any(|g| {
+                            let q = [Id(t[0]), Id(t[1]), Id(t[2]), *g];
+                            old.contains(&q).unwrap() != new.contains(&q).unwrap()
+                        }) =>
+                    {
+                        c.base_moved.push(t)
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match (old.contains(&q).unwrap(), new.contains(&q).unwrap()) {
+                (false, true) => c.inferred_added.push(t),
+                (true, false) => c.inferred_removed.push(t),
+                _ => {}
+            }
+        }
+    }
+    c
+}
+
+type SortedChanges = [Vec<Triple>; 5];
+
+fn sorted(c: &Changes) -> SortedChanges {
+    let mut out = [
+        c.base_added.clone(),
+        c.base_removed.clone(),
+        c.base_moved.clone(),
+        c.inferred_added.clone(),
+        c.inferred_removed.clone(),
+    ];
+    for v in &mut out {
+        v.sort_unstable();
+    }
+    out
+}
+
+/// The ranged snapshot-delta walk, with the bytes its staging admitted, after checking
+/// that it agrees exactly with the four-set scan.
+fn snapshot_deltas(old: &Snapshot, new: &Snapshot, inputs: &[GraphRef]) -> (SortedChanges, usize) {
+    assert!(Arc::ptr_eq(&old.generation, &new.generation));
+    let budget = Budget::new(None);
+    let stage = Staging::new(&budget, None);
+    let RawChangeData::Ids {
+        changes, source, ..
+    } = delta_changes(old, new, inputs, &stage).unwrap()
+    else {
+        panic!("expected ID changes");
+    };
+    assert_eq!(source, crate::contract::DeltaSource::SnapshotDeltas);
+    let got = sorted(&changes);
+    assert_eq!(got, sorted(&four_set_scan(old, new, inputs)));
+    let admitted = stage.held.borrow().bytes();
+    (got, admitted)
+}
+
+fn delta_store() -> Store {
+    Store::in_memory(sparkles_core::store::StoreOptions {
+        bulk_threshold: 1_000_000,
+        ..Default::default()
+    })
+}
+
+fn run(store: &Store, text: &str) {
+    sparkles_core::sparql::update::update(store, text, &Default::default()).unwrap();
+}
+
+fn triple_id(snap: &Snapshot, s: &str, p: &str, o: &str) -> Triple {
+    [
+        snap.lookup_iri(s).unwrap().0,
+        snap.lookup_iri(p).unwrap().0,
+        snap.lookup_iri(o).unwrap().0,
+    ]
+}
+
+#[test]
+fn snapshot_deltas_walk_skips_the_accumulated_keys_one_commit_shares() {
+    let store = delta_store();
+    let mut text = String::from("INSERT DATA { GRAPH <urn:g1> {");
+    for i in 0..20_000 {
+        text.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> . "));
+    }
+    text.push_str(&format!("}} GRAPH <{INFERRED_GRAPH}> {{"));
+    for i in 0..2_000 {
+        text.push_str(&format!("<urn:s{i}> <urn:q> <urn:o{i}> . "));
+    }
+    text.push_str("} GRAPH <urn:other> {");
+    for i in 0..2_000 {
+        text.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> . "));
+    }
+    text.push_str("} }");
+    run(&store, &text);
+    let old = store.snapshot();
+    assert!(old.delta.ins[Perm::Gspo.index()].len() >= 24_000);
+    run(
+        &store,
+        "INSERT DATA { GRAPH <urn:g1> { <urn:new> <urn:p> <urn:o1> } }",
+    );
+    let new = store.snapshot();
+    let inputs = [GraphRef::Named("urn:g1".into())];
+    let (got, admitted) = snapshot_deltas(&old, &new, &inputs);
+    let t = triple_id(&new, "urn:new", "urn:p", "urn:o1");
+    assert_eq!(got[0], vec![t]);
+    assert!(got[1..].iter().all(Vec::is_empty));
+    // one candidate key is staged, not one per accumulated delta key
+    assert_eq!(admitted, 256);
+
+    // the same walk sees no change between a snapshot and itself
+    let (got, admitted) = snapshot_deltas(&new, &new, &inputs);
+    assert!(got.iter().all(Vec::is_empty));
+    assert_eq!(admitted, 0);
+}
+
+#[test]
+fn snapshot_deltas_keep_graph_moves_the_union_does_not_show() {
+    let store = delta_store();
+    run(
+        &store,
+        "INSERT DATA {
+            GRAPH <urn:g1> { <urn:a> <urn:p> <urn:b> . <urn:c> <urn:p> <urn:d> . <urn:e> <urn:p> <urn:f> }
+            GRAPH <urn:g2> { <urn:x> <urn:p> <urn:y> }
+            GRAPH <urn:g3> { <urn:a> <urn:p> <urn:b> }
+        }",
+    );
+    // fold these into the base, so the later deletions land in the deleted keys
+    store.compact().unwrap();
+    run(
+        &store,
+        "INSERT DATA { GRAPH <urn:g1> { <urn:pad> <urn:p> <urn:pad> } }",
+    );
+    let old = store.snapshot();
+    run(
+        &store,
+        "DELETE DATA { GRAPH <urn:g1> { <urn:a> <urn:p> <urn:b> } } ;
+         INSERT DATA { GRAPH <urn:g2> { <urn:a> <urn:p> <urn:b> } } ;
+         INSERT DATA { GRAPH <urn:g2> { <urn:c> <urn:p> <urn:d> } } ;
+         DELETE DATA { GRAPH <urn:g1> { <urn:e> <urn:p> <urn:f> } } ;
+         DELETE DATA { GRAPH <urn:g2> { <urn:x> <urn:p> <urn:y> } } ;
+         INSERT DATA { GRAPH <urn:g3> { <urn:n> <urn:p> <urn:n> } } ;
+         DELETE DATA { GRAPH <urn:g3> { <urn:a> <urn:p> <urn:b> } }",
+    );
+    let new = store.snapshot();
+    let inputs = [
+        GraphRef::Named("urn:g1".into()),
+        GraphRef::Named("urn:g2".into()),
+    ];
+    let (got, _) = snapshot_deltas(&old, &new, &inputs);
+    let id = |s, o| triple_id(&old, s, "urn:p", o);
+    // a moved from g1 to g2 and c copied into g2: the union keeps both
+    let mut moved = vec![id("urn:a", "urn:b"), id("urn:c", "urn:d")];
+    moved.sort_unstable();
+    assert_eq!(got[2], moved);
+    let mut removed = vec![id("urn:e", "urn:f"), id("urn:x", "urn:y")];
+    removed.sort_unstable();
+    assert_eq!(got[1], removed);
+    // g3 is not an input
+    assert!(got[0].is_empty());
+    assert!(got[3].is_empty() && got[4].is_empty());
+
+    // with one input graph a move into a graph outside the inputs is a removal
+    let one = [GraphRef::Named("urn:g1".into())];
+    let (got, _) = snapshot_deltas(&old, &new, &one);
+    let mut removed = vec![id("urn:a", "urn:b"), id("urn:e", "urn:f")];
+    removed.sort_unstable();
+    assert_eq!(got[1], removed);
+    assert!(got[2].is_empty());
+}
+
+#[test]
+fn snapshot_deltas_report_inferred_changes() {
+    let store = delta_store();
+    run(
+        &store,
+        &format!(
+            "INSERT DATA {{
+                GRAPH <{INFERRED_GRAPH}> {{ <urn:a> <urn:q> <urn:b> . <urn:c> <urn:q> <urn:d> }}
+                GRAPH <urn:g1> {{ <urn:a> <urn:p> <urn:b> }}
+            }}"
+        ),
+    );
+    store.compact().unwrap();
+    run(
+        &store,
+        &format!("INSERT DATA {{ GRAPH <{INFERRED_GRAPH}> {{ <urn:e> <urn:q> <urn:f> }} }}"),
+    );
+    let old = store.snapshot();
+    run(
+        &store,
+        &format!(
+            "DELETE DATA {{ GRAPH <{INFERRED_GRAPH}> {{ <urn:a> <urn:q> <urn:b> . <urn:e> <urn:q> <urn:f> }} }} ;
+             INSERT DATA {{ GRAPH <{INFERRED_GRAPH}> {{ <urn:g> <urn:q> <urn:h> }} }}"
+        ),
+    );
+    let new = store.snapshot();
+    let inputs = [GraphRef::Named("urn:g1".into())];
+    let (got, _) = snapshot_deltas(&old, &new, &inputs);
+    let id = |snap: &Snapshot, s, o| triple_id(snap, s, "urn:q", o);
+    assert_eq!(got[3], vec![id(&new, "urn:g", "urn:h")]);
+    let mut removed = vec![id(&old, "urn:a", "urn:b"), id(&old, "urn:e", "urn:f")];
+    removed.sort_unstable();
+    assert_eq!(got[4], removed);
+    assert!(got[..3].iter().all(Vec::is_empty));
+
+    // an inferred graph that is also an input holds base facts
+    let inputs = [
+        GraphRef::Named("urn:g1".into()),
+        GraphRef::Named(INFERRED_GRAPH.into()),
+    ];
+    let (got, _) = snapshot_deltas(&old, &new, &inputs);
+    assert_eq!(got[0], vec![id(&new, "urn:g", "urn:h")]);
+    assert_eq!(got[1], removed);
+    assert!(got[2..].iter().all(Vec::is_empty));
+}
+
+#[test]
+fn snapshot_deltas_walk_stops_when_cancelled() {
+    let store = delta_store();
+    let mut text = String::from("INSERT DATA { GRAPH <urn:g1> {");
+    for i in 0..5_000 {
+        text.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> . "));
+    }
+    text.push_str("} }");
+    let old = store.snapshot();
+    run(&store, &text);
+    let new = store.snapshot();
+    let budget = Budget::new(None);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stage = Staging::new(&budget, Some(&cancel));
+    let error = match delta_changes(&old, &new, &[GraphRef::Named("urn:g1".into())], &stage) {
+        Ok(_) => panic!("a cancelled walk must fail"),
+        Err(e) => e,
+    };
+    assert!(matches!(
+        error.downcast_ref::<sparkles_core::Error>(),
+        Some(sparkles_core::Error::Cancelled)
+    ));
+}
