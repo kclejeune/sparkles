@@ -176,16 +176,6 @@
   a:focus-visible {
     box-shadow: var(--focus);
   }
-  a.active::before {
-    content: '';
-    position: absolute;
-    left: calc(-1 * var(--sp-2));
-    top: 8px;
-    bottom: 8px;
-    width: 3px;
-    border-radius: 0 2px 2px 0;
-    background: var(--spark);
-  }
   a.active :global(.icon) {
     color: var(--spark-ink);
   }
@@ -208,10 +198,6 @@
   .drawer .row a.parent.active {
     background: none;
     box-shadow: none;
-  }
-  .rail .row a.parent.active::before,
-  .drawer .row a.parent.active::before {
-    display: none;
   }
   .rail .row a.parent:focus-visible,
   .drawer .row a.parent:focus-visible {
@@ -287,9 +273,6 @@
       background: var(--surface);
       box-shadow: 0 0 0 1px var(--border);
     }
-    .rail .row a.parent.active::before {
-      display: block;
-    }
     .rail .flyout {
       position: fixed;
       z-index: 40;
@@ -309,9 +292,6 @@
       height: 32px;
       padding: 0 10px;
       gap: 8px;
-    }
-    .rail .flyout a.active::before {
-      display: none;
     }
     .fly-title {
       padding: 4px 10px 2px;

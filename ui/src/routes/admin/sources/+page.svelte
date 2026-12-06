@@ -192,18 +192,42 @@
       <section class="panel">
         <div class="panel-head"><h2>Register a URL</h2></div>
         <form class="panel-body fields" onsubmit={registerSource}>
-          <label
+          <label class="field"
             >Source ID <input
+              class="input mono"
               bind:value={sourceId}
               required
               pattern={String.raw`[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}`}
             /></label
           >
-          <label>Title <input bind:value={title} required maxlength={512} /></label>
-          <label>Version <input bind:value={sourceVersion} required maxlength={64} /></label>
-          <label>Distribution URL <input type="url" bind:value={url} required /></label>
-          <label>SHA-256 <input bind:value={digest} required pattern={'[0-9a-fA-F]{64}'} /></label>
-          <label>SPDX licence <input bind:value={license} /></label>
+          <label class="field"
+            >Title <input class="input" bind:value={title} required maxlength={512} /></label
+          >
+          <label class="field"
+            >Version <input
+              class="input"
+              bind:value={sourceVersion}
+              required
+              maxlength={64}
+            /></label
+          >
+          <label class="field"
+            >Distribution URL <input
+              class="input mono"
+              type="url"
+              bind:value={url}
+              required
+            /></label
+          >
+          <label class="field"
+            >SHA-256 <input
+              class="input mono"
+              bind:value={digest}
+              required
+              pattern={'[0-9a-fA-F]{64}'}
+            /></label
+          >
+          <label class="field">SPDX licence <input class="input" bind:value={license} /></label>
           <button class="btn primary" disabled={busy}>Register source</button>
         </form>
       </section>
@@ -240,24 +264,28 @@
           addInput();
         }}
       >
-        <label
+        <label class="field"
           >Source
-          <select bind:value={source} onchange={() => (version = '')} required>
+          <select class="select" bind:value={source} onchange={() => (version = '')} required>
             <option value="">Choose a source</option>
             {#each sources as item (item.id)}<option value={item.id}>{item.title}</option>{/each}
           </select>
         </label>
-        <label
+        <label class="field"
           >Version
-          <select bind:value={version} required>
+          <select class="select" bind:value={version} required>
             <option value="">Choose a version</option>
             {#each versions as item (item.version)}<option value={item.version}
                 >{item.version}</option
               >{/each}
           </select>
         </label>
-        <label>Target graph IRI <input bind:value={graph} required /></label>
-        <label>File pattern <input bind:value={files} placeholder="*.ttl" /></label>
+        <label class="field"
+          >Target graph IRI <input class="input mono" bind:value={graph} required /></label
+        >
+        <label class="field"
+          >File pattern <input class="input" bind:value={files} placeholder="*.ttl" /></label
+        >
         <button class="btn" disabled={busy}>Add graph input</button>
       </form>
       {#if inputs.length}
@@ -278,15 +306,17 @@
         </ul>
       {/if}
       <form class="panel-body fields" onsubmit={load}>
-        <label class="toggle"
+        <label class="form-row toggle"
           ><input type="checkbox" bind:checked={create} /> Create a dataset</label
         >
         {#if create}
-          <label>New dataset name <input bind:value={name} required /></label>
+          <label class="field"
+            >New dataset name <input class="input" bind:value={name} required /></label
+          >
         {:else}
-          <label
+          <label class="field"
             >Dataset
-            <select bind:value={dataset} onchange={() => (manifest = null)} required>
+            <select class="select" bind:value={dataset} onchange={() => (manifest = null)} required>
               <option value="">Choose a dataset</option>
               {#each app.datasets as item (item.name)}<option value={item.name}>{item.name}</option
                 >{/each}
@@ -302,17 +332,22 @@
     <section class="panel">
       <div class="panel-head"><h2>Vocabulary bundle</h2></div>
       <form class="panel-body fields" onsubmit={installBundle}>
-        <label
+        <label class="field"
           >Vocabulary
-          <select bind:value={bundleId} onchange={() => (bundleVersion = '')} required>
+          <select
+            class="select"
+            bind:value={bundleId}
+            onchange={() => (bundleVersion = '')}
+            required
+          >
             <option value="">Choose a vocabulary</option>
             {#each vocabularies as item (item.id)}<option value={item.id}>{item.title}</option
               >{/each}
           </select>
         </label>
-        <label
+        <label class="field"
           >Version
-          <select bind:value={bundleVersion} required>
+          <select class="select" bind:value={bundleVersion} required>
             <option value="">Choose a version</option>
             {#each bundleVersions as item (item.version)}<option value={item.version}
                 >{item.version}</option
@@ -328,9 +363,10 @@
     <section class="panel">
       <div class="panel-head"><h2>Load provenance</h2></div>
       <div class="panel-body fields">
-        <label
+        <label class="field"
           >Commit on {dataset || 'selected dataset'}
           <input
+            class="input"
             type="number"
             min="1"
             step="1"
@@ -366,17 +402,16 @@
     display: flex;
     align-items: end;
     flex-wrap: wrap;
-    gap: 0.75rem;
+    gap: var(--sp-3);
   }
-  .fields label {
-    display: grid;
-    gap: 0.25rem;
+  .fields > label.field {
+    flex: 1 1 14rem;
+    min-width: 0;
   }
-  .fields .toggle {
-    display: flex;
-    align-items: center;
+  .fields > .toggle {
+    flex-basis: 100%;
   }
   li {
-    margin-block: 0.25rem;
+    margin-block: var(--sp-1);
   }
 </style>

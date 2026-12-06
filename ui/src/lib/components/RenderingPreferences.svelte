@@ -27,12 +27,13 @@
 >
 <Modal bind:open title="Rendering preferences" width={440}>
   <form
+    id="rendering-prefs"
     onsubmit={(e) => {
       e.preventDefault();
       apply();
     }}
   >
-    <label
+    <label class="field"
       >Show entities by
       <select class="select" bind:value={mode} aria-label="Show entities by">
         <option value="label">Label</option>
@@ -40,7 +41,7 @@
         <option value="iri">Full IRI</option>
       </select>
     </label>
-    <label
+    <label class="field"
       >Language order
       <input
         class="input"
@@ -50,23 +51,23 @@
         aria-invalid={!parsed}
         aria-describedby="render-language-help"
       />
+      <span id="render-language-help" class="hint">
+        Comma-separated language tags, most preferred first. Leave empty to use the browser's
+        languages. Labels fall back to untagged values, English, then another language.
+      </span>
     </label>
-    <p id="render-language-help" class="muted">
-      Use comma-separated language tags, most preferred first. Leave empty to use your browser's
-      languages. Labels fall back to untagged values, English, then another language.
-    </p>
     {#if !parsed}<p class="err" role="alert">Enter language tags such as fr, en-GB.</p>{/if}
-    <p class="muted">
+    <p class="hint">
       Missing labels use a prefixed name, or the full IRI when no prefix matches. These preferences
       are saved in this browser.
     </p>
-    <div class="actions">
-      <button type="button" class="btn" onclick={() => (open = false)}>Cancel</button><button
-        class="btn primary"
-        disabled={!parsed}>Apply</button
-      >
-    </div>
   </form>
+  {#snippet actions()}
+    <button type="button" class="btn" onclick={() => (open = false)}>Cancel</button>
+    <button class="btn primary" type="submit" form="rendering-prefs" disabled={!parsed}
+      >Apply</button
+    >
+  {/snippet}
 </Modal>
 
 <style>
@@ -74,13 +75,15 @@
     display: grid;
     gap: var(--sp-3);
   }
-  label {
-    display: grid;
-    gap: var(--sp-2);
+  .hint {
+    margin: 0;
+    font-size: var(--fs-sm);
+    font-weight: 400;
+    color: var(--text-3);
   }
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--sp-2);
+  .err {
+    margin: 0;
+    font-size: var(--fs-sm);
+    color: var(--danger);
   }
 </style>

@@ -251,7 +251,7 @@
     background: none;
     border: 0;
     padding: 0;
-    color: var(--link, var(--accent));
+    color: var(--iri);
     cursor: pointer;
     text-align: left;
     overflow-wrap: anywhere;
@@ -269,14 +269,22 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--sp-2);
   }
   .commits li {
-    padding-left: var(--sp-2);
-    border-left: 2px solid var(--border);
+    display: grid;
+    gap: var(--sp-1);
+    padding: var(--sp-2) 0;
   }
-  .commits li.unread {
-    border-left-color: var(--accent);
+  .commits li + li {
+    border-top: 1px solid var(--border);
+  }
+  .commits li.unread .mono {
+    font-weight: 600;
+  }
+  .badge.unread {
+    background: color-mix(in srgb, var(--iri) 14%, transparent);
+    color: var(--iri);
+    font-variant-numeric: tabular-nums;
   }
   .line {
     display: flex;
