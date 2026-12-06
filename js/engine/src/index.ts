@@ -15,6 +15,7 @@ export type { BackupPolicy, PolicyRun, RetentionReport, RetentionBackup } from '
 import { policyResult, type BackupPolicy, type PolicyRun, type RetentionReport } from './policy.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Readable } from 'node:stream';
+import { types as utilTypes } from 'node:util';
 import type * as RDF from '@rdfjs/types';
 import {
   Bindings,
@@ -1004,10 +1005,12 @@ export class Dataset extends Queryable {
       try {
         const value = await operation(cancel!, controller?.signal as AbortSignal);
         // a partial classification answers with what it proved when the caller's timeout
-        // or signal stops it, but not when the dataset closes
+        // or signal stops it, but not when the dataset closes, and a write that the addon
+        // reports done answers with its result, since it has published
         if (
           stopped &&
-          !(stopped.byCaller && (options as { answersWhenStopped?: boolean }).answersWhenStopped)
+          !(stopped.byCaller && (options as { answersWhenStopped?: boolean }).answersWhenStopped) &&
+          !(options as { publishedWins?: boolean }).publishedWins
         ) {
           const handle = value as any;
           if (handle && typeof handle.end === 'function') await handle.end(false);
@@ -1223,8 +1226,11 @@ export class Dataset extends Queryable {
         ({ value }) => value,
       );
     }
+    // Once the addon resolves, the write has committed, so a close that raced it does
+    // not turn the result into an error. Closing still cancels a write that waits for
+    // the writer or has not published.
     return this.run(
-      {},
+      { publishedWins: true } as OperationOptions,
       (cancel) => {
         try {
           return this.handle.writeOne(insert, request.text, request.data, cancel);
@@ -1261,11 +1267,11 @@ export class Dataset extends Queryable {
     return { deleted, receipt };
   }
   async graphs(): Promise<RDF.Term[]> {
-    const { text, data } = await this.run<NativeBatch>({}, () => this.handle.graphNames());
-    const decode = wireTerms(text, data);
-    const out: RDF.Term[] = new Array(data[1]);
-    for (let r = 0, cell = 4 + 4 * data[0]; r < data[1]; r++, cell++) out[r] = decode(data[cell]);
-    return out;
+    // an IRI, or `_:` and a blank node label, which no IRI can start with
+    const names = await this.run<string[]>({}, () => this.handle.graphNames());
+    return names.map((name) =>
+      name.startsWith('_:') ? factory.blankNode(name.slice(2)) : factory.namedNode(name),
+    );
   }
   async beginTransaction(options: UpdateOptions = {}): Promise<Transaction> {
     if (options.dryRun)
@@ -1319,12 +1325,18 @@ export class Dataset extends Queryable {
     });
     const progress = makeProgress(options.onProgress);
     if (typeof input === 'string' || input instanceof Uint8Array) {
-      // Input held whole goes to the store's loader in one call, as a file does.
+      // Input held whole goes to the addon in one call. A view of shared memory is first
+      // copied by JavaScript into memory of its own, since another thread may write the
+      // shared memory while the addon copies it, and the addon refuses such a view.
+      const whole =
+        typeof input === 'string' || !utilTypes.isSharedArrayBuffer(input.buffer)
+          ? input
+          : new Uint8Array(input);
       try {
         const result = JSON.parse(
           await this.run<string>(
             options,
-            (cancel) => this.handle.loadBuffer(input, json, cancel, progress.callback),
+            (cancel) => this.handle.loadBuffer(whole, json, cancel, progress.callback),
             true,
           ),
         );
@@ -1977,7 +1989,8 @@ export class Transaction extends Queryable {
   }
   /**
    * Remove every quad that a match of the pattern gives, in one request; the number
-   * removed. Missing terms match any.
+   * removed. Missing terms match any, and blank nodes name the nodes that `match` gives,
+   * as for `match`. Ending the transaction, by an abort or a timeout, stops the removal.
    */
   async removeMatching(
     s?: RDF.Term | null,
@@ -1985,11 +1998,11 @@ export class Transaction extends Queryable {
     o?: RDF.Term | null,
     g?: RDF.Term | null,
   ): Promise<bigint> {
-    const removed = await this.call<string>({}, () => {
+    const removed = await this.call<string>({}, (cancel) => {
       const terms = this.ds.terms;
       const { text, data } = terms.pattern(s, p, o, g);
       try {
-        return this.handle.removeMatching(text, data);
+        return this.handle.removeMatching(text, data, cancel);
       } catch (e) {
         terms.forget();
         throw e;

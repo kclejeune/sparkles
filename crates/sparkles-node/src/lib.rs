@@ -916,20 +916,22 @@ impl NativeDataset {
         })
         .map(Either::B)
     }
-    /// The names of the non-empty named graphs, as one batch in the binary form of
-    /// `wire` with a row of one cell per graph.
+    /// The names of the non-empty named graphs, one string each: an IRI, or `_:` and the
+    /// label of a blank node, which no IRI can be since a scheme starts with a letter.
+    /// Each name is a string of its own, so the list has no limit beyond its length.
     #[napi]
-    pub async fn graph_names(&self) -> napi::Result<WireBatch> {
+    pub async fn graph_names(&self) -> napi::Result<Vec<String>> {
         let shared = self.get(false)?;
         blocking(move || {
-            let names = shared.ds.graph_names()?;
-            let mut table = TermTable::new(names.len());
-            let mut cells = Vec::with_capacity(names.len());
-            for name in names {
-                cells.push(table.cell(Cell::Term(name.into()))?);
-            }
-            let rows = cells.len();
-            Ok(table.finish(cells, rows, 1, true))
+            Ok(shared
+                .ds
+                .graph_names()?
+                .into_iter()
+                .map(|name| match name {
+                    oxrdf::NamedOrBlankNode::NamedNode(n) => n.into_string(),
+                    oxrdf::NamedOrBlankNode::BlankNode(b) => format!("_:{}", b.as_str()),
+                })
+                .collect())
         })
         .await
     }
@@ -1069,31 +1071,37 @@ fn quad_pattern(v: &Value) -> sparkles::Result<QuadPattern> {
     })
 }
 
-/// Remove the quads that a match of `pattern` in `tx` gives; the number removed. Where
-/// the default graph reads as the union of the named graphs, a match of it gives each
-/// triple once, in the first graph that has it, and those are the quads removed, as when
-/// JavaScript removed each quad of the match.
+/// Remove the quads that `tx.match` gives for `pattern`; the number removed. The pattern
+/// is read against a copy of the transaction's state, as `tx.match` reads it, so a blank
+/// node names the node of that state and not a label of this transaction's inserts.
+/// Where the default graph reads as the union of the named graphs, a match of it gives
+/// each triple once, in the first graph that has it, and those are the quads removed.
+/// The quads are removed as the scan of the copy gives them, which later removals do not
+/// change, so no list of them is kept. `cancel` is checked every [`REMOVE_CHECK`] quads.
 fn remove_matching(
     tx: &mut sparkles::Transaction<'_>,
     pattern: &QuadPattern,
+    cancel: &AtomicBool,
 ) -> sparkles::Result<u64> {
-    if matches!(pattern.graph, GraphMatch::Default) {
-        let snap = tx.snapshot();
-        if snap.union_default_graph {
-            let mut scan = sparkles::embed::quads_in(snap, pattern);
-            let mut matched = Vec::new();
-            while let Some(q) = scan.next_ids() {
-                matched.push(q?);
-            }
-            let mut n = 0;
-            for q in matched {
-                n += u64::from(tx.remove_ids(q)?);
-            }
-            return Ok(n);
+    let mut scan = sparkles::embed::quads_in(tx.snapshot(), pattern);
+    let mut n = 0;
+    let mut seen = 0u64;
+    while let Some(q) = scan.next_ids() {
+        if seen.is_multiple_of(REMOVE_CHECK) && cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
         }
+        seen += 1;
+        n += u64::from(tx.remove_ids(q?)?);
     }
-    tx.remove_matching(pattern)
+    Ok(n)
 }
+
+/// How many quads `remove_matching` removes between checks of its cancellation.
+const REMOVE_CHECK: u64 = 4096;
+
+/// How many rows of an eager SELECT a pull encodes between checks of the query's
+/// controls.
+const EAGER_CHECK: usize = 64;
 
 /// The rows `query_result_row` gives for a result.
 fn query_result_len(r: &QueryResult) -> usize {
@@ -1311,6 +1319,12 @@ fn pull(
             if pos >= view.len() {
                 drained = true;
                 break;
+            }
+            // The query's controls, such as its deadline, are checked when the pull
+            // starts and every few rows after, as reading each row checked them, since a
+            // row whose cells are unbound or already sent decodes nothing.
+            if rows.is_multiple_of(EAGER_CHECK) {
+                r.output_budget().check()?;
             }
             width = view.width();
             for column in 0..width {
@@ -2046,15 +2060,18 @@ impl NativeTransaction {
             .await
         })
     }
-    /// Remove every quad that matches a pattern in the binary form of `input.rs`, in one
-    /// request; the number removed, as decimal text. The request is read before the call
-    /// returns. A failure aborts the transaction, as a failed write does.
+    /// Remove every quad that `matched` gives for a pattern in the binary form of
+    /// `input.rs`, in one request; the number removed, as decimal text. The request is
+    /// read before the call returns. Cancelling stops the removal within a few thousand
+    /// quads. A failure, a cancellation included, aborts the transaction, as a failed
+    /// write does.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn remove_matching<'env>(
         &self,
         env: &'env napi::Env,
         text: String,
         data: Uint32ArraySlice<'_>,
+        cancel: &Cancellation,
     ) -> napi::Result<PromiseRaw<'env, String>> {
         if self.poisoned.load(Ordering::Relaxed) {
             return Err(invalid("transaction was aborted by an earlier failure"));
@@ -2063,13 +2080,14 @@ impl NativeTransaction {
         let pattern = request.pattern(0).map_err(err)?;
         let worker = self.inner.clone();
         let poisoned = self.poisoned.clone();
+        let flag = cancel.flag.clone();
         env.spawn_future(async move {
             let r = blocking(move || {
                 let worker = worker.lock();
                 worker
                     .as_ref()
                     .ok_or_else(|| EngineError::invalid("transaction ended"))?
-                    .run(move |tx| remove_matching(tx, &pattern).map(|n| n.to_string()))
+                    .run(move |tx| remove_matching(tx, &pattern, &flag).map(|n| n.to_string()))
             })
             .await;
             if r.is_err() {

@@ -207,7 +207,34 @@ pub struct Request {
     pub rows: usize,
     pub width: usize,
     handles: Vec<Arc<Handle>>,
-    cells: Vec<u32>,
+    cells: Cells,
+}
+
+/// The most cells a request keeps inline. A request of one quad, such as a `has()` probe
+/// or a single write, then allocates only its vector of handles, as before the requests
+/// shared their terms, and finds repeated terms without a table.
+const INLINE: usize = 4;
+
+/// The cells of a request, inline for a request of at most [`INLINE`] cells.
+enum Cells {
+    Inline([u32; INLINE]),
+    Heap(Vec<u32>),
+}
+
+/// One value per handle of a request, on the stack for a request of at most [`INLINE`]
+/// handles and in `heap` otherwise.
+fn scratch<'a, T: Copy>(
+    len: usize,
+    init: T,
+    inline: &'a mut [T; INLINE],
+    heap: &'a mut Vec<T>,
+) -> &'a mut [T] {
+    if len <= INLINE {
+        &mut inline[..len]
+    } else {
+        heap.resize(len, init);
+        heap
+    }
 }
 
 /// The text of a request, cut by UTF-16 offsets.
@@ -330,11 +357,36 @@ fn read_into(table: &mut Vec<Option<Arc<Handle>>>, text: &str, data: &[u32]) -> 
         }
         terms.push(Some(h));
     }
+    let count = rows * width;
+    if count <= INLINE {
+        // A few cells find a repeated value among the ones before them.
+        let mut handles = Vec::with_capacity(count);
+        let mut cells = [0u32; INLINE];
+        let values = &data[cells_at..];
+        for (i, &v) in values.iter().enumerate() {
+            if v == 0 {
+                continue;
+            }
+            cells[i] = match values[..i].iter().position(|&u| u == v) {
+                Some(j) => cells[j],
+                None => {
+                    handles.push(resolve(table, &terms, v)?.ok_or_else(bad)?);
+                    handles.len() as u32
+                }
+            };
+        }
+        return Ok(Request {
+            rows,
+            width,
+            handles,
+            cells: Cells::Inline(cells),
+        });
+    }
     // Each distinct cell value names one handle, so it gets one slot of the request.
     let mut handles: Vec<Arc<Handle>> = Vec::new();
     let mut entry_slots = vec![0u32; entries];
     let mut handle_slots: FxHashMap<u32, u32> = FxHashMap::default();
-    let mut cells = Vec::with_capacity(rows * width);
+    let mut cells = Vec::with_capacity(count);
     for &v in &data[cells_at..] {
         if v == 0 {
             cells.push(0);
@@ -365,7 +417,7 @@ fn read_into(table: &mut Vec<Option<Arc<Handle>>>, text: &str, data: &[u32]) -> 
         rows,
         width,
         handles,
-        cells,
+        cells: Cells::Heap(cells),
     })
 }
 
@@ -390,7 +442,11 @@ fn resolve(
 
 impl Request {
     fn row(&self, r: usize) -> &[u32] {
-        &self.cells[r * self.width..(r + 1) * self.width]
+        let cells: &[u32] = match &self.cells {
+            Cells::Inline(cells) => cells,
+            Cells::Heap(cells) => cells,
+        };
+        &cells[r * self.width..(r + 1) * self.width]
     }
 
     fn handle(&self, slot: u32) -> Option<&Handle> {
@@ -458,7 +514,8 @@ impl Request {
             uid: tx.vocab_uid(),
             epoch,
         };
-        let mut known: Vec<Option<Id>> = vec![None; self.handles.len()];
+        let (mut inline, mut heap) = ([None; INLINE], Vec::new());
+        let known = scratch(self.handles.len(), None, &mut inline, &mut heap);
         let mut n = 0;
         for r in 0..self.rows {
             let slots = self.quad_slots(r)?;
@@ -498,7 +555,8 @@ impl Request {
             epoch,
         };
         // per distinct term: not looked at yet, or its kept id if it has one
-        let mut known: Vec<Option<Option<Id>>> = vec![None; self.handles.len()];
+        let (mut inline, mut heap) = ([None; INLINE], Vec::new());
+        let known = scratch(self.handles.len(), None, &mut inline, &mut heap);
         let mut n = 0;
         for r in 0..self.rows {
             let slots = self.quad_slots(r)?;

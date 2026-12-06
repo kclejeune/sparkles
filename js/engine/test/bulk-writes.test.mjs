@@ -3,16 +3,20 @@
 // paths answer, in memory and on disk.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { Readable } from 'node:stream';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   ConflictError,
   Dataset,
   InvalidInputError,
   PermissionDeniedError,
+  QueryTimeoutError,
   factory as f,
 } from '../dist/index.js';
 
@@ -362,5 +366,176 @@ test('an eager SELECT sends each distinct term of a batch once', async () => {
     );
   } finally {
     await ds.close();
+  }
+});
+
+test('ds.load of a Uint8Array over shared memory loads a private copy', async () => {
+  const ds = Dataset.memory();
+  try {
+    const text = new TextEncoder().encode('<urn:s> <urn:p> "shared" .\n');
+    const shared = new Uint8Array(new SharedArrayBuffer(text.length + 8), 4, text.length);
+    shared.set(text);
+    const r = await ds.load(shared, { format: 'nt' });
+    assert.equal(r.inserted, 1n);
+    assert.equal(
+      await ds.has(f.quad(f.namedNode('urn:s'), f.namedNode('urn:p'), f.literal('shared'))),
+      true,
+    );
+    // the addon never reads shared memory itself
+    const cancel = new (await import('../dist/native.js')).native.Cancellation();
+    assert.throws(
+      () => ds.handle.loadBuffer(shared, '{"format":"nt"}', cancel),
+      /shared memory|none of these types/,
+    );
+    assert.equal(await ds.count(), 1n);
+  } finally {
+    await ds.close();
+  }
+});
+
+test('a duplicate or empty buffered load into a nonempty dataset inserts nothing', async (t) => {
+  await each(t, async (ds, name) => {
+    const text = '<urn:dup> <urn:p> <urn:o> .\n';
+    assert.equal((await ds.load(text, { format: 'nt' })).inserted, 1n, name);
+    const count = await ds.count();
+    for (const input of [
+      text,
+      Buffer.from(text),
+      new TextEncoder().encode(text),
+      '',
+      new Uint8Array(),
+    ]) {
+      const r = await ds.load(input, { format: 'nt' });
+      assert.equal(r.inserted, 0n, `${name} ${typeof input} ${input.length}`);
+      assert.equal(r.receipt.committed, false, name);
+    }
+    assert.equal(await ds.count(), count, name);
+  });
+});
+
+test('a small buffered load stays transactional and leaves the prefixes alone', async (t) => {
+  // An empty dataset in memory with a temporary directory it cannot write: a rebuild
+  // would need the directory, while a transaction does not.
+  const dir = await mkdtemp(join(tmpdir(), 'sparkles-node-ro-'));
+  t.after(async () => {
+    await chmod(dir, 0o700).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  const ro = join(dir, 'ro');
+  await mkdir(ro);
+  await chmod(ro, 0o500);
+  const script = `
+    import { Dataset } from ${JSON.stringify(new URL('../dist/index.js', import.meta.url).href)};
+    const ds = Dataset.memory();
+    const r = await ds.load('<urn:s> <urn:p> <urn:o> .', { format: 'nt' });
+    process.stdout.write(String(r.inserted) + ' ' + String(await ds.count()));
+    await ds.close();
+  `;
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    ['--input-type=module', '-e', script],
+    { env: { ...process.env, TMPDIR: ro } },
+  );
+  assert.equal(stdout, '1 1');
+
+  // a Turtle document's prefixes are not recorded by a load below the bulk path
+  await each(t, async (ds, name) => {
+    const before = await ds.prefixes.list();
+    const r = await ds.load('@prefix zz: <http://example.org/zz#> . zz:a zz:b zz:c .', {
+      format: 'ttl',
+    });
+    assert.equal(r.inserted, 1n, name);
+    assert.deepEqual(await ds.prefixes.list(), before, name);
+  });
+});
+
+test('a large buffered load into an empty dataset takes the bulk path', async () => {
+  const ds = Dataset.memory();
+  try {
+    const lines = [];
+    for (let i = 0; i < 140_000; i++)
+      lines.push(`<http://example.org/large/subject/${i}> <http://example.org/p> "${i}" .`);
+    const text = lines.join('\n') + '\n';
+    assert.ok(text.length > 8 << 20);
+    const r = await ds.load(text, { format: 'nt' });
+    assert.equal(r.inserted, 140_000n);
+    assert.equal(r.receipt.committed, true);
+    assert.equal(await ds.count(), 140_000n);
+    // the same text again changes nothing
+    const again = await ds.load(text, { format: 'nt' });
+    assert.equal(again.inserted, 0n);
+    assert.equal(await ds.count(), 140_000n);
+  } finally {
+    await ds.close();
+  }
+});
+
+test('tx.removeMatching removes the blank node that tx.match gives', async (t) => {
+  await each(t, async (ds, name) => {
+    await ds.clear();
+    await ds.add(f.quad(f.blankNode('b'), ex('p'), ex('o')));
+    const [stored] = await ds.match().toArray();
+    await ds.transaction(async (tx) => {
+      // the stored node's label, used in an insert, names a new node of the transaction
+      await tx.add(f.quad(f.blankNode(stored.subject.value), ex('p'), ex('o')));
+      const matched = await tx.match(stored.subject).toArray();
+      assert.equal(matched.length, 1, name);
+      assert.equal(await tx.removeMatching(stored.subject), 1n, name);
+      assert.deepEqual(await tx.match(stored.subject).toArray(), [], name);
+    });
+    const left = await ds.match().toArray();
+    assert.equal(left.length, 1, name);
+    assert.notEqual(left[0].subject.value, stored.subject.value, name);
+  });
+});
+
+test('an aborted replace stops removing and keeps the dataset', async () => {
+  const ds = Dataset.memory();
+  try {
+    const many = Array.from({ length: 200_000 }, (_, i) =>
+      f.quad(ex(`r${i}`), ex('p'), f.literal(String(i))),
+    );
+    await ds.addAll(many);
+    const controller = new AbortController();
+    const replacing = ds.replace([f.quad(ex('new'), ex('p'), ex('o'))], {
+      signal: controller.signal,
+    });
+    setImmediate(() => controller.abort(new Error('stop')));
+    await assert.rejects(replacing, /stop/);
+    assert.equal(await ds.count(), 200_000n);
+    // the writer is free again
+    assert.equal(await ds.add(f.quad(ex('after'), ex('p'), ex('o'))), true);
+  } finally {
+    await ds.close();
+  }
+});
+
+test('an eager SELECT checks its deadline on every pull', async () => {
+  const ds = Dataset.memory();
+  try {
+    const r = await ds.select('SELECT ?missing WHERE { VALUES ?x { 1 2 3 } }', {
+      execution: 'eager',
+      batchSize: 1,
+      timeout: 200,
+    });
+    const first = await r.next();
+    assert.equal(first.done, false);
+    assert.equal(first.value.get('missing'), undefined);
+    await sleep(300);
+    await assert.rejects(r.toArray(), QueryTimeoutError);
+  } finally {
+    await ds.close();
+  }
+});
+
+test('ds.add answers with its commit when close races it', async () => {
+  for (let i = 0; i < 20; i++) {
+    const ds = Dataset.memory();
+    const q = f.quad(ex(`race${i}`), ex('p'), ex('o'));
+    const adding = ds.add(q);
+    void adding.catch(() => {});
+    while (!(await ds.has(q))) await new Promise((resolve) => setImmediate(resolve));
+    await ds.close();
+    assert.equal(await adding, true, `round ${i}`);
   }
 });
