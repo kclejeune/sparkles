@@ -729,7 +729,7 @@ pub use cache::{CacheStats, FilterSignature, VectorCacheKey, VectorResultCache};
 pub use config::{
     HnswConfig, Quantization, SearchMode, VectorConfigFile, VectorIndexConfig, VectorIndexStatus,
 };
-pub(crate) use index::{BuildCtl, Carry, Outcome, build_index};
+pub(crate) use index::{BuildCtl, Carry, Outcome, build_index, first_dimension};
 pub use index::{Built, GenerationVectors, PackedStatus, PredicateVectors, Segment, check_files};
 pub use projection::{Projection, ProjectionConfig, ProjectionMethod};
 pub use search::{Hit, Search, SearchInfo, search};

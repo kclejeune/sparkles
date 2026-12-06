@@ -98,7 +98,7 @@ pub struct ServeArgs {
     /// How a query runs when its request names no `execution`: `auto` streams the
     /// plans that measured faster and runs the rest eagerly, `eager` runs every query
     /// eagerly
-    #[arg(long, value_name = "MODE", default_value = "auto", value_parser = ["auto", "eager"], help_heading = "Queries and request limits")]
+    #[arg(long, hide = true, value_name = "MODE", default_value = "auto", value_parser = ["auto", "eager"], help_heading = "Queries and request limits")]
     pub default_execution: String,
     /// Reject updates, uploads and admin changes
     #[arg(long, help_heading = "Authentication and access")]
@@ -161,15 +161,20 @@ pub struct ServeArgs {
     #[arg(long, value_name = "DIR", help_heading = "Datasets and storage")]
     pub git_sync_root: Option<PathBuf>,
     /// Return free heap memory to the OS after this many idle milliseconds (0: never)
-    #[arg(long, default_value_t = 1000, help_heading = "Datasets and storage")]
+    #[arg(
+        long,
+        hide = true,
+        default_value_t = 1000,
+        help_heading = "Datasets and storage"
+    )]
     pub idle_release_ms: u64,
     /// Do not run the query that builds the query path's one-time state before the
     /// server reports ready
-    #[arg(long, help_heading = "Datasets and storage")]
+    #[arg(long, hide = true, help_heading = "Datasets and storage")]
     pub no_warm_up: bool,
     /// Do not map the executable's code into memory at start, which keeps about 100 MB
     /// of shared file pages out of the resident set
-    #[arg(long, help_heading = "Datasets and storage")]
+    #[arg(long, hide = true, help_heading = "Datasets and storage")]
     pub no_code_prefault: bool,
     /// Record the index blocks and file pages that each persistent dataset used, at
     /// shutdown and every --prewarm-interval seconds, and after a start is ready read
@@ -450,6 +455,7 @@ pub struct ServeArgs {
     /// or a number for the chosen algorithm
     #[arg(
         long,
+        hide = true,
         default_value = "default",
         value_name = "LEVEL",
         help_heading = "Network and HTTP"
@@ -458,6 +464,7 @@ pub struct ServeArgs {
     /// Response encodings offered, comma-separated
     #[arg(
         long,
+        hide = true,
         default_value = "zstd,br,gzip,deflate",
         value_name = "LIST",
         help_heading = "Network and HTTP"
@@ -547,7 +554,7 @@ pub struct ServeArgs {
     /// performance core is in flight and sizes the query pool to leave room for it,
     /// `all` lets every thread run anywhere. RAYON_NUM_THREADS still sets the query
     /// pool's size
-    #[arg(long, value_enum, default_value_t = RequestCpus::Auto, help_heading = "Queries and request limits")]
+    #[arg(long, hide = true, value_enum, default_value_t = RequestCpus::Auto, help_heading = "Queries and request limits")]
     pub request_cpus: RequestCpus,
     /// Background tasks (compaction, clones, reasoning, full-text builds, N-Quads
     /// backups) that run at once; more wait, queued (0: no limit). Backup repository
@@ -681,16 +688,30 @@ pub struct ServeArgs {
     #[arg(long, value_name = "PATH", help_heading = "Network and HTTP")]
     pub unix_socket: Option<PathBuf>,
     /// Reload when a file of --settings, --model-config, --auth-config,
-    /// --backup-config or --rate-limit-config changes, as on SIGHUP. The files are
-    /// read every 2 s, through symlinks, so an updated Kubernetes ConfigMap or Secret
-    /// volume is seen too
+    /// --backup-config, --rate-limit-config, --replication-config or
+    /// --peer-roster-file changes, as on SIGHUP. The files are read every 2 s, through
+    /// symlinks, so an updated Kubernetes ConfigMap or Secret volume is seen too. On by
+    /// default on Unix when one of those files is given; --watch-config=false or
+    /// SPARKLES_WATCH_CONFIG=0 turns it off
     #[arg(
         help_heading = "Datasets and storage",
         long,
         env = "SPARKLES_WATCH_CONFIG",
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
         value_parser = clap::builder::BoolishValueParser::new()
     )]
-    pub watch_config: bool,
+    pub watch_config: Option<bool>,
+    /// Do not reload changed configuration files (as --watch-config=false)
+    #[arg(
+        long,
+        hide = true,
+        conflicts_with = "watch_config",
+        help_heading = "Datasets and storage"
+    )]
+    pub no_watch_config: bool,
     /// Serve without --auth-config on a non-loopback --host, which is refused
     /// otherwise: every client that can reach the port may then read, write and
     /// administer every dataset
@@ -766,6 +787,16 @@ pub struct ServeContext<'a> {
     pub opts: StoreOptions,
     pub otel_guard: otel::Guard,
     pub _marker: std::marker::PhantomData<&'a ()>,
+}
+
+/// Whether `serve` watches its configuration files: as `--watch-config` (or
+/// `SPARKLES_WATCH_CONFIG`) says when given, off with `--no-watch-config`, and otherwise
+/// on wherever the watcher runs (Unix) when there is a file to watch.
+fn watch_config_enabled(flag: Option<bool>, off: bool, any_file: bool) -> bool {
+    if off {
+        return false;
+    }
+    flag.unwrap_or(cfg!(unix) && any_file)
 }
 
 pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
@@ -879,6 +910,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         backup_max_tasks,
         unix_socket,
         watch_config,
+        no_watch_config,
         tls_cert,
         tls_key,
         tls_client_ca,
@@ -1001,20 +1033,27 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     if let Some(url) = &map_style_url {
         ui::map_style_origin(url)?;
     }
-    // the files `--watch-config` reloads on change, taken before they move
-    let watched: Vec<PathBuf> = if watch_config {
-        let mut v: Vec<PathBuf> = [&settings, &models.model_config, &auth_config]
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
+    // the files `--watch-config` reloads on change, taken before they move: every file
+    // that a SIGHUP reads again
+    let reloadable: Vec<PathBuf> = {
+        let mut v: Vec<PathBuf> = [
+            &settings,
+            &models.model_config,
+            &auth_config,
+            &rate_limit_config,
+            &replication_config,
+            &peer_roster_file,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
         #[cfg(feature = "backup")]
         v.extend(backup_config.clone());
-        v.extend(rate_limit_config.clone());
         v
-    } else {
-        Vec::new()
     };
+    let watch_config = watch_config_enabled(watch_config, no_watch_config, !reloadable.is_empty());
+    let watched = if watch_config { reloadable } else { Vec::new() };
     let caches = cli_cache_sizes;
     let pool_bytes = server_memory::pool_capacity(
         total_query_memory_mb,
@@ -2063,5 +2102,50 @@ mod stream_timeout_config_tests {
             parse_stream_timeout("0.25").unwrap(),
             Duration::from_millis(250)
         );
+    }
+}
+
+#[cfg(test)]
+mod watch_config_tests {
+    use super::watch_config_enabled;
+    use crate::{Cli, Cmd};
+    use clap::{FromArgMatches, Parser};
+
+    #[test]
+    fn default_follows_the_files() {
+        assert_eq!(watch_config_enabled(None, false, true), cfg!(unix));
+        assert!(!watch_config_enabled(None, false, false));
+        assert!(watch_config_enabled(Some(true), false, false));
+        assert!(!watch_config_enabled(Some(false), false, true));
+        assert!(!watch_config_enabled(None, true, true));
+    }
+
+    fn parsed(args: &[&str]) -> (Option<bool>, bool) {
+        let mut argv = vec!["sparkles", "serve"];
+        argv.extend_from_slice(args);
+        let matches = crate::cli::command().try_get_matches_from(argv).unwrap();
+        match Cli::from_arg_matches(&matches).unwrap().cmd {
+            Cmd::Serve(a) => (a.watch_config, a.no_watch_config),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn flag_forms() {
+        // SPARKLES_WATCH_CONFIG would change the unflagged parse
+        if std::env::var_os("SPARKLES_WATCH_CONFIG").is_some() {
+            return;
+        }
+        assert_eq!(parsed(&[]), (None, false));
+        assert_eq!(parsed(&["--watch-config"]), (Some(true), false));
+        assert_eq!(parsed(&["--watch-config=false"]), (Some(false), false));
+        assert_eq!(parsed(&["--watch-config=1"]), (Some(true), false));
+        assert_eq!(parsed(&["--no-watch-config"]), (None, true));
+        assert!(
+            crate::cli::command()
+                .try_get_matches_from(["sparkles", "serve", "--watch-config", "--no-watch-config"])
+                .is_err()
+        );
+        let _ = Cli::try_parse_from(["sparkles", "serve"]).unwrap();
     }
 }

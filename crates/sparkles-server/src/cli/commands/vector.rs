@@ -120,6 +120,10 @@ impl EmbedRun {
 
 /// `sparkles vector …` on a local database (`--loc`).
 fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Result<()> {
+    // only create makes a database where there is none
+    if !matches!(action, Action::Create { .. }) {
+        crate::cli::common::require_database(loc)?;
+    }
     let vector = sparkles::Dataset::open_with(loc, opts)?.indexes().vector();
     match action {
         Action::Create { name, config } => {

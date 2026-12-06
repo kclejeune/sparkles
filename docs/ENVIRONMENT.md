@@ -29,29 +29,25 @@ and the container health check.
 | `SPARKLES_SERVER` | Saved `default_server` in `credentials.toml` | HTTP or HTTPS base URL | `crates/sparkles-client`, `crates/sparkles-server`, `crates/sparkles-runtime`, `crates/sparkles-mcp` | Supplies the default server URL for remote CLI commands and `Client::from_env`. |
 | `SPARKLES_TOKEN` | Saved token in `credentials.toml` | Non-empty bearer token string | `crates/sparkles-client`, `crates/sparkles-runtime`, `crates/sparkles-lsp` | Overrides the stored bearer token for remote CLI requests, client builders, and the language server. |
 | `SPARKLES_ALLOW_OPEN_NETWORK` | `false` | Case-insensitive `true`, `false`, `t`, `f`, `yes`, `no`, `y`, `n`, `on`, `off`, `1`, or `0` | `crates/sparkles-server`, `crates/sparkles-runtime/src/exposure.rs` | Allows `serve` to bind to a non-loopback address without `--auth-config`. |
-| `SPARKLES_WATCH_CONFIG` | `false` | Case-insensitive `true`, `false`, `t`, `f`, `yes`, `no`, `y`, `n`, `on`, `off`, `1`, or `0` | `crates/sparkles-server/src/lib.rs` | Polls configured settings, model, auth, backup, and rate-limit files every two seconds and reloads on change. |
+| `SPARKLES_WATCH_CONFIG` | Unset, which watches on Unix when a reloadable file is given | Case-insensitive `true`, `false`, `t`, `f`, `yes`, `no`, `y`, `n`, `on`, `off`, `1`, or `0` | `crates/sparkles-server/src/cli/commands/serve.rs` | Sets whether `serve` polls its settings, model, auth, backup, rate-limit, replication and peer roster files every two seconds and reloads on change. |
 | `SPARKLES_SECRETS_KEY` | `credential:sparkles-secrets-key`, else `<data>/secrets.key`, or plaintext without `backup` feature | `file:PATH`, `env:VAR`, `credential:NAME`, `command:CMD`, or `none` | `crates/sparkles-server`, `crates/sparkles-runtime/src/settings/secrets.rs` | Selects the source for the 32-byte sealing key on `serve`, `secrets unseal`, and the current key on `secrets rekey`. Explicit sources other than `none` require the `backup` feature, while `none` keeps plaintext storage. |
 | `SPARKLES_BACKUP_CONFIG` | `$XDG_CONFIG_HOME/sparkles/backup.toml` for CLI, unset for `serve` | Filesystem path | `crates/sparkles-server/src/cli/commands/backup/repo.rs`, `crates/sparkles-server/src/lib.rs` | Names the TOML backup repository and policy file for `serve` and `sparkles backup`. |
 | `SPARKLES_STREAM_IDLE_TIMEOUT` | `60` | Finite positive seconds yielding a representable nonzero duration and monotonic deadline | `crates/sparkles-server/src/lib.rs` | Limits how long ready streamed HTTP response bytes or EOF may remain unread before closing. |
 | `SPARKLES_STREAM_TRANSFER_TIMEOUT` | Unset, with no absolute cap | Finite positive seconds yielding a representable nonzero duration and monotonic deadline | `crates/sparkles-server/src/lib.rs` | Sets an optional absolute transfer deadline for streamed HTTP responses. |
 | `SPARKLES_UI_DIR` | Unset, using embedded UI assets | Non-empty directory path | `crates/sparkles-server/src/ui.rs` | Serves web UI static assets from disk instead of the build-time embedded bundle. |
-| `SPARKLES_NO_IN_PLACE` | Unset, enabled on multi-threaded runtimes | Any value disables in-place runs | `crates/sparkles-http/src/inline.rs` | Routes all blocking HTTP request work to the blocking thread pool instead of running quick requests in place. |
 | `SPARKLES_HEALTHCHECK_PORT` | `3030` | TCP port number | `scripts/docker-healthcheck.sh` | Sets the loopback port probed by the container health check against `/$/ready`. |
 | `SPARKLES_HEALTHCHECK_URL` | `127.0.0.1:$SPARKLES_HEALTHCHECK_PORT` | URL or `HOST:PORT` | `scripts/docker-healthcheck.sh` | Overrides the full target address probed by the container health check. |
 
 ## Storage, query execution, search, and reasoning
 
-These variables tune storage synchronization, memory-mapped I/O, SPARQL planning,
-full-text dictionaries, spatial projections, and reasoning execution.
+These variables tune SPARQL planning, full-text dictionaries, spatial projections, and
+the query thread pool.
 
 | Variable | Default | Valid values | Subsystem | Purpose |
 |---|---|---|---|---|
-| `SPARKLES_GROUP_COMMIT` | `on` | `on`, `true`, `yes`, `1`, empty, or `off`, `false`, `no`, `0` | `crates/sparkles-server/src/lib.rs` | Enables or disables shared disk synchronization for concurrent commits unless `--no-group-commit` is set. |
-| `SPARKLES_IO_HINTS` | `on` | `off`, `0`, or `false` disables hints. Any other value enables them. | `crates/sparkles-core/src/index.rs` | Controls kernel random-access and range read-ahead hints on memory-mapped index and vocabulary files. |
 | `SPARKLES_DISABLE_OPTIMIZATIONS` | Unset, with all default optimizations enabled | `all` or comma-separated names from `Optimizations::NAMES` | `crates/sparkles-core/src/sparql/ctx.rs` | Disables named SPARQL planner and executor fast paths process-wide. Unknown names log a warning. |
 | `SPARKLES_GEO_CRS` | Unset, using built-in CRSs only | Path to a JSON CRS definition file | `crates/sparkles-server/src/lib.rs` | Loads custom projected GeoSPARQL coordinate reference systems mapping IRIs to proj4 definitions. |
 | `SPARKLES_TEXT_DICTS` | `<data>/text-dicts` on `serve`, or `data/text-dicts` in `sparkles-text` | Non-empty directory path | `crates/sparkles-text/src/dict.rs`, `crates/sparkles-server/src/lib.rs` | Locates installed `.sdict` dictionaries and user dictionary sidecars for `ja-dict`, `zh-dict`, and `ko-dict`. |
-| `SPARKLES_DEMAND_CLOSURES` | Enabled | `0` disables helpers. Any other value enables them. | `crates/sparkles-reasoner/src/query.rs` | Controls demand-driven transitive closure helpers in the query-time reasoner. |
 | `RAYON_NUM_THREADS` | System parallelism, or hybrid performance-core reserve on `serve` | Positive integer | `crates/sparkles-server/src/lib.rs` | Sizes Rayon's global query thread pool and overrides hybrid CPU automatic sizing on `serve`. |
 
 ## Models, embeddings, and agent memory
@@ -142,8 +138,11 @@ environment variables where applicable.
 
 ## Diagnostics, fault injection, and conformance harnesses
 
-These variables enable internal classifier diagnostics, feature-gated fault or test
-probes, core gate host and revision selection, and external W3C conformance suites.
+These variables turn off internal fast paths for diagnosis (in-place request runs, I/O
+hints, demand-driven closures and group commit), enable internal classifier diagnostics,
+feature-gated fault or test probes, core gate host and revision selection, and external
+W3C conformance suites. The defaults of the fast paths suit every deployment, and the
+switches exist to compare against them.
 Further resource-threshold gate settings live in `scripts/gate/config.sh` and
 [DEVELOPMENT.md](DEVELOPMENT.md). Process-local child-process IPC variables used by crash
 and isolation unit tests, standalone benchmark and probe knobs under `examples/` and
@@ -151,6 +150,10 @@ and isolation unit tests, standalone benchmark and probe knobs under `examples/`
 
 | Variable | Default | Valid values | Subsystem | Purpose |
 |---|---|---|---|---|
+| `SPARKLES_NO_IN_PLACE` | Unset, enabled on multi-threaded runtimes | Any value disables in-place runs | `crates/sparkles-http/src/inline.rs` | Routes all blocking HTTP request work to the blocking thread pool instead of running quick requests in place. |
+| `SPARKLES_IO_HINTS` | `on` | `off`, `0`, or `false` disables hints. Any other value enables them. | `crates/sparkles-core/src/index.rs` | Controls kernel random-access and range read-ahead hints on memory-mapped index and vocabulary files. |
+| `SPARKLES_DEMAND_CLOSURES` | Enabled | `0` disables helpers. Any other value enables them. | `crates/sparkles-reasoner/src/query.rs` | Controls demand-driven transitive closure helpers in the query-time reasoner. |
+| `SPARKLES_GROUP_COMMIT` | `on` | `on`, `true`, `yes`, `1`, empty, or `off`, `false`, `no`, `0` | `crates/sparkles-server/src/lib.rs` | Enables or disables shared disk synchronization for concurrent commits unless `--no-group-commit` is set. |
 | `DLTRACE` | Unset, off | Any value enables tracing | `crates/sparkles-owl/src/classify/dl_rules.rs` | Prints OWL DL classification derivation traces to standard error. |
 | `SPARKLES_ROOTED_MARKER_DIAG` | Unset, off | `1` for summary, `2` for per-pair detail | `crates/sparkles-owl/src/classify/dl_root.rs` | Emits rooted nominal marker diagnostics during OWL classification. |
 | `SPARKLES_TIERD_DATA_DIAG` | Unset, off | `1` enables diagnostics | `crates/sparkles-owl/src/classify/mod.rs` | Logs OWL Tier-D datatype-checker decisions to standard error. |

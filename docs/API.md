@@ -176,7 +176,17 @@ dataset is published finds it open or opening, never missing.
 
 A registered dataset that fails to open stays registered and closed, and startup
 continues with the others. Its state is `failed`, with `error` and `errorKind`, and a
-request to it answers `503` with the code `dataset-failed` and a `kind`. A failure from
+request to it answers `503` with the code `dataset-failed` and a `kind`.
+
+A create, clone, rename, restore or delete that conflicts with the state of a dataset
+answers `409` with a `code`. `dataset-busy` means that requests, branches, views or tasks
+still hold the dataset, and a retry once they finish succeeds. `dataset-closed` means that
+the dataset is registered but not open, because it failed to open or awaits recovery. A
+delete frees the name of a dataset that failed to open, and a restart recovers one that
+awaits recovery. `dataset-recovering` means that an interrupted change awaits the recovery that a
+restart runs. `dataset-files-exist` means that the data directory holds files under the
+name that belong to no dataset, which a server administrator must move or remove. These
+messages name no server paths. A failure from
 a format this release does not read has the kind `unsupported-format`, and one whose
 directory or CURRENT file is missing has the kind `missing` and names the expected path. Once startup has
 finished, the server reports `"status": "degraded"` and is not ready while any dataset
@@ -737,7 +747,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | Method | Path                         | Description |
 |--------|------------------------------|-------------|
 | GET    | `/$/datasets`                | `{ "datasets": [DatasetInfo] }` |
-| POST   | `/$/datasets`                | Creates a dataset. The form or JSON body has `dbName`, `dbType` = `persistent` \| `mem`, and optionally `geo` and `text`. Fuseki's `dbType` values `tdb2` and `tdb` mean `persistent`, and `dbName` and `dbType` may also be query parameters. `geo` = `true` adds a spatial index with the defaults, and `text` = `true` enables full-text search with the defaults. In a JSON body `geo` can also be a `GeoConfig` (see [GeoSPARQL](#geosparql)) and `text` a `TextConfig` (see [Full-text search](#full-text-search)). An invalid one is a `400` and creates no dataset, and a build without the `geo` or `text` feature returns `501`. A body in an RDF syntax is a Fuseki service description; see [Assembler bodies](#assembler-bodies). `201` on success, `409` if the dataset exists. |
+| POST   | `/$/datasets`                | Creates a dataset. The form or JSON body has `dbName`, `dbType` = `persistent` \| `mem`, and optionally `geo` and `text`. `name` and `type` are accepted in place of `dbName` and `dbType`, and a request that gives both spellings with different values is a `400`. Fuseki's `dbType` values `tdb2` and `tdb` mean `persistent`, and `dbName` and `dbType` may also be query parameters. `geo` = `true` adds a spatial index with the defaults, and `text` = `true` enables full-text search with the defaults. In a JSON body `geo` can also be a `GeoConfig` (see [GeoSPARQL](#geosparql)) and `text` a `TextConfig` (see [Full-text search](#full-text-search)). An invalid one is a `400` and creates no dataset, and a build without the `geo` or `text` feature returns `501`. A body in an RDF syntax is a Fuseki service description; see [Assembler bodies](#assembler-bodies). `201` on success, `409` if the dataset exists. |
 | GET    | `/$/datasets/{ds}`           | `DatasetInfo` |
 | POST   | `/$/datasets/{ds}?state=offline\|active` | Fuseki's dataset state. An offline dataset answers `503 {code: "dataset-offline"}` on its own endpoints (`/{ds}/…`) and keeps its admin routes. The state is not persisted, so a restart brings every dataset back. `400` without `state` or for another value. Needs `admin` on the dataset. |
 | POST   | `/$/datasets/{ds}/rename`    | Renames the dataset with the JSON body `{ "name": "new-name" }`, keeping its identity and data. Returns `200` with `{ "name", "renamedFrom" }` and `Location`. Requires server administration. `400` for invalid names, `404` for a missing source. `409` for an existing target, live requests or views, reservations, a running compaction or reasoning task, a backup policy of the config file that names the dataset, or a grant, protection or active minted token scope that covers one of the two names and not the other. A pattern that covers both names, such as `*`, does not block a rename. Live requests block it only if they still hold the dataset after a wait of up to two seconds. The dataset's own views worker does not block it, since a round in progress gets up to two more seconds to end and no new round starts during the rename. The conflict lists the blockers. The rename carries the dataset's request metrics, compaction scheduler state and pending automatic reasoning run over to the new name, and rewrites the backup policies made through the API that name the dataset exactly. A policy that selects it with a glob is left as written, so it selects the dataset afterwards only if the glob matches the new name. |
@@ -8011,7 +8021,7 @@ misses.
 | Field | Default | Meaning |
 |---|---|---|
 | `predicate` | required | The embedding predicate. A predicate has at most one index. |
-| `dimension` | required | Vectors of other dimensions are not indexed. |
+| `dimension` | inferred | Vectors of other dimensions are not indexed. Without it, the index takes the dimension of the loaded local embedding model it names, else that of the first vectors its predicate already holds, and a `400` with the code `vector-dimension` names the cause when neither is known or the two differ. |
 | `metric` | `cosine` | The graph's metric, and the default metric of searches. |
 | `model` | none | A label of the embedding model. Sparkles does not interpret it. |
 | `hnsw.m` | 16 | Links per node, and twice as many on the bottom layer. More links raise recall, memory and build time. |
@@ -9154,7 +9164,7 @@ the index in memory when the files do not fit. The files are derived data. Backu
 clones leave them out, and they are deleted with their generation or by
 `DELETE /$/geo/{ds}`.
 
-**W3C Basic Geo.** With `"wgs84": true`, a subject with `wgs84_pos:lat` and
+**W3C Basic Geo.** With `"wgs84": true`, the default of a new configuration, a subject with `wgs84_pos:lat` and
 `wgs84_pos:long` (`http://www.w3.org/2003/01/geo/wgs84_pos#`) in the same graph is also a
 point of the index. A subject with several of either gives every combination, as in
 Jena. Values are numbers of any XSD numeric type, or strings that hold one, within ±90°
@@ -9191,7 +9201,7 @@ type GeoConfig = {
   distance?: "geodesic" | "haversine";   // default "geodesic"
   maxGeometryBytes?: number;    // default 16 MiB: longer literals are not indexed
   maxVertices?: number;         // default 1000000 per geometry: not indexed, and a type error in functions
-  wgs84?: boolean;              // W3C Basic Geo lat/long pairs as points (default false)
+  wgs84?: boolean;              // W3C Basic Geo lat/long pairs as points (default true)
   queryRewrite?: boolean;       // default false: match the topological geo: properties against geometries too
   formatVersion?: 1;
 };
@@ -9241,7 +9251,7 @@ commit's update of the index failed. The write itself never fails because of the
 Queries run without the index until a rebuild or a compaction. The configuration lives in
 the database directory as `geo.json`. `sparkles check` validates it, clones copy it, and
 backups include it. The CLI commands are
-`sparkles geo-index --loc DB [--predicate IRI…] [--feature-link IRI…] [--exclude-graph IRI…] [--wgs84] [--distance geodesic|haversine] [--rebuild | --status | --disable]`
+`sparkles geo-index --loc DB [--predicate IRI…] [--feature-link IRI…] [--exclude-graph IRI…] [--wgs84 | --no-wgs84] [--distance geodesic|haversine] [--rebuild | --status | --disable]`
 and `sparkles serve --geo NAME[=geo.json]`.
 
 ### Hulls, aggregates, Jena filter functions, UTM and conversion
@@ -11818,7 +11828,7 @@ is not counted in the pool. A query that such a request runs grows the empty gra
 caches. With reasoning enabled, `caches.derivedTable` reports the process-wide derived
 table cache, and both `/$/stats` routes include it as `derivedTableCache` for callers
 with that permission. Its `capacityBytes` is set by `--derived-table-cache-mb`, which
-defaults to 256 MiB in both memory profiles. `estimatedBytes` and `tables` describe retained entries, `hits` and `misses` count
+defaults to 256 MiB, or 64 MiB with `--memory-profile small`. `estimatedBytes` and `tables` describe retained entries, `hits` and `misses` count
 lookups over the process lifetime, and `scope` is `process`. The calibrated estimate
 deduplicates shared tables and chunks across cached entries and includes spare vector
 capacity, local-term buffers, cache-key strings, hash-table bucket capacity, and

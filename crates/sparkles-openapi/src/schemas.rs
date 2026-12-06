@@ -217,8 +217,10 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
     }};
     put_obj! { put, "DatasetList" => { *"datasets": sref_array("DatasetInfo") }};
     put_obj! { put, "CreateDataset" => {
-        *"dbName": string().pattern("^[A-Za-z0-9_.-]+$"),
+        "dbName": string().pattern("^[A-Za-z0-9_.-]+$") => "The dataset name (Fuseki's field). One of `dbName` and `name` is needed.",
+        "name": string().pattern("^[A-Za-z0-9_.-]+$") => "The dataset name, as `dbName`. Both may be given only with the same value.",
         "dbType": string_enum(&["persistent", "mem", "tdb2", "tdb"]).default_val("persistent"),
+        "type": string_enum(&["persistent", "mem", "tdb2", "tdb"]).default_val("persistent") => "The kind of dataset, as `dbType`. Both may be given only with the same value.",
         "geo": one_of([boolean(), any_obj()]) => "`true` for a spatial index with the defaults, or a `GeoConfig`.",
         "text": one_of([boolean(), any_obj()]) => "`true` for full-text search with the defaults, or a `TextConfig`.",
     }};

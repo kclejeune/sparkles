@@ -133,11 +133,14 @@ out=$(render -f "$chart/ci/models-copy-values.yaml")
 [[ $(yq 'select(.kind == "StatefulSet") | .spec.template.spec.volumes[] | select(.name == "data") | has("emptyDir")' <<< "$out") == true ]] || fail "imageCopy: data emptyDir"
 [[ $(yq 'select(.kind == "StatefulSet") | .spec | has("volumeClaimTemplates")' <<< "$out") == false ]] || fail "imageCopy: no claim template"
 
-# watchConfig off, or nothing to watch: no --watch-config
+# watchConfig off: --no-watch-config, since serve watches its files by default.
+# Nothing to watch: neither flag
 args=$(render -f "$chart/ci/open-values.yaml" --set server.watchConfig=false | server_args)
 lacks_arg "$args" --watch-config watch-off
+has_arg "$args" --no-watch-config watch-off
 args=$(render --set server.allowOpenNetwork=true | server_args)
 lacks_arg "$args" --watch-config nothing-to-watch
+lacks_arg "$args" --no-watch-config nothing-to-watch
 
 # refused combinations
 refuse() {

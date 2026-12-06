@@ -122,7 +122,8 @@ async fn refused_dataset_is_deleted_and_created_again() {
     assert_eq!(st.catalog.refusal("broken").unwrap().kind, "missing");
     let r = create(&app, "broken", false).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
-    assert!(r.text().contains("registered but closed"), "{}", r.text());
+    assert_eq!(r.json()["code"], "dataset-closed", "{}", r.text());
+    assert!(!r.text().contains("databases/"), "{}", r.text());
 
     // startup steps still to run may name it, so it is deleted only once they have,
     // and not by a server that drains before its startup finished

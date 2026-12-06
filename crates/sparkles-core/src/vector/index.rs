@@ -558,6 +558,45 @@ const PARSE_BATCH: usize = 1 << 15;
 /// Pack the base rows of predicate `p`: every dimension, or only `only`. The rows whose
 /// pair the previous generation's index `known` holds take their vector from it instead
 /// of parsing the literal again.
+/// The dimension of the vectors that `predicate` has as objects in `snap`: that of the
+/// first valid vector literal among the predicate's first [`FIRST_DIMENSION_ROWS`] rows,
+/// or `None` when there is none. A new index configuration without a `dimension`
+/// takes it from here.
+pub(crate) fn first_dimension(snap: &Snapshot, predicate: &str) -> Result<Option<usize>> {
+    let Some(p) = snap.lookup_iri(predicate).map(|i| i.0) else {
+        return Ok(None);
+    };
+    let mut objs: Vec<u64> = Vec::new();
+    // Cancelled stops the scan once enough rows are read
+    let scanned = snap
+        .perm(Perm::Pso)
+        .for_each_range(&snap.cache, &[p], |b, s, e| {
+            for i in s..e {
+                objs.push(b.key(i)[2]);
+                if objs.len() >= FIRST_DIMENSION_ROWS {
+                    return Err(Error::Cancelled);
+                }
+            }
+            Ok(())
+        });
+    match scanned {
+        Ok(()) | Err(Error::Cancelled) => {}
+        Err(e) => return Err(e),
+    }
+    objs.sort_unstable();
+    objs.dedup();
+    Ok(objs.into_iter().find_map(|o| {
+        let key = snap.key(Id(o))?;
+        super::is_vector_key(&key)
+            .then(|| from_key(&key))
+            .flatten()
+            .map(|v| v.len())
+    }))
+}
+
+/// The rows of a predicate that [`first_dimension`] reads at most.
+const FIRST_DIMENSION_ROWS: usize = 4096;
+
 fn pack(
     snap: &Snapshot,
     p: u64,

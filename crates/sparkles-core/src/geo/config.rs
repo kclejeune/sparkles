@@ -27,8 +27,10 @@ pub struct GeoConfig {
     /// graphs whose quads are indexed (as in `text.json`)
     #[serde(default)]
     pub graphs: GraphScope,
-    /// index W3C Basic Geo `lat`/`long` pairs as points
-    #[serde(default)]
+    /// index W3C Basic Geo `lat`/`long` pairs as points (on by default; a dataset
+    /// without such pairs pays nothing for it). Every `geo.json` written carries the
+    /// field, so the default applies only to new configurations.
+    #[serde(default = "default_wgs84")]
     pub wgs84: bool,
     /// match the topological `geo:` properties against geometries as well as asserted
     /// triples (GeoSPARQL's query rewrite; off by default)
@@ -68,6 +70,9 @@ fn default_feature_links() -> Vec<String> {
         .map(String::from)
         .to_vec()
 }
+fn default_wgs84() -> bool {
+    true
+}
 fn default_max_geometry_bytes() -> usize {
     16 << 20
 }
@@ -84,7 +89,7 @@ impl Default for GeoConfig {
             predicates: default_predicates(),
             feature_links: default_feature_links(),
             graphs: GraphScope::default(),
-            wgs84: false,
+            wgs84: default_wgs84(),
             query_rewrite: false,
             distance: DistanceModel::default(),
             max_geometry_bytes: default_max_geometry_bytes(),
