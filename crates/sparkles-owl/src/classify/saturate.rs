@@ -200,6 +200,9 @@ impl<T: Copy + Eq + std::hash::Hash> Small<T> {
     pub fn insert(&mut self, x: T) -> bool {
         match &mut self.set {
             Some(set) => {
+                if set.len() == set.capacity() && set.contains(&x) {
+                    return false;
+                }
                 if !set.insert(x) {
                     return false;
                 }
@@ -301,6 +304,48 @@ impl<T: Copy + Eq + std::hash::Hash> Small<T> {
                 .set
                 .as_ref()
                 .map_or(0, |s| table_bytes(s.capacity(), std::mem::size_of::<T>()))
+    }
+}
+
+impl Small<Ex> {
+    /// Adds an expression member, using the branchless 4-wide scan while small and
+    /// avoiding a rehash on a duplicate when the hash set is at capacity.
+    // SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
+    #[inline]
+    pub fn insert_ex(&mut self, x: Ex) -> bool {
+        match &mut self.set {
+            Some(set) => {
+                if set.len() == set.capacity() && set.contains(&x) {
+                    return false;
+                }
+                if !set.insert(x) {
+                    return false;
+                }
+            }
+            None => {
+                if has(&self.list, x) {
+                    return false;
+                }
+                if self.list.len() >= SMALL {
+                    let mut set: FxHashSet<Ex> =
+                        FxHashSet::with_capacity_and_hasher(2 * SMALL, Default::default());
+                    set.extend(self.list.iter().copied());
+                    set.insert(x);
+                    self.set = Some(set);
+                }
+            }
+        }
+        self.list.push(x);
+        true
+    }
+
+    #[inline(always)]
+    pub fn contains_ex(&self, x: Ex) -> bool {
+        match &self.set {
+            Some(set) => set.contains(&x),
+            None => has(&self.list, x),
+        }
     }
 }
 
@@ -536,6 +581,25 @@ fn has(list: &[Ex], x: Ex) -> bool {
     rest.contains(&x)
 }
 
+/// Whether `r` is a subrole of `s` given `sup = roles.sup[r]`. Avoids touching `sup`'s
+/// heap buffer when `r` has no strict superroles (`sup.len() <= 1`), uses the branchless
+/// 4-wide scan for small hierarchies, and falls back to binary search for larger ones.
+#[inline(always)]
+fn role_sub_sup(r: Role, sup: &[Role], s: Role) -> bool {
+    if r == s {
+        return true;
+    }
+    debug_assert!(sup.len() != 1 || sup[0] == r);
+    if sup.len() <= 1 {
+        return false;
+    }
+    if sup.len() <= SUBS_LIST {
+        has(sup, s)
+    } else {
+        sup.binary_search(&s).is_ok()
+    }
+}
+
 /// The members of a [`Subs`], in no particular order.
 pub enum SubsIter<'a> {
     List(std::slice::Iter<'a, Ex>),
@@ -683,10 +747,13 @@ impl State {
             Concl::Sub(d) => self.bottom || self.subs.contains(&d),
             // Leave prepaid messages for the recipient to retire or retain.
             Concl::TopChainSub(_) => false,
-            Concl::Back(e, r) => self.back.iter().any(|(s, v)| *s == r && v.contains(&e)),
+            Concl::Back(e, r) => self.back.iter().any(|(s, v)| *s == r && v.contains_ex(e)),
             Concl::Fwd(r, f) => self.fwd.contains(&(r, f)),
             Concl::Loop(r) => self.loops.contains(&r),
-            Concl::Nom(k) => self.extra.as_ref().is_some_and(|x| x.members.contains(&k)),
+            Concl::Nom(k) => self
+                .extra
+                .as_ref()
+                .is_some_and(|x| x.members.contains_ex(k)),
             Concl::Real(_) => self.real,
             Concl::LinkTo(r, n) => self
                 .extra
@@ -739,9 +806,10 @@ impl State {
                             srcs
                         }
                     };
-                    srcs.is_some_and(|v| v.contains(&e))
+                    srcs.is_some_and(|v| v.contains_ex(e))
                 }
                 Concl::Fwd(r, f) => self.fwd.contains(&(r, f)),
+                Concl::Sub(d) => self.bottom || self.subs.contains(&d),
                 _ => self.holds(&c),
             };
             if !held {
@@ -3079,6 +3147,14 @@ pub trait Sink {
     fn send(&mut self, to: Ex, c: Concl);
     /// a conclusion for the context the rules run in
     fn me(&mut self, c: Concl);
+    /// several subsumptions for the context the rules run in, reserving once when the sink
+    /// buffers them in a vector
+    #[inline]
+    fn me_subs(&mut self, subs: &[Ex]) {
+        for &t in subs {
+            self.me(Concl::Sub(t));
+        }
+    }
     /// the context the rules run in derived an individual other than its root
     fn merged(&mut self) {}
     /// the context `me` transitioned `real: false -> true` due to `from` (or [`REAL_ROOT`])
@@ -3546,6 +3622,14 @@ impl Sink for Out<'_, '_> {
         self.local.push(c);
     }
 
+    #[inline]
+    fn me_subs(&mut self, subs: &[Ex]) {
+        self.local.reserve(subs.len());
+        for &t in subs {
+            self.local.push(Concl::Sub(t));
+        }
+    }
+
     fn merged(&mut self) {
         if !self.run.merged.load(Ordering::Relaxed) {
             self.run.merged.store(true, Ordering::Relaxed);
@@ -3704,29 +3788,36 @@ impl Out<'_, '_> {
             return;
         }
         let batch = self.run.batch.load(Ordering::Relaxed);
-        let mut at = None;
-        for &to in dests {
-            if to == self.me {
-                self.local.extend_from_slice(msgs);
-                continue;
-            }
-            self.sent += msgs.len();
-            if batch {
+        if batch {
+            let mut at = None;
+            for &to in dests {
+                if to == self.me {
+                    self.local.extend_from_slice(msgs);
+                    continue;
+                }
+                self.sent += msgs.len();
                 let (start, end) = match at {
                     Some(at) => at,
                     None => *at.insert(self.outbox.shared(msgs)),
                 };
                 self.outbox.to(to, start, end);
-            } else {
+            }
+            if self.outbox.full() {
+                self.run.deliver(self.outbox, self.woke);
+            }
+        } else {
+            for &to in dests {
+                if to == self.me {
+                    self.local.extend_from_slice(msgs);
+                    continue;
+                }
+                self.sent += msgs.len();
                 let ctx = self.run.get(to);
                 ctx.todo.lock().extend_from_slice(msgs);
                 if self.run.mark(ctx) {
                     self.woke.push_back(to);
                 }
             }
-        }
-        if batch && self.outbox.full() {
-            self.run.deliver(self.outbox, self.woke);
         }
     }
 }
@@ -4178,6 +4269,13 @@ impl<'a> Run<'a> {
             let filtered = filter && self.deliver_new(ctx, &runs[at..end], msgs);
             if !filtered {
                 let mut t = ctx.todo.lock();
+                if end - at > 1 {
+                    let add: usize = runs[at..end]
+                        .iter()
+                        .map(|d| (d.end - d.start) as usize)
+                        .sum();
+                    t.reserve(add);
+                }
                 for d in &runs[at..end] {
                     t.extend_from_slice(&msgs[d.start as usize..d.end as usize]);
                 }
@@ -4263,49 +4361,69 @@ impl<'a> Run<'a> {
         // a check of the bounds after every SEND_EVERY messages, as the rules make them;
         // if cut short, `Run::process` marks `st.interrupted = true` for partial answers
         let mut ok = true;
-        'sources: for (i, (r1, srcs)) in st.back.iter().enumerate() {
-            let mark = marks.back[i].min(srcs.list.len());
-            let (new_srcs, old_srcs) = (&srcs.list[mark..], &srcs.list[..mark]);
-            // the new sources take every propagation and every forward link, the old ones
-            // those that are new
-            for (sources, props, fwds) in [
-                (new_srcs, &st.props[..], &st.fwd.list[..]),
-                (old_srcs, &st.props[props_mark..], new_fwd),
-            ] {
-                if sources.is_empty() {
-                    continue;
-                }
+        if !st.back.is_empty() && (!st.props.is_empty() || !st.fwd.list.is_empty()) {
+            'sources: for (i, (r1, srcs)) in st.back.iter().enumerate() {
+                let mark = marks.back[i].min(srcs.list.len());
+                let (new_srcs, old_srcs) = (&srcs.list[mark..], &srcs.list[..mark]);
                 let r1 = *r1;
-                let subs = props
-                    .iter()
-                    .filter(|&&(s, _)| !st.bottom && roles.sub(r1, s))
-                    .map(|&(_, x)| Concl::Sub(x));
-                // a left-linear composition keeps no forward link (roadmap item 956)
-                let links = fwds.iter().flat_map(|&(r2, f)| {
-                    roles.comp_fwd(r1, r2).iter().map(move |&t| {
-                        if t == NO_ROLE {
-                            Concl::Sub(BOTTOM)
-                        } else {
-                            Concl::Fwd(t, f)
-                        }
-                    })
-                });
-                let mut products = subs.chain(links);
-                loop {
-                    marks.run.clear();
-                    marks.run.extend(products.by_ref().take(RUN_CHUNK));
-                    if marks.run.is_empty() {
-                        break;
+                let r1_sup = roles.sup.get(r1 as usize).map_or(&[][..], Vec::as_slice);
+                let r1_left = roles.left.get(r1 as usize).copied().unwrap_or(false);
+                // the new sources take every propagation and every forward link, the old ones
+                // those that are new
+                for (sources, props, fwds) in [
+                    (new_srcs, &st.props[..], &st.fwd.list[..]),
+                    (old_srcs, &st.props[props_mark..], new_fwd),
+                ] {
+                    if sources.is_empty() {
+                        continue;
                     }
-                    // the sources take the chunk a slice at a time, so that the bounds
-                    // are checked as often as when each message was sent alone
-                    let slice = (SEND_EVERY / marks.run.len()).max(1);
-                    for some in sources.chunks(slice) {
-                        out.send_all(some, &marks.run);
-                        if out.sent >= SEND_EVERY && !self.flush_sends(out, tally) {
-                            ok = false;
-                            break 'sources;
+                    marks.run.clear();
+                    if !st.bottom && !props.is_empty() {
+                        for &(s, x) in props {
+                            if role_sub_sup(r1, r1_sup, s) {
+                                marks.run.push(Concl::Sub(x));
+                                if marks.run.len() == RUN_CHUNK {
+                                    if !self.flush_run(sources, &marks.run, out, tally) {
+                                        ok = false;
+                                        break 'sources;
+                                    }
+                                    marks.run.clear();
+                                }
+                            }
                         }
+                    }
+                    // a left-linear composition keeps no forward link (roadmap item 956)
+                    if r1_left && !fwds.is_empty() {
+                        let mut last_r2: Option<(Role, &[Role])> = None;
+                        for &(r2, f) in fwds {
+                            let comp = match last_r2 {
+                                Some((prev, slice)) if prev == r2 => slice,
+                                _ => {
+                                    let slice = roles.comp_fwd(r1, r2);
+                                    last_r2 = Some((r2, slice));
+                                    slice
+                                }
+                            };
+                            for &t in comp {
+                                let msg = if t == NO_ROLE {
+                                    Concl::Sub(BOTTOM)
+                                } else {
+                                    Concl::Fwd(t, f)
+                                };
+                                marks.run.push(msg);
+                                if marks.run.len() == RUN_CHUNK {
+                                    if !self.flush_run(sources, &marks.run, out, tally) {
+                                        ok = false;
+                                        break 'sources;
+                                    }
+                                    marks.run.clear();
+                                }
+                            }
+                        }
+                    }
+                    if !marks.run.is_empty() && !self.flush_run(sources, &marks.run, out, tally) {
+                        ok = false;
+                        break 'sources;
                     }
                 }
             }
@@ -4314,7 +4432,7 @@ impl<'a> Run<'a> {
         // source, old targets the new sources. Consecutive forward links by one role take
         // the same links, which go to their targets together, so that each target
         // receives its messages in the order of the forward links.
-        if ok {
+        if ok && !st.back.is_empty() && !st.fwd.list.is_empty() {
             'targets: for (fwds, all) in [(new_fwd, true), (old_fwd, false)] {
                 let mut next = 0;
                 while next < fwds.len() {
@@ -4326,32 +4444,40 @@ impl<'a> Run<'a> {
                         .extend(fwds[next..next + n].iter().map(|&(_, f)| f));
                     next += n;
                     let back_marks = &marks.back;
-                    let mut links = st.back.iter().enumerate().flat_map(|(i, (r1, srcs))| {
+                    marks.run.clear();
+                    for (i, (r1, srcs)) in st.back.iter().enumerate() {
                         let mark = back_marks[i].min(srcs.list.len());
                         let sources = if all {
                             &srcs.list[..]
                         } else {
                             &srcs.list[mark..]
                         };
-                        roles
-                            .comp(*r1, r2)
-                            .iter()
-                            .flat_map(move |&t| sources.iter().map(move |&e| Concl::Back(e, t)))
-                    });
-                    loop {
-                        marks.run.clear();
-                        marks.run.extend(links.by_ref().take(RUN_CHUNK));
-                        if marks.run.is_empty() {
-                            break;
+                        if sources.is_empty() {
+                            continue;
                         }
-                        let slice = (SEND_EVERY / marks.run.len()).max(1);
-                        for some in marks.dests.chunks(slice) {
-                            out.send_all(some, &marks.run);
-                            if out.sent >= SEND_EVERY && !self.flush_sends(out, tally) {
-                                ok = false;
-                                break 'targets;
+                        for &t in roles.comp(*r1, r2) {
+                            let mut rem = sources;
+                            while !rem.is_empty() {
+                                let space = RUN_CHUNK - marks.run.len();
+                                let take = rem.len().min(space);
+                                let (head, tail) = rem.split_at(take);
+                                marks.run.extend(head.iter().map(|&e| Concl::Back(e, t)));
+                                rem = tail;
+                                if marks.run.len() == RUN_CHUNK {
+                                    if !self.flush_run(&marks.dests, &marks.run, out, tally) {
+                                        ok = false;
+                                        break 'targets;
+                                    }
+                                    marks.run.clear();
+                                }
                             }
                         }
+                    }
+                    if !marks.run.is_empty()
+                        && !self.flush_run(&marks.dests, &marks.run, out, tally)
+                    {
+                        ok = false;
+                        break 'targets;
                     }
                 }
             }
@@ -4359,6 +4485,26 @@ impl<'a> Run<'a> {
         marks.set(st);
         *out.marks = marks;
         ok
+    }
+
+    /// Sends one chunk of messages to `dests` in slices bounded by [`SEND_EVERY`],
+    /// checking bounds between slices.
+    #[inline]
+    fn flush_run(
+        &self,
+        dests: &[Ex],
+        msgs: &[Concl],
+        out: &mut Out<'_, '_>,
+        tally: &mut Tally,
+    ) -> bool {
+        let slice = (SEND_EVERY / msgs.len()).max(1);
+        for some in dests.chunks(slice) {
+            out.send_all(some, msgs);
+            if out.sent >= SEND_EVERY && !self.flush_sends(out, tally) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Adds the messages a context sent since its last check to the totals and checks the
@@ -5788,19 +5934,14 @@ impl<'a> Run<'a> {
                         }
                         None => break,
                     };
-                    let (c, debit) = match c {
-                        Concl::TopChainSub(d) => (
-                            Concl::Sub(d),
-                            Some(ReservationDebit {
-                                run: self,
-                                bytes: CONCLUSION_BYTES,
-                            }),
-                        ),
-                        _ => (c, None),
+                    let (stored, prepaid) = if top_chain && matches!(c, Concl::TopChainSub(_)) {
+                        self.apply_top_chain::<R>(me, &mut st, c, &mut out)
+                    } else {
+                        (
+                            apply_rules::<_, R>(self.ix, me, &mut st, c, &mut out),
+                            false,
+                        )
                     };
-                    let prepaid = debit.is_some();
-                    let stored =
-                        apply_rules_owned::<_, R>(self.ix, me, &mut st, c, &mut out, debit);
                     if stored {
                         ctx_changed = true;
                         if !prepaid {
@@ -5989,6 +6130,26 @@ impl<'a> Run<'a> {
             mine.push_back(me);
         }
         card_reads
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_top_chain<R: Rules>(
+        &self,
+        me: Ex,
+        st: &mut State,
+        c: Concl,
+        out: &mut Out<'_, '_>,
+    ) -> (bool, bool) {
+        let Concl::TopChainSub(d) = c else {
+            unreachable!("the receiver unwraps prepaid named subsumptions");
+        };
+        let debit = Some(ReservationDebit {
+            run: self,
+            bytes: CONCLUSION_BYTES,
+        });
+        let stored = apply_rules_owned::<_, R>(self.ix, me, st, Concl::Sub(d), out, debit);
+        (stored, true)
     }
 }
 
@@ -6247,23 +6408,47 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             } else {
                 None
             };
-            for &t in ix.told_of(h) {
-                if Some(t) != wait {
-                    out.me(Concl::Sub(t));
+            let told = ix.told_of(h);
+            if !told.is_empty() {
+                if let Some(wait) = wait {
+                    for &t in told {
+                        if t != wait {
+                            out.me(Concl::Sub(t));
+                        }
+                    }
+                } else {
+                    out.me_subs(told);
                 }
             }
-            for &(p, k) in ix.conj_of(h) {
-                if st.subs.contains(&p) {
-                    out.me(Concl::Sub(k));
+            let conj = ix.conj_of(h);
+            if !conj.is_empty() {
+                match &st.subs {
+                    Subs::List(list) => {
+                        for &(p, k) in conj {
+                            if has(list, p) {
+                                out.me(Concl::Sub(k));
+                            }
+                        }
+                    }
+                    Subs::Set(set) => {
+                        for &(p, k) in conj {
+                            if set.contains(&p) {
+                                out.me(Concl::Sub(k));
+                            }
+                        }
+                    }
                 }
             }
-            for &(s, x) in ix.exist_of(h) {
-                st.props.push((s, x));
+            let exist = ix.exist_of(h);
+            if !exist.is_empty() {
+                st.props.extend_from_slice(exist);
                 if !out.defer() {
-                    for (r, srcs) in &st.back {
-                        if roles.sub(*r, s) {
-                            for &e in &srcs.list {
-                                out.send(e, Concl::Sub(x));
+                    for &(s, x) in exist {
+                        for (r, srcs) in &st.back {
+                            if roles.sub(*r, s) {
+                                for &e in &srcs.list {
+                                    out.send(e, Concl::Sub(x));
+                                }
                             }
                         }
                     }
@@ -6296,7 +6481,7 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             true
         }
         Concl::Back(e, r) => {
-            if !st.back_by(r).insert(e) {
+            if !st.back_by(r).insert_ex(e) {
                 return false;
             }
             if st.bottom {
@@ -6310,14 +6495,19 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                 }
             }
             if !out.defer() {
-                for &(s, x) in &st.props {
-                    if roles.sub(r, s) {
-                        out.send(e, Concl::Sub(x));
+                if !st.props.is_empty() {
+                    let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
+                    for &(s, x) in &st.props {
+                        if role_sub_sup(r, r_sup, s) {
+                            out.send(e, Concl::Sub(x));
+                        }
                     }
                 }
-                for &(r2, f) in &st.fwd.list {
-                    for &t in roles.comp(r, r2) {
-                        compose(roles, e, t, f, roles.keeps_composed(r, r2, t), out);
+                if roles.left.get(r as usize).copied().unwrap_or(false) {
+                    for &(r2, f) in &st.fwd.list {
+                        for &t in roles.comp(r, r2) {
+                            compose(roles, e, t, f, roles.keeps_composed(r, r2, t), out);
+                        }
                     }
                 }
             }
@@ -6374,14 +6564,28 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             if roles.keeps_forward(r) {
                 out.me(Concl::Fwd(r, me));
             }
-            for &(s, x) in &ix.selfs {
-                if roles.sub(r, s) {
-                    out.me(Concl::Sub(x));
+            if !ix.selfs.is_empty() {
+                let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
+                for &(s, x) in &ix.selfs {
+                    if role_sub_sup(r, r_sup, s) {
+                        out.me(Concl::Sub(x));
+                    }
                 }
             }
-            for &l in &st.loops {
-                for &t in roles.comp(l, r).iter().chain(roles.comp(r, l)) {
-                    out.me(Concl::Loop(t));
+            let r_left = roles.left.get(r as usize).copied().unwrap_or(false);
+            let r_right = roles.right.get(r as usize).copied().unwrap_or(false);
+            if r_left || r_right {
+                for &l in &st.loops {
+                    if r_right {
+                        for &t in roles.comp(l, r) {
+                            out.me(Concl::Loop(t));
+                        }
+                    }
+                    if r_left {
+                        for &t in roles.comp(r, l) {
+                            out.me(Concl::Loop(t));
+                        }
+                    }
                 }
             }
             if R::HORN {
@@ -6458,7 +6662,7 @@ fn apply_rules_owned<S: Sink, R: Rules>(
 #[cold]
 #[inline(never)]
 fn apply_nom<S: Sink>(ix: &Index, me: Ex, st: &mut State, k: Ex, out: &mut S) -> bool {
-    if k == me || !st.extra().members.insert(k) {
+    if k == me || !st.extra().members.insert_ex(k) {
         return false;
     }
     if st.bottom {
@@ -11909,6 +12113,328 @@ mod subs_tests {
                 assert!(subs.contains(&(50 + j * 2)));
             }
             assert!(!subs.contains(&(51 + i * 2)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod hot_loop_opt_tests {
+    use super::*;
+    use crate::classify::index::{Axioms, Index, Interner, RoleName};
+    use crate::model::{Class, Individual, NamedIndividual, ObjectProperty};
+
+    fn test_bounds(threads: usize) -> Bounds<'static> {
+        Bounds {
+            threads,
+            deadline: None,
+            max_memory: None,
+            cancelled: None,
+            charge: None,
+            base_memory: 0,
+            base_queued: 0,
+            peak_memory: 0,
+            paid_memory: 0,
+            dynamic: None,
+            dl: None,
+            partial: false,
+            steps: false,
+        }
+    }
+
+    #[test]
+    fn small_ex_and_role_sub_sup_boundaries() {
+        let mut small: Small<Ex> = Small::default();
+        for i in 0..=(SMALL as u32 + 24) {
+            let x = 10 + i * 3;
+            assert!(!small.contains_ex(x));
+            assert!(small.insert_ex(x));
+            assert!(!small.insert_ex(x));
+            assert!(small.contains_ex(x));
+            assert!(small.contains(&x));
+            for j in 0..=i {
+                assert!(small.contains_ex(10 + j * 3));
+            }
+            assert!(!small.contains_ex(11 + i * 3));
+        }
+        // Duplicate insertion at hash-set capacity must not trigger a rehash.
+        while let Some(set) = &small.set {
+            if set.len() == set.capacity() {
+                break;
+            }
+            let next = 10_000 + set.len() as u32;
+            assert!(small.insert_ex(next));
+        }
+        let cap_before = small.set.as_ref().unwrap().capacity();
+        assert!(!small.insert_ex(10));
+        assert_eq!(small.set.as_ref().unwrap().capacity(), cap_before);
+
+        // role_sub_sup across empty, singleton, small-list, and binary-search regimes.
+        assert!(role_sub_sup(5, &[], 5));
+        assert!(!role_sub_sup(5, &[], 6));
+        assert!(role_sub_sup(5, &[5], 5));
+        assert!(!role_sub_sup(5, &[5], 6));
+        for len in 2..=24u32 {
+            let sup: Vec<Role> = (0..len).map(|i| i * 2).collect();
+            let r = sup[0];
+            for s in 0..=(len * 2 + 2) {
+                let want = r == s || sup.binary_search(&s).is_ok();
+                assert_eq!(role_sub_sup(r, &sup, s), want, "len={len} s={s}");
+            }
+        }
+    }
+
+    fn build_rich_el_plus_ontology(with_individuals: bool) -> (Index, Vec<Ex>, usize) {
+        fn role(it: &mut Interner, name: &str) -> Role {
+            it.role(RoleName::Object(ObjectProperty::new(format!(
+                "urn:hotloop:{name}"
+            ))))
+        }
+        fn cls(it: &mut Interner, name: &str) -> Ex {
+            it.class(&Class::new(format!("urn:hotloop:{name}")))
+        }
+
+        let mut it = Interner::new();
+
+        // Role hierarchy with > SUBS_LIST (15) levels so role_sub_sup exercises both paths.
+        let p: Vec<Role> = (0..16).map(|i| role(&mut it, &format!("p{i}"))).collect();
+        let part_of = role(&mut it, "partOf");
+        let self_r = role(&mut it, "selfR");
+
+        let mut role_subs = Vec::new();
+        for i in 0..15 {
+            role_subs.push((p[i], p[i + 1]));
+        }
+        let chains = vec![
+            (vec![part_of, part_of], part_of),
+            (vec![p[0], part_of], p[15]),
+            (vec![self_r, self_r], self_r),
+        ];
+        let reflexive = vec![self_r];
+
+        let mut subs = Vec::new();
+        let mut roots = Vec::new();
+
+        // Chain of 20 classes to push subsumers past SUBS_LIST (12) into Subs::Set.
+        let chain: Vec<Ex> = (0..21)
+            .map(|i| cls(&mut it, &format!("Chain{i}")))
+            .collect();
+        roots.extend_from_slice(&chain);
+        for i in 0..20 {
+            subs.push((chain[i], chain[i + 1]));
+        }
+
+        // Multiple conjunction rules on both small-list and hash-set contexts.
+        let conj_small = cls(&mut it, "ConjSmall");
+        let conj_big = cls(&mut it, "ConjBig");
+        let conj_both = cls(&mut it, "ConjBoth");
+        roots.extend([conj_small, conj_big, conj_both]);
+        let c_0_10 = it.conj(chain[0], chain[10]);
+        let c_5_18 = it.conj(chain[5], chain[18]);
+        let c_both = it.conj(conj_small, conj_big);
+        subs.push((c_0_10, conj_small));
+        subs.push((c_5_18, conj_big));
+        subs.push((c_both, conj_both));
+
+        let mid = cls(&mut it, "Mid");
+        let leaf = cls(&mut it, "Leaf");
+        let end = cls(&mut it, "End");
+        let reached_end = cls(&mut it, "ReachedEnd");
+        let reached_mid = cls(&mut it, "ReachedMid");
+        let has_self_marker = cls(&mut it, "HasSelfMarker");
+        roots.extend([mid, leaf, end, reached_end, reached_mid, has_self_marker]);
+
+        // 24 distinct source classes linking into a shared target via p[0],
+        // exceeding SMALL = 16 backward links per role.
+        let ex_p0_mid = it.node(Node::Exist(p[0], mid));
+        for i in 0..24 {
+            let src = cls(&mut it, &format!("Src{i}"));
+            roots.push(src);
+            subs.push((src, ex_p0_mid));
+            subs.push((src, chain[0]));
+        }
+        let ex_part_leaf = it.node(Node::Exist(part_of, leaf));
+        let ex_part_end = it.node(Node::Exist(part_of, end));
+        subs.push((mid, ex_part_leaf));
+        subs.push((leaf, ex_part_end));
+
+        // Existential propagations through superroles and chains.
+        let ex_p15_end = it.node(Node::Exist(p[15], end));
+        let ex_p10_mid = it.node(Node::Exist(p[10], mid));
+        subs.push((ex_p15_end, reached_end));
+        subs.push((ex_p10_mid, reached_mid));
+
+        // ObjectHasSelf trigger.
+        let self_node = it.node(Node::SelfLoop(self_r));
+        subs.push((self_node, has_self_marker));
+
+        // Disjointness producing an unsatisfiable class and bottom propagation.
+        let disj_a = cls(&mut it, "DisjA");
+        let disj_b = cls(&mut it, "DisjB");
+        let unsat = cls(&mut it, "Unsat");
+        let unsat_parent = cls(&mut it, "UnsatParent");
+        roots.extend([disj_a, disj_b, unsat, unsat_parent]);
+        let disjoint = vec![vec![disj_a, disj_b]];
+        subs.push((unsat, disj_a));
+        subs.push((unsat, disj_b));
+        let ex_p0_unsat = it.node(Node::Exist(p[0], unsat));
+        subs.push((unsat_parent, ex_p0_unsat));
+
+        let mut individuals = Vec::new();
+        if with_individuals {
+            let ind_a = it.individual(&Individual::Named(NamedIndividual::new("urn:hotloop:a")));
+            let ind_b = it.individual(&Individual::Named(NamedIndividual::new("urn:hotloop:b")));
+            let nom_holder = cls(&mut it, "NomHolder");
+            roots.extend([ind_a, ind_b, nom_holder]);
+            individuals.extend([ind_a, ind_b]);
+            subs.push((ind_a, chain[0]));
+            let ex_p0_b = it.node(Node::Exist(p[0], ind_b));
+            subs.push((ind_a, ex_p0_b));
+            subs.push((nom_holder, ind_a));
+        }
+
+        let ax = Axioms {
+            subs,
+            disjoint,
+            role_subs,
+            chains,
+            reflexive,
+            individuals,
+            classes: roots.clone(),
+            ..Axioms::default()
+        };
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        (ix, roots, it.len())
+    }
+
+    type Snapshot = Vec<(bool, bool, Vec<Ex>, Vec<(Role, Ex)>, Vec<Role>)>;
+
+    fn run_snapshot(ix: &Index, roots: &[Ex], size: usize, threads: usize) -> (Snapshot, bool) {
+        let ctx: Contexts = (0..size).map(|_| OnceLock::new()).collect();
+        let bounds = test_bounds(threads);
+        let (totals, stop) = saturate_counted(ix, &ctx, roots, &[], &[], &bounds);
+        assert!(
+            stop.is_none(),
+            "unexpected stop {stop:?} on {threads} threads"
+        );
+        let snap = ctx
+            .iter()
+            .map(|cell| {
+                let Some(c) = cell.get() else {
+                    return (false, false, Vec::new(), Vec::new(), Vec::new());
+                };
+                let st = c.st.lock();
+                if !st.init {
+                    return (false, false, Vec::new(), Vec::new(), Vec::new());
+                }
+                let mut subs: Vec<Ex> = st.subs.iter().copied().collect();
+                subs.sort_unstable();
+                let mut back: Vec<(Role, Ex)> = st
+                    .back
+                    .iter()
+                    .flat_map(|(r, v)| v.list.iter().map(move |&e| (*r, e)))
+                    .collect();
+                back.sort_unstable();
+                let mut loops = st.loops.clone();
+                loops.sort_unstable();
+                (st.bottom, st.real, subs, back, loops)
+            })
+            .collect();
+        (snap, totals.merged)
+    }
+
+    #[test]
+    fn el_plus_saturation_deterministic_across_thread_counts() {
+        for with_individuals in [false, true] {
+            let (ix, roots, size) = build_rich_el_plus_ontology(with_individuals);
+            assert_eq!(plain(&ix), !with_individuals);
+            let baseline = run_snapshot(&ix, &roots, size, 1);
+            // Sanity check that unsatisfiable class, Subs::Set, and Small<Ex> hash promotion fired.
+            assert!(
+                baseline.0.iter().any(|(bottom, ..)| *bottom),
+                "expected at least one unsatisfiable context"
+            );
+            assert!(
+                baseline
+                    .0
+                    .iter()
+                    .any(|(_, _, subs, ..)| subs.len() > SUBS_LIST),
+                "expected at least one context promoted to Subs::Set"
+            );
+            assert!(
+                baseline
+                    .0
+                    .iter()
+                    .any(|(_, _, _, back, _)| back.len() > SMALL),
+                "expected at least one context promoted past SMALL backward links"
+            );
+            for threads in [1, 4, 8] {
+                for congested in [false, true] {
+                    ALWAYS_CONGESTED.set(congested);
+                    let got = run_snapshot(&ix, &roots, size, threads);
+                    ALWAYS_CONGESTED.set(false);
+                    assert_eq!(
+                        got, baseline,
+                        "mismatch with_individuals={with_individuals} threads={threads} congested={congested}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn el_plus_saturation_memory_budget_refusal_across_thread_counts() {
+        let (ix, roots, size) = build_rich_el_plus_ontology(false);
+        // First measure unconstrained peak memory, then set a tight cap well below it.
+        let full_ctx: Contexts = (0..size).map(|_| OnceLock::new()).collect();
+        let (full_totals, full_stop) =
+            saturate_counted(&ix, &full_ctx, &roots, &[], &[], &test_bounds(1));
+        assert!(full_stop.is_none());
+        let tight_cap = (full_totals.peak / 4).max(1);
+
+        for threads in [1, 4, 8] {
+            let ctx: Contexts = (0..size).map(|_| OnceLock::new()).collect();
+            let mut bounds = test_bounds(threads);
+            bounds.max_memory = Some(tight_cap);
+            let (_, stop) = saturate_counted(&ix, &ctx, &roots, &[], &[], &bounds);
+            assert!(
+                matches!(stop, Some(Stop::Memory { used }) if used > tight_cap),
+                "expected memory refusal for threads={threads}, got {stop:?} (cap={tight_cap})"
+            );
+
+            // Also verify pooled `charge` refusal respects the granted budget.
+            let ctx2: Contexts = (0..size).map(|_| OnceLock::new()).collect();
+            let charged = AtomicUsize::new(0);
+            let charge = |more: usize| -> bool {
+                let mut cur = charged.load(Ordering::Relaxed);
+                loop {
+                    let next = cur.saturating_add(more);
+                    if next > tight_cap {
+                        return false;
+                    }
+                    match charged.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            };
+            let mut bounds2 = test_bounds(threads);
+            bounds2.charge = Some(&charge);
+            let (totals2, stop2) = saturate_counted(&ix, &ctx2, &roots, &[], &[], &bounds2);
+            assert!(
+                matches!(stop2, Some(Stop::Memory { .. })),
+                "expected pooled charge refusal for threads={threads}, got {stop2:?}"
+            );
+            assert!(
+                totals2.paid <= tight_cap,
+                "paid {} exceeded tight_cap {} on threads={threads}",
+                totals2.paid,
+                tight_cap
+            );
         }
     }
 }
