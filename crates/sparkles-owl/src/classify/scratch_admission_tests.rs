@@ -75,13 +75,13 @@ fn the_peak_counts_the_lists_of_the_invalidation() {
     );
 }
 
-/// A changed disjointness set counts its operands among the premises.
+/// A removed disjointness set counts its operands among the premises during invalidation.
 #[test]
 fn the_premises_count_the_operands_of_a_changed_disjointness_set() {
-    let before = axioms("SubClassOf(:A :B)");
-    let mut after = before.clone();
     let members: String = (0..600).map(|n| format!(" :D{n}")).collect();
-    after.extend(axioms(&format!("DisjointClasses({members})")));
+    let after = axioms("SubClassOf(:A :B)");
+    let mut before = after.clone();
+    before.extend(axioms(&format!("DisjointClasses({members})")));
     let (_, audit) = kept_run(&before, &after, &one_thread());
     assert!(audit.premises >= 600 * 4, "{audit:?}");
 }

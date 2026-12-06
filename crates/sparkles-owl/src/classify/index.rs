@@ -20,12 +20,12 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 mod patch;
+pub(super) use patch::{AdditiveDelta, Edit, Miss, Patched};
 #[cfg(test)]
 pub(super) use patch::{
     CHECK_CHANGED, COUNTS_BUILD_REFUSALS, PATCH_ADMITTED, PATCH_BUDGET_REFUSALS, PATCH_MISS,
     PATCH_POLLS, PATCH_REFUSE, PREFLIGHT_POLLS, REREAD_POLLS, REREAD_REFUSE,
 };
-pub(super) use patch::{Edit, Miss, Patched};
 
 /// An interned class expression.
 pub type Ex = u32;
@@ -2770,6 +2770,26 @@ impl Index {
     /// that is not an anonymous individual's.
     pub fn named_nominal(&self, e: Ex) -> bool {
         matches!(self.head(e).node, Node::Nominal(_)) && self.anonymous.binary_search(&e).is_err()
+    }
+
+    /// Number of expression heads stored in this index.
+    pub(super) fn head_len(&self) -> usize {
+        self.heads.len()
+    }
+
+    /// Whether this index belongs to the pure EL+ fragment supported by differential
+    /// additive saturation without clearing existing contexts.
+    pub(super) fn additive_el_compatible(&self) -> bool {
+        self.horn.is_none()
+            && self.dl.is_none()
+            && self.dt.is_none()
+            && self.top_chain.is_none()
+            && self.tops.iter().all(Option::is_none)
+            && self.universal.is_empty()
+            && self.neg_data.is_empty()
+            && !self.roles.any_empty
+            && !self.roles.any_functional
+            && self.roles.data_range.iter().all(Option::is_none)
     }
 }
 

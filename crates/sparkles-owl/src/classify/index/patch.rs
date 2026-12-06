@@ -218,9 +218,54 @@ pub struct Edit<'a> {
     /// that reads them in place of a comparison of two indexes asks for, so that a run
     /// that does not compares no lists (roadmap item 1365)
     pub emit: bool,
+    /// whether the patch records the exact newly added monotone rules on pre-existing
+    /// heads (`< old_len`) for differential additive EL+ saturation (requires
+    /// `gone.is_empty() && gone_sets.is_empty()`)
+    pub emit_additive: bool,
     /// whether an axiom of the edit names an individual, so that the individuals the
     /// normalization met may have changed and the patch reads them again
     pub nominals: bool,
+}
+
+/// Exact monotone rules added by a purely additive [`Index::patch`] on expressions that
+/// existed before the patch (`< heads`), allowing differential additive EL+ saturation
+/// to seed only affected contexts without clearing or re-saturating them.
+#[derive(Debug, Default)]
+pub(in crate::classify) struct AdditiveDelta {
+    /// Newly added told subsumptions `(lhs, rhs)` with `lhs < heads`.
+    pub told: Vec<(Ex, Ex)>,
+    /// Newly added negative conjunction rules `(a, b, conj_ex)` with `a < heads && b < heads`.
+    pub conj: Vec<(Ex, Ex, Ex)>,
+    /// Newly added negative existential rules `(filler, role, exist_ex)` with `filler < heads`.
+    pub exist: Vec<(Ex, Role, Ex)>,
+    /// Existing `Node::Exist(role, _)` expressions (`e < heads`) whose `succ` changed to `new_succ`.
+    pub succ_changed: Vec<(Ex, Role, Ex)>,
+    /// Starting index of newly appended disjointness sets (`usize::MAX` if none added).
+    pub new_disjoint_from: usize,
+}
+
+impl AdditiveDelta {
+    /// Physical heap bytes held by this additive delta.
+    pub(in crate::classify) fn bytes(&self) -> usize {
+        self.told
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Ex, Ex)>())
+            .saturating_add(
+                self.conj
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Ex, Ex, Ex)>()),
+            )
+            .saturating_add(
+                self.exist
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Ex, Role, Ex)>()),
+            )
+            .saturating_add(
+                self.succ_changed
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Ex, Role, Ex)>()),
+            )
+    }
 }
 
 /// What a patch gives a run that reads its changes in place of a comparison of two
@@ -235,6 +280,8 @@ pub struct Patched {
     /// the individuals of the index before the patch that the normalization no longer
     /// meets, sorted
     pub dead_nominals: Vec<Ex>,
+    /// exact monotone rules added when `Edit::emit_additive` was requested
+    pub(in crate::classify) additive: Option<AdditiveDelta>,
 }
 
 /// A change to one entry of one head's list.
@@ -412,8 +459,12 @@ struct Patch<'a> {
     /// the heads of the index before the patch whose changes the patch gives, none
     /// when the run does not read them
     old_len: usize,
+    /// the heads of the index before the patch when recording an additive delta, or 0
+    additive_old_len: usize,
     /// the expressions of the index before the patch whose rules the patch changed
     changed: Vec<Ex>,
+    /// existing `Node::Exist(r, _)` expressions whose `succ` changed during an additive patch
+    succ_changed: Vec<(Ex, Role, Ex)>,
 }
 
 /// The work between two polls of a patch.
@@ -576,10 +627,18 @@ impl Patch<'_> {
     /// Sets the successor of `e`, growing the heads to an expression the patch interned.
     fn set_succ(&mut self, e: Ex, succ: Ex, it: &Interner) -> Result<(), Miss> {
         grow_heads(&mut self.ix.heads, it, &mut self.ctl)?;
-        if (e as usize) < self.old_len && self.ix.heads[e as usize].succ != succ {
-            Self::push(&mut self.ctl, &mut self.changed, e)?;
+        let prev = self.ix.heads[e as usize].succ;
+        if prev != succ {
+            if (e as usize) < self.old_len {
+                Self::push(&mut self.ctl, &mut self.changed, e)?;
+            }
+            if (e as usize) < self.additive_old_len
+                && let Node::Exist(r, _) = it.nodes[e as usize]
+            {
+                Self::push(&mut self.ctl, &mut self.succ_changed, (e, r, succ))?;
+            }
+            self.ix.heads[e as usize].succ = succ;
         }
-        self.ix.heads[e as usize].succ = succ;
         Ok(())
     }
 }
@@ -1050,6 +1109,8 @@ impl Index {
         // the heads below which the patch gives what it changed, none when the run
         // does not read the list
         let mark = if edit.emit { old_len } else { 0 };
+        let emit_additive = edit.emit_additive && edit.gone.is_empty() && edit.gone_sets.is_empty();
+        let additive_old_len = if emit_additive { old_len } else { 0 };
         grow_heads(&mut self.heads, it, &mut ctl)?;
         let n = it.nodes.len();
         {
@@ -1068,7 +1129,9 @@ impl Index {
             stack: Vec::new(),
             ctl,
             old_len: mark,
+            additive_old_len,
             changed: Vec::new(),
+            succ_changed: Vec::new(),
         };
         // the additions first, so that an expression that the edit moves from one axiom
         // to another keeps its rules
@@ -1149,8 +1212,58 @@ impl Index {
             mut exist,
             mut ctl,
             mut changed,
+            mut succ_changed,
             ..
         } = p;
+        let additive = if emit_additive {
+            let mut add_told: Vec<(Ex, Ex)> = Vec::new();
+            for &(h, rhs, on) in &told {
+                ctl.tick(1)?;
+                debug_assert!(on, "additive patch must only add told pairs");
+                if on && (h as usize) < old_len {
+                    Patch::push(&mut ctl, &mut add_told, (h, rhs))?;
+                }
+            }
+            add_told.sort_unstable();
+            add_told.dedup();
+            let mut add_conj: Vec<(Ex, Ex, Ex)> = Vec::new();
+            for &(a, (b, k), on) in &conj {
+                ctl.tick(1)?;
+                debug_assert!(on, "additive patch must only add conj rules");
+                if on && (a as usize) < old_len && (b as usize) < old_len && a <= b {
+                    Patch::push(&mut ctl, &mut add_conj, (a, b, k))?;
+                }
+            }
+            add_conj.sort_unstable();
+            add_conj.dedup();
+            let mut add_exist: Vec<(Ex, Role, Ex)> = Vec::new();
+            for &(f, (r, x), on) in &exist {
+                ctl.tick(1)?;
+                debug_assert!(on, "additive patch must only add exist rules");
+                if on && (f as usize) < old_len {
+                    Patch::push(&mut ctl, &mut add_exist, (f, r, x))?;
+                }
+            }
+            add_exist.sort_unstable();
+            add_exist.dedup();
+            succ_changed.sort_unstable();
+            succ_changed.dedup();
+            let new_disjoint_from = if edit.new_sets.is_empty() {
+                usize::MAX
+            } else {
+                edit.sets
+                    .map_or(usize::MAX, |s| s.len().saturating_sub(edit.new_sets.len()))
+            };
+            Some(AdditiveDelta {
+                told: add_told,
+                conj: add_conj,
+                exist: add_exist,
+                succ_changed,
+                new_disjoint_from,
+            })
+        } else {
+            None
+        };
         grow_heads(&mut ix.heads, it, &mut ctl)?;
         {
             let len = ix.heads.len();
@@ -1260,6 +1373,7 @@ impl Index {
             heads: old_len,
             changed,
             dead_nominals,
+            additive,
         })
     }
 
