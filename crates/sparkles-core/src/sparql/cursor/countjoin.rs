@@ -16,6 +16,9 @@ pub(super) const OPERATOR: &str = "CountJoin";
 /// otherwise forms the pairs, admitting them against the row limit and the work limit
 /// as rows of an intermediate result before it counts them. `None` for another node.
 pub(super) fn eager_checks_pairs(node: &Node) -> Option<bool> {
+    if matches!(node.kind, Kind::CountHalfJoin { .. }) && node.children.len() == 2 {
+        return Some(false);
+    }
     let Kind::CountJoin { algo, .. } = &node.kind else {
         return None;
     };

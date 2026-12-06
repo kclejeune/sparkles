@@ -1900,19 +1900,26 @@ impl<'a> Planner<'a> {
                         ))
                     })
                 {
-                    let can_lower = match &expr {
-                        None => true,
-                        Some(e) => {
-                            !e.has_exists()
-                                && super::exprcache::observable(self.ctx, e).is_none()
-                                && super::cache::deterministic(e)
-                                && {
-                                    let mut ev = Vec::new();
-                                    e.vars(&mut ev);
-                                    ev.iter().all(|v| r.certain.contains(v))
-                                }
-                        }
-                    };
+                    let rest_pure = top.iter().enumerate().all(|(i, f)| {
+                        i == pos
+                            || (!f.has_exists()
+                                && super::exprcache::observable(self.ctx, f).is_none()
+                                && super::cache::deterministic(f))
+                    });
+                    let can_lower = rest_pure
+                        && match &expr {
+                            None => true,
+                            Some(e) => {
+                                !e.has_exists()
+                                    && super::exprcache::observable(self.ctx, e).is_none()
+                                    && super::cache::deterministic(e)
+                                    && {
+                                        let mut ev = Vec::new();
+                                        e.vars(&mut ev);
+                                        ev.iter().all(|v| r.certain.contains(v))
+                                    }
+                            }
+                        };
                     if can_lower {
                         let mut rest_top = top;
                         rest_top.remove(pos);
@@ -2790,7 +2797,13 @@ impl<'a> Planner<'a> {
                         super::exists::single_key_admit(self.ctx, spec, &n.vars, &n.certain)?
                 {
                     let r_arc = super::exists::unsubstituted_plan(self.ctx, spec)?;
+                    let right_fits_budget = self.ctx.mem_limit == u64::MAX
+                        || super::ctx::table_bytes(
+                            r_arc.est.ceil().max(1.0) as usize,
+                            r_arc.vars.len().max(1),
+                        ) <= self.ctx.mem_limit / 4;
                     if r_arc.vars.contains(&key)
+                        && right_fits_budget
                         && !(n.est <= 64.0 && r_arc.cost > n.est * 32.0)
                         && !super::join::inequality::node_observable(self.ctx, &r_arc)
                     {
@@ -2801,9 +2814,6 @@ impl<'a> Planner<'a> {
                 rest.push(e);
             }
             if !lowered.is_empty() {
-                if !rest.is_empty() {
-                    n = self.filter_admitted(n, rest)?;
-                }
                 for (mut r, key, anti) in lowered {
                     if n.is_empty() {
                         break;
@@ -2828,6 +2838,9 @@ impl<'a> Planner<'a> {
                     hj.cost += r.cost + r.est;
                     hj.children.push(r);
                     n = hj;
+                }
+                if !rest.is_empty() && !n.is_empty() {
+                    n = self.filter_admitted(n, rest)?;
                 }
                 return Ok(n);
             }

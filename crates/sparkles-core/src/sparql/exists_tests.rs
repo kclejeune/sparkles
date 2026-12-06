@@ -655,16 +655,12 @@ fn decorrelation_falls_back_under_the_memory_budget() {
         max_memory_bytes: limit,
         ..opts(opt)
     };
-    let keyset_only = Optimizations {
-        half_join_lower: false,
-        ..Optimizations::ALL
-    };
     let off = query(s.snapshot(), &q, &budget(without(), None)).unwrap();
     let peak = off.mem_peak_bytes;
-    let on = query(s.snapshot(), &q, &budget(keyset_only, None)).unwrap();
+    let on = query(s.snapshot(), &q, &budget(Optimizations::ALL, None)).unwrap();
     assert!(decorrelated(on.plan()), "{:#?}", on.plan());
     assert!(on.mem_peak_bytes > peak, "{} vs {peak}", on.mem_peak_bytes);
-    let tight = query(s.snapshot(), &q, &budget(keyset_only, Some(peak))).unwrap();
+    let tight = query(s.snapshot(), &q, &budget(Optimizations::ALL, Some(peak))).unwrap();
     assert_eq!(rows(&tight, false), rows(&off, false));
     assert!(!decorrelated(tight.plan()), "{:#?}", tight.plan());
     assert!(

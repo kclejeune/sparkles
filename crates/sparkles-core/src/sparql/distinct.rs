@@ -309,13 +309,29 @@ pub(super) fn merge_distinct_sorted(ctx: &Ctx, vars: &[VarId], tables: &[Table])
         }
         return Ok(out);
     }
-    let active: Vec<&Table> = tables.iter().filter(|t| !t.is_empty()).collect();
-    if active.is_empty() {
+    let k = tables.iter().filter(|t| !t.is_empty()).count();
+    if k == 0 {
         let mut out = Table::empty(vars.to_vec());
         out.sorted = vars.to_vec();
         return Ok(out);
     }
-    let k = active.len();
+    let scratch_bytes = (k as u64)
+        .saturating_mul(
+            (std::mem::size_of::<&Table>() as u64)
+                .saturating_add(std::mem::size_of::<Vec<Option<usize>>>() as u64)
+                .saturating_add(
+                    (w as u64).saturating_mul(std::mem::size_of::<Option<usize>>() as u64),
+                )
+                .saturating_add(std::mem::size_of::<usize>() as u64)
+                .saturating_add(if k > 8 {
+                    std::mem::size_of::<usize>() as u64
+                } else {
+                    0
+                }),
+        )
+        .saturating_add((w as u64).saturating_mul(std::mem::size_of::<Id>() as u64));
+    let _scratch = ctx.charge(scratch_bytes)?;
+    let active: Vec<&Table> = tables.iter().filter(|t| !t.is_empty()).collect();
     let col_map: Vec<Vec<Option<usize>>> = active
         .iter()
         .map(|t| vars.iter().map(|&v| t.col_of(v)).collect())
@@ -381,7 +397,7 @@ pub(super) fn merge_distinct_sorted(ctx: &Ctx, vars: &[VarId], tables: &[Table])
         out.len += 1;
         has_last = true;
         if out.len.is_multiple_of(CHECK_STRIDE) {
-            ctx.check_output(out.len, w)?;
+            ctx.check_output_rows(out.len)?;
         }
         Ok(())
     };
@@ -469,8 +485,9 @@ pub(super) fn merge_distinct_sorted(ctx: &Ctx, vars: &[VarId], tables: &[Table])
     }
 
     ctx.check()?;
-    ctx.check_output(out.len, w)?;
     drop(charge);
+    drop(_scratch);
+    ctx.check_output(out.len, w)?;
     out.sorted = vars.to_vec();
     Ok(out)
 }

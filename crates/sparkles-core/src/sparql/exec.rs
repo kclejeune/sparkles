@@ -1936,6 +1936,7 @@ fn run_node<'ctx>(
                         combined.append(t);
                         ctx.check_output(combined.len(), combined.width())?;
                     }
+                    ctx.produced(combined.len())?;
                     super::distinct::distinct_of(ctx, n, combined, &mut note)?
                 }
             } else {

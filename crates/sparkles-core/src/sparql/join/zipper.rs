@@ -412,7 +412,10 @@ fn zip_semi_keep(
     if i < a.len()
         && let Some(s) = sentinel
     {
-        for r in i..a.len() {
+        for (idx, r) in (i..a.len()).enumerate() {
+            if idx.is_multiple_of(ZIP_CHECK_STEPS) {
+                ctx.check()?;
+            }
             keep[r] = a[r] == s;
         }
     }
@@ -536,7 +539,10 @@ fn zip_semi_count(
     if i < a.len()
         && let Some(s) = sentinel
     {
-        for &x in &a[i..] {
+        for (idx, &x) in a[i..].iter().enumerate() {
+            if idx.is_multiple_of(ZIP_CHECK_STEPS) {
+                ctx.check()?;
+            }
             count += (x == s) as usize;
         }
     }
