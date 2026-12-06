@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 /// The four SPARQL result wire formats that support direct key-to-formatter encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WireFormat {
+pub(in crate::sparql) enum WireFormat {
     Tsv,
     Csv,
     Json,
@@ -37,7 +37,11 @@ impl WireFormat {
     }
 
     #[inline]
-    pub(super) fn write_term(self, out: &mut impl Write, term: TermRef<'_>) -> Result<()> {
+    pub(in crate::sparql) fn write_term(
+        self,
+        out: &mut impl Write,
+        term: TermRef<'_>,
+    ) -> Result<()> {
         match self {
             Self::Tsv => tsv_term(out, term),
             Self::Csv => csv_term(out, term),
@@ -52,7 +56,7 @@ impl WireFormat {
 /// triple-term keys, or keys requiring lossy UTF-8 decoding (callers fall back to owned
 /// `Term` decoding).
 #[inline]
-pub(super) fn text_key_as_term_ref(key: &[u8]) -> Option<TermRef<'_>> {
+pub(in crate::sparql) fn text_key_as_term_ref(key: &[u8]) -> Option<TermRef<'_>> {
     Some(match crate::id::TextKey::parse(key)? {
         crate::id::TextKey::Iri(iri) => TermRef::NamedNode(NamedNodeRef::new_unchecked(iri)),
         crate::id::TextKey::Simple(lex) => TermRef::Literal(LiteralRef::new_simple_literal(lex)),
@@ -273,6 +277,7 @@ fn write_cell<F: TermFormatter>(
     match cell {
         CellView::Cached(span) => out.write_all(cache.slice(*span)),
         CellView::Wire { id, bytes } => cache.write_preformatted(out, *id, bytes),
+        CellView::WireDirect(bytes) => out.write_all(bytes),
         CellView::RawKey { id, key } => cache.write_raw_key::<F>(out, *id, key),
         CellView::Inline(id) => cache.write_inline::<F>(out, *id),
         CellView::Term { id, term } => cache.write_term::<F>(out, *id, term.as_ref().as_ref()),
@@ -287,7 +292,7 @@ fn write_cell_readonly<F: TermFormatter>(
 ) -> Result<()> {
     match cell {
         CellView::Cached(span) => out.write_all(cache.slice(*span)),
-        CellView::Wire { bytes, .. } => out.write_all(bytes),
+        CellView::Wire { bytes, .. } | CellView::WireDirect(bytes) => out.write_all(bytes),
         CellView::RawKey { key, .. } => {
             if let Some(term) = text_key_as_term_ref(key) {
                 F::write_term(out, term)

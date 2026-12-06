@@ -705,6 +705,508 @@ impl QueryBatch {
             Err(error) => Err(error),
         }
     }
+
+    /// Optional pre-formatted wire cache for TSV/CSV/JSON/XML cursor serialization:
+    /// decodes distinct base-vocabulary keys in sorted front-coded block order (in
+    /// parallel across Rayon threads on large batches) straight into flat wire-byte
+    /// arenas with zero `Term` heap allocations. Returns `Ok(None)` for small batches,
+    /// batches with no `Tag::Vocab` cells, or when the memory budget declines the cache.
+    pub(in crate::sparql) fn wire_cache(
+        &self,
+        fmt: super::results::encode::WireFormat,
+    ) -> Result<Option<WireBatchCache>> {
+        WireBatchCache::try_new(self, fmt)
+    }
+
+    pub(super) fn wire_decoded(
+        &self,
+        fmt: super::results::encode::WireFormat,
+    ) -> Result<Option<WireDecodedBatch<'_>>> {
+        Ok(self
+            .wire_cache(fmt)?
+            .map(|cache| WireDecodedBatch { batch: self, cache }))
+    }
+}
+
+/// Minimum rows in a cursor batch to build a sorted-ID [`WireBatchCache`]. Smaller
+/// batches stay on zero-allocation per-row direct raw-key/inline formatting.
+const CURSOR_WIRE_MIN_ROWS: usize = 64;
+/// Minimum distinct `Tag::Vocab` IDs in a cursor batch to fan out wire decoding across
+/// Rayon threads.
+const CURSOR_PAR_WIRE_MIN: usize = 1024;
+/// Minimum distinct `Tag::Vocab` IDs per Rayon worker task in [`WireBatchCache`].
+const CURSOR_PAR_WIRE_TASK: usize = 512;
+
+#[derive(Clone, Copy)]
+struct CursorWireEntry {
+    arena: u16,
+    start: u32,
+    len: u32,
+}
+
+impl CursorWireEntry {
+    const FALLBACK: u16 = u16::MAX;
+}
+
+/// One pre-decoded cell from a [`WireDecodedBatch`]: either ready-to-write wire bytes in
+/// the active format or a borrowed `Term` fallback (blank nodes, triple terms, or lossy
+/// UTF-8 keys).
+pub(in crate::sparql) enum WireCell<'a> {
+    Wire(&'a [u8]),
+    Term(&'a Term),
+}
+
+struct CursorWirePart {
+    // Drop payload buffers before releasing the part's owned memory charge.
+    arena: Vec<u8>,
+    entries: Vec<CursorWireEntry>,
+    fallback: Vec<Term>,
+    charge: OwnedCharge,
+}
+
+struct CursorWireArenaWriter<'a> {
+    arena: &'a mut Vec<u8>,
+    charge: &'a mut OwnedCharge,
+    held: &'a mut u64,
+    ahead: &'a mut u64,
+    budget_refused: bool,
+}
+
+impl CursorWireArenaWriter<'_> {
+    fn grow(&mut self, add: usize) -> std::io::Result<()> {
+        let Some(needed) = self.arena.len().checked_add(add) else {
+            return Err(std::io::Error::other("cursor wire arena overflow"));
+        };
+        if needed > u32::MAX as usize {
+            return Err(std::io::Error::other("cursor wire arena u32 overflow"));
+        }
+        let old_cap = self.arena.capacity();
+        let new_cap = needed
+            .max(old_cap.saturating_mul(2))
+            .max(4096)
+            .min(u32::MAX as usize);
+        let need_bytes = new_cap as u64;
+        if need_bytes > *self.ahead {
+            let more = (need_bytes - *self.ahead).max(TERM_RESERVE);
+            if self
+                .charge
+                .try_resize_optional(self.held.saturating_add(more))
+            {
+                *self.held = self.held.saturating_add(more);
+                *self.ahead = self.ahead.saturating_add(more);
+            } else if more > need_bytes - *self.ahead
+                && self
+                    .charge
+                    .try_resize_optional(self.held.saturating_add(need_bytes - *self.ahead))
+            {
+                *self.held = self.held.saturating_add(need_bytes - *self.ahead);
+                *self.ahead = need_bytes;
+            } else {
+                self.budget_refused = true;
+                return Err(std::io::Error::other("cursor wire arena budget refused"));
+            }
+        }
+        let mut next = Vec::new();
+        if next.try_reserve_exact(new_cap).is_err() {
+            self.budget_refused = true;
+            return Err(std::io::Error::other("cursor wire arena allocation failed"));
+        }
+        next.extend_from_slice(self.arena);
+        *self.arena = next;
+        *self.ahead -= (new_cap - old_cap) as u64;
+        Ok(())
+    }
+}
+
+impl std::io::Write for CursorWireArenaWriter<'_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        if self.arena.capacity() - self.arena.len() < buf.len() {
+            self.grow(buf.len())?;
+        }
+        self.arena.extend_from_slice(buf);
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum WirePartBuild {
+    Ready(CursorWirePart),
+    Declined,
+}
+
+/// Pre-formatted wire bytes for all base-vocabulary cells of one [`QueryBatch`], decoded
+/// once per distinct ID in sorted front-coded block order (in parallel across Rayon
+/// workers on large batches). Holds its memory charges until dropped.
+pub(in crate::sparql) struct WireBatchCache {
+    // Rust drops fields in declaration order: drop arenas, entries, fallback, and slots
+    // before releasing their query memory charges.
+    arenas: Vec<Vec<u8>>,
+    entries: Vec<CursorWireEntry>,
+    fallback: Vec<Term>,
+    slots: Vec<u32>,
+    _charges: Vec<OwnedCharge>,
+}
+
+impl WireBatchCache {
+    fn decode_part(
+        ctx: &Arc<Ctx>,
+        part: &[u64],
+        fmt: super::results::encode::WireFormat,
+    ) -> Result<WirePartBuild> {
+        ctx.check()?;
+        let entries_bytes = (part.len() as u64)
+            .saturating_mul(std::mem::size_of::<CursorWireEntry>() as u64)
+            .saturating_add(256);
+        let Some(mut charge) = OwnedCharge::try_new_optional(ctx, entries_bytes) else {
+            return Ok(WirePartBuild::Declined);
+        };
+        let mut held = entries_bytes;
+        let mut ahead = 0u64;
+        let mut entries = Vec::with_capacity(part.len());
+        let mut arena = Vec::new();
+        let mut fallback: Vec<Term> = Vec::new();
+        let mut scratch: Option<super::ctx::Charge<'_>> = None;
+        let mut scratch_reserved = 0u64;
+        let declined = std::cell::Cell::new(false);
+
+        let res = ctx.snap.generation.vocab.get_sorted_checked(
+            part,
+            |need| -> Result<()> {
+                ctx.check()?;
+                let bytes = (need as u64).saturating_mul(2);
+                if bytes > scratch_reserved {
+                    let delta = bytes - scratch_reserved;
+                    let ok = match &scratch {
+                        Some(c) => c.try_resize_optional(bytes),
+                        None => match ctx.try_charge_optional(delta) {
+                            Some(c) => {
+                                scratch = Some(c);
+                                true
+                            }
+                            None => false,
+                        },
+                    };
+                    if !ok {
+                        declined.set(true);
+                        return Err(Error::invalid("cursor wire scratch declined"));
+                    }
+                    scratch_reserved = bytes;
+                }
+                Ok(())
+            },
+            |_, key| -> Result<()> {
+                if entries.len().is_multiple_of(1024) {
+                    ctx.check()?;
+                }
+                if let Some(term_ref) = super::results::encode::text_key_as_term_ref(key) {
+                    let start = arena.len();
+                    let mut writer = CursorWireArenaWriter {
+                        arena: &mut arena,
+                        charge: &mut charge,
+                        held: &mut held,
+                        ahead: &mut ahead,
+                        budget_refused: false,
+                    };
+                    let write_res = fmt.write_term(&mut writer, term_ref);
+                    if writer.budget_refused {
+                        declined.set(true);
+                        return Err(Error::invalid("cursor wire arena declined"));
+                    }
+                    if write_res.is_ok()
+                        && let Ok(start_u32) = u32::try_from(start)
+                        && let Ok(len_u32) = u32::try_from(arena.len() - start)
+                    {
+                        entries.push(CursorWireEntry {
+                            arena: 0,
+                            start: start_u32,
+                            len: len_u32,
+                        });
+                        return Ok(());
+                    }
+                    arena.truncate(start);
+                }
+                let fb_bytes = (key.len() as u64).saturating_mul(8).saturating_add(128);
+                if fb_bytes > ahead {
+                    let more = (fb_bytes - ahead).max(TERM_RESERVE);
+                    if charge.try_resize_optional(held.saturating_add(more)) {
+                        held = held.saturating_add(more);
+                        ahead = ahead.saturating_add(more);
+                    } else if more > fb_bytes - ahead
+                        && charge.try_resize_optional(held.saturating_add(fb_bytes - ahead))
+                    {
+                        held = held.saturating_add(fb_bytes - ahead);
+                        ahead = fb_bytes;
+                    } else {
+                        declined.set(true);
+                        return Err(Error::invalid("cursor wire fallback declined"));
+                    }
+                }
+                ahead -= fb_bytes;
+                let fb_idx = match u32::try_from(fallback.len()) {
+                    Ok(idx) => idx,
+                    Err(_) => {
+                        declined.set(true);
+                        return Err(Error::invalid("cursor wire fallback overflow"));
+                    }
+                };
+                fallback.push(crate::id::key_to_term(key));
+                entries.push(CursorWireEntry {
+                    arena: CursorWireEntry::FALLBACK,
+                    start: fb_idx,
+                    len: 0,
+                });
+                Ok(())
+            },
+        );
+        drop(scratch);
+        if declined.get() {
+            return Ok(WirePartBuild::Declined);
+        }
+        res?;
+        if entries.len() != part.len() {
+            // Missing vocabulary ID: fall back to row-wise path so error/skip semantics
+            // match `TermCache` and direct row decoding identically.
+            return Ok(WirePartBuild::Declined);
+        }
+        Ok(WirePartBuild::Ready(CursorWirePart {
+            arena,
+            entries,
+            fallback,
+            charge,
+        }))
+    }
+
+    fn try_new(
+        batch: &QueryBatch,
+        fmt: super::results::encode::WireFormat,
+    ) -> Result<Option<Self>> {
+        use rayon::prelude::*;
+        if batch.len() < CURSOR_WIRE_MIN_ROWS || batch.width() == 0 {
+            return Ok(None);
+        }
+        let ctx = &batch.inner.ctx;
+        ctx.check()?;
+        let Some(cells) = batch
+            .len()
+            .checked_mul(batch.width())
+            .filter(|&n| n < u32::MAX as usize)
+        else {
+            return Ok(None);
+        };
+        let pairs_bytes = (cells as u64)
+            .saturating_mul(std::mem::size_of::<(u64, u32)>() as u64)
+            .saturating_add(1024);
+        let Some(pairs_charge) = ctx.try_charge_optional(pairs_bytes) else {
+            return Ok(None);
+        };
+        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(cells);
+        for column in 0..batch.width() {
+            for row in 0..batch.len() {
+                if row.is_multiple_of(1024) {
+                    ctx.check()?;
+                }
+                let id = batch.id(row, column);
+                if id.tag() == crate::id::Tag::Vocab {
+                    pairs.push((id.payload(), (column * batch.len() + row) as u32));
+                }
+            }
+        }
+        if pairs.is_empty() {
+            drop(pairs);
+            drop(pairs_charge);
+            return Ok(None);
+        }
+        pairs.sort();
+        ctx.check()?;
+        let mut distinct = 0usize;
+        let mut prev = None;
+        for &(id, _) in &pairs {
+            if prev != Some(id) {
+                distinct += 1;
+                prev = Some(id);
+            }
+        }
+        let slots_bytes = (cells as u64)
+            .saturating_mul(std::mem::size_of::<u32>() as u64)
+            .saturating_add(
+                (distinct as u64).saturating_mul(std::mem::size_of::<CursorWireEntry>() as u64),
+            )
+            .saturating_add(1024);
+        let Some(mut base_charge) = OwnedCharge::try_new_optional(ctx, slots_bytes) else {
+            drop(pairs);
+            drop(pairs_charge);
+            return Ok(None);
+        };
+        let ids_bytes = (distinct as u64)
+            .saturating_mul(std::mem::size_of::<u64>() as u64)
+            .saturating_add(256);
+        let Some(ids_charge) = ctx.try_charge_optional(ids_bytes) else {
+            drop(base_charge);
+            drop(pairs);
+            drop(pairs_charge);
+            return Ok(None);
+        };
+        let mut slots = vec![u32::MAX; cells];
+        let mut ids = Vec::with_capacity(distinct);
+        for (i, &(id, cell)) in pairs.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            if ids.last() != Some(&id) {
+                ids.push(id);
+            }
+            slots[cell as usize] = (ids.len() - 1) as u32;
+        }
+        drop(pairs);
+        drop(pairs_charge);
+
+        let threads = rayon::current_num_threads();
+        let parallel = threads > 1 && ids.len() >= CURSOR_PAR_WIRE_MIN;
+        let mut arenas: Vec<Vec<u8>>;
+        let mut entries: Vec<CursorWireEntry>;
+        let mut fallback: Vec<Term>;
+        let mut charges: Vec<OwnedCharge>;
+
+        if !parallel {
+            match Self::decode_part(ctx, &ids, fmt)? {
+                WirePartBuild::Declined => {
+                    drop(ids);
+                    drop(ids_charge);
+                    drop(slots);
+                    drop(base_charge);
+                    return Ok(None);
+                }
+                WirePartBuild::Ready(part) => {
+                    arenas = vec![part.arena];
+                    entries = part.entries;
+                    fallback = part.fallback;
+                    charges = vec![base_charge, part.charge];
+                }
+            }
+        } else {
+            let chunk_size = ids
+                .len()
+                .div_ceil(threads)
+                .clamp(CURSOR_PAR_WIRE_TASK, 2048);
+            let tasks = ids.len().div_ceil(chunk_size);
+            if tasks >= CursorWireEntry::FALLBACK as usize {
+                drop(ids);
+                drop(ids_charge);
+                drop(slots);
+                drop(base_charge);
+                return Ok(None);
+            }
+            let part_results: Vec<Result<WirePartBuild>> = ids
+                .par_chunks(chunk_size)
+                .map(|part| Self::decode_part(ctx, part, fmt))
+                .collect();
+            let mut parts = Vec::with_capacity(tasks);
+            let mut declined = false;
+            for res in part_results {
+                match res? {
+                    WirePartBuild::Ready(p) => parts.push(p),
+                    WirePartBuild::Declined => declined = true,
+                }
+            }
+            if declined {
+                drop(parts);
+                drop(ids);
+                drop(ids_charge);
+                drop(slots);
+                drop(base_charge);
+                return Ok(None);
+            }
+            let total_fb: usize = parts.iter().map(|p| p.fallback.len()).sum();
+            if total_fb > 0 {
+                let fb_vec_bytes =
+                    (total_fb as u64).saturating_mul(std::mem::size_of::<Term>() as u64);
+                if !base_charge
+                    .try_resize_optional(base_charge.bytes().saturating_add(fb_vec_bytes))
+                {
+                    drop(parts);
+                    drop(ids);
+                    drop(ids_charge);
+                    drop(slots);
+                    drop(base_charge);
+                    return Ok(None);
+                }
+            }
+            arenas = Vec::with_capacity(parts.len());
+            entries = Vec::with_capacity(distinct);
+            fallback = Vec::with_capacity(total_fb);
+            charges = Vec::with_capacity(parts.len() + 1);
+            charges.push(base_charge);
+            for mut part in parts {
+                let arena_idx = arenas.len() as u16;
+                arenas.push(std::mem::take(&mut part.arena));
+                let fb_base = fallback.len() as u32;
+                if !part.fallback.is_empty() {
+                    fallback.append(&mut part.fallback);
+                }
+                for entry in &mut part.entries {
+                    if entry.arena == CursorWireEntry::FALLBACK {
+                        entry.start += fb_base;
+                    } else {
+                        entry.arena = arena_idx;
+                    }
+                }
+                entries.append(&mut part.entries);
+                charges.push(part.charge);
+            }
+        }
+        drop(ids);
+        drop(ids_charge);
+        Ok(Some(Self {
+            arenas,
+            entries,
+            fallback,
+            slots,
+            _charges: charges,
+        }))
+    }
+}
+
+pub(in crate::sparql) struct WireDecodedBatch<'a> {
+    batch: &'a QueryBatch,
+    cache: WireBatchCache,
+}
+
+impl<'a> WireDecodedBatch<'a> {
+    pub(in crate::sparql) fn new(batch: &'a QueryBatch, cache: WireBatchCache) -> Self {
+        Self { batch, cache }
+    }
+
+    pub(in crate::sparql) fn into_cache(self) -> WireBatchCache {
+        self.cache
+    }
+
+    #[inline]
+    pub(super) fn cell(&self, row: usize, column: usize) -> Option<WireCell<'_>> {
+        let slot = self.cache.slots[column * self.batch.len() + row];
+        let entry = *self.cache.entries.get(slot as usize)?;
+        if entry.arena == CursorWireEntry::FALLBACK {
+            self.cache
+                .fallback
+                .get(entry.start as usize)
+                .map(WireCell::Term)
+        } else {
+            let arena = &self.cache.arenas[entry.arena as usize];
+            let start = entry.start as usize;
+            let end = start + entry.len as usize;
+            Some(WireCell::Wire(&arena[start..end]))
+        }
+    }
 }
 
 /// The smallest step in which a decoded batch reserves memory for its terms.
@@ -2786,6 +3288,76 @@ impl QueryCursor {
                     drop(batch);
                     written?;
                     let cache = built.expect("the decoding task ran")?;
+                    current = Some((next, cache));
+                }
+                Ok(None) => each(self, &batch, decoded.as_ref())?,
+                Err(error) => {
+                    each(self, &batch, decoded.as_ref())?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(remaining)
+    }
+
+    /// Like [`QueryCursor::for_each_decoded`], but pre-formats base-vocabulary terms
+    /// directly into flat wire-byte arenas for `fmt` (parallelized across Rayon workers
+    /// on large batches and overlapped one batch ahead while the current batch writes).
+    /// Small batches or tight memory budgets receive `None` and fall back to per-row
+    /// direct raw-key/inline formatting.
+    pub(super) fn for_each_wire_decoded(
+        &mut self,
+        send: Option<usize>,
+        fmt: super::results::encode::WireFormat,
+        mut each: impl FnMut(&Self, &QueryBatch, Option<&WireDecodedBatch<'_>>) -> Result<()>,
+    ) -> Result<usize> {
+        let mut remaining = send.unwrap_or(usize::MAX);
+        let mut ahead = self.ctx.opt.decode_ahead && rayon::current_num_threads() >= 2;
+        let mut first = true;
+        while remaining > 0 && (first || !ahead) {
+            let before = self.ctx.live_bytes();
+            let Some(batch) = self.next_batch_at_most(remaining)? else {
+                return Ok(remaining);
+            };
+            let decoded = batch.wire_decoded(fmt)?;
+            each(self, &batch, decoded.as_ref())?;
+            remaining -= batch.len().min(remaining);
+            if first {
+                first = false;
+                let took = self.ctx.mem_peak().saturating_sub(before);
+                ahead = ahead && self.ctx.memory_remaining() >= took.saturating_mul(2);
+            }
+        }
+        if remaining == 0 {
+            return Ok(remaining);
+        }
+        let mut current = match self.next_batch_at_most(remaining)? {
+            Some(batch) => {
+                let cache = batch.wire_cache(fmt)?;
+                Some((batch, cache))
+            }
+            None => None,
+        };
+        while let Some((batch, cache)) = current.take() {
+            remaining -= batch.len().min(remaining);
+            let next = if remaining > 0 {
+                self.next_batch_at_most(remaining)
+            } else {
+                Ok(None)
+            };
+            let decoded = cache.map(|cache| WireDecodedBatch::new(&batch, cache));
+            match next {
+                Ok(Some(next)) => {
+                    let mut built = None;
+                    let (slot, upcoming, this) = (&mut built, &next, &*self);
+                    let written = rayon::in_place_scope(|scope| {
+                        scope.spawn(move |_| *slot = Some(upcoming.wire_cache(fmt)));
+                        each(this, &batch, decoded.as_ref())
+                    });
+                    drop(decoded);
+                    drop(batch);
+                    written?;
+                    let cache = built.expect("the wire decoding task ran")?;
                     current = Some((next, cache));
                 }
                 Ok(None) => each(self, &batch, decoded.as_ref())?,

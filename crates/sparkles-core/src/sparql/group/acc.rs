@@ -1521,6 +1521,63 @@ impl Running {
         if matches!(agg.func, AggregateFunction::Sum | AggregateFunction::Avg)
             && let Some(sum_budget) = budget.sum_budget()
         {
+            if let Arg::Column(values) = batch.arg {
+                let mut base = start;
+                while base < slots.len() {
+                    ctx.check()?;
+                    let end = slots.len().min(base + 1024);
+                    for (&slot, &id) in slots[base..end].iter().zip(&values[base..end]) {
+                        let state = &mut states[slot as usize];
+                        match (id.tag(), &mut *state) {
+                            (
+                                Tag::Int,
+                                AggState::Sum {
+                                    acc: SumAcc::Int { sum, min, max },
+                                    rows,
+                                    deferred: false,
+                                    ..
+                                },
+                            ) => {
+                                let x = id.as_i64();
+                                if let Some(s) = sum.checked_add(x) {
+                                    *sum = s;
+                                    if x >= 0 {
+                                        if s > *max {
+                                            *max = s;
+                                        }
+                                    } else if s < *min {
+                                        *min = s;
+                                    }
+                                    *rows += 1;
+                                    continue;
+                                }
+                            }
+                            (
+                                Tag::Double,
+                                AggState::Sum {
+                                    acc: SumAcc::Double(d),
+                                    rows,
+                                    deferred: false,
+                                    ..
+                                },
+                            ) => {
+                                *d = *d + Double::from(id.as_f64());
+                                *rows += 1;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        if state.sum_deferred()
+                            || !state.add_admitted(ctx, agg, Some(id), sum_budget)?
+                        {
+                            sum_budget.defer(ctx, slot, Some(id))?;
+                            state.defer_sum();
+                        }
+                    }
+                    base = end;
+                }
+                return Ok(());
+            }
             for (row, &slot) in slots.iter().enumerate().skip(start) {
                 if (row - start).is_multiple_of(1024) {
                     ctx.check()?;
@@ -1678,31 +1735,37 @@ impl Accumulator for Running {
                         promoted_at = Some(0);
                     }
                 } else if let Arg::Column(values) = batch.arg {
-                    for (row, (&slot, &id)) in slots.iter().zip(values).enumerate() {
-                        if row.is_multiple_of(1024) {
-                            ctx.check()?;
-                        }
-                        if id.tag() == Tag::Int {
-                            let x = id.as_i64();
-                            let entry = &mut sums[slot as usize];
-                            if let Some(s) = entry.sum.checked_add(x) {
-                                entry.sum = s;
-                                if x >= 0 {
-                                    if s > entry.max {
-                                        entry.max = s;
+                    let mut base = 0usize;
+                    'int_chunks: while base < slots.len() {
+                        ctx.check()?;
+                        let end = slots.len().min(base + 1024);
+                        for (offset, (&slot, &id)) in
+                            slots[base..end].iter().zip(&values[base..end]).enumerate()
+                        {
+                            if id.tag() == Tag::Int {
+                                let x = id.as_i64();
+                                let entry = &mut sums[slot as usize];
+                                if let Some(s) = entry.sum.checked_add(x) {
+                                    entry.sum = s;
+                                    if x >= 0 {
+                                        if s > entry.max {
+                                            entry.max = s;
+                                        }
+                                    } else if s < entry.min {
+                                        entry.min = s;
                                     }
-                                } else if s < entry.min {
-                                    entry.min = s;
+                                    entry.rows += 1;
+                                    continue;
                                 }
-                                entry.rows += 1;
-                                continue;
                             }
+                            let row = base + offset;
+                            if row > 0 {
+                                self.any_nonempty = true;
+                            }
+                            promoted_at = Some(row);
+                            break 'int_chunks;
                         }
-                        if row > 0 {
-                            self.any_nonempty = true;
-                        }
-                        promoted_at = Some(row);
-                        break;
+                        base = end;
                     }
                     if promoted_at.is_none() {
                         self.any_nonempty = true;
@@ -2064,12 +2127,13 @@ impl Accumulator for Running {
                         continue;
                     }
                     let fm = if is_avg {
-                        let scratch =
-                            if avg_fixed_integer(i128::from(entry.sum), entry.rows).is_none() {
-                                FIXED_AVG_SCRATCH_BYTES
-                            } else {
-                                0
-                            };
+                        let scratch = if total.scratch < FIXED_AVG_SCRATCH_BYTES
+                            && avg_fixed_integer(i128::from(entry.sum), entry.rows).is_none()
+                        {
+                            FIXED_AVG_SCRATCH_BYTES
+                        } else {
+                            0
+                        };
                         FinishMemory {
                             retained: 256,
                             scratch,
@@ -2369,26 +2433,30 @@ impl Running {
         let mut promoted_at = None;
         if let RunningStorage::DoubleSum(sums) = &mut self.storage {
             if let Arg::Column(values) = batch.arg {
-                for row in start..slots.len() {
-                    if (row - start).is_multiple_of(1024) {
-                        ctx.check()?;
+                let mut base = start;
+                'double_chunks: while base < slots.len() {
+                    ctx.check()?;
+                    let end = slots.len().min(base + 1024);
+                    for (offset, (&slot, &id)) in
+                        slots[base..end].iter().zip(&values[base..end]).enumerate()
+                    {
+                        let entry = &mut sums[slot as usize];
+                        match id.tag() {
+                            Tag::Double => {
+                                entry.sum += id.as_f64();
+                                entry.rows += 1;
+                            }
+                            Tag::Int if entry.rows > 0 => {
+                                entry.sum += id.as_i64() as f64;
+                                entry.rows += 1;
+                            }
+                            _ => {
+                                promoted_at = Some(base + offset);
+                                break 'double_chunks;
+                            }
+                        }
                     }
-                    let id = values[row];
-                    let entry = &mut sums[slots[row] as usize];
-                    match id.tag() {
-                        Tag::Double => {
-                            entry.sum += id.as_f64();
-                            entry.rows += 1;
-                        }
-                        Tag::Int if entry.rows > 0 => {
-                            entry.sum += id.as_i64() as f64;
-                            entry.rows += 1;
-                        }
-                        _ => {
-                            promoted_at = Some(row);
-                            break;
-                        }
-                    }
+                    base = end;
                 }
                 if promoted_at.is_none() {
                     self.any_nonempty = true;

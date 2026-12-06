@@ -2568,6 +2568,9 @@ fn metadata_counts(c: &super::stats::Counts, vars: &[VarId], naggs: usize) -> Ta
         }
     }
     t.len = c.counts.len();
+    if let Some(&key) = vars.first() {
+        t.sorted.push(key);
+    }
     t
 }
 
@@ -2588,6 +2591,9 @@ fn group_count_scan(ctx: &Ctx, spec: &ScanSpec, vars: &[VarId], naggs: usize) ->
         for a in 0..naggs {
             t.cols[1 + a] = cnt.clone();
         }
+    }
+    if let Some(&key) = vars.first() {
+        t.sorted.push(key);
     }
     Ok(t)
 }

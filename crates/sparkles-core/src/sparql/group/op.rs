@@ -546,13 +546,18 @@ impl Grouping {
             EagerCheck::Off => ctx.check_rows(next)?,
             EagerCheck::RowsOnly | EagerCheck::Full => ctx.check_output_rows(next)?,
         }
-        let overlap = if self.memory.charge.is_some() {
-            self.insert_overlap_bytes(key.len())
-        } else {
-            0
-        };
-        let _overlap = if overlap > 0 {
-            Some(self.memory.charge_scratch(ctx, overlap)?)
+        let _overlap = if self.memory.charge.is_some() {
+            let overlap = self.insert_overlap_bytes(key.len());
+            let need = self
+                .memory
+                .bytes
+                .saturating_add(self.per_group)
+                .saturating_add(overlap);
+            if overlap > 0 && need > self.memory.reserved {
+                Some(self.memory.charge_scratch(ctx, overlap)?)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -613,21 +618,24 @@ impl Grouping {
             slots.resize(table.len, 0);
         } else if let [Some(column)] = self.keys.as_slice() {
             let column = &table.cols[*column];
-            for (row, &id) in column.iter().enumerate() {
-                if row.is_multiple_of(1024) {
-                    ctx.check()?;
-                    if self.eager == EagerCheck::Full && row.is_multiple_of(65_536) {
-                        ctx.check_output(self.groups, width)?;
-                    }
+            let mut base = 0;
+            while base < column.len() {
+                ctx.check()?;
+                if self.eager == EagerCheck::Full && base.is_multiple_of(65_536) {
+                    ctx.check_output(self.groups, width)?;
                 }
-                let found = match &self.index {
-                    Index::One(index) => index.get(&id).copied(),
-                    Index::Many(_) => unreachable!("a one-key index"),
-                };
-                slots.push(match found {
-                    Some(group) => group,
-                    None => self.place(ctx, &[id])?,
-                });
+                let end = column.len().min(base + 1024);
+                for &id in &column[base..end] {
+                    let found = match &self.index {
+                        Index::One(index) => index.get(&id).copied(),
+                        Index::Many(_) => unreachable!("a one-key index"),
+                    };
+                    slots.push(match found {
+                        Some(group) => group,
+                        None => self.place(ctx, &[id])?,
+                    });
+                }
+                base = end;
             }
         } else {
             let mut key = vec![Id::UNDEF; self.keys.len()];
@@ -690,21 +698,27 @@ impl Grouping {
             table
         };
         // Expression arguments are evaluated once per batch into charged columns.
-        let _scratch = ctx.charge(
-            self.sources
-                .iter()
-                .filter(|source| matches!(source, Source::Expr(_)))
-                .count() as u64
-                * (table.len as u64 * 8 + 64),
-        )?;
-        let computed = self
+        let expr_count = self
             .sources
             .iter()
-            .map(|source| match source {
-                Source::Expr(expr) => compute_column(ctx, table, expr, report).map(Some),
-                _ => Ok(None),
-            })
-            .collect::<Result<Vec<Option<Vec<Id>>>>>()?;
+            .filter(|source| matches!(source, Source::Expr(_)))
+            .count();
+        let _scratch = if expr_count > 0 {
+            Some(ctx.charge(expr_count as u64 * (table.len as u64 * 8 + 64))?)
+        } else {
+            None
+        };
+        let computed = if expr_count > 0 {
+            self.sources
+                .iter()
+                .map(|source| match source {
+                    Source::Expr(expr) => compute_column(ctx, table, expr, report).map(Some),
+                    _ => Ok(None),
+                })
+                .collect::<Result<Vec<Option<Vec<Id>>>>>()?
+        } else {
+            Vec::new()
+        };
         self.fold_computed(ctx, table, &slots, &computed)
     }
 
@@ -737,8 +751,9 @@ impl Grouping {
                 Ok(RowIndex::new(slots, self.groups))
             })
             .transpose()?;
-        for (a, values) in computed.iter().enumerate() {
+        for a in 0..self.sources.len() {
             ctx.check()?;
+            let values = computed.get(a).and_then(Option::as_deref);
             let arg = match (&self.sources[a], values) {
                 (_, Some(values)) => Arg::Column(values),
                 (Source::Star | Source::Rows, _) => Arg::Star,
@@ -766,6 +781,7 @@ impl Grouping {
                     weights: None,
                     base,
                 };
+                let old_gb = self.accs[a].group_bytes();
                 if self.query.is_some() {
                     let mut budget = BatchBudget::SpillSum(SumBudget {
                         memory: &mut self.memory,
@@ -780,7 +796,9 @@ impl Grouping {
                 }
                 ctx.check()?;
                 let _ = self.accs[a].take_growth();
-                self.per_group = group_bytes_per_entry(self.keys.len(), &self.accs);
+                if self.accs[a].group_bytes() != old_gb {
+                    self.per_group = group_bytes_per_entry(self.keys.len(), &self.accs);
+                }
                 base = end;
                 if base >= slots.len() {
                     break;
