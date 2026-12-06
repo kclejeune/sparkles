@@ -3961,10 +3961,25 @@ other contexts drop their links from cleared contexts and keep what they take fr
 index, which is rebuilt from the axioms on every run. A negative existential restriction
 that an edit adds or removes has its filler among the changed parts, so every context
 that takes it from the index is cleared, and a kept context renumbers the disjointness
-sets it meets only when the run's sets differ from the last run's (item 1256). A change to the property
-hierarchy, chains, reflexivity or ranges saturates everything again, and so does a
-change to an axiom with an individual, a data property, a datatype, a key or a self
-restriction. So does any change after a run that marked the real contexts, which
+sets it meets only when the run's sets differ from the last run's (item 1256).
+
+An edit that only adds OWL 2 EL axioms to a run whose contexts converged under the
+OWL 2 EL rules clears no context, since those rules are monotone and every conclusion a
+kept context holds stays valid. The run compares the rules of the last index with the
+new one, or reads them from the index patch, and seeds only the kept contexts that the
+new rules reach with the conclusions those rules give, which the saturation then
+completes. This differential saturation covers added subsumptions, conjunctions and
+existential restrictions, disjointness, and additions to the property hierarchy, chains,
+transitivity, reflexivity, ranges, nominals, keys and self restrictions, when every
+chain still meets the range restriction of OWL 2 EL Profiles §2.2.6. The run admits
+its comparison, its seeding plan and the growth of the kept contexts on the memory
+budget before it allocates them. A removal, an added axiom outside OWL 2 EL, a chain
+that breaks the range restriction, a new index that lacks a rule of the last one, or a
+seeding that the memory budget refuses takes the invalidation above or starts the run
+again. Outside differential saturation, a change to the property hierarchy, chains,
+reflexivity or ranges saturates everything again, and so does a change to an axiom
+with an individual, a data property, a datatype, a key or a self restriction.
+So does any change after a run that marked the real contexts, which
 merges, worlds, keys and the facts of universal roles tie together in ways the
 invalidation does not follow, and a
 run after a run that stopped before its saturation ended. A run that stops later keeps

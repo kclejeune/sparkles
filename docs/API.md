@@ -2503,8 +2503,11 @@ at a later commit gives the kept classifier the axioms that changed, computing e
 assertion deltas from the commit log with a full-scan fallback when mapping inputs or
 unmapped triples change and reusing the cached terminology across assertion-only commits,
 so that it saturates again only the classes those axioms can reach, and
-`stats.incremental` says so. A change to the property hierarchy, chains, reflexivity or
-ranges, or to an axiom with a data property or datatype, saturates everything again. The
+`stats.incremental` says so. An edit that only adds OWL 2 EL axioms, including additions
+to the property hierarchy, chains, reflexivity and ranges, keeps every saturated class and
+continues the saturation from the new rules alone. A removal from the property hierarchy,
+chains, reflexivity or ranges, or a change to an axiom with a data property or datatype,
+saturates everything again. The
 kept state costs memory for the time the dataset is open, about 115 MB estimated and
 190 MB resident for GO, and it is dropped after a run whose estimate passes one gigabyte,
 evicting least-recently-used slots across the four slots when their combined retained

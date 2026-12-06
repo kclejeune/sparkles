@@ -10836,76 +10836,42 @@ impl Saturation {
             let any_chains = !new.chains.is_empty() || r.has_chains();
             let any_ranges = !new.ax.ranges.is_empty() || r.has_ranges();
             if any_chains && any_ranges {
-                let mut all_chains: Vec<&AxiomKind> = Vec::new();
-                for (i, &k) in axioms.iter().enumerate() {
-                    if i.is_multiple_of(retained_norm::POLL_STEP) {
-                        poll(limits)?;
-                    }
-                    if !is_outside.and_then(|o| o.get(i).copied()).unwrap_or(false)
-                        && matches!(
-                            k,
-                            AxiomKind::SubObjectPropertyOf(
-                                SubObjectPropertyExpression::Chain(_),
-                                _
-                            )
-                        )
-                        && !index::top_inclusion(k)
-                    {
-                        all_chains.push(k);
-                    }
-                }
-                if !all_chains.is_empty() {
-                    if let Some(b) = &budget {
-                        let live = self
-                            .interner
-                            .bytes()
-                            .checked_add(new.ax.bytes())
-                            .and_then(|n| n.checked_add(vec_bytes(&all_chains)))
-                            .ok_or_else(overflow)?;
-                        b.refresh_base(live)?;
-                        let mut scratch = BuildScratch {
-                            guard: b.scratch_guard(),
-                            limits,
-                        };
-                        let missing = check_chain_ranges(
-                            axioms,
-                            |i, _| is_outside.and_then(|o| o.get(i).copied()).unwrap_or(false),
-                            &all_chains,
-                            false,
-                            &mut scratch,
-                        )?;
-                        if missing.iter().any(Option::is_some) {
-                            return Ok(None);
+                // The chain list is admitted as it grows and stays reserved through the
+                // check, so its growth, including the overlap of its old and new buffers,
+                // is counted before it is allocated.
+                let holds = if let Some(b) = &budget {
+                    let live = self
+                        .interner
+                        .bytes()
+                        .checked_add(new.ax.bytes())
+                        .ok_or_else(overflow)?;
+                    b.refresh_base(live)?;
+                    let mut scratch = BuildScratch {
+                        guard: b.scratch_guard(),
+                        limits,
+                    };
+                    chain_ranges_hold(axioms, is_outside, &mut scratch)?
+                } else {
+                    struct NoBudget<'a>(&'a Limits);
+                    impl ScratchBudget for NoBudget<'_> {
+                        fn poll(&self) -> Result<(), Error> {
+                            poll(self.0)
                         }
-                    } else {
-                        struct NoBudget<'a>(&'a Limits);
-                        impl ScratchBudget for NoBudget<'_> {
-                            fn poll(&self) -> Result<(), Error> {
-                                poll(self.0)
-                            }
-                            fn grow(&mut self, _delta: usize) -> Result<(), Error> {
-                                Ok(())
-                            }
-                            fn release(&mut self, _less: usize) {}
-                            fn overflow(&self) -> Error {
-                                Error::Memory {
-                                    limit: self.0.max_memory.unwrap_or(usize::MAX),
-                                    used: usize::MAX,
-                                }
+                        fn grow(&mut self, _delta: usize) -> Result<(), Error> {
+                            Ok(())
+                        }
+                        fn release(&mut self, _less: usize) {}
+                        fn overflow(&self) -> Error {
+                            Error::Memory {
+                                limit: self.0.max_memory.unwrap_or(usize::MAX),
+                                used: usize::MAX,
                             }
                         }
-                        let mut scratch = NoBudget(limits);
-                        let missing = check_chain_ranges(
-                            axioms,
-                            |i, _| is_outside.and_then(|o| o.get(i).copied()).unwrap_or(false),
-                            &all_chains,
-                            false,
-                            &mut scratch,
-                        )?;
-                        if missing.iter().any(Option::is_some) {
-                            return Ok(None);
-                        }
                     }
+                    chain_ranges_hold(axioms, is_outside, &mut NoBudget(limits))?
+                };
+                if !holds {
+                    return Ok(None);
                 }
             }
             if !new.chains.is_empty() {
@@ -14465,6 +14431,8 @@ impl Saturation {
             }));
         }
         let compared = if use_additive_diff {
+            #[cfg(test)]
+            retained_norm::DIFF_ADDITIVE_ENTERED.with(|c| c.set(c.get() + 1));
             stats.incremental = true;
             self.last_roots = Vec::new();
             let live_base = rebuilt_ix_bytes
@@ -14624,6 +14592,34 @@ impl Saturation {
                         .collect();
                 }
             }
+            // The roots whose contexts never started, such as the classes the edit
+            // introduces, are listed before the seeds commit: seeding starts no context,
+            // and the list is admitted on the budget, where it overlaps the seed plan.
+            let not_started = |r: Ex| {
+                !self
+                    .ctx
+                    .get(r as usize)
+                    .and_then(|c| c.get())
+                    .is_some_and(|c| c.started.load(Ordering::Relaxed))
+            };
+            let mut new_root_count = 0usize;
+            for (i, &r) in roots.iter().enumerate() {
+                if i.is_multiple_of(POLL_INVALIDATE) {
+                    poll(limits)?;
+                }
+                if not_started(r) {
+                    new_root_count += 1;
+                }
+            }
+            budget.reserve_vec(&mut diff_new_roots, new_root_count)?;
+            for (i, &r) in roots.iter().enumerate() {
+                if i.is_multiple_of(POLL_INVALIDATE) {
+                    poll(limits)?;
+                }
+                if not_started(r) {
+                    diff_new_roots.push(r);
+                }
+            }
             let outcome = diff_el::seed_monotone_diff(
                 &mut self.ctx,
                 &ix,
@@ -14637,19 +14633,6 @@ impl Saturation {
             diff_seed_count = outcome.seed_count;
             normalized_peak = normalized_peak.max(budget.peak());
             drop(diff);
-            for (i, &r) in roots.iter().enumerate() {
-                if i.is_multiple_of(POLL_INVALIDATE) {
-                    poll(limits)?;
-                }
-                let started = self
-                    .ctx
-                    .get(r as usize)
-                    .and_then(|c| c.get())
-                    .is_some_and(|c| c.started.load(Ordering::Relaxed));
-                if !started {
-                    diff_new_roots.push(r);
-                }
-            }
             #[cfg(test)]
             retained_norm::DIFF_ADDITIVE_RUNS.with(|c| c.set(c.get() + 1));
             poll(limits)?;
@@ -23632,6 +23615,43 @@ fn push_direct_range<'a>(
 }
 
 type MissingRange<'a> = (&'a ClassExpression, &'a str, &'a str);
+
+/// Whether every held role chain of `axioms` satisfies OWL 2 Profiles §2.2.6 for an
+/// additive EL+ edit ([`check_chain_ranges`]). The list of chains grows on `budget`
+/// with [`vec_reserve`] and stays charged to it through the check.
+fn chain_ranges_hold(
+    axioms: &[&AxiomKind],
+    is_outside: Option<&[bool]>,
+    budget: &mut impl ScratchBudget,
+) -> Result<bool, Error> {
+    let mut all_chains: Vec<&AxiomKind> = Vec::new();
+    for (i, &k) in axioms.iter().enumerate() {
+        if i.is_multiple_of(retained_norm::POLL_STEP) {
+            budget.poll()?;
+        }
+        if !is_outside.and_then(|o| o.get(i).copied()).unwrap_or(false)
+            && matches!(
+                k,
+                AxiomKind::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(_), _)
+            )
+            && !index::top_inclusion(k)
+        {
+            vec_reserve(&mut all_chains, 1, budget)?;
+            all_chains.push(k);
+        }
+    }
+    if all_chains.is_empty() {
+        return Ok(true);
+    }
+    let missing = check_chain_ranges(
+        axioms,
+        |i, _| is_outside.and_then(|o| o.get(i).copied()).unwrap_or(false),
+        &all_chains,
+        false,
+        budget,
+    )?;
+    Ok(!missing.iter().any(Option::is_some))
+}
 
 /// Checks OWL 2 Profiles §2.2.6 for each candidate chain in `chains`, resolving
 /// inherited ranges only for properties reachable from candidate chains' superproperties

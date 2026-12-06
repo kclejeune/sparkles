@@ -588,6 +588,34 @@ pub(super) fn diff_indices(
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether the seeding scan is expanding a new existential rule over the
+    /// predecessors of its filler, so that a test can cancel at a poll inside that loop.
+    pub(super) static IN_FAN_IN_SCAN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Marks the predecessor expansion of a new existential rule for [`IN_FAN_IN_SCAN`]
+/// until it drops.
+#[cfg(test)]
+struct FanInScan;
+
+#[cfg(test)]
+impl FanInScan {
+    fn enter() -> Self {
+        IN_FAN_IN_SCAN.with(|c| c.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for FanInScan {
+    fn drop(&mut self) {
+        IN_FAN_IN_SCAN.with(|c| c.set(false));
+    }
+}
+
 /// Output of [`seed_monotone_diff`]: unique target contexts seeded and total queued
 /// conclusions pushed into their to-do lists.
 pub(super) struct SeedOutcome {
@@ -780,7 +808,8 @@ pub(super) fn seed_monotone_diff(
                              prop_adds: &mut Vec<(Ex, Role, Ex)>,
                              hit_disj_sets: &mut Vec<u32>,
                              matched_disj: &mut bool,
-                             budget: &mut DiffBudget<'_>|
+                             budget: &mut DiffBudget<'_>,
+                             tick: &mut dyn FnMut(usize) -> Result<(), Error>|
              -> Result<(), Error> {
                 if !told_sorted.is_empty() {
                     for &(_, rhs) in range_by_first(&told_sorted, s, |p| p.0) {
@@ -801,9 +830,15 @@ pub(super) fn seed_monotone_diff(
                         if !st.props.contains(&(role, x)) {
                             budget.push_vec(prop_adds, (me, role, x))?;
                         }
+                        #[cfg(test)]
+                        let _fan_in = FanInScan::enter();
                         for (r, srcs) in &st.back {
+                            tick(1)?;
                             if ix.roles.sub(*r, role) {
+                                // A hub filler can have many predecessors, so each one
+                                // visited counts toward the next cancellation poll.
                                 for &src in &srcs.list {
+                                    tick(1)?;
                                     budget.push_vec(concls, (src, Concl::Sub(x)))?;
                                 }
                             }
@@ -842,6 +877,7 @@ pub(super) fn seed_monotone_diff(
                                 &mut hit_disj_sets,
                                 &mut matched_disj,
                                 budget,
+                                &mut tick,
                             )?;
                         }
                     }
@@ -857,6 +893,7 @@ pub(super) fn seed_monotone_diff(
                                 &mut hit_disj_sets,
                                 &mut matched_disj,
                                 budget,
+                                &mut tick,
                             )?;
                         }
                     }
@@ -1062,7 +1099,17 @@ pub(super) fn seed_monotone_diff(
             return true;
         }
         if st.bottom {
-            return false;
+            // A bottom context answers a new backward link `Back(e, r)` with `Sub(BOTTOM)`
+            // to `e`, so it keeps that link (for example when a range edit points an
+            // existing successor at a conjunction that is already unsatisfiable). Every
+            // other conclusion is already held by a bottom context.
+            return match concl {
+                Concl::Back(e, r) => !st
+                    .back
+                    .iter()
+                    .any(|(br, srcs)| *br == r && srcs.list.contains(&e)),
+                _ => false,
+            };
         }
         match concl {
             Concl::Sub(d) => !st.subs.contains(&d),
@@ -1178,14 +1225,27 @@ pub(super) fn seed_monotone_diff(
         }
     };
 
-    for &(e, s, x) in &prop_adds {
+    // Each context's batch of new property rules grows `st.props` with one reservation,
+    // which is the growth that phase 2a admitted (`vec_growth` of the whole batch), so
+    // pushing the entries one at a time never doubles past the admitted capacity.
+    let mut i = 0;
+    while i < prop_adds.len() {
+        let e = prop_adds[i].0;
+        let mut j = i + 1;
+        while j < prop_adds.len() && prop_adds[j].0 == e {
+            j += 1;
+        }
         if let Some(c) = ctx[e as usize].get_mut() {
             let st = c.st.get_mut();
-            if !st.props.contains(&(s, x)) {
-                st.props.push((s, x));
+            st.props.reserve(j - i);
+            for &(_, s, x) in &prop_adds[i..j] {
+                if !st.props.contains(&(s, x)) {
+                    st.props.push((s, x));
+                }
             }
             mark_mod(e, modified_atomics);
         }
+        i = j;
     }
     for &(e, set_id, member) in &disj_adds {
         if let Some(c) = ctx[e as usize].get_mut() {

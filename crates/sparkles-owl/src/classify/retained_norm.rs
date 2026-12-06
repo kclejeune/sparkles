@@ -98,6 +98,10 @@ thread_local! {
     /// Total existing contexts seeded by differential additive EL+ saturation on this thread.
     pub(super) static DIFF_ADDITIVE_SEEDED: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// The kept runs on this thread that entered differential additive EL+ saturation,
+    /// counted before its first poll, so that a test sees which path a stopped run took.
+    pub(super) static DIFF_ADDITIVE_ENTERED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// What [`PREMISE`] records of a normalization of premises.
