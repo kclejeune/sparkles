@@ -777,7 +777,9 @@ pub(super) fn build_with_retained(
             return Err(Halt::Memory(bytes));
         }
         // owl:Nothing and owl:Thing first, then the classes, which are in IRI order
-        let mut bottom = vec![Class::nothing(), Class::thing()];
+        let mut bottom = Vec::with_capacity(classes.len().saturating_add(2));
+        bottom.push(Class::nothing());
+        bottom.push(Class::thing());
         bottom.extend(
             super::par_map(&classes, threads, super::MIN_CLASSES, |_, chunk| {
                 chunk.iter().map(|(c, _)| (*c).clone()).collect::<Vec<_>>()

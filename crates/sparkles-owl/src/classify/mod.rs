@@ -1297,7 +1297,11 @@ struct IncompleteAdmission {
     /// shared live-memory ledger coordinated with the originating [`Saturation`]'s query cache
     query_ledger: std::sync::Arc<query::SharedQueryLedger>,
     /// baseline `stats.memory` captured when this admission handle was established
+    /// (excluding any already-leased shared taxonomy snapshot)
     initial_base_memory: usize,
+    /// bytes of an already-leased shared taxonomy snapshot included in `stats.memory`
+    /// that must not be re-charged against the work budget
+    shared_taxonomy_memory: usize,
 }
 
 impl IncompleteAdmission {
@@ -1312,6 +1316,7 @@ impl IncompleteAdmission {
     ) -> Result<usize, Error> {
         let used = stats
             .memory
+            .saturating_sub(self.shared_taxonomy_memory)
             .saturating_sub(self.incomplete_memory)
             .saturating_add(bytes);
         let peak = used.saturating_add(beside);
@@ -1345,18 +1350,25 @@ impl IncompleteAdmission {
 
     fn record_beside(&mut self, stats: &mut Stats, bytes: usize, used: usize, beside: usize) {
         self.incomplete_memory = bytes;
-        stats.memory = used;
+        stats.memory = used.saturating_add(self.shared_taxonomy_memory);
         let cache_live = self.query_ledger.cache_live();
-        stats.peak_memory = stats
-            .peak_memory
-            .max(used.saturating_add(beside).saturating_add(cache_live));
+        stats.peak_memory = stats.peak_memory.max(
+            stats
+                .memory
+                .saturating_add(beside)
+                .saturating_add(cache_live),
+        );
         self.query_ledger
             .set_admitted_extra(used.saturating_sub(self.initial_base_memory));
     }
 
     fn rollback_extra(&self, stats: &Stats) {
-        self.query_ledger
-            .set_admitted_extra(stats.memory.saturating_sub(self.initial_base_memory));
+        self.query_ledger.set_admitted_extra(
+            stats
+                .memory
+                .saturating_sub(self.shared_taxonomy_memory)
+                .saturating_sub(self.initial_base_memory),
+        );
     }
 }
 
@@ -1368,7 +1380,11 @@ impl AdmittedClassification {
         query_ledger: std::sync::Arc<query::SharedQueryLedger>,
     ) -> Self {
         let incomplete_memory = Classification::incomplete_vec_bytes(&classification.incomplete);
-        let initial_base_memory = classification.stats.memory;
+        let shared_taxonomy_memory = classification.shared_taxonomy_bytes();
+        let initial_base_memory = classification
+            .stats
+            .memory
+            .saturating_sub(shared_taxonomy_memory);
         Self {
             classification,
             limits,
@@ -1377,6 +1393,7 @@ impl AdmittedClassification {
                 incomplete_memory,
                 query_ledger,
                 initial_base_memory,
+                shared_taxonomy_memory,
             },
         }
     }
@@ -1558,6 +1575,14 @@ impl Classification {
             .expect("unbounded coverage cannot fail memory admission")
     }
 
+    fn shared_taxonomy_bytes(&self) -> usize {
+        if self.taxonomy.has_shared_memory() {
+            self.stats.taxonomy_memory
+        } else {
+            0
+        }
+    }
+
     fn cover_with_admission(
         &mut self,
         axioms: &[&AxiomKind],
@@ -1613,7 +1638,11 @@ impl Classification {
         // holds (including any live query cache on the originating `Saturation`), against
         // the run's limit and the pool's grant, before each growth. They raise the run's
         // peak and leave its held estimate as it was.
-        let held = self.stats.memory;
+        let shared_tax = admission.as_ref().map_or_else(
+            || self.shared_taxonomy_bytes(),
+            |a| a.shared_taxonomy_memory,
+        );
+        let held = self.stats.memory.saturating_sub(shared_tax);
         let initial_base = admission.as_ref().map_or(held, |a| a.initial_base_memory);
         let ledger = admission.as_ref().map(|a| a.query_ledger.clone());
         let prev_extra = held.saturating_sub(initial_base);
@@ -1714,7 +1743,9 @@ impl Classification {
         if let Some(a) = admission.as_deref_mut() {
             a.paid_memory = paid.get();
             self.stats.peak_memory = self.stats.peak_memory.max(
-                held.saturating_add(meter.peak())
+                self.stats
+                    .memory
+                    .saturating_add(meter.peak())
                     .saturating_add(max_cache_seen.get()),
             );
         }
@@ -5847,9 +5878,13 @@ impl Saturation {
                     .stats
                     .memory
                     .saturating_sub(freed_norm);
-                self.query_budget
-                    .update_base_memory(admitted.classification.stats.memory);
-                admitted.admission.initial_base_memory = admitted.classification.stats.memory;
+                let work_base = admitted
+                    .classification
+                    .stats
+                    .memory
+                    .saturating_sub(admitted.admission.shared_taxonomy_memory);
+                self.query_budget.update_base_memory(work_base);
+                admitted.admission.initial_base_memory = work_base;
                 cov_res = self.cover_incremental(&mut admitted, axioms, changes, None, 0, limits);
             }
             if let Err(e) = cov_res {
@@ -5865,7 +5900,11 @@ impl Saturation {
                 .memory
                 .saturating_sub(prev_cov_bytes);
         }
-        let final_base = admitted.classification.stats.memory;
+        let final_base = admitted
+            .classification
+            .stats
+            .memory
+            .saturating_sub(admitted.admission.shared_taxonomy_memory);
         self.query_budget.update_base_memory(final_base);
         admitted.admission.initial_base_memory = final_base;
         ledger.set_admitted_extra(0);
@@ -5940,10 +5979,12 @@ impl Saturation {
                     .stats
                     .memory
                     .saturating_sub(prev_cov_bytes);
+                let work_base_held =
+                    base_held.saturating_sub(admitted.admission.shared_taxonomy_memory);
                 let paid = std::cell::Cell::new(admitted.admission.paid_memory);
                 let refused = std::cell::Cell::new(None);
                 let admit = |ledger_live: usize| {
-                    let used = base_held.saturating_add(ledger_live);
+                    let used = work_base_held.saturating_add(ledger_live);
                     let charge = limits
                         .charge
                         .as_deref()
@@ -6056,10 +6097,11 @@ impl Saturation {
                 drop(prev);
                 drop_prev(admitted);
                 let held = admitted.classification.stats.memory;
+                let work_held = held.saturating_sub(admitted.admission.shared_taxonomy_memory);
                 let paid = std::cell::Cell::new(admitted.admission.paid_memory);
                 let refused = std::cell::Cell::new(None);
                 let admit = |scratch: usize| {
-                    let used = held.saturating_add(scratch);
+                    let used = work_held.saturating_add(scratch);
                     let charge = limits
                         .charge
                         .as_deref()
@@ -15024,8 +15066,12 @@ impl Saturation {
                 || kept_worlds_in_totals > 0
                 || kept_el_aux_in_totals > 0
                 || reseed_real_bytes > 0);
-        let phase1_track_admitted =
-            phase1_has_sheddable_el && (max_memory.is_some() || charge_fn.is_some());
+        let phase1_has_sheddable_cache = self.retained_norm.is_some()
+            || self.cold_norm_attempted
+            || prev_taxonomy.is_some()
+            || self.retained_coverage.is_some();
+        let phase1_track_admitted = (phase1_has_sheddable_el || phase1_has_sheddable_cache)
+            && (max_memory.is_some() || charge_fn.is_some());
         let phase1_mod_slice = if !modified_atomics.is_empty() {
             Some(modified_atomics.as_slice())
         } else if !tax_modified.is_empty() {
@@ -15185,6 +15231,13 @@ impl Saturation {
                     self.el_track_memory_stop =
                         Some(peak_after_pre.max(t.admitted_peak).max(t.paid));
                     return Err(stopped(s));
+                }
+                if phase1_has_sheddable_cache && matches!(s, Stop::Memory { .. }) {
+                    self.accepted_peak = self
+                        .accepted_peak
+                        .max(peak_after_pre)
+                        .max(t.admitted_peak)
+                        .max(t.paid);
                 }
                 #[cfg(test)]
                 if let Some(d) = &dl_run {
@@ -16164,8 +16217,8 @@ impl Saturation {
                         || kept_el_deps_in_totals > 0
                         || kept_worlds_in_totals > 0
                         || kept_el_aux_in_totals > 0);
-                let phase2_track_admitted =
-                    phase2_has_sheddable_el && (max_memory.is_some() || charge_fn.is_some());
+                let phase2_track_admitted = (phase2_has_sheddable_el || phase1_has_sheddable_cache)
+                    && (max_memory.is_some() || charge_fn.is_some());
                 let phase2_mod_slice = if !modified_atomics.is_empty() {
                     Some(modified_atomics.as_slice())
                 } else if !tax_modified.is_empty() {
@@ -16212,6 +16265,13 @@ impl Saturation {
                         self.el_track_memory_stop =
                             Some(pre_round_peak.max(more.admitted_peak).max(more.paid));
                         return Err(stopped(s));
+                    }
+                    if phase1_has_sheddable_cache && matches!(s, Stop::Memory { .. }) {
+                        self.accepted_peak = self
+                            .accepted_peak
+                            .max(pre_round_peak)
+                            .max(more.admitted_peak)
+                            .max(more.paid);
                     }
                     if partial && !disj {
                         halted = Some(stopped(s));
@@ -19322,7 +19382,6 @@ impl Saturation {
         let (taxonomy, tax_bytes, maybe_ret) = built.map_err(|h| {
             self.accepted_peak = self
                 .accepted_peak
-                .max(totals.peak)
                 .max(totals.admitted_peak)
                 .max(tax_peak.get())
                 .max(paid.get());
