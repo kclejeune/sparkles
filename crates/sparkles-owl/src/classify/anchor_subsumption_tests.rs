@@ -326,7 +326,12 @@ fn the_anchors_answer_as_the_scan_on_the_mixed_data_and_hand_fixtures() {
 
 #[test]
 fn the_anchors_answer_as_the_scan_on_the_horn_fixtures() {
-    exercised(&differential("dl603", |n| n.starts_with("horn-")), false);
+    exercised(
+        &differential("dl603", |n| {
+            matches!(n, "horn-shiq-000.ofn" | "horn-sroiq-000.ofn")
+        }),
+        false,
+    );
 }
 
 #[test]

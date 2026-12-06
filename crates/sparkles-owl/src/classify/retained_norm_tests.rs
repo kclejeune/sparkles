@@ -1473,10 +1473,35 @@ fn copying_wide_sets_polls_inside_them() {
         let names: Vec<String> = (0..4100).map(|i| format!(":S{s}x{i}")).collect();
         held.push_str(&format!("\nDisjointClasses({})", names.join(" ")));
     }
-    let (mut sat, _) = kept(&held);
-    let r = sat.retained_norm.take().unwrap();
+    let ks = kinds(&held);
+    let refs: Vec<&AxiomKind> = ks.iter().collect();
+    let mut interner = Interner::new();
+    let mut norm = Normalized::default();
+    let limits = lim(1);
+    normalize_axioms(
+        &refs,
+        0,
+        &vec![false; refs.len()],
+        &mut interner,
+        &mut norm,
+        &limits,
+        None,
+    )
+    .unwrap();
+    let declared = norm.ax.classes.len();
+    let r = retained_norm::RetainedNorm::retain(
+        &norm.ax,
+        declared,
+        &norm.ax.disjoint,
+        &refs,
+        true,
+        &interner,
+        &limits,
+    )
+    .unwrap()
+    .expect("wide disjoint ontology is kept");
     let _polls = retained_norm::Scoped::set(&retained_norm::COPY_POLLS, 0);
-    let ax = r.flatten(&mut sat.interner, &lim(1)).unwrap();
+    let ax = r.flatten(&mut interner, &limits).unwrap();
     assert!(ax.disjoint.len() >= 3);
     let polls = retained_norm::COPY_POLLS.with(|c| c.get());
     assert!(polls >= 2, "{polls} polls over two sets of 4,100 classes");

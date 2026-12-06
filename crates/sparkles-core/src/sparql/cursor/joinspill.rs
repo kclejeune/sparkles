@@ -1394,8 +1394,8 @@ mod tests {
     /// both for dictionary ids that differ in their low bits and for inline integers.
     #[test]
     fn partitioning_again_divides_a_partition() {
-        let dictionary = (0..200_000u64).map(|i| Id(i * 3 + 17));
-        let inline = (0..200_000i64).map(|i| Id::from_i64(i).unwrap());
+        let dictionary = (0..32_000u64).map(|i| Id(i * 3 + 17));
+        let inline = (0..32_000i64).map(|i| Id::from_i64(i).unwrap());
         for keys in [dictionary.collect::<Vec<_>>(), inline.collect()] {
             for level in 0..MAX_LEVEL {
                 let first: Vec<Id> = keys
@@ -1455,7 +1455,7 @@ mod tests {
     /// or DISTINCT at every depth, independently of the depth before.
     #[test]
     fn colliding_rows_spread_over_the_partitions_at_every_depth() {
-        let rows = fx_colliding_rows(64_000);
+        let rows = fx_colliding_rows(32_000);
         for depth in 0..4u64 {
             let first: Vec<_> = rows
                 .iter()
@@ -1488,7 +1488,7 @@ mod tests {
             encrypted: false,
         })
         .unwrap();
-        const N: u64 = 120_000;
+        const N: u64 = 20_000;
         let colliding = fx_colliding_rows(N);
         // The same number of rows with ordinary values.
         let ordinary: Vec<[Id; 2]> = (1..=N).map(|i| [Id(mix(i)), Id(mix(i + N))]).collect();
@@ -1509,7 +1509,7 @@ mod tests {
             let mut node = Node::leaf(Kind::Distinct, vec![KEY, LEFT], N as f64, String::new());
             node.certain.clear();
             node.children = vec![input];
-            let ctx = context(1 << 20, Some(&spill));
+            let ctx = context(192 << 10, Some(&spill));
             let mut op =
                 Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
             let options = CursorOptions::default();

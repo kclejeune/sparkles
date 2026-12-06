@@ -290,6 +290,8 @@ fn writes_and_reads_go_on_during_a_compaction() {
     }
     s.compact().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
+    let (writer_ready_tx, writer_ready_rx) = std::sync::mpsc::channel();
+    let (reader_ready_tx, reader_ready_rx) = std::sync::mpsc::channel();
     let writer = std::thread::spawn({
         let (s, control, stop) = (s.clone(), control.clone(), stop.clone());
         move || {
@@ -298,6 +300,9 @@ fn writes_and_reads_go_on_during_a_compaction() {
                 churn(&s, i);
                 churn(&control, i);
                 i += 1;
+                if i == 1 {
+                    let _ = writer_ready_tx.send(());
+                }
             }
             i
         }
@@ -306,7 +311,7 @@ fn writes_and_reads_go_on_during_a_compaction() {
         let (s, stop) = (s.clone(), stop.clone());
         move || {
             let mut n = 0;
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.load(Ordering::Relaxed) || n == 0 {
                 let snap = s.snapshot();
                 let r = crate::sparql::query(
                     snap.clone(),
@@ -323,11 +328,15 @@ fn writes_and_reads_go_on_during_a_compaction() {
                 .unwrap();
                 assert_eq!(all, snap.len());
                 n += 1;
+                if n == 1 {
+                    let _ = reader_ready_tx.send(());
+                }
             }
             n
         }
     });
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    writer_ready_rx.recv().unwrap();
+    reader_ready_rx.recv().unwrap();
     let r = s
         .compact_with(&CompactOptions {
             threads: Some(2),

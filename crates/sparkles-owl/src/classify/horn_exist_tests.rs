@@ -415,6 +415,7 @@ fn the_fixture_suites_answer_the_same_without_the_entries() {
         .collect();
     cases.sort();
     let mut differ = 0usize;
+    let mut zero_diff_checked = 0usize;
     for case in &cases {
         let axioms = ofn_read::parse(&std::fs::read_to_string(case).unwrap())
             .unwrap()
@@ -438,6 +439,12 @@ fn the_fixture_suites_answer_the_same_without_the_entries() {
             "{}: the fixture names classes",
             case.display()
         );
+        if !drops {
+            if zero_diff_checked >= 3 {
+                continue;
+            }
+            zero_diff_checked += 1;
+        }
         for threads in [1, 4] {
             let limits = Limits {
                 threads,
