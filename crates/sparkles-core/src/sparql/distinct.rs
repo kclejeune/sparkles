@@ -25,7 +25,7 @@ use super::ctx::{Charge, Ctx};
 use super::exec::{PAR_MIN_LEN, PAR_THRESHOLD, values_leaf};
 use super::join::hash;
 use super::plan::Node;
-use super::table::Table;
+use super::table::{Table, VarId};
 use crate::error::{Error, Result};
 use crate::id::Id;
 use hashbrown::HashTable;
@@ -277,6 +277,221 @@ impl Kept<'_> {
 /// A numbered `DISTINCT` below an `ORDER BY` adds each kept row's 0-based first-occurrence
 /// index in `t` as its final column. When in-memory deduplication hits a memory budget on
 /// a spilling query whose order may change, execution falls back to the spilling cursor
+/// Whether `table`, when projected onto `vars`, is sorted lexicographically in ascending
+/// `Id` order on `vars`. Columns absent from `table` are constantly `Id::UNDEF`, so they
+/// do not constrain `table.sorted`.
+pub(super) fn table_sorted_on_projected(table: &Table, vars: &[VarId]) -> bool {
+    if table.len() <= 1 || vars.is_empty() {
+        return true;
+    }
+    let mut s_idx = 0usize;
+    for &v in vars {
+        if table.col_of(v).is_some() {
+            if table.sorted.get(s_idx) != Some(&v) {
+                return false;
+            }
+            s_idx += 1;
+        }
+    }
+    true
+}
+
+/// Zero-hash k-way sorted merge-dedup over `tables`, projecting each branch onto `vars`
+/// and preserving ascending `Id` sort order on `vars`.
+///
+/// Every input table must satisfy [`table_sorted_on_projected`].
+pub(super) fn merge_distinct_sorted(ctx: &Ctx, vars: &[VarId], tables: &[Table]) -> Result<Table> {
+    let w = vars.len();
+    if w == 0 {
+        let mut out = Table::new(Vec::new());
+        if tables.iter().any(|t| !t.is_empty()) {
+            out.len = 1;
+        }
+        return Ok(out);
+    }
+    let k = tables.iter().filter(|t| !t.is_empty()).count();
+    if k == 0 {
+        let mut out = Table::empty(vars.to_vec());
+        out.sorted = vars.to_vec();
+        return Ok(out);
+    }
+    let scratch_bytes = (k as u64)
+        .saturating_mul(
+            (std::mem::size_of::<&Table>() as u64)
+                .saturating_add(std::mem::size_of::<Vec<Option<usize>>>() as u64)
+                .saturating_add(
+                    (w as u64).saturating_mul(std::mem::size_of::<Option<usize>>() as u64),
+                )
+                .saturating_add(std::mem::size_of::<usize>() as u64)
+                .saturating_add(if k > 8 {
+                    std::mem::size_of::<usize>() as u64
+                } else {
+                    0
+                }),
+        )
+        .saturating_add((w as u64).saturating_mul(std::mem::size_of::<Id>() as u64));
+    let _scratch = ctx.charge(scratch_bytes)?;
+    let active: Vec<&Table> = tables.iter().filter(|t| !t.is_empty()).collect();
+    let col_map: Vec<Vec<Option<usize>>> = active
+        .iter()
+        .map(|t| vars.iter().map(|&v| t.col_of(v)).collect())
+        .collect();
+    let cell = |b: usize, row: usize, c: usize| -> Id {
+        col_map[b][c].map_or(Id::UNDEF, |col| active[b].cols[col][row])
+    };
+    let cmp_rows = |b1: usize, r1: usize, b2: usize, r2: usize| -> std::cmp::Ordering {
+        for c in 0..w {
+            let ord = cell(b1, r1, c).cmp(&cell(b2, r2, c));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    };
+
+    let mut pos = vec![0usize; k];
+    let mut out = Table::new(vars.to_vec());
+    let charge = ctx.charge(0)?;
+    let mut cap = 0usize;
+    let mut last = vec![Id::UNDEF; w];
+    let mut has_last = false;
+    let mut steps = 0usize;
+
+    let mut push_row = |b: usize, row: usize| -> Result<()> {
+        if has_last {
+            let mut same = true;
+            for (c, &prev) in last.iter().enumerate() {
+                if cell(b, row, c) != prev {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                return Ok(());
+            }
+        }
+        if out.len == cap {
+            let next_cap = if cap == 0 { 64 } else { cap.saturating_mul(2) };
+            let next_bytes = (next_cap as u64)
+                .saturating_mul(w as u64)
+                .saturating_mul(std::mem::size_of::<Id>() as u64);
+            let old_bytes = (cap as u64)
+                .saturating_mul(w as u64)
+                .saturating_mul(std::mem::size_of::<Id>() as u64);
+            charge.resize(old_bytes.saturating_add(next_bytes))?;
+            for col in &mut out.cols {
+                col.try_reserve(next_cap - col.len())
+                    .map_err(|_| alloc_err())?;
+            }
+            cap = out.cols[0].capacity();
+            let live_bytes = (cap as u64)
+                .saturating_mul(w as u64)
+                .saturating_mul(std::mem::size_of::<Id>() as u64);
+            charge.resize(live_bytes)?;
+        }
+        for (c, slot) in last.iter_mut().enumerate() {
+            let val = cell(b, row, c);
+            out.cols[c].push(val);
+            *slot = val;
+        }
+        out.len += 1;
+        has_last = true;
+        if out.len.is_multiple_of(CHECK_STRIDE) {
+            ctx.check_output_rows(out.len)?;
+        }
+        Ok(())
+    };
+
+    if k <= 8 {
+        loop {
+            steps += 1;
+            if steps.is_multiple_of(CHECK_STRIDE) {
+                ctx.check()?;
+            }
+            let mut best: Option<usize> = None;
+            for b in 0..k {
+                if pos[b] < active[b].len() {
+                    best = match best {
+                        None => Some(b),
+                        Some(cur)
+                            if cmp_rows(b, pos[b], cur, pos[cur]) == std::cmp::Ordering::Less =>
+                        {
+                            Some(b)
+                        }
+                        other => other,
+                    };
+                }
+            }
+            let Some(b) = best else {
+                break;
+            };
+            let r = pos[b];
+            push_row(b, r)?;
+            pos[b] = r + 1;
+        }
+    } else {
+        // Indexed binary min-heap over branch indices (zero per-row heap allocation).
+        let mut heap: Vec<usize> = (0..k).collect();
+        let sift_down = |heap: &mut [usize], pos: &[usize], mut idx: usize| {
+            let len = heap.len();
+            loop {
+                let left = 2 * idx + 1;
+                if left >= len {
+                    break;
+                }
+                let right = left + 1;
+                let mut smallest = left;
+                if right < len
+                    && cmp_rows(heap[right], pos[heap[right]], heap[left], pos[heap[left]])
+                        == std::cmp::Ordering::Less
+                {
+                    smallest = right;
+                }
+                if cmp_rows(
+                    heap[smallest],
+                    pos[heap[smallest]],
+                    heap[idx],
+                    pos[heap[idx]],
+                ) == std::cmp::Ordering::Less
+                {
+                    heap.swap(idx, smallest);
+                    idx = smallest;
+                } else {
+                    break;
+                }
+            }
+        };
+        for i in (0..heap.len() / 2).rev() {
+            sift_down(&mut heap, &pos, i);
+        }
+        while !heap.is_empty() {
+            steps += 1;
+            if steps.is_multiple_of(CHECK_STRIDE) {
+                ctx.check()?;
+            }
+            let b = heap[0];
+            let r = pos[b];
+            push_row(b, r)?;
+            pos[b] = r + 1;
+            if pos[b] < active[b].len() {
+                sift_down(&mut heap, &pos, 0);
+            } else {
+                heap.swap_remove(0);
+                if !heap.is_empty() {
+                    sift_down(&mut heap, &pos, 0);
+                }
+            }
+        }
+    }
+
+    ctx.check()?;
+    drop(charge);
+    drop(_scratch);
+    ctx.check_output(out.len, w)?;
+    out.sorted = vars.to_vec();
+    Ok(out)
+}
+
 /// `DISTINCT` operator.
 pub(super) fn distinct_of(
     ctx: &Ctx,

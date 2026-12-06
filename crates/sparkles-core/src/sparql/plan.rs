@@ -576,6 +576,12 @@ pub enum Kind {
         var: VarId,
         keys: Vec<VarId>,
     },
+    /// `COUNT(*)` over a semi-join or anti-join: counts each qualifying left occurrence
+    /// without materializing right-match or surviving rows
+    CountHalfJoin {
+        anti: bool,
+        var: VarId,
+    },
     /// `GROUP BY ?k` + `COUNT` over a single scan sorted on ?k: counts runs in the index
     /// blocks without materializing the scan (QLever `computeGroupByObjectWithCount`)
     GroupCountScan {
@@ -886,6 +892,8 @@ impl Node {
             Kind::GroupCountScan { .. } => "GroupCountFromIndex",
             Kind::CountJoinRuns { .. } => "CountJoinFromRuns",
             Kind::CountJoin { .. } => "CountJoin",
+            Kind::CountHalfJoin { anti: false, .. } => "CountSemiJoin",
+            Kind::CountHalfJoin { anti: true, .. } => "CountAntiJoin",
             Kind::Unpack { .. } => "TripleTerm",
             Kind::Path { .. } => "TransitivePath",
             Kind::Lateral(_) => "Lateral",
@@ -1870,12 +1878,99 @@ impl<'a> Planner<'a> {
                 }
                 let (push, top, _push_list) =
                     self.split_filters(filters, |v| certain.contains(v))?;
-                let l = self.plan(left, g, push)?;
-                let r = self.plan(right, g, Vec::new())?;
-                let expr = expression
+                let mut l = self.plan(left, g, push)?;
+                let mut r = self.plan(right, g, Vec::new())?;
+                let mut expr = expression
                     .as_ref()
                     .map(|e| self.compile_in_branch(e, g))
                     .transpose()?;
+                // OPTIONAL { R } FILTER(!BOUND(?w)) -> AntiJoin(L, R) when ?w is absent
+                // from L, bound by every successful R match (r.certain guards against
+                // VALUES ?w { UNDEF } etc.), and any OPTIONAL condition is preserved.
+                if self.ctx.opt.half_join_lower
+                    && !self.ctx.calls_extensions
+                    && self.view_patterns.is_none()
+                    && self.branch_payload.borrow().is_none()
+                    && self.ctx.source_preparation.is_none()
+                    && !super::join::inequality::node_observable(self.ctx, &r)
+                    && let Some(pos) = top.iter().position(|f| {
+                        matches!(f, Expr::Not(inner) if matches!(
+                            &**inner,
+                            Expr::Bound(w) if !l.vars.contains(w) && r.certain.contains(w)
+                        ))
+                    })
+                {
+                    let rest_pure = top.iter().enumerate().all(|(i, f)| {
+                        i == pos
+                            || (!f.has_exists()
+                                && super::exprcache::observable(self.ctx, f).is_none()
+                                && super::cache::deterministic(f))
+                    });
+                    let can_lower = rest_pure
+                        && match &expr {
+                            None => true,
+                            Some(e) => {
+                                !e.has_exists()
+                                    && super::exprcache::observable(self.ctx, e).is_none()
+                                    && super::cache::deterministic(e)
+                                    && {
+                                        let mut ev = Vec::new();
+                                        e.vars(&mut ev);
+                                        ev.iter().all(|v| r.certain.contains(v))
+                                    }
+                            }
+                        };
+                    if can_lower {
+                        let mut rest_top = top;
+                        rest_top.remove(pos);
+                        if let Some(e) = expr.take() {
+                            r = self.filter_admitted(r, vec![e])?;
+                        }
+                        let mut out_vars = l.vars.clone();
+                        for &v in &r.vars {
+                            if !out_vars.contains(&v) {
+                                out_vars.push(v);
+                            }
+                        }
+                        let n = if l.is_empty() {
+                            Node::empty(out_vars)
+                        } else if r.is_empty() {
+                            project(l, out_vars, self.ctx)
+                        } else {
+                            let shared: Vec<VarId> = l
+                                .vars
+                                .iter()
+                                .copied()
+                                .filter(|v| r.vars.contains(v))
+                                .collect();
+                            if let [k] = shared.as_slice() {
+                                if l.sorted.first() == Some(k) {
+                                    retarget_scan_for_key(&mut r, *k);
+                                } else if r.sorted.first() == Some(k) {
+                                    retarget_scan_for_key(&mut l, *k);
+                                }
+                            }
+                            let desc = format!(
+                                "on {}",
+                                shared
+                                    .iter()
+                                    .map(|v| format!("?{}", self.ctx.var_name(*v)))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            );
+                            let mut hj = Node::unary(Kind::HalfJoin { anti: true }, l, desc);
+                            hj.est = (hj.est * 0.5).max(1.0);
+                            hj.cost += r.cost + r.est;
+                            hj.children.push(r);
+                            if out_vars == hj.vars {
+                                hj
+                            } else {
+                                project(hj, out_vars, self.ctx)
+                            }
+                        };
+                        return self.apply_filters(n, rest_top);
+                    }
+                }
                 let n = if self.ctx.source_preparation.is_none() {
                     match super::bound_service::try_plan_left_join(self.ctx, l, r, expr) {
                         Ok(bound) => bound,
@@ -2311,9 +2406,21 @@ impl<'a> Planner<'a> {
                         return self.apply_filters(n, filters);
                     }
                 }
-                let child = self.plan(inner, g, Vec::new())?;
+                let mut child = self.plan(inner, g, Vec::new())?;
+                if self.ctx.opt.distinct_semi_join
+                    && !self.ctx.calls_extensions
+                    && self.view_patterns.is_none()
+                    && self.branch_payload.borrow().is_none()
+                    && self.ctx.source_preparation.is_none()
+                {
+                    let live: FxHashSet<VarId> = child.vars.iter().copied().collect();
+                    push_distinct_half_join(self.ctx, &mut child, &live);
+                }
                 let mut n = Node::unary(Kind::Distinct, child, String::new());
                 n.est = n.children[0].est; // unknown reduction
+                if self.ctx.opt.sorted_union_distinct && sorted_union_distinct_eligible(&n) {
+                    n.sorted = n.vars.clone();
+                }
                 if self.ctx.spill.is_some() {
                     n = super::demand::distinct_below_order(self.ctx, n);
                 }
@@ -2664,9 +2771,80 @@ impl<'a> Planner<'a> {
         Ok(list_credit(Some(credit)))
     }
 
-    fn apply_filters(&self, n: Node, filters: Vec<Expr>) -> Result<Node> {
+    fn apply_filters(&self, mut n: Node, filters: Vec<Expr>) -> Result<Node> {
         if filters.is_empty() || n.is_empty() {
             return Ok(n);
+        }
+        if self.ctx.opt.half_join_lower
+            && self.ctx.opt.decorrelate_exists
+            && !self.ctx.calls_extensions
+            && self.view_patterns.is_none()
+            && self.input_table.is_none()
+            && self.subst.is_empty()
+            && self.branch_payload.borrow().is_none()
+            && self.ctx.source_preparation.is_none()
+            && !self.in_substituted_exists
+            && !super::exists::in_per_row()
+            && filters
+                .iter()
+                .any(|e| super::exists::exists_of(e).is_some())
+        {
+            let mut rest = Vec::with_capacity(filters.len());
+            let mut lowered: Vec<(Node, VarId, bool)> = Vec::new();
+            for e in filters {
+                if let Some((spec, negated)) = super::exists::exists_of(&e)
+                    && let Some(key) =
+                        super::exists::single_key_admit(self.ctx, spec, &n.vars, &n.certain)?
+                {
+                    let r_arc = super::exists::unsubstituted_plan(self.ctx, spec)?;
+                    let right_fits_budget = self.ctx.mem_limit == u64::MAX
+                        || super::ctx::table_bytes(
+                            r_arc.est.ceil().max(1.0) as usize,
+                            r_arc.vars.len().max(1),
+                        ) <= self.ctx.mem_limit / 4;
+                    if r_arc.vars.contains(&key)
+                        && right_fits_budget
+                        && !(n.est <= 64.0 && r_arc.cost > n.est * 32.0)
+                        && !super::join::inequality::node_observable(self.ctx, &r_arc)
+                    {
+                        lowered.push(((*r_arc).clone(), key, negated));
+                        continue;
+                    }
+                }
+                rest.push(e);
+            }
+            if !lowered.is_empty() {
+                for (mut r, key, anti) in lowered {
+                    if n.is_empty() {
+                        break;
+                    }
+                    if r.is_empty() {
+                        if !anti {
+                            return Ok(Node::empty(n.vars.clone()));
+                        }
+                        continue;
+                    }
+                    if n.sorted.first() == Some(&key) {
+                        retarget_scan_for_key(&mut r, key);
+                    } else if r.sorted.first() == Some(&key) {
+                        retarget_scan_for_key(&mut n, key);
+                    }
+                    if r.vars.len() != 1 || r.vars[0] != key {
+                        r = project(r, vec![key], self.ctx);
+                    }
+                    let desc = format!("on ?{}", self.ctx.var_name(key));
+                    let mut hj = Node::unary(Kind::HalfJoin { anti }, n, desc);
+                    hj.est = (hj.est * 0.5).max(1.0);
+                    hj.cost += r.cost + r.est;
+                    hj.children.push(r);
+                    n = hj;
+                }
+                if !rest.is_empty() && !n.is_empty() {
+                    n = self.filter_admitted(n, rest)?;
+                }
+                return Ok(n);
+            }
+            return self.filter_admitted(n, rest);
         }
         self.filter_admitted(n, filters)
     }
@@ -5253,7 +5431,11 @@ impl<'a> Planner<'a> {
             self.grow_filters(&mut filters, more, 8, |f| f.extend(late))?
         };
         if !filters.is_empty() {
-            result = self.filter_admitted(result, filters)?;
+            result = if result.is_empty() {
+                self.filter_admitted(result, filters)?
+            } else {
+                self.apply_filters(result, filters)?
+            };
         }
         for (v, c) in binds {
             let mut n = Node::unary(
@@ -8683,6 +8865,42 @@ fn group(child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, ctx: &Ctx) -> N
             children: runs,
         };
     }
+    // COUNT(*) over a semi-join or anti-join (optionally under a pure projection):
+    // count qualifying left occurrences without materializing right matches or output rows.
+    if keys.is_empty()
+        && ctx.opt.half_join_lower
+        && aggs.len() == 1
+        && matches!(aggs[0].1.func, AggregateFunction::Count)
+        && aggs[0].1.expr.is_none()
+        && !aggs[0].1.distinct
+    {
+        let target_is_hj = matches!(child.kind, Kind::HalfJoin { .. })
+            || (matches!(child.kind, Kind::Project(_))
+                && child.children.len() == 1
+                && matches!(child.children[0].kind, Kind::HalfJoin { .. }));
+        if target_is_hj {
+            let hj = if matches!(child.kind, Kind::HalfJoin { .. }) {
+                child
+            } else {
+                child.children.into_iter().next().unwrap()
+            };
+            let Kind::HalfJoin { anti } = hj.kind else {
+                unreachable!()
+            };
+            let var = aggs[0].0;
+            return Node {
+                kind: Kind::CountHalfJoin { anti, var },
+                vars: vec![var],
+                certain: vec![var],
+                sorted: Vec::new(),
+                est: 1.0,
+                cost: hj.cost,
+                dist: [(var, 1.0)].into_iter().collect(),
+                desc: hj.desc,
+                children: hj.children,
+            };
+        }
+    }
     // COUNT(*) over a plain join: count pairs
     if keys.is_empty()
         && aggs.len() == 1
@@ -8964,6 +9182,321 @@ fn retarget_desc(desc: &str, spec: &ScanSpec) -> String {
         Some((_, rest)) => format!("{} {rest}", spec.perm.name().to_uppercase()),
         None => desc.to_string(),
     }
+}
+
+/// Whether a `Kind::Distinct` node sits over a `Kind::Union` (optionally through a
+/// single `Kind::Project`) whose branches are all sorted on `distinct.vars`.
+fn sorted_union_distinct_eligible(distinct: &Node) -> bool {
+    if distinct.vars.is_empty()
+        || super::demand::numbered_distinct(distinct)
+        || distinct.children.len() != 1
+    {
+        return false;
+    }
+    let union = match &distinct.children[0].kind {
+        Kind::Union => &distinct.children[0],
+        Kind::Project(_)
+            if distinct.children[0].children.len() == 1
+                && matches!(distinct.children[0].children[0].kind, Kind::Union) =>
+        {
+            &distinct.children[0].children[0]
+        }
+        _ => return false,
+    };
+    if union.children.len() < 2 {
+        return false;
+    }
+    union.children.iter().all(|b| {
+        if b.is_empty() {
+            return true;
+        }
+        let mut s_idx = 0usize;
+        for &v in &distinct.vars {
+            if b.vars.contains(&v) {
+                if b.sorted.get(s_idx) != Some(&v) {
+                    return false;
+                }
+                s_idx += 1;
+            }
+        }
+        true
+    })
+}
+
+/// Narrow top-down variable liveness under `DISTINCT`: lower any binary `Join(L, R)`
+/// whose right child contributes zero live variables (and has no observable side effects)
+/// into `HalfJoin { anti: false }(L, R)` so right-side duplicates never multiply left rows.
+fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) {
+    match &node.kind {
+        Kind::Project(vars) if node.children.len() == 1 => {
+            let next: FxHashSet<VarId> =
+                vars.iter().copied().filter(|v| live.contains(v)).collect();
+            let vars = vars.clone();
+            push_distinct_half_join(ctx, &mut node.children[0], &next);
+            let child = &node.children[0];
+            node.certain = child
+                .certain
+                .iter()
+                .copied()
+                .filter(|v| vars.contains(v))
+                .collect();
+            node.sorted = child
+                .sorted
+                .iter()
+                .take_while(|v| vars.contains(v))
+                .copied()
+                .collect();
+        }
+        Kind::Distinct if node.children.len() == 1 => {
+            push_distinct_half_join(ctx, &mut node.children[0], live);
+            node.certain = node.children[0].certain.clone();
+            node.sorted = node.children[0].sorted.clone();
+        }
+        Kind::Filter(es) if node.children.len() == 1 => {
+            if !es.iter().all(|e| {
+                !e.has_exists()
+                    && super::exprcache::observable(ctx, e).is_none()
+                    && super::cache::deterministic(e)
+            }) {
+                return;
+            }
+            let mut next = live.clone();
+            for e in es {
+                let mut ev = Vec::new();
+                e.vars(&mut ev);
+                next.extend(ev);
+            }
+            push_distinct_half_join(ctx, &mut node.children[0], &next);
+            let child = &node.children[0];
+            node.vars = child.vars.clone();
+            node.certain = child.certain.clone();
+            node.sorted = child.sorted.clone();
+        }
+        Kind::Extend(v, e) if node.children.len() == 1 => {
+            if e.has_exists()
+                || super::exprcache::observable(ctx, e).is_some()
+                || !super::cache::deterministic(e)
+            {
+                return;
+            }
+            let v = *v;
+            let mut next = live.clone();
+            next.remove(&v);
+            let mut ev = Vec::new();
+            e.vars(&mut ev);
+            next.extend(ev);
+            push_distinct_half_join(ctx, &mut node.children[0], &next);
+            let child = &node.children[0];
+            node.vars = child.vars.clone();
+            if !node.vars.contains(&v) {
+                node.vars.push(v);
+            }
+            node.certain = child.certain.clone();
+            node.sorted = child.sorted.clone();
+        }
+        Kind::OrderBy { keys, .. } if node.children.len() == 1 => {
+            if !keys.iter().all(|(e, _)| {
+                !e.has_exists()
+                    && super::exprcache::observable(ctx, e).is_none()
+                    && super::cache::deterministic(e)
+            }) {
+                return;
+            }
+            let mut next = live.clone();
+            for (e, _) in keys {
+                let mut ev = Vec::new();
+                e.vars(&mut ev);
+                next.extend(ev);
+            }
+            push_distinct_half_join(ctx, &mut node.children[0], &next);
+            let child = &node.children[0];
+            node.vars = child.vars.clone();
+            node.certain = child.certain.clone();
+        }
+        Kind::Union => {
+            for branch in &mut node.children {
+                let next: FxHashSet<VarId> = live
+                    .iter()
+                    .copied()
+                    .filter(|v| branch.vars.contains(v))
+                    .collect();
+                push_distinct_half_join(ctx, branch, &next);
+            }
+            let mut vars = Vec::new();
+            for branch in &node.children {
+                for &v in &branch.vars {
+                    if !vars.contains(&v) {
+                        vars.push(v);
+                    }
+                }
+            }
+            node.vars = vars;
+        }
+        Kind::HalfJoin { .. } | Kind::Minus { .. } if node.children.len() == 2 => {
+            let shared: Vec<VarId> = node.children[0]
+                .vars
+                .iter()
+                .copied()
+                .filter(|v| node.children[1].vars.contains(v))
+                .collect();
+            let mut left_live: FxHashSet<VarId> = live
+                .iter()
+                .copied()
+                .filter(|v| node.children[0].vars.contains(v))
+                .collect();
+            left_live.extend(shared.iter().copied());
+            let right_live: FxHashSet<VarId> = shared.into_iter().collect();
+            let (left, right) = node.children.split_at_mut(1);
+            push_distinct_half_join(ctx, &mut left[0], &left_live);
+            push_distinct_half_join(ctx, &mut right[0], &right_live);
+            node.vars = node.children[0].vars.clone();
+            node.certain = node.children[0].certain.clone();
+            node.sorted = node.children[0].sorted.clone();
+        }
+        Kind::Join { .. } if node.children.len() == 2 => {
+            let live_sorted: Vec<VarId> = node
+                .sorted
+                .iter()
+                .take_while(|v| live.contains(v))
+                .copied()
+                .collect();
+            let right_ok = {
+                let (l, r) = (&node.children[0], &node.children[1]);
+                !super::join::inequality::node_observable(ctx, r)
+                    && l.sorted.starts_with(&live_sorted)
+                    && live
+                        .iter()
+                        .filter(|v| node.vars.contains(v))
+                        .all(|v| l.vars.contains(v))
+                    && live
+                        .iter()
+                        .filter(|v| r.vars.contains(v))
+                        .all(|v| l.certain.contains(v))
+            };
+            let left_ok = {
+                let (l, r) = (&node.children[0], &node.children[1]);
+                !super::join::inequality::node_observable(ctx, l)
+                    && r.sorted.starts_with(&live_sorted)
+                    && live
+                        .iter()
+                        .filter(|v| node.vars.contains(v))
+                        .all(|v| r.vars.contains(v))
+                    && live
+                        .iter()
+                        .filter(|v| l.vars.contains(v))
+                        .all(|v| r.certain.contains(v))
+            };
+            if right_ok || left_ok {
+                let swap = left_ok && (!right_ok || node.children[1].est < node.children[0].est);
+                if swap {
+                    node.children.swap(0, 1);
+                }
+                let shared: Vec<VarId> = node.children[0]
+                    .vars
+                    .iter()
+                    .copied()
+                    .filter(|v| node.children[1].vars.contains(v))
+                    .collect();
+                let mut left_live: FxHashSet<VarId> = live
+                    .iter()
+                    .copied()
+                    .filter(|v| node.children[0].vars.contains(v))
+                    .collect();
+                left_live.extend(shared.iter().copied());
+                let right_live: FxHashSet<VarId> = shared.iter().copied().collect();
+                let (left, right) = node.children.split_at_mut(1);
+                push_distinct_half_join(ctx, &mut left[0], &left_live);
+                push_distinct_half_join(ctx, &mut right[0], &right_live);
+                if let [k] = shared.as_slice() {
+                    if left[0].sorted.first() == Some(k) {
+                        retarget_scan_for_key(&mut right[0], *k);
+                    } else if right[0].sorted.first() == Some(k)
+                        && (node.sorted.is_empty() || node.sorted[0] == *k)
+                    {
+                        retarget_scan_for_key(&mut left[0], *k);
+                    }
+                }
+                let desc = format!(
+                    "on {}",
+                    shared
+                        .iter()
+                        .map(|v| format!("?{}", ctx.var_name(*v)))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                node.kind = Kind::HalfJoin { anti: false };
+                node.desc = desc;
+                node.vars = node.children[0].vars.clone();
+                node.certain = node.children[0].certain.clone();
+                node.sorted = node.children[0].sorted.clone();
+            } else {
+                let shared: Vec<VarId> = node.children[0]
+                    .vars
+                    .iter()
+                    .copied()
+                    .filter(|v| node.children[1].vars.contains(v))
+                    .collect();
+                let mut left_live: FxHashSet<VarId> = live
+                    .iter()
+                    .copied()
+                    .filter(|v| node.children[0].vars.contains(v))
+                    .collect();
+                left_live.extend(shared.iter().copied());
+                let mut right_live: FxHashSet<VarId> = live
+                    .iter()
+                    .copied()
+                    .filter(|v| node.children[1].vars.contains(v))
+                    .collect();
+                right_live.extend(shared.iter().copied());
+                let (left, right) = node.children.split_at_mut(1);
+                push_distinct_half_join(ctx, &mut left[0], &left_live);
+                push_distinct_half_join(ctx, &mut right[0], &right_live);
+                let mut vars = node.children[0].vars.clone();
+                for &v in &node.children[1].vars {
+                    if !vars.contains(&v) {
+                        vars.push(v);
+                    }
+                }
+                let mut certain = node.children[0].certain.clone();
+                for &v in &node.children[1].certain {
+                    if !certain.contains(&v) {
+                        certain.push(v);
+                    }
+                }
+                node.vars = vars;
+                node.certain = certain;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Re-target a `Kind::Scan` node to a permutation sorted on `key` first, when available.
+fn retarget_scan_for_key(node: &mut Node, key: VarId) {
+    if node.sorted.first() == Some(&key) {
+        return;
+    }
+    let Kind::Scan(spec) = &node.kind else {
+        return;
+    };
+    let Some(new_spec) = reorder_scan(spec, key) else {
+        return;
+    };
+    if new_spec.graph_col == new_spec.prefix.len()
+        || new_spec.cols.first().map(|c| c.1) != Some(key)
+    {
+        return;
+    }
+    node.desc = retarget_desc(&node.desc, &new_spec);
+    node.vars = new_spec.cols.iter().map(|(_, v)| *v).collect();
+    let mut cols = new_spec.cols.clone();
+    cols.sort_by_key(|c| c.0);
+    node.sorted = cols
+        .into_iter()
+        .take_while(|(kc, _)| *kc != new_spec.graph_col)
+        .map(|(_, v)| v)
+        .collect();
+    node.kind = Kind::Scan(new_spec);
 }
 
 /// Re-target a scan to a permutation whose first free column holds `first` (same bound

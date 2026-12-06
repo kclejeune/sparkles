@@ -10,7 +10,10 @@
 //! boundaries and the spooling of long runs to itself.
 use super::gallop;
 use super::hash::NO_ROW;
-use super::zipper::{anti_keep as zipper_anti_keep, lower_bounds};
+use super::zipper::{
+    anti_count as zipper_anti_count, anti_keep as zipper_anti_keep, lower_bounds,
+    semi_count as zipper_semi_count, semi_keep as zipper_semi_keep,
+};
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::sparql::ctx::Ctx;
@@ -26,6 +29,22 @@ pub(crate) fn bounds(ctx: &Ctx, lk: &[Id], rk: &[Id]) -> Result<Vec<u32>> {
 /// pass without materializing intermediate lower bounds.
 pub(crate) fn anti_keep(ctx: &Ctx, lk: &[Id], rk: &[Id]) -> Result<Vec<bool>> {
     zipper_anti_keep(ctx, lk, rk)
+}
+
+/// Which rows of sorted `lk` have an equal key in sorted `rk`, computed directly in one
+/// pass without materializing intermediate lower bounds.
+pub(crate) fn semi_keep(ctx: &Ctx, lk: &[Id], rk: &[Id]) -> Result<Vec<bool>> {
+    zipper_semi_keep(ctx, lk, rk)
+}
+
+/// Count rows of sorted `lk` that have an equal key in sorted `rk` with zero allocation.
+pub(crate) fn semi_count(ctx: &Ctx, lk: &[Id], rk: &[Id]) -> Result<usize> {
+    zipper_semi_count(ctx, lk, rk)
+}
+
+/// Count rows of sorted `lk` that have no equal key in sorted `rk` with zero allocation.
+pub(crate) fn anti_count(ctx: &Ctx, lk: &[Id], rk: &[Id]) -> Result<usize> {
+    zipper_anti_count(ctx, lk, rk)
 }
 
 /// Pair the left rows from `from` with the right runs of their keys, given the lower
@@ -219,6 +238,7 @@ pub(crate) fn count(ctx: &Ctx, lk: &[Id], rk: &[Id], first: &[u32], optional: bo
 /// `keep_matched`) on the key, given the lower bounds `first` of the left keys in `rk`:
 /// a left row is matched when the right row at its lower bound holds its key. The
 /// verdicts are computed without a branch per row.
+#[cfg(test)]
 pub(crate) fn filter(lk: &[Id], rk: &[Id], first: &[u32], keep_matched: bool) -> Vec<bool> {
     first
         .iter()

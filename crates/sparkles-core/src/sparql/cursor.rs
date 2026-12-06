@@ -4130,7 +4130,12 @@ impl Operator {
             return Ok(operator);
         }
         // A count over a join runs the join and counts its rows.
-        let count_join = matches!(node.kind, Kind::CountJoin { .. });
+        let count_join_op: Option<&'static str> = match &node.kind {
+            Kind::CountJoin { .. } => Some(countjoin::OPERATOR),
+            Kind::CountHalfJoin { anti: false, .. } => Some("CountSemiJoin"),
+            Kind::CountHalfJoin { anti: true, .. } => Some("CountAntiJoin"),
+            _ => None,
+        };
         // A count whose eager kernel runs holds no join below it (see `whole`).
         let count_pairs =
             countjoin::eager_checks_pairs(&node).filter(|_| !countjoin::eager_kernel(&node));
@@ -4230,8 +4235,10 @@ impl Operator {
             Operator::build(ctx, node.children[0].clone(), fallback)?;
         }
         let mut info = exec::describe_node(ctx, &node);
-        if count_join && matches!(node.kind, Kind::Group { .. }) {
-            info.operator = countjoin::OPERATOR.into();
+        if let Some(op) = count_join_op
+            && matches!(node.kind, Kind::Group { .. })
+        {
+            info.operator = op.into();
             info.description = format!("{} [counts the rows of the join below]", info.description);
         }
         if let Kind::PatternScan(spec) = &node.kind {

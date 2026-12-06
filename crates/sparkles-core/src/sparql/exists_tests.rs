@@ -56,7 +56,9 @@ fn rows(r: &QueryResult, ordered: bool) -> Vec<String> {
 }
 
 fn decorrelated(p: &PlanInfo) -> bool {
-    p.description.contains("decorrelated") || p.children.iter().any(decorrelated)
+    p.description.contains("decorrelated")
+        || matches!(p.operator.as_str(), "SemiJoin" | "AntiJoin")
+        || p.children.iter().any(decorrelated)
 }
 
 fn has_desc(p: &PlanInfo, needle: &str) -> bool {
@@ -538,7 +540,11 @@ fn explain_shows_decorrelation_and_why_not() {
     }
     let s = store(&ttl);
     let q = "SELECT ?x WHERE { ?x ex:p ?y FILTER NOT EXISTS { ?y ex:q ?z } }";
-    let on = explain_of(&s, q, Optimizations::ALL);
+    let keyset_only = Optimizations {
+        half_join_lower: false,
+        ..Optimizations::ALL
+    };
+    let on = explain_of(&s, q, keyset_only);
     let off = explain_of(&s, q, without());
     assert_eq!(rows(&on, false), rows(&off, false));
     assert_eq!(on.len(), 3000 - 3000 / 7 - 1);
@@ -627,7 +633,7 @@ fn explain_shows_decorrelation_and_why_not() {
         Optimizations::ALL,
     );
     assert!(r.boolean);
-    assert!(has_desc(r.plan(), "decorrelated"), "{:#?}", r.plan());
+    assert!(decorrelated(r.plan()), "{:#?}", r.plan());
 }
 
 /// A key set over the memory budget leaves the EXISTS to per-row evaluation: the query
@@ -729,9 +735,13 @@ fn admission_does_not_pollute_explain_and_deep_exists_reports_decorrelation() {
     let unreached = format!(
         "{PREFIXES}SELECT (COUNT(*) AS ?n) WHERE {{ ?s ex:absent ?v0 FILTER EXISTS {{ ?v0 ex:e1 ?v1 OPTIONAL {{ ?v1 ex:e2 ?v2 }} }} }}"
     );
+    let keyset_only = Optimizations {
+        half_join_lower: false,
+        ..Optimizations::ALL
+    };
     let parsed = super::parse_query(&unreached, None, &[]).unwrap();
     let mut prepared =
-        super::prepare_query(s.snapshot(), &parsed, &opts(Optimizations::ALL), None, None).unwrap();
+        super::prepare_query(s.snapshot(), &parsed, &opts(keyset_only), None, None).unwrap();
     {
         let mut group = &mut prepared.node;
         while !matches!(group.kind, plan::Kind::Group { .. }) {
@@ -763,7 +773,7 @@ fn admission_does_not_pollute_explain_and_deep_exists_reports_decorrelation() {
     let exec = query_execution(
         s.snapshot(),
         &unreached,
-        &opts(Optimizations::ALL),
+        &opts(keyset_only),
         &CursorOptions::default(),
         ExecutionMode::Auto,
     )
@@ -792,7 +802,7 @@ fn admission_does_not_pollute_explain_and_deep_exists_reports_decorrelation() {
         deep.push_str(" }");
     }
     deep.push_str(" }");
-    let on = explain_of(&s, &deep, Optimizations::ALL);
+    let on = explain_of(&s, &deep, keyset_only);
     let off = explain_of(&s, &deep, without());
     assert_eq!(rows(&on, false), rows(&off, false));
     assert_eq!(on.len(), 500);

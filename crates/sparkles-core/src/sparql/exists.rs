@@ -431,7 +431,7 @@ impl Build {
 }
 
 /// The EXISTS of a filter conjunct, and whether it is negated.
-fn exists_of(e: &Expr) -> Option<(&ExistsSpec, bool)> {
+pub(super) fn exists_of(e: &Expr) -> Option<(&ExistsSpec, bool)> {
     match e {
         Expr::Exists(s) => Some((s, false)),
         Expr::Not(a) => match &**a {
@@ -440,6 +440,38 @@ fn exists_of(e: &Expr) -> Option<(&ExistsSpec, bool)> {
         },
         _ => None,
     }
+}
+
+/// If `spec` is a pure, non-risky, single-key decorrelatable EXISTS pattern (reusing
+/// [`admit_meta`]'s soundness proof for outer-only filters, zero-length paths, graph
+/// scope, and extension calls) whose sole shared variable with `outer_vars` is in
+/// `outer_certain`, return that correlated key variable.
+pub(super) fn single_key_admit(
+    ctx: &Ctx,
+    spec: &ExistsSpec,
+    outer_vars: &[VarId],
+    outer_certain: &[VarId],
+) -> Result<Option<VarId>> {
+    if !spec.bound.is_empty() {
+        return Ok(None);
+    }
+    let (res, _charge) = admit_meta(ctx, spec, None, false)?;
+    let Ok(meta) = res else {
+        return Ok(None);
+    };
+    if !meta.risky.is_empty() {
+        return Ok(None);
+    }
+    let mut shared_key = None;
+    for &k in &meta.keys {
+        if outer_vars.contains(&k) {
+            if shared_key.is_some() || !outer_certain.contains(&k) {
+                return Ok(None);
+            }
+            shared_key = Some(k);
+        }
+    }
+    Ok(shared_key)
 }
 
 /// Conservative pre-planning reservation for one EXISTS level, walking only the

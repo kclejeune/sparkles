@@ -5494,6 +5494,8 @@ mod graph_group_tests;
 #[cfg(test)]
 mod group_tests;
 #[cfg(test)]
+mod halfjoin_distinct_tests;
+#[cfg(test)]
 mod indexjoin_tests;
 #[cfg(test)]
 mod join_tests;

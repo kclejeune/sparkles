@@ -145,6 +145,7 @@ fn refs(ctx: &Ctx, node: &Node, held: &mut Reservation) -> Result<Option<Box<Pla
             }
         }
         Kind::CountJoin { .. }
+        | Kind::CountHalfJoin { .. }
         | Kind::CountJoinRuns { .. }
         | Kind::LeftJoin { .. }
         | Kind::KeyedLeftJoin { .. }
