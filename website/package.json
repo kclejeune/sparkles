@@ -15,7 +15,7 @@
     "lint:docs:fix": "nimbus-docs lint --fix",
     "prepreview:cf": "astro build",
     "preview:cf": "wrangler dev",
-    "predeploy": "astro check && astro build",
+    "predeploy": "astro check && pnpm run test && astro build && pnpm run check:dist",
     "deploy": "wrangler deploy"
   },
   "dependencies": {

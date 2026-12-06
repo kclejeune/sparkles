@@ -202,22 +202,6 @@ jvm = [
 ]
 # The documents that tests and the doc-path check read. docs/plans is left out.
 docs = ["README.md", "docs/*.md", "docs/*.json", "docs/specs/**", "docs/internals/**"]
-# The website builds its documentation pages from docs/, so its checks read the public
-# Markdown pages and the images and charts they embed as well as website/ itself.
-website = [
-  "website/package.json",
-  "website/pnpm-lock.yaml",
-  "website/*.ts",
-  "website/*.json",
-  "website/*.jsonc",
-  "website/src/**",
-  "website/scripts/**",
-  "website/tests/**",
-  "website/public/**",
-  "docs/**/*.md",
-  "docs/images/**",
-  "docs/benchmarks/**/figures/**",
-]
 
 # ---------------------------------------------------------------------- build caches ----
 
@@ -386,7 +370,22 @@ run = "pnpm build"
 cache = { enabled = false }
 
 [tasks."website:check"]
-sources = ["@group:website"]
+# The site builds its documentation pages from docs/, so the check reads the public
+# Markdown pages and the images and charts they embed as well as website/ itself.
+sources = [
+  "website/package.json",
+  "website/pnpm-lock.yaml",
+  "website/*.ts",
+  "website/*.json",
+  "website/*.jsonc",
+  "website/src/**",
+  "website/scripts/**",
+  "website/tests/**",
+  "website/public/**",
+  "docs/**/*.md",
+  "docs/images/**",
+  "docs/benchmarks/**/figures/**",
+]
 outputs = []
 description = "Type-check the website, run the Nimbus preflight, content lint and publication-boundary tests, then build it and check dist/ for broken links and anchors, export problems and private-note leaks"
 depends = ["website:install"]
