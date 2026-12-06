@@ -658,26 +658,22 @@ impl Collect {
         use PropertyPathExpression as P;
         match p {
             P::NamedNode(n) => self.paths.push(Some(n.clone())),
-            P::Reverse(a) | P::OneOrMore(a) => self.path(a, open_endpoints),
             // A zero-length path (`*` or `?`) with an unbound endpoint enumerates every
-            // node in the active graph, so demand all intensional triples. When both
-            // endpoints are constants, no graph-node enumeration occurs.
+            // node in the active graph, so demand all intensional triples. Only a
+            // top-level `ZeroOrMore`/`ZeroOrOne` with constant subject and object avoids
+            // graph-node enumeration; nested combinators (`+`, `/`, `|`, `^`) evaluate
+            // inner sub-paths with fresh variables and therefore receive `true`.
             P::ZeroOrMore(a) | P::ZeroOrOne(a) => {
                 if open_endpoints {
                     self.paths.push(None);
                 } else {
-                    self.path(a, false);
+                    self.path(a, true);
                 }
             }
-            P::Sequence(a, b) => {
-                // Intermediate join nodes of a sequence are unbound even if the outer
-                // endpoints are constants.
+            P::Reverse(a) | P::OneOrMore(a) => self.path(a, true),
+            P::Sequence(a, b) | P::Alternative(a, b) => {
                 self.path(a, true);
                 self.path(b, true);
-            }
-            P::Alternative(a, b) => {
-                self.path(a, open_endpoints);
-                self.path(b, open_endpoints);
             }
             P::NegatedPropertySet(_) => self.paths.push(None),
             #[allow(unreachable_patterns)]

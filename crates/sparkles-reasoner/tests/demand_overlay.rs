@@ -778,5 +778,48 @@ fn constant_endpoint_zero_length_path_avoids_wildcard_derivation() {
         "constant-endpoint zero-length path must not trigger wildcard derivation"
     );
 
+    // Nested zero-length path `(ex:missing*)+` evaluates the inner `*` with fresh
+    // variables, so cold, warm, no_cache, and materialized must all agree.
+    let nested_ttl = "ex:a ex:seed ex:b .\n";
+    let nested_rules = "\
+@prefix ex: <http://ex.org/> .
+[r1: (?x ex:seed ?y) -> (?x ex:mid ex:new)]
+";
+    let nested_profile = Profile::Rules(nested_rules.into());
+    let nested_sparql = "ASK { ex:new (ex:missing*)+ ex:new }";
+
+    let mat_store = build_store(nested_ttl);
+    materialize(&mat_store, &nested_profile, &ReasonOptions::default()).unwrap();
+    let mat_opts = QueryOptions {
+        prefixes: prefixes(),
+        default_graph_extra: vec![INFERRED_GRAPH.into()],
+        ..Default::default()
+    };
+    let mat_ans = query(mat_store.snapshot(), nested_sparql, &mat_opts)
+        .unwrap()
+        .boolean;
+
+    let nested_store = build_store(nested_ttl);
+    let nested_reasoner =
+        QueryReasoner::new(nested_profile, &Extras::default(), Inputs::default()).unwrap();
+    let ask_opts = |no_cache: bool| QueryOptions {
+        prefixes: prefixes(),
+        reasoning: Some(nested_reasoner.provider()),
+        no_cache,
+        ..Default::default()
+    };
+    let nc_ans = query(nested_store.snapshot(), nested_sparql, &ask_opts(true))
+        .unwrap()
+        .boolean;
+    let cold_ans = query(nested_store.snapshot(), nested_sparql, &ask_opts(false))
+        .unwrap()
+        .boolean;
+    let warm_ans = query(nested_store.snapshot(), nested_sparql, &ask_opts(false))
+        .unwrap()
+        .boolean;
+    assert_eq!(nc_ans, mat_ans);
+    assert_eq!(cold_ans, mat_ans);
+    assert_eq!(warm_ans, mat_ans);
+
     tables::clear();
 }

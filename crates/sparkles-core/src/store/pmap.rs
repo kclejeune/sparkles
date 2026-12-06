@@ -462,42 +462,34 @@ impl<K, V> PMap<K, V> {
         total
     }
 
-    /// Bytes of `PMap` nodes that mutating the path to `k` will copy (for shared `Arc`
-    /// nodes with `strong_count > 1`) or create (when the map is empty).
-    pub(crate) fn cow_path_bytes(&self, k: &K) -> u64
+    /// O(log P) upper bound on the bytes mutating `k` (insert or remove) can allocate
+    /// or copy (every node along the root-to-leaf path plus a split or rebalance sibling).
+    /// Returns 0 when `k` is already present, cannot be removed, and every node on its
+    /// path is exclusively owned (in-place update with no CoW copy, split, or rebalance).
+    pub(crate) fn mutation_cow_bound(&self, k: &K, may_remove: bool) -> u64
     where
         K: Ord,
     {
-        const ALLOC_META: u64 = 16;
-        let leaf_copy_bytes = (node_header::<K, V>()
-            + (leaf_cap::<K, V>() + 1) * size_of::<(K, V)>()) as u64
-            + 2 * ALLOC_META;
-        let branch_copy_bytes = (node_header::<K, V>()
-            + (branch_cap::<K, V>() + 1) * (size_of::<Arc<Node<K, V>>>() + size_of::<K>()))
-            as u64
-            + 3 * ALLOC_META;
         let Some(mut node) = self.root.as_ref() else {
-            return leaf_copy_bytes;
+            return node_bound::<K, V>() as u64;
         };
-        let mut bytes = 0u64;
-        loop {
-            let shared = Arc::strong_count(node) != 1;
+        let mut depth = 0u64;
+        let mut any_shared = false;
+        let present = loop {
+            depth += 1;
+            any_shared |= Arc::strong_count(node) != 1;
             match node.as_ref() {
-                Node::Leaf(_) => {
-                    if shared {
-                        bytes = bytes.saturating_add(leaf_copy_bytes);
-                    }
-                    return bytes;
-                }
+                Node::Leaf(v) => break v.binary_search_by(|(x, _)| x.cmp(k)).is_ok(),
                 Node::Branch(b) => {
-                    if shared {
-                        bytes = bytes.saturating_add(branch_copy_bytes);
-                    }
                     let i = b.route(k);
                     node = &b.children[i];
                 }
             }
+        };
+        if present && !any_shared && !may_remove {
+            return 0;
         }
+        (depth + 2).saturating_mul(node_bound::<K, V>() as u64)
     }
 
     /// Whether `other` is this map or an unchanged clone of it: both are empty, or both

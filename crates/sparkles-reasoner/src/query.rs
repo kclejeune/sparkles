@@ -814,10 +814,14 @@ pub(crate) struct Session {
     seeds: Vec<FxHashSet<u64>>,
     /// number of `derive` calls for each prepared demand in this session
     demand_calls: Vec<u32>,
-    /// `(exact_count, fact_epoch)` for each demand when known without re-scanning chunks
-    demand_counts: Vec<Option<(u64, u64)>>,
-    /// incremented whenever `add_facts`, `export_rows`, or `adopt` adds facts to the session
-    fact_epoch: u64,
+    /// exact distinct match count for each demand when known without re-scanning chunks
+    demand_counts: Vec<Option<u64>>,
+    /// number of non-empty exported chunks / cached tables that contributed facts for each predicate
+    pred_contributors: FxHashMap<u64, usize>,
+    /// number of non-empty wildcard tables or `add_facts` calls that may match any predicate
+    wildcard_contributors: usize,
+    /// total non-empty exported chunks / cached tables / `add_facts` calls in this session
+    total_contributors: usize,
     /// whether the session's demand programs may use closure operators (spec F23 Phase
     /// 2): the reasoner allows them, the session is not an explanation's, and the source
     /// rules admit them. `None` until the first run decides it, so that a session whose
@@ -966,7 +970,9 @@ impl Session {
             seeds: Vec::new(),
             demand_calls: Vec::new(),
             demand_counts: Vec::new(),
-            fact_epoch: 0,
+            pred_contributors: FxHashMap::default(),
+            wildcard_contributors: 0,
+            total_contributors: 0,
             closures,
             closures_off: false,
             magic: None,
@@ -1961,7 +1967,8 @@ impl Session {
     pub(crate) fn add_facts(&mut self, facts: Vec<Triple>) -> Result<()> {
         self.make_graph()?;
         self.added_facts = true;
-        self.fact_epoch = self.fact_epoch.saturating_add(1);
+        self.wildcard_contributors = self.wildcard_contributors.saturating_add(1);
+        self.total_contributors = self.total_contributors.saturating_add(1);
         let g = self.graph.as_mut().expect("graph made");
         g.try_add_batch(facts)
             .map_err(|e| memory_error(e, "the facts of an explanation"))?;
@@ -2172,8 +2179,15 @@ impl Session {
         chunk.sort_unstable_by_key(|t| (t[1], t[2], t[0]));
         out.facts.extend_from_slice(&chunk);
         if !chunk.is_empty() {
+            let mut prev_p: Option<u64> = None;
+            for t in &chunk {
+                if prev_p != Some(t[1]) {
+                    *self.pred_contributors.entry(t[1]).or_default() += 1;
+                    prev_p = Some(t[1]);
+                }
+            }
+            self.total_contributors = self.total_contributors.saturating_add(1);
             self.chunks.push(Arc::new(chunk));
-            self.fact_epoch = self.fact_epoch.saturating_add(1);
         }
     }
 
@@ -2199,9 +2213,6 @@ impl Session {
             .map(|f| f.map(|x| map.get(&x).copied().unwrap_or(x)))
             .collect();
         let exact_count = t.exact_count;
-        if !facts.is_empty() {
-            self.fact_epoch = self.fact_epoch.saturating_add(1);
-        }
         Ok(Arc::new(Table {
             chunks: vec![Arc::new(facts)],
             keys: Vec::new(),
@@ -2416,7 +2427,10 @@ impl Session {
                 return Ok((Some(exact_count), None));
             }
             keys.reserve_exact(local_ids.len());
-            for &x in &local_ids {
+            for (i, &x) in local_ids.iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    (self.stop)()?;
+                }
                 let Some(k) = self.terms.local_key(x) else {
                     return Ok((Some(exact_count), None));
                 };
@@ -2435,11 +2449,16 @@ impl Session {
             let overlay = if keys.is_empty() && overlay_upper < cap {
                 if let Ok(_overlay_held) = Held::try_new(&self.budget, overlay_workspace) {
                     let mut check = || (self.stop)();
-                    Some(Arc::new(SharedOverlay::from_sorted_pos_triples(
+                    match SharedOverlay::from_sorted_pos_triples_bounded(
                         &self.snap.generation,
                         chunk.clone(),
+                        Some(overlay_workspace as u64),
                         &mut check,
-                    )?))
+                    ) {
+                        Ok(ov) => Some(Arc::new(ov)),
+                        Err(Error::BudgetExceeded(_)) => None,
+                        Err(e) => return Err(e),
+                    }
                 } else {
                     None
                 }
@@ -2811,7 +2830,6 @@ impl ReasoningSession for Session {
             }
             self.export(&mut out);
             let single_miss = misses.len() == 1;
-            let miss_epoch = self.fact_epoch;
             for (d, s, key) in misses {
                 let can_cache = key.is_some();
                 if can_cache || (self.demand_calls[d] == 1 && !self.added_facts) {
@@ -2820,7 +2838,7 @@ impl ReasoningSession for Session {
                         && self.demand_calls[d] == 1
                         && !self.added_facts
                     {
-                        self.demand_counts[d] = Some((count, miss_epoch));
+                        self.demand_counts[d] = Some(count);
                     }
                     if let (Some(k), Some(t)) = (key, maybe_table) {
                         if single_miss
@@ -2842,8 +2860,8 @@ impl ReasoningSession for Session {
         }
         for (d, t) in hits {
             let count = t.exact_count;
+            let non_empty = t.chunks.iter().any(|c| !c.is_empty());
             if t.keys.is_empty() {
-                let non_empty = t.chunks.iter().any(|c| !c.is_empty());
                 if let Some(overlay) = &t.overlay {
                     out.shared.push(SharedTable {
                         overlay: overlay.clone(),
@@ -2853,22 +2871,27 @@ impl ReasoningSession for Session {
                     out.facts.extend(t.facts().copied());
                 }
                 self.cached.push(t);
-                if non_empty {
-                    self.fact_epoch = self.fact_epoch.saturating_add(1);
-                }
             } else {
                 let t = self.adopt(t, &mut out)?;
                 out.facts.extend(t.facts().copied());
                 self.cached.push(t);
             }
-            // Stamp this demand's count at the epoch immediately after its table was
-            // appended; any later non-empty table appended in this call or a later one
-            // advances `fact_epoch` so `report()` scans chunks accurately.
+            if non_empty {
+                self.total_contributors = self.total_contributors.saturating_add(1);
+                match self.keys[d].p {
+                    KeyP::Const(p) => {
+                        *self.pred_contributors.entry(p).or_default() += 1;
+                    }
+                    _ => {
+                        self.wildcard_contributors = self.wildcard_contributors.saturating_add(1);
+                    }
+                }
+            }
             if let Some(count) = count
                 && self.demand_calls[d] == 1
                 && !self.added_facts
             {
-                self.demand_counts[d] = Some((count, self.fact_epoch));
+                self.demand_counts[d] = Some(count);
             }
         }
         Ok(out)
@@ -2880,10 +2903,26 @@ impl ReasoningSession for Session {
         let used: Vec<usize> = (0..demands.len()).filter(|&d| demands[d].used).collect();
         let mut need_scan: Vec<usize> = Vec::new();
         for &d in &used {
-            if let Some((n, epoch)) = self.demand_counts[d]
-                && epoch == self.fact_epoch
+            let can_use_cached = if let Some(n) = self.demand_counts[d]
                 && !self.added_facts
+                && self.demand_calls[d] == 1
+                && self.wildcard_contributors == 0
             {
+                let own = usize::from(n > 0);
+                let others = match self.keys[d].p {
+                    KeyP::Const(p) => self
+                        .pred_contributors
+                        .get(&p)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(own),
+                    _ => self.total_contributors.saturating_sub(own),
+                };
+                if others == 0 { Some(n) } else { None }
+            } else {
+                None
+            };
+            if let Some(n) = can_use_cached {
                 demands[d].derived = n;
             } else {
                 need_scan.push(d);
