@@ -1234,6 +1234,13 @@ impl Catalog {
     /// created again. One closed for recovery, or by an operation in progress, is
     /// refused with a conflict until the catalog opens again.
     pub fn delete(&self, name: &str) -> Result<bool> {
+        Ok(self.delete_identified(name)?.is_some())
+    }
+
+    /// Delete as [`delete`](Self::delete) does, and return the identity of the dataset
+    /// the delete removed, as the transaction itself saw it. `None` when no dataset
+    /// `name` is registered.
+    pub fn delete_identified(&self, name: &str) -> Result<Option<Deleted>> {
         self.delete_observed(name, |_, _| {})
     }
 
@@ -1244,8 +1251,8 @@ impl Catalog {
         &self,
         name: &str,
         on_closed: impl FnOnce(u64, &crate::store::Store),
-    ) -> Result<bool> {
-        let trash = {
+    ) -> Result<Option<Deleted>> {
+        let (id, trash) = {
             let _g = self.manage()?;
             self.require_determinate_registry(name)?;
             if self.is_opening(name) || self.inner.expected.lock().contains(name) {
@@ -1257,21 +1264,21 @@ impl Catalog {
                 )));
             }
             if !self.inner.entries.read().contains_key(name) {
-                let Some(staged) = self.delete_closed_locked(name)? else {
-                    return Ok(false);
+                let Some((id, staged)) = self.delete_closed_locked(name)? else {
+                    return Ok(None);
                 };
                 drop(_g);
                 delete_hook();
                 if let Some(staged) = staged {
                     self.remove_staged_delete(staged);
                 }
-                return Ok(true);
+                return Ok(Some(Deleted { id }));
             }
             let mut runtimes = Vec::new();
             let paused = self.pause_managed_views(name, &mut runtimes)?;
             let mut map = Some(self.inner.entries.write());
             let Some(entry) = map.as_ref().expect("entries").get(name) else {
-                return Ok(false);
+                return Ok(None);
             };
             let managed = entry.kind == DatasetKind::Persistent && !entry.attached;
             if managed && entry.dataset.in_use() {
@@ -1293,8 +1300,8 @@ impl Catalog {
                 .expect("entries")
                 .remove(name)
                 .expect("checked");
+            let id = entry.dataset.dataset_id();
             if managed {
-                let id = entry.dataset.dataset_id();
                 let revision = entry.revision;
                 self.hold_closing_locked(name, &entry.dataset, revision);
                 let closed = {
@@ -1331,27 +1338,28 @@ impl Catalog {
                         )));
                     }
                 };
-                Some(self.commit_staged_delete_locked(
+                let staged = self.commit_staged_delete_locked(
                     name,
                     id,
                     revision,
                     reasoning.into(),
                     &DeleteRollback::Reopen,
-                )?)
+                )?;
+                (id, Some(staged))
             } else {
                 drop(map);
                 if let Err(error) = self.save_locked() {
                     self.inner.entries.write().insert(name.into(), entry);
                     return Err(error);
                 }
-                None
+                (id, None)
             }
         };
         delete_hook();
         if let Some(staged) = trash {
             self.remove_staged_delete(staged);
         }
-        Ok(true)
+        Ok(Some(Deleted { id: Some(id) }))
     }
 
     /// Remove the root that a committed delete moved aside, after the management gate is
@@ -1401,74 +1409,76 @@ impl Catalog {
     /// it failed to open, such as one in a format this release does not read or one
     /// whose open was refused. Its root goes through the same staged delete as an open
     /// dataset's, and a step that fails before the registry commit leaves it closed
-    /// under its refusal. `None` when no such dataset is registered. A dataset closed
-    /// for recovery, or held closed by an operation in progress, is refused.
-    fn delete_closed_locked(&self, name: &str) -> Result<Option<Option<StagedDelete<'_>>>> {
+    /// under its refusal. The refusal stays in place until the registry commit, so
+    /// readiness never reports the dataset gone before it is. `None` when no such
+    /// dataset is registered, and otherwise the identity its registry row recorded and
+    /// the staged root to remove. A dataset closed for recovery, or held closed by an
+    /// operation in progress, is refused.
+    fn delete_closed_locked(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Option<Uuid>, Option<StagedDelete<'_>>)>> {
         let Some(detached) = self.inner.detached.lock().get(name).cloned() else {
             return Ok(None);
         };
         let refusal = self.inner.refused.lock().get(name).cloned();
-        let Some(refusal) = refusal.filter(|r| r.kind != "recovery") else {
+        if refusal.is_none_or(|r| r.kind == "recovery") {
             return Err(Error::Conflict(format!(
                 "dataset /{name} is registered but closed; reopen the catalog to recover it"
             )));
-        };
+        }
         let (Some(dir), Some(databases)) = (self.dir(), self.inner.databases.as_ref()) else {
             return Err(Error::Conflict(format!(
                 "dataset /{name} is registered but closed; reopen the catalog to recover it"
             )));
         };
         self.verify_delete_parent()?;
-        let root = delete::child_if_present(databases, OsStr::new(name))?;
-        let Some(root) = root else {
-            // Nothing to stage: the refusal names a root without its directory.
-            let Detached {
-                id,
-                revision,
-                reasoning,
-            } = self.inner.detached.lock().remove(name).expect("checked");
-            self.inner.refused.lock().remove(name);
+        let Some(root) = self.closed_root(databases, name)? else {
+            // Nothing to stage: the refusal names a root without its directory. Its
+            // absence is made durable before the registry stops naming it, so a crash
+            // cannot bring back an unregistered directory that blocks the name.
+            delete_fail_point(DELETE_MISSING_ROOT_SYNC).and_then(|()| databases.sync())?;
+            let detached = self.inner.detached.lock().remove(name).expect("checked");
+            let id = detached.id;
             match self.commit_delete_registry(dir) {
-                Ok(()) => return Ok(Some(None)),
+                Ok(()) => {
+                    self.inner.refused.lock().remove(name);
+                    return Ok(Some((id, None)));
+                }
                 Err(RegistryCommitError::BeforeReplace(error)) => {
-                    self.inner.detached.lock().insert(
-                        name.into(),
-                        Detached {
-                            id,
-                            revision,
-                            reasoning,
-                        },
-                    );
-                    self.inner.refused.lock().insert(name.into(), refusal);
+                    self.inner.detached.lock().insert(name.into(), detached);
                     return Err(error);
                 }
                 Err(RegistryCommitError::Indeterminate(error)) => {
-                    self.inner
-                        .pending_registry_commits
-                        .lock()
-                        .insert(name.into());
-                    return Err(Error::Corrupt(format!(
-                        "the delete of /{name} has an indeterminate commit: {error}"
-                    )));
+                    return Err(self.indeterminate_closed_delete(
+                        name,
+                        format!("the delete of /{name} has an indeterminate commit: {error}"),
+                    ));
                 }
             }
         };
         // The staged delete and its recovery verify the root by the identity in its
         // `dataset.json`, which must be the one the registry row records. A legacy row
-        // without one takes the root's own identity, which the delete binds to the row.
-        // A root that cannot be verified is left for the operator to remove.
-        let id = match (detached.id, delete::dataset_id(&root)) {
-            (Some(id), Ok(Some(found))) if id == found => id,
-            (None, Ok(Some(found))) => found,
-            (_, found) => {
+        // that records none cannot tell its own root from another dataset's moved under
+        // its name, so its root is not deleted. A root that cannot be verified is left
+        // for the operator to remove, and only the operator log names what was found.
+        let found = delete::dataset_id(&root);
+        let id = match (detached.id, &found) {
+            (Some(id), Ok(Some(found))) if id == *found => id,
+            (recorded, _) => {
                 let found = match found {
                     Ok(Some(id)) => format!("names dataset {id}"),
                     Ok(None) => "is missing".into(),
                     Err(error) => format!("does not read: {error}"),
                 };
-                return Err(Error::Conflict(format!(
-                    "dataset /{name} cannot be deleted while it is closed: its dataset.json {found}, so the registered root cannot be verified. Stop the server, then remove databases/{name} and its row in {CONFIG_FILE}"
-                )));
+                tracing::warn!(
+                    target: "sparkles::catalog",
+                    dataset = %name,
+                    path = %root.path().display(),
+                    recorded = ?recorded,
+                    "refused to delete a closed dataset whose root cannot be verified: its dataset.json {found}"
+                );
+                return Err(unverified_closed_root(name));
             }
         };
         drop(root);
@@ -1482,15 +1492,49 @@ impl Catalog {
             reasoning,
             ..
         } = self.inner.detached.lock().remove(name).expect("checked");
-        self.inner.refused.lock().remove(name);
-        self.commit_staged_delete_locked(
-            name,
-            id,
-            revision,
-            reasoning,
-            &DeleteRollback::Refused(refusal),
-        )
-        .map(|staged| Some(Some(staged)))
+        self.commit_staged_delete_locked(name, id, revision, reasoning, &DeleteRollback::Refused)
+            .map(|staged| Some((Some(id), Some(staged))))
+    }
+
+    /// The root directory of the registered and closed dataset `name`, or `None` when
+    /// nothing is at its path. An entry that is not a real directory, such as a symlink,
+    /// is not followed or touched, and the delete is refused with a conflict.
+    fn closed_root(&self, databases: &RecoveryDir, name: &str) -> Result<Option<RecoveryDir>> {
+        let name_os = OsStr::new(name);
+        match delete::child_if_present(databases, name_os) {
+            Ok(root) => Ok(root),
+            Err(error) => match databases.entry(name_os) {
+                Ok(entry) if !matches!(entry.kind, delete_fs::Kind::Directory) => {
+                    tracing::warn!(
+                        target: "sparkles::catalog",
+                        dataset = %name,
+                        path = %databases.path().join(name).display(),
+                        %error,
+                        "refused to delete a closed dataset whose root is not a directory"
+                    );
+                    Err(unverified_closed_root(name))
+                }
+                _ => Err(error.into()),
+            },
+        }
+    }
+
+    /// Keep a closed dataset whose delete commit is indeterminate under a recovery
+    /// refusal, without putting its row back into what saves write, until the catalog
+    /// reopens and settles the commit.
+    fn indeterminate_closed_delete(&self, name: &str, message: String) -> Error {
+        self.inner
+            .pending_registry_commits
+            .lock()
+            .insert(name.into());
+        self.inner.refused.lock().insert(
+            name.into(),
+            Refusal {
+                message: message.clone(),
+                kind: "recovery",
+            },
+        );
+        Error::Corrupt(message)
     }
 
     /// Put back a dataset whose delete failed before its registry commit.
@@ -1507,7 +1551,8 @@ impl Catalog {
             DeleteRollback::Reopen => {
                 self.reopen_registered_delete(name, id, revision, reasoning, error)
             }
-            DeleteRollback::Refused(refusal) => {
+            // The refusal stayed in place, so only the registry row comes back.
+            DeleteRollback::Refused => {
                 self.inner.detached.lock().insert(
                     name.into(),
                     Detached {
@@ -1516,10 +1561,6 @@ impl Catalog {
                         reasoning,
                     },
                 );
-                self.inner
-                    .refused
-                    .lock()
-                    .insert(name.into(), refusal.clone());
                 error
             }
         }
@@ -1609,15 +1650,22 @@ impl Catalog {
                 return Err(error);
             }
             Err(RegistryCommitError::Indeterminate(error)) => {
+                let message = format!(
+                    "the delete of /{name} has an indeterminate commit: {error}; {} is retained until the catalog reopens",
+                    kept.display()
+                );
+                if matches!(rollback, DeleteRollback::Refused) {
+                    return Err(self.indeterminate_closed_delete(name, message));
+                }
                 self.inner
                     .pending_registry_commits
                     .lock()
                     .insert(name.into());
-                return Err(Error::Corrupt(format!(
-                    "the delete of /{name} has an indeterminate commit: {error}; {} is retained until the catalog reopens",
-                    kept.display()
-                )));
+                return Err(Error::Corrupt(message));
             }
+        }
+        if matches!(rollback, DeleteRollback::Refused) {
+            self.inner.refused.lock().remove(name);
         }
         delete::crash_point(delete::CRASH_AFTER_SAVE)?;
 
@@ -2209,7 +2257,8 @@ impl Catalog {
     }
     /// The identity that the registry records for the registered and closed dataset
     /// `name`, if it records one.
-    pub fn closed_id(&self, name: &str) -> Option<Uuid> {
+    #[cfg(test)]
+    pub(crate) fn closed_id(&self, name: &str) -> Option<Uuid> {
         self.inner.detached.lock().get(name).and_then(|d| d.id)
     }
     /// Write `config.json` again, with each dataset's current reasoning record. The
@@ -2744,15 +2793,34 @@ enum MoveError {
     Crash(Error),
 }
 
+/// A dataset that [`Catalog::delete_identified`] deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Deleted {
+    /// The identity of the deleted dataset. A registry row written before rows recorded
+    /// identities has none, and is deleted only when its root is already missing.
+    pub id: Option<Uuid>,
+}
+
 /// A committed delete's root, moved aside for removal after the management gate.
 type StagedDelete<'a> = (&'a RecoveryDir, MovedToTrash, delete::DeleteIntent);
+
+/// The conflict for a closed dataset whose root the delete cannot verify. It names no
+/// path and no parser error, since callers that are not server administrators read it.
+/// The operator log records what was found.
+fn unverified_closed_root(name: &str) -> Error {
+    Error::Conflict(format!(
+        "dataset /{name} cannot be deleted while it is closed, because its root cannot be verified against its registration. Stop the server, then remove the dataset's directory and its row in {CONFIG_FILE}"
+    ))
+}
 
 /// What a delete puts back when it fails before its registry commit.
 enum DeleteRollback {
     /// Reopen the dataset that the delete closed.
     Reopen,
-    /// Keep the dataset registered and closed under its earlier refusal.
-    Refused(Refusal),
+    /// Keep the dataset registered and closed under its refusal, which stays in place
+    /// until the registry commit.
+    Refused,
 }
 
 struct MovedToTrash {
@@ -2769,6 +2837,7 @@ const DELETE_TRASH_RENAME: u8 = 5;
 const DELETE_TRASH_SYNC: u8 = 6;
 const DELETE_SAVE_SYNC: u8 = 7;
 const DELETE_SAVE_BEFORE_REPLACE: u8 = 8;
+const DELETE_MISSING_ROOT_SYNC: u8 = 9;
 #[cfg(test)]
 thread_local! {
     static DELETE_FAIL: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };

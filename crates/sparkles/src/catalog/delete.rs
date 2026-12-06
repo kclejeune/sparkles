@@ -6410,12 +6410,21 @@ mod tests {
             let refusal = cat.refusal("ds").unwrap();
             let error = cat.delete("ds").unwrap_err();
             assert!(matches!(error, Error::Conflict(_)), "{error}");
+            let message = error.to_string();
             assert!(
-                error
-                    .to_string()
-                    .contains("cannot be deleted while it is closed"),
-                "{error}"
+                message.contains("cannot be deleted while it is closed"),
+                "{message}"
             );
+            // callers that are not server administrators read the conflict, so it names
+            // neither the path nor what the parser or the root reported
+            for detail in [
+                dir.path().to_string_lossy().into_owned(),
+                "databases/ds".into(),
+                "expected".into(),
+                "00000000-0000-0000-0000-000000000001".into(),
+            ] {
+                assert!(!message.contains(&detail), "{detail} in {message}");
+            }
             assert_eq!(cat.refusal("ds"), Some(refusal));
             assert_eq!(
                 std::fs::read(root.join("dataset.json")).unwrap(),
@@ -6427,6 +6436,234 @@ mod tests {
             );
             assert!(!dir.path().join(INTENT_FILE).exists());
             assert_eq!(leftovers(dir.path(), &["ds"]), Vec::<String>::new());
+        }
+    }
+
+    /// A refused dataset whose legacy registry row records no identity cannot tell its
+    /// own root from another dataset moved under its name, so a delete leaves the root
+    /// and the row alone. Once the root is gone, the row alone is deleted.
+    #[test]
+    fn legacy_refused_row_does_not_delete_an_unverified_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        let other = cat.create("other", &Default::default()).unwrap();
+        other
+            .update("INSERT DATA { <urn:other> <urn:p> 1 }")
+            .unwrap();
+        let other_id = other.dataset_id();
+        drop(other);
+        drop(cat);
+        // an unrelated dataset is moved under the name of a legacy row
+        let root = dir.path().join("databases/ds");
+        std::fs::rename(dir.path().join("databases/other"), &root).unwrap();
+        std::fs::remove_file(root.join("CURRENT")).unwrap();
+        let config = dir.path().join(super::super::CONFIG_FILE);
+        std::fs::write(
+            &config,
+            br#"{"format":1,"datasets":[{"name":"ds","type":"persistent"}]}"#,
+        )
+        .unwrap();
+        let before = std::fs::read(&config).unwrap();
+
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        let refusal = cat.refusal("ds").expect("refused");
+        assert_eq!(cat.closed_id("ds"), None);
+        let error = cat.delete("ds").unwrap_err();
+        assert!(matches!(error, Error::Conflict(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot be deleted while it is closed"),
+            "{error}"
+        );
+        assert_eq!(cat.refusal("ds"), Some(refusal));
+        assert_eq!(cat.closed(), vec!["ds".to_string()]);
+        assert_eq!(std::fs::read(&config).unwrap(), before);
+        let dataset_json = std::fs::read_to_string(root.join("dataset.json")).unwrap();
+        assert!(
+            dataset_json.contains(&other_id.to_string()),
+            "{dataset_json}"
+        );
+        assert!(!dir.path().join(INTENT_FILE).exists());
+        assert_eq!(leftovers(dir.path(), &["ds"]), Vec::<String>::new());
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            cat.delete_identified("ds").unwrap(),
+            Some(super::super::Deleted { id: None })
+        );
+        assert!(cat.refusal("ds").is_none());
+        assert!(read_registry(dir.path()).unwrap().datasets.is_empty());
+    }
+
+    /// The delete returns the identity that its own transaction removed, for an open
+    /// dataset, a refused one and a refused one whose root is gone.
+    #[test]
+    fn delete_identified_returns_the_deleted_identity() {
+        for state in ["open", "refused", "missing"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            let ds = cat.create("ds", &Default::default()).unwrap();
+            let id = ds.dataset_id();
+            drop(ds);
+            let cat = if state == "open" {
+                cat
+            } else {
+                drop(cat);
+                let root = dir.path().join("databases/ds");
+                if state == "missing" {
+                    std::fs::remove_dir_all(&root).unwrap();
+                } else {
+                    std::fs::remove_file(root.join("CURRENT")).unwrap();
+                }
+                let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+                assert!(cat.refusal("ds").is_some());
+                cat
+            };
+            assert_eq!(
+                cat.delete_identified("ds").unwrap(),
+                Some(super::super::Deleted { id: Some(id) }),
+                "{state}"
+            );
+            assert_eq!(cat.delete_identified("ds").unwrap(), None, "{state}");
+        }
+    }
+
+    /// A refused dataset stays refused until its delete's registry commit, so readiness
+    /// does not report it gone first. An indeterminate commit holds the name under a
+    /// recovery refusal without writing the row back, and the next open settles it.
+    #[test]
+    fn refused_dataset_stays_refused_until_its_delete_commits() {
+        use super::super::{DELETE_FAIL, DELETE_SAVE_SYNC, DELETE_STAGE_HOOK};
+        for lose_dir in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            drop(cat.create("ds", &Default::default()).unwrap());
+            drop(cat);
+            let root = dir.path().join("databases/ds");
+            if lose_dir {
+                std::fs::remove_dir_all(&root).unwrap();
+            } else {
+                std::fs::remove_file(root.join("CURRENT")).unwrap();
+            }
+            let cat = std::sync::Arc::new(Catalog::open(dir.path(), Default::default()).unwrap());
+            let refusal = cat.refusal("ds").unwrap();
+
+            if !lose_dir {
+                let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+                let (inside, observed) = (seen.clone(), cat.clone());
+                DELETE_STAGE_HOOK.set(Some(Box::new(move || {
+                    assert!(observed.refusal("ds").is_some(), "refused while staged");
+                    inside.set(true);
+                })));
+                DELETE_FAIL.set(1 << DELETE_SAVE_SYNC);
+                let result = cat.delete("ds");
+                DELETE_FAIL.set(0);
+                DELETE_STAGE_HOOK.set(None);
+                assert!(seen.get());
+                assert!(result.is_err());
+            } else {
+                DELETE_FAIL.set(1 << DELETE_SAVE_SYNC);
+                let result = cat.delete("ds");
+                DELETE_FAIL.set(0);
+                assert!(result.is_err());
+            }
+            // the indeterminate commit keeps the name refused for recovery, and the row
+            // is not written back by a later save
+            let held = cat.refusal("ds").unwrap();
+            assert_eq!(held.kind, "recovery", "{held:?}");
+            assert_ne!(held, refusal);
+            assert!(cat.closed().is_empty());
+            cat.save().unwrap();
+            assert!(read_registry(dir.path()).unwrap().datasets.is_empty());
+            assert!(cat.create("ds", &Default::default()).is_err());
+            assert!(cat.delete("ds").is_err());
+            drop(cat);
+
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            assert!(cat.refusal("ds").is_none(), "lose_dir={lose_dir}");
+            assert!(cat.get("ds").is_none());
+            assert_eq!(cat.create("ds", &Default::default()).unwrap().len(), 0);
+        }
+    }
+
+    /// The missing root of a refused dataset is made durable before the registry stops
+    /// naming it. A failed sync leaves the dataset registered and refused as before.
+    #[test]
+    fn refused_dataset_with_missing_root_syncs_databases_before_its_commit() {
+        use super::super::{DELETE_FAIL, DELETE_MISSING_ROOT_SYNC};
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        let ds = cat.create("ds", &Default::default()).unwrap();
+        let id = ds.dataset_id();
+        drop(ds);
+        drop(cat);
+        std::fs::remove_dir_all(dir.path().join("databases/ds")).unwrap();
+        let config = dir.path().join(super::super::CONFIG_FILE);
+        let before = std::fs::read(&config).unwrap();
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        let refusal = cat.refusal("ds").unwrap();
+
+        DELETE_FAIL.set(1 << DELETE_MISSING_ROOT_SYNC);
+        let result = cat.delete("ds");
+        DELETE_FAIL.set(0);
+        assert!(result.is_err());
+        assert_eq!(cat.refusal("ds"), Some(refusal));
+        assert_eq!(cat.closed_id("ds"), Some(id));
+        assert_eq!(std::fs::read(&config).unwrap(), before);
+
+        assert!(cat.delete("ds").unwrap());
+        assert!(cat.refusal("ds").is_none());
+        assert!(read_registry(dir.path()).unwrap().datasets.is_empty());
+    }
+
+    /// A refused dataset whose path is a symlink or a file, not a directory, is not
+    /// deleted, and the entry is neither followed nor touched. A dangling symlink is
+    /// refused at open, and the other entries replace a refused root after the open.
+    #[cfg(unix)]
+    #[test]
+    fn refused_dataset_whose_root_is_not_a_directory_is_not_deleted() {
+        for entry in ["dangling", "directory link", "file"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            drop(cat.create("ds", &Default::default()).unwrap());
+            drop(cat);
+            let root = dir.path().join("databases/ds");
+            let target = tempfile::tempdir().unwrap();
+            let moved = target.path().join("moved");
+            std::fs::remove_file(root.join("CURRENT")).unwrap();
+            let replace = || {
+                std::fs::rename(&root, &moved).unwrap();
+                match entry {
+                    "dangling" => {
+                        std::os::unix::fs::symlink(dir.path().join("nowhere"), &root).unwrap();
+                    }
+                    "directory link" => std::os::unix::fs::symlink(&moved, &root).unwrap(),
+                    _ => std::fs::write(&root, b"not a dataset").unwrap(),
+                }
+            };
+            if entry == "dangling" {
+                replace();
+            }
+            let config = dir.path().join(super::super::CONFIG_FILE);
+            let before = std::fs::read(&config).unwrap();
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            let refusal = cat.refusal("ds").expect(entry);
+            if entry != "dangling" {
+                replace();
+            }
+
+            let error = cat.delete("ds").unwrap_err();
+            assert!(matches!(error, Error::Conflict(_)), "{entry}: {error}");
+            assert!(
+                !error.to_string().contains(&*dir.path().to_string_lossy()),
+                "{error}"
+            );
+            assert_eq!(cat.refusal("ds"), Some(refusal));
+            assert!(std::fs::symlink_metadata(&root).is_ok(), "{entry}");
+            assert!(moved.join("dataset.json").exists(), "{entry}");
+            assert_eq!(std::fs::read(&config).unwrap(), before);
+            assert!(!dir.path().join(INTENT_FILE).exists());
         }
     }
 

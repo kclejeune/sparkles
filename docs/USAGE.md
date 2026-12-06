@@ -2624,9 +2624,11 @@ it writes any file. The dataset stays registered, `GET /$/server` lists it under
 administrator sees all of them and alone gets the full reason, which names paths. The
 other callers get a fixed sentence. Once startup is over, `DELETE /$/datasets/{ds}`
 deletes a refused dataset like an open one, removing its directory and freeing its name
-for a new dataset. During startup the delete answers `503`. The delete answers `409`
-when the dataset's `dataset.json` does not name the identity that `config.json` records,
-and such a dataset is removed by hand while the server is stopped. A refused dataset
+for a new dataset. During startup and shutdown the delete answers `503`. The delete
+answers `409` when the dataset's `dataset.json` does not name the identity that
+`config.json` records, when the row in `config.json` records no identity while the
+directory exists, or when the dataset's path is not a directory. Such a dataset is removed
+by hand while the server is stopped, and the server log names what the delete found. A refused dataset
 cannot be renamed through the API while it is closed. To keep its data, stop the server
 and run `sparkles migrate`, or edit `config.json`. After `sparkles migrate`, or after the
 database is replaced, the next start opens it. A dataset that an interrupted delete,

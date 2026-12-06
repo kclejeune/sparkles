@@ -124,11 +124,17 @@ async fn refused_dataset_is_deleted_and_created_again() {
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     assert!(r.text().contains("registered but closed"), "{}", r.text());
 
-    // startup steps still to run may name it, so it is deleted only once they have
+    // startup steps still to run may name it, so it is deleted only once they have,
+    // and not by a server that drains before its startup finished
     let r = delete(&app, "broken").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
     assert_eq!(r.json()["code"], "dataset-failed");
-    assert!(st.mark_ready());
+    st.set_phase(sparkles_runtime::obs::Phase::Draining);
+    let r = delete(&app, "broken").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert_eq!(r.json()["code"], "dataset-failed");
+    assert!(st.catalog.refusal("broken").is_some());
+    st.set_phase(sparkles_runtime::obs::Phase::Ready);
     let r = delete(&app, "broken").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(st.catalog.refusal("broken").is_none());
@@ -144,4 +150,36 @@ async fn refused_dataset_is_deleted_and_created_again() {
     let st = open_state(dir.path());
     assert!(st.catalog.refused().is_empty());
     assert_eq!(count(&router(st.clone()), "broken").await, 0);
+}
+
+/// The server's delete of a refused dataset reports the identity that the catalog's
+/// delete removed, which the audit record carries, although the dataset is not open.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_dataset_delete_reports_its_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = open_state(dir.path());
+    let app = router(st.clone());
+    let r = create(&app, "broken", false).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let ds = st.get("broken").unwrap();
+    let (id, root) = (
+        ds.store.dataset_id(),
+        ds.store.root().unwrap().to_path_buf(),
+    );
+    drop(ds);
+    drop(app);
+    drop(st);
+    std::fs::remove_file(root.join("CURRENT")).unwrap();
+
+    let st = open_state(dir.path());
+    assert!(st.catalog.refusal("broken").is_some());
+    assert!(st.catalog.info("broken").is_none());
+    assert_eq!(
+        st.delete_with_audit_identity("broken").unwrap(),
+        (true, Some(id))
+    );
+    assert_eq!(
+        st.delete_with_audit_identity("broken").unwrap(),
+        (false, None)
+    );
 }

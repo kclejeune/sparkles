@@ -196,6 +196,11 @@ async fn the_listener_answers_while_a_slow_dataset_opens_and_a_bad_one_degrades_
         text.contains("cannot be deleted while it is closed"),
         "{text}"
     );
+    // the conflict names neither the root's path nor the parser's error
+    assert!(
+        !text.contains("databases/bad") && !text.contains("expected"),
+        "{text}"
+    );
     assert!(st.catalog.refusal("bad").is_some());
     // a dataset that failed leaves the server degraded and not ready
     let (s, _, r) = fetch(&c, format!("{base}/$/ready")).await;
