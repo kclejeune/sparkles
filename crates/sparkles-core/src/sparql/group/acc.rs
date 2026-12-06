@@ -1840,6 +1840,7 @@ impl Accumulator for Running {
         }
 
         // Validate exact mergeability BEFORE promoting or mutating either accumulator.
+        let mut _other_promo = None;
         if matches!(self.storage, RunningStorage::Generic(_))
             && matches!(other.storage, RunningStorage::Generic(_))
         {
@@ -1872,19 +1873,25 @@ impl Accumulator for Running {
                 }
             }
             self.promote_to_generic_retain(ctx, retain)?;
-            let other_promo_bytes = if other.track {
-                other
-                    .promotion_retained_delta()
-                    .saturating_add(other.compact_backing_bytes())
+            let other_promo_delta = if other.track {
+                other.promotion_retained_delta()
             } else {
                 0
             };
-            let _other_promo = if other_promo_bytes > 0 {
-                Some(ctx.charge(other_promo_bytes)?)
+            let other_promo_peak = if other.track {
+                other_promo_delta.saturating_add(other.compact_backing_bytes())
             } else {
-                None
+                0
             };
+            if other_promo_peak > 0 {
+                _other_promo = Some(ctx.charge(other_promo_peak)?);
+            }
             other.promote_to_generic(Some(ctx))?;
+            if let Some(charge) = &_other_promo {
+                // Old compact buffer has been dropped; retain only the promoted delta
+                // until `std::mem::take(rs)` consumes and drops `other`'s `Generic` vec.
+                let _ = charge.resize(other_promo_delta);
+            }
         }
 
         let is_best = self.is_best();
@@ -1956,6 +1963,7 @@ impl Accumulator for Running {
                 );
             }
         }
+        drop(_other_promo);
         Ok(())
     }
 
