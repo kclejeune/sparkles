@@ -4404,13 +4404,20 @@ impl<'a> Run<'a> {
                                     slice
                                 }
                             };
-                            for &t in comp {
-                                let msg = if t == NO_ROLE {
-                                    Concl::Sub(BOTTOM)
-                                } else {
-                                    Concl::Fwd(t, f)
-                                };
-                                marks.run.push(msg);
+                            let mut rem = comp;
+                            while !rem.is_empty() {
+                                let space = RUN_CHUNK - marks.run.len();
+                                let take = rem.len().min(space);
+                                let (head, tail) = rem.split_at(take);
+                                marks.run.reserve_exact(take);
+                                for &t in head {
+                                    marks.run.push(if t == NO_ROLE {
+                                        Concl::Sub(BOTTOM)
+                                    } else {
+                                        Concl::Fwd(t, f)
+                                    });
+                                }
+                                rem = tail;
                                 if marks.run.len() == RUN_CHUNK {
                                     if !self.flush_run(sources, &marks.run, out, tally) {
                                         ok = false;
@@ -4461,6 +4468,7 @@ impl<'a> Run<'a> {
                                 let space = RUN_CHUNK - marks.run.len();
                                 let take = rem.len().min(space);
                                 let (head, tail) = rem.split_at(take);
+                                marks.run.reserve_exact(take);
                                 marks.run.extend(head.iter().map(|&e| Concl::Back(e, t)));
                                 rem = tail;
                                 if marks.run.len() == RUN_CHUNK {
@@ -6441,9 +6449,11 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             }
             let exist = ix.exist_of(h);
             if !exist.is_empty() {
-                st.props.extend_from_slice(exist);
-                if !out.defer() {
+                if out.defer() {
+                    st.props.extend_from_slice(exist);
+                } else {
                     for &(s, x) in exist {
+                        st.props.push((s, x));
                         for (r, srcs) in &st.back {
                             if roles.sub(*r, s) {
                                 for &e in &srcs.list {
@@ -12199,16 +12209,31 @@ mod hot_loop_opt_tests {
         let p: Vec<Role> = (0..16).map(|i| role(&mut it, &format!("p{i}"))).collect();
         let part_of = role(&mut it, "partOf");
         let self_r = role(&mut it, "selfR");
+        let tail_l = role(&mut it, "tailL");
+        let tail_out = role(&mut it, "tailOut");
+        let bad_l = role(&mut it, "badL");
+        let bad_r = role(&mut it, "badR");
+        let bottom_role = it.role(RoleName::Object(ObjectProperty::new(
+            crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY,
+        )));
+        // 64 composed roles that keep forward links (right operand of tail_l ∘ q_j ⊑ tail_out)
+        // so that 65 forward links * 64 composed roles = 4,160 > RUN_CHUNK (4,096) products.
+        let q: Vec<Role> = (0..64).map(|i| role(&mut it, &format!("q{i}"))).collect();
 
         let mut role_subs = Vec::new();
         for i in 0..15 {
             role_subs.push((p[i], p[i + 1]));
         }
-        let chains = vec![
+        let mut chains = vec![
             (vec![part_of, part_of], part_of),
             (vec![p[0], part_of], p[15]),
             (vec![self_r, self_r], self_r),
+            (vec![bad_l, bad_r], bottom_role),
         ];
+        for &qj in &q {
+            chains.push((vec![p[0], part_of], qj));
+            chains.push((vec![tail_l, qj], tail_out));
+        }
         let reflexive = vec![self_r];
 
         let mut subs = Vec::new();
@@ -12256,6 +12281,24 @@ mod hot_loop_opt_tests {
         let ex_part_end = it.node(Node::Exist(part_of, end));
         subs.push((mid, ex_part_leaf));
         subs.push((leaf, ex_part_end));
+        // 65 additional forward links on `mid` via `part_of`, pushing total roots above
+        // EAGER_ROOTS (64) and source-side composition products past RUN_CHUNK (4,096).
+        for i in 0..65 {
+            let fwd_target = cls(&mut it, &format!("FwdTarget{i}"));
+            roots.push(fwd_target);
+            let ex_part_f = it.node(Node::Exist(part_of, fwd_target));
+            subs.push((mid, ex_part_f));
+        }
+
+        // Composition yielding bottom via OWL_BOTTOM_OBJECT_PROPERTY (NO_ROLE in comp_fwd).
+        let bad_src = cls(&mut it, "BadSrc");
+        let bad_mid = cls(&mut it, "BadMid");
+        let bad_leaf = cls(&mut it, "BadLeaf");
+        roots.extend([bad_src, bad_mid, bad_leaf]);
+        let ex_bad_l = it.node(Node::Exist(bad_l, bad_mid));
+        let ex_bad_r = it.node(Node::Exist(bad_r, bad_leaf));
+        subs.push((bad_src, ex_bad_l));
+        subs.push((bad_mid, ex_bad_r));
 
         // Existential propagations through superroles and chains.
         let ex_p15_end = it.node(Node::Exist(p[15], end));
@@ -12306,7 +12349,14 @@ mod hot_loop_opt_tests {
         (ix, roots, it.len())
     }
 
-    type Snapshot = Vec<(bool, bool, Vec<Ex>, Vec<(Role, Ex)>, Vec<Role>)>;
+    type Snapshot = Vec<(
+        bool,
+        bool,
+        Vec<Ex>,
+        Vec<(Role, Ex)>,
+        Vec<(Role, Ex)>,
+        Vec<Role>,
+    )>;
 
     fn run_snapshot(ix: &Index, roots: &[Ex], size: usize, threads: usize) -> (Snapshot, bool) {
         let ctx: Contexts = (0..size).map(|_| OnceLock::new()).collect();
@@ -12320,11 +12370,11 @@ mod hot_loop_opt_tests {
             .iter()
             .map(|cell| {
                 let Some(c) = cell.get() else {
-                    return (false, false, Vec::new(), Vec::new(), Vec::new());
+                    return (false, false, Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 };
                 let st = c.st.lock();
                 if !st.init {
-                    return (false, false, Vec::new(), Vec::new(), Vec::new());
+                    return (false, false, Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 }
                 let mut subs: Vec<Ex> = st.subs.iter().copied().collect();
                 subs.sort_unstable();
@@ -12334,9 +12384,11 @@ mod hot_loop_opt_tests {
                     .flat_map(|(r, v)| v.list.iter().map(move |&e| (*r, e)))
                     .collect();
                 back.sort_unstable();
+                let mut fwd = st.fwd.list.clone();
+                fwd.sort_unstable();
                 let mut loops = st.loops.clone();
                 loops.sort_unstable();
-                (st.bottom, st.real, subs, back, loops)
+                (st.bottom, st.real, subs, back, fwd, loops)
             })
             .collect();
         (snap, totals.merged)
@@ -12346,12 +12398,18 @@ mod hot_loop_opt_tests {
     fn el_plus_saturation_deterministic_across_thread_counts() {
         for with_individuals in [false, true] {
             let (ix, roots, size) = build_rich_el_plus_ontology(with_individuals);
+            assert!(
+                roots.len() >= EAGER_ROOTS + 32,
+                "expected at least 96 roots to trigger eager helper threads, got {}",
+                roots.len()
+            );
             assert_eq!(plain(&ix), !with_individuals);
             let baseline = run_snapshot(&ix, &roots, size, 1);
-            // Sanity check that unsatisfiable class, Subs::Set, and Small<Ex> hash promotion fired.
+            // Sanity check that unsatisfiable classes (disjoint + empty-role composition),
+            // Subs::Set, Small<Ex> hash promotion, and > RUN_CHUNK forward links all fired.
             assert!(
-                baseline.0.iter().any(|(bottom, ..)| *bottom),
-                "expected at least one unsatisfiable context"
+                baseline.0.iter().filter(|(bottom, ..)| *bottom).count() >= 3,
+                "expected disjoint and empty-role-chain unsatisfiable contexts"
             );
             assert!(
                 baseline
@@ -12364,8 +12422,15 @@ mod hot_loop_opt_tests {
                 baseline
                     .0
                     .iter()
-                    .any(|(_, _, _, back, _)| back.len() > SMALL),
+                    .any(|(_, _, _, back, _, _)| back.len() > SMALL),
                 "expected at least one context promoted past SMALL backward links"
+            );
+            assert!(
+                baseline
+                    .0
+                    .iter()
+                    .any(|(_, _, _, _, fwd, _)| fwd.len() > RUN_CHUNK),
+                "expected at least one context to cross RUN_CHUNK composed forward links"
             );
             for threads in [1, 4, 8] {
                 for congested in [false, true] {
