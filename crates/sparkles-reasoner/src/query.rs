@@ -2449,16 +2449,12 @@ impl Session {
             let overlay = if keys.is_empty() && overlay_upper < cap {
                 if let Ok(_overlay_held) = Held::try_new(&self.budget, overlay_workspace) {
                     let mut check = || (self.stop)();
-                    match SharedOverlay::from_sorted_pos_triples_bounded(
+                    Some(Arc::new(SharedOverlay::from_sorted_pos_triples_bounded(
                         &self.snap.generation,
                         chunk.clone(),
                         Some(overlay_workspace as u64),
                         &mut check,
-                    ) {
-                        Ok(ov) => Some(Arc::new(ov)),
-                        Err(Error::BudgetExceeded(_)) => None,
-                        Err(e) => return Err(e),
-                    }
+                    )?))
                 } else {
                     None
                 }
@@ -2906,16 +2902,20 @@ impl ReasoningSession for Session {
             let can_use_cached = if let Some(n) = self.demand_counts[d]
                 && !self.added_facts
                 && self.demand_calls[d] == 1
-                && self.wildcard_contributors == 0
             {
                 let own = usize::from(n > 0);
                 let others = match self.keys[d].p {
-                    KeyP::Const(p) => self
-                        .pred_contributors
-                        .get(&p)
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_sub(own),
+                    KeyP::Const(p) => {
+                        if self.wildcard_contributors > 0 {
+                            1
+                        } else {
+                            self.pred_contributors
+                                .get(&p)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_sub(own)
+                        }
+                    }
                     _ => self.total_contributors.saturating_sub(own),
                 };
                 if others == 0 { Some(n) } else { None }

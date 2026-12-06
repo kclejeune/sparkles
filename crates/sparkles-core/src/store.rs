@@ -819,7 +819,8 @@ impl Delta {
         }
         if removed {
             let (s, p, o) = (q[0].0, q[1].0, q[2].0);
-            *meter = meter.saturating_add(self.predicates.mutation_cow_bound(&p, true));
+            let may_remove = self.predicates.get(&p).is_some_and(|dp| dp.count <= 1);
+            *meter = meter.saturating_add(self.predicates.mutation_cow_bound(&p, may_remove));
             self.forget(p, 1, &[s], &[o]);
         }
         removed
@@ -1253,11 +1254,14 @@ impl SharedOverlay {
         delta_bytes = delta_bytes.saturating_add(predicates.retained_bytes());
 
         // Maintain `reifiers_ins` for any derived `rdf:reifies` triple-term quads,
-        // bounding stored vocab-key decodes against `max_decode_bytes`.
+        // bounding stored vocab-key decodes against the remaining headroom after the
+        // live overlay indexes (`delta_bytes`).
+        drop(buf);
+        drop(preds);
         let decode_opts = crate::history::HistoryOptions::default();
         let decode_limit = crate::history::ReadLimit {
             options: &decode_opts,
-            memory: max_decode_bytes,
+            memory: max_decode_bytes.map(|cap| cap.saturating_sub(delta_bytes)),
             held: 0,
         };
         let mut reifier_keys: Vec<Key> = Vec::new();
@@ -1265,9 +1269,13 @@ impl SharedOverlay {
             if i.is_multiple_of(4096) {
                 check()?;
             }
-            if let Some((hs, ho)) =
-                generation.is_rdf_reifies_triple_with(Id(t[1]), Id(t[2]), &decode_limit, 0)?
-            {
+            let reifier_held = (reifier_keys.capacity() * std::mem::size_of::<Key>()) as u64;
+            if let Some((hs, ho)) = generation.is_rdf_reifies_triple_with(
+                Id(t[1]),
+                Id(t[2]),
+                &decode_limit,
+                reifier_held,
+            )? {
                 for h in [hs, ho].into_iter().flatten() {
                     reifier_keys.push([g, h, t[0], t[2]]);
                 }
