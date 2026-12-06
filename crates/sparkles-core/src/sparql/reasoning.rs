@@ -1545,16 +1545,27 @@ struct Overlay {
 }
 
 /// Query-ledger-backed [`crate::budgeted::Control`] for transient RDF-star vocabulary
-/// key decodes during overlay application, reserving against the live query/pool ledger
-/// rather than a point-in-time headroom snapshot.
+/// key decodes during overlay application. Keeps the live memory lease pinned across the
+/// decode until this guard drops and wires query cancellation/deadline into `read_limit`
+/// so contended delta-vocabulary lock waits stop promptly.
 struct OverlayLedgerControl<'a> {
     ctx: &'a Ctx,
+    opts: crate::history::HistoryOptions,
+    held: std::cell::RefCell<Option<super::query_memory::QueryMemoryLease>>,
 }
 
-static NO_OVERLAY_HISTORY_OPTS: crate::history::HistoryOptions = crate::history::HistoryOptions {
-    cancel: None,
-    deadline: None,
-};
+impl<'a> OverlayLedgerControl<'a> {
+    fn new(ctx: &'a Ctx) -> Self {
+        Self {
+            ctx,
+            opts: crate::history::HistoryOptions {
+                cancel: Some(ctx.cancel.clone()),
+                deadline: ctx.deadline,
+            },
+            held: std::cell::RefCell::new(None),
+        }
+    }
+}
 
 impl crate::budgeted::Control for OverlayLedgerControl<'_> {
     const CHECKS: bool = true;
@@ -1562,8 +1573,15 @@ impl crate::budgeted::Control for OverlayLedgerControl<'_> {
 
     fn check(&self, bytes: u64) -> Result<()> {
         self.ctx.check()?;
-        if bytes > 0 {
-            let _lease = self.ctx.output_lease(bytes)?;
+        let mut slot = self.held.borrow_mut();
+        let current = slot.as_ref().map_or(0, |l| l.bytes);
+        if bytes > current {
+            let extra = self.ctx.output_lease(bytes - current)?;
+            if let Some(existing) = slot.as_mut() {
+                existing.merge(&mut Some(extra))?;
+            } else {
+                *slot = Some(extra);
+            }
         }
         Ok(())
     }
@@ -1575,7 +1593,7 @@ impl crate::budgeted::Control for OverlayLedgerControl<'_> {
     fn read_limit(&self) -> crate::history::ReadLimit<'_> {
         let room = self.ctx.memory_room();
         crate::history::ReadLimit {
-            options: &NO_OVERLAY_HISTORY_OPTS,
+            options: &self.opts,
             memory: (room < u64::MAX / 2).then_some(room),
             held: 0,
         }
@@ -1655,7 +1673,7 @@ impl Overlay {
                     }
                     Ok(())
                 };
-                let control = OverlayLedgerControl { ctx };
+                let control = OverlayLedgerControl::new(ctx);
                 let mut check = || ctx.check();
                 let snap = self.snap.with_shared_overlay_with(
                     &st.overlay,
@@ -1707,7 +1725,7 @@ impl Overlay {
         drop(seen);
         let bytes = |n: usize| (n as u64).saturating_mul(OVERLAY_QUAD_BYTES);
         let mut lease = ctx.output_lease(bytes(upper))?;
-        let control = OverlayLedgerControl { ctx };
+        let control = OverlayLedgerControl::new(ctx);
         let before = held.len();
         let snap = self
             .snap

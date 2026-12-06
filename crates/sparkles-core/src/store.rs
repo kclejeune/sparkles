@@ -2418,13 +2418,6 @@ impl Snapshot {
         const CHARGE_STEP: u64 = 64 << 10;
         let mut metered = 0u64;
         let mut last_charged = 0u64;
-        let mut report_charge = |metered: u64, force: bool| -> Result<()> {
-            if force || metered.saturating_sub(last_charged) >= CHARGE_STEP {
-                charge(metered)?;
-                last_charged = metered;
-            }
-            Ok(())
-        };
         if effective_absent
             && self.delta.inserts().saturating_add(self.delta.deletes()) < overlay.facts.len()
         {
@@ -2437,7 +2430,10 @@ impl Snapshot {
                     check()?;
                 }
                 delta.reifiers_ins.insert_metered(*k, &mut metered);
-                report_charge(metered, false)?;
+                if metered.saturating_sub(last_charged) >= CHARGE_STEP {
+                    charge(metered)?;
+                    last_charged = metered;
+                }
             }
             let mut restored_base = self.restored_base;
             for (i, k) in self.delta.ins[spo].iter().enumerate() {
@@ -2446,6 +2442,7 @@ impl Snapshot {
                 }
                 if !delta.ins[spo].contains(k) {
                     let q = Perm::Spo.to_quad(k);
+                    let uncharged = metered.saturating_sub(last_charged);
                     apply_metered(
                         &self.generation,
                         &mut delta,
@@ -2453,9 +2450,13 @@ impl Snapshot {
                         true,
                         false,
                         control,
+                        uncharged,
                         &mut metered,
                     )?;
-                    report_charge(metered, false)?;
+                    if metered.saturating_sub(last_charged) >= CHARGE_STEP {
+                        charge(metered)?;
+                        last_charged = metered;
+                    }
                 }
             }
             for (i, k) in self.delta.del[spo].iter().enumerate() {
@@ -2468,6 +2469,7 @@ impl Snapshot {
                     // is visible once, and mark `restored_base` so later overlays probe
                     // the base index before inserting.
                     let q = Perm::Spo.to_quad(k);
+                    let uncharged = metered.saturating_sub(last_charged);
                     apply_metered(
                         &self.generation,
                         &mut delta,
@@ -2475,8 +2477,10 @@ impl Snapshot {
                         false,
                         false,
                         control,
+                        uncharged,
                         &mut metered,
                     )?;
+                    let uncharged = metered.saturating_sub(last_charged);
                     apply_metered(
                         &self.generation,
                         &mut delta,
@@ -2484,13 +2488,17 @@ impl Snapshot {
                         true,
                         true,
                         control,
+                        uncharged,
                         &mut metered,
                     )?;
                     restored_base = true;
-                    report_charge(metered, false)?;
+                    if metered.saturating_sub(last_charged) >= CHARGE_STEP {
+                        charge(metered)?;
+                        last_charged = metered;
+                    }
                 }
             }
-            report_charge(metered, true)?;
+            charge(metered)?;
             let overlay_holds = attach_hold(&self.overlay_holds, hold);
             return Ok(Snapshot {
                 delta,
@@ -2515,6 +2523,7 @@ impl Snapshot {
                 continue;
             }
             if delta.del[spo].contains(&k) {
+                let uncharged = metered.saturating_sub(last_charged);
                 apply_metered(
                     &self.generation,
                     &mut delta,
@@ -2522,16 +2531,21 @@ impl Snapshot {
                     true,
                     true,
                     control,
+                    uncharged,
                     &mut metered,
                 )?;
                 restored_base = true;
                 effective_absent = false;
-                report_charge(metered, false)?;
+                if metered.saturating_sub(last_charged) >= CHARGE_STEP {
+                    charge(metered)?;
+                    last_charged = metered;
+                }
                 continue;
             }
             if !effective_absent && self.perm(Perm::Spo).contains(&self.cache, &k)? {
                 continue;
             }
+            let uncharged = metered.saturating_sub(last_charged);
             apply_metered(
                 &self.generation,
                 &mut delta,
@@ -2539,11 +2553,15 @@ impl Snapshot {
                 true,
                 false,
                 control,
+                uncharged,
                 &mut metered,
             )?;
-            report_charge(metered, false)?;
+            if metered.saturating_sub(last_charged) >= CHARGE_STEP {
+                charge(metered)?;
+                last_charged = metered;
+            }
         }
-        report_charge(metered, true)?;
+        charge(metered)?;
         Ok(Snapshot {
             delta,
             counts: Default::default(),
@@ -10397,7 +10415,9 @@ fn apply(generation: &Generation, delta: &mut Delta, q: &[Id; 4], insert: bool, 
 }
 
 /// Like [`apply`], adding to `meter` the bytes of every `KeySet` node copied or created
-/// and bounding stored RDF-star vocabulary key decodes with `limit`.
+/// and bounding stored RDF-star vocabulary key decodes with `limit` (passing only the
+/// `uncharged` CoW delta not yet admitted into the caller's ledger).
+#[allow(clippy::too_many_arguments)]
 fn apply_metered<C: crate::budgeted::Control>(
     generation: &Generation,
     delta: &mut Delta,
@@ -10405,13 +10425,14 @@ fn apply_metered<C: crate::budgeted::Control>(
     insert: bool,
     in_base: bool,
     limit: &C,
+    uncharged: u64,
     meter: &mut u64,
 ) -> Result<()> {
     let spo = Perm::Spo.index();
     match (insert, in_base) {
         (true, false) => {
             if !delta.ins[spo].contains(&Perm::Spo.to_key(q)) {
-                let hashes = generation.is_rdf_reifies_triple_with(q[1], q[2], limit, *meter)?;
+                let hashes = generation.is_rdf_reifies_triple_with(q[1], q[2], limit, uncharged)?;
                 if delta.insert_quad_metered(q, meter)
                     && let Some((hs, ho)) = hashes
                 {
@@ -10426,7 +10447,7 @@ fn apply_metered<C: crate::budgeted::Control>(
         (false, false) => {
             if delta.ins[spo].contains(&Perm::Spo.to_key(q)) {
                 let hashes = if !delta.reifiers_ins.is_empty() {
-                    generation.is_rdf_reifies_triple_with(q[1], q[2], limit, *meter)?
+                    generation.is_rdf_reifies_triple_with(q[1], q[2], limit, uncharged)?
                 } else {
                     None
                 };
