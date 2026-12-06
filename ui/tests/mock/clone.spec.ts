@@ -18,7 +18,11 @@ test('a full clone shares the index files by hard links', async ({ page }) => {
   const dialog = await openClone(page, 'foaf');
   await dialog.getByLabel('New name').fill('foaf-linked');
   await expect(dialog.getByLabel('Persistent')).toBeChecked();
+  // the graphs and the index files are behind a disclosure, at their defaults
+  await expect(dialog.getByLabel('All graphs')).toBeHidden();
+  await dialog.getByText('Graphs and index files').click();
   await expect(dialog.getByLabel('All graphs')).toBeChecked();
+  await expect(dialog.getByLabel('Index files')).toHaveValue('auto');
   await dialog.getByLabel('Index files').selectOption('link');
   await dialog.getByRole('button', { name: 'Clone', exact: true }).click();
   await expect(dialog).toBeHidden();
@@ -39,6 +43,7 @@ test('a partial in-memory clone copies the chosen graph and rebuilds', async ({ 
   const dialog = await openClone(page, 'foaf');
   await dialog.getByLabel('New name').fill('foaf-provenance');
   await dialog.getByLabel('In memory').check();
+  await dialog.getByText('Graphs and index files').click();
   // an in-memory clone has no index files to share
   await expect(dialog.getByLabel('Index files')).toBeHidden();
   await dialog.getByLabel('Only some').check();
@@ -58,4 +63,20 @@ test('a partial in-memory clone copies the chosen graph and rebuilds', async ({ 
   await banner.getByRole('link', { name: 'Open' }).click();
   await expect(page.locator('.origin')).toContainText('only http://example.org/graph/provenance');
   await expect(page.locator('.origin')).toContainText('index rebuilt');
+});
+
+test('a partial clone with no graphs says so while its group is closed', async ({ page }) => {
+  const dialog = await openClone(page, 'foaf');
+  const group = dialog.getByText('Graphs and index files');
+  await group.click();
+  await dialog.getByLabel('Only some').check();
+  await expect(dialog).toContainText('Choose at least one graph.');
+  await group.click();
+  await expect(dialog.getByLabel('Only some')).toBeHidden();
+  await expect(dialog.locator('summary')).toContainText('choose at least one graph');
+  await expect(dialog.getByRole('button', { name: 'Clone', exact: true })).toBeDisabled();
+  await group.click();
+  await dialog.getByLabel('All graphs').check();
+  await expect(dialog.locator('summary')).not.toContainText('choose at least one graph');
+  await expect(dialog.getByRole('button', { name: 'Clone', exact: true })).toBeEnabled();
 });

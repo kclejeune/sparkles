@@ -4,6 +4,7 @@
   import * as b from '$lib/backups';
   import { fmtBytesPerSec, fmtRatio, insecureEndpoint, repoLocation } from '$lib/backups-format';
   import { fmtBytes, fmtInt, fmtRelative, fmtTime } from '$lib/format';
+  import ConfirmDangerModal from './ConfirmDangerModal.svelte';
   import GcDialog from './GcDialog.svelte';
   import Icon from './Icon.svelte';
   import LocksDialog from './LocksDialog.svelte';
@@ -61,15 +62,25 @@
     }
   }
 
-  async function remove(r: b.Repository) {
-    const msg = `Unregister ${r.name}? Its contents at ${repoLocation(r)} are left untouched, and you can add it again later.`;
-    if (!confirm(msg)) return;
+  // the repository whose removal waits for confirmation
+  let removing = $state<b.Repository | null>(null);
+  let removeBusy = $state(false);
+  let removeError = $state<string | null>(null);
+
+  async function remove() {
+    const r = removing;
+    if (!r) return;
+    removeBusy = true;
+    removeError = null;
     try {
       await b.removeRepository(r.name);
       toasts.push('success', `Removed ${r.name}`);
+      if (removing === r) removing = null;
       onchanged();
     } catch (e) {
-      toasts.error(`Could not remove ${r.name}`, e);
+      removeError = `Could not remove ${r.name}: ${api.errorMessage(e)}`;
+    } finally {
+      removeBusy = false;
     }
   }
 
@@ -122,7 +133,7 @@
       <li>
         <span class="dot" class:on={b.reachable(r)} aria-hidden="true"></span>
         <strong class="mono">{r.name}</strong>
-        <span class="badge">{r.type}</span>
+        <span class="faint small">{r.type}</span>
         {#if b.isReadonly(r)}<span class="badge">read-only</span>{/if}
         <span class="faint small">{b.reachable(r) ? 'reachable' : 'unreachable'}</span>
       </li>
@@ -140,10 +151,11 @@
             aria-hidden="true"
           ></span>
           <h3 id="repo-{r.name}" class="mono">{r.name}</h3>
-          <span class="badge">{r.type}</span>
-          {#if r.source === 'config'}<span class="badge" title="From the backup config file"
-              >config</span
-            >{/if}
+          <span class="faint small"
+            >{r.type}{#if r.source === 'config'}<span title="From the backup config file"
+                >{' · config'}</span
+              >{/if}</span
+          >
           {#if r.readonly}<span class="badge iri">read-only</span>{/if}
           {#if r.status.singleWriter}<span
               class="badge warn"
@@ -157,7 +169,7 @@
             <button class="btn sm ghost" onclick={() => edit(r)}>Edit</button>
             <button
               class="btn sm icon ghost danger"
-              onclick={() => remove(r)}
+              onclick={() => (removing = r)}
               aria-label="Remove {r.name}"
               title="Unregister {r.name}"><Icon name="trash" size={12} /></button
             >
@@ -247,6 +259,27 @@
 <VerifyDialog bind:target={verify} />
 <GcDialog bind:repository={gc} onfinished={onchanged} />
 <LocksDialog bind:repository={locks} />
+
+<ConfirmDangerModal
+  open={removing != null}
+  title="Remove repository?"
+  confirmLabel="Remove"
+  busy={removeBusy}
+  error={removeError}
+  onclose={() => {
+    removing = null;
+    removeError = null;
+  }}
+  onconfirm={remove}
+>
+  {#if removing}
+    <p>
+      Unregister <strong class="mono">{removing.name}</strong>? Its contents at
+      <span class="mono">{repoLocation(removing)}</span> are left untouched, and it can be added again
+      later.
+    </p>
+  {/if}
+</ConfirmDangerModal>
 
 <Modal
   open={test != null}

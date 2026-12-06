@@ -116,8 +116,7 @@
                     {#if d.declared}<span class="badge" title={api.DECLARED_TEXT}>declared</span
                       >{/if}
                   </td>
-                  <td><span class="badge">{d.type === 'mem' ? 'in-memory' : 'persistent'}</span></td
-                  >
+                  <td class="muted">{d.type === 'mem' ? 'In-memory' : 'Persistent'}</td>
                   <td class="num">{fmtInt(d.quads)}</td>
                   <td>
                     {#if d.head != null}

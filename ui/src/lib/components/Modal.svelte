@@ -21,6 +21,9 @@
   } = $props();
 
   let dialog: HTMLDialogElement | undefined = $state();
+  // Each instance names itself, so a dialog stacked over another announces its own title.
+  const uid = $props.id();
+  const titleId = `modal-title-${uid}`;
 
   $effect(() => {
     if (!dialog) return;
@@ -38,16 +41,22 @@
 <dialog
   bind:this={dialog}
   style:width="{width}px"
-  onclose={() => open && close()}
+  onclose={() => {
+    if (!open) return;
+    // The browser may close the dialog despite a cancelled Escape; reopen it while closing
+    // is disabled so a pending action keeps its dialog.
+    if (closeDisabled) dialog?.showModal();
+    else close();
+  }}
   oncancel={(e) => {
     if (closeDisabled) e.preventDefault();
   }}
   onclick={(e) => e.target === dialog && close()}
-  aria-labelledby="modal-title"
+  aria-labelledby={titleId}
 >
   {#if open}
     <div class="head">
-      <h2 id="modal-title">{title}</h2>
+      <h2 id={titleId}>{title}</h2>
       <button class="btn ghost icon sm" onclick={close} aria-label="Close" disabled={closeDisabled}
         ><Icon name="x" size={14} /></button
       >

@@ -8,6 +8,7 @@
   import { expiresParam, normalizeAt, validAt, validSnapshotName } from '$lib/history';
   import { onBranch } from '$lib/branches';
   import { LatestRun } from '$lib/supersede';
+  import ConfirmDangerModal from './ConfirmDangerModal.svelte';
   import Icon from './Icon.svelte';
 
   let {
@@ -95,18 +96,22 @@
     }
   }
 
-  async function remove(s: api.NamedSnapshot) {
-    if (
-      !confirm(`Delete snapshot ${s.name}? History that only this snapshot keeps will be removed.`)
-    )
-      return;
+  // the snapshot whose deletion waits for confirmation
+  let deleting = $state<api.NamedSnapshot | null>(null);
+  let deleteError = $state<string | null>(null);
+
+  async function remove() {
+    const s = deleting;
+    if (!s) return;
     busy = true;
+    deleteError = null;
     try {
       await api.deleteSnapshot(target, s.name);
+      if (deleting === s) deleting = null;
       await reload();
       onchange?.();
     } catch (e) {
-      toasts.error('Could not delete the snapshot', e);
+      deleteError = `Could not delete the snapshot: ${api.errorMessage(e)}`;
     } finally {
       busy = false;
     }
@@ -270,7 +275,7 @@
                         aria-label="Delete snapshot {s.name}"
                         title="Delete"
                         disabled={busy}
-                        onclick={() => remove(s)}><Icon name="trash" size={12} /></button
+                        onclick={() => (deleting = s)}><Icon name="trash" size={12} /></button
                       >
                     {/if}
                   </div>
@@ -285,6 +290,26 @@
     <div class="pad faint row"><span class="spinner"></span> Loading snapshots…</div>
   {/if}
 </section>
+
+<ConfirmDangerModal
+  open={deleting != null}
+  title="Delete snapshot?"
+  confirmLabel="Delete"
+  {busy}
+  error={deleteError}
+  onclose={() => {
+    deleting = null;
+    deleteError = null;
+  }}
+  onconfirm={remove}
+>
+  {#if deleting}
+    <p>
+      Delete snapshot <strong class="mono">{deleting.name}</strong>? History that only this snapshot
+      keeps will be removed.
+    </p>
+  {/if}
+</ConfirmDangerModal>
 
 <style>
   .pad {

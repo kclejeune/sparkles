@@ -461,7 +461,6 @@
   }
   .tr.hot {
     background: color-mix(in srgb, var(--spark) 9%, transparent);
-    box-shadow: inset 3px 0 0 var(--spark);
   }
   .tr.hot[data-rank='1'] {
     background: color-mix(in srgb, var(--spark) 6%, transparent);

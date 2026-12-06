@@ -4374,14 +4374,6 @@
     display: grid;
     grid-template-columns: 1.4em minmax(0, 1fr);
     column-gap: 4px;
-    padding-left: 6px;
-    border-left: 3px solid var(--border);
-  }
-  .net.add {
-    border-left-color: var(--added);
-  }
-  .net.remove {
-    border-left-color: var(--removed);
   }
   .net .sign {
     font-weight: 700;

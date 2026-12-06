@@ -364,9 +364,8 @@
     </div>
     <div class="panel-body">
       <p class="faint intro">
-        Channels deliver server events such as failed backups by webhook, ntfy or email. Routes say
-        which channels each event type goes to. Send a test to check a channel before you turn
-        notifications on. Changes apply at once and override the settings file until you reset them.
+        Channels deliver server events by webhook, ntfy or email, and routes pick the channels for
+        each event type.
       </p>
 
       {#if addOpen}
@@ -641,8 +640,7 @@
       {#if status && status.active.length}
         <h3 class="sub first">Active conditions</h3>
         <p class="faint small">
-          Lasting problems that were notified and have not cleared. Each is notified again at most
-          once per repeat interval until it clears.
+          Notified problems that have not cleared, repeated at most once per repeat interval.
         </p>
         <div class="scroll-x">
           <table class="data" aria-label="Active conditions">
@@ -695,10 +693,7 @@
             </tbody>
           </table>
         </div>
-        <p class="faint small">
-          The last 50 deliveries since the server started. The counts and the queue live in the
-          process and start empty after a restart.
-        </p>
+        <p class="faint small">The last 50 deliveries since the server started.</p>
       {/if}
     </div>
   </div>
@@ -712,7 +707,7 @@
     {#key fieldsKey}
       <SettingsKindPanel
         title="Notification configuration"
-        text="Whether notifications are on, each channel's fields, the channels of each route and the retries. Each field shows whether it comes from the settings file or was changed here."
+        text="Whether notifications are on, channel fields, route channels and retries."
         url={NOTIFICATIONS_URL}
         {fields}
         canEdit
@@ -747,8 +742,7 @@
             </div>
           {:else if group === ROUTES_GROUP}
             <p class="faint small group-note">
-              A route's channels must exist. Add or remove whole routes in the Notifications panel
-              above.
+              Add or remove whole routes in the Notifications panel above.
             </p>
           {/if}
         {/snippet}

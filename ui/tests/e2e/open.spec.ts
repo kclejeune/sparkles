@@ -35,12 +35,12 @@ open('the new dataset dialog enables full-text search', async ({ page, request }
   await page.getByPlaceholder('my-dataset').fill('searchable');
   await page.getByRole('radio', { name: /In-memory/ }).check();
   await page.getByRole('checkbox', { name: /Enable full-text search/ }).check();
-  await page.getByPlaceholder(/rdfs:label/).fill('rdfs:label');
   await page.getByRole('button', { name: 'Create dataset' }).click();
   await expect(page.getByText('Created dataset searchable')).toBeVisible();
   const status = await (await request.get('/$/text/searchable')).json();
   expect(status.state).toBe('ready');
-  expect(status.config.predicates).toEqual(['http://www.w3.org/2000/01/rdf-schema#label']);
+  // every predicate (`PredicateSet::All`): the Full-text panel narrows them later
+  expect(status.config.predicates).toBe('all');
 });
 
 open(

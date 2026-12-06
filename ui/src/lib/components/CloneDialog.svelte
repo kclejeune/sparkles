@@ -30,6 +30,7 @@
   let type = $state<CloneType>('persistent');
   let mode = $state<CloneMode>('auto');
   let partial = $state(false);
+  let advanced = $state(false);
   let chosen = $state<string[]>([]);
   let typed = $state('');
   let busy = $state(false);
@@ -42,6 +43,7 @@
       type = 'persistent';
       mode = 'auto';
       partial = false;
+      advanced = false;
       chosen = [];
       typed = '';
       error = null;
@@ -121,60 +123,69 @@
           : 'Stored in the data directory, like any persistent dataset.'}</span
       >
     </fieldset>
-    <fieldset>
-      <legend>Graphs</legend>
-      <div class="segmented" role="radiogroup" aria-label="Graphs">
-        <label><input type="radio" bind:group={partial} value={false} />All graphs</label>
-        <label><input type="radio" bind:group={partial} value={true} />Only some</label>
-      </div>
-      {#if partial}
-        {#if choices.length}
-          <div class="graphs" role="group" aria-label="Graphs to copy">
-            {#each choices as g (g.name)}
-              <label class="check">
-                <input type="checkbox" bind:group={chosen} value={g.name} />
-                <span class="mono gname" title={g.name}>{g.name}</span>
-                <span class="faint">{fmtInt(g.quads)}</span>
-              </label>
-            {/each}
-          </div>
-        {/if}
-        <label class="field">
-          More graphs
-          <textarea
-            class="input mono"
-            rows="2"
-            bind:value={typed}
-            spellcheck="false"
-            placeholder="http://example.org/graphs/*"></textarea>
-        </label>
-        <span class="hint" class:bad={noGraphs}
-          >{noGraphs
-            ? 'Choose at least one graph.'
-            : 'Graph IRIs or patterns with *, one per line. A partial clone always rebuilds its index.'}</span
-        >
-      {/if}
-    </fieldset>
-    {#if type === 'persistent'}
-      <label class="field">
-        Index files
-        <select class="select" bind:value={mode}>
-          <option value="auto">Share when possible (reflink, else copy)</option>
-          <option value="link">Hard-link when possible</option>
-          <option value="rebuild">Always rebuild</option>
-        </select>
-        <span class="hint"
-          >A full clone of a source with no changes since its last compaction shares its index
-          files. Any other clone rebuilds the index, which costs about as much as a compaction.</span
-        >
-      </label>
-    {/if}
     {#if hasInferences}
       <label class="check">
         <input type="checkbox" bind:checked={inferences} /> Include inferences
         <span class="faint">(the inferred graph and the reasoning status)</span>
       </label>
     {/if}
+    <details class="disclosure" bind:open={advanced}>
+      <summary
+        >Graphs and index files{#if noGraphs}<span class="disclosure-error">
+            · choose at least one graph</span
+          >{/if}</summary
+      >
+      <div class="disclosure-body">
+        <fieldset>
+          <legend>Graphs</legend>
+          <div class="segmented" role="radiogroup" aria-label="Graphs">
+            <label><input type="radio" bind:group={partial} value={false} />All graphs</label>
+            <label><input type="radio" bind:group={partial} value={true} />Only some</label>
+          </div>
+          {#if partial}
+            {#if choices.length}
+              <div class="graphs" role="group" aria-label="Graphs to copy">
+                {#each choices as g (g.name)}
+                  <label class="check">
+                    <input type="checkbox" bind:group={chosen} value={g.name} />
+                    <span class="mono gname" title={g.name}>{g.name}</span>
+                    <span class="faint">{fmtInt(g.quads)}</span>
+                  </label>
+                {/each}
+              </div>
+            {/if}
+            <label class="field">
+              More graphs
+              <textarea
+                class="input mono"
+                rows="2"
+                bind:value={typed}
+                spellcheck="false"
+                placeholder="http://example.org/graphs/*"></textarea>
+            </label>
+            <span class="hint" class:bad={noGraphs}
+              >{noGraphs
+                ? 'Choose at least one graph.'
+                : 'Graph IRIs or patterns with *, one per line. A partial clone always rebuilds its index.'}</span
+            >
+          {/if}
+        </fieldset>
+        {#if type === 'persistent'}
+          <label class="field">
+            Index files
+            <select class="select" bind:value={mode}>
+              <option value="auto">Share when possible (reflink, else copy)</option>
+              <option value="link">Hard-link when possible</option>
+              <option value="rebuild">Always rebuild</option>
+            </select>
+            <span class="hint"
+              >A full clone of a source with no changes since its last compaction shares its index
+              files. Any other clone rebuilds the index, which costs about as much as a compaction.</span
+            >
+          </label>
+        {/if}
+      </div>
+    </details>
   </form>
   {#snippet actions()}
     <button class="btn" type="button" onclick={() => (open = false)}>Cancel</button>

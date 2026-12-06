@@ -655,7 +655,7 @@ ex:PersonShape a sh:NodeShape ;
         <h1 class="mono">{name}</h1>
       </div>
       <div class="row meta">
-        {#if info}<span class="badge">{info.type === 'mem' ? 'in-memory' : 'persistent'}</span>{/if}
+        {#if info}<span class="muted">{info.type === 'mem' ? 'In-memory' : 'Persistent'}</span>{/if}
         {#if review && review.open > 0}
           <a
             class="review-link"
@@ -682,7 +682,7 @@ ex:PersonShape a sh:NodeShape ;
         {#if branch}
           {#if shown}
             <span
-              class="badge iri"
+              class="mono muted"
               title="Head commit of {shown.name}, made {fmtTime(shown.modified)}"
               >commit {shown.head}</span
             >
@@ -695,7 +695,7 @@ ex:PersonShape a sh:NodeShape ;
         {:else}
           {#if info?.head != null}
             <span
-              class="badge iri"
+              class="mono muted"
               title="Head commit{info.modified ? `, made ${fmtTime(info.modified)}` : ''}"
               >commit {info.head}</span
             >

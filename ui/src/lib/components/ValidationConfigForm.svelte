@@ -25,6 +25,17 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let report = $state<api.GuardReport | null>(null);
+  // the less used settings start collapsed unless the installed guard changes one of them
+  const defaults = guardForm(null);
+  const opened = guardForm(initial);
+  let more = $state(
+    opened.baseline !== defaults.baseline ||
+      opened.timeoutSeconds !== defaults.timeoutSeconds ||
+      opened.reportLimit !== defaults.reportLimit ||
+      opened.includeInferences !== defaults.includeInferences ||
+      (opened.source === 'inline' && !!opened.sourceGraphs.trim()),
+  );
+
   function languageChanged() {
     const language = form.language;
     form = { ...guardForm(null), language, syntax: language === 'shex' ? 'shexc' : 'text/turtle' };
@@ -47,7 +58,15 @@
   }
 </script>
 
-<form onsubmit={save} aria-label="Write validation configuration" class="guard-form">
+<!-- an invalid field in the closed disclosure, such as an empty timeout, opens it -->
+<form
+  onsubmit={save}
+  oninvalidcapture={(e) => {
+    if ((e.target as Element).closest('details')) more = true;
+  }}
+  aria-label="Write validation configuration"
+  class="guard-form"
+>
   <div class="fields">
     <label
       >Language <select class="select" bind:value={form.language} onchange={languageChanged}
@@ -58,13 +77,6 @@
       >Mode <select class="select" bind:value={form.mode}
         ><option value="warn">Warn</option><option value="reject">Reject</option><option value="off"
           >Off</option
-        ></select
-      ></label
-    >
-    <label
-      >Baseline <select class="select" bind:value={form.baseline}
-        ><option value="strict">Strict: all blocking results</option><option value="grandfather"
-          >Grandfather: newly introduced results</option
         ></select
       ></label
     >
@@ -80,30 +92,7 @@
         ><option value="graphs">Selected graphs</option></select
       ></label
     >
-    <label
-      >Timeout (seconds) <input
-        class="input"
-        type="number"
-        min="0.001"
-        step="any"
-        required
-        bind:value={form.timeoutSeconds}
-      /></label
-    >
-    <label
-      >Report limit <input
-        class="input"
-        type="number"
-        min="1"
-        max="10000"
-        required
-        bind:value={form.reportLimit}
-      /></label
-    >
   </div>
-  <label class="check"
-    ><input type="checkbox" bind:checked={form.includeInferences} /> Include materialized inferences</label
-  >
   {#if form.dataSelection === 'graphs'}<label
       >Data graph IRIs (one per line) <textarea
         class="input mono"
@@ -136,8 +125,7 @@
       >{form.language === 'shacl' ? 'Shapes' : 'Schema'}
       <textarea class="input mono" rows="8" required bind:value={form.text}></textarea></label
     >
-  {/if}
-  {#if form.source === 'graphs' || form.source === 'inline'}
+  {:else if form.source === 'graphs'}
     <label
       >{form.language === 'shacl' ? 'Shape' : 'Schema'} graph IRIs (one per line)
       <textarea class="input mono" rows="3" bind:value={form.sourceGraphs}></textarea></label
@@ -153,10 +141,54 @@
         bind:value={form.shapeMap}></textarea></label
     >
   {/if}
-  <p class="faint">
-    Reject with a strict baseline requires the current data to conform. Grandfather allows existing
-    violations while refusing new ones.
-  </p>
+  <details class="disclosure" bind:open={more}>
+    <summary>Baseline, limits and inferences</summary>
+    <div class="disclosure-body">
+      <div class="fields">
+        <label
+          >Baseline <select class="select" bind:value={form.baseline}
+            ><option value="strict">Strict: all blocking results</option><option value="grandfather"
+              >Grandfather: newly introduced results</option
+            ></select
+          ></label
+        >
+        <label
+          >Timeout (seconds) <input
+            class="input"
+            type="number"
+            min="0.001"
+            step="any"
+            required
+            bind:value={form.timeoutSeconds}
+          /></label
+        >
+        <label
+          >Report limit <input
+            class="input"
+            type="number"
+            min="1"
+            max="10000"
+            required
+            bind:value={form.reportLimit}
+          /></label
+        >
+      </div>
+      <label class="check"
+        ><input type="checkbox" bind:checked={form.includeInferences} /> Include materialized inferences</label
+      >
+      {#if form.source === 'inline'}
+        <label
+          >Also read {form.language === 'shacl' ? 'shapes' : 'the schema'} from graphs (one per line)
+          <textarea class="input mono" rows="3" bind:value={form.sourceGraphs}></textarea></label
+        >
+      {/if}
+      <p class="faint">
+        In Reject mode, Strict refuses a write that leaves blocking results, so a transaction that
+        repairs every violation passes. Grandfather refuses only new violations. Warn mode commits
+        either way and reports the results.
+      </p>
+    </div>
+  </details>
   {#if error}<div class="error-box" role="alert">{error}</div>{/if}
   {#if report}<GuardReportView {report} {prefixes} />{/if}
   <div class="row">
@@ -180,6 +212,9 @@
   label {
     display: grid;
     gap: 4px;
+  }
+  .faint {
+    margin: 0;
   }
   .check {
     display: flex;

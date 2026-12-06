@@ -601,18 +601,15 @@
     gap: var(--sp-2);
   }
 
-  /* the work: one rail, amber while the turn runs */
+  /* the work: a hairline tree guide; the step marks show which step is running */
   .work {
     margin: var(--sp-4) 0 0;
     padding: 0 0 0 var(--sp-3);
-    border-left: 2px solid var(--border);
+    border-left: 1px solid var(--border);
     display: grid;
     gap: 2px;
     list-style: none;
     min-width: 0;
-  }
-  .work.live {
-    border-left-color: var(--spark);
   }
   .step {
     display: flex;

@@ -14,6 +14,7 @@
     hasMore,
     identityOf,
     stateLabel,
+    type RequestState,
     type StateFilter,
   } from '$lib/change-requests';
   import { ChangeRequestsPageState } from '$lib/change-requests-page.svelte';
@@ -37,6 +38,14 @@
     if (ds) void app.loadPrefixes(ds);
   });
 
+  // the badge tone of a request's state: merged and approved read as done, rejected as
+  // closed, and the open states stay neutral
+  function stateTone(state: RequestState): string {
+    if (state === 'merged' || state === 'approved') return 'ok';
+    if (state === 'rejected') return 'danger';
+    return '';
+  }
+
   function onSubmit(e: SubmitEvent) {
     e.preventDefault();
     void ctrl.submit();
@@ -45,18 +54,23 @@
 
 <svelte:head><title>Change requests · Sparkles</title></svelte:head>
 
-<div class="cr">
-  <h1>Change requests</h1>
+<div class="page-container">
+  <header class="page-head">
+    <div>
+      <h1>Change requests</h1>
+      <p class="muted">Proposed changes to the governed vocabularies of a dataset.</p>
+    </div>
+  </header>
   {#if !ds}
     <p class="muted">Choose a dataset to see its governed vocabularies.</p>
   {:else}
-    {#if ctrl.loadError}<p class="error" role="alert">{ctrl.loadError}</p>{/if}
-    <section aria-labelledby="vocabs">
-      <h2 id="vocabs">Governed vocabularies</h2>
+    {#if ctrl.loadError}<div class="error-box" role="alert">{ctrl.loadError}</div>{/if}
+    <section class="panel" aria-labelledby="vocabs">
+      <div class="panel-head"><h2 id="vocabs">Governed vocabularies</h2></div>
       {#if ctrl.vocabularies.length === 0}
-        <p class="muted">No vocabulary of /{ds} is governed.</p>
+        <p class="panel-body muted">No vocabulary of /{ds} is governed.</p>
       {:else}
-        <ul class="vocabs">
+        <ul class="panel-body rows">
           {#each ctrl.vocabularies as v (v.id)}
             <li>
               <strong>{v.title}</strong>
@@ -72,49 +86,65 @@
     </section>
 
     {#if editable.length}
-      <section aria-labelledby="new">
-        <h2 id="new">Open a change request</h2>
-        <form class="new" onsubmit={onSubmit}>
+      <section class="panel" aria-labelledby="new">
+        <div class="panel-head"><h2 id="new">Open a change request</h2></div>
+        <form class="panel-body new" onsubmit={onSubmit}>
           {#if editable.length > 1}
-            <label
+            <label class="field"
               >Vocabulary
-              <select bind:value={ctrl.draft.vocabulary}>
+              <select class="select" bind:value={ctrl.draft.vocabulary}>
                 {#each editable as v (v.id)}<option value={v.id}>{v.title}</option>{/each}
               </select></label
             >
           {/if}
-          <label>Source branch <input bind:value={ctrl.draft.source} required /></label>
-          <label>Title <input bind:value={ctrl.draft.title} required maxlength="256" /></label>
-          <label
-            >Description <textarea bind:value={ctrl.draft.description} rows="3"></textarea></label
+          <label class="field"
+            >Source branch <input class="input" bind:value={ctrl.draft.source} required /></label
           >
-          <label class="inline"
+          <label class="field"
+            >Title <input
+              class="input"
+              bind:value={ctrl.draft.title}
+              required
+              maxlength="256"
+            /></label
+          >
+          <label class="field"
+            >Description <textarea class="textarea" bind:value={ctrl.draft.description} rows="3"
+            ></textarea></label
+          >
+          <label class="form-row"
             ><input type="checkbox" bind:checked={ctrl.draft.review} /> Open for review now</label
           >
-          <button
-            type="submit"
-            disabled={ctrl.creating || !ctrl.draft.source.trim() || !ctrl.draft.title.trim()}
-            >Open request</button
-          >
+          <div>
+            <button
+              class="btn primary"
+              type="submit"
+              disabled={ctrl.creating || !ctrl.draft.source.trim() || !ctrl.draft.title.trim()}
+              >Open request</button
+            >
+          </div>
         </form>
       </section>
     {/if}
 
-    <section aria-labelledby="list">
-      <h2 id="list">Requests</h2>
-      <label
-        >State
-        <select bind:value={filter}>
-          <option value="open">Open</option>
-          <option value="draft">Draft</option>
-          <option value="review">In review</option>
-          <option value="approved">Approved</option>
-          <option value="merged">Merged</option>
-          <option value="rejected">Rejected</option>
-        </select></label
-      >
+    <section class="panel" aria-labelledby="list">
+      <div class="panel-head">
+        <h2 id="list">Requests</h2>
+        <span class="spacer"></span>
+        <label class="form-row"
+          >State
+          <select class="select" bind:value={filter}>
+            <option value="open">Open</option>
+            <option value="draft">Draft</option>
+            <option value="review">In review</option>
+            <option value="approved">Approved</option>
+            <option value="merged">Merged</option>
+            <option value="rejected">Rejected</option>
+          </select></label
+        >
+      </div>
       {#if ctrl.requests.length === 0}
-        <p class="muted">
+        <p class="panel-body muted">
           {#if hasMore(ctrl.next)}
             No matching change requests in this partial scan yet. Load more to keep scanning.
           {:else}
@@ -122,96 +152,122 @@
           {/if}
         </p>
       {:else}
-        <table>
-          <thead
-            ><tr><th>Title</th><th>Branches</th><th>State</th><th>Approvals</th><th>Updated</th></tr
-            ></thead
-          >
-          <tbody>
-            {#each ctrl.requests as r (r.id)}
-              <tr class:current={ctrl.open?.id === r.id}>
-                <td><button class="link" onclick={() => ctrl.show(r)}>{r.title}</button></td>
-                <td>{r.source} → {r.target ?? 'a deleted branch'}</td>
-                <td><span class="badge state-{r.state}">{stateLabel(r.state)}</span></td>
-                <td>{r.unreadable ? 'Branch unreadable' : approvalText(r.approvals)}</td>
-                <td>{fmtRelative(r.updated)}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="data">
+            <thead
+              ><tr
+                ><th>Title</th><th>Branches</th><th>State</th><th>Approvals</th><th>Updated</th></tr
+              ></thead
+            >
+            <tbody>
+              {#each ctrl.requests as r (r.id)}
+                <tr class:current={ctrl.open?.id === r.id}>
+                  <td><button class="link" onclick={() => ctrl.show(r)}>{r.title}</button></td>
+                  <td>{r.source} → {r.target ?? 'a deleted branch'}</td>
+                  <td><span class="badge {stateTone(r.state)}">{stateLabel(r.state)}</span></td>
+                  <td>{r.unreadable ? 'Branch unreadable' : approvalText(r.approvals)}</td>
+                  <td class="faint">{fmtRelative(r.updated)}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
         {#if ctrl.partial && hasMore(ctrl.next)}
-          <p class="muted">Partial scan — more requests remain.</p>
+          <p class="panel-body muted">Partial scan — more requests remain.</p>
         {/if}
       {/if}
       {#if hasMore(ctrl.next)}
-        <button disabled={ctrl.loadingMore || ctrl.refreshing} onclick={() => ctrl.refresh(true)}
-          >More</button
-        >
+        <div class="panel-body">
+          <button
+            class="btn sm"
+            disabled={ctrl.loadingMore || ctrl.refreshing}
+            onclick={() => ctrl.refresh(true)}>More</button
+          >
+        </div>
       {/if}
     </section>
 
     {#if ctrl.open && can}
-      <section class="detail" aria-label="Change request {ctrl.open.title}">
-        <h2>{ctrl.open.title}</h2>
-        <p class="muted">
-          {ctrl.open.author} proposes {ctrl.open.source}{ctrl.open.sourceHead != null
-            ? ` at commit ${ctrl.open.sourceHead}`
-            : ''} for {ctrl.open.target ?? 'a deleted branch'} ·
-          <span class="badge state-{ctrl.open.state}">{stateLabel(ctrl.open.state)}</span>
-          · {approvalText(ctrl.open.approvals)}
-        </p>
-        {#if ctrl.open.sourceGone}<p class="error">The source branch no longer exists.</p>{/if}
-        {#if ctrl.open.merging}<p class="muted">A merge of this request is running.</p>{/if}
-        {#if ctrl.open.description}<p class="description">{ctrl.open.description}</p>{/if}
-        <ChangeRequestDiff {ds} request={ctrl.open} vocabulary={openVocabulary} {prefixes} />
-        <ol class="events" aria-label="History">
-          {#each ctrl.open.events ?? [] as e, i (i)}
-            <li>
-              {eventText(e)}
-              <span class="muted">{fmtRelative(e.at)}</span>
-              {#if e.body}<blockquote>{e.body}</blockquote>{/if}
-            </li>
-          {/each}
-        </ol>
-        {#if can.comment || can.review}
-          <label
-            >Review <textarea bind:value={ctrl.reviewBody} rows="3" placeholder="What you looked at"
-            ></textarea></label
-          >
-        {/if}
-        <div class="actions">
-          {#if can.comment}
-            <button
-              disabled={ctrl.busy || !ctrl.reviewBody.trim()}
-              onclick={() => ctrl.review('comment')}>Comment</button
+      <section class="panel" aria-label="Change request {ctrl.open.title}">
+        <div class="panel-head"><h2>{ctrl.open.title}</h2></div>
+        <div class="panel-body detail">
+          <p class="muted">
+            {ctrl.open.author} proposes {ctrl.open.source}{ctrl.open.sourceHead != null
+              ? ` at commit ${ctrl.open.sourceHead}`
+              : ''} for {ctrl.open.target ?? 'a deleted branch'} ·
+            <span class="badge {stateTone(ctrl.open.state)}">{stateLabel(ctrl.open.state)}</span>
+            · {approvalText(ctrl.open.approvals)}
+          </p>
+          {#if ctrl.open.sourceGone}<div class="error-box">
+              The source branch no longer exists.
+            </div>{/if}
+          {#if ctrl.open.merging}<p class="muted">A merge of this request is running.</p>{/if}
+          {#if ctrl.open.description}<p class="description">{ctrl.open.description}</p>{/if}
+          <ChangeRequestDiff {ds} request={ctrl.open} vocabulary={openVocabulary} {prefixes} />
+          <ol class="rows events" aria-label="History">
+            {#each ctrl.open.events ?? [] as e, i (i)}
+              <li>
+                {eventText(e)}
+                <span class="faint">{fmtRelative(e.at)}</span>
+                {#if e.body}<blockquote>{e.body}</blockquote>{/if}
+              </li>
+            {/each}
+          </ol>
+          {#if can.comment || can.review}
+            <label class="field"
+              >Review <textarea
+                class="textarea"
+                bind:value={ctrl.reviewBody}
+                rows="3"
+                placeholder="What you looked at"></textarea></label
             >
           {/if}
-          {#if can.approve}
-            <button disabled={ctrl.busy} onclick={() => ctrl.review('approve')}>Approve</button>
-          {/if}
-          {#if can.review}
-            <button disabled={ctrl.busy} onclick={() => ctrl.review('changes')}
-              >Ask for changes</button
-            >
-          {/if}
-          {#if can.merge}
-            <button class="primary" disabled={ctrl.busy} onclick={() => ctrl.merge()}>Merge</button>
-          {/if}
-          {#if can.author && ctrl.open.status === 'draft'}
-            <button disabled={ctrl.busy} onclick={() => ctrl.move('review', 'Opened for review')}
-              >Open for review</button
-            >
-          {/if}
-          {#if can.author && ctrl.open.status === 'review'}
-            <button disabled={ctrl.busy} onclick={() => ctrl.move('draft', 'Moved to draft')}
-              >Back to draft</button
-            >
-          {/if}
-          {#if can.author || can.reject}
-            <button disabled={ctrl.busy} onclick={() => ctrl.move('rejected', 'Closed')}
-              >{can.author ? 'Withdraw' : 'Reject'}</button
-            >
-          {/if}
+          <div class="actions">
+            {#if can.comment}
+              <button
+                class="btn"
+                disabled={ctrl.busy || !ctrl.reviewBody.trim()}
+                onclick={() => ctrl.review('comment')}>Comment</button
+              >
+            {/if}
+            {#if can.approve}
+              <button class="btn" disabled={ctrl.busy} onclick={() => ctrl.review('approve')}
+                >Approve</button
+              >
+            {/if}
+            {#if can.review}
+              <button class="btn" disabled={ctrl.busy} onclick={() => ctrl.review('changes')}
+                >Ask for changes</button
+              >
+            {/if}
+            {#if can.merge}
+              <button class="btn primary" disabled={ctrl.busy} onclick={() => ctrl.merge()}
+                >Merge</button
+              >
+            {/if}
+            {#if can.author && ctrl.open.status === 'draft'}
+              <button
+                class="btn"
+                disabled={ctrl.busy}
+                onclick={() => ctrl.move('review', 'Opened for review')}>Open for review</button
+              >
+            {/if}
+            {#if can.author && ctrl.open.status === 'review'}
+              <button
+                class="btn"
+                disabled={ctrl.busy}
+                onclick={() => ctrl.move('draft', 'Moved to draft')}>Back to draft</button
+              >
+            {/if}
+            {#if can.author || can.reject}
+              <button
+                class="btn danger"
+                disabled={ctrl.busy}
+                onclick={() => ctrl.move('rejected', 'Closed')}
+                >{can.author ? 'Withdraw' : 'Reject'}</button
+              >
+            {/if}
+          </div>
         </div>
       </section>
     {/if}
@@ -219,91 +275,63 @@
 </div>
 
 <style>
-  .cr {
+  .rows {
     display: grid;
-    gap: 1rem;
-    max-width: 72rem;
-    padding: 1rem;
+    gap: var(--sp-2);
+    margin: 0;
+    padding-left: var(--sp-5);
   }
-  .muted {
-    color: var(--muted, #888);
-  }
-  .error {
-    color: var(--danger, #c33);
-  }
-  .vocabs,
-  .events {
-    display: grid;
-    gap: 0.4rem;
-    padding-left: 1.2rem;
+  .rows li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-1) var(--sp-2);
   }
   .new {
     display: grid;
-    gap: 0.5rem;
+    gap: var(--sp-3);
     max-width: 36rem;
   }
-  .new label,
-  .detail label {
+  .detail {
     display: grid;
-    gap: 0.2rem;
+    gap: var(--sp-3);
   }
-  .new label.inline {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
+  .detail p {
+    margin: 0;
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
+  .spacer {
+    flex: 1;
   }
-  th,
-  td {
-    text-align: left;
-    padding: 0.3rem 0.5rem;
-    border-bottom: 1px solid var(--border, #ddd);
-  }
-  tr.current {
-    background: var(--hover, rgba(127, 127, 127, 0.1));
-  }
-  .badge {
-    border-radius: 0.6rem;
-    padding: 0 0.5rem;
-    font-size: 0.85em;
-    border: 1px solid var(--border, #ccc);
-  }
-  .state-approved,
-  .state-merged {
-    border-color: var(--ok, #2a7);
-  }
-  .state-rejected {
-    border-color: var(--danger, #c33);
+  tr.current td {
+    background: var(--active);
   }
   .actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.5rem;
+    gap: var(--sp-2);
   }
   button.link {
     background: none;
-    border: none;
+    border: 0;
     padding: 0;
-    color: var(--link, inherit);
-    text-decoration: underline;
+    font: inherit;
+    color: var(--iri);
+    text-align: left;
     cursor: pointer;
   }
+  button.link:hover {
+    text-decoration: underline;
+  }
   blockquote {
-    margin: 0.2rem 0 0;
-    padding-left: 0.6rem;
-    border-left: 2px solid var(--border, #ccc);
+    flex-basis: 100%;
+    margin: 0;
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--r);
+    background: var(--surface-2);
+    color: var(--text-2);
     white-space: pre-wrap;
   }
   .description {
     white-space: pre-wrap;
-  }
-  @media (max-width: 40rem) {
-    table {
-      display: block;
-      overflow-x: auto;
-    }
   }
 </style>
