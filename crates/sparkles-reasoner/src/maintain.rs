@@ -1644,24 +1644,23 @@ fn delta_changes(
             (&old.delta.ins[i], &new.delta.ins[i]),
             (&old.delta.del[i], &new.delta.del[i]),
         ] {
-            let done =
-                a.symmetric_difference_range_cancellable(b, &lo, &hi, &cancelled, |k| {
-                    let g = Id(k[0]);
-                    let base = if ids.binary_search(&g).is_ok() {
-                        true
-                    } else if extra_inferred == Some(g) {
+            let done = a.symmetric_difference_range_cancellable(b, &lo, &hi, &cancelled, |k| {
+                let g = Id(k[0]);
+                let base = if ids.binary_search(&g).is_ok() {
+                    true
+                } else if extra_inferred == Some(g) {
+                    false
+                } else {
+                    return true;
+                };
+                match visit(k, base) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        failed = Some(e);
                         false
-                    } else {
-                        return true;
-                    };
-                    match visit(k, base) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            failed = Some(e);
-                            false
-                        }
                     }
-                });
+                }
+            });
             if let Some(e) = failed.take() {
                 return Err(e);
             }
@@ -1681,19 +1680,15 @@ fn delta_changes(
                 (&old.delta.ins[i], &new.delta.ins[i]),
                 (&old.delta.del[i], &new.delta.del[i]),
             ] {
-                let done = a.symmetric_difference_range_cancellable(
-                    b,
-                    &lo,
-                    &hi,
-                    &cancelled,
-                    |k| match visit(k, base) {
+                let done = a.symmetric_difference_range_cancellable(b, &lo, &hi, &cancelled, |k| {
+                    match visit(k, base) {
                         Ok(()) => true,
                         Err(e) => {
                             failed = Some(e);
                             false
                         }
-                    },
-                );
+                    }
+                });
                 if let Some(e) = failed.take() {
                     return Err(e);
                 }
