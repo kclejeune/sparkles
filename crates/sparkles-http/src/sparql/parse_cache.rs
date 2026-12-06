@@ -699,35 +699,80 @@ mod tests {
 
     #[test]
     fn construct_relative_iri_with_long_base_compacts_and_stays_bounded() {
-        // Relative IRI resolution against a long BASE path truncates the resolved string;
-        // compacting template NamedNodes releases spare buffer capacity so retained heap
-        // memory matches estimated_bytes() and stays strictly within cache caps.
-        let long_base = format!("http://example.org/{}/", "seg/".repeat(1024));
-        let mut triples = String::new();
-        for i in 0..30 {
-            triples.push_str(&format!("</s{i}> </p{i}> </o{i}> . "));
-        }
-        let query = format!("BASE <{long_base}> CONSTRUCT {{ {triples} }} WHERE {{ ?s ?p ?o }}");
+        // Path-relative IRI resolution against a BASE with a 4 KiB final segment copies
+        // the base before truncating the final segment. Shrinking the resolved buffer in
+        // spargebra's resolver guarantees retained capacity is bounded across dataset,
+        // CONSTRUCT template, literal datatype, and WHERE algebra terms.
+        let long_base = format!("http://example.org/dir/{}", "a".repeat(4096));
+        let query = format!(
+            "BASE <{long_base}> CONSTRUCT {{ <x> <p> \"v\"^^<dt> }} FROM <g> WHERE {{ <x> <p> ?o }}"
+        );
         assert!(query.len() < MAX_QUERY_BYTES);
 
-        let parsed = ParsedQuery::parse(&query, None, &[]).unwrap();
-        let spargebra::Query::Construct { template, .. } = parsed.query() else {
+        // Verify directly on the owned parsed AST that every resolved NamedNode's
+        // retained String capacity is bounded (not retaining the 4 KiB base segment).
+        let owned = sparkles::sparql::parse_query(&query, None, &[]).unwrap();
+        let spargebra::Query::Construct {
+            template,
+            dataset,
+            pattern,
+            ..
+        } = owned
+        else {
             panic!("expected CONSTRUCT query");
         };
-        assert_eq!(template.len(), 30);
-        for (i, tp) in template.iter().enumerate() {
-            assert_eq!(
-                tp.subject,
-                spargebra::term::TermPattern::NamedNode(NamedNode::new_unchecked(format!(
-                    "http://example.org/s{i}"
-                )))
+        let assert_compact = |node: NamedNode, expected: &str| {
+            let s = node.into_string();
+            assert_eq!(s, expected);
+            assert!(
+                s.capacity() <= s.len() + 64,
+                "retained capacity {} too large for len {} ({})",
+                s.capacity(),
+                s.len(),
+                s
             );
-        }
-        // Without compaction, 30 * 3 = 90 template IRIs would retain ~90 * 4 KiB (~360 KiB)
-        // of spare String capacity while estimated_bytes() is much smaller. Verify
-        // estimated_bytes() reflects the compact resolved IRIs plus base IRI, and caching
-        // stays within the configured byte cap.
-        assert!(parsed.estimated_bytes() < 64 * 1024);
+        };
+        let ds = dataset.expect("FROM dataset");
+        assert_eq!(ds.default.len(), 1);
+        assert_compact(
+            ds.default.into_iter().next().unwrap(),
+            "http://example.org/dir/g",
+        );
+
+        assert_eq!(template.len(), 1);
+        let tp = template.into_iter().next().unwrap();
+        let spargebra::term::TermPattern::NamedNode(subj) = tp.subject else {
+            panic!("expected template subject NamedNode");
+        };
+        assert_compact(subj, "http://example.org/dir/x");
+        let spargebra::term::NamedNodePattern::NamedNode(pred) = tp.predicate else {
+            panic!("expected template predicate NamedNode");
+        };
+        assert_compact(pred, "http://example.org/dir/p");
+        let spargebra::term::TermPattern::Literal(lit) = tp.object else {
+            panic!("expected template object Literal");
+        };
+        let (_, dt, _, _) = lit.destruct();
+        assert_compact(dt.expect("custom datatype"), "http://example.org/dir/dt");
+
+        let mut cur = pattern;
+        let patterns = loop {
+            match cur {
+                spargebra::algebra::GraphPattern::Bgp { patterns } => break patterns,
+                spargebra::algebra::GraphPattern::Project { inner, .. } => cur = *inner,
+                other => panic!("expected WHERE BGP, got {other:?}"),
+            }
+        };
+        assert_eq!(patterns.len(), 1);
+        let where_tp = patterns.into_iter().next().unwrap();
+        let spargebra::term::TermPattern::NamedNode(where_subj) = where_tp.subject else {
+            panic!("expected WHERE subject NamedNode");
+        };
+        assert_compact(where_subj, "http://example.org/dir/x");
+
+        // Verify ParsedQuery byte estimate and cache admission stay within cap.
+        let parsed = ParsedQuery::parse(&query, None, &[]).unwrap();
+        assert!(parsed.estimated_bytes() < 16 * 1024);
 
         let cap = parsed.estimated_bytes() + query.len() + 2048;
         let cache = ParseCache::new(64, cap, MAX_QUERY_BYTES);

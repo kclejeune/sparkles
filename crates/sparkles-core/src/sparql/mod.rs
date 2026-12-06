@@ -783,10 +783,9 @@ impl ParsedQuery {
                 .depth
                 .min(depth::MAX_ALGEBRA_DEPTH)
         };
-        let (mut query, depth) = depth::with_stack(parser_depth, || {
+        let (query, depth) = depth::with_stack(parser_depth, || {
             parse_query_inner_with_depth(q, base, prefixes, None, Vec::new())
         })?;
-        compact_query_named_nodes(&mut query);
         let estimated_bytes = depth::with_stack(depth, || estimate_query_bytes(&query));
         Ok(Self {
             query: Some(query),
@@ -817,75 +816,6 @@ impl Drop for ParsedQuery {
     fn drop(&mut self) {
         if let Some(q) = self.query.take() {
             depth::discard_query(q);
-        }
-    }
-}
-
-fn compact_named_node(node: &mut oxrdf::NamedNode) {
-    let mut s =
-        std::mem::replace(node, oxrdf::NamedNode::new_unchecked(String::new())).into_string();
-    if s.capacity() > s.len() {
-        s.shrink_to_fit();
-    }
-    *node = oxrdf::NamedNode::new_unchecked(s);
-}
-
-fn compact_named_node_pattern(pattern: &mut NamedNodePattern) {
-    if let NamedNodePattern::NamedNode(node) = pattern {
-        compact_named_node(node);
-    }
-}
-
-/// Shrink spare `String` capacity on resolved `NamedNode`s in `dataset` and `CONSTRUCT`
-/// templates (relative IRI resolution against a long `BASE` can leave large unused buffer
-/// capacity that `as_str().len()` would otherwise undercount).
-fn compact_query_named_nodes(query: &mut Query) {
-    let dataset = match query {
-        Query::Select { dataset, .. }
-        | Query::Construct { dataset, .. }
-        | Query::Describe { dataset, .. }
-        | Query::Ask { dataset, .. } => dataset.as_mut(),
-    };
-    if let Some(ds) = dataset {
-        for node in &mut ds.default {
-            compact_named_node(node);
-        }
-        if let Some(named) = &mut ds.named {
-            for node in named {
-                compact_named_node(node);
-            }
-        }
-    }
-    if let Query::Construct {
-        template,
-        graph_templates,
-        ..
-    } = query
-    {
-        let mut terms: Vec<&mut TermPattern> = Vec::new();
-        for tp in template.iter_mut() {
-            compact_named_node_pattern(&mut tp.predicate);
-            terms.push(&mut tp.subject);
-            terms.push(&mut tp.object);
-        }
-        for gt in graph_templates.iter_mut() {
-            terms.push(&mut gt.name);
-            for tp in gt.triples.iter_mut() {
-                compact_named_node_pattern(&mut tp.predicate);
-                terms.push(&mut tp.subject);
-                terms.push(&mut tp.object);
-            }
-        }
-        while let Some(term) = terms.pop() {
-            match term {
-                TermPattern::NamedNode(node) => compact_named_node(node),
-                TermPattern::Triple(triple) => {
-                    compact_named_node_pattern(&mut triple.predicate);
-                    terms.push(&mut triple.subject);
-                    terms.push(&mut triple.object);
-                }
-                TermPattern::BlankNode(_) | TermPattern::Literal(_) | TermPattern::Variable(_) => {}
-            }
         }
     }
 }
