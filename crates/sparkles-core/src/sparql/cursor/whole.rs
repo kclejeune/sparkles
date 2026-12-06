@@ -247,6 +247,7 @@ impl Whole {
                     keys,
                     aggs,
                     weight_vars,
+                    false,
                 )?;
                 (t, serde_json::Map::new(), None)
             }

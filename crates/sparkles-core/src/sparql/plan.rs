@@ -9378,10 +9378,14 @@ pub(super) fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashS
                 .take_while(|v| live.contains(v))
                 .copied()
                 .collect();
-            let right_ok = {
+            let both_non_observable = {
                 let (l, r) = (&node.children[0], &node.children[1]);
-                !super::join::inequality::node_observable(ctx, r)
-                    && l.sorted.starts_with(&live_sorted)
+                !super::join::inequality::node_observable(ctx, l)
+                    && !super::join::inequality::node_observable(ctx, r)
+            };
+            let right_ok = both_non_observable && {
+                let (l, r) = (&node.children[0], &node.children[1]);
+                l.sorted.starts_with(&live_sorted)
                     && live
                         .iter()
                         .filter(|v| node.vars.contains(v))
@@ -9391,11 +9395,9 @@ pub(super) fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashS
                         .filter(|v| r.vars.contains(v))
                         .all(|v| l.certain.contains(v))
             };
-            let left_ok = {
+            let left_ok = both_non_observable && {
                 let (l, r) = (&node.children[0], &node.children[1]);
-                !super::join::inequality::node_observable(ctx, l)
-                    && !super::join::inequality::node_observable(ctx, r)
-                    && r.sorted.starts_with(&live_sorted)
+                r.sorted.starts_with(&live_sorted)
                     && live
                         .iter()
                         .filter(|v| node.vars.contains(v))
