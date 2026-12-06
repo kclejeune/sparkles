@@ -1119,6 +1119,19 @@ impl SumAdmit for RunPayloadAdmit<'_> {
     }
 }
 
+/// Distinguishes a cooperative peer-abort from a real worker error so a peer's
+/// early exit never masks another worker's `Error::BudgetExceeded(Memory)`.
+enum RunErr {
+    PeerAborted,
+    Real(Error),
+}
+
+impl From<Error> for RunErr {
+    fn from(e: Error) -> Self {
+        Self::Real(e)
+    }
+}
+
 fn fold_sum_avg_run(
     ctx: &Ctx,
     is_avg: bool,
@@ -1126,7 +1139,7 @@ fn fold_sum_avg_run(
     slice: &[Id],
     run_memory: &mut GroupMemory,
     abort: Option<&AtomicBool>,
-) -> Result<Id> {
+) -> std::result::Result<Id, RunErr> {
     debug_assert!(!slice.is_empty());
     match slice[0].tag() {
         Tag::Int => {
@@ -1135,7 +1148,7 @@ fn fold_sum_avg_run(
             for (i, &id) in slice.iter().enumerate() {
                 if i.is_multiple_of(4_096) {
                     if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
-                        return Err(Error::Cancelled);
+                        return Err(RunErr::PeerAborted);
                     }
                     ctx.check()?;
                 }
@@ -1172,7 +1185,13 @@ fn fold_sum_avg_run(
                 return finish_sum_avg_slow_tail(ctx, agg, &slice[idx..], state, run_memory, abort);
             }
             let mut scratch = DirectScratch;
-            finish_compact_int_sum_raw(ctx, is_avg, sum, slice.len() as u64, &mut scratch)
+            Ok(finish_compact_int_sum_raw(
+                ctx,
+                is_avg,
+                sum,
+                slice.len() as u64,
+                &mut scratch,
+            )?)
         }
         Tag::Double => {
             let mut sum: f64 = 0.0;
@@ -1180,7 +1199,7 @@ fn fold_sum_avg_run(
             for (i, &id) in slice.iter().enumerate() {
                 if i.is_multiple_of(4_096) {
                     if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
-                        return Err(Error::Cancelled);
+                        return Err(RunErr::PeerAborted);
                     }
                     ctx.check()?;
                 }
@@ -1202,7 +1221,12 @@ fn fold_sum_avg_run(
                 };
                 return finish_sum_avg_slow_tail(ctx, agg, &slice[idx..], state, run_memory, abort);
             }
-            finish_compact_double_sum_raw(ctx, is_avg, sum, slice.len() as u64)
+            Ok(finish_compact_double_sum_raw(
+                ctx,
+                is_avg,
+                sum,
+                slice.len() as u64,
+            )?)
         }
         _ => {
             let state = AggState::new(agg);
@@ -1218,7 +1242,7 @@ fn finish_sum_avg_slow_tail(
     mut state: AggState,
     run_memory: &mut GroupMemory,
     abort: Option<&AtomicBool>,
-) -> Result<Id> {
+) -> std::result::Result<Id, RunErr> {
     let mut admit = RunPayloadAdmit {
         memory: run_memory,
         held: 0,
@@ -1226,7 +1250,7 @@ fn finish_sum_avg_slow_tail(
     for (i, &id) in tail.iter().enumerate() {
         if i.is_multiple_of(1_024) {
             if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
-                return Err(Error::Cancelled);
+                return Err(RunErr::PeerAborted);
             }
             ctx.check()?;
         }
@@ -1254,7 +1278,7 @@ fn fold_sorted_range(
     eager: bool,
     shared_groups: Option<&AtomicUsize>,
     abort: Option<&AtomicBool>,
-) -> Result<SortedChunk> {
+) -> std::result::Result<SortedChunk, RunErr> {
     let nk = key_cols.len();
     let width = nk + agg_list.len();
     let mut cols: Vec<Vec<Id>> = (0..width).map(|_| Vec::new()).collect();
@@ -1282,7 +1306,6 @@ fn fold_sorted_range(
         .iter()
         .map(|agg| SortedAgg::new(ctx, agg, charged))
         .collect();
-    let per_group_out = width as u64 * 8;
     let mut groups = 0usize;
     let mut unflushed = 0usize;
     let mut row = range.start;
@@ -1292,7 +1315,7 @@ fn fold_sorted_range(
     while row < end {
         if groups.is_multiple_of(1_024) {
             if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
-                return Err(Error::Cancelled);
+                return Err(RunErr::PeerAborted);
             }
             ctx.check()?;
         }
@@ -1304,7 +1327,7 @@ fn fold_sorted_range(
             scan_steps += 1;
             if scan_steps.is_multiple_of(4_096) {
                 if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
-                    return Err(Error::Cancelled);
+                    return Err(RunErr::PeerAborted);
                 }
                 ctx.check()?;
             }
@@ -1325,7 +1348,29 @@ fn fold_sorted_range(
         } else {
             ctx.check_rows(groups)?;
         }
-        out_memory.retain(per_group_out)?;
+
+        // Admit actual backing capacity growth and per-column reallocation overlap
+        // before growing output columns.
+        if width > 0 && cols[0].len() == cols[0].capacity() {
+            let old_cap = cols[0].capacity();
+            let next_cap =
+                sparkles_budget::sizes::vec_grown(old_cap, cols[0].len(), 1, size_of::<Id>());
+            let grow = next_cap.saturating_sub(old_cap);
+            let cap_delta = (width as u64)
+                .saturating_mul(grow as u64)
+                .saturating_mul(size_of::<Id>() as u64);
+            let overlap_bytes = (old_cap as u64).saturating_mul(size_of::<Id>() as u64);
+            let _overlap = if charged && overlap_bytes > 0 {
+                Some(out_memory.charge_scratch(ctx, overlap_bytes)?)
+            } else {
+                None
+            };
+            out_memory.retain(cap_delta)?;
+            for col in &mut cols {
+                col.reserve_exact(grow);
+            }
+            drop(_overlap);
+        }
 
         for (k, col_idx) in key_cols.iter().enumerate() {
             let id = col_idx.map_or(Id::UNDEF, |c| table.cols[c][run_start]);
@@ -1348,7 +1393,7 @@ fn fold_sorted_range(
                         for (i, v) in vals[run_start..run_end].iter().enumerate() {
                             if i.is_multiple_of(4_096) {
                                 if abort.is_some_and(|ab| ab.load(Ordering::Relaxed)) {
-                                    return Err(Error::Cancelled);
+                                    return Err(RunErr::PeerAborted);
                                 }
                                 ctx.check()?;
                             }
@@ -1395,7 +1440,7 @@ fn fold_sorted_range(
                     let mut pos = run_start;
                     while pos < run_end {
                         if abort.is_some_and(|ab| ab.load(Ordering::Relaxed)) {
-                            return Err(Error::Cancelled);
+                            return Err(RunErr::PeerAborted);
                         }
                         let chunk_end = run_end.min(pos + SORTED_ZERO_CHUNK);
                         let chunk_len = chunk_end - pos;
@@ -1512,7 +1557,7 @@ fn whole_sorted_runs(
             if ranges.len() >= 2 {
                 let shared_groups = AtomicUsize::new(0);
                 let abort = AtomicBool::new(false);
-                let results: Vec<Result<SortedChunk>> = ranges
+                let results: Vec<std::result::Result<SortedChunk, RunErr>> = ranges
                     .par_iter()
                     .map(|range| {
                         let res = fold_sorted_range(
@@ -1528,7 +1573,7 @@ fn whole_sorted_runs(
                             Some(&shared_groups),
                             Some(&abort),
                         );
-                        if res.is_err() {
+                        if matches!(res, Err(RunErr::Real(_))) {
                             abort.store(true, Ordering::Relaxed);
                         }
                         res
@@ -1541,10 +1586,11 @@ fn whole_sorted_runs(
                 for r in results {
                     match r {
                         Ok(chunk) => chunks.push(chunk),
-                        Err(e) if memory_refused(&e) => {
+                        Err(RunErr::PeerAborted) => {}
+                        Err(RunErr::Real(e)) if memory_refused(&e) => {
                             memory_fallback = true;
                         }
-                        Err(e) => {
+                        Err(RunErr::Real(e)) => {
                             if first_err.is_none() {
                                 first_err = Some(e);
                             }
@@ -1555,17 +1601,17 @@ fn whole_sorted_runs(
                     return Err(err);
                 }
                 if !memory_fallback {
-                    drop(computed);
-                    drop(expr_scratch);
                     let total_groups: usize = chunks.iter().map(|(_, g, _)| *g).sum();
                     let width = vars.len();
-                    ctx.check_output(total_groups, width)?;
+                    ctx.check_output_rows(total_groups)?;
+                    let concat_bytes = (total_groups as u64)
+                        .saturating_mul(width as u64)
+                        .saturating_mul(size_of::<Id>() as u64);
                     let concat_charge = if charged {
-                        match ctx.charge(total_groups as u64 * width as u64 * 8) {
+                        match ctx.charge(concat_bytes) {
                             Ok(c) => Some(c),
                             Err(e) if memory_refused(&e) => {
-                                // Drop worker chunks and fall through? Computed was dropped,
-                                // so assemble sequentially by moving chunk 0 and extending.
+                                memory_fallback = true;
                                 None
                             }
                             Err(e) => return Err(e),
@@ -1573,43 +1619,31 @@ fn whole_sorted_runs(
                     } else {
                         None
                     };
-                    if !charged || concat_charge.is_some() {
-                        let mut out = Table::new(vars);
+                    if !memory_fallback {
+                        let mut out = Table::new(vars.clone());
                         for col in &mut out.cols {
                             col.reserve_exact(total_groups);
                         }
                         for (chunk_cols, _, chunk_mem) in chunks {
                             for (dst, src) in out.cols.iter_mut().zip(chunk_cols) {
-                                dst.extend_from_slice(&src);
+                                for slice in src.chunks(4_096) {
+                                    ctx.check()?;
+                                    dst.extend_from_slice(slice);
+                                }
                             }
                             drop(chunk_mem);
                         }
                         drop(concat_charge);
+                        drop(computed);
+                        drop(expr_scratch);
+                        ctx.check_output(total_groups, width)?;
                         out.len = total_groups;
                         out.sorted = keys.to_vec();
                         return Ok(out);
                     }
-                    // Tight budget: move chunk 0's columns in-place and append chunks 1.. one
-                    // by one, freeing each source chunk before continuing.
-                    let mut iter = chunks.into_iter();
-                    let (mut out_cols, _, mut first_mem) = iter.next().expect("at least 2 chunks");
-                    for (chunk_cols, _, chunk_mem) in iter {
-                        for (dst, src) in out_cols.iter_mut().zip(chunk_cols) {
-                            dst.extend_from_slice(&src);
-                        }
-                        drop(chunk_mem);
-                    }
-                    first_mem.reset()?;
-                    drop(first_mem);
-                    let out = Table {
-                        vars,
-                        cols: out_cols,
-                        len: total_groups,
-                        sorted: keys.to_vec(),
-                    };
-                    return Ok(out);
                 }
-                // Parallel hit a memory limit: drop worker buffers and fall back to sequential.
+                // Parallel hit a memory limit during worker fold or assembly: drop worker
+                // buffers and fall back to sequential sorted-run execution.
                 drop(chunks);
             }
         }
@@ -1627,7 +1661,11 @@ fn whole_sorted_runs(
         eager,
         None,
         None,
-    )?;
+    )
+    .map_err(|e| match e {
+        RunErr::Real(err) => err,
+        RunErr::PeerAborted => Error::Cancelled,
+    })?;
     drop(computed);
     drop(expr_scratch);
     drop(out_memory);
@@ -1973,29 +2011,62 @@ mod tests {
         let err = whole(&cancelled_ctx, &t, &[0], &aggs, true, true, &mut report).unwrap_err();
         assert!(matches!(err, Error::Cancelled), "got {err:?}");
 
-        // Tight memory budget that cannot hold the output refuses cleanly with zero leaked bytes.
-        let mut tiny_ctx = Ctx::new(snap.clone());
-        tiny_ctx.mem_limit = 8 * 1024;
-        let baseline = tiny_ctx.live_bytes();
-        let err = whole(&tiny_ctx, &t, &[0], &aggs, true, true, &mut report).unwrap_err();
-        assert!(memory_refused(&err), "expected memory refusal, got {err:?}");
-        assert_eq!(tiny_ctx.live_bytes(), baseline);
-
-        // Budget that fits sequential sorted-run output (~480 KiB for 20,000 x 3 x 8)
-        // succeeds in a 4-thread pool (even if parallel assembly triggers sequential fallback)
-        // and leaves zero leaked bytes.
-        let mut fit_ctx = Ctx::new(snap);
-        fit_ctx.mem_limit = 700 * 1024;
-        let fit_baseline = fit_ctx.live_bytes();
+        // Tight memory budget (attached owner!) that cannot hold even 1 output refuses
+        // with BudgetExceeded(Memory) — never masked by a peer returning Cancelled.
         let pool4 = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .build()
             .unwrap();
+        for _ in 0..4 {
+            let mut tiny_ctx = Ctx::new(snap.clone());
+            tiny_ctx.mem_limit = 256 * 1024;
+            let tiny_ctx = Arc::new(tiny_ctx);
+            tiny_ctx.attach_owner();
+            let baseline = tiny_ctx.live_bytes();
+            let err = pool4
+                .install(|| whole(&tiny_ctx, &t, &[0], &aggs, true, true, &mut report))
+                .unwrap_err();
+            assert!(
+                memory_refused(&err),
+                "expected memory refusal (never Cancelled from peer abort), got {err:?}"
+            );
+            assert_eq!(tiny_ctx.live_bytes(), baseline);
+        }
+
+        // Attached Ctx with a tight budget that fits 1 sequential output (~914 KiB peak
+        // with Vec capacity doubling) but cannot hold 4 worker chunks + concatenated output
+        // simultaneously (~1,266 KiB) falls back cleanly to sequential and succeeds.
+        let mut fit_ctx = Ctx::new(snap.clone());
+        fit_ctx.mem_limit = 1_100 * 1024;
+        let fit_ctx = Arc::new(fit_ctx);
+        fit_ctx.attach_owner();
+        let fit_baseline = fit_ctx.live_bytes();
         let out = pool4
             .install(|| whole(&fit_ctx, &t, &[0], &aggs, true, true, &mut report))
             .unwrap();
         assert_eq!(out.len, 20_000);
         assert_eq!(out.sorted, vec![0]);
         assert_eq!(fit_ctx.live_bytes(), fit_baseline);
+
+        // NaN canonicalization in sorted-run fast path: [INF, -INF] must produce the exact
+        // same canonical NaN Id as the generic hash path.
+        let nan_ctx = Ctx::new(snap);
+        let pos_inf = nan_ctx.intern_value(&Value::Double(Double::from(f64::INFINITY)));
+        let neg_inf = nan_ctx.intern_value(&Value::Double(Double::from(f64::NEG_INFINITY)));
+        let mut nan_t = Table::new(vec![0, 1]);
+        nan_t.push_row(&[Id::from_i64(1).unwrap(), pos_inf]);
+        nan_t.push_row(&[Id::from_i64(1).unwrap(), neg_inf]);
+        nan_t.sort_by_vars(&[0]);
+        let nan_aggs = vec![
+            (
+                10,
+                make_agg(AggregateFunction::Sum, Some(Expr::Var(1)), false),
+            ),
+            (
+                11,
+                make_agg(AggregateFunction::Avg, Some(Expr::Var(1)), false),
+            ),
+        ];
+        assert_sorted_matches_hash(&nan_ctx, &nan_t, &[0], &nan_aggs, true);
     }
 }

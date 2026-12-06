@@ -838,10 +838,29 @@ pub(super) fn finish_compact_double_sum_raw(
         return Ok(Id::from_i64(0).expect("0 fits inline"));
     }
     let x = if is_avg { sum / (rows as f64) } else { sum };
+    // Canonicalize NaN (e.g. `INF + -INF` yields negative NaN on x86-64) so inline
+    // packing matches `AggState` / `try_intern_value` and never splits `"NaN"^^xsd:double`
+    // across distinct `Id`s under `sameTerm`.
+    let x = if x.is_nan() { f64::NAN } else { x };
     if let Some(id) = Id::from_f64(x) {
         return Ok(id);
     }
     ctx.try_intern_value(&Value::Double(Double::from(x)))
+}
+
+enum AggStateRef<'a> {
+    Borrowed(&'a AggState),
+    Owned(AggState),
+}
+
+impl AggStateRef<'_> {
+    #[inline]
+    fn as_ref(&self) -> &AggState {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
 }
 
 #[inline]
@@ -926,31 +945,43 @@ impl Running {
 
     /// Promote compact `IntSum` / `DoubleSum` storage to `Generic(Vec<AggState>)`.
     /// `group_bytes()` already pre-admits the `AggState` backing ceiling for `SUM`/`AVG`,
-    /// so promotion requires no additional retained-budget admission.
-    fn promote_to_generic(&mut self) {
+    /// so promotion requires no additional retained-budget admission. Polls `ctx.check()`
+    /// every 4,096 groups when `ctx` is provided.
+    fn promote_to_generic(&mut self, ctx: Option<&Ctx>) -> Result<()> {
         if matches!(
             self.storage,
             RunningStorage::Generic(_) | RunningStorage::Count(_)
         ) {
-            return;
+            return Ok(());
         }
         let n = self.len();
         let prev = std::mem::replace(&mut self.storage, RunningStorage::Generic(Vec::new()));
         let mut states = Vec::with_capacity(n);
         match prev {
             RunningStorage::IntSum(v) => {
-                for entry in v {
+                for (i, entry) in v.into_iter().enumerate() {
+                    if i.is_multiple_of(4_096)
+                        && let Some(ctx) = ctx
+                    {
+                        ctx.check()?;
+                    }
                     states.push(compact_int_to_agg(entry));
                 }
             }
             RunningStorage::DoubleSum(v) => {
-                for entry in v {
+                for (i, entry) in v.into_iter().enumerate() {
+                    if i.is_multiple_of(4_096)
+                        && let Some(ctx) = ctx
+                    {
+                        ctx.check()?;
+                    }
                     states.push(compact_double_to_agg(entry));
                 }
             }
             RunningStorage::Count(_) | RunningStorage::Generic(_) => unreachable!(),
         }
         self.storage = RunningStorage::Generic(states);
+        Ok(())
     }
 
     fn promote_to_double(&mut self) {
@@ -961,12 +992,12 @@ impl Running {
         self.storage = RunningStorage::DoubleSum(v);
     }
 
-    fn state_at_as_agg(&self, idx: usize) -> AggState {
+    fn state_at_as_agg(&self, idx: usize) -> AggStateRef<'_> {
         match &self.storage {
-            RunningStorage::Count(v) => AggState::Count(v[idx]),
-            RunningStorage::IntSum(v) => compact_int_to_agg(v[idx]),
-            RunningStorage::DoubleSum(v) => compact_double_to_agg(v[idx]),
-            RunningStorage::Generic(v) => v[idx].clone(),
+            RunningStorage::Count(v) => AggStateRef::Owned(AggState::Count(v[idx])),
+            RunningStorage::IntSum(v) => AggStateRef::Owned(compact_int_to_agg(v[idx])),
+            RunningStorage::DoubleSum(v) => AggStateRef::Owned(compact_double_to_agg(v[idx])),
+            RunningStorage::Generic(v) => AggStateRef::Borrowed(&v[idx]),
         }
     }
 
@@ -1031,7 +1062,7 @@ impl Running {
             self.storage,
             RunningStorage::IntSum(_) | RunningStorage::DoubleSum(_)
         ) {
-            self.promote_to_generic();
+            let _ = self.promote_to_generic(None);
         }
         if let RunningStorage::Generic(states) = &mut self.storage {
             for (state, &count) in states.iter_mut().zip(undef_counts) {
@@ -1121,8 +1152,13 @@ impl Running {
         }
         // Validate exact unordered mergeability before mutating either accumulator.
         for j in 0..other.len() {
-            let l = self.state_at_as_agg(j);
-            let r = other.state_at_as_agg(j);
+            if j.is_multiple_of(4_096) {
+                ctx.check()?;
+            }
+            let l_ref = self.state_at_as_agg(j);
+            let r_ref = other.state_at_as_agg(j);
+            let l = l_ref.as_ref();
+            let r = r_ref.as_ref();
             let (
                 AggState::Sum {
                     acc: la,
@@ -1136,7 +1172,7 @@ impl Running {
                     deferred: rd,
                     ..
                 },
-            ) = (&l, &r)
+            ) = (l, r)
             else {
                 return Err(Error::unsupported("this aggregate cannot be merged"));
             };
@@ -1151,7 +1187,7 @@ impl Running {
             }
             if matches!(la, SumAcc::Float(_) | SumAcc::Double(_) | SumAcc::Overflow)
                 || matches!(ra, SumAcc::Float(_) | SumAcc::Double(_) | SumAcc::Overflow)
-                || !l.can_merge(&r)
+                || !l.can_merge(r)
             {
                 return Err(Error::unsupported("this aggregate cannot be merged"));
             }
@@ -1448,7 +1484,7 @@ impl Accumulator for Running {
             }
             RunningStorage::IntSum(sums) => {
                 if budget.sum_budget().is_some() {
-                    self.promote_to_generic();
+                    self.promote_to_generic(Some(ctx))?;
                     return self.add_batch_generic(ctx, batch, slots, 0, budget);
                 }
                 let mut promoted_at = None;
@@ -1537,12 +1573,12 @@ impl Accumulator for Running {
                     self.promote_to_double();
                     return self.add_batch_double_from(ctx, batch, slots, row, budget);
                 }
-                self.promote_to_generic();
+                self.promote_to_generic(Some(ctx))?;
                 return self.add_batch_generic(ctx, batch, slots, row, budget);
             }
             RunningStorage::DoubleSum(_) => {
                 if budget.sum_budget().is_some() || batch.weights.is_some() {
-                    self.promote_to_generic();
+                    self.promote_to_generic(Some(ctx))?;
                     return self.add_batch_generic(ctx, batch, slots, 0, budget);
                 }
                 return self.add_batch_double_from(ctx, batch, slots, 0, budget);
@@ -1648,14 +1684,19 @@ impl Accumulator for Running {
             }
         } else {
             for (j, &to) in into.iter().enumerate() {
-                let l = self.state_at_as_agg(to as usize);
-                let r = other.state_at_as_agg(j);
-                if !l.can_merge(&r) || is_ambiguous_singleton_float_zero(&l, &r) {
+                if j.is_multiple_of(4_096) {
+                    ctx.check()?;
+                }
+                let l_ref = self.state_at_as_agg(to as usize);
+                let r_ref = other.state_at_as_agg(j);
+                let l = l_ref.as_ref();
+                let r = r_ref.as_ref();
+                if !l.can_merge(r) || is_ambiguous_singleton_float_zero(l, r) {
                     return Err(Error::unsupported("this aggregate cannot be merged"));
                 }
             }
-            self.promote_to_generic();
-            other.promote_to_generic();
+            self.promote_to_generic(Some(ctx))?;
+            other.promote_to_generic(Some(ctx))?;
         }
 
         let is_best = self.is_best();
@@ -1898,7 +1939,7 @@ impl Accumulator for Running {
                 Ok(true)
             }
             RunningStorage::IntSum(_) => {
-                self.promote_to_generic();
+                self.promote_to_generic(Some(ctx))?;
                 let RunningStorage::Generic(states) = &mut self.storage else {
                     unreachable!()
                 };
@@ -2137,7 +2178,7 @@ impl Running {
             }
         }
         let row = promoted_at.unwrap_or(start);
-        self.promote_to_generic();
+        self.promote_to_generic(Some(ctx))?;
         self.add_batch_generic(ctx, batch, slots, row, budget)
     }
 }
@@ -5446,6 +5487,64 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_double_nan_canonicalization_matches_generic_agg_state() {
+        use crate::sparql::expr::Expr;
+        use crate::sparql::table::Table;
+        use crate::sparql::value::Value;
+        use crate::store::Store;
+        use oxsdatatypes::Double;
+
+        let store = Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+
+        let pos_inf = ctx.intern_value(&Value::Double(Double::from(f64::INFINITY)));
+        let neg_inf = ctx.intern_value(&Value::Double(Double::from(f64::NEG_INFINITY)));
+        let one_dbl = ctx.intern_value(&Value::Double(Double::from(1.0f64)));
+        let dummy_table = Table::new(vec![0]);
+
+        for func in [AggregateFunction::Sum, AggregateFunction::Avg] {
+            let agg = Agg {
+                func,
+                expr: Some(Expr::Var(0)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            };
+            let vals = [pos_inf, neg_inf, neg_inf, pos_inf, one_dbl];
+            let slots = [0u32, 0, 1, 1, 1];
+            let batch = Batch {
+                table: &dummy_table,
+                arg: Arg::Column(&vals),
+                rows: None,
+                weights: None,
+                base: 0,
+            };
+
+            let mut compact = Running::new(&agg, true);
+            let mut generic = Running::new_generic(&agg, true);
+            compact.init(2);
+            generic.init(2);
+            let mut noop = |_: u64| Ok(());
+            compact
+                .add_batch(&ctx, &batch, &slots, &mut BatchBudget::Retain(&mut noop))
+                .unwrap();
+            generic
+                .add_batch(&ctx, &batch, &slots, &mut BatchBudget::Retain(&mut noop))
+                .unwrap();
+
+            for g in 0..2 {
+                let c_id = compact.finish(&ctx, g).unwrap();
+                let g_id = generic.finish(&ctx, g).unwrap();
+                assert_eq!(
+                    c_id, g_id,
+                    "NaN Id mismatch for {:?} group {g}: compact={:#x} generic={:#x}",
+                    agg.func, c_id.0, g_id.0
+                );
             }
         }
     }
