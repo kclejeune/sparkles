@@ -89,6 +89,7 @@ pub(super) fn form(node: &Node) -> Option<Form> {
         | Kind::Path { .. }
         | Kind::Lateral(_)
         | Kind::BoundService(_)
+        | Kind::WeightedGroup { .. }
             if !node.children.is_empty() =>
         {
             return Some(Form::WholeInput);

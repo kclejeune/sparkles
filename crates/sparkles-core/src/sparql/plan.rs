@@ -9394,6 +9394,7 @@ pub(super) fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashS
             let left_ok = {
                 let (l, r) = (&node.children[0], &node.children[1]);
                 !super::join::inequality::node_observable(ctx, l)
+                    && !super::join::inequality::node_observable(ctx, r)
                     && r.sorted.starts_with(&live_sorted)
                     && live
                         .iter()

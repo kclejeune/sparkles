@@ -14,20 +14,26 @@
 //!    optionally mixed with multiplicity-insensitive aggregates): dead-variable branches
 //!    are pre-aggregated by their join keys `K` into `(K, mult_R)` (which single-scan
 //!    branches lower directly to `Kind::GroupCountScan`), and the top aggregation runs as
-//!    `Kind::WeightedGroup`, folding each surviving row with the product of its branch
-//!    multiplicities.
+//!    `Kind::WeightedGroup`, folding each surviving row in O(1) time with the exact product
+//!    of its branch multiplicities (`u128` promoting to arbitrary-precision `BigInt`).
+//!
+//! For IEEE-754 `xsd:float` and `xsd:double` `SUM`/`AVG`, SPARQL 1.1/1.2 leaves join
+//! multiset fold order unspecified; `WeightedGroup` scales each row in O(1) while
+//! preserving `-0.0`, `NaN`, `±Inf`, and numeric promotion.
 
+use super::bignum::{BigDec, BigInt};
 use super::ctx::{Charge, Ctx};
-use super::exec::{AggState, ScratchAdmit, SumAdmit};
 use super::expr::{Expr, Row, Val};
 use super::indexjoin::{IndexJoinSpec, Probe};
 use super::plan::{Agg, JoinAlgo, Kind, Node, ScanSpec, group, push_distinct_half_join};
 use super::table::{Table, VarId};
-use super::value::Value;
-use crate::error::Result;
+use super::value::{Value, order_cmp};
+use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
+use oxsdatatypes::{Double, Float};
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::AggregateFunction;
+use std::cmp::Ordering;
 
 /// Classification of the aggregate list for factorization eligibility.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,7 +137,14 @@ fn scan_node_from_spec(spec: ScanSpec, est: f64, desc: String) -> Node {
     n
 }
 
-fn probe_node(ctx: &Ctx, probe: Probe, est: f64) -> Node {
+fn probe_scan_rows(ctx: &Ctx, spec: &ScanSpec) -> f64 {
+    ctx.snap
+        .count(spec.perm, &spec.prefix)
+        .map_or(f64::INFINITY, |n| (n as f64).max(1.0))
+}
+
+fn probe_node(ctx: &Ctx, probe: Probe) -> Node {
+    let est = probe_scan_rows(ctx, &probe.scan);
     let vars: Vec<VarId> = probe.scan.cols.iter().map(|(_, v)| *v).collect();
     let desc = format!(
         "{:?} {}",
@@ -280,19 +293,23 @@ fn refresh_join_metadata(ctx: &Ctx, node: &mut Node) {
         node.children[0].cost + node.children[1].cost + node.children[0].est + node.children[1].est;
 }
 
-/// Partition `IndexJoin` probes into dead-branch probes (only `key` is shared with the
-/// input or other probes, and all other probe variables are dead) and remaining probes.
+/// Partition `IndexJoin` probes into cost-justified dead-branch probes (only `key` is
+/// shared with the input or other probes, all other probe variables are dead, and
+/// extracting the probe into a standalone scan/pre-aggregation does not turn a selective
+/// key-driven lookup into a broad full-prefix scan).
 fn partition_dead_probes(
     ctx: &Ctx,
     input: &Node,
     key: VarId,
     probes: &[Probe],
     live: &FxHashSet<VarId>,
+    node_est: f64,
 ) -> Vec<bool> {
     let mut dead = vec![false; probes.len()];
-    if !input.certain.contains(&key) {
+    if !input.certain.contains(&key) || super::join::inequality::node_observable(ctx, input) {
         return dead;
     }
+    let driver_keys = input.d(key).min(input.est).max(1.0);
     for (i, p) in probes.iter().enumerate() {
         if !p.filter.iter().all(|e| expr_safe(ctx, e)) {
             continue;
@@ -322,7 +339,21 @@ fn partition_dead_probes(
                 break;
             }
         }
-        if has_non_key && ok {
+        if !has_non_key || !ok {
+            continue;
+        }
+        // Cost / selectivity guard: extracting a probe replaces a key-driven lookup with
+        // a standalone scan of `probe_rows`. Only extract when the unfactorized join
+        // blows up past the standalone scan OR the driver covers a substantial fraction
+        // of the probe and there is actual fan-out to collapse.
+        let probe_rows = probe_scan_rows(ctx, &p.scan);
+        if !probe_rows.is_finite() {
+            continue;
+        }
+        let fanout_blowup = node_est > probe_rows * 2.0;
+        let dense_driver_with_fanout =
+            probe_rows <= driver_keys * 16.0 && node_est > input.est.max(1.0) * 1.25;
+        if fanout_blowup || dense_driver_with_fanout {
             dead[i] = true;
         }
     }
@@ -433,7 +464,8 @@ fn lower_index_join_semi(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) {
         }
         Kind::IndexJoin(spec) if node.children.len() == 1 => {
             let key = spec.key;
-            let dead_mask = partition_dead_probes(ctx, &node.children[0], key, &spec.probes, live);
+            let dead_mask =
+                partition_dead_probes(ctx, &node.children[0], key, &spec.probes, live, node.est);
             if !dead_mask.iter().any(|&d| d) {
                 let mut input_live: FxHashSet<VarId> = live
                     .iter()
@@ -451,7 +483,6 @@ fn lower_index_join_semi(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) {
                 lower_index_join_semi(ctx, &mut node.children[0], &input_live);
                 return;
             }
-            let est = node.est;
             let owned = std::mem::replace(
                 node,
                 Node::leaf(Kind::Empty, Vec::new(), 0.0, String::new()),
@@ -490,7 +521,7 @@ fn lower_index_join_semi(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) {
             };
             let desc = format!("on ?{}", ctx.var_name(key));
             for p in dead {
-                let r = probe_node(ctx, p, est);
+                let r = probe_node(ctx, p);
                 let vars = cur.vars.clone();
                 let certain = cur.certain.clone();
                 let sorted = cur.sorted.clone();
@@ -609,6 +640,9 @@ fn factorize_tree(
             let all_certain = shared.iter().all(|k| {
                 node.children[0].certain.contains(k) && node.children[1].certain.contains(k)
             });
+            let both_non_observable =
+                !super::join::inequality::node_observable(ctx, &node.children[0])
+                    && !super::join::inequality::node_observable(ctx, &node.children[1]);
             let mut left_live: FxHashSet<VarId> = live
                 .iter()
                 .copied()
@@ -623,7 +657,7 @@ fn factorize_tree(
             right_live.extend(shared.iter().copied());
 
             let prev = weight_vars.len();
-            if all_certain {
+            if all_certain && both_non_observable {
                 let pre_r = can_pre_aggregate(ctx, &node.children[1], &shared, live);
                 let pre_l = can_pre_aggregate(ctx, &node.children[0], &shared, live);
 
@@ -647,12 +681,16 @@ fn factorize_tree(
                     factorize_tree(ctx, &mut node.children[0], &left_live, weight_vars);
                 }
             } else {
-                // Join keys are not certainly bound on both sides: do not pre-aggregate
-                // across this join (SPARQL UNDEF compatibility matches across keys), but
-                // still recurse into children where inner joins may be certain.
+                // Either join keys are not certainly bound on both sides (SPARQL UNDEF
+                // compatibility matches across keys) or one side is observable: do not
+                // pre-aggregate across this join, but recurse into non-observable children.
                 let (l, r) = node.children.split_at_mut(1);
-                factorize_tree(ctx, &mut l[0], &left_live, weight_vars);
-                factorize_tree(ctx, &mut r[0], &right_live, weight_vars);
+                if !super::join::inequality::node_observable(ctx, &l[0]) {
+                    factorize_tree(ctx, &mut l[0], &left_live, weight_vars);
+                }
+                if !super::join::inequality::node_observable(ctx, &r[0]) {
+                    factorize_tree(ctx, &mut r[0], &right_live, weight_vars);
+                }
             }
 
             if weight_vars.len() > prev {
@@ -661,7 +699,8 @@ fn factorize_tree(
         }
         Kind::IndexJoin(spec) if node.children.len() == 1 => {
             let key = spec.key;
-            let dead_mask = partition_dead_probes(ctx, &node.children[0], key, &spec.probes, live);
+            let dead_mask =
+                partition_dead_probes(ctx, &node.children[0], key, &spec.probes, live, node.est);
             if !dead_mask.iter().any(|&d| d) {
                 let mut input_live: FxHashSet<VarId> = live
                     .iter()
@@ -691,7 +730,6 @@ fn factorize_tree(
                 }
                 return;
             }
-            let est = node.est;
             let owned = std::mem::replace(
                 node,
                 Node::leaf(Kind::Empty, Vec::new(), 0.0, String::new()),
@@ -734,7 +772,7 @@ fn factorize_tree(
                 rebuild_index_join(ctx, input, key, keep)
             };
             for p in dead {
-                let pnode = probe_node(ctx, p, est);
+                let pnode = probe_node(ctx, p);
                 let pre = pre_aggregate_branch(ctx, pnode, &[key], weight_vars);
                 cur = combine_join_nodes(ctx, cur, pre, vec![key]);
             }
@@ -749,8 +787,9 @@ fn factorize_tree(
 /// Mutates `child` in-place when rewriting:
 /// - For multiplicity-insensitive aggregates, lowers dead branches to `HalfJoin` and returns
 ///   `None` so `plan::group` wraps the rewritten child in a standard `Kind::Group`.
-/// - For multiplicity-sensitive aggregates, pre-aggregates dead branches into per-key
-///   multiplicity subplans and returns `Some(weight_vars)` to wrap in `Kind::WeightedGroup`.
+/// - For multiplicity-sensitive aggregates (when disk spilling is not enabled),
+///   pre-aggregates dead branches into per-key multiplicity subplans and returns
+///   `Some(weight_vars)` to wrap in `Kind::WeightedGroup`.
 pub(super) fn try_factorize_group(
     child: &mut Node,
     keys: &[VarId],
@@ -766,6 +805,11 @@ pub(super) fn try_factorize_group(
     if class == AggClass::MultiplicityInsensitive {
         push_distinct_half_join(ctx, child, &live);
         lower_index_join_semi(ctx, child, &live);
+        return None;
+    }
+
+    // Preserve disk-partitioned grouping spill when spill is configured.
+    if ctx.spill.is_some() {
         return None;
     }
 
@@ -844,19 +888,691 @@ pub(super) fn weighted_group_node(
 }
 
 // ------------------------------------------------------------------------------
-// WeightedGroup execution
+// Arbitrary-precision O(1) weighted accumulators & WeightedGroup execution
 // ------------------------------------------------------------------------------
 
-struct FactorizeAdmit<'a>(&'a Charge<'a>);
+/// Exact non-negative integer multiplicity or count, using `u128` on the fast path and
+/// promoting cleanly to arbitrary-precision `BigInt` on overflow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Weight {
+    U128(u128),
+    Big(Box<BigInt>),
+}
 
-impl ScratchAdmit for FactorizeAdmit<'_> {}
+impl Weight {
+    #[inline]
+    fn zero() -> Self {
+        Self::U128(0)
+    }
 
-impl SumAdmit for FactorizeAdmit<'_> {
-    fn admit(&mut self, old: u64, new: u64) -> Result<bool> {
-        if new > old {
-            self.0.add(new - old)?;
+    #[inline]
+    fn one() -> Self {
+        Self::U128(1)
+    }
+
+    #[inline]
+    fn is_zero(&self) -> bool {
+        match self {
+            Self::U128(n) => *n == 0,
+            Self::Big(b) => b.is_zero(),
         }
-        Ok(true)
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        match self {
+            Self::U128(_) => 0,
+            Self::Big(b) => size_of::<BigInt>() as u64 + b.heap_bytes(),
+        }
+    }
+
+    fn to_bigint(&self) -> BigInt {
+        match self {
+            Self::U128(n) => BigInt::from_u128(*n),
+            Self::Big(b) => (**b).clone(),
+        }
+    }
+
+    fn to_f64(&self) -> f64 {
+        match self {
+            Self::U128(n) => *n as f64,
+            Self::Big(b) => b.to_f64(),
+        }
+    }
+
+    fn to_f32(&self) -> f32 {
+        match self {
+            Self::U128(n) => *n as f32,
+            Self::Big(b) => b.to_f32(),
+        }
+    }
+
+    fn add_assign(&mut self, rhs: &Weight, charge: &Charge<'_>) -> Result<()> {
+        if rhs.is_zero() {
+            return Ok(());
+        }
+        let old_bytes = self.heap_bytes();
+        match (&*self, rhs) {
+            (Self::U128(a), Self::U128(b)) => {
+                if let Some(sum) = a.checked_add(*b) {
+                    *self = Self::U128(sum);
+                    return Ok(());
+                }
+                let bi = BigInt::from_u128(*a)
+                    .checked_add(&BigInt::from_u128(*b))
+                    .ok_or_else(|| Error::invalid("weighted count overflow"))?;
+                let next = Self::Big(Box::new(bi));
+                let new_bytes = next.heap_bytes();
+                if new_bytes > old_bytes {
+                    charge.add(new_bytes - old_bytes)?;
+                }
+                *self = next;
+                Ok(())
+            }
+            _ => {
+                let bi = self
+                    .to_bigint()
+                    .checked_add(&rhs.to_bigint())
+                    .ok_or_else(|| Error::invalid("weighted count overflow"))?;
+                let next = Self::Big(Box::new(bi));
+                let new_bytes = next.heap_bytes();
+                if new_bytes > old_bytes {
+                    charge.add(new_bytes - old_bytes)?;
+                }
+                *self = next;
+                Ok(())
+            }
+        }
+    }
+
+    fn mul_assign(&mut self, rhs: &Weight, charge: &Charge<'_>) -> Result<()> {
+        if self.is_zero() || rhs.is_zero() {
+            *self = Self::U128(0);
+            return Ok(());
+        }
+        let old_bytes = self.heap_bytes();
+        match (&*self, rhs) {
+            (Self::U128(a), Self::U128(b)) => {
+                if let Some(prod) = a.checked_mul(*b) {
+                    *self = Self::U128(prod);
+                    return Ok(());
+                }
+                let bi = BigInt::from_u128(*a)
+                    .checked_mul(&BigInt::from_u128(*b))
+                    .ok_or_else(|| Error::invalid("weighted multiplicity overflow"))?;
+                let next = Self::Big(Box::new(bi));
+                let new_bytes = next.heap_bytes();
+                if new_bytes > old_bytes {
+                    charge.add(new_bytes - old_bytes)?;
+                }
+                *self = next;
+                Ok(())
+            }
+            _ => {
+                let bi = self
+                    .to_bigint()
+                    .checked_mul(&rhs.to_bigint())
+                    .ok_or_else(|| Error::invalid("weighted multiplicity overflow"))?;
+                let next = Self::Big(Box::new(bi));
+                let new_bytes = next.heap_bytes();
+                if new_bytes > old_bytes {
+                    charge.add(new_bytes - old_bytes)?;
+                }
+                *self = next;
+                Ok(())
+            }
+        }
+    }
+
+    fn intern(&self, ctx: &Ctx) -> Result<Id> {
+        match self {
+            Self::U128(n) => {
+                if let Ok(i) = i64::try_from(*n)
+                    && let Some(id) = Id::from_i64(i)
+                {
+                    return Ok(id);
+                }
+                ctx.try_intern_value(&Value::from_bigint(BigInt::from_u128(*n)))
+            }
+            Self::Big(b) => ctx.try_intern_value(&Value::from_bigint((**b).clone())),
+        }
+    }
+}
+
+fn value_retained_bytes(v: &Value) -> u64 {
+    match v {
+        Value::Iri(s) | Value::BNode(s) | Value::Str(s) => s.len() as u64 + 24,
+        Value::Lang(s, l) => (s.len() + l.len()) as u64 + 48,
+        Value::LangDir(s, l, _) => (s.len() + l.len()) as u64 + 56,
+        Value::Other { lex, dt } => (lex.len() + dt.len()) as u64 + 48,
+        Value::BigInteger(b) => b.heap_bytes() + 24,
+        Value::BigDecimal(b) => b.heap_bytes() + 24,
+        Value::Triple(_) => 128,
+        _ => 0,
+    }
+}
+
+fn resize_delta(charge: &Charge<'_>, old: u64, new: u64) -> Result<()> {
+    if new > old {
+        charge.add(new - old)
+    } else if old > new {
+        let cur = charge.bytes();
+        charge.resize(cur.saturating_sub(old - new))
+    } else {
+        Ok(())
+    }
+}
+
+enum WeightedSum {
+    Empty,
+    Int(i128),
+    BigInt(Box<BigInt>),
+    BigDec(Box<BigDec>),
+    Float(f32),
+    Double(f64),
+    Error,
+}
+
+impl WeightedSum {
+    fn heap_bytes(&self) -> u64 {
+        match self {
+            Self::BigInt(b) => size_of::<BigInt>() as u64 + b.heap_bytes(),
+            Self::BigDec(b) => size_of::<BigDec>() as u64 + b.heap_bytes(),
+            _ => 0,
+        }
+    }
+
+    fn add_weighted_value(
+        &mut self,
+        ctx: &Ctx,
+        id: Id,
+        weight: &Weight,
+        charge: &Charge<'_>,
+    ) -> Result<()> {
+        if matches!(self, Self::Error) {
+            return Ok(());
+        }
+        if id.is_undef() {
+            let old = self.heap_bytes();
+            *self = Self::Error;
+            resize_delta(charge, old, 0)?;
+            return Ok(());
+        }
+        let old_bytes = self.heap_bytes();
+
+        // Fast path for inline integers.
+        if id.tag() == Tag::Int {
+            let x = id.as_i64();
+            match self {
+                Self::Empty => {
+                    if let Weight::U128(w) = weight
+                        && let Ok(wi) = i128::try_from(*w)
+                        && let Some(prod) = i128::from(x).checked_mul(wi)
+                    {
+                        *self = Self::Int(prod);
+                        return Ok(());
+                    }
+                    match BigInt::from_i64(x).checked_mul(&weight.to_bigint()) {
+                        Some(p) => {
+                            let next = Self::BigInt(Box::new(p));
+                            resize_delta(charge, old_bytes, next.heap_bytes())?;
+                            *self = next;
+                        }
+                        None => {
+                            *self = Self::Error;
+                            resize_delta(charge, old_bytes, 0)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                Self::Int(cur) => {
+                    if let Weight::U128(w) = weight
+                        && let Ok(wi) = i128::try_from(*w)
+                        && let Some(prod) = i128::from(x).checked_mul(wi)
+                        && let Some(sum) = cur.checked_add(prod)
+                    {
+                        *cur = sum;
+                        return Ok(());
+                    }
+                    let term = BigInt::from_i64(x).checked_mul(&weight.to_bigint());
+                    match term.and_then(|t| BigInt::from_i128(*cur).checked_add(&t)) {
+                        Some(s) => {
+                            let next = Self::BigInt(Box::new(s));
+                            resize_delta(charge, old_bytes, next.heap_bytes())?;
+                            *self = next;
+                        }
+                        None => {
+                            *self = Self::Error;
+                            resize_delta(charge, old_bytes, 0)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        let decode = ctx.charge(0)?;
+        let Some(val) = ctx.value_checked_into(id, &decode)? else {
+            *self = Self::Error;
+            resize_delta(charge, old_bytes, 0)?;
+            return Ok(());
+        };
+
+        match val {
+            Value::Integer(v) => {
+                let bi = BigInt::from_i64(i64::from(v));
+                self.add_bigint_weighted(&bi, weight, charge)?;
+            }
+            Value::BigInteger(b) => {
+                self.add_bigint_weighted(&b, weight, charge)?;
+            }
+            Value::Decimal(d) => {
+                let bd = BigDec::from_oxs_decimal(d);
+                self.add_bigdec_weighted(&bd, weight, charge)?;
+            }
+            Value::BigDecimal(b) => {
+                self.add_bigdec_weighted(&b, weight, charge)?;
+            }
+            Value::Float(f) => {
+                let term = f32::from(f) * weight.to_f32();
+                self.add_f32_term(term, charge)?;
+            }
+            Value::Double(d) => {
+                let term = f64::from(d) * weight.to_f64();
+                self.add_f64_term(term, charge)?;
+            }
+            _ => {
+                *self = Self::Error;
+                resize_delta(charge, old_bytes, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_bigint_weighted(
+        &mut self,
+        x: &BigInt,
+        weight: &Weight,
+        charge: &Charge<'_>,
+    ) -> Result<()> {
+        let old_bytes = self.heap_bytes();
+        let Some(term) = x.checked_mul(&weight.to_bigint()) else {
+            *self = Self::Error;
+            resize_delta(charge, old_bytes, 0)?;
+            return Ok(());
+        };
+        match self {
+            Self::Empty => {
+                if let Some(v) = term.to_i128() {
+                    *self = Self::Int(v);
+                } else {
+                    let next = Self::BigInt(Box::new(term));
+                    resize_delta(charge, old_bytes, next.heap_bytes())?;
+                    *self = next;
+                }
+            }
+            Self::Int(cur) => {
+                if let Some(v) = term.to_i128()
+                    && let Some(sum) = cur.checked_add(v)
+                {
+                    *cur = sum;
+                    return Ok(());
+                }
+                match BigInt::from_i128(*cur).checked_add(&term) {
+                    Some(s) => {
+                        let next = Self::BigInt(Box::new(s));
+                        resize_delta(charge, old_bytes, next.heap_bytes())?;
+                        *self = next;
+                    }
+                    None => {
+                        *self = Self::Error;
+                        resize_delta(charge, old_bytes, 0)?;
+                    }
+                }
+            }
+            Self::BigInt(cur) => match cur.checked_add(&term) {
+                Some(s) => {
+                    let next = Self::BigInt(Box::new(s));
+                    resize_delta(charge, old_bytes, next.heap_bytes())?;
+                    *self = next;
+                }
+                None => {
+                    *self = Self::Error;
+                    resize_delta(charge, old_bytes, 0)?;
+                }
+            },
+            Self::BigDec(cur) => {
+                let dec_term = BigDec::from_bigint(term);
+                match cur.checked_add(&dec_term) {
+                    Some(s) => {
+                        let next = Self::BigDec(Box::new(s));
+                        resize_delta(charge, old_bytes, next.heap_bytes())?;
+                        *self = next;
+                    }
+                    None => {
+                        *self = Self::Error;
+                        resize_delta(charge, old_bytes, 0)?;
+                    }
+                }
+            }
+            Self::Float(cur) => {
+                *cur += term.to_f32();
+            }
+            Self::Double(cur) => {
+                *cur += term.to_f64();
+            }
+            Self::Error => {}
+        }
+        Ok(())
+    }
+
+    fn add_bigdec_weighted(
+        &mut self,
+        x: &BigDec,
+        weight: &Weight,
+        charge: &Charge<'_>,
+    ) -> Result<()> {
+        let old_bytes = self.heap_bytes();
+        let w_dec = BigDec::from_bigint(weight.to_bigint());
+        let Some(term) = x.checked_mul(&w_dec) else {
+            *self = Self::Error;
+            resize_delta(charge, old_bytes, 0)?;
+            return Ok(());
+        };
+        match self {
+            Self::Empty => {
+                let next = Self::BigDec(Box::new(term));
+                resize_delta(charge, old_bytes, next.heap_bytes())?;
+                *self = next;
+            }
+            Self::Int(cur) => {
+                let cur_dec = BigDec::from_bigint(BigInt::from_i128(*cur));
+                match cur_dec.checked_add(&term) {
+                    Some(s) => {
+                        let next = Self::BigDec(Box::new(s));
+                        resize_delta(charge, old_bytes, next.heap_bytes())?;
+                        *self = next;
+                    }
+                    None => {
+                        *self = Self::Error;
+                        resize_delta(charge, old_bytes, 0)?;
+                    }
+                }
+            }
+            Self::BigInt(cur) => {
+                let cur_dec = BigDec::from_bigint((**cur).clone());
+                match cur_dec.checked_add(&term) {
+                    Some(s) => {
+                        let next = Self::BigDec(Box::new(s));
+                        resize_delta(charge, old_bytes, next.heap_bytes())?;
+                        *self = next;
+                    }
+                    None => {
+                        *self = Self::Error;
+                        resize_delta(charge, old_bytes, 0)?;
+                    }
+                }
+            }
+            Self::BigDec(cur) => match cur.checked_add(&term) {
+                Some(s) => {
+                    let next = Self::BigDec(Box::new(s));
+                    resize_delta(charge, old_bytes, next.heap_bytes())?;
+                    *self = next;
+                }
+                None => {
+                    *self = Self::Error;
+                    resize_delta(charge, old_bytes, 0)?;
+                }
+            },
+            Self::Float(cur) => {
+                *cur += term.to_f32();
+            }
+            Self::Double(cur) => {
+                *cur += term.to_f64();
+            }
+            Self::Error => {}
+        }
+        Ok(())
+    }
+
+    fn add_f32_term(&mut self, term: f32, charge: &Charge<'_>) -> Result<()> {
+        let old_bytes = self.heap_bytes();
+        match self {
+            Self::Empty => *self = Self::Float(term),
+            Self::Int(cur) => *self = Self::Float((*cur as f32) + term),
+            Self::BigInt(cur) => {
+                let v = cur.to_f32() + term;
+                *self = Self::Float(v);
+                resize_delta(charge, old_bytes, 0)?;
+            }
+            Self::BigDec(cur) => {
+                let v = cur.to_f32() + term;
+                *self = Self::Float(v);
+                resize_delta(charge, old_bytes, 0)?;
+            }
+            Self::Float(cur) => *cur += term,
+            Self::Double(cur) => *cur += f64::from(term),
+            Self::Error => {}
+        }
+        Ok(())
+    }
+
+    fn add_f64_term(&mut self, term: f64, charge: &Charge<'_>) -> Result<()> {
+        let old_bytes = self.heap_bytes();
+        match self {
+            Self::Empty => *self = Self::Double(term),
+            Self::Int(cur) => *self = Self::Double((*cur as f64) + term),
+            Self::BigInt(cur) => {
+                let v = cur.to_f64() + term;
+                *self = Self::Double(v);
+                resize_delta(charge, old_bytes, 0)?;
+            }
+            Self::BigDec(cur) => {
+                let v = cur.to_f64() + term;
+                *self = Self::Double(v);
+                resize_delta(charge, old_bytes, 0)?;
+            }
+            Self::Float(cur) => *self = Self::Double(f64::from(*cur) + term),
+            Self::Double(cur) => *cur += term,
+            Self::Error => {}
+        }
+        Ok(())
+    }
+}
+
+enum WeightedAcc {
+    Count(Weight),
+    Sum {
+        acc: WeightedSum,
+        rows: Weight,
+        errs: Weight,
+        is_avg: bool,
+    },
+    Best {
+        is_max: bool,
+        best_id: Option<Id>,
+        best_val: Option<Value>,
+        best_bytes: u64,
+        errs: u64,
+    },
+}
+
+impl WeightedAcc {
+    fn new(agg: &Agg) -> Self {
+        match agg.func {
+            AggregateFunction::Count => Self::Count(Weight::zero()),
+            AggregateFunction::Sum => Self::Sum {
+                acc: WeightedSum::Empty,
+                rows: Weight::zero(),
+                errs: Weight::zero(),
+                is_avg: false,
+            },
+            AggregateFunction::Avg => Self::Sum {
+                acc: WeightedSum::Empty,
+                rows: Weight::zero(),
+                errs: Weight::zero(),
+                is_avg: true,
+            },
+            AggregateFunction::Min => Self::Best {
+                is_max: false,
+                best_id: None,
+                best_val: None,
+                best_bytes: 0,
+                errs: 0,
+            },
+            AggregateFunction::Max => Self::Best {
+                is_max: true,
+                best_id: None,
+                best_val: None,
+                best_bytes: 0,
+                errs: 0,
+            },
+            _ => unreachable!("classified ineligible"),
+        }
+    }
+
+    fn add_weighted(
+        &mut self,
+        ctx: &Ctx,
+        id: Option<Id>,
+        weight: &Weight,
+        charge: &Charge<'_>,
+    ) -> Result<()> {
+        if weight.is_zero() {
+            return Ok(());
+        }
+        match self {
+            Self::Count(n) => {
+                if id.is_none_or(|id| !id.is_undef()) {
+                    n.add_assign(weight, charge)?;
+                }
+            }
+            Self::Sum {
+                acc, rows, errs, ..
+            } => {
+                rows.add_assign(weight, charge)?;
+                let id = id.unwrap_or(Id::UNDEF);
+                if id.is_undef() {
+                    errs.add_assign(weight, charge)?;
+                }
+                acc.add_weighted_value(ctx, id, weight, charge)?;
+            }
+            Self::Best {
+                is_max,
+                best_id,
+                best_val,
+                best_bytes,
+                errs,
+            } => {
+                let id = id.unwrap_or(Id::UNDEF);
+                if id.is_undef() {
+                    *errs = errs.saturating_add(1);
+                    return Ok(());
+                }
+                let decode = ctx.charge(0)?;
+                let Some(val) = ctx.value_checked_into(id, &decode)? else {
+                    *errs = errs.saturating_add(1);
+                    return Ok(());
+                };
+                let replace = match best_val.as_ref() {
+                    None => true,
+                    Some(cur) => {
+                        let cmp = order_cmp(Some(&val), Some(cur));
+                        if *is_max {
+                            cmp == Ordering::Greater
+                        } else {
+                            cmp == Ordering::Less
+                        }
+                    }
+                };
+                if replace {
+                    let new_bytes = value_retained_bytes(&val);
+                    resize_delta(charge, *best_bytes, new_bytes)?;
+                    *best_bytes = new_bytes;
+                    *best_id = Some(id);
+                    *best_val = Some(val);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, ctx: &Ctx) -> Result<Id> {
+        match self {
+            Self::Count(n) => n.intern(ctx),
+            Self::Sum {
+                acc,
+                rows,
+                errs,
+                is_avg,
+            } => {
+                if !rows.is_zero()
+                    && errs == rows
+                    && is_avg
+                    && ctx.aggregate_errors.avg_of_errors_zero()
+                {
+                    return ctx.try_intern_value(&Value::Integer(0.into()));
+                }
+                match acc {
+                    WeightedSum::Error => Ok(Id::UNDEF),
+                    WeightedSum::Empty => ctx.try_intern_value(&Value::Integer(0.into())),
+                    WeightedSum::Int(n) => {
+                        if !is_avg {
+                            ctx.try_intern_value(&Value::from_bigint(BigInt::from_i128(n)))
+                        } else {
+                            finish_bigdec_avg(ctx, BigDec::from_bigint(BigInt::from_i128(n)), &rows)
+                        }
+                    }
+                    WeightedSum::BigInt(bi) => {
+                        if !is_avg {
+                            if bi.fits_limits() {
+                                ctx.try_intern_value(&Value::from_bigint(*bi))
+                            } else {
+                                Ok(Id::UNDEF)
+                            }
+                        } else {
+                            finish_bigdec_avg(ctx, BigDec::from_bigint(*bi), &rows)
+                        }
+                    }
+                    WeightedSum::BigDec(bd) => {
+                        if !is_avg {
+                            if bd.fits_limits() {
+                                ctx.try_intern_value(&Value::from_bigdec(*bd))
+                            } else {
+                                Ok(Id::UNDEF)
+                            }
+                        } else {
+                            finish_bigdec_avg(ctx, *bd, &rows)
+                        }
+                    }
+                    WeightedSum::Float(f) => {
+                        let out = if is_avg { f / rows.to_f32() } else { f };
+                        ctx.try_intern_value(&Value::Float(Float::from(out)))
+                    }
+                    WeightedSum::Double(d) => {
+                        let out = if is_avg { d / rows.to_f64() } else { d };
+                        ctx.try_intern_value(&Value::Double(Double::from(out)))
+                    }
+                }
+            }
+            Self::Best {
+                is_max,
+                best_id,
+                errs,
+                ..
+            } => Ok(super::group::acc::finish_best(ctx, !is_max, errs, best_id)),
+        }
+    }
+}
+
+fn finish_bigdec_avg(ctx: &Ctx, sum: BigDec, rows: &Weight) -> Result<Id> {
+    if rows.is_zero() {
+        return ctx.try_intern_value(&Value::Integer(0.into()));
+    }
+    let denom = BigDec::from_bigint(rows.to_bigint());
+    match sum.checked_div(&denom) {
+        Some(q) if q.fits_limits() => ctx.try_intern_value(&Value::from_bigdec(q)),
+        _ => Ok(Id::UNDEF),
     }
 }
 
@@ -866,18 +1582,57 @@ enum ArgSource<'a> {
     Expr(&'a Expr),
 }
 
-fn decode_weight(ctx: &Ctx, id: Id) -> Result<u128> {
+fn decode_weight(ctx: &Ctx, id: Id) -> Result<Weight> {
     if id.tag() == Tag::Int {
         let v = id.as_i64();
-        return Ok(u128::try_from(v).unwrap_or(0));
+        return if v >= 0 {
+            Ok(Weight::U128(v as u128))
+        } else {
+            Err(Error::invalid(
+                "negative multiplicity weight in factorized aggregation",
+            ))
+        };
     }
     if id.is_undef() {
-        return Ok(0);
+        return Err(Error::invalid(
+            "unexpected UNDEF multiplicity weight in factorized aggregation",
+        ));
     }
-    match ctx.cursor_value_checked(id)? {
-        Some(Value::Integer(v)) => Ok(u128::try_from(i64::from(v)).unwrap_or(0)),
-        Some(Value::BigInteger(b)) => Ok(b.to_string().parse::<u128>().unwrap_or(0)),
-        _ => Ok(0),
+    let decode = ctx.charge(0)?;
+    match ctx.value_checked_into(id, &decode)? {
+        Some(Value::Integer(v)) => {
+            let n = i64::from(v);
+            if n >= 0 {
+                Ok(Weight::U128(n as u128))
+            } else {
+                Err(Error::invalid(
+                    "negative multiplicity weight in factorized aggregation",
+                ))
+            }
+        }
+        Some(Value::BigInteger(b)) => {
+            if b.is_negative() {
+                return Err(Error::invalid(
+                    "negative BigInteger multiplicity weight in factorized aggregation",
+                ));
+            }
+            if let Some(n) = b.to_i128()
+                && n >= 0
+            {
+                Ok(Weight::U128(n as u128))
+            } else {
+                Ok(Weight::Big(Box::new((*b).clone())))
+            }
+        }
+        Some(Value::Decimal(d)) => {
+            // Defensive: weights are always integers.
+            Err(Error::invalid(format!(
+                "non-integer decimal weight {d} in factorized aggregation"
+            )))
+        }
+        _ => Err(Error::invalid(
+            "non-integer multiplicity weight in factorized aggregation",
+        )),
     }
 }
 
@@ -910,25 +1665,9 @@ fn eval_agg_expr(
     }
 }
 
-fn fold_weight(
-    state: &mut AggState,
-    ctx: &Ctx,
-    agg: &Agg,
-    id: Option<Id>,
-    mut weight: u128,
-    admit: &mut dyn SumAdmit,
-) -> Result<()> {
-    while weight > 0 {
-        let chunk = weight.min(u64::MAX as u128) as u64;
-        state.add_weighted(ctx, agg, id, chunk, admit)?;
-        weight -= chunk as u128;
-    }
-    Ok(())
-}
-
 /// Execute `Kind::WeightedGroup` over `input`, multiplying each row's `weight_vars`
 /// columns to obtain its exact positive multiplicity.
-pub(super) fn exec_weighted_group(
+pub(crate) fn exec_weighted_group(
     ctx: &Ctx,
     input: &Table,
     keys: &[VarId],
@@ -941,9 +1680,10 @@ pub(super) fn exec_weighted_group(
 
     if input.is_empty() {
         if keys.is_empty() {
+            ctx.check_rows(1)?;
             let mut cols = Vec::with_capacity(aggs.len());
             for (_, agg) in aggs {
-                let id = AggState::new(agg).finish(ctx, agg)?;
+                let id = WeightedAcc::new(agg).finish(ctx)?;
                 cols.push(vec![id]);
             }
             return Ok(Table {
@@ -960,11 +1700,11 @@ pub(super) fn exec_weighted_group(
     let weight_cols: Vec<usize> = weight_vars
         .iter()
         .map(|w| {
-            input
-                .col_of(*w)
-                .expect("WeightedGroup input missing synthetic weight column")
+            input.col_of(*w).ok_or_else(|| {
+                Error::invalid("WeightedGroup input missing synthetic weight column")
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let mut needs_var_map = false;
     let sources: Vec<ArgSource<'_>> = aggs
@@ -979,7 +1719,8 @@ pub(super) fn exec_weighted_group(
         })
         .collect();
 
-    let mem = ctx.charge(0)?;
+    let init_bytes = ((aggs.len() + keys.len()) * size_of::<Vec<u8>>() + 128) as u64;
+    let mem = ctx.charge(init_bytes)?;
     let var_map = if needs_var_map {
         mem.add(ctx.nvars() as u64 * 16 + 128)?;
         input.var_map(ctx.nvars())
@@ -987,7 +1728,7 @@ pub(super) fn exec_weighted_group(
         Vec::new()
     };
 
-    let mut states: Vec<Vec<AggState>> = (0..aggs.len()).map(|_| Vec::new()).collect();
+    let mut states: Vec<Vec<WeightedAcc>> = (0..aggs.len()).map(|_| Vec::new()).collect();
     let mut distinct_sets: Vec<Option<FxHashSet<(u32, Id)>>> = aggs
         .iter()
         .map(|(_, agg)| agg.distinct.then(FxHashSet::default))
@@ -999,33 +1740,34 @@ pub(super) fn exec_weighted_group(
     let mut num_groups: usize = 0;
 
     let per_group_bytes =
-        (aggs.len() * size_of::<AggState>() + keys.len() * size_of::<Id>() + 64) as u64;
+        (aggs.len() * size_of::<WeightedAcc>() + keys.len() * size_of::<Id>() + 64) as u64;
 
     if keys.is_empty() {
+        ctx.check_output_rows(1)?;
         mem.add(per_group_bytes)?;
         for (idx, (_, agg)) in aggs.iter().enumerate() {
-            states[idx].push(AggState::new(agg));
+            states[idx].push(WeightedAcc::new(agg));
         }
         num_groups = 1;
     }
 
     let mut key_buf: Vec<Id> = Vec::with_capacity(keys.len());
-    let mut admit = FactorizeAdmit(&mem);
+    let unit_weight = Weight::one();
 
     for row in 0..input.len() {
         if row & 4095 == 0 {
             ctx.check()?;
         }
 
-        let mut weight: u128 = 1;
+        let mut weight = Weight::one();
         for &wc in &weight_cols {
             let w = decode_weight(ctx, input.cols[wc][row])?;
-            weight = weight.saturating_mul(w);
-            if weight == 0 {
+            weight.mul_assign(&w, &mem)?;
+            if weight.is_zero() {
                 break;
             }
         }
-        if weight == 0 {
+        if weight.is_zero() {
             continue;
         }
 
@@ -1036,13 +1778,15 @@ pub(super) fn exec_weighted_group(
             if let Some(&s) = single_groups.get(&k) {
                 s
             } else {
+                let next_groups = num_groups + 1;
+                ctx.check_output_rows(next_groups)?;
                 mem.add(per_group_bytes + 32)?;
                 let s = num_groups;
-                num_groups += 1;
+                num_groups = next_groups;
                 single_groups.insert(k, s);
                 group_keys[0].push(k);
                 for (idx, (_, agg)) in aggs.iter().enumerate() {
-                    states[idx].push(AggState::new(agg));
+                    states[idx].push(WeightedAcc::new(agg));
                 }
                 s
             }
@@ -1054,22 +1798,24 @@ pub(super) fn exec_weighted_group(
             if let Some(&s) = multi_groups.get(key_buf.as_slice()) {
                 s
             } else {
+                let next_groups = num_groups + 1;
+                ctx.check_output_rows(next_groups)?;
                 mem.add(per_group_bytes + (keys.len() as u64 * 8) + 64)?;
                 let s = num_groups;
-                num_groups += 1;
+                num_groups = next_groups;
                 let boxed: Box<[Id]> = key_buf.as_slice().into();
                 multi_groups.insert(boxed, s);
                 for (ki, &kv) in key_buf.iter().enumerate() {
                     group_keys[ki].push(kv);
                 }
                 for (idx, (_, agg)) in aggs.iter().enumerate() {
-                    states[idx].push(AggState::new(agg));
+                    states[idx].push(WeightedAcc::new(agg));
                 }
                 s
             }
         };
 
-        for (idx, (_, agg)) in aggs.iter().enumerate() {
+        for idx in 0..aggs.len() {
             let arg_id = match sources[idx] {
                 ArgSource::Star => None,
                 ArgSource::Col(Some(c)) => Some(input.cols[c][row]),
@@ -1080,14 +1826,17 @@ pub(super) fn exec_weighted_group(
                 if let Some(id) = arg_id
                     && !id.is_undef()
                 {
-                    if !seen.insert((slot as u32, id)) {
+                    let key = (slot as u32, id);
+                    if seen.contains(&key) {
                         continue;
                     }
+                    // Pre-allocation memory admission before inserting into the hash set.
                     mem.add(64)?;
+                    seen.insert(key);
                 }
-                states[idx][slot].add_weighted(ctx, agg, arg_id, 1, &mut admit)?;
+                states[idx][slot].add_weighted(ctx, arg_id, &unit_weight, &mem)?;
             } else {
-                fold_weight(&mut states[idx][slot], ctx, agg, arg_id, weight, &mut admit)?;
+                states[idx][slot].add_weighted(ctx, arg_id, &weight, &mem)?;
             }
         }
     }
@@ -1099,13 +1848,13 @@ pub(super) fn exec_weighted_group(
 
     let mut out_cols: Vec<Vec<Id>> = Vec::with_capacity(out_vars.len());
     out_cols.extend(group_keys);
-    for (idx, (_, agg)) in aggs.iter().enumerate() {
+    for state_col in states {
         let mut col = Vec::with_capacity(num_groups);
-        for (g, st) in states[idx].drain(..).enumerate() {
+        for (g, st) in state_col.into_iter().enumerate() {
             if g & 4095 == 0 {
                 ctx.check()?;
             }
-            col.push(st.finish(ctx, agg)?);
+            col.push(st.finish(ctx)?);
         }
         out_cols.push(col);
     }
@@ -1120,7 +1869,9 @@ pub(super) fn exec_weighted_group(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::io::{RdfFormat, Source};
+    use crate::sparql::cursor::{CursorOptions, FallbackPolicy, QueryExecution, query_cursor};
     use crate::sparql::{Optimizations, PlanInfo, QueryOptions, QueryResult, query};
     use crate::store::{Snapshot, Store, StoreOptions};
     use std::sync::Arc;
@@ -1138,6 +1889,12 @@ mod tests {
         )])
         .unwrap();
         s
+    }
+
+    fn opt_factorized(enabled: bool) -> Optimizations {
+        let mut opt = Optimizations::ALL;
+        opt.factorized_agg = enabled;
+        opt
     }
 
     fn run_opt(snap: Arc<Snapshot>, text: &str, opt: Optimizations) -> QueryResult {
@@ -1169,9 +1926,10 @@ mod tests {
         p.operator == op || p.children.iter().any(|c| has_op(c, op))
     }
 
+    /// Differential check toggling ONLY `factorized_agg` (all other optimizer flags identical).
     fn check_diff(snap: &Arc<Snapshot>, text: &str) -> QueryResult {
-        let on = run_opt(snap.clone(), text, Optimizations::ALL);
-        let off = run_opt(snap.clone(), text, Optimizations::NONE);
+        let on = run_opt(snap.clone(), text, opt_factorized(true));
+        let off = run_opt(snap.clone(), text, opt_factorized(false));
         assert_eq!(
             on.variables(),
             off.variables(),
@@ -1389,6 +2147,213 @@ mod tests {
     }
 
     #[test]
+    fn factorize_large_multiplicities_beyond_2_pow_60_and_2_pow_64() {
+        // Direct unit test of `exec_weighted_group` with synthetic weights whose product
+        // exceeds both 2^60 (inline Id::from_i64 limit) and 2^64 (u64::MAX).
+        let s = make_store("@prefix ex: <http://ex.org/> . ex:a ex:p ex:b .");
+        let snap = s.snapshot();
+        let ctx = Ctx::new(snap);
+
+        let v_val = ctx.var("v");
+        let v_w1 = ctx.var("w1");
+        let v_w2 = ctx.var("w2");
+        let v_cnt = ctx.var("c");
+        let v_sum = ctx.var("s");
+        let v_avg = ctx.var("a");
+
+        // w1 = 2^35, w2 = 2^35 => w1 * w2 = 2^70 > 2^64 > 2^60!
+        let w_factor: i64 = 1i64 << 35;
+        let w_id = ctx
+            .try_intern_value(&Value::Integer(w_factor.into()))
+            .unwrap();
+        let val_id = ctx.try_intern_value(&Value::Integer(3.into())).unwrap();
+
+        let input = Table {
+            vars: vec![v_val, v_w1, v_w2],
+            cols: vec![vec![val_id], vec![w_id], vec![w_id]],
+            len: 1,
+            sorted: Vec::new(),
+        };
+        let aggs = vec![
+            (v_cnt, count_star_agg()),
+            (
+                v_sum,
+                Agg {
+                    func: AggregateFunction::Sum,
+                    expr: Some(Expr::Var(v_val)),
+                    distinct: false,
+                    fold: None,
+                    registered: None,
+                },
+            ),
+            (
+                v_avg,
+                Agg {
+                    func: AggregateFunction::Avg,
+                    expr: Some(Expr::Var(v_val)),
+                    distinct: false,
+                    fold: None,
+                    registered: None,
+                },
+            ),
+        ];
+
+        let out = exec_weighted_group(&ctx, &input, &[], &aggs, &[v_w1, v_w2]).unwrap();
+        assert_eq!(out.len, 1);
+
+        let cnt_id = out.cols[0][0];
+        let sum_id = out.cols[1][0];
+        let avg_id = out.cols[2][0];
+        assert!(!cnt_id.is_undef(), "COUNT >= 2^60 must never become UNDEF");
+        assert!(!sum_id.is_undef(), "SUM >= 2^64 must never become UNDEF");
+        assert!(
+            !avg_id.is_undef(),
+            "AVG denominator >= 2^64 must stay exact"
+        );
+
+        let expected_cnt: u128 = 1u128 << 70;
+        let expected_sum: u128 = expected_cnt * 3;
+        let cnt_val = ctx.cursor_value_checked(cnt_id).unwrap().unwrap();
+        let sum_val = ctx.cursor_value_checked(sum_id).unwrap().unwrap();
+        let avg_val = ctx.cursor_value_checked(avg_id).unwrap().unwrap();
+        assert_eq!(
+            cnt_val.to_term().to_string(),
+            format!("\"{expected_cnt}\"^^<http://www.w3.org/2001/XMLSchema#integer>")
+        );
+        assert_eq!(
+            sum_val.to_term().to_string(),
+            format!("\"{expected_sum}\"^^<http://www.w3.org/2001/XMLSchema#integer>")
+        );
+        assert_eq!(
+            avg_val.to_term().to_string(),
+            "\"3\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+        );
+
+        // Also test feeding that non-inline BigInteger weight (2^70) back into another
+        // WeightedGroup (recursive pre-aggregation > 2^60) -> product = 2^140 > u128::MAX!
+        let input2 = Table {
+            vars: vec![v_w1, v_w2],
+            cols: vec![vec![cnt_id], vec![cnt_id]],
+            len: 1,
+            sorted: Vec::new(),
+        };
+        let out2 = exec_weighted_group(
+            &ctx,
+            &input2,
+            &[],
+            &[(v_cnt, count_star_agg())],
+            &[v_w1, v_w2],
+        )
+        .unwrap();
+        let cnt2_id = out2.cols[0][0];
+        assert!(!cnt2_id.is_undef());
+        let expected_cnt2 = BigInt::from_u128(expected_cnt)
+            .checked_mul(&BigInt::from_u128(expected_cnt))
+            .unwrap();
+        let cnt2_val = ctx.cursor_value_checked(cnt2_id).unwrap().unwrap();
+        assert_eq!(
+            cnt2_val.to_term().to_string(),
+            format!("\"{expected_cnt2}\"^^<http://www.w3.org/2001/XMLSchema#integer>")
+        );
+    }
+
+    #[test]
+    fn factorize_observable_service_with_empty_left_not_swapped_to_half_join() {
+        // Left side is empty; right side is an unreachable SERVICE (observable).
+        // Original Join skips the right side and returns empty; swapping to HalfJoin
+        // would execute SERVICE first and fail with a transport error.
+        let s = make_store("@prefix ex: <http://ex.org/> . ex:a ex:p ex:b .");
+        let snap = s.snapshot();
+        let q = "SELECT ?x (MIN(?y) AS ?m) WHERE { \
+                   ?x ex:nonexistent ?dead . \
+                   SERVICE <http://127.0.0.1:1/unreachable> { ?x ex:p ?y } \
+                 } GROUP BY ?x";
+        let r = run_opt(snap, q, opt_factorized(true));
+        assert_eq!(r.len(), 0);
+        assert!(!has_op(r.plan(), "SemiJoin"), "{:#?}", r.plan());
+    }
+
+    #[test]
+    fn factorize_strict_cursor_and_spill_compatibility() {
+        let s = star_dataset();
+        let snap = s.snapshot();
+        let q = format!(
+            "{PREFIXES}SELECT ?g (COUNT(*) AS ?c) (SUM(?v) AS ?s) \
+             WHERE {{ ?k ex:group ?g . ?k ex:val ?v . ?k ex:p1 ?x . ?k ex:p2 ?y }} GROUP BY ?g"
+        );
+
+        // 1. Strict cursor (RejectMaterialization) runs WeightedGroupBy natively without refusal.
+        let opts = QueryOptions {
+            optimizations: Some(opt_factorized(true)),
+            no_cache: true,
+            ..Default::default()
+        };
+        let QueryExecution::Select(mut cursor) = query_cursor(
+            snap.clone(),
+            &q,
+            &opts,
+            &CursorOptions {
+                fallback: FallbackPolicy::RejectMaterialization,
+                ..Default::default()
+            },
+        )
+        .expect("WeightedGroupBy must be admitted under RejectMaterialization") else {
+            panic!("expected SELECT cursor");
+        };
+        let mut count = 0usize;
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            count += batch.len();
+        }
+        assert_eq!(count, 3);
+
+        // 2. When disk spilling is enabled (`spill`), factorization defers to standard Group.
+        let dir = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 1 << 28,
+            query_bytes: 1 << 28,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let spill_opts = QueryOptions {
+            optimizations: Some(opt_factorized(true)),
+            no_cache: true,
+            spill: Some(spill),
+            ..Default::default()
+        };
+        let r = query(snap, &q, &spill_opts).unwrap();
+        assert!(
+            !has_op(r.plan(), "WeightedGroupBy"),
+            "spilling query should keep standard GroupBy:\n{:#?}",
+            r.plan()
+        );
+        assert_eq!(r.len(), 3);
+    }
+
+    #[test]
+    fn factorize_selective_index_join_driver_not_extracted_into_full_scan() {
+        // 1 selective key matches ex:rare; ex:tag has 500 subjects with 1 tag each.
+        // Extracting ex:tag would scan 500 rows instead of probing 1 key.
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        ttl.push_str("ex:s0 ex:rare \"hit\" .\n");
+        for i in 0..500 {
+            ttl.push_str(&format!("ex:s{i} ex:tag ex:t{i} .\n"));
+        }
+        let s = make_store(&ttl);
+        let snap = s.snapshot();
+        let r = check_diff(
+            &snap,
+            "SELECT ?s (COUNT(*) AS ?c) WHERE { ?s ex:rare \"hit\" . ?s ex:tag ?t } GROUP BY ?s",
+        );
+        assert!(
+            !has_op(r.plan(), "WeightedGroupBy"),
+            "selective 1-key IndexJoin should not extract broad probe:\n{:#?}",
+            r.plan()
+        );
+    }
+
+    #[test]
     fn factorize_massive_fanout_avoids_cartesian_blowup() {
         // 5 keys, each with 100 p1 edges, 100 p2 edges, 100 p3 edges:
         // Naive join would materialize 5 * 100^3 = 5,000,000 rows!
@@ -1409,7 +2374,7 @@ mod tests {
             snap,
             "SELECT (COUNT(*) AS ?c) (SUM(?v) AS ?s) \
              WHERE { ?k ex:val ?v . ?k ex:p1 ?x . ?k ex:p2 ?y . ?k ex:p3 ?z }",
-            Optimizations::ALL,
+            opt_factorized(true),
         );
         assert!(has_op(r.plan(), "WeightedGroupBy"), "{:#?}", r.plan());
         let rows = sorted_rows(&r);
@@ -1417,6 +2382,58 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].contains("5000000"), "unexpected row: {}", rows[0]);
         assert!(rows[0].contains("15000000"), "unexpected row: {}", rows[0]);
+    }
+
+    #[test]
+    fn factorize_descending_large_string_min_releases_replaced_bytes() {
+        // Load 50 descending 4 KiB strings (~200 KiB total) into the store so they reside
+        // in the snapshot vocabulary, then fold them into MIN(?s) with a 96 KiB query
+        // memory budget (enough for a single vocabulary block decode + one surviving
+        // string, but well below 200 KiB if replaced extrema were not released).
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        let pad = "x".repeat(4000);
+        for i in 0..50 {
+            ttl.push_str(&format!("ex:k{i:02} ex:s \"{i:04}_{pad}\" .\n"));
+            ttl.push_str(&format!("ex:k{i:02} ex:p ex:d{i}_1, ex:d{i}_2 .\n"));
+        }
+        let s = make_store(&ttl);
+        let snap = s.snapshot();
+        let mut ctx = Ctx::new(snap.clone());
+        ctx.mem_limit = 96 * 1024;
+        let v_s = ctx.var("s");
+        let v_w = ctx.var("w");
+        let v_min = ctx.var("m");
+        let w1 = Id::from_i64(2).unwrap();
+
+        let mut s_col = Vec::with_capacity(50);
+        let mut w_col = Vec::with_capacity(50);
+        for i in (0..50).rev() {
+            let text = format!("{i:04}_{pad}");
+            let term = oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(text));
+            let id = snap.lookup_term(&term).expect("term in snapshot");
+            s_col.push(id);
+            w_col.push(w1);
+        }
+        let input = Table {
+            vars: vec![v_s, v_w],
+            cols: vec![s_col, w_col],
+            len: 50,
+            sorted: Vec::new(),
+        };
+        let aggs = vec![(
+            v_min,
+            Agg {
+                func: AggregateFunction::Min,
+                expr: Some(Expr::Var(v_s)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            },
+        )];
+        let out = exec_weighted_group(&ctx, &input, &[], &aggs, &[v_w])
+            .expect("replaced MIN strings should release charge and fit 96 KiB");
+        let min_val = ctx.cursor_value_checked(out.cols[0][0]).unwrap().unwrap();
+        assert!(min_val.to_term().to_string().starts_with("\"0000_"));
     }
 
     #[test]
@@ -1434,7 +2451,7 @@ mod tests {
             snap.clone(),
             &q,
             &QueryOptions {
-                optimizations: Some(Optimizations::ALL),
+                optimizations: Some(opt_factorized(true)),
                 no_cache: true,
                 cancel: Some(cancel),
                 ..Default::default()
@@ -1452,7 +2469,7 @@ mod tests {
             snap,
             &q,
             &QueryOptions {
-                optimizations: Some(Optimizations::ALL),
+                optimizations: Some(opt_factorized(true)),
                 no_cache: true,
                 max_memory_bytes: Some(128),
                 ..Default::default()
