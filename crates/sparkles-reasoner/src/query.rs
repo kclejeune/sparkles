@@ -2337,7 +2337,7 @@ impl Session {
             }
         }
         let filtered_bytes = matching.saturating_mul(std::mem::size_of::<[u64; 3]>());
-        let Ok(_filtered_held) = Held::try_new(&self.budget, filtered_bytes) else {
+        let Ok(mut filtered_held) = Held::try_new(&self.budget, filtered_bytes) else {
             return Ok((None, None));
         };
         let mut filtered: Vec<[u64; 3]> = Vec::with_capacity(matching);
@@ -2360,9 +2360,12 @@ impl Session {
         if !can_cache || cap == 0 {
             return Ok((Some(exact_count), None));
         }
-        let mut keys: Vec<(u64, Vec<u8>)> = Vec::new();
-        let mut seen_locals: FxHashSet<u64> = FxHashSet::default();
-        for t in &filtered {
+        // Validate publish_limit and count local-term references before allocating key buffers.
+        let mut local_refs = 0usize;
+        for (i, t) in filtered.iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                (self.stop)()?;
+            }
             for &x in t {
                 let id = Id(x);
                 if let Some(known) = self.publish_limit
@@ -2371,12 +2374,53 @@ impl Session {
                 {
                     return Ok((Some(exact_count), None));
                 }
-                if id.tag() == Tag::Local && seen_locals.insert(x) {
-                    match self.terms.local(x) {
-                        Some(LocalTerm::Key(k)) => keys.push((x, k)),
-                        _ => return Ok((Some(exact_count), None)),
+                if id.tag() == Tag::Local {
+                    local_refs += 1;
+                }
+            }
+        }
+        let mut keys: Vec<(u64, Vec<u8>)> = Vec::new();
+        if local_refs > 0 {
+            if filtered_held
+                .try_grow(local_refs.saturating_mul(std::mem::size_of::<u64>()))
+                .is_err()
+            {
+                return Ok((Some(exact_count), None));
+            }
+            let mut local_ids: Vec<u64> = Vec::with_capacity(local_refs);
+            for (i, t) in filtered.iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    (self.stop)()?;
+                }
+                for &x in t {
+                    if Id(x).tag() == Tag::Local {
+                        local_ids.push(x);
                     }
                 }
+            }
+            local_ids.sort_unstable();
+            local_ids.dedup();
+            let mut key_bytes = local_ids
+                .len()
+                .saturating_mul(std::mem::size_of::<(u64, Vec<u8>)>());
+            for (i, &x) in local_ids.iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    (self.stop)()?;
+                }
+                let Some(k) = self.terms.local_key(x) else {
+                    return Ok((Some(exact_count), None));
+                };
+                key_bytes = key_bytes.saturating_add(k.len());
+            }
+            if filtered_held.try_grow(key_bytes).is_err() {
+                return Ok((Some(exact_count), None));
+            }
+            keys.reserve_exact(local_ids.len());
+            for &x in &local_ids {
+                let Some(k) = self.terms.local_key(x) else {
+                    return Ok((Some(exact_count), None));
+                };
+                keys.push((x, k.to_vec()));
             }
         }
         let (chunks, overlay) = if filtered.is_empty() {
@@ -2384,9 +2428,10 @@ impl Session {
         } else {
             let chunk = Arc::new(filtered);
             let overlay_upper = (chunk.len() as u64).saturating_mul(260);
-            // Reserve the scratch buffer (32 B/triple) + packed 7-perm trees (~264 B/triple)
-            // against the session budget before allocating the overlay.
-            let overlay_workspace = chunk.len().saturating_mul(296);
+            // Conservatively reserve scratch buffer (32 B/triple) + 7 packed KeySets
+            // (~280 B/triple) + worst-case per-fact distinct predicate vector & PMap
+            // nodes + reifier keys against the session budget before building.
+            let overlay_workspace = chunk.len().saturating_mul(512).saturating_add(8192);
             let overlay = if keys.is_empty() && overlay_upper < cap {
                 if let Ok(_overlay_held) = Held::try_new(&self.budget, overlay_workspace) {
                     let mut check = || (self.stop)();
@@ -2676,7 +2721,6 @@ impl ReasoningSession for Session {
         };
         let mut misses: Vec<(usize, Vec<u64>, Option<tables::Key>)> = Vec::new();
         let mut hits: Vec<(usize, Arc<Table>)> = Vec::new();
-        let mut pending_counts: Vec<(usize, u64)> = Vec::new();
         for (d, mut s) in seeds {
             s.sort_unstable();
             s.dedup();
@@ -2767,6 +2811,7 @@ impl ReasoningSession for Session {
             }
             self.export(&mut out);
             let single_miss = misses.len() == 1;
+            let miss_epoch = self.fact_epoch;
             for (d, s, key) in misses {
                 let can_cache = key.is_some();
                 if can_cache || (self.demand_calls[d] == 1 && !self.added_facts) {
@@ -2775,7 +2820,7 @@ impl ReasoningSession for Session {
                         && self.demand_calls[d] == 1
                         && !self.added_facts
                     {
-                        pending_counts.push((d, count));
+                        self.demand_counts[d] = Some((count, miss_epoch));
                     }
                     if let (Some(k), Some(t)) = (key, maybe_table) {
                         if single_miss
@@ -2796,13 +2841,9 @@ impl ReasoningSession for Session {
             }
         }
         for (d, t) in hits {
-            if let Some(count) = t.exact_count
-                && self.demand_calls[d] == 1
-                && !self.added_facts
-            {
-                pending_counts.push((d, count));
-            }
+            let count = t.exact_count;
             if t.keys.is_empty() {
+                let non_empty = t.chunks.iter().any(|c| !c.is_empty());
                 if let Some(overlay) = &t.overlay {
                     out.shared.push(SharedTable {
                         overlay: overlay.clone(),
@@ -2812,20 +2853,22 @@ impl ReasoningSession for Session {
                     out.facts.extend(t.facts().copied());
                 }
                 self.cached.push(t);
+                if non_empty {
+                    self.fact_epoch = self.fact_epoch.saturating_add(1);
+                }
             } else {
                 let t = self.adopt(t, &mut out)?;
                 out.facts.extend(t.facts().copied());
                 self.cached.push(t);
             }
-        }
-        // Stamp all counts recorded in this `derive` call with the post-call `fact_epoch`
-        // so any later `add_facts`, `export_rows`, or `adopt` invalidates them.
-        if !self.added_facts {
-            let epoch = self.fact_epoch;
-            for (d, count) in pending_counts {
-                if self.demand_calls[d] == 1 {
-                    self.demand_counts[d] = Some((count, epoch));
-                }
+            // Stamp this demand's count at the epoch immediately after its table was
+            // appended; any later non-empty table appended in this call or a later one
+            // advances `fact_epoch` so `report()` scans chunks accurately.
+            if let Some(count) = count
+                && self.demand_calls[d] == 1
+                && !self.added_facts
+            {
+                self.demand_counts[d] = Some((count, self.fact_epoch));
             }
         }
         Ok(out)

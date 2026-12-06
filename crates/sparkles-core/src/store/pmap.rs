@@ -462,6 +462,44 @@ impl<K, V> PMap<K, V> {
         total
     }
 
+    /// Bytes of `PMap` nodes that mutating the path to `k` will copy (for shared `Arc`
+    /// nodes with `strong_count > 1`) or create (when the map is empty).
+    pub(crate) fn cow_path_bytes(&self, k: &K) -> u64
+    where
+        K: Ord,
+    {
+        const ALLOC_META: u64 = 16;
+        let leaf_copy_bytes = (node_header::<K, V>()
+            + (leaf_cap::<K, V>() + 1) * size_of::<(K, V)>()) as u64
+            + 2 * ALLOC_META;
+        let branch_copy_bytes = (node_header::<K, V>()
+            + (branch_cap::<K, V>() + 1) * (size_of::<Arc<Node<K, V>>>() + size_of::<K>()))
+            as u64
+            + 3 * ALLOC_META;
+        let Some(mut node) = self.root.as_ref() else {
+            return leaf_copy_bytes;
+        };
+        let mut bytes = 0u64;
+        loop {
+            let shared = Arc::strong_count(node) != 1;
+            match node.as_ref() {
+                Node::Leaf(_) => {
+                    if shared {
+                        bytes = bytes.saturating_add(leaf_copy_bytes);
+                    }
+                    return bytes;
+                }
+                Node::Branch(b) => {
+                    if shared {
+                        bytes = bytes.saturating_add(branch_copy_bytes);
+                    }
+                    let i = b.route(k);
+                    node = &b.children[i];
+                }
+            }
+        }
+    }
+
     /// Whether `other` is this map or an unchanged clone of it: both are empty, or both
     /// share one root. A map changed after a clone has a copied root.
     pub fn same(&self, other: &Self) -> bool {

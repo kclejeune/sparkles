@@ -374,17 +374,25 @@ impl KeySet {
     }
 
     /// Build a packed, immutable-friendly `KeySet` bottom-up from strictly ascending keys,
-    /// returning the set and its estimated retained heap bytes (including allocator metadata).
-    pub(crate) fn from_sorted_dedup(keys: &[Key]) -> (KeySet, u64) {
+    /// returning the set and its estimated retained heap bytes (including allocator metadata),
+    /// polling `check` every 4,096 keys for cancellation.
+    pub(crate) fn from_sorted_dedup_checked(
+        keys: &[Key],
+        check: &mut dyn FnMut() -> crate::error::Result<()>,
+    ) -> crate::error::Result<(KeySet, u64)> {
         const ALLOC_META: u64 = 16;
+        check()?;
         if keys.is_empty() {
-            return (KeySet::new(), 0);
+            return Ok((KeySet::new(), 0));
         }
         debug_assert!(keys.windows(2).all(|w| w[0] < w[1]));
         let mut bytes = 0u64;
         let mut level: Vec<(Arc<Node>, Key, usize)> =
             Vec::with_capacity(keys.len().div_ceil(LEAF_CAP));
-        for chunk in keys.chunks(LEAF_CAP) {
+        for (ci, chunk) in keys.chunks(LEAF_CAP).enumerate() {
+            if ci.is_multiple_of(64) {
+                check()?;
+            }
             let v = chunk.to_vec();
             let last = *v.last().expect("non-empty chunk");
             let count = v.len();
@@ -395,9 +403,15 @@ impl KeySet {
             level.push((Arc::new(node), last, count));
         }
         while level.len() > 1 {
+            check()?;
             let mut next = Vec::with_capacity(level.len().div_ceil(BRANCH_CAP));
             let mut iter = level.into_iter();
+            let mut bi = 0usize;
             loop {
+                if bi.is_multiple_of(64) {
+                    check()?;
+                }
+                bi += 1;
                 let mut children = Vec::new();
                 let mut lasts = Vec::new();
                 let mut counts = Vec::new();
@@ -427,13 +441,13 @@ impl KeySet {
             level = next;
         }
         let (root, _, len) = level.pop().expect("non-empty level");
-        (
+        Ok((
             KeySet {
                 root: Some(root),
                 len,
             },
             bytes,
-        )
+        ))
     }
 
     #[inline]

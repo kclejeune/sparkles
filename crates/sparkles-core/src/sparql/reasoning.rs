@@ -574,7 +574,16 @@ impl Collect {
                     self.groups.push(patterns.clone());
                 }
             }
-            G::Path { path, .. } => self.path(path),
+            G::Path {
+                subject,
+                path,
+                object,
+            } => {
+                let both_const =
+                    matches!(subject, TermPattern::NamedNode(_) | TermPattern::Literal(_))
+                        && matches!(object, TermPattern::NamedNode(_) | TermPattern::Literal(_));
+                self.path(path, !both_const);
+            }
             G::Join { left, right }
             | G::Lateral { left, right }
             | G::Union { left, right }
@@ -645,18 +654,30 @@ impl Collect {
         }
     }
 
-    fn path(&mut self, p: &PropertyPathExpression) {
+    fn path(&mut self, p: &PropertyPathExpression, open_endpoints: bool) {
         use PropertyPathExpression as P;
         match p {
             P::NamedNode(n) => self.paths.push(Some(n.clone())),
-            P::Reverse(a) | P::OneOrMore(a) => self.path(a),
-            // A zero-length path (`*` or `?`) enumerates every node in the active graph,
-            // so any entailed triple can introduce a start/end node. Demand all
-            // intensional triples so cold, warm cached, and materialized results agree.
-            P::ZeroOrMore(_) | P::ZeroOrOne(_) => self.paths.push(None),
-            P::Sequence(a, b) | P::Alternative(a, b) => {
-                self.path(a);
-                self.path(b);
+            P::Reverse(a) | P::OneOrMore(a) => self.path(a, open_endpoints),
+            // A zero-length path (`*` or `?`) with an unbound endpoint enumerates every
+            // node in the active graph, so demand all intensional triples. When both
+            // endpoints are constants, no graph-node enumeration occurs.
+            P::ZeroOrMore(a) | P::ZeroOrOne(a) => {
+                if open_endpoints {
+                    self.paths.push(None);
+                } else {
+                    self.path(a, false);
+                }
+            }
+            P::Sequence(a, b) => {
+                // Intermediate join nodes of a sequence are unbound even if the outer
+                // endpoints are constants.
+                self.path(a, true);
+                self.path(b, true);
+            }
+            P::Alternative(a, b) => {
+                self.path(a, open_endpoints);
+                self.path(b, open_endpoints);
             }
             P::NegatedPropertySet(_) => self.paths.push(None),
             #[allow(unreachable_patterns)]

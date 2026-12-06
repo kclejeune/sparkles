@@ -741,10 +741,14 @@ impl Delta {
             }
         }
         if added {
+            *meter = meter.saturating_add(self.predicates.cow_path_bytes(&q[1].0));
+            let before_pred = self.predicates.retained_bytes();
             let e = self.predicates.get_or_insert_with(q[1].0, Default::default);
             e.count += 1;
             e.distinct_subjects += new_s as u64;
             e.distinct_objects += new_o as u64;
+            let after_pred = self.predicates.retained_bytes();
+            *meter = meter.saturating_add(after_pred.saturating_sub(before_pred));
         }
         added
     }
@@ -818,6 +822,7 @@ impl Delta {
         }
         if removed {
             let (s, p, o) = (q[0].0, q[1].0, q[2].0);
+            *meter = meter.saturating_add(self.predicates.cow_path_bytes(&p));
             self.forget(p, 1, &[s], &[o]);
         }
         removed
@@ -1125,7 +1130,7 @@ impl SharedOverlay {
             }
             prev_po = Some(po);
         }
-        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        let (ks, b) = KeySet::from_sorted_dedup_checked(&buf, check)?;
         ins[Perm::Pos.index()] = ks;
         delta_bytes = delta_bytes.saturating_add(b);
 
@@ -1155,7 +1160,7 @@ impl SharedOverlay {
             }
             prev_ps = Some(ps);
         }
-        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        let (ks, b) = KeySet::from_sorted_dedup_checked(&buf, check)?;
         ins[Perm::Pso.index()] = ks;
         delta_bytes = delta_bytes.saturating_add(b);
 
@@ -1170,7 +1175,7 @@ impl SharedOverlay {
         }
         check()?;
         buf.sort_unstable();
-        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        let (ks, b) = KeySet::from_sorted_dedup_checked(&buf, check)?;
         ins[Perm::Spo.index()] = ks;
         delta_bytes = delta_bytes.saturating_add(b);
 
@@ -1181,7 +1186,7 @@ impl SharedOverlay {
             }
             *k = [g, k[0], k[1], k[2]];
         }
-        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        let (ks, b) = KeySet::from_sorted_dedup_checked(&buf, check)?;
         ins[Perm::Gspo.index()] = ks;
         delta_bytes = delta_bytes.saturating_add(b);
 
@@ -1196,7 +1201,7 @@ impl SharedOverlay {
         }
         check()?;
         buf.sort_unstable();
-        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        let (ks, b) = KeySet::from_sorted_dedup_checked(&buf, check)?;
         ins[Perm::Sop.index()] = ks;
         delta_bytes = delta_bytes.saturating_add(b);
 
@@ -1211,7 +1216,7 @@ impl SharedOverlay {
         }
         check()?;
         buf.sort_unstable();
-        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        let (ks, b) = KeySet::from_sorted_dedup_checked(&buf, check)?;
         ins[Perm::Osp.index()] = ks;
         delta_bytes = delta_bytes.saturating_add(b);
 
@@ -1226,7 +1231,7 @@ impl SharedOverlay {
         }
         check()?;
         buf.sort_unstable();
-        let (ks, b) = KeySet::from_sorted_dedup(&buf);
+        let (ks, b) = KeySet::from_sorted_dedup_checked(&buf, check)?;
         ins[Perm::Ops.index()] = ks;
         delta_bytes = delta_bytes.saturating_add(b);
 
@@ -1263,7 +1268,7 @@ impl SharedOverlay {
             reifier_keys.sort_unstable();
             reifier_keys.dedup();
             check()?;
-            KeySet::from_sorted_dedup(&reifier_keys)
+            KeySet::from_sorted_dedup_checked(&reifier_keys, check)?
         };
         delta_bytes = delta_bytes.saturating_add(rb);
 
@@ -2309,7 +2314,7 @@ impl Snapshot {
     pub fn with_overlay(&self, quads: &[[Id; 4]], absent: bool) -> Result<Snapshot> {
         let mut delta = self.delta.clone();
         let spo = Perm::Spo.index();
-        let probe_base = !absent || self.restored_base;
+        let mut probe_base = !absent || self.restored_base;
         let mut restored_base = self.restored_base;
         for q in quads {
             let k = Perm::Spo.to_key(q);
@@ -2319,6 +2324,7 @@ impl Snapshot {
             if delta.del[spo].contains(&k) {
                 apply(&self.generation, &mut delta, q, true, true);
                 restored_base = true;
+                probe_base = true;
                 continue;
             }
             if probe_base && self.perm(Perm::Spo).contains(&self.cache, &k)? {
@@ -2370,7 +2376,7 @@ impl Snapshot {
             });
         }
         let spo = Perm::Spo.index();
-        let effective_absent = absent && !self.restored_base;
+        let mut effective_absent = absent && !self.restored_base;
         if effective_absent && self.delta.is_empty() {
             // O(1) zero-copy attach: share the pre-built persistent Delta directly.
             let delta = overlay.delta.clone();
@@ -2400,10 +2406,13 @@ impl Snapshot {
             // and apply this snapshot's smaller delta on top of it.
             let mut delta = overlay.delta.clone();
             delta.del = self.delta.del.clone();
-            for k in self.delta.reifiers_ins.iter() {
+            for (i, k) in self.delta.reifiers_ins.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    check()?;
+                }
                 delta.reifiers_ins.insert_metered(*k, &mut metered);
+                report_charge(metered, false)?;
             }
-            report_charge(metered, false)?;
             let mut restored_base = self.restored_base;
             for (i, k) in self.delta.ins[spo].iter().enumerate() {
                 if i.is_multiple_of(1024) {
@@ -2458,6 +2467,7 @@ impl Snapshot {
             if delta.del[spo].contains(&k) {
                 apply_metered(&self.generation, &mut delta, &q, true, true, &mut metered);
                 restored_base = true;
+                effective_absent = false;
                 report_charge(metered, false)?;
                 continue;
             }

@@ -695,3 +695,88 @@ fn cow_merge_charges_metered_node_copies_against_query_budget() {
 
     tables::clear();
 }
+
+#[test]
+fn duplicate_deleted_base_quad_in_single_with_overlay_emits_once() {
+    let store = build_store("ex:a0 a ex:Base .");
+    let snap0 = store.snapshot();
+    let a0 = snap0
+        .lookup_term(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+            "http://ex.org/a0",
+        )))
+        .unwrap();
+    let ty = snap0
+        .lookup_term(&oxrdf::Term::NamedNode(
+            oxrdf::vocab::rdf::TYPE.into_owned(),
+        ))
+        .unwrap();
+    let base_cls = snap0
+        .lookup_term(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+            "http://ex.org/Base",
+        )))
+        .unwrap();
+
+    sparkles_core::sparql::update::update(
+        &store,
+        "DELETE DATA { <http://ex.org/a0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/Base> }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let del_snap = store.snapshot();
+    assert_eq!(del_snap.delta.deletes(), 1);
+
+    let q = [a0, ty, base_cls, sparkles_core::id::Id::DEFAULT_GRAPH];
+    // Duplicate deleted base quad in a single `with_overlay` call with `absent = true`.
+    let overlaid = del_snap.with_overlay(&[q, q], true).unwrap();
+    let keys = overlaid
+        .scan_keys(sparkles_core::index::Perm::Spo, &[a0.0, ty.0, base_cls.0])
+        .unwrap();
+    assert_eq!(
+        keys.len(),
+        1,
+        "duplicate deleted base quad in one with_overlay call must not emit twice"
+    );
+    assert_eq!(
+        overlaid
+            .count(sparkles_core::index::Perm::Spo, &[a0.0, ty.0, base_cls.0],)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn constant_endpoint_zero_length_path_avoids_wildcard_derivation() {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    tables::clear();
+    tables::set_capacity(tables::DEFAULT_CAPACITY);
+
+    let mut ttl = String::from("ex:a ex:seed ex:b .\n");
+    for i in 0..50 {
+        ttl.push_str(&format!("ex:x{i} ex:seed ex:y{i} .\n"));
+    }
+    let rules = "\
+@prefix ex: <http://ex.org/> .
+[r1: (?x ex:seed ?y) -> (?x ex:unrelated ?y)]
+";
+    let store = build_store(&ttl);
+    let reasoner = QueryReasoner::new(
+        Profile::Rules(rules.into()),
+        &Extras::default(),
+        Inputs::default(),
+    )
+    .unwrap();
+    let opts = QueryOptions {
+        prefixes: prefixes(),
+        reasoning: Some(reasoner.provider()),
+        ..Default::default()
+    };
+    let res = query(store.snapshot(), "ASK { ex:a ex:missing* ex:a }", &opts).unwrap();
+    assert!(res.boolean);
+    let derived = res.reasoning().map_or(0, |r| r.report.derived);
+    assert_eq!(
+        derived, 0,
+        "constant-endpoint zero-length path must not trigger wildcard derivation"
+    );
+
+    tables::clear();
+}
