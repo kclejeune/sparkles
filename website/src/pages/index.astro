@@ -346,9 +346,8 @@ const surfaces = [
             <p class="sp-eyebrow">Interfaces</p>
             <h2 class="sp-h2 mt-2">Run as a server, CLI, or embedded library</h2>
             <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
-              The core engine has no HTTP dependency. The Fuseki-compatible server, the CLI, the embedded web UI
-              and every language binding call the same public API, so a query plans and evaluates identically
-              everywhere it runs.
+              The core engine has no HTTP dependency. The server, CLI, web UI, and language-specific bindings call the
+              same public API, so all queries plan and evaluate identically across supported platforms.
             </p>
             <ul class="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
               {surfaces.map((s) => (
