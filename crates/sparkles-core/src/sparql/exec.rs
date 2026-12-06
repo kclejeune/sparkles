@@ -901,6 +901,7 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
             // the variable a count join holds is the count's: the key is what its two
             // inputs share
             Kind::CountJoin { .. }
+            | Kind::CountHalfJoin { .. }
             | Kind::CountJoinRuns { .. }
             | Kind::LeftJoin { .. }
             | Kind::KeyedLeftJoin { .. }
@@ -941,6 +942,7 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
         | Kind::Filter(_)
         | Kind::Join { .. }
         | Kind::CountJoin { .. }
+        | Kind::CountHalfJoin { .. }
         | Kind::CountJoinRuns { .. }
         | Kind::LeftJoin { .. }
         | Kind::KeyedLeftJoin { .. }
@@ -1421,6 +1423,7 @@ fn run_node<'ctx>(
     let last_input = std::cell::Cell::new(InputCredit::Plain);
     let filtered_cross = inputs.is_none().then(|| string_cross_hint(n)).flatten();
     let checked_diagnostics = diagnostics.is_some();
+    let has_inputs = inputs.is_some();
     let mut child = |i: usize, infos: &mut Vec<PlanInfo>| -> Result<Table> {
         let (mut t, info) = match inputs.as_mut() {
             Some(inputs) => inputs(i)?,
@@ -1679,6 +1682,18 @@ fn run_node<'ctx>(
             };
             count_row_table(*var, c)
         }
+        Kind::CountHalfJoin { anti, var } => {
+            let l = child(0, infos)?;
+            let r =
+                if l.is_empty() && !super::join::inequality::node_observable(ctx, &n.children[1]) {
+                    infos.push(describe(ctx, &n.children[1]).skip(LEFT_EMPTY));
+                    Table::empty(n.children[1].vars.clone())
+                } else {
+                    child(1, infos)?
+                };
+            let c = count_half_join(ctx, &l, &r, *anti, &mut note)?;
+            count_row_table(*var, c)
+        }
         Kind::Unpack { t, parts } => {
             let input = child(0, infos)?;
             unpack(ctx, input, *t, parts, &n.vars)?
@@ -1757,8 +1772,8 @@ fn run_node<'ctx>(
         Kind::HalfJoin { anti } => {
             let l = child(0, infos)?;
             let r = child(1, infos)?;
-            join_or_spill(ctx, n, l, r, &mut note, |l, r, _| {
-                half_join(ctx, l, r, *anti)
+            join_or_spill(ctx, n, l, r, &mut note, |l, r, note| {
+                half_join(ctx, l, r, *anti, note)
             })?
         }
         Kind::Union => {
@@ -1850,7 +1865,83 @@ fn run_node<'ctx>(
                 }
             }
         }
-        Kind::Distinct => super::distinct::distinct_of(ctx, n, child(0, infos)?, &mut note)?,
+        Kind::Distinct => {
+            let union_child = if ctx.opt.sorted_union_distinct
+                && !has_inputs
+                && !super::demand::numbered_distinct(n)
+                && !n.vars.is_empty()
+                && n.children.len() == 1
+            {
+                match &n.children[0].kind {
+                    Kind::Union if n.children[0].children.len() >= 2 => {
+                        Some((&n.children[0], None))
+                    }
+                    Kind::Project(_)
+                        if n.children[0].children.len() == 1
+                            && matches!(n.children[0].children[0].kind, Kind::Union)
+                            && n.children[0].children[0].children.len() >= 2 =>
+                    {
+                        Some((&n.children[0].children[0], Some(&n.children[0])))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((union_node, proj_node)) = union_child {
+                let mut tables = Vec::with_capacity(union_node.children.len());
+                let mut branch_infos = Vec::with_capacity(union_node.children.len());
+                let mut total_rows = 0usize;
+                let mut all_sorted = true;
+                for branch in &union_node.children {
+                    let (mut t, info) = execute_owned_with_diagnostics(
+                        ctx,
+                        branch,
+                        algorithm && contains_algorithm(branch),
+                        checked_diagnostics,
+                    )?;
+                    let credit = t.adopt_input(ctx, &held)?;
+                    if credit == InputCredit::Plain {
+                        held.add(t.table.mem_bytes())?;
+                    } else if credit == InputCredit::Lease {
+                        owned_input.set(true);
+                    }
+                    total_rows = total_rows.saturating_add(t.table.len());
+                    if !super::distinct::table_sorted_on_projected(&t.table, &n.vars) {
+                        all_sorted = false;
+                    }
+                    branch_infos.push(info);
+                    tables.push(t.table);
+                }
+                let mut uinfo = describe(ctx, union_node);
+                uinfo.actual_rows = total_rows as i64;
+                uinfo.children = branch_infos;
+                if let Some(proj) = proj_node {
+                    let mut pinfo = describe(ctx, proj);
+                    pinfo.actual_rows = total_rows as i64;
+                    pinfo.children = vec![uinfo];
+                    infos.push(pinfo);
+                } else {
+                    infos.push(uinfo);
+                }
+                if all_sorted {
+                    note = Some(format!(
+                        "[k-way sorted union distinct ({} branches)]",
+                        tables.len()
+                    ));
+                    super::distinct::merge_distinct_sorted(ctx, &n.vars, &tables)?
+                } else {
+                    let mut combined = Table::new(n.vars.clone());
+                    for t in tables {
+                        combined.append(t);
+                        ctx.check_output(combined.len(), combined.width())?;
+                    }
+                    super::distinct::distinct_of(ctx, n, combined, &mut note)?
+                }
+            } else {
+                super::distinct::distinct_of(ctx, n, child(0, infos)?, &mut note)?
+            }
+        }
         Kind::PatternCount(spec) => {
             let input = if n.children.is_empty() {
                 None
@@ -6687,8 +6778,50 @@ fn unfold(
 /// ARQ's SEMIJOIN and ANTIJOIN (`QueryIterHalfJoin`): the rows of `l` compatible with a
 /// row of `r` (with none, when `anti`), each once and unchanged. Unlike MINUS, a row of
 /// `r` that shares no bound variable with a row of `l` is compatible with it.
-fn half_join(ctx: &Ctx, l: &Table, r: &Table, anti: bool) -> Result<Table> {
+fn half_join(
+    ctx: &Ctx,
+    l: &Table,
+    r: &Table,
+    anti: bool,
+    note: &mut Option<String>,
+) -> Result<Table> {
+    if l.is_empty() {
+        return Ok(Table::empty(l.vars.clone()));
+    }
+    if r.is_empty() {
+        return Ok(if anti {
+            l.clone()
+        } else {
+            Table::empty(l.vars.clone())
+        });
+    }
     let lay = layout(l, r);
+    if lay.shared.is_empty() {
+        return Ok(if anti {
+            Table::empty(l.vars.clone())
+        } else {
+            l.clone()
+        });
+    }
+    if let [(lc, rc)] = lay.shared[..]
+        && ctx.opt.anti_join
+        && !has_undef(l, lc)
+        && !has_undef(r, rc)
+        && sorted_on(l, lc)
+        && sorted_on(r, rc)
+    {
+        *note = Some(format!(
+            "[{}-join on ?{} by merge]",
+            if anti { "anti" } else { "semi" },
+            ctx.var_name(l.vars[lc])
+        ));
+        let keep = if anti {
+            merge_anti_join(ctx, &l.cols[lc], &r.cols[rc])?
+        } else {
+            merge_semi_join(ctx, &l.cols[lc], &r.cols[rc])?
+        };
+        return kept_rows(ctx, l, &keep);
+    }
     let index = hash_index(ctx, l, r, &lay.shared, &mut None)?;
     let join = index.join(
         if anti { Mode::Anti } else { Mode::Semi },
@@ -6699,6 +6832,57 @@ fn half_join(ctx: &Ctx, l: &Table, r: &Table, anti: bool) -> Result<Table> {
     let keep = hash_filter(ctx, &join)?;
     drop(index);
     kept_rows(ctx, l, &keep)
+}
+
+/// Fused `COUNT(*)` over a semi-join or anti-join: counts each qualifying left occurrence
+/// regardless of right multiplicity, using a zero-allocation zipper when both sides are
+/// sorted on a single non-UNDEF key.
+fn count_half_join(
+    ctx: &Ctx,
+    l: &Table,
+    r: &Table,
+    anti: bool,
+    note: &mut Option<String>,
+) -> Result<u64> {
+    if l.is_empty() {
+        return Ok(0);
+    }
+    if r.is_empty() {
+        return Ok(if anti { l.len() as u64 } else { 0 });
+    }
+    let lay = layout(l, r);
+    if lay.shared.is_empty() {
+        return Ok(if anti { 0 } else { l.len() as u64 });
+    }
+    if let [(lc, rc)] = lay.shared[..]
+        && ctx.opt.anti_join
+        && !has_undef(l, lc)
+        && !has_undef(r, rc)
+        && sorted_on(l, lc)
+        && sorted_on(r, rc)
+    {
+        *note = Some(format!(
+            "[count {}-join on ?{} by merge]",
+            if anti { "anti" } else { "semi" },
+            ctx.var_name(l.vars[lc])
+        ));
+        let count = if anti {
+            merge::anti_count(ctx, &l.cols[lc], &r.cols[rc])?
+        } else {
+            merge::semi_count(ctx, &l.cols[lc], &r.cols[rc])?
+        };
+        return Ok(count as u64);
+    }
+    let index = hash_index(ctx, l, r, &lay.shared, &mut None)?;
+    let join = index.join(
+        if anti { Mode::Anti } else { Mode::Semi },
+        l,
+        r,
+        &lay.shared,
+    );
+    let keep = hash_filter(ctx, &join)?;
+    drop(index);
+    Ok(keep.iter().filter(|&&k| k).count() as u64)
 }
 
 /// The rows of `l` that `keep` marks, in order, with its sort order.
@@ -6780,6 +6964,13 @@ fn minus(
 fn merge_anti_join(ctx: &Ctx, a: &[Id], b: &[Id]) -> Result<Vec<bool>> {
     let _keep = ctx.charge(a.len() as u64 + 64)?;
     merge::anti_keep(ctx, a, b)
+}
+
+/// Which ids of the sorted column `a` are in the sorted column `b`, computed in one
+/// branch-free pass without materializing an intermediate lower-bound buffer.
+fn merge_semi_join(ctx: &Ctx, a: &[Id], b: &[Id]) -> Result<Vec<bool>> {
+    let _keep = ctx.charge(a.len() as u64 + 64)?;
+    merge::semi_keep(ctx, a, b)
 }
 
 // ------------------------------------------------------------ expressions ------

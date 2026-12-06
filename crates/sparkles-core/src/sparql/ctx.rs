@@ -911,10 +911,19 @@ pub struct Optimizations {
     /// selective joins and OPTIONALs against constant-endpoint `SERVICE` leaves push
     /// deduplicated runtime join keys via chunked `VALUES` blocks
     pub bound_service: bool,
+    /// lower decorrelatable `FILTER [NOT] EXISTS`, `OPTIONAL ... FILTER(!BOUND(?w))`, and
+    /// `COUNT(*)` over half-joins to `HalfJoin` / `CountHalfJoin` with sorted merge kernels
+    pub half_join_lower: bool,
+    /// lower joins under `DISTINCT` whose right child contributes no live variables to a
+    /// semi-join so right-side duplicates never multiply left rows
+    pub distinct_semi_join: bool,
+    /// execute `DISTINCT` over a `UNION` of branches sorted on the projected columns via a
+    /// zero-hash k-way sorted merge-dedup
+    pub sorted_union_distinct: bool,
 }
 
 impl Optimizations {
-    pub const NAMES: [&str; 41] = [
+    pub const NAMES: [&str; 44] = [
         "range_pushdown",
         "incremental_group",
         "count_join_runs",
@@ -956,6 +965,9 @@ impl Optimizations {
         "predicate_patterns",
         "multiway_join",
         "bound_service",
+        "half_join_lower",
+        "distinct_semi_join",
+        "sorted_union_distinct",
     ];
 
     /// Everything on.
@@ -1011,6 +1023,9 @@ impl Optimizations {
         predicate_patterns: true,
         multiway_join: true,
         bound_service: true,
+        half_join_lower: true,
+        distinct_semi_join: true,
+        sorted_union_distinct: true,
     };
 
     /// All named optimizations off, using the generic operators.
@@ -1066,6 +1081,9 @@ impl Optimizations {
         predicate_patterns: false,
         multiway_join: false,
         bound_service: false,
+        half_join_lower: false,
+        distinct_semi_join: false,
+        sorted_union_distinct: false,
     };
 
     fn flag(&mut self, name: &str) -> Option<&mut bool> {
@@ -1111,6 +1129,9 @@ impl Optimizations {
             "predicate_patterns" => &mut self.predicate_patterns,
             "multiway_join" => &mut self.multiway_join,
             "bound_service" => &mut self.bound_service,
+            "half_join_lower" => &mut self.half_join_lower,
+            "distinct_semi_join" => &mut self.distinct_semi_join,
+            "sorted_union_distinct" => &mut self.sorted_union_distinct,
             _ => return None,
         })
     }

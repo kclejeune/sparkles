@@ -894,29 +894,34 @@ impl Merge {
                 let end = covered.min(li.saturating_add(cap - passed));
                 if end > li {
                     // Which left rows pass, decided without a branch per row, since
-                    // interleaved keys make the outcome unpredictable. MINUS / anti-join
-                    // writes the 1-byte mask directly without an intermediate lower-bound
+                    // interleaved keys make the outcome unpredictable. Counting passes
+                    // without materializing a keep mask at all; materializing passes
+                    // write the 1-byte mask directly without an intermediate lower-bound
                     // buffer.
-                    let (keep, next_ri, _scratch) = if keep_matched {
-                        let scratch = ctx.charge((end - li) as u64 * 5 + 64)?;
-                        let first = kernel::bounds(ctx, &lk[li..end], &rk[ri..])?;
-                        let keep = kernel::filter(&lk[li..end], &rk[ri..], &first, true);
-                        let next_ri = first[first.len() - 1] as usize;
-                        (keep, next_ri, scratch)
-                    } else {
-                        let scratch = ctx.charge((end - li) as u64 + 64)?;
-                        let keep = kernel::anti_keep(ctx, &lk[li..end], &rk[ri..])?;
+                    let (n, next_ri) = if let Some(out) = out.as_deref_mut() {
+                        let _scratch = ctx.charge((end - li) as u64 + 64)?;
+                        let keep = if keep_matched {
+                            kernel::semi_keep(ctx, &lk[li..end], &rk[ri..])?
+                        } else {
+                            kernel::anti_keep(ctx, &lk[li..end], &rk[ri..])?
+                        };
                         let next_ri = rk[ri..].partition_point(|k| *k < lk[end - 1]);
-                        (keep, next_ri, scratch)
-                    };
-                    let n = keep.iter().filter(|&&k| k).count();
-                    if let Some(out) = out.as_deref_mut() {
+                        let n = keep.iter().filter(|&&k| k).count();
                         for (column, &(l, _)) in out.table.cols.iter_mut().zip(&self.columns) {
                             let l = l.expect("filtering joins output left columns");
                             compact(column, &table.cols[l][li..end], &keep);
                         }
                         out.table.len += n;
-                    }
+                        (n, next_ri)
+                    } else {
+                        let n = if keep_matched {
+                            kernel::semi_count(ctx, &lk[li..end], &rk[ri..])?
+                        } else {
+                            kernel::anti_count(ctx, &lk[li..end], &rk[ri..])?
+                        };
+                        let next_ri = rk[ri..].partition_point(|k| *k < lk[end - 1]);
+                        (n, next_ri)
+                    };
                     passed += n;
                     // Later left keys are not less than the last one decided here.
                     ri += next_ri;
@@ -4613,7 +4618,7 @@ mod tests {
         let left_rows: Vec<Vec<i64>> = (0..2048i64).map(|k| vec![k, k * 10]).collect();
         let right_rows: Vec<Vec<i64>> = (0..2048i64).step_by(2).map(|k| vec![k]).collect();
         for (kind, min_scratch) in [
-            (Kind::HalfJoin { anti: false }, 2048u64 * 5 + 64),
+            (Kind::HalfJoin { anti: false }, 2048u64 + 64),
             (Kind::Minus { scope: None }, 2048u64 + 64),
         ] {
             let ctx = context(1 << 20);

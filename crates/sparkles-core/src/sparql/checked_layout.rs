@@ -584,6 +584,7 @@ impl<'a> Layout<'a> {
             | Kind::GraphBranches(_)
             | Kind::Minus { .. }
             | Kind::HalfJoin { .. }
+            | Kind::CountHalfJoin { .. }
             | Kind::Union
             | Kind::Distinct
             | Kind::Slice { .. }

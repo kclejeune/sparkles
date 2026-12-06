@@ -282,3 +282,269 @@ fn zip_anti_keep(
     }
     Ok(())
 }
+
+/// Which rows of the sorted column `a` have an equal id in the sorted column `b`.
+///
+/// Uses the same galloping and [`ZIP_LANES`]-way branch-free zipper strategy as
+/// [`anti_keep`], writing the 1-byte keep mask directly without allocating an
+/// intermediate lower-bound vector.
+pub(crate) fn semi_keep(ctx: &Ctx, a: &[Id], b: &[Id]) -> Result<Vec<bool>> {
+    if a.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keep = vec![false; a.len()];
+    if b.is_empty() {
+        return Ok(keep);
+    }
+    if b.len() > 8 * a.len() {
+        let mut j = 0;
+        for (i, &x) in a.iter().enumerate() {
+            if i.is_multiple_of(ZIP_CHECK_STEPS) {
+                ctx.check()?;
+            }
+            if j < b.len() && b[j] < x {
+                j = gallop(b, j, |y| *y < x);
+            }
+            keep[i] = j < b.len() && b[j] == x;
+        }
+        return Ok(keep);
+    }
+    if a.len() > 8 * b.len() {
+        let mut i = 0;
+        for (j, &y) in b.iter().enumerate() {
+            if j.is_multiple_of(ZIP_CHECK_STEPS) {
+                ctx.check()?;
+            }
+            if j > 0 && b[j - 1] == y {
+                continue;
+            }
+            let below = gallop(a, i, |x| *x < y);
+            let equal = gallop(a, below, |x| *x <= y);
+            keep[below..equal].fill(true);
+            i = equal;
+            if i == a.len() {
+                break;
+            }
+        }
+        return Ok(keep);
+    }
+    if a.len() + b.len() < ZIP_LANES_MIN_ROWS {
+        zip_semi_keep(ctx, a, b, None, &mut keep, 0, 0)?;
+        return Ok(keep);
+    }
+    let total = a.len() + b.len();
+    let mut start = [(0, 0); ZIP_LANES + 1];
+    for (k, s) in start.iter_mut().enumerate().skip(1) {
+        let target = total * k / ZIP_LANES;
+        let (mut lo, mut hi) = (0, a.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if mid + b.partition_point(|y| *y < a[mid]) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        *s = if lo < a.len() {
+            (lo, b.partition_point(|y| *y < a[lo]))
+        } else {
+            (a.len(), b.len())
+        };
+    }
+    let (mut i, mut j) = ([0; ZIP_LANES], [0; ZIP_LANES]);
+    let (mut end_a, mut end_b) = ([0; ZIP_LANES], [0; ZIP_LANES]);
+    for k in 0..ZIP_LANES {
+        (i[k], j[k]) = start[k];
+        (end_a[k], end_b[k]) = start[k + 1];
+    }
+    loop {
+        ctx.check()?;
+        let mut steps = ZIP_CHECK_STEPS / ZIP_LANES;
+        for k in 0..ZIP_LANES {
+            steps = steps.min(end_a[k] - i[k]).min(end_b[k] - j[k]);
+        }
+        if steps == 0 {
+            break;
+        }
+        for _ in 0..steps {
+            for k in 0..ZIP_LANES {
+                let (x, y) = (a[i[k]], b[j[k]]);
+                keep[i[k]] = x == y;
+                i[k] += (x <= y) as usize;
+                j[k] += (x > y) as usize;
+            }
+        }
+    }
+    for k in 0..ZIP_LANES {
+        let (ea, eb) = (end_a[k], end_b[k]);
+        zip_semi_keep(
+            ctx,
+            &a[..ea],
+            &b[..eb],
+            b.get(eb).copied(),
+            &mut keep[..ea],
+            i[k],
+            j[k],
+        )?;
+    }
+    Ok(keep)
+}
+
+fn zip_semi_keep(
+    ctx: &Ctx,
+    a: &[Id],
+    b: &[Id],
+    sentinel: Option<Id>,
+    keep: &mut [bool],
+    mut i: usize,
+    mut j: usize,
+) -> Result<()> {
+    while i < a.len() && j < b.len() {
+        ctx.check()?;
+        let steps = (a.len() - i).min(b.len() - j).min(ZIP_CHECK_STEPS);
+        for _ in 0..steps {
+            let (x, y) = (a[i], b[j]);
+            keep[i] = x == y;
+            i += (x <= y) as usize;
+            j += (x > y) as usize;
+        }
+    }
+    if i < a.len()
+        && let Some(s) = sentinel
+    {
+        for r in i..a.len() {
+            keep[r] = a[r] == s;
+        }
+    }
+    Ok(())
+}
+
+/// Count how many rows of the sorted column `a` have an equal id in the sorted column `b`,
+/// counting each qualifying occurrence in `a` regardless of multiplicity in `b`, with zero
+/// heap allocation.
+pub(crate) fn semi_count(ctx: &Ctx, a: &[Id], b: &[Id]) -> Result<usize> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(0);
+    }
+    if b.len() > 8 * a.len() {
+        let mut count = 0usize;
+        let mut j = 0;
+        for (i, &x) in a.iter().enumerate() {
+            if i.is_multiple_of(ZIP_CHECK_STEPS) {
+                ctx.check()?;
+            }
+            if j < b.len() && b[j] < x {
+                j = gallop(b, j, |y| *y < x);
+            }
+            count += (j < b.len() && b[j] == x) as usize;
+        }
+        return Ok(count);
+    }
+    if a.len() > 8 * b.len() {
+        let mut count = 0usize;
+        let mut i = 0;
+        for (j, &y) in b.iter().enumerate() {
+            if j.is_multiple_of(ZIP_CHECK_STEPS) {
+                ctx.check()?;
+            }
+            if j > 0 && b[j - 1] == y {
+                continue;
+            }
+            let below = gallop(a, i, |x| *x < y);
+            let equal = gallop(a, below, |x| *x <= y);
+            count += equal - below;
+            i = equal;
+            if i == a.len() {
+                break;
+            }
+        }
+        return Ok(count);
+    }
+    if a.len() + b.len() < ZIP_LANES_MIN_ROWS {
+        return zip_semi_count(ctx, a, b, None, 0, 0);
+    }
+    let total = a.len() + b.len();
+    let mut start = [(0, 0); ZIP_LANES + 1];
+    for (k, s) in start.iter_mut().enumerate().skip(1) {
+        let target = total * k / ZIP_LANES;
+        let (mut lo, mut hi) = (0, a.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if mid + b.partition_point(|y| *y < a[mid]) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        *s = if lo < a.len() {
+            (lo, b.partition_point(|y| *y < a[lo]))
+        } else {
+            (a.len(), b.len())
+        };
+    }
+    let (mut i, mut j) = ([0; ZIP_LANES], [0; ZIP_LANES]);
+    let (mut end_a, mut end_b) = ([0; ZIP_LANES], [0; ZIP_LANES]);
+    for k in 0..ZIP_LANES {
+        (i[k], j[k]) = start[k];
+        (end_a[k], end_b[k]) = start[k + 1];
+    }
+    let mut count = 0usize;
+    loop {
+        ctx.check()?;
+        let mut steps = ZIP_CHECK_STEPS / ZIP_LANES;
+        for k in 0..ZIP_LANES {
+            steps = steps.min(end_a[k] - i[k]).min(end_b[k] - j[k]);
+        }
+        if steps == 0 {
+            break;
+        }
+        for _ in 0..steps {
+            for k in 0..ZIP_LANES {
+                let (x, y) = (a[i[k]], b[j[k]]);
+                count += (x == y) as usize;
+                i[k] += (x <= y) as usize;
+                j[k] += (x > y) as usize;
+            }
+        }
+    }
+    for k in 0..ZIP_LANES {
+        let (ea, eb) = (end_a[k], end_b[k]);
+        count += zip_semi_count(ctx, &a[..ea], &b[..eb], b.get(eb).copied(), i[k], j[k])?;
+    }
+    Ok(count)
+}
+
+fn zip_semi_count(
+    ctx: &Ctx,
+    a: &[Id],
+    b: &[Id],
+    sentinel: Option<Id>,
+    mut i: usize,
+    mut j: usize,
+) -> Result<usize> {
+    let mut count = 0usize;
+    while i < a.len() && j < b.len() {
+        ctx.check()?;
+        let steps = (a.len() - i).min(b.len() - j).min(ZIP_CHECK_STEPS);
+        for _ in 0..steps {
+            let (x, y) = (a[i], b[j]);
+            count += (x == y) as usize;
+            i += (x <= y) as usize;
+            j += (x > y) as usize;
+        }
+    }
+    if i < a.len()
+        && let Some(s) = sentinel
+    {
+        for &x in &a[i..] {
+            count += (x == s) as usize;
+        }
+    }
+    Ok(count)
+}
+
+/// Count how many rows of the sorted column `a` have no equal id in the sorted column `b`,
+/// counting each qualifying occurrence in `a` with zero heap allocation.
+pub(crate) fn anti_count(ctx: &Ctx, a: &[Id], b: &[Id]) -> Result<usize> {
+    Ok(a.len() - semi_count(ctx, a, b)?)
+}

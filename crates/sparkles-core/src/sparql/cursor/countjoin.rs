@@ -45,9 +45,53 @@ pub(super) fn eager_kernel(node: &Node) -> bool {
     *algo == crate::sparql::plan::JoinAlgo::Merge && shared >= 2
 }
 
-/// The grouping and join that answer a `CountJoin` node, or the node itself when it is
-/// not one or when its eager kernel runs (`eager_kernel`).
+/// The grouping and join that answer a `CountJoin` or `CountHalfJoin` node, or the node
+/// itself when it is neither or when its eager kernel runs (`eager_kernel`).
 pub(super) fn rewrite(ctx: &Ctx, node: Node) -> Node {
+    if let Kind::CountHalfJoin { anti, var } = node.kind
+        && node.children.len() == 2
+    {
+        let Node {
+            mut children,
+            vars,
+            certain,
+            sorted,
+            est,
+            cost,
+            dist,
+            desc,
+            ..
+        } = node;
+        let right = children.pop().expect("a count half-join's right input");
+        let left = children.pop().expect("a count half-join's left input");
+        let mut hj = Node::unary(Kind::HalfJoin { anti }, left, desc.clone());
+        hj.est = (hj.est * 0.5).max(1.0);
+        hj.cost += right.cost + right.est;
+        hj.children.push(right);
+        return Node {
+            kind: Kind::Group {
+                keys: Vec::new(),
+                aggs: vec![(
+                    var,
+                    Agg {
+                        func: AggregateFunction::Count,
+                        expr: None,
+                        distinct: false,
+                        fold: None,
+                        registered: None,
+                    },
+                )],
+            },
+            vars,
+            certain,
+            sorted,
+            est,
+            cost,
+            dist,
+            desc,
+            children: vec![hj],
+        };
+    }
     let Kind::CountJoin { algo, var, keys } = &node.kind else {
         return node;
     };
