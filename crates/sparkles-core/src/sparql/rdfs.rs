@@ -56,7 +56,7 @@ use spargebra::algebra::{
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 type Set = BTreeSet<NamedNode>;
@@ -666,38 +666,55 @@ fn schema_of_graph_with(
 }
 
 /// The query pattern with RDFS on read applied, when the context has a schema.
-pub(crate) fn apply<'a>(ctx: &Ctx, gp: &'a GraphPattern) -> Cow<'a, GraphPattern> {
+/// `initial_bindings` names are reserved so freshly generated variables never collide with
+/// externally bound variables.
+pub(crate) fn apply<'a>(
+    ctx: &Ctx,
+    gp: &'a GraphPattern,
+    initial_bindings: &[(String, Term)],
+) -> Cow<'a, GraphPattern> {
     match ctx.rdfs.as_deref() {
-        Some(s) if !s.is_empty() => Cow::Owned(rewrite_calls(gp, s, ctx.extensions.as_deref())),
+        Some(s) if !s.is_empty() => Cow::Owned(rewrite_calls(
+            gp,
+            s,
+            ctx.extensions.as_deref(),
+            initial_bindings
+                .iter()
+                .map(|(name, _)| name.trim_start_matches(['?', '$'])),
+        )),
         _ => Cow::Borrowed(gp),
     }
 }
 
 /// `gp` over stored triples, answering as RDFS on read with `schema` answers.
 pub fn rewrite(gp: &GraphPattern, schema: &RdfsSchema) -> GraphPattern {
-    rewrite_calls(gp, schema, None)
+    rewrite_calls(gp, schema, None, std::iter::empty())
 }
 
 /// [`rewrite`], leaving the properties that `calls` registers out of every pattern the
-/// rewrite adds and their own patterns as written.
-fn rewrite_calls(
+/// rewrite adds and their own patterns as written, and reserving `reserved` variable names.
+fn rewrite_calls<'b>(
     gp: &GraphPattern,
     schema: &RdfsSchema,
     calls: Option<&super::extensions::ExtensionRegistry>,
+    reserved: impl IntoIterator<Item = &'b str>,
 ) -> GraphPattern {
     let mut g = gp.clone();
     if schema.is_empty() {
         return g;
     }
-    let rw = Rewriter {
-        s: schema,
-        n: Cell::new(0),
-        calls: calls.filter(|r| !r.is_empty()),
-    };
     // Blank nodes of the patterns become variables, so that the parts a pattern is split
     // into still share them. Labels are scoped to one basic graph pattern, and the
     // projection of the query was fixed when it was parsed, so none becomes visible.
     blank_to_var(&mut g);
+    let mut used_vars: HashSet<String> = reserved.into_iter().map(str::to_owned).collect();
+    collect_all_var_names(&g, &mut used_vars);
+    let rw = Rewriter {
+        s: schema,
+        n: Cell::new(0),
+        calls: calls.filter(|r| !r.is_empty()),
+        used_vars,
+    };
     rw.walk(&mut g);
     g
 }
@@ -713,6 +730,8 @@ struct Rewriter<'a> {
     n: Cell<u32>,
     /// the registered property functions, which the rewrite never adds
     calls: Option<&'a super::extensions::ExtensionRegistry>,
+    /// variable names already present in the input query, which `fresh` must avoid
+    used_vars: HashSet<String>,
 }
 
 /// A table of schema terms joined with a pattern.
@@ -744,9 +763,14 @@ impl Rewriter<'_> {
     }
 
     fn fresh(&self) -> Variable {
-        let n = self.n.get();
-        self.n.set(n + 1);
-        Variable::new_unchecked(format!("__rdfs{n}"))
+        loop {
+            let n = self.n.get();
+            self.n.set(n + 1);
+            let name = format!("__rdfs{n}");
+            if !self.used_vars.contains(&name) {
+                return Variable::new_unchecked(name);
+            }
+        }
     }
 
     fn walk(&self, gp: &mut GraphPattern) {
@@ -885,29 +909,135 @@ impl Rewriter<'_> {
     fn bgp(&self, patterns: &[TriplePattern]) -> Option<GraphPattern> {
         let group = call_group(self.calls, patterns);
         let mut kept = Vec::new();
-        let mut parts = Vec::new();
+        let mut rewritten = Vec::new();
         let mut called = Vec::new();
         for (t, in_group) in patterns.iter().zip(group) {
             if in_group {
                 called.push(t.clone());
                 continue;
             }
-            match self.triple(&t.subject, &t.predicate, &t.object) {
-                Some(p) => parts.push(p),
+            match self.rewrite_triple(&t.subject, &t.predicate, &t.object) {
+                Some(r) => rewritten.push(r),
                 None => kept.push(t.clone()),
             }
         }
-        if parts.is_empty() {
+        if rewritten.is_empty() {
             return None;
         }
+        let kept_has_const_endpoint = kept.iter().any(triple_has_const_endpoint);
+        let kept_has_const_type = kept
+            .iter()
+            .any(|t| is_type_pred(&t.predicate) && !is_var(&t.object));
+        let mut driving_var_counts: BTreeMap<Variable, usize> = BTreeMap::new();
+        for t in &kept {
+            let mut vars = Vec::new();
+            collect_triple_vars(t, &mut vars);
+            for v in vars {
+                *driving_var_counts.entry(v).or_insert(0) += 1;
+            }
+        }
+        let mut driving_has_const_endpoint = kept_has_const_endpoint;
+        let driving_has_const_type = kept_has_const_type;
+        let record_driving =
+            |r: &RewrittenTriple, counts: &mut BTreeMap<Variable, usize>, has_const: &mut bool| {
+                for v in &r.vars {
+                    *counts.entry(v.clone()).or_insert(0) += 1;
+                }
+                *has_const |= r.has_const_endpoint;
+            };
+
+        let mut driving = Vec::new();
+        let mut candidates = Vec::new();
+        for r in rewritten {
+            if !r.can_exists
+                || (!r.is_type && r.vars.len() >= 2)
+                || (!r.is_type && r.has_const_endpoint && !kept_has_const_endpoint)
+            {
+                record_driving(&r, &mut driving_var_counts, &mut driving_has_const_endpoint);
+                driving.push(r);
+            } else {
+                candidates.push(r);
+            }
+        }
+
+        // Order candidates so that if one must seed the driving group or bind a missing
+        // variable, the most selective pattern is chosen first.
+        candidates.sort_by_key(RewrittenTriple::selectivity_key);
+
+        if kept.is_empty() && driving.is_empty() && !candidates.is_empty() {
+            let seed = candidates.remove(0);
+            record_driving(
+                &seed,
+                &mut driving_var_counts,
+                &mut driving_has_const_endpoint,
+            );
+            driving.push(seed);
+        }
+
+        // Any candidate that introduces a variable not yet bound by the driving group
+        // must join as a driving pattern rather than a `FILTER EXISTS` probe.
+        loop {
+            let mut moved = false;
+            let mut next = Vec::with_capacity(candidates.len());
+            for r in candidates {
+                if !moved && !r.vars.iter().all(|v| driving_var_counts.contains_key(v)) {
+                    record_driving(&r, &mut driving_var_counts, &mut driving_has_const_endpoint);
+                    driving.push(r);
+                    moved = true;
+                } else {
+                    next.push(r);
+                }
+            }
+            candidates = next;
+            if !moved {
+                break;
+            }
+        }
+
+        let multi_var_join = driving_var_counts.values().filter(|&&c| c >= 2).count() >= 2;
+        let driving_selective_for_type =
+            driving_has_const_endpoint || driving_has_const_type || multi_var_join;
+
+        let mut probes = Vec::new();
+        for r in candidates {
+            let use_exists = r.vars.is_empty()
+                || (r.is_type && driving_selective_for_type)
+                || (!r.is_type && r.has_const_endpoint && kept_has_const_endpoint)
+                || (!r.is_type && r.vars.len() == 1 && driving_has_const_endpoint);
+            if use_exists {
+                probes.push(r);
+            } else {
+                driving.push(r);
+            }
+        }
+
+        driving.sort_by_key(RewrittenTriple::selectivity_key);
+
         let mut out = (!kept.is_empty()).then_some(GraphPattern::Bgp { patterns: kept });
-        // the calls and their list cells, as written, after the patterns that bind
-        // their inputs
-        let called = (!called.is_empty()).then_some(GraphPattern::Bgp { patterns: called });
-        for p in parts.into_iter().chain(called) {
+        for d in driving {
+            let p = d.into_distinct();
             out = Some(match out {
                 None => p,
                 Some(l) => join(l, p),
+            });
+        }
+        if let Some(inner) = out {
+            let mut filtered = inner;
+            for probe in probes {
+                filtered = GraphPattern::Filter {
+                    expr: probe.into_exists_expr(),
+                    inner: Box::new(filtered),
+                };
+            }
+            out = Some(filtered);
+        }
+        // the calls and their list cells, as written, after the patterns that bind
+        // their inputs
+        if !called.is_empty() {
+            let called = GraphPattern::Bgp { patterns: called };
+            out = Some(match out {
+                None => called,
+                Some(l) => join(l, called),
             });
         }
         out
@@ -920,6 +1050,18 @@ impl Rewriter<'_> {
         p: &NamedNodePattern,
         o: &TermPattern,
     ) -> Option<GraphPattern> {
+        self.rewrite_triple(s, p, o)
+            .map(RewrittenTriple::into_distinct)
+    }
+
+    /// The rewritten branches of one triple pattern, or `None` when no RDFS derivation
+    /// applies and the stored triple pattern itself suffices.
+    fn rewrite_triple(
+        &self,
+        s: &TermPattern,
+        p: &NamedNodePattern,
+        o: &TermPattern,
+    ) -> Option<RewrittenTriple> {
         let changes = match p {
             // a call is answered by its function, as the query wrote it
             NamedNodePattern::NamedNode(p) if self.call(p) => false,
@@ -935,6 +1077,12 @@ impl Rewriter<'_> {
         if !changes {
             return None;
         }
+        let is_type = is_type_pred(p);
+        let is_var_pred = matches!(p, NamedNodePattern::Variable(_));
+        let has_const_endpoint = !is_var(s) || (!is_type && !is_var(o));
+        let can_exists = !is_var_pred
+            && !matches!(s, TermPattern::Triple(_))
+            && !matches!(o, TermPattern::Triple(_));
         // a variable repeated within the pattern: the later occurrences become fresh
         // variables, equal to the first
         let mut vars: Vec<Variable> = Vec::new();
@@ -967,54 +1115,66 @@ impl Rewriter<'_> {
         let o = distinct(o);
         let branches = match &p {
             NamedNodePattern::NamedNode(pn) if pn.as_ref() == TYPE => {
-                if is_var(&s) && is_var(&o) {
+                let b = if is_var(&s) && is_var(&o) {
                     self.types(&s, &o, true, false, true)
                 } else {
                     self.types(&s, &o, true, true, false)
-                }
-            }
-            NamedNodePattern::NamedNode(pn) => {
-                let mut b = vec![tp(&s, pn, &o)];
-                for q in RdfsSchema::get(&self.s.sub_prop, pn.as_ref())
-                    .into_iter()
-                    .flatten()
-                    .filter(|q| !self.call(q))
-                {
-                    b.push(tp(&s, q, &o));
+                };
+                if b.len() == 1 && matches!(&b[0], GraphPattern::Bgp { .. }) {
+                    return None;
                 }
                 b
             }
-            NamedNodePattern::Variable(pv) => self.any_predicate(&s, pv, &o),
-        };
-        let mut all = vars.clone();
-        all.extend(eqs.iter().map(|(_, f)| f.clone()));
-        let mut g = GraphPattern::Distinct {
-            inner: Box::new(GraphPattern::Project {
-                inner: Box::new(union(branches)),
-                variables: all,
-            }),
-        };
-        if !eqs.is_empty() {
-            let mut cond = None;
-            for (a, b) in eqs {
-                let e = Expression::SameTerm(
-                    Box::new(Expression::Variable(a)),
-                    Box::new(Expression::Variable(b)),
-                );
-                cond = Some(match cond {
-                    None => e,
-                    Some(c) => Expression::And(Box::new(c), Box::new(e)),
-                });
+            NamedNodePattern::NamedNode(pn) => {
+                let subs: Vec<&NamedNode> = RdfsSchema::get(&self.s.sub_prop, pn.as_ref())
+                    .into_iter()
+                    .flatten()
+                    .filter(|q| !self.call(q))
+                    .collect();
+                if subs.is_empty() {
+                    return None;
+                }
+                if subs.len() > MAX_UNION {
+                    let q = self.fresh();
+                    let pat = GraphPattern::Bgp {
+                        patterns: vec![TriplePattern {
+                            subject: s.clone(),
+                            predicate: NamedNodePattern::Variable(q.clone()),
+                            object: o.clone(),
+                        }],
+                    };
+                    let rows = std::iter::once(pn.clone())
+                        .chain(subs.into_iter().cloned())
+                        .map(|x| vec![x]);
+                    with_table(pat, &[&TermPattern::Variable(q)], rows)
+                        .into_iter()
+                        .collect()
+                } else {
+                    let mut b = Vec::with_capacity(1 + subs.len());
+                    b.push(tp(&s, pn, &o));
+                    for q in subs {
+                        b.push(tp(&s, q, &o));
+                    }
+                    b
+                }
             }
-            g = GraphPattern::Project {
-                inner: Box::new(GraphPattern::Filter {
-                    expr: cond.expect("a repeated variable"),
-                    inner: Box::new(g),
-                }),
-                variables: vars,
-            };
-        }
-        Some(g)
+            NamedNodePattern::Variable(pv) => {
+                let b = self.any_predicate(&s, pv, &o);
+                if b.len() == 1 && matches!(&b[0], GraphPattern::Bgp { .. }) {
+                    return None;
+                }
+                b
+            }
+        };
+        let can_exists = can_exists && !branches.iter().any(has_builtin_pf);
+        Some(RewrittenTriple {
+            vars,
+            eqs,
+            branches,
+            is_type,
+            can_exists,
+            has_const_endpoint,
+        })
     }
 
     /// Answers of `s rdf:type o`: the stored types (with `stored`), the superclasses of
@@ -1031,7 +1191,11 @@ impl Rewriter<'_> {
     ) -> Vec<GraphPattern> {
         let ty = TYPE.into_owned();
         let mut b = Vec::new();
-        if stored {
+        let merged_stored = stored
+            && matches!(o, TermPattern::NamedNode(t)
+                if RdfsSchema::get(&self.s.sub_class, t.as_ref())
+                    .is_some_and(|subs| subs.len() > MAX_UNION));
+        if stored && !merged_stored {
             b.push(tp(s, &ty, o));
         }
         if self.s.only_properties() {
@@ -1043,8 +1207,15 @@ impl Rewriter<'_> {
                 // many subclasses: one scan joined with a table of them
                 Some(subs) if subs.len() > MAX_UNION => {
                     let c = TermPattern::Variable(self.fresh());
-                    let rows = subs.iter().map(|c| vec![c.clone()]);
-                    if let Some(g) = with_table(tp(s, &ty, &c), &[&c], rows) {
+                    let rows: Vec<Vec<NamedNode>> = if merged_stored {
+                        std::iter::once(t.clone())
+                            .chain(subs.iter().cloned())
+                            .map(|x| vec![x])
+                            .collect()
+                    } else {
+                        subs.iter().map(|c| vec![c.clone()]).collect()
+                    };
+                    if let Some(g) = with_table(tp(s, &ty, &c), &[&c], rows.into_iter()) {
                         b.push(g);
                     }
                 }
@@ -1067,18 +1238,29 @@ impl Rewriter<'_> {
         }
         // domains: s p ?y
         for (p, classes) in self.s.domain.iter().filter(|(p, _)| !self.call(p)) {
-            let y = TermPattern::Variable(self.fresh());
             let k = self.s.closed(classes);
-            if let Some(g) = with_table(tp(s, p, &y), &[o], k.into_iter().map(|c| vec![c])) {
-                b.push(g);
+            match table(&[o], k.into_iter().map(|c| vec![c])) {
+                Table::Empty => {}
+                Table::Unit => {
+                    let y = TermPattern::Variable(self.fresh());
+                    b.push(tp(s, p, &y));
+                }
+                Table::Values(v) => {
+                    let y = TermPattern::Variable(self.fresh());
+                    b.push(join(tp(s, p, &y), v));
+                }
             }
         }
         // ranges: ?y p s
         let literal_s = matches!(s, TermPattern::Literal(_));
         if literal_range || !literal_s {
             for (p, classes) in self.s.range.iter().filter(|(p, _)| !self.call(p)) {
-                let y = TermPattern::Variable(self.fresh());
                 let k = self.s.closed(classes);
+                let tab = table(&[o], k.into_iter().map(|c| vec![c]));
+                if matches!(tab, Table::Empty) {
+                    continue;
+                }
+                let y = TermPattern::Variable(self.fresh());
                 let mut pat = tp(&y, p, s);
                 if let (false, TermPattern::Variable(v)) = (literal_range, s) {
                     pat = GraphPattern::Filter {
@@ -1089,8 +1271,10 @@ impl Rewriter<'_> {
                         inner: Box::new(pat),
                     };
                 }
-                if let Some(g) = with_table(pat, &[o], k.into_iter().map(|c| vec![c])) {
-                    b.push(g);
+                match tab {
+                    Table::Empty => unreachable!(),
+                    Table::Unit => b.push(pat),
+                    Table::Values(v) => b.push(join(pat, v)),
                 }
             }
         }
@@ -1379,8 +1563,360 @@ impl Rewriter<'_> {
 /// [`Rewriter::path`]).
 const RANGE_UNROLL: u64 = 8;
 
+/// One rewritten triple pattern before placement in a BGP's driving join or as a
+/// `FILTER EXISTS` probe.
+struct RewrittenTriple {
+    /// Distinct variables of the original triple pattern, in order of appearance.
+    vars: Vec<Variable>,
+    /// Repeated-variable equalities introduced while renaming duplicates.
+    eqs: Vec<(Variable, Variable)>,
+    /// Branches whose union answers the triple pattern over stored triples.
+    branches: Vec<GraphPattern>,
+    /// Whether the predicate is `rdf:type`.
+    is_type: bool,
+    /// Whether the pattern can be evaluated as `FILTER EXISTS` when all its variables
+    /// are already bound (constant predicate, no quoted triple terms).
+    can_exists: bool,
+    /// Whether the pattern has a constant subject or a constant non-`rdf:type` object.
+    has_const_endpoint: bool,
+}
+
+impl RewrittenTriple {
+    /// Selectivity ordering key: constant-endpoint non-type patterns first, then
+    /// fewer variables and fewer union branches.
+    fn selectivity_key(&self) -> (bool, bool, usize, usize) {
+        (
+            !self.has_const_endpoint,
+            self.is_type,
+            self.vars.len(),
+            self.branches.len(),
+        )
+    }
+
+    /// Wrap the branches in `Distinct(Project(...))`, preserving per-triple set
+    /// semantics and repeated-variable equalities.
+    fn into_distinct(self) -> GraphPattern {
+        let mut all = self.vars.clone();
+        all.extend(self.eqs.iter().map(|(_, f)| f.clone()));
+        let mut g = GraphPattern::Distinct {
+            inner: Box::new(GraphPattern::Project {
+                inner: Box::new(union(self.branches)),
+                variables: all,
+            }),
+        };
+        if !self.eqs.is_empty() {
+            let cond = self
+                .eqs
+                .into_iter()
+                .map(|(a, b)| {
+                    Expression::SameTerm(
+                        Box::new(Expression::Variable(a)),
+                        Box::new(Expression::Variable(b)),
+                    )
+                })
+                .reduce(|c, e| Expression::And(Box::new(c), Box::new(e)))
+                .expect("a repeated variable");
+            g = GraphPattern::Project {
+                inner: Box::new(GraphPattern::Filter {
+                    expr: cond,
+                    inner: Box::new(g),
+                }),
+                variables: self.vars,
+            };
+        }
+        g
+    }
+
+    /// Build `EXISTS { ... }` for a pattern whose variables are already certainly bound.
+    /// Existential evaluation preserves per-triple set semantics without materializing
+    /// or deduplicating the full branch union.
+    fn into_exists_expr(self) -> Expression {
+        let mut inner = union(self.branches);
+        if !self.eqs.is_empty() {
+            let cond = self
+                .eqs
+                .into_iter()
+                .map(|(a, b)| {
+                    Expression::SameTerm(
+                        Box::new(Expression::Variable(a)),
+                        Box::new(Expression::Variable(b)),
+                    )
+                })
+                .reduce(|c, e| Expression::And(Box::new(c), Box::new(e)))
+                .expect("a repeated variable");
+            inner = GraphPattern::Filter {
+                expr: cond,
+                inner: Box::new(inner),
+            };
+        }
+        Expression::Exists(Box::new(inner))
+    }
+}
+
 fn is_var(t: &TermPattern) -> bool {
     matches!(t, TermPattern::Variable(_) | TermPattern::BlankNode(_))
+}
+
+fn is_type_pred(p: &NamedNodePattern) -> bool {
+    matches!(p, NamedNodePattern::NamedNode(pn) if pn.as_ref() == TYPE)
+}
+
+fn triple_has_const_endpoint(t: &TriplePattern) -> bool {
+    !is_var(&t.subject) || (!is_type_pred(&t.predicate) && !is_var(&t.object))
+}
+
+fn collect_triple_vars(t: &TriplePattern, out: &mut Vec<Variable>) {
+    collect_vars(&t.subject, out);
+    if let NamedNodePattern::Variable(v) = &t.predicate
+        && !out.contains(v)
+    {
+        out.push(v.clone());
+    }
+    collect_vars(&t.object, out);
+}
+
+/// Whether `iri` names a built-in property function whose evaluation depends on bound
+/// inputs rather than plain triple matching (ARQ's `list:`/`apf:` library, `rdfs:member`,
+/// text/vector/hybrid/cache search, and spatial property functions).
+fn is_builtin_pf(iri: &str) -> bool {
+    super::arqpf::PfKind::of(iri).is_some()
+        || iri == super::arqpf::RDFS_MEMBER
+        || iri == super::textpf::TEXT_QUERY
+        || iri == crate::vector::VECTOR_SEARCH
+        || iri == super::hybrid::HYBRID_SEARCH
+        || iri == super::svcfn::CACHE_LS
+        || iri == super::georewrite::SPATIAL_EQUALS
+        || crate::geo::SpatialPfKind::from_iri(iri).is_some()
+}
+
+/// Whether `gp` mentions any built-in property function predicate (directly in a BGP or
+/// as a constant in a `VALUES` table).
+fn has_builtin_pf(gp: &GraphPattern) -> bool {
+    use GraphPattern as G;
+    match gp {
+        G::Bgp { patterns } => patterns.iter().any(|t| match &t.predicate {
+            NamedNodePattern::NamedNode(p) => is_builtin_pf(p.as_str()),
+            NamedNodePattern::Variable(_) => false,
+        }),
+        G::Values { bindings, .. } => bindings.iter().any(|row| {
+            row.iter().any(
+                |cell| matches!(cell, Some(GroundTerm::NamedNode(n)) if is_builtin_pf(n.as_str())),
+            )
+        }),
+        G::Join { left, right }
+        | G::Lateral { left, right }
+        | G::Union { left, right }
+        | G::Minus { left, right }
+        | G::SemiJoin { left, right }
+        | G::AntiJoin { left, right }
+        | G::LeftJoin { left, right, .. } => has_builtin_pf(left) || has_builtin_pf(right),
+        G::Filter { inner, .. }
+        | G::Extend { inner, .. }
+        | G::Assign { inner, .. }
+        | G::Unfold { inner, .. }
+        | G::Graph { inner, .. }
+        | G::Project { inner, .. }
+        | G::Distinct { inner }
+        | G::Reduced { inner }
+        | G::Slice { inner, .. }
+        | G::OrderBy { inner, .. }
+        | G::Group { inner, .. } => has_builtin_pf(inner),
+        G::Path { .. } | G::Service { .. } => false,
+    }
+}
+
+/// Collect every variable name occurring anywhere in `gp` (patterns, projections,
+/// groupings, expressions, values, and named-graph/service positions).
+fn collect_all_var_names(gp: &GraphPattern, out: &mut HashSet<String>) {
+    fn term(t: &TermPattern, out: &mut HashSet<String>) {
+        match t {
+            TermPattern::Variable(v) => {
+                out.insert(v.as_str().to_string());
+            }
+            TermPattern::Triple(tr) => {
+                term(&tr.subject, out);
+                if let NamedNodePattern::Variable(v) = &tr.predicate {
+                    out.insert(v.as_str().to_string());
+                }
+                term(&tr.object, out);
+            }
+            _ => {}
+        }
+    }
+    fn expr(e: &Expression, out: &mut HashSet<String>) {
+        use Expression as E;
+        match e {
+            E::Variable(v) | E::Bound(v) => {
+                out.insert(v.as_str().to_string());
+            }
+            E::Exists(p) => collect_all_var_names(p, out),
+            E::Or(a, b)
+            | E::And(a, b)
+            | E::Equal(a, b)
+            | E::SameTerm(a, b)
+            | E::Greater(a, b)
+            | E::GreaterOrEqual(a, b)
+            | E::Less(a, b)
+            | E::LessOrEqual(a, b)
+            | E::Add(a, b)
+            | E::Subtract(a, b)
+            | E::Multiply(a, b)
+            | E::Divide(a, b) => {
+                expr(a, out);
+                expr(b, out);
+            }
+            E::In(a, l) => {
+                expr(a, out);
+                for x in l {
+                    expr(x, out);
+                }
+            }
+            E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expr(a, out),
+            E::If(a, b, c) => {
+                expr(a, out);
+                expr(b, out);
+                expr(c, out);
+            }
+            E::Coalesce(l) | E::FunctionCall(_, l) => {
+                for x in l {
+                    expr(x, out);
+                }
+            }
+            E::NamedNode(_) | E::Literal(_) => {}
+        }
+    }
+    use GraphPattern as G;
+    match gp {
+        G::Bgp { patterns } => {
+            for t in patterns {
+                term(&t.subject, out);
+                if let NamedNodePattern::Variable(v) = &t.predicate {
+                    out.insert(v.as_str().to_string());
+                }
+                term(&t.object, out);
+            }
+        }
+        G::Path {
+            subject, object, ..
+        } => {
+            term(subject, out);
+            term(object, out);
+        }
+        G::Join { left, right }
+        | G::Lateral { left, right }
+        | G::Union { left, right }
+        | G::Minus { left, right }
+        | G::SemiJoin { left, right }
+        | G::AntiJoin { left, right } => {
+            collect_all_var_names(left, out);
+            collect_all_var_names(right, out);
+        }
+        G::LeftJoin {
+            left,
+            right,
+            expression,
+        } => {
+            collect_all_var_names(left, out);
+            collect_all_var_names(right, out);
+            if let Some(e) = expression {
+                expr(e, out);
+            }
+        }
+        G::Filter { expr: e, inner } => {
+            expr(e, out);
+            collect_all_var_names(inner, out);
+        }
+        G::Extend {
+            inner,
+            variable,
+            expression,
+        }
+        | G::Assign {
+            inner,
+            variable,
+            expression,
+        } => {
+            out.insert(variable.as_str().to_string());
+            expr(expression, out);
+            collect_all_var_names(inner, out);
+        }
+        G::Unfold {
+            inner,
+            expression,
+            variable,
+            second,
+        } => {
+            out.insert(variable.as_str().to_string());
+            if let Some(sec) = second {
+                out.insert(sec.as_str().to_string());
+            }
+            expr(expression, out);
+            collect_all_var_names(inner, out);
+        }
+        G::Graph { name, inner } | G::Service { name, inner, .. } => {
+            if let NamedNodePattern::Variable(v) = name {
+                out.insert(v.as_str().to_string());
+            }
+            collect_all_var_names(inner, out);
+        }
+        G::Project { inner, variables } => {
+            for v in variables {
+                out.insert(v.as_str().to_string());
+            }
+            collect_all_var_names(inner, out);
+        }
+        G::Distinct { inner } | G::Reduced { inner } | G::Slice { inner, .. } => {
+            collect_all_var_names(inner, out);
+        }
+        G::OrderBy { inner, expression } => {
+            for o in expression {
+                match o {
+                    OrderExpression::Asc(e) | OrderExpression::Desc(e) => expr(e, out),
+                }
+            }
+            collect_all_var_names(inner, out);
+        }
+        G::Group {
+            inner,
+            variables,
+            aggregates,
+        } => {
+            for v in variables {
+                out.insert(v.as_str().to_string());
+            }
+            for (v, a) in aggregates {
+                out.insert(v.as_str().to_string());
+                match a {
+                    AggregateExpression::CountSolutions { .. } => {}
+                    AggregateExpression::FunctionCall { expr: e, .. } => expr(e, out),
+                    AggregateExpression::Fold {
+                        expr: e,
+                        value,
+                        order,
+                        ..
+                    } => {
+                        expr(e, out);
+                        if let Some(val) = value {
+                            expr(val, out);
+                        }
+                        for o in order {
+                            match o {
+                                OrderExpression::Asc(oe) | OrderExpression::Desc(oe) => {
+                                    expr(oe, out)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            collect_all_var_names(inner, out);
+        }
+        G::Values { variables, .. } => {
+            for v in variables {
+                out.insert(v.as_str().to_string());
+            }
+        }
+    }
 }
 
 fn tp(s: &TermPattern, p: &NamedNode, o: &TermPattern) -> GraphPattern {
@@ -1725,5 +2261,1128 @@ mod control_tests {
         assert_eq!(calls, 40);
         // A cancelled partial build never becomes a cached or complete schema.
         assert_eq!(RdfsSchema::from_triples(&triples).counts()[0], 30);
+    }
+}
+
+#[cfg(test)]
+mod bgp_rewrite_tests {
+    use super::*;
+    use crate::io::{RdfFormat, Source};
+    use crate::sparql::{QueryOptions, query};
+    use crate::store::{Store, StoreOptions};
+    use oxrdf::{GraphName, NamedOrBlankNode, Quad};
+
+    const UB: &str = "http://swat.cse.lehigh.edu/onto/univ-bench.owl#";
+    const EX: &str = "http://example.org/";
+
+    fn iri(base: &str, local: &str) -> NamedNode {
+        NamedNode::new(format!("{base}{local}")).unwrap()
+    }
+
+    fn parse_where(sparql: &str) -> GraphPattern {
+        let q = spargebra::SparqlParser::new().parse_query(sparql).unwrap();
+        match q {
+            spargebra::Query::Select { pattern, .. } => match pattern {
+                GraphPattern::Project { inner, .. } => *inner,
+                other => other,
+            },
+            _ => panic!("expected SELECT"),
+        }
+    }
+
+    fn count_distinct(gp: &GraphPattern) -> usize {
+        use GraphPattern as G;
+        match gp {
+            G::Distinct { inner } => 1 + count_distinct(inner),
+            G::Join { left, right }
+            | G::Lateral { left, right }
+            | G::Union { left, right }
+            | G::Minus { left, right }
+            | G::SemiJoin { left, right }
+            | G::AntiJoin { left, right }
+            | G::LeftJoin { left, right, .. } => count_distinct(left) + count_distinct(right),
+            G::Filter { inner, .. }
+            | G::Extend { inner, .. }
+            | G::Assign { inner, .. }
+            | G::Unfold { inner, .. }
+            | G::Graph { inner, .. }
+            | G::Project { inner, .. }
+            | G::Reduced { inner }
+            | G::Slice { inner, .. }
+            | G::OrderBy { inner, .. }
+            | G::Group { inner, .. } => count_distinct(inner),
+            G::Bgp { .. } | G::Path { .. } | G::Service { .. } | G::Values { .. } => 0,
+        }
+    }
+
+    fn count_exists_filters(gp: &GraphPattern) -> usize {
+        use GraphPattern as G;
+        match gp {
+            G::Filter { expr, inner } => {
+                usize::from(matches!(expr, Expression::Exists(_))) + count_exists_filters(inner)
+            }
+            G::Join { left, right }
+            | G::Lateral { left, right }
+            | G::Union { left, right }
+            | G::Minus { left, right }
+            | G::SemiJoin { left, right }
+            | G::AntiJoin { left, right }
+            | G::LeftJoin { left, right, .. } => {
+                count_exists_filters(left) + count_exists_filters(right)
+            }
+            G::Distinct { inner }
+            | G::Extend { inner, .. }
+            | G::Assign { inner, .. }
+            | G::Unfold { inner, .. }
+            | G::Graph { inner, .. }
+            | G::Project { inner, .. }
+            | G::Reduced { inner }
+            | G::Slice { inner, .. }
+            | G::OrderBy { inner, .. }
+            | G::Group { inner, .. } => count_exists_filters(inner),
+            G::Bgp { .. } | G::Path { .. } | G::Service { .. } | G::Values { .. } => 0,
+        }
+    }
+
+    /// Build a LUBM-shaped RDFS schema (subClassOf, subPropertyOf, domain, range).
+    fn lubm_schema() -> RdfsSchema {
+        let mut t = Vec::new();
+        let sc = |a: &str, b: &str| {
+            Triple::new(
+                iri(UB, a),
+                rdfs::SUB_CLASS_OF.into_owned(),
+                Term::NamedNode(iri(UB, b)),
+            )
+        };
+        let sp = |a: &str, b: &str| {
+            Triple::new(
+                iri(UB, a),
+                rdfs::SUB_PROPERTY_OF.into_owned(),
+                Term::NamedNode(iri(UB, b)),
+            )
+        };
+        let dom = |p: &str, c: &str| {
+            Triple::new(
+                iri(UB, p),
+                rdfs::DOMAIN.into_owned(),
+                Term::NamedNode(iri(UB, c)),
+            )
+        };
+        let rng = |p: &str, c: &str| {
+            Triple::new(
+                iri(UB, p),
+                rdfs::RANGE.into_owned(),
+                Term::NamedNode(iri(UB, c)),
+            )
+        };
+        for (a, b) in [
+            ("UndergraduateStudent", "Student"),
+            ("GraduateStudent", "Person"),
+            ("ResearchAssistant", "Person"),
+            ("GraduateCourse", "Course"),
+            ("Article", "Publication"),
+            ("Book", "Publication"),
+            ("ConferencePaper", "Article"),
+            ("JournalArticle", "Article"),
+            ("FullProfessor", "Professor"),
+            ("AssociateProfessor", "Professor"),
+            ("AssistantProfessor", "Professor"),
+            ("Professor", "Faculty"),
+            ("Lecturer", "Faculty"),
+            ("Faculty", "Employee"),
+            ("Department", "Organization"),
+            ("University", "Organization"),
+            ("ResearchGroup", "Organization"),
+        ] {
+            t.push(sc(a, b));
+        }
+        for (a, b) in [
+            ("headOf", "worksFor"),
+            ("worksFor", "memberOf"),
+            ("undergraduateDegreeFrom", "degreeFrom"),
+        ] {
+            t.push(sp(a, b));
+        }
+        for (p, c) in [
+            ("advisor", "Person"),
+            ("degreeFrom", "Person"),
+            ("undergraduateDegreeFrom", "Person"),
+            ("emailAddress", "Person"),
+            ("publicationAuthor", "Publication"),
+            ("teacherOf", "Faculty"),
+        ] {
+            t.push(dom(p, c));
+        }
+        for (p, c) in [
+            ("advisor", "Professor"),
+            ("degreeFrom", "University"),
+            ("undergraduateDegreeFrom", "University"),
+            ("publicationAuthor", "Person"),
+            ("teacherOf", "Course"),
+            ("hasAlumnus", "Person"),
+        ] {
+            t.push(rng(p, c));
+        }
+        RdfsSchema::from_triples(&t)
+    }
+
+    /// Materialize the per-graph RDFS closure of `quads` under `schema` (matching Jena's
+    /// `MatchRDFS` semantics: subPropertyOf, subClassOf, domain, range + superclass closure).
+    fn materialize_quads(quads: &[Quad], schema: &RdfsSchema) -> Vec<Quad> {
+        use std::collections::{HashMap, HashSet};
+        let mut by_graph: HashMap<GraphName, HashSet<(NamedOrBlankNode, NamedNode, Term)>> =
+            HashMap::new();
+        for q in quads {
+            by_graph.entry(q.graph_name.clone()).or_default().insert((
+                q.subject.clone(),
+                q.predicate.clone(),
+                q.object.clone(),
+            ));
+        }
+        let ty = rdf::TYPE.into_owned();
+        let mut out = Vec::new();
+        for (g, triples) in by_graph {
+            let mut closed = triples.clone();
+            for (s, p, o) in &triples {
+                // subPropertyOf (applied once from stored triples, matching MatchRDFS)
+                if let Some(sups) = RdfsSchema::get(&schema.sup_prop, p.as_ref()) {
+                    for sup in sups {
+                        closed.insert((s.clone(), sup.clone(), o.clone()));
+                    }
+                }
+                // subClassOf for stored rdf:type
+                if p.as_ref() == rdf::TYPE
+                    && let Term::NamedNode(c) = o
+                    && let Some(sups) = RdfsSchema::get(&schema.sup_class, c.as_ref())
+                {
+                    for sup in sups {
+                        closed.insert((s.clone(), ty.clone(), Term::NamedNode(sup.clone())));
+                    }
+                }
+                // domain (with superclass closure)
+                if let Some(doms) = RdfsSchema::get(&schema.domain, p.as_ref()) {
+                    for c in schema.closed(doms) {
+                        closed.insert((s.clone(), ty.clone(), Term::NamedNode(c)));
+                    }
+                }
+                // range (with superclass closure, non-literal objects only)
+                if let Some(rngs) = RdfsSchema::get(&schema.range, p.as_ref()) {
+                    let obj_sub = match o {
+                        Term::NamedNode(n) => Some(NamedOrBlankNode::NamedNode(n.clone())),
+                        Term::BlankNode(b) => Some(NamedOrBlankNode::BlankNode(b.clone())),
+                        _ => None,
+                    };
+                    if let Some(os) = obj_sub {
+                        for c in schema.closed(rngs) {
+                            closed.insert((os.clone(), ty.clone(), Term::NamedNode(c)));
+                        }
+                    }
+                }
+            }
+            for (s, p, o) in closed {
+                out.push(Quad::new(s, p, o, g.clone()));
+            }
+        }
+        out
+    }
+
+    fn load_quads(quads: &[Quad]) -> Store {
+        let store = Store::in_memory(StoreOptions {
+            result_cache_bytes: 0,
+            ..Default::default()
+        });
+        let mut nq = String::new();
+        for q in quads {
+            nq.push_str(&q.to_string());
+            nq.push_str(" .\n");
+        }
+        store
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store
+    }
+
+    /// Execute `sparql` and return the exact sorted bag (multiset) of projected rows.
+    fn eval_bag(store: &Store, sparql: &str, opts: &QueryOptions) -> Vec<Vec<Option<String>>> {
+        let r = query(store.snapshot(), sparql, opts).unwrap();
+        let mut rows: Vec<Vec<Option<String>>> = r
+            .rows()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.values()
+                    .iter()
+                    .map(|t| t.as_ref().map(ToString::to_string))
+                    .collect()
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn leaf_classes_stay_in_bgp_and_bound_types_become_exists_probes() {
+        let s = lubm_schema();
+        let pfx = format!(
+            "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX ub: <{UB}>\n"
+        );
+
+        // q1: GraduateStudent has no subclasses/domain/range -> whole BGP unchanged!
+        let q1 = parse_where(&format!(
+            "{pfx}SELECT ?X WHERE {{ ?X rdf:type ub:GraduateStudent . ?X ub:takesCourse <http://d0/GC0> . }}"
+        ));
+        let r1 = rewrite(&q1, &s);
+        assert!(
+            matches!(r1, GraphPattern::Bgp { .. }),
+            "q1 should stay a pure BGP: {r1:?}"
+        );
+
+        // q10: takesCourse <GC0> drives, Student becomes FILTER EXISTS (no Distinct!)
+        let q10 = parse_where(&format!(
+            "{pfx}SELECT ?X WHERE {{ ?X rdf:type ub:Student . ?X ub:takesCourse <http://d0/GC0> . }}"
+        ));
+        let r10 = rewrite(&q10, &s);
+        assert_eq!(
+            count_distinct(&r10),
+            0,
+            "q10 should not materialize Student with Distinct: {r10:?}"
+        );
+        assert_eq!(
+            count_exists_filters(&r10),
+            1,
+            "q10 should probe Student via EXISTS: {r10:?}"
+        );
+
+        // q3: publicationAuthor <AP0> drives, Publication becomes FILTER EXISTS
+        let q3 = parse_where(&format!(
+            "{pfx}SELECT ?X WHERE {{ ?X rdf:type ub:Publication . ?X ub:publicationAuthor <http://d0/AP0> . }}"
+        ));
+        let r3 = rewrite(&q3, &s);
+        assert_eq!(
+            count_distinct(&r3),
+            0,
+            "q3 should not materialize Publication: {r3:?}"
+        );
+        assert_eq!(
+            count_exists_filters(&r3),
+            1,
+            "q3 should probe Publication via EXISTS: {r3:?}"
+        );
+
+        // q5: memberOf <Dept0> drives (1 Distinct), Person becomes FILTER EXISTS
+        let q5 = parse_where(&format!(
+            "{pfx}SELECT ?X WHERE {{ ?X rdf:type ub:Person . ?X ub:memberOf <http://d0> . }}"
+        ));
+        let r5 = rewrite(&q5, &s);
+        assert_eq!(
+            count_distinct(&r5),
+            1,
+            "q5 should only Distinct memberOf <Dept0>: {r5:?}"
+        );
+        assert_eq!(
+            count_exists_filters(&r5),
+            1,
+            "q5 should probe Person via EXISTS: {r5:?}"
+        );
+
+        // q4: worksFor <Dept0> stays in driving Join (1 Distinct), Professor becomes FILTER EXISTS
+        let q4 = parse_where(&format!(
+            "{pfx}SELECT ?X ?Y1 ?Y2 ?Y3 WHERE {{ ?X rdf:type ub:Professor . ?X ub:worksFor <http://d0> . ?X ub:name ?Y1 . ?X ub:emailAddress ?Y2 . ?X ub:telephone ?Y3 . }}"
+        ));
+        let r4 = rewrite(&q4, &s);
+        assert_eq!(
+            count_distinct(&r4),
+            1,
+            "q4 should keep worksFor <Dept0> as driving Join: {r4:?}"
+        );
+        assert_eq!(
+            count_exists_filters(&r4),
+            1,
+            "q4 should probe Professor via EXISTS: {r4:?}"
+        );
+
+        // q7: teacherOf + takesCourse drive, Course and Student both become FILTER EXISTS
+        let q7 = parse_where(&format!(
+            "{pfx}SELECT ?X ?Y WHERE {{ ?X rdf:type ub:Student . ?Y rdf:type ub:Course . ?X ub:takesCourse ?Y . <http://d0/AP0> ub:teacherOf ?Y . }}"
+        ));
+        let r7 = rewrite(&q7, &s);
+        assert_eq!(
+            count_distinct(&r7),
+            0,
+            "q7 should not materialize Student or Course: {r7:?}"
+        );
+        assert_eq!(
+            count_exists_filters(&r7),
+            2,
+            "q7 should probe Student and Course via EXISTS: {r7:?}"
+        );
+
+        // q2: GraduateStudent & Department stay in BGP, memberOf in driving Join, University as EXISTS
+        let q2 = parse_where(&format!(
+            "{pfx}SELECT ?X ?Y ?Z WHERE {{ ?X rdf:type ub:GraduateStudent . ?Y rdf:type ub:University . ?Z rdf:type ub:Department . ?X ub:memberOf ?Z . ?Z ub:subOrganizationOf ?Y . ?X ub:undergraduateDegreeFrom ?Y . }}"
+        ));
+        let r2 = rewrite(&q2, &s);
+        assert_eq!(
+            count_distinct(&r2),
+            1,
+            "q2 should only Distinct memberOf: {r2:?}"
+        );
+        assert_eq!(
+            count_exists_filters(&r2),
+            1,
+            "q2 should probe University via EXISTS: {r2:?}"
+        );
+    }
+
+    #[test]
+    fn many_subclasses_and_subproperties_merge_into_single_values_table() {
+        let mut triples = Vec::new();
+        for i in 0..20 {
+            triples.push(Triple::new(
+                iri(EX, &format!("SubC{i}")),
+                rdfs::SUB_CLASS_OF.into_owned(),
+                Term::NamedNode(iri(EX, "RootC")),
+            ));
+            triples.push(Triple::new(
+                iri(EX, &format!("subP{i}")),
+                rdfs::SUB_PROPERTY_OF.into_owned(),
+                Term::NamedNode(iri(EX, "rootP")),
+            ));
+        }
+        let schema = RdfsSchema::from_triples(&triples);
+        let q_cls = parse_where(&format!(
+            "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> PREFIX ex: <{EX}> SELECT ?x WHERE {{ ?x rdf:type ex:RootC }}"
+        ));
+        let r_cls = rewrite(&q_cls, &schema);
+        // Distinct(Project([?x], Join(Bgp(?x a ?__rdfs0), Values(?__rdfs0)))) — no Union!
+        let has_union = |gp: &GraphPattern| -> bool {
+            fn walk(gp: &GraphPattern) -> bool {
+                match gp {
+                    GraphPattern::Union { .. } => true,
+                    GraphPattern::Join { left, right } => walk(left) || walk(right),
+                    GraphPattern::Distinct { inner }
+                    | GraphPattern::Project { inner, .. }
+                    | GraphPattern::Filter { inner, .. } => walk(inner),
+                    _ => false,
+                }
+            }
+            walk(gp)
+        };
+        assert!(
+            !has_union(&r_cls),
+            "stored class should merge into subclass VALUES table: {r_cls:?}"
+        );
+
+        let q_prop = parse_where(&format!(
+            "PREFIX ex: <{EX}> SELECT ?x ?y WHERE {{ ?x ex:rootP ?y }}"
+        ));
+        let r_prop = rewrite(&q_prop, &schema);
+        assert!(
+            !has_union(&r_prop),
+            "many subproperties should use single VALUES table: {r_prop:?}"
+        );
+    }
+
+    #[test]
+    fn differential_bags_against_materialized_closure_lubm_and_edge_cases() {
+        let schema = lubm_schema();
+        let ty = rdf::TYPE.into_owned();
+        let g_def = GraphName::DefaultGraph;
+        let g1 = GraphName::NamedNode(iri(EX, "g1"));
+        let g2 = GraphName::NamedNode(iri(EX, "g2"));
+        let q = |s: NamedNode, p: NamedNode, o: Term, g: &GraphName| Quad::new(s, p, o, g.clone());
+        let u = |local: &str| iri(UB, local);
+        let e = |local: &str| iri(EX, local);
+
+        // Construct data with deliberate overlapping derivation routes to test bag
+        // multiplicities:
+        // - grad0 is asserted as GraduateStudent AND Person, has emailAddress (domain Person)
+        //   AND is publicationAuthor object (range Person) -> 4 routes to ub:Person!
+        // - grad0 has BOTH memberOf AND worksFor AND headOf to dept0 -> 3 routes to ub:memberOf!
+        // - ug0 is asserted as BOTH Student AND UndergraduateStudent -> 2 routes to ub:Student!
+        // - pub0 is asserted as BOTH Publication AND JournalArticle AND has publicationAuthor (domain Publication) -> 3 routes!
+        // - course0 is asserted as BOTH Course AND GraduateCourse AND is teacherOf object (range Course) -> 3 routes!
+        // - univ0 is asserted as University AND is undergraduateDegreeFrom object (range University) -> 2 routes!
+        // - Multiplicity check: grad0 has 2 tags (ex:tag "t1", "t2") so SELECT ?X with ?X ex:tag ?T
+        //   MUST return grad0 with multiplicity 2 (not 2*4=8 and not 1)!
+        let mut quads = vec![
+            // Default graph
+            q(
+                e("grad0"),
+                ty.clone(),
+                Term::NamedNode(u("GraduateStudent")),
+                &g_def,
+            ),
+            q(e("grad0"), ty.clone(), Term::NamedNode(u("Person")), &g_def),
+            q(
+                e("grad0"),
+                u("emailAddress"),
+                Term::Literal("g0@u0.edu".into()),
+                &g_def,
+            ),
+            q(
+                e("grad0"),
+                u("memberOf"),
+                Term::NamedNode(e("dept0")),
+                &g_def,
+            ),
+            q(
+                e("grad0"),
+                u("worksFor"),
+                Term::NamedNode(e("dept0")),
+                &g_def,
+            ),
+            q(e("grad0"), u("headOf"), Term::NamedNode(e("dept0")), &g_def),
+            q(
+                e("grad0"),
+                u("undergraduateDegreeFrom"),
+                Term::NamedNode(e("univ0")),
+                &g_def,
+            ),
+            q(
+                e("grad0"),
+                u("takesCourse"),
+                Term::NamedNode(e("course0")),
+                &g_def,
+            ),
+            q(
+                e("grad0"),
+                u("advisor"),
+                Term::NamedNode(e("prof0")),
+                &g_def,
+            ),
+            q(e("grad0"), e("tag"), Term::Literal("t1".into()), &g_def),
+            q(e("grad0"), e("tag"), Term::Literal("t2".into()), &g_def),
+            q(e("ug0"), ty.clone(), Term::NamedNode(u("Student")), &g_def),
+            q(
+                e("ug0"),
+                ty.clone(),
+                Term::NamedNode(u("UndergraduateStudent")),
+                &g_def,
+            ),
+            q(e("ug0"), u("memberOf"), Term::NamedNode(e("dept0")), &g_def),
+            q(
+                e("ug0"),
+                u("takesCourse"),
+                Term::NamedNode(e("course0")),
+                &g_def,
+            ),
+            q(
+                e("ug0"),
+                u("emailAddress"),
+                Term::Literal("ug0@u0.edu".into()),
+                &g_def,
+            ),
+            q(e("ug0"), u("advisor"), Term::NamedNode(e("prof0")), &g_def),
+            q(e("ug0"), e("tag"), Term::Literal("t1".into()), &g_def),
+            q(
+                e("prof0"),
+                ty.clone(),
+                Term::NamedNode(u("AssociateProfessor")),
+                &g_def,
+            ),
+            q(
+                e("prof0"),
+                ty.clone(),
+                Term::NamedNode(u("Professor")),
+                &g_def,
+            ),
+            q(
+                e("prof0"),
+                u("worksFor"),
+                Term::NamedNode(e("dept0")),
+                &g_def,
+            ),
+            q(e("prof0"), u("headOf"), Term::NamedNode(e("dept0")), &g_def),
+            q(
+                e("prof0"),
+                u("teacherOf"),
+                Term::NamedNode(e("course0")),
+                &g_def,
+            ),
+            q(
+                e("prof0"),
+                u("name"),
+                Term::Literal("Prof Zero".into()),
+                &g_def,
+            ),
+            q(
+                e("prof0"),
+                u("emailAddress"),
+                Term::Literal("p0@u0.edu".into()),
+                &g_def,
+            ),
+            q(
+                e("prof0"),
+                u("telephone"),
+                Term::Literal("555-0000".into()),
+                &g_def,
+            ),
+            q(
+                e("dept0"),
+                ty.clone(),
+                Term::NamedNode(u("Department")),
+                &g_def,
+            ),
+            q(
+                e("dept0"),
+                u("subOrganizationOf"),
+                Term::NamedNode(e("univ0")),
+                &g_def,
+            ),
+            q(
+                e("univ0"),
+                ty.clone(),
+                Term::NamedNode(u("University")),
+                &g_def,
+            ),
+            q(
+                e("univ0"),
+                u("hasAlumnus"),
+                Term::NamedNode(e("grad0")),
+                &g_def,
+            ),
+            q(
+                e("course0"),
+                ty.clone(),
+                Term::NamedNode(u("Course")),
+                &g_def,
+            ),
+            q(
+                e("course0"),
+                ty.clone(),
+                Term::NamedNode(u("GraduateCourse")),
+                &g_def,
+            ),
+            q(
+                e("pub0"),
+                ty.clone(),
+                Term::NamedNode(u("Publication")),
+                &g_def,
+            ),
+            q(
+                e("pub0"),
+                ty.clone(),
+                Term::NamedNode(u("JournalArticle")),
+                &g_def,
+            ),
+            q(
+                e("pub0"),
+                u("publicationAuthor"),
+                Term::NamedNode(e("prof0")),
+                &g_def,
+            ),
+            q(
+                e("pub0"),
+                u("publicationAuthor"),
+                Term::NamedNode(e("grad0")),
+                &g_def,
+            ),
+            // Self-loop for repeated-variable tests (?x ?p ?x, ?x ub:memberOf ?x, ?x rdf:type ?x)
+            q(e("self0"), u("headOf"), Term::NamedNode(e("self0")), &g_def),
+            q(
+                e("self0"),
+                u("memberOf"),
+                Term::NamedNode(e("self0")),
+                &g_def,
+            ),
+            q(e("self0"), e("tag"), Term::Literal("s1".into()), &g_def),
+            q(e("self0"), e("tag"), Term::Literal("s2".into()), &g_def),
+            q(
+                u("Person"),
+                u("emailAddress"),
+                Term::Literal("meta@u0.edu".into()),
+                &g_def,
+            ),
+            q(u("Person"), e("tag"), Term::Literal("m1".into()), &g_def),
+            // Named graphs g1 and g2: split triples across graphs so cross-graph leakage
+            // would produce wrong matches.
+            q(
+                e("gx"),
+                u("takesCourse"),
+                Term::NamedNode(e("course0")),
+                &g1,
+            ),
+            q(
+                e("gx"),
+                ty.clone(),
+                Term::NamedNode(u("UndergraduateStudent")),
+                &g1,
+            ),
+            q(e("gx"), ty.clone(), Term::NamedNode(u("Student")), &g1),
+            q(
+                e("gy"),
+                u("takesCourse"),
+                Term::NamedNode(e("course0")),
+                &g1,
+            ),
+            // gy is a Student ONLY in g2, NOT in g1!
+            q(
+                e("gy"),
+                ty.clone(),
+                Term::NamedNode(u("UndergraduateStudent")),
+                &g2,
+            ),
+        ];
+
+        // Add a second department/grad to exercise multi-row joins
+        quads.push(q(
+            e("dept1"),
+            ty.clone(),
+            Term::NamedNode(u("Department")),
+            &g_def,
+        ));
+        quads.push(q(
+            e("dept1"),
+            u("subOrganizationOf"),
+            Term::NamedNode(e("univ0")),
+            &g_def,
+        ));
+
+        let base_store = load_quads(&quads);
+        let mat_store = load_quads(&materialize_quads(&quads, &schema));
+        let on_read = QueryOptions {
+            rdfs: Some(Arc::new(RdfsOnRead::fixed(schema))),
+            ..Default::default()
+        };
+        let plain = QueryOptions::default();
+        let pfx = format!(
+            "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX ub: <{UB}>\nPREFIX ex: <{EX}>\n"
+        );
+
+        let queries = [
+            // LUBM q2
+            (
+                "lubm_q2",
+                "SELECT ?X ?Y ?Z WHERE { ?X rdf:type ub:GraduateStudent . ?Y rdf:type ub:University . ?Z rdf:type ub:Department . ?X ub:memberOf ?Z . ?Z ub:subOrganizationOf ?Y . ?X ub:undergraduateDegreeFrom ?Y . }",
+            ),
+            // LUBM q3
+            (
+                "lubm_q3",
+                "SELECT ?X WHERE { ?X rdf:type ub:Publication . ?X ub:publicationAuthor ex:prof0 . }",
+            ),
+            // LUBM q4
+            (
+                "lubm_q4",
+                "SELECT ?X ?Y1 ?Y2 ?Y3 WHERE { ?X rdf:type ub:Professor . ?X ub:worksFor ex:dept0 . ?X ub:name ?Y1 . ?X ub:emailAddress ?Y2 . ?X ub:telephone ?Y3 . }",
+            ),
+            // LUBM q5
+            (
+                "lubm_q5",
+                "SELECT ?X WHERE { ?X rdf:type ub:Person . ?X ub:memberOf ex:dept0 . }",
+            ),
+            // LUBM q7
+            (
+                "lubm_q7",
+                "SELECT ?X ?Y WHERE { ?X rdf:type ub:Student . ?Y rdf:type ub:Course . ?X ub:takesCourse ?Y . ex:prof0 ub:teacherOf ?Y . }",
+            ),
+            // LUBM q8
+            (
+                "lubm_q8",
+                "SELECT ?X ?Y ?Z WHERE { ?X rdf:type ub:Student . ?Y rdf:type ub:Department . ?X ub:memberOf ?Y . ?Y ub:subOrganizationOf ex:univ0 . ?X ub:emailAddress ?Z . }",
+            ),
+            // LUBM q9
+            (
+                "lubm_q9",
+                "SELECT ?X ?Y ?Z WHERE { ?X rdf:type ub:Student . ?Y rdf:type ub:Faculty . ?Z rdf:type ub:Course . ?X ub:advisor ?Y . ?Y ub:teacherOf ?Z . ?X ub:takesCourse ?Z . }",
+            ),
+            // LUBM q10
+            (
+                "lubm_q10",
+                "SELECT ?X WHERE { ?X rdf:type ub:Student . ?X ub:takesCourse ex:course0 . }",
+            ),
+            // LUBM q13
+            (
+                "lubm_q13",
+                "SELECT ?X WHERE { ?X rdf:type ub:Person . ex:univ0 ub:hasAlumnus ?X . }",
+            ),
+            // Exact bag multiplicity preservation: 2 tags on grad0 * 1 per-triple Person match = 2
+            (
+                "bag_multiplicity_overlapping_type",
+                "SELECT ?X WHERE { ?X ex:tag ?T . ?X rdf:type ub:Person . ?X ub:takesCourse ex:course0 . }",
+            ),
+            // Exact bag multiplicity preservation: 2 tags on grad0 * 1 per-triple memberOf match = 2
+            (
+                "bag_multiplicity_overlapping_subprop",
+                "SELECT ?X WHERE { ?X ex:tag ?T . ?X ub:memberOf ex:dept0 . ?X ub:takesCourse ex:course0 . }",
+            ),
+            // Repeated variables: ?X ub:memberOf ?X joined with tags
+            (
+                "repeated_var_subprop",
+                "SELECT ?X WHERE { ?X ex:tag ?T . ?X ub:memberOf ?X . }",
+            ),
+            // Repeated variables: ?X rdf:type ?X joined with tags
+            (
+                "repeated_var_type",
+                "SELECT ?X WHERE { ?X ex:tag ?T . ?X rdf:type ?X . }",
+            ),
+            // Repeated variables with variable predicate: ?X ?P ?X
+            (
+                "repeated_var_pred",
+                "SELECT ?X ?P WHERE { ?X ex:tag ?T . ?X ?P ?X . }",
+            ),
+            // Variable predicate joined with selective triple and rewritten type
+            (
+                "var_pred_joined",
+                "SELECT ?X ?P ?O WHERE { ?X ub:takesCourse ex:course0 . ?X rdf:type ub:Student . ?X ?P ?O . }",
+            ),
+            // Ground rewritten triple in BGP
+            (
+                "ground_rewritten_triple",
+                "SELECT ?X WHERE { ?X ex:tag ?T . ex:grad0 rdf:type ub:Person . ex:grad0 ub:memberOf ex:dept0 . }",
+            ),
+            // Named graph scope: GRAPH ?g must not leak gy's type from g2 into g1
+            (
+                "graph_var_scope",
+                "SELECT ?G ?X WHERE { GRAPH ?G { ?X ub:takesCourse ex:course0 . ?X rdf:type ub:Student . } }",
+            ),
+            // Named graph scope: GRAPH ex:g1
+            (
+                "graph_const_scope",
+                "SELECT ?X WHERE { GRAPH ex:g1 { ?X ub:takesCourse ex:course0 . ?X rdf:type ub:Student . } }",
+            ),
+            // Domain + range inference without asserted rdf:type
+            (
+                "domain_and_range_bound",
+                "SELECT ?X ?Y WHERE { ?X ub:advisor ?Y . ?X rdf:type ub:Person . ?Y rdf:type ub:Professor . }",
+            ),
+        ];
+
+        for (name, body) in queries {
+            let sparql = format!("{pfx}{body}");
+            let got = eval_bag(&base_store, &sparql, &on_read);
+            let want = eval_bag(&mat_store, &sparql, &plain);
+            assert_eq!(
+                got, want,
+                "bag mismatch on {name}:\n  on-read:      {got:?}\n  materialized: {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_avoids_user_variables_in_values_and_exists_probes() {
+        let mut schema_triples = Vec::new();
+        for i in 0..20 {
+            schema_triples.push(Triple::new(
+                iri(EX, &format!("SubC{i}")),
+                rdfs::SUB_CLASS_OF.into_owned(),
+                Term::NamedNode(iri(EX, "RootC")),
+            ));
+            schema_triples.push(Triple::new(
+                iri(EX, &format!("subP{i}")),
+                rdfs::SUB_PROPERTY_OF.into_owned(),
+                Term::NamedNode(iri(EX, "rootP")),
+            ));
+        }
+        schema_triples.push(Triple::new(
+            iri(EX, "domProp"),
+            rdfs::DOMAIN.into_owned(),
+            Term::NamedNode(iri(EX, "DomC")),
+        ));
+        let schema = RdfsSchema::from_triples(&schema_triples);
+
+        let g_def = GraphName::DefaultGraph;
+        let ty = rdf::TYPE.into_owned();
+        let quads = vec![
+            Quad::new(
+                iri(EX, "a"),
+                iri(EX, "subP3"),
+                Term::NamedNode(iri(EX, "o")),
+                g_def.clone(),
+            ),
+            Quad::new(
+                iri(EX, "a"),
+                iri(EX, "anchor"),
+                Term::NamedNode(iri(EX, "k")),
+                g_def.clone(),
+            ),
+            Quad::new(
+                iri(EX, "a"),
+                ty.clone(),
+                Term::NamedNode(iri(EX, "SubC5")),
+                g_def.clone(),
+            ),
+            Quad::new(
+                iri(EX, "a"),
+                iri(EX, "domProp"),
+                Term::Literal("v".into()),
+                g_def,
+            ),
+        ];
+        let base_store = load_quads(&quads);
+        let mat_store = load_quads(&materialize_quads(&quads, &schema));
+        let on_read = QueryOptions {
+            rdfs: Some(Arc::new(RdfsOnRead::fixed(schema))),
+            ..Default::default()
+        };
+        let plain = QueryOptions::default();
+        let pfx = format!(
+            "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX ex: <{EX}>\n"
+        );
+
+        let cases = [
+            // >16 subproperties -> VALUES table fresh variable must not collide with ?__rdfs0
+            (
+                "many_subprop_user_var",
+                "SELECT ?__rdfs0 WHERE { ?__rdfs0 ex:rootP ex:o . }",
+            ),
+            // >16 subclasses in EXISTS probe -> VALUES table fresh variable must not collide
+            (
+                "many_subclass_exists_user_var",
+                "SELECT ?__rdfs0 WHERE { ?__rdfs0 ex:anchor ex:k . ?__rdfs0 rdf:type ex:RootC . }",
+            ),
+            // Domain inference in EXISTS probe -> existential object fresh var must not collide
+            (
+                "domain_exists_user_var",
+                "SELECT ?__rdfs0 WHERE { ?__rdfs0 ex:anchor ex:k . ?__rdfs0 rdf:type ex:DomC . }",
+            ),
+        ];
+        let expected_a = vec![vec![Some(format!("<{EX}a>"))]];
+        for (name, body) in cases {
+            let sparql = format!("{pfx}{body}");
+            let got = eval_bag(&base_store, &sparql, &on_read);
+            let want = eval_bag(&mat_store, &sparql, &plain);
+            assert_eq!(got, expected_a, "{name}: expected <{EX}a>, got {got:?}");
+            assert_eq!(got, want, "{name}: mismatch vs materialized closure");
+        }
+
+        // `QueryOptions::initial_bindings` binding `__rdfs0` (even when absent from the
+        // query pattern) must also be reserved so `fresh()` does not collide with it in
+        // merged `VALUES` tables.
+        for bound_name in ["__rdfs0", "?__rdfs0", "$__rdfs0"] {
+            let opts_with_init = QueryOptions {
+                rdfs: on_read.rdfs.clone(),
+                initial_bindings: vec![(
+                    bound_name.to_string(),
+                    Term::NamedNode(iri(EX, "unrelated")),
+                )],
+                ..Default::default()
+            };
+            let sparql = format!("{pfx}SELECT ?s WHERE {{ ?s ex:rootP ex:o . }}");
+            let got = eval_bag(&base_store, &sparql, &opts_with_init);
+            assert_eq!(
+                got, expected_a,
+                "initial_bindings({bound_name}) collided with fresh() in many-subproperty VALUES"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_arq_property_function_subproperty_stays_off_exists_probe() {
+        let list_length = NamedNode::new("http://jena.apache.org/ARQ/list#length").unwrap();
+        let schema = RdfsSchema::from_triples(&[Triple::new(
+            list_length,
+            rdfs::SUB_PROPERTY_OF.into_owned(),
+            Term::NamedNode(iri(EX, "size")),
+        )]);
+        let pfx = format!("PREFIX ex: <{EX}>\n");
+        let sparql = format!("{pfx}SELECT ?x WHERE {{ ?x ex:tag \"t1\" . ?x ex:size 2 . }}");
+        let rewritten = rewrite(&parse_where(&sparql), &schema);
+        assert_eq!(
+            count_exists_filters(&rewritten),
+            0,
+            "subproperty containing built-in ARQ PF must not become FILTER EXISTS: {rewritten:?}"
+        );
+        assert_eq!(
+            count_distinct(&rewritten),
+            1,
+            "subproperty containing built-in ARQ PF must stay on Distinct branch: {rewritten:?}"
+        );
+
+        let g_def = GraphName::DefaultGraph;
+        let quads = vec![
+            Quad::new(
+                iri(EX, "a"),
+                iri(EX, "tag"),
+                Term::Literal("t1".into()),
+                g_def.clone(),
+            ),
+            Quad::new(
+                iri(EX, "a"),
+                iri(EX, "size"),
+                Term::Literal(oxrdf::Literal::from(2i64)),
+                g_def.clone(),
+            ),
+            Quad::new(
+                iri(EX, "l1"),
+                iri(EX, "tag"),
+                Term::Literal("t1".into()),
+                g_def.clone(),
+            ),
+            Quad::new(
+                iri(EX, "l1"),
+                rdf::FIRST.into_owned(),
+                Term::Literal(oxrdf::Literal::from(10i64)),
+                g_def.clone(),
+            ),
+            Quad::new(
+                iri(EX, "l1"),
+                rdf::REST.into_owned(),
+                Term::NamedNode(iri(EX, "l2")),
+                g_def.clone(),
+            ),
+            Quad::new(
+                iri(EX, "l2"),
+                rdf::FIRST.into_owned(),
+                Term::Literal(oxrdf::Literal::from(20i64)),
+                g_def.clone(),
+            ),
+            Quad::new(
+                iri(EX, "l2"),
+                rdf::REST.into_owned(),
+                Term::NamedNode(rdf::NIL.into_owned()),
+                g_def,
+            ),
+        ];
+        let store = load_quads(&quads);
+        let on_read = QueryOptions {
+            rdfs: Some(Arc::new(RdfsOnRead::fixed(schema))),
+            ..Default::default()
+        };
+        // On the independent Distinct branch, `?x list:length 2` runs with `?x` unbound
+        // and yields no list matches, so only the asserted `ex:a ex:size 2` matches.
+        // Converting `?x ex:size 2` to `FILTER EXISTS` would substitute `?x = ex:l1` into
+        // `list:length` and spuriously return `ex:l1`.
+        let got = eval_bag(&store, &sparql, &on_read);
+        let expected = vec![vec![Some(format!("<{EX}a>"))]];
+        assert_eq!(got, expected);
+
+        // `rdfs:member` and spatial property functions must also stay off `FILTER EXISTS`.
+        for pf_iri in [
+            crate::sparql::arqpf::RDFS_MEMBER,
+            "http://jena.apache.org/spatial#nearby",
+        ] {
+            let pf_schema = RdfsSchema::from_triples(&[Triple::new(
+                NamedNode::new(pf_iri).unwrap(),
+                rdfs::SUB_PROPERTY_OF.into_owned(),
+                Term::NamedNode(iri(EX, "size")),
+            )]);
+            let rw = rewrite(&parse_where(&sparql), &pf_schema);
+            assert_eq!(
+                count_exists_filters(&rw),
+                0,
+                "built-in PF {pf_iri} must not become FILTER EXISTS: {rw:?}"
+            );
+            assert_eq!(
+                count_distinct(&rw),
+                1,
+                "built-in PF {pf_iri} must stay on Distinct branch: {rw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_var_exists_probe_and_compound_graph_patterns() {
+        let schema = lubm_schema();
+        let ty = rdf::TYPE.into_owned();
+        let g_def = GraphName::DefaultGraph;
+        let q = |s: NamedNode, p: NamedNode, o: Term| Quad::new(s, p, o, g_def.clone());
+        let u = |local: &str| iri(UB, local);
+        let e = |local: &str| iri(EX, local);
+
+        let quads = vec![
+            // Self-loop entity with constant anchor, duplicate driving rows, and overlapping routes
+            q(e("self0"), e("anchor"), Term::NamedNode(e("a0"))),
+            q(e("self0"), e("dup"), Term::Literal("d1".into())),
+            q(e("self0"), e("dup"), Term::Literal("d2".into())),
+            q(e("self0"), u("headOf"), Term::NamedNode(e("self0"))),
+            q(e("self0"), u("memberOf"), Term::NamedNode(e("self0"))),
+            // Non-self-loop entity with the same anchor and duplicate driving rows
+            q(e("nonself"), e("anchor"), Term::NamedNode(e("a0"))),
+            q(e("nonself"), e("dup"), Term::Literal("d1".into())),
+            q(e("nonself"), e("dup"), Term::Literal("d2".into())),
+            q(e("nonself"), u("memberOf"), Term::NamedNode(e("dept0"))),
+            // Class-as-subject self-type via domain (ub:Person emailAddress ... -> ub:Person a ub:Person)
+            q(u("Person"), e("anchor"), Term::NamedNode(e("a0"))),
+            q(u("Person"), e("dup"), Term::Literal("d1".into())),
+            q(u("Person"), e("dup"), Term::Literal("d2".into())),
+            q(
+                u("Person"),
+                u("emailAddress"),
+                Term::Literal("p@u0.edu".into()),
+            ),
+            // Students / courses / advisors for blank-node, OPTIONAL, MINUS, UNION tests
+            q(
+                e("s1"),
+                ty.clone(),
+                Term::NamedNode(u("UndergraduateStudent")),
+            ),
+            q(e("s1"), ty.clone(), Term::NamedNode(u("Student"))),
+            q(e("s1"), u("takesCourse"), Term::NamedNode(e("course0"))),
+            q(e("s1"), u("advisor"), Term::NamedNode(e("prof0"))),
+            q(e("s1"), e("dup"), Term::Literal("x1".into())),
+            q(e("s1"), e("dup"), Term::Literal("x2".into())),
+            q(e("s2"), u("takesCourse"), Term::NamedNode(e("course0"))),
+            q(e("s2"), u("advisor"), Term::NamedNode(e("prof0"))),
+            q(e("s2"), e("dup"), Term::Literal("x1".into())),
+            q(e("prof0"), ty, Term::NamedNode(u("AssociateProfessor"))),
+            q(e("prof0"), u("worksFor"), Term::NamedNode(e("dept0"))),
+        ];
+
+        let base_store = load_quads(&quads);
+        let mat_store = load_quads(&materialize_quads(&quads, &schema));
+        let on_read = QueryOptions {
+            rdfs: Some(Arc::new(RdfsOnRead::fixed(schema.clone()))),
+            ..Default::default()
+        };
+        let plain = QueryOptions::default();
+        let pfx = format!(
+            "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX ub: <{UB}>\nPREFIX ex: <{EX}>\n"
+        );
+
+        // Verify EXISTS is actually selected for anchored repeated-variable patterns
+        let rep_subprop = format!(
+            "{pfx}SELECT ?X WHERE {{ ?X ex:anchor ex:a0 . ?X ex:dup ?D . ?X ub:memberOf ?X . }}"
+        );
+        assert_eq!(
+            count_exists_filters(&rewrite(&parse_where(&rep_subprop), &schema)),
+            1,
+            "anchored repeated-var subproperty should use FILTER EXISTS"
+        );
+        let rep_type = format!(
+            "{pfx}SELECT ?X WHERE {{ ?X ex:anchor ex:a0 . ?X ex:dup ?D . ?X rdf:type ?X . }}"
+        );
+        assert_eq!(
+            count_exists_filters(&rewrite(&parse_where(&rep_type), &schema)),
+            1,
+            "anchored repeated-var rdf:type should use FILTER EXISTS"
+        );
+
+        let queries = [
+            (
+                "anchored_repeated_var_subprop_dups",
+                "SELECT ?X WHERE { ?X ex:anchor ex:a0 . ?X ex:dup ?D . ?X ub:memberOf ?X . }",
+            ),
+            (
+                "anchored_repeated_var_type_dups",
+                "SELECT ?X WHERE { ?X ex:anchor ex:a0 . ?X ex:dup ?D . ?X rdf:type ?X . }",
+            ),
+            (
+                "shared_bgp_blank_node",
+                "SELECT ?Y WHERE { _:b ub:takesCourse ex:course0 . _:b rdf:type ub:Student . _:b ub:advisor ?Y . _:b ex:dup ?D . }",
+            ),
+            (
+                "probe_inside_optional",
+                "SELECT ?X ?A WHERE { ?X ub:takesCourse ex:course0 . OPTIONAL { ?X ub:takesCourse ex:course0 . ?X rdf:type ub:Student . ?X ub:advisor ?A . } }",
+            ),
+            (
+                "probe_inside_minus",
+                "SELECT ?X WHERE { ?X ub:takesCourse ex:course0 . MINUS { ?X ub:takesCourse ex:course0 . ?X rdf:type ub:Student . } }",
+            ),
+            (
+                "probe_inside_union",
+                "SELECT ?X WHERE { { ?X ub:takesCourse ex:course0 . ?X rdf:type ub:Student . } UNION { ?X ub:worksFor ex:dept0 . ?X rdf:type ub:Professor . } }",
+            ),
+        ];
+
+        for (name, body) in queries {
+            let sparql = format!("{pfx}{body}");
+            let got = eval_bag(&base_store, &sparql, &on_read);
+            let want = eval_bag(&mat_store, &sparql, &plain);
+            assert_eq!(
+                got, want,
+                "bag mismatch on {name}:\n  on-read:      {got:?}\n  materialized: {want:?}"
+            );
+        }
     }
 }
