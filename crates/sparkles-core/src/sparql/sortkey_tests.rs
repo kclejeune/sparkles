@@ -1483,3 +1483,243 @@ fn e2e_select_order_by_5000_rows() {
         "cursor ORDER BY ?s LIMIT 5000"
     );
 }
+
+#[test]
+fn parallel_radix_foaf_name_strings_and_long_shared_prefixes() {
+    let (_store, ctx) = test_ctx();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let single = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+
+    let first = [
+        "Ada", "Alan", "Barbara", "Frances", "Margaret", "Niklaus", "Fei-Fei", "Donald",
+    ];
+    let last = [
+        "Lovelace",
+        "Turing",
+        "Hopper",
+        "Dijkstra",
+        "Knuth",
+        "Hamilton",
+        "Berners-Lee",
+    ];
+
+    let n = PAR_SORT_THRESHOLD * 2 + 123;
+    let mut r = Rng(2026);
+
+    // 1. foaf:name-style strings with heavy 8-byte prefix collisions, NULs, empty, and UNDEF.
+    let foaf_rows: Vec<Vec<Option<Value>>> = (0..n)
+        .map(|i| {
+            let v = match i % 251 {
+                0 => None,
+                1 => Some(Value::Str("".into())),
+                2 => Some(Value::Str("\0".into())),
+                3 => Some(Value::Str("Margaret".into())),
+                4 => Some(Value::Str("Margaret\0a".into())),
+                5 => Some(Value::Str(
+                    format!("Organization {}", r.below(5_000)).into(),
+                )),
+                _ => {
+                    let f = first[r.below(first.len() as u64) as usize];
+                    let l = last[r.below(last.len() as u64) as usize];
+                    Some(Value::Str(format!("{f} {l} {}", r.below(50_000)).into()))
+                }
+            };
+            vec![v]
+        })
+        .collect();
+
+    for asc in [true, false] {
+        pool.install(|| {
+            assert_radix_matches_reference(
+                &ctx,
+                &foaf_rows,
+                &[asc],
+                &format!("par4 foaf:name asc={asc}"),
+            );
+        });
+        single.install(|| {
+            assert_radix_matches_reference(
+                &ctx,
+                &foaf_rows,
+                &[asc],
+                &format!("par1 foaf:name asc={asc}"),
+            );
+        });
+    }
+
+    // 2. Long shared-prefix IRIs (> 64 bytes identical prefix -> exercises prefix refinement
+    //    cap + parallel fallible introsort fallback).
+    let long_prefix = "http://example.org/very/long/shared/namespace/prefix/beyond/64/bytes/item/";
+    assert!(long_prefix.len() > STRING_PREFIX_MAX_OFFSET);
+    let iri_rows: Vec<Vec<Option<Value>>> = (0..n)
+        .map(|i| {
+            let v = if i % 101 == 0 {
+                None
+            } else {
+                Some(Value::Iri(
+                    format!("{long_prefix}{:06}", r.below(20_000)).into(),
+                ))
+            };
+            vec![v]
+        })
+        .collect();
+
+    for asc in [true, false] {
+        pool.install(|| {
+            assert_radix_matches_reference(
+                &ctx,
+                &iri_rows,
+                &[asc],
+                &format!("par4 long-prefix IRI asc={asc}"),
+            );
+        });
+    }
+
+    // 3. Multi-key (strict primary Bool + secondary foaf:name Str + tertiary Int) above
+    //    PAR_SORT_THRESHOLD, exercising parallel recursive secondary-key + text prefix sort.
+    let multi_rows: Vec<Vec<Option<Value>>> = (0..n)
+        .map(|i| {
+            let k0 = Some(Value::Bool(i % 2 == 0));
+            let f = first[r.below(first.len() as u64) as usize];
+            let l = last[r.below(last.len() as u64) as usize];
+            let k1 = Some(Value::Str(format!("{f} {l} {}", r.below(1_000)).into()));
+            let k2 = Some(Value::Integer((r.below(512) as i64 - 256).into()));
+            vec![k0, k1, k2]
+        })
+        .collect();
+    pool.install(|| {
+        assert_radix_matches_reference(
+            &ctx,
+            &multi_rows,
+            &[true, false, true],
+            "par4 multi-key (Bool, Str, Int)",
+        );
+    });
+}
+
+#[test]
+fn parallel_radix_inline_ids_and_colliding_decimals() {
+    let (_store, ctx) = test_ctx();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let n = PAR_SORT_THRESHOLD * 2 + 77;
+    let mut r = Rng(3030);
+
+    // 1. Homogeneous inline Tag::Int + UNDEF above PAR_SORT_THRESHOLD
+    let int_ids: Vec<Id> = (0..n)
+        .map(|i| {
+            if i % 37 == 0 {
+                Id::UNDEF
+            } else {
+                Id::from_i64((r.next() as i64) >> 4).unwrap()
+            }
+        })
+        .collect();
+    let int_rows: Vec<Vec<Option<Value>>> = int_ids
+        .iter()
+        .map(|&id| {
+            vec![if id.is_undef() {
+                None
+            } else {
+                Some(Value::Integer(id.as_i64().into()))
+            }]
+        })
+        .collect();
+    for asc in [true, false] {
+        pool.install(|| {
+            let expected = sort_positions(n, reference(&int_rows, &[asc]));
+            let got = sort_positions_by_ids(&ctx, &int_ids, asc)
+                .unwrap()
+                .expect("parallel inline Tag::Int radix path");
+            assert_eq!(got, expected, "par4 inline Tag::Int asc={asc}");
+        });
+    }
+
+    // 2. Late non-inline Tag::Vocab (past the 64-entry pre-check) must fall back cleanly
+    //    across parallel extraction chunks.
+    let mut late_vocab = int_ids.clone();
+    late_vocab[n - 1] = Id::vocab(7);
+    pool.install(|| {
+        assert!(
+            sort_positions_by_ids(&ctx, &late_vocab, true)
+                .unwrap()
+                .is_none()
+        );
+    });
+
+    // 3. Colliding inline Tag::Decimal (> PAR_SORT_THRESHOLD rows sharing coarse f64 keys)
+    let base_mantissa = 1i128 << 54;
+    let dec_ids: Vec<Id> = (0..n)
+        .map(|i| {
+            if i % 53 == 0 {
+                Id::UNDEF
+            } else {
+                let raw = (base_mantissa + (r.below(32) as i128)) * 1_000_000_000_000_000_000;
+                let d = oxsdatatypes::Decimal::from_be_bytes(raw.to_be_bytes());
+                Id::new(Tag::Decimal, crate::id::pack_decimal(d).unwrap())
+            }
+        })
+        .collect();
+    let dec_rows: Vec<Vec<Option<Value>>> = dec_ids
+        .iter()
+        .map(|&id| {
+            vec![if id.is_undef() {
+                None
+            } else {
+                Some(Value::Decimal(crate::id::unpack_decimal(id.payload())))
+            }]
+        })
+        .collect();
+    for asc in [true, false] {
+        pool.install(|| {
+            let expected = sort_positions(n, reference(&dec_rows, &[asc]));
+            let got = sort_positions_by_ids(&ctx, &dec_ids, asc)
+                .unwrap()
+                .expect("parallel colliding Tag::Decimal radix path");
+            assert_eq!(got, expected, "par4 colliding Tag::Decimal asc={asc}");
+        });
+    }
+}
+
+#[test]
+fn parallel_radix_cancellation_and_tight_budget() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let n = PAR_SORT_THRESHOLD * 2 + 17;
+    let mut r = Rng(4040);
+
+    let rows: Vec<Vec<Option<Value>>> = (0..n)
+        .map(|_| {
+            vec![Some(Value::Str(
+                format!("Margaret Lovelace {}", r.below(10_000)).into(),
+            ))]
+        })
+        .collect();
+    let cols = cols_from_rows(&rows);
+
+    // 1. Pre-cancelled context aborts cleanly on parallel path.
+    let (_store, ctx) = test_ctx();
+    ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    pool.install(|| {
+        assert!(sort_positions_by_keys(&ctx, n, &cols, &[true]).is_err());
+    });
+
+    // 2. Tight memory budget falls back to comparison sort cleanly without latching error.
+    let store = crate::store::Store::in_memory(crate::store::StoreOptions::default());
+    let mut tight_ctx = crate::sparql::ctx::Ctx::new(store.snapshot());
+    tight_ctx.mem_limit = 4_096;
+    pool.install(|| {
+        assert_radix_matches_reference(&tight_ctx, &rows, &[true], "par4 tight budget");
+        tight_ctx.check().unwrap();
+    });
+}
