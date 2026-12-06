@@ -1548,6 +1548,14 @@ fn logged_changes(
 }
 
 /// The changes between two snapshots of one generation, from their deltas.
+///
+/// Over one base generation a quad's presence differs between two snapshots only when
+/// one delta inserts it and the other does not, or one deletes it and the other does
+/// not. So the candidates are the keys of the insert/insert and delete/delete
+/// differences, walked per input graph and for the inferred graph over their GSPO key
+/// ranges. The walk passes over the key-set leaves the two deltas share, so a run after
+/// one small commit reads the leaves that commit copied and not every key the deltas
+/// accumulated since the generation began.
 fn delta_changes(
     old: &Snapshot,
     new: &Snapshot,
@@ -1568,58 +1576,84 @@ fn delta_changes(
         }
         Ok(false)
     };
+    // the graphs whose changes count, with whether each is an input graph; an inferred
+    // graph that is also an input counts as an input, as its quads are base facts then
+    let mut graphs: Vec<(Id, bool)> = ids.iter().map(|g| (*g, true)).collect();
+    if let Some(g) = inferred
+        && ids.binary_search(&g).is_err()
+    {
+        graphs.push((g, false));
+    }
+    let cancelled = || {
+        stage
+            .opts
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    };
     let mut c = Changes::default();
     let mut seen: FxHashSet<[u64; 4]> = FxHashSet::default();
     let mut seen_base: FxHashSet<Triple> = FxHashSet::default();
-    for set in [
-        &old.delta.ins[i],
-        &old.delta.del[i],
-        &new.delta.ins[i],
-        &new.delta.del[i],
-    ] {
-        for k in set.iter() {
-            let base = ids.binary_search(&Id(k[0])).is_ok();
-            if !(base || inferred.is_some_and(|g| g.0 == k[0])) || seen.contains(k) {
-                continue;
+    let mut visit = |k: &[u64; 4], base: bool| -> anyhow::Result<()> {
+        // a quad can differ in both the inserted and the deleted keys
+        if seen.contains(k) {
+            return Ok(());
+        }
+        stage.admit(256)?;
+        seen.insert(*k);
+        let q = Perm::Gspo.to_quad(k);
+        let t = [q[0].0, q[1].0, q[2].0];
+        if base {
+            if !seen_base.insert(t) {
+                return Ok(());
             }
-            stage.admit(256)?;
-            seen.insert(*k);
-            if seen.len().is_multiple_of(1024)
-                && stage
-                    .opts
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-            {
-                return Err(sparkles_core::Error::Cancelled.into());
-            }
-            let q = Perm::Gspo.to_quad(k);
-            let t = [q[0].0, q[1].0, q[2].0];
-            if base {
-                if !seen_base.insert(t) {
-                    continue;
-                }
-                match (in_union(old, &t)?, in_union(new, &t)?) {
-                    (false, true) => c.base_added.push(t),
-                    (true, false) => c.base_removed.push(t),
-                    _ if ids.len() > 1 => {
-                        // a graph's change that the union does not show
-                        for g in &ids {
-                            let q = [Id(t[0]), Id(t[1]), Id(t[2]), *g];
-                            if old.contains(&q)? != new.contains(&q)? {
-                                c.base_moved.push(t);
-                                break;
-                            }
+            match (in_union(old, &t)?, in_union(new, &t)?) {
+                (false, true) => c.base_added.push(t),
+                (true, false) => c.base_removed.push(t),
+                _ if ids.len() > 1 => {
+                    // a graph's change that the union does not show
+                    for g in &ids {
+                        let q = [Id(t[0]), Id(t[1]), Id(t[2]), *g];
+                        if old.contains(&q)? != new.contains(&q)? {
+                            c.base_moved.push(t);
+                            break;
                         }
                     }
-                    _ => {}
                 }
-                continue;
-            }
-            match (old.contains(&q)?, new.contains(&q)?) {
-                (false, true) => c.inferred_added.push(t),
-                (true, false) => c.inferred_removed.push(t),
                 _ => {}
+            }
+            return Ok(());
+        }
+        match (old.contains(&q)?, new.contains(&q)?) {
+            (false, true) => c.inferred_added.push(t),
+            (true, false) => c.inferred_removed.push(t),
+            _ => {}
+        }
+        Ok(())
+    };
+    let mut failed: Option<anyhow::Error> = None;
+    for (g, base) in graphs {
+        let lo = [g.0, 0, 0, 0];
+        let hi = [g.0, u64::MAX, u64::MAX, u64::MAX];
+        for (a, b) in [
+            (&old.delta.ins[i], &new.delta.ins[i]),
+            (&old.delta.del[i], &new.delta.del[i]),
+        ] {
+            let done =
+                a.symmetric_difference_range_cancellable(b, &lo, &hi, &cancelled, |k| match visit(
+                    k, base,
+                ) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        failed = Some(e);
+                        false
+                    }
+                });
+            if let Some(e) = failed.take() {
+                return Err(e);
+            }
+            if !done {
+                return Err(sparkles_core::Error::Cancelled.into());
             }
         }
     }
