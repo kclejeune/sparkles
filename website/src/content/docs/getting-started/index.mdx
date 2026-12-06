@@ -1,0 +1,53 @@
+---
+title: Introduction
+description: What Sparkles is, the engineering goals behind it, and where to start reading.
+sidebar:
+  order: 1
+  label: Introduction
+  group:
+    label: Getting Started
+    icon: ph:rocket-launch
+---
+
+Sparkles is a Rust RDF database that pairs [Apache Jena](https://jena.apache.org/) and Fuseki protocols with [QLever](https://github.com/ad-freiburg/qlever)-style compressed columnar indexes and query execution. It runs as a Fuseki-compatible HTTP server and CLI with an embedded web UI, or embeds directly into Rust, Python, Node.js and JVM applications. The JVM binding implements Jena's `DatasetGraph`, so Java and Kotlin applications use Sparkles through Jena's existing `Model`, RIOT, `Txn` and `QueryExecution` APIs.
+
+<Render file="experimental" />
+
+## Engineering goals
+
+Four goals shape the design, and each one has a guide that describes how Sparkles meets it.
+
+1. **Standards first, with pragmatic interoperability.** Sparkles passes the W3C conformance suites for RDF 1.2, SPARQL 1.0 through 1.2, SHACL, ShEx and GeoSPARQL 1.1, and it keeps Fuseki's protocols and Jena's APIs. Existing Fuseki clients keep their request format.
+2. **Predictable speed without losing correctness.** Sorted, compressed permutations, 64-bit inline term IDs, cost-based planning and streaming execution with disk spill deliver throughput while preserving exact RDF term identity, durable commits and explicit memory budgets.
+3. **One engine for every deployment shape.** The core engine is a synchronous library with no HTTP dependency. The server, the CLI, the web UI and the Rust, Python, JVM and Node.js bindings all call the same public API and share its query semantics.
+4. **Versioned, explainable knowledge graphs.** Commit history, time travel, branches, conflict-checked merges, write-time validation and reasoning with derivations live inside the database rather than in separate layers.
+
+## What Sparkles covers
+
+<CardGrid>
+  <Card title="SPARQL and querying" icon="ph:lightning" href="/guides/sparql/">
+    SPARQL 1.2 queries and updates, Jena ARQ extensions, federation, streaming execution and query plans.
+  </Card>
+  <Card title="Fuseki server" icon="ph:plugs-connected" href="/guides/server/">
+    The SPARQL and Graph Store protocols, Fuseki's admin API, GraphQL, stored queries and OpenAPI.
+  </Card>
+  <Card title="Reasoning and validation" icon="ph:tree-structure" href="/guides/reasoning/">
+    Incremental RDFS and OWL 2 RL, OWL 2 classification, and SHACL and ShEx write guards.
+  </Card>
+  <Card title="Search" icon="ph:magnifying-glass" href="/guides/search/">
+    Full-text, vector, hybrid and GeoSPARQL search, path search and graph algorithms inside SPARQL.
+  </Card>
+  <Card title="History and branches" icon="ph:git-branch" href="/guides/time-travel/">
+    Numbered commits, point-in-time reads, diffs, change feeds, branches and merges.
+  </Card>
+  <Card title="Bindings" icon="ph:code" href="/bindings/">
+    The same engine in process from Rust, Python, Java or Kotlin through Jena, and Node.js.
+  </Card>
+</CardGrid>
+
+## Where to go next
+
+- [Installation](/getting-started/installation/) builds the server and CLI from source, or runs them with Docker or Nix.
+- [Quickstart](/getting-started/quickstart/) loads a Turtle file, queries it locally, and queries it again over HTTP.
+- [Core concepts](/getting-started/concepts/) explains datasets, commits, branches, generations and query budgets.
+- [Comparison](/benchmarks/comparison/) lists what Jena, QLever, Fluree and Oxigraph offer that Sparkles lacks, and where Sparkles departs from Jena and QLever on purpose.

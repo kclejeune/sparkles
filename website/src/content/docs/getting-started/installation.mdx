@@ -1,0 +1,67 @@
+---
+title: Installation
+description: Build the Sparkles server and CLI from source, or run them with Docker, Nix, NixOS or Kubernetes.
+sidebar:
+  order: 2
+---
+
+Sparkles has no published packages. The server, the CLI and every language binding build from the [repository](https://github.com/kclejeune/sparkles). The single `sparkles` binary contains the HTTP server, the database commands and the Jena-compatible file tools.
+
+## Build from source
+
+The Rust toolchain that `rust-toolchain.toml` names builds the server, and Linux servers also need the system CA certificates. The embedded web UI is optional, and building it needs Node.js and pnpm before the server compiles.
+
+```sh
+git clone https://github.com/kclejeune/sparkles
+cd sparkles
+pnpm -C ui install && pnpm -C ui build   # optional web UI, served at /ui/
+cargo build --release -p sparkles-server
+export PATH="$PWD/target/release:$PATH"
+sparkles --help
+```
+
+The build writes `target/release/sparkles`. `sparkles help COMMAND` prints the options of a subcommand, `sparkles completions` generates shell completions, and `sparkles man` generates manual pages.
+
+<Aside type="note" title="Contributor builds">
+  The repository's `mise.toml` pins the development tools, and contributors build through Mr. Boxington (`mbx build`), which shares compiler outputs across worktrees. The [development guide](https://github.com/kclejeune/sparkles/blob/main/docs/DEVELOPMENT.md) covers that workflow.
+</Aside>
+
+## Run with Docker
+
+The repository's `Dockerfile` builds an unprivileged image that contains the server and the web UI, and `compose.yaml` binds it to loopback with a named volume.
+
+```sh
+docker compose up --build -d
+curl -fsS localhost:3030/$/ping
+```
+
+An `ocr` image target also bundles pinned PDFium and ONNX Runtime libraries for document ingestion with OCR.
+
+## Run with Nix or NixOS
+
+The flake builds `sparkles` with the embedded web UI, the browser formatter, shell completions and manual pages.
+
+```sh
+nix run github:kclejeune/sparkles -- serve --data ./data
+```
+
+The NixOS module `services.sparkles` runs a hardened systemd service that covers datasets, authentication, backups, TLS, metrics and OpenTelemetry.
+
+## Deploy on Kubernetes
+
+The Helm chart in `deploy/helm/sparkles` deploys a single-replica StatefulSet with a read-only root filesystem. It takes configuration from values and Secrets, supplies local embedding models in one of three ways, and reloads configuration live through `serve --watch-config`.
+
+## Language bindings
+
+The Rust, Python, JVM and Node.js libraries also build from the repository. Each binding page lists its build command.
+
+| Binding | Build | Guide |
+|---|---|---|
+| Rust library | Add the `sparkles` crate from the Git repository as a dependency. | [Rust](/bindings/rust/) |
+| Python | `mise run py:build` builds an abi3 wheel for CPython 3.10 and later. | [Python](/bindings/python/) |
+| JVM and Jena | `mise run jvm:build` builds the `sparkles-jena` jar for Java 17 and later. | [JVM](/bindings/jvm/) |
+| Node.js | `mise run node:build` builds the engine, client and common packages. | [Node.js](/bindings/nodejs/) |
+
+## Next steps
+
+The [quickstart](/getting-started/quickstart/) loads a file and runs a query. Before exposing a server beyond loopback, read [security and access control](/guides/security/).

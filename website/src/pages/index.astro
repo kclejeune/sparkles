@@ -1,0 +1,418 @@
+---
+/**
+ * The product landing page at `/`. The docs collection has no root index.mdx,
+ * so this route owns `/`; it shares BaseLayout (head, theme, search, agent
+ * directive) and Header with the docs pages. Every figure on this page comes
+ * from the published benchmark reports in the repository's docs/BENCHMARKS.md
+ * and docs/benchmarks/, and each one links to its report.
+ */
+import BaseLayout from "../layouts/BaseLayout.astro";
+import Header from "../components/Header.astro";
+import Logo from "../components/Logo.astro";
+import { LinkButton } from "../components/ui/link-button";
+import { Tabs, TabItem } from "../components/ui/tabs";
+import Code from "../components/ui/code/Code.astro";
+import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
+import { config } from "virtual:nimbus/config";
+import { withBase } from "@cloudflare/nimbus-docs/runtime";
+
+export const prerender = true;
+
+const href = (path: string) => withBase(path, import.meta.env.BASE_URL);
+const repo = config.github ?? "https://github.com/kclejeune/sparkles";
+
+const quickstart = {
+  cli: `# Build the server and CLI from source
+cargo build --release -p sparkles-server
+export PATH="$PWD/target/release:$PATH"
+
+# Load a Turtle file and query it
+sparkles load --loc ./books books.ttl
+sparkles query --loc ./books --results csv \\
+  'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'`,
+  server: `# Serve it with Fuseki's protocols on :3030
+sparkles serve --data ./data --loc books=./books
+
+# Any SPARQL 1.1 client works
+curl -fsS localhost:3030/books/sparql \\
+  -H 'Accept: text/csv' \\
+  --data-urlencode 'query=ASK { ?s ?p ?o }'`,
+  rust: `use sparkles::Dataset;
+
+let ds = Dataset::open("mydb")?;  // or ::memory()
+ds.load_file("data.ttl.gz")?;     // bulk load
+
+let q = "SELECT ?s ?o { ?s ?p ?o } LIMIT 10";
+for row in &ds.select(q)? {
+    println!("{}", row.get("o").unwrap());
+}`,
+  python: `from sparkles import Dataset
+
+ds = Dataset("mydb")      # Dataset() is in memory
+ds.load(path="data.ttl.gz")
+
+rows = ds.query("SELECT * { ?s ?p ?o } LIMIT 10")
+for row in rows:
+    print(row["s"], row["o"])`,
+};
+
+// Representative published results. Each figure keeps its report's dataset,
+// build and timing contract; the reports record the full method.
+const results = [
+  {
+    value: "3.67 s",
+    label: "Bulk load, 10.5M triples",
+    detail: "QLever 9.35 s, Oxigraph 18.22 s, TDB2 45.70 s",
+    report: "/benchmarks/results/#loading-and-durable-writes",
+  },
+  {
+    value: "4.63 ms",
+    label: "WatDiv geometric mean, 20 templates",
+    detail: "Fluree 6.97 ms, Fuseki 13.6 ms, QLever 17.9 ms",
+    report: "/benchmarks/results/#sparql-queries",
+  },
+  {
+    value: "239 q/s",
+    label: "star-join throughput, 16 clients",
+    detail: "QLever 90, Fluree 22, Fuseki 12, Oxigraph 1.7",
+    report: "/benchmarks/results/#sparql-queries",
+  },
+  {
+    value: "480 s",
+    label: "English DBpedia load, 1.24B triples",
+    detail: "QLever 1,674 s, Fluree 2,919 s",
+    report: "/benchmarks/results/#loading-and-durable-writes",
+  },
+];
+
+const pillars = [
+  {
+    icon: "ph:lightning",
+    title: "SPARQL 1.2 on QLever-style indexes",
+    body: "Seven compressed, sorted quad permutations, 64-bit inline term IDs and a cost-based planner run columnar joins, with streaming execution and disk spill for large results.",
+    href: "/guides/sparql/",
+  },
+  {
+    icon: "ph:plugs-connected",
+    title: "Fuseki protocols and Jena APIs",
+    body: "The server speaks the SPARQL Protocol, the Graph Store Protocol and Fuseki's /$/ admin API, and the JVM binding is a Jena DatasetGraph for Model, RIOT and Txn code.",
+    href: "/guides/server/",
+  },
+  {
+    icon: "ph:tree-structure",
+    title: "Reasoning and validation",
+    body: "Incremental RDFS, OWL 2 RL, Jena rules and Datalog, a concurrent OWL 2 EL classifier, and SHACL 1.2 and ShEx 2.2 as on-demand checks or write-time guards.",
+    href: "/guides/reasoning/",
+  },
+  {
+    icon: "ph:magnifying-glass",
+    title: "Full-text, vector and GeoSPARQL search",
+    body: "BM25 text:query, HNSW vector indexes with embeddings on write, hybrid rank fusion and indexed GeoSPARQL 1.1 joins all run inside ordinary SPARQL patterns.",
+    href: "/guides/search/",
+  },
+  {
+    icon: "ph:git-branch",
+    title: "Incremental views, time travel and branches",
+    body: "Every write is a numbered, durable commit. Read any retained state, stream change feeds, maintain live query results and merge branches with conflict checks.",
+    href: "/guides/time-travel/",
+  },
+  {
+    icon: "ph:code",
+    title: "Embedded in Rust, Python, JVM and Node.js",
+    body: "The engine is a synchronous Rust library. The same planner and storage run in process from Python, Java or Kotlin through Jena, and Node.js or TypeScript.",
+    href: "/bindings/",
+  },
+];
+
+const conformance = [
+  { suite: "SPARQL 1.0", result: "482 / 482" },
+  { suite: "SPARQL 1.1 Query", result: "328 / 328" },
+  { suite: "SPARQL 1.1 Update", result: "157 / 157" },
+  { suite: "SPARQL 1.2", result: "269 / 269" },
+  { suite: "SHACL Core", result: "98 / 98" },
+  { suite: "SHACL-SPARQL", result: "20 / 20" },
+];
+
+const surfaces = [
+  { icon: "ph:terminal-window", label: "CLI", href: "/bindings/cli/" },
+  { icon: "ph:hard-drives", label: "Fuseki server", href: "/guides/server/" },
+  { icon: "ph:gear-six", label: "Rust", href: "/bindings/rust/" },
+  { icon: "ph:file-py", label: "Python", href: "/bindings/python/" },
+  { icon: "ph:coffee", label: "JVM / Jena", href: "/bindings/jvm/" },
+  { icon: "ph:file-ts", label: "Node.js", href: "/bindings/nodejs/" },
+];
+---
+
+<BaseLayout
+  title="Sparkles: a Rust RDF database with QLever-style indexes"
+  description={config.description}
+  markdownUrl="/index.md"
+>
+  <div class="flex min-h-screen flex-col">
+    <Header showSidebar={false} />
+
+    <main id="main-content" tabindex="-1" class="flex-1">
+      {/* ---- Hero ---- */}
+      <section class="sp-hero relative overflow-hidden border-b border-border">
+        <div class="sp-grid pointer-events-none absolute inset-0" aria-hidden="true"></div>
+        <div class="relative mx-auto grid max-w-6xl gap-12 px-4 pt-16 pb-16 sm:px-6 lg:grid-cols-[1.05fr_1fr] lg:items-center lg:pt-24 lg:pb-24">
+          <div>
+            <a
+              href={href("/getting-started/")}
+              class="inline-flex items-center gap-2 rounded-full border border-border bg-card/70 px-3 py-1 text-xs font-medium text-muted-foreground no-underline transition-colors hover:border-border-strong hover:text-foreground"
+            >
+              <span class="size-1.5 rounded-full bg-brand" aria-hidden="true"></span>
+              Experimental · built from source · Apache-2.0
+            </a>
+            <h1 class="sp-title mt-6 text-foreground">
+              The RDF database with <span class="sp-gradient"><span class="whitespace-nowrap">QLever-style</span> speed</span> and Fuseki's protocols
+            </h1>
+            <p class="mt-6 max-w-xl text-[1.0625rem] leading-relaxed text-muted-foreground">
+              Sparkles is a Rust RDF 1.2 and SPARQL 1.2 store. It answers queries from compressed columnar
+              indexes, keeps Apache Jena and Fuseki compatibility, and runs the same engine as a server, a CLI or
+              a library in Rust, Python, the JVM and Node.js.
+            </p>
+            <div class="mt-8 flex flex-wrap items-center gap-3">
+              <LinkButton href={href("/getting-started/quickstart/")} variant="primary" size="lg" icon>
+                Get started
+              </LinkButton>
+              <LinkButton href={href("/benchmarks/")} variant="secondary" size="lg">
+                Benchmarks
+              </LinkButton>
+              <LinkButton href={repo} variant="minimal" size="lg" target="_blank" rel="noopener">
+                <Icon name="ph:github-logo" class="h-4 w-4" />
+                GitHub
+              </LinkButton>
+            </div>
+          </div>
+
+          <div class="sp-terminal min-w-0 rounded-xl border border-border bg-card shadow-lg">
+            <div class="flex items-center gap-1.5 border-b border-border px-4 py-2.5" aria-hidden="true">
+              <span class="size-2.5 rounded-full bg-border-strong"></span>
+              <span class="size-2.5 rounded-full bg-border-strong"></span>
+              <span class="size-2.5 rounded-full bg-border-strong"></span>
+            </div>
+            <div class="sp-snippets p-3 sm:p-4">
+              <Tabs syncKey="sparkles-quickstart">
+                <TabItem label="CLI"><Code code={quickstart.cli} lang="sh" /></TabItem>
+                <TabItem label="Server"><Code code={quickstart.server} lang="sh" /></TabItem>
+                <TabItem label="Rust"><Code code={quickstart.rust} lang="rust" /></TabItem>
+                <TabItem label="Python"><Code code={quickstart.python} lang="python" /></TabItem>
+              </Tabs>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* ---- Benchmark strip ---- */}
+      <section aria-labelledby="results-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
+          <div class="flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <p class="sp-eyebrow">Measured, not claimed</p>
+              <h2 id="results-heading" class="sp-h2 mt-2">Published results against Jena, QLever, Fluree and Oxigraph</h2>
+            </div>
+            <a href={href("/benchmarks/results/#where-sparkles-loses")} class="sp-link text-sm">
+              Where Sparkles loses →
+            </a>
+          </div>
+          <dl class="mt-8 grid gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-2 lg:grid-cols-4">
+            {results.map((r) => (
+              <a href={href(r.report)} class="group flex flex-col bg-card p-6 text-inherit no-underline transition-colors hover:bg-accent/50">
+                <dt class="order-2 mt-2 text-sm font-medium text-foreground">{r.label}</dt>
+                <dd class="order-1 font-mono text-3xl font-semibold tracking-tight text-foreground tabular-nums">{r.value}</dd>
+                <dd class="order-3 mt-1 text-[0.8125rem] leading-snug text-muted-foreground">{r.detail}</dd>
+              </a>
+            ))}
+          </dl>
+          <p class="mt-4 max-w-3xl text-[0.8125rem] leading-relaxed text-muted-foreground">
+            Reference runs use an Intel Core i5-13500 with 16 GiB of RAM and an NVMe SSD. Each engine runs alone
+            with result caches disabled, and answers are checked before timing. Each figure belongs to its linked
+            report's dataset, build and timing contract.
+          </p>
+        </div>
+      </section>
+
+      {/* ---- Capability cards ---- */}
+      <section aria-labelledby="capabilities-heading" class="border-b border-border">
+        <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
+          <p class="sp-eyebrow">One engine</p>
+          <h2 id="capabilities-heading" class="sp-h2 mt-2 max-w-2xl">Standards, speed and versioned data in a single store</h2>
+          <div class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {pillars.map((p) => (
+              <a
+                href={href(p.href)}
+                class="group flex flex-col rounded-xl border border-border bg-card p-6 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
+              >
+                <span class="flex size-9 items-center justify-center rounded-lg bg-brand/10 text-brand">
+                  <Icon name={p.icon} class="size-5" />
+                </span>
+                <h3 class="mt-4 text-base font-semibold leading-snug text-foreground">{p.title}</h3>
+                <p class="mt-2 text-sm leading-relaxed text-muted-foreground">{p.body}</p>
+                <span class="mt-auto pt-4 text-sm font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
+                  Read the guide →
+                </span>
+              </a>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* ---- Conformance + surfaces ---- */}
+      <section aria-labelledby="conformance-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto grid max-w-6xl gap-12 px-4 py-16 sm:px-6 lg:grid-cols-2">
+          <div>
+            <p class="sp-eyebrow">Standards first</p>
+            <h2 id="conformance-heading" class="sp-h2 mt-2">Every W3C SPARQL and SHACL test passes</h2>
+            <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
+              Sparkles runs the W3C suites in its own harness under both eager and streaming execution, and a
+              reference algebra evaluator checks optimized plans. ShEx 2.2, GeoSPARQL 1.1 and Jena's contract tests
+              run beside them.
+            </p>
+            <dl class="mt-6 grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-3">
+              {conformance.map((c) => (
+                <div class="bg-card px-4 py-3">
+                  <dt class="text-xs text-muted-foreground">{c.suite}</dt>
+                  <dd class="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">{c.result}</dd>
+                </div>
+              ))}
+            </dl>
+            <a href={href("/guides/sparql/#standards-conformance")} class="sp-link mt-4 inline-block text-sm">
+              Conformance details →
+            </a>
+          </div>
+          <div>
+            <p class="sp-eyebrow">Every deployment shape</p>
+            <h2 class="sp-h2 mt-2">Same planner, same storage, same answers</h2>
+            <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
+              The core engine has no HTTP dependency. The Fuseki-compatible server, the CLI, the embedded web UI
+              and every language binding call the same public API, so a query plans and answers the same way
+              everywhere it runs.
+            </p>
+            <ul class="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
+              {surfaces.map((s) => (
+                <li>
+                  <a
+                    href={href(s.href)}
+                    class="flex items-center gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5 text-sm font-medium text-foreground no-underline transition-colors hover:border-border-strong"
+                  >
+                    <Icon name={s.icon} class="size-4 text-brand" />
+                    {s.label}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      {/* ---- Status + closing CTA ---- */}
+      <section class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
+        <div class="flex flex-col gap-6 rounded-2xl border border-border bg-card p-8 sm:p-10 lg:flex-row lg:items-center lg:justify-between">
+          <div class="max-w-2xl">
+            <h2 class="sp-h2">Start with a Turtle file and one query</h2>
+            <p class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground">
+              Sparkles has no releases. Its on-disk format, HTTP API, CLI and library APIs can change in any
+              commit, so keep the source data it loads. The quickstart builds the server from source and runs a
+              query locally and over HTTP.
+            </p>
+          </div>
+          <div class="flex shrink-0 flex-wrap gap-3">
+            <LinkButton href={href("/getting-started/quickstart/")} variant="primary" size="lg" icon>Quickstart</LinkButton>
+            <LinkButton href={href("/benchmarks/comparison/")} variant="secondary" size="lg">Compare engines</LinkButton>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="border-t border-border">
+      <div class="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-10 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:px-6">
+        <div class="flex items-center gap-2">
+          <Logo class="h-4 w-5 text-brand" />
+          <span class="font-medium text-foreground">Sparkles</span>
+          <span>· Apache License 2.0</span>
+        </div>
+        <nav aria-label="Footer" class="flex flex-wrap gap-x-5 gap-y-2">
+          <a class="sp-footer-link" href={href("/getting-started/")}>Docs</a>
+          <a class="sp-footer-link" href={href("/guides/")}>Guides</a>
+          <a class="sp-footer-link" href={href("/benchmarks/")}>Benchmarks</a>
+          <a class="sp-footer-link" href={href("/internals/")}>Internals</a>
+          <a class="sp-footer-link" href={href("/llms.txt")}>llms.txt</a>
+          <a class="sp-footer-link" href={repo} target="_blank" rel="noopener">GitHub</a>
+        </nav>
+      </div>
+    </footer>
+  </div>
+</BaseLayout>
+
+<style>
+  .sp-title {
+    font-size: clamp(2.25rem, 1.4rem + 3.4vw, 3.75rem);
+    line-height: 1.05;
+    font-weight: 600;
+    letter-spacing: -0.035em;
+    text-wrap: balance;
+  }
+  .sp-h2 {
+    font-size: 1.5rem;
+    line-height: 2rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--nb-foreground);
+    text-wrap: balance;
+  }
+  .sp-eyebrow {
+    font-family: var(--nb-font-mono);
+    font-size: 0.75rem;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--nb-brand);
+  }
+  .sp-gradient {
+    background: linear-gradient(100deg, var(--nb-brand) 10%, oklch(0.68 0.17 45) 90%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  :global([data-mode="dark"]) .sp-gradient {
+    background-image: linear-gradient(100deg, oklch(0.9 0.12 92) 10%, oklch(0.78 0.15 60) 90%);
+  }
+  .sp-hero {
+    background:
+      radial-gradient(60rem 28rem at 85% -10%, color-mix(in oklch, var(--nb-brand) 14%, transparent), transparent 70%),
+      var(--nb-background);
+  }
+  .sp-grid {
+    background-image:
+      linear-gradient(to right, var(--nb-border) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--nb-border) 1px, transparent 1px);
+    background-size: 48px 48px;
+    mask-image: radial-gradient(ellipse 70% 60% at 50% 0%, black 30%, transparent 75%);
+    opacity: 0.55;
+  }
+  .sp-link {
+    font-weight: 500;
+    color: var(--nb-foreground);
+    text-decoration: none;
+  }
+  .sp-link:hover {
+    color: var(--nb-brand);
+  }
+  .sp-footer-link {
+    color: inherit;
+    text-decoration: none;
+  }
+  .sp-footer-link:hover {
+    color: var(--nb-foreground);
+  }
+  /* The snippet card: code blocks sit flush inside it. */
+  .sp-snippets :global(pre) {
+    margin: 0.75rem 0 0;
+    font-size: 0.8125rem;
+    line-height: 1.6;
+  }
+  .sp-snippets :global([data-nb-tabs-content]) {
+    min-width: 0;
+  }
+</style>
