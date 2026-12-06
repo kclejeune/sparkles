@@ -2494,12 +2494,24 @@ pub struct Saturation {
     /// the last index, untouched, when such a run's build did not patch it, which the
     /// run then compares with the new one
     patch_back: Option<Index>,
-    /// set by a build with an edit that normalized every axiom of a pure OWL 2 EL run,
-    /// whose normalized axioms the run keeps at its end when they fit (item 1254)
+    /// set by a build that normalized every axiom of an eligible pure OWL 2 EL run
+    /// (either a kept run with an edit, or an initial cold incremental-intent
+    /// [`Classifier`] run), whose normalized axioms the run keeps at its end when they
+    /// fit (item 1254)
     norm_retainable: bool,
     /// set while a [`Classifier`] runs this saturation over its held axioms, which hold
     /// no axiom twice, so that keeping the normalized axioms need not check for repeats
     distinct_axioms: bool,
+    /// set while a [`Classifier`] runs this saturation, indicating incremental intent so
+    /// an eligible cold pure-EL run may optionally capture `RetainedNorm` and
+    /// `patch::Counts` when they fit the memory budget
+    incremental_intent: bool,
+    /// set when a cold incremental-intent run built `patch::Counts` for optional cold
+    /// `RetainedNorm` capture, so a saturation memory stop can retry cleanly without them
+    cold_norm_attempted: bool,
+    /// set during a memory-refusal retry of a cold incremental-intent run to suppress
+    /// optional cold `RetainedNorm` + `patch::Counts` capture
+    cold_norm_disabled: bool,
 }
 
 /// Payload transferred from a winning `Stop::Merge` out of `run_once` into `run_merging`.
@@ -5423,7 +5435,9 @@ impl Classifier {
         };
         // the held axioms are distinct, as the table of their counts keeps them
         self.sat.distinct_axioms = true;
+        self.sat.incremental_intent = true;
         let r = run(&mut self.sat, &held, changes, held_bytes);
+        self.sat.incremental_intent = false;
         self.sat.distinct_axioms = false;
         drop((added, removed, held));
         // the changes are applied whether the run ends or not
@@ -5678,6 +5692,9 @@ impl Saturation {
             patch_back: None,
             norm_retainable: false,
             distinct_axioms: false,
+            incremental_intent: false,
+            cold_norm_attempted: false,
+            cold_norm_disabled: false,
         }
     }
 
@@ -9726,6 +9743,8 @@ impl Saturation {
         // later run charges only what it needs beyond that
         let admitted = std::sync::Arc::new(AtomicUsize::new(reused_credit));
         self.reused = false;
+        self.cold_norm_attempted = false;
+        self.cold_norm_disabled = false;
         #[cfg(test)]
         let force_no_track = el_test_hooks::force_no_track();
         #[cfg(not(test))]
@@ -9763,12 +9782,14 @@ impl Saturation {
             attempt,
         );
         if let Err(Error::Memory { .. }) = r
-            && self.reused
+            && (self.reused || self.cold_norm_attempted)
         {
             #[cfg(test)]
-            admission_test::hit(admission_test::Point::KeptRetry {
-                dl_worked: self.dl_worked.load(Ordering::Relaxed),
-            });
+            if self.reused {
+                admission_test::hit(admission_test::Point::KeptRetry {
+                    dl_worked: self.dl_worked.load(Ordering::Relaxed),
+                });
+            }
             // A run that kept contexts passed its budget, which a run that starts again
             // may not: what it keeps of the contexts that nothing reaches any more, and
             // for a run with the Horn rules or Tier D the last index, which it holds
@@ -9776,12 +9797,26 @@ impl Saturation {
             // a run kept by the EL rules alone as well (roadmap item 1263). The run starts
             // again in full with the same rules before a lower tier takes over, so that
             // its answer is that of a run without the kept contexts (roadmap item 753).
+            // The same retry sheds optional cold `RetainedNorm` + `patch::Counts` when
+            // they pushed a cold `Classifier` run past a tight memory cap.
             // That holds for a stop on the budget of exact numeric values too, which
             // counts the kept state as well, and for the work bounds of unrooted Tier D,
             // which include work from the runs that derived the kept contexts.
             // Its charges draw first on what the pool admitted. Whether it passed a bound
             // on derived conclusions, or withdrew a rooted answer, is the new run's to say.
             self.reset_empty();
+            self.cold_norm_attempted = false;
+            self.cold_norm_disabled = true;
+            self.partial_over = false;
+            // A pre-allocation memory refusal on optional kept/cold state never allocated
+            // past `limits.max_memory`; clamp `call_peak` so the fresh retry does not
+            // report a refused estimate above the caller's cap.
+            if let Some(m) = limits.max_memory {
+                call_peak = call_peak.min(m);
+            }
+            if limits.charge.is_some() {
+                call_peak = call_peak.min(admitted.load(Ordering::Relaxed));
+            }
             #[cfg(test)]
             {
                 self.merge.clear();
@@ -12191,9 +12226,15 @@ impl Saturation {
         // only a kept run keeps the state, since a kept run that the state's bytes
         // push past its memory budget starts again as a fresh run, which keeps none
         let el_only_kept = taken.is_empty() && ax.horn.is_none() && ax.dl.is_none();
-        let retainable = delta.is_some_and(|d| {
+        let cold_retain = self.incremental_intent
+            && delta.is_none()
+            && !axioms.is_empty()
+            && !self.cold_norm_disabled
+            && !limits.partial;
+        let retainable = (delta.is_some_and(|d| {
             d.patch && (!d.changes.added.is_empty() || !d.changes.removed.is_empty())
-        }) && dt_free
+        }) || cold_retain)
+            && dt_free
             && !superseded
             && partial.is_empty()
             && el_only_kept
@@ -12382,6 +12423,9 @@ impl Saturation {
             _grown = p.grown;
         } else {
             self.norm_retainable = retainable;
+            if !self.reused && retainable && ix.counts.is_some() {
+                self.cold_norm_attempted = true;
+            }
         }
         if plan_named_domains && ax.horn.is_none() && ax.dl.is_none() {
             let budget = self.interner.ranges.budget.as_ref().expect("build budget");
@@ -13322,7 +13366,12 @@ impl Saturation {
         self.rewritten_excluded = false;
         poll(limits)?;
         self.reused = false;
+        self.cold_norm_attempted = false;
+        let had_changes = changes.is_some();
         let changes = changes.filter(|_| !again);
+        if !had_changes {
+            self.cold_norm_disabled = true;
+        }
         let key = RuleKey {
             el_only: limits.el_only,
             #[cfg(test)]
@@ -18099,6 +18148,7 @@ impl Saturation {
         // again does not, so its memory stop goes back as the error that the kept run's
         // fresh retry takes instead of a partial answer (roadmap item 1254).
         if (self.retained_norm.is_some()
+            || self.cold_norm_attempted
             || prev_taxonomy.is_some()
             || self.retained_coverage.is_some())
             && matches!(halted, Some(Error::Memory { .. }))
@@ -18720,8 +18770,12 @@ impl Saturation {
         if self.split_cfg.is_some() && !with_taxonomy {
             self.leaf_individuals = std::mem::take(&mut ax.individuals);
         }
-        // the normalized axioms that the run keeps at its end, if they fit (item 1254)
-        let retain_norm = std::mem::take(&mut self.norm_retainable) && open.is_none();
+        // the normalized axioms that the run keeps at its end, if they fit (item 1254).
+        // Cold incremental-intent capture is skipped for inconsistent ontologies.
+        let retain_norm = std::mem::take(&mut self.norm_retainable)
+            && open.is_none()
+            && kept_now.is_some_and(|k| k.tier == KeptTier::El)
+            && (self.reused || consistent);
         #[cfg(test)]
         let retain_norm = retain_norm && self.split_cfg.is_none();
         let mut norm_src = retain_norm.then(|| (std::mem::take(&mut ax), visible_named_classes));
@@ -19168,33 +19222,34 @@ impl Saturation {
                 built = Err(taxonomy::Halt::Memory(0));
             }
         }
+        let has_norm_or_counts = self.retained_norm.is_some()
+            || self.index.as_ref().is_some_and(|ix| ix.counts.is_some());
         if matches!(built, Err(taxonomy::Halt::Memory(_)))
             && !is_partial
-            && (!self.el_deps.is_empty() || self.retained_coverage.is_some())
+            && (!self.el_deps.is_empty() || self.retained_coverage.is_some() || has_norm_or_counts)
         {
-            // Optional incremental EL dependency metadata and coverage caches must never
-            // prevent taxonomy construction from finishing under a tight memory cap or
-            // shared pool.
+            // Optional incremental EL dependency metadata, coverage caches, and retained
+            // normalization/index-patch counts must never prevent taxonomy construction
+            // from finishing under a tight memory cap or shared pool.
             let freed_cov = self.retained_coverage.take().map_or(0, |c| c.bytes());
             let mut freed_deps = 0usize;
-            let mut freed_norm = 0usize;
             if !self.el_deps.is_empty() {
                 #[cfg(test)]
                 el_test_hooks::hit_taxonomy_shed();
                 freed_deps = self.el_deps.bytes();
                 self.el_deps.clear();
                 self.entangled = true;
-                // a run without its tracked EL dependencies starts again next time, so the
-                // normalized axioms it kept go too (roadmap item 1254), whose bytes the
-                // retained size counts with the index
-                let kept = self.retained_norm.take();
-                let counts = self.index.as_mut().and_then(|ix| ix.counts.take());
-                #[cfg(test)]
-                let kept = kept.filter(|_| self.split_answer.is_none());
-                freed_norm = kept
-                    .map_or(0, |r| r.bytes())
-                    .saturating_add(counts.map_or(0, |c| c.bytes()));
             }
+            // a run without its tracked EL dependencies starts again next time, and
+            // optional retained normalization/index-patch counts are sheddable under
+            // tight memory caps (roadmap item 1254)
+            let kept = self.retained_norm.take();
+            let counts = self.index.as_mut().and_then(|ix| ix.counts.take());
+            #[cfg(test)]
+            let kept = kept.filter(|_| self.split_answer.is_none());
+            let freed_norm = kept
+                .map_or(0, |r| r.bytes())
+                .saturating_add(counts.map_or(0, |c| c.bytes()));
             post_drop_held = post_drop_held
                 .saturating_sub(freed_cov)
                 .saturating_sub(freed_deps)
@@ -19231,7 +19286,12 @@ impl Saturation {
             }
         })?;
         if let Some(ret) = maybe_ret {
-            post_drop_held = post_drop_held.saturating_add(ret.bytes());
+            let extra_ret = if ret.caches(&taxonomy) {
+                ret.table_bytes()
+            } else {
+                ret.bytes()
+            };
+            post_drop_held = post_drop_held.saturating_add(extra_ret);
             self.retained_taxonomy = Some(ret);
         }
         stats.memory = post_drop_held.saturating_add(tax_bytes);

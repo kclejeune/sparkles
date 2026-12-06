@@ -1252,24 +1252,44 @@ fn the_property_closure_is_bounded_by_the_memory_limit() {
 
 #[test]
 fn the_estimate_bounds_the_run_with_its_taxonomy() {
-    // the peak a run reports is the most it counted, the taxonomy included, so a budget
-    // of that much lets the same run end and one byte less stops it
+    // the peak a one-shot run reports is the most it counted, the taxonomy included, so a
+    // budget of that much lets the same run end and one byte less stops it
     let axioms = large_ontology(3000);
+    let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
     let limits = Limits {
         threads: 1,
         ..Limits::default()
     };
-    let stats = Classifier::of(&axioms).classify(&limits).unwrap().stats;
+    let stats = Saturation::new()
+        .classify(&kinds, None, &limits)
+        .unwrap()
+        .stats;
     assert!(stats.peak_memory >= stats.memory);
     let used = stats.peak_memory;
     let at = |max_memory| Limits {
         max_memory: Some(max_memory),
         ..limits.clone()
     };
-    Classifier::of(&axioms).classify(&at(used)).unwrap();
-    match Classifier::of(&axioms).classify(&at(used - 1)).unwrap_err() {
+    Saturation::new().classify(&kinds, None, &at(used)).unwrap();
+    match Saturation::new()
+        .classify(&kinds, None, &at(used - 1))
+        .unwrap_err()
+    {
         Error::Memory { limit, used: u } => assert!(u > limit, "{u} <= {limit}"),
         e => panic!("{e:?}"),
+    }
+    // An incremental-intent Classifier sheds optional cold RetainedNorm + patch::Counts
+    // under a tight cap below its unconstrained peak and still stops below the mandatory
+    // peak.
+    let c_warm = Classifier::of(&axioms).classify(&limits).unwrap().stats;
+    let c_shed = Classifier::of(&axioms)
+        .classify(&at(c_warm.peak_memory - 1))
+        .unwrap()
+        .stats;
+    assert!(c_shed.peak_memory < c_warm.peak_memory);
+    match Classifier::of(&axioms).classify(&at(used - 1)) {
+        Err(Error::Memory { limit, used: u }) => assert!(u > limit, "{u} <= {limit}"),
+        other => panic!("expected memory error below mandatory peak, got {other:?}"),
     }
 }
 

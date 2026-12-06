@@ -14,11 +14,14 @@
 use super::super::Saturation;
 use super::super::index::{Ex, Node as Ix, TOP};
 use super::super::{hash_table_size, next_hash_table_bytes};
-use super::{BOTTOM_NODE, GREEDY_MAX, Halt, NONE, Node, POLL_EVERY, TOP_NODE, Taxonomy, joined};
+use super::{
+    BOTTOM_NODE, GREEDY_MAX, Halt, NONE, Node, POLL_EVERY, TOP_NODE, Taxonomy, TaxonomyData, joined,
+};
 use crate::model::Class;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::hash::Hash;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Floor on the number of affected classes permitted in incremental patching before
@@ -245,14 +248,41 @@ pub(in crate::classify) struct RetainedTaxonomy {
     /// Sorted named subsumers of `owl:Thing` (excluding `TOP`), both visible and hidden,
     /// used to verify `TOP` stability in O(|top_subs|).
     top_subs: Vec<Ex>,
-    /// Physical retained heap bytes.
+    /// Cached immutable public taxonomy snapshot matching the current integer tables,
+    /// shared in O(1) on zero-change incremental edits.
+    cached: Option<Arc<TaxonomyData>>,
+    /// Estimated heap bytes of `cached` (`0` when `cached` is `None`).
+    cached_bytes: usize,
+    /// Physical retained heap bytes (integer tables plus `cached_bytes`).
     bytes: usize,
 }
 
 impl RetainedTaxonomy {
-    /// Physical heap bytes retained by this incremental taxonomy cache.
+    /// Physical heap bytes retained by this incremental taxonomy cache, including any
+    /// cached immutable [`Taxonomy`] snapshot it keeps alive between runs.
     pub(in crate::classify) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Physical heap bytes of the compact integer tables alone, excluding any cached
+    /// immutable [`Taxonomy`] snapshot shared with the returned [`Taxonomy`].
+    pub(in crate::classify) fn table_bytes(&self) -> usize {
+        self.bytes.saturating_sub(self.cached_bytes)
+    }
+
+    /// Estimated heap bytes of the cached immutable [`Taxonomy`] snapshot, or `0` when
+    /// none is cached.
+    #[cfg(test)]
+    pub(in crate::classify) fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+
+    /// Whether this retained taxonomy currently shares its cached immutable snapshot with
+    /// `tax`.
+    pub(in crate::classify) fn caches(&self, tax: &Taxonomy) -> bool {
+        self.cached
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &tax.inner))
     }
 
     /// Number of visible met classes stored in this retained taxonomy.
@@ -262,6 +292,7 @@ impl RetainedTaxonomy {
 
     fn compute_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>()
+            .saturating_add(self.cached_bytes)
             .saturating_add(
                 self.classes
                     .capacity()
@@ -317,13 +348,14 @@ impl RetainedTaxonomy {
     pub(super) fn capture(
         k: &Saturation,
         classes_in: &[(&Class, Ex)],
-        nodes: &[Node],
-        at: &[(u32, u32)],
+        inner: &Arc<TaxonomyData>,
         top_subs: Vec<Ex>,
         live_bytes: usize,
         stop: &(dyn Fn() -> bool + Sync),
         budget: &dyn Fn(usize) -> bool,
     ) -> Result<Option<Self>, Halt> {
+        let nodes = &inner.nodes;
+        let at = &inner.at;
         let n = classes_in.len();
         let num_nodes = nodes.len();
         let mut links = 0usize;
@@ -338,6 +370,7 @@ impl RetainedTaxonomy {
             member_slots = member_slots.saturating_add(nd.classes.len().saturating_sub(prefix));
             links = links.saturating_add(nd.parents.len());
         }
+        let cached_bytes = inner.estimated_bytes();
         let est = std::mem::size_of::<Self>()
             .saturating_add(n.saturating_mul(std::mem::size_of::<(u32, Ex)>()))
             .saturating_add(k.interner.len().saturating_mul(std::mem::size_of::<u32>()))
@@ -415,13 +448,15 @@ impl RetainedTaxonomy {
             node_children,
             at: at_copy,
             top_subs,
+            cached: Some(Arc::clone(inner)),
+            cached_bytes,
             bytes: 0,
         };
         ret.bytes = ret.compute_bytes();
         debug_assert!(
-            ret.bytes <= est,
-            "RetainedTaxonomy::capture allocated {} bytes > admitted estimate {est}",
-            ret.bytes
+            ret.table_bytes() <= est,
+            "RetainedTaxonomy::capture allocated {} table bytes > admitted estimate {est}",
+            ret.table_bytes()
         );
         Ok(Some(ret))
     }
@@ -559,12 +594,30 @@ impl RetainedTaxonomy {
             return Ok(None);
         }
 
-        // Zero-change fast path: materialize directly from retained tables.
+        // Zero-change fast path: share the cached immutable `Taxonomy` in O(1) without
+        // rematerializing nodes, falling back to `materialize` only if no snapshot is cached.
         if dirty_named.is_empty() && added_classes.is_empty() && removed_classes.is_empty() {
             meter.free_vec(added_classes);
             meter.free_vec(removed_classes);
             meter.free_vec(dirty_named);
+            if let Some(cached) = &self.cached {
+                #[cfg(test)]
+                super::super::retained_norm::TAXONOMY_ZERO_CHANGE_REUSES
+                    .with(|c| c.set(c.get() + 1));
+                return Ok(Some((
+                    Taxonomy::from_arc(Arc::clone(cached)),
+                    self.cached_bytes,
+                )));
+            }
             return self.materialize(k, threads, stop, &meter).map(Some);
+        }
+        // Release our handle to the previous immutable snapshot before patching tables so
+        // callers holding an older `Taxonomy` stay unmutated and peak memory never overlaps
+        // two materialized snapshots inside `RetainedTaxonomy`.
+        if self.cached.take().is_some() {
+            let old_cached = std::mem::take(&mut self.cached_bytes);
+            self.bytes = self.bytes.saturating_sub(old_cached);
+            meter.free(old_cached);
         }
         if self.node_of_ex.len() < exprs {
             meter.resize_vec(&mut self.node_of_ex, exprs, NONE)?;
@@ -1262,7 +1315,7 @@ impl RetainedTaxonomy {
     /// admitting the output bytes, index vector, and multi-chunk `joined` overlap against
     /// `meter` (which already holds `self.bytes()`) before allocating `Node`s.
     fn materialize(
-        &self,
+        &mut self,
         k: &Saturation,
         threads: usize,
         stop: &(dyn Fn() -> bool + Sync),
@@ -1278,6 +1331,7 @@ impl RetainedTaxonomy {
             .saturating_add(crate::vocab::OWL_NOTHING.len());
         let links: usize = self.node_parents.iter().map(Vec::len).sum();
         let tax_bytes = std::mem::size_of::<Taxonomy>()
+            .saturating_add(std::mem::size_of::<TaxonomyData>())
             .saturating_add(num_nodes.saturating_mul(std::mem::size_of::<Node>()))
             .saturating_add(
                 self.classes
@@ -1382,16 +1436,19 @@ impl RetainedTaxonomy {
         }
         debug_assert!(parts.len() <= 1 || joined_overlap > 0);
         let nodes = joined(parts);
-        let at = self.at.clone();
+        let mut at = Vec::with_capacity(self.at.len());
+        at.extend_from_slice(&self.at);
         meter.free(ids_bytes.saturating_add(joined_overlap));
-        Ok((
-            Taxonomy {
-                nodes,
-                at,
-                memory: None,
-            },
-            tax_bytes,
-        ))
+        let inner = Arc::new(TaxonomyData { nodes, at });
+        debug_assert!(
+            inner.estimated_bytes() <= tax_bytes,
+            "materialize allocated {} bytes > admitted {tax_bytes}",
+            inner.estimated_bytes()
+        );
+        self.cached = Some(Arc::clone(&inner));
+        self.cached_bytes = tax_bytes;
+        self.bytes = self.bytes.saturating_add(tax_bytes);
+        Ok((Taxonomy::from_arc(inner), tax_bytes))
     }
 }
 

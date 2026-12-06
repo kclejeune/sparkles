@@ -23,51 +23,18 @@ pub struct Node {
     pub children: Vec<usize>,
 }
 
-/// The inferred class hierarchy. Node 0 holds `owl:Thing` and the classes equivalent to
-/// it, node 1 holds `owl:Nothing` and the unsatisfiable classes. The other nodes are
-/// sorted by their first class. The bottom node has no parents or children: every
-/// class is its superclass. In an inconsistent ontology every class, `owl:Thing`
-/// included, is in the bottom node and node 0 is empty.
-#[derive(Clone, Debug)]
-pub struct Taxonomy {
-    nodes: Vec<Node>,
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TaxonomyData {
+    pub(super) nodes: Vec<Node>,
     /// the node and the place in it of each class of the signature, in the order of
     /// their IRIs, which [`Taxonomy::node_of`] searches by the names the nodes hold
-    at: Vec<(u32, u32)>,
-    memory: Option<std::sync::Arc<sparkles_budget::MemoryLease>>,
+    pub(super) at: Vec<(u32, u32)>,
 }
 
-impl PartialEq for Taxonomy {
-    fn eq(&self, other: &Self) -> bool {
-        self.nodes == other.nodes && self.at == other.at
-    }
-}
-
-impl Eq for Taxonomy {}
-
-pub const TOP_NODE: usize = 0;
-/// The direct parents the greedy reduction finds before it marks instead.
-const GREEDY_MAX: usize = 32;
-/// The classes between two polls of the run's deadline and cancellation.
-const POLL_EVERY: usize = 4096;
-pub const BOTTOM_NODE: usize = 1;
-
-impl Taxonomy {
-    #[doc(hidden)]
-    pub fn keep_memory(&mut self, memory: Option<std::sync::Arc<sparkles_budget::MemoryLease>>) {
-        self.memory = memory;
-    }
-
-    /// The sorted IRI lookup table `(node_index, class_index_in_node)` for persistence.
-    #[doc(hidden)]
-    pub fn lookup_entries(&self) -> &[(u32, u32)] {
-        &self.at
-    }
-
-    /// Estimated retained heap bytes of this taxonomy's nodes, class IRIs, links and
-    /// lookup table.
-    pub fn estimated_bytes(&self) -> usize {
+impl TaxonomyData {
+    pub(super) fn estimated_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Taxonomy>()
+            .saturating_add(std::mem::size_of::<TaxonomyData>())
             .saturating_add(
                 self.nodes
                     .capacity()
@@ -103,6 +70,67 @@ impl Taxonomy {
                 );
         }
         bytes
+    }
+}
+
+/// The inferred class hierarchy. Node 0 holds `owl:Thing` and the classes equivalent to
+/// it, node 1 holds `owl:Nothing` and the unsatisfiable classes. The other nodes are
+/// sorted by their first class. The bottom node has no parents or children: every
+/// class is its superclass. In an inconsistent ontology every class, `owl:Thing`
+/// included, is in the bottom node and node 0 is empty.
+#[derive(Clone, Debug)]
+pub struct Taxonomy {
+    inner: std::sync::Arc<TaxonomyData>,
+    memory: Option<std::sync::Arc<sparkles_budget::MemoryLease>>,
+}
+
+impl PartialEq for Taxonomy {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner) || self.inner == other.inner
+    }
+}
+
+impl Eq for Taxonomy {}
+
+pub const TOP_NODE: usize = 0;
+/// The direct parents the greedy reduction finds before it marks instead.
+const GREEDY_MAX: usize = 32;
+/// The classes between two polls of the run's deadline and cancellation.
+const POLL_EVERY: usize = 4096;
+pub const BOTTOM_NODE: usize = 1;
+
+impl Taxonomy {
+    pub(super) fn from_arc(inner: std::sync::Arc<TaxonomyData>) -> Self {
+        Self {
+            inner,
+            memory: None,
+        }
+    }
+
+    fn from_parts_unchecked(nodes: Vec<Node>, at: Vec<(u32, u32)>) -> Self {
+        Self::from_arc(std::sync::Arc::new(TaxonomyData { nodes, at }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_storage(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    #[doc(hidden)]
+    pub fn keep_memory(&mut self, memory: Option<std::sync::Arc<sparkles_budget::MemoryLease>>) {
+        self.memory = memory;
+    }
+
+    /// The sorted IRI lookup table `(node_index, class_index_in_node)` for persistence.
+    #[doc(hidden)]
+    pub fn lookup_entries(&self) -> &[(u32, u32)] {
+        &self.inner.at
+    }
+
+    /// Estimated retained heap bytes of this taxonomy's nodes, class IRIs, links and
+    /// lookup table.
+    pub fn estimated_bytes(&self) -> usize {
+        self.inner.estimated_bytes()
     }
 
     /// Reconstruct a [`Taxonomy`] from persisted nodes and lookup entries, checking every
@@ -390,48 +418,48 @@ impl Taxonomy {
             }
         }
 
-        Ok(Ok(Self {
-            nodes,
-            at,
-            memory: None,
-        }))
+        Ok(Ok(Self::from_parts_unchecked(nodes, at)))
     }
 
     pub fn nodes(&self) -> &[Node] {
-        &self.nodes
+        &self.inner.nodes
     }
 
     pub fn node(&self, i: usize) -> &Node {
-        &self.nodes[i]
+        &self.inner.nodes[i]
     }
 
     pub fn top(&self) -> &Node {
-        &self.nodes[TOP_NODE]
+        &self.inner.nodes[TOP_NODE]
     }
 
     pub fn bottom(&self) -> &Node {
-        &self.nodes[BOTTOM_NODE]
+        &self.inner.nodes[BOTTOM_NODE]
     }
 
     /// The node of a class of the signature, `owl:Thing` or `owl:Nothing`.
     pub fn node_of(&self, c: &Class) -> Option<usize> {
         match c.as_str() {
-            vocab::OWL_THING if self.nodes[TOP_NODE].classes.is_empty() => Some(BOTTOM_NODE),
+            vocab::OWL_THING if self.inner.nodes[TOP_NODE].classes.is_empty() => Some(BOTTOM_NODE),
             vocab::OWL_THING => Some(TOP_NODE),
             vocab::OWL_NOTHING => Some(BOTTOM_NODE),
             iri => self
+                .inner
                 .at
                 .binary_search_by(|&(n, k)| {
-                    self.nodes[n as usize].classes[k as usize].as_str().cmp(iri)
+                    self.inner.nodes[n as usize].classes[k as usize]
+                        .as_str()
+                        .cmp(iri)
                 })
                 .ok()
-                .map(|i| self.at[i].0 as usize),
+                .map(|i| self.inner.at[i].0 as usize),
         }
     }
 
     /// The classes of the signature, `owl:Thing` and `owl:Nothing` left out.
     pub fn classes(&self) -> impl Iterator<Item = &Class> {
-        self.nodes
+        self.inner
+            .nodes
             .iter()
             .flat_map(|n| n.classes.iter())
             .filter(|c| !matches!(c.as_str(), vocab::OWL_THING | vocab::OWL_NOTHING))
@@ -451,17 +479,20 @@ impl Taxonomy {
 
     /// The classes equivalent to a class, itself included.
     pub fn equivalents(&self, c: &Class) -> &[Class] {
-        self.node_of(c).map_or(&[], |n| &self.nodes[n].classes)
+        self.node_of(c)
+            .map_or(&[], |n| &self.inner.nodes[n].classes)
     }
 
     /// The nodes of a class's direct superclasses.
     pub fn parents(&self, c: &Class) -> &[usize] {
-        self.node_of(c).map_or(&[], |n| &self.nodes[n].parents)
+        self.node_of(c)
+            .map_or(&[], |n| &self.inner.nodes[n].parents)
     }
 
     /// The nodes of a class's direct subclasses.
     pub fn children(&self, c: &Class) -> &[usize] {
-        self.node_of(c).map_or(&[], |n| &self.nodes[n].children)
+        self.node_of(c)
+            .map_or(&[], |n| &self.inner.nodes[n].children)
     }
 
     /// The nodes above a node, the node itself left out, sorted.
@@ -500,10 +531,10 @@ impl Taxonomy {
 
     fn walk(&self, n: usize, next: impl Fn(&Node) -> &Vec<usize>) -> Vec<usize> {
         let mut seen = BTreeSet::new();
-        let mut stack: Vec<usize> = next(&self.nodes[n]).clone();
+        let mut stack: Vec<usize> = next(&self.inner.nodes[n]).clone();
         while let Some(x) = stack.pop() {
             if seen.insert(x) {
-                stack.extend(next(&self.nodes[x]).iter().copied());
+                stack.extend(next(&self.inner.nodes[x]).iter().copied());
             }
         }
         seen.into_iter().collect()
@@ -521,7 +552,7 @@ impl Taxonomy {
         // final output Vec slot.
         const SEEN_SLOT_BYTES: u64 = 64;
         let mut seen = BTreeSet::new();
-        let initial = next(&self.nodes[n]);
+        let initial = next(&self.inner.nodes[n]);
         let mut steps = 0usize;
         poll()?;
         if !initial.is_empty() {
@@ -543,7 +574,7 @@ impl Taxonomy {
             if !seen.contains(&x) {
                 charge(SEEN_SLOT_BYTES)?;
                 seen.insert(x);
-                let neighbors = next(&self.nodes[x]);
+                let neighbors = next(&self.inner.nodes[x]);
                 for &id in neighbors {
                     if steps.is_multiple_of(WALK_POLL) {
                         poll()?;
@@ -573,7 +604,7 @@ impl Taxonomy {
     /// that ELK and ROBOT write for a taxonomy.
     pub fn axioms(&self) -> Vec<Axiom> {
         let mut out = Vec::new();
-        for (i, n) in self.nodes.iter().enumerate() {
+        for (i, n) in self.inner.nodes.iter().enumerate() {
             if n.classes.len() > 1 {
                 out.push(Axiom::equivalent_classes(
                     n.classes.iter().map(|c| ClassExpression::Class(c.clone())),
@@ -586,7 +617,7 @@ impl Taxonomy {
                 continue;
             };
             for &p in &n.parents {
-                if let Some(q) = self.nodes[p].classes.first() {
+                if let Some(q) = self.inner.nodes[p].classes.first() {
                     out.push(Axiom::sub_class_of(rep.clone(), q.clone()));
                 }
             }
@@ -673,8 +704,8 @@ pub(super) fn build_with_retained(
             .map(|i| (BOTTOM_NODE as u32, i + 2))
             .collect();
         return Ok((
-            Taxonomy {
-                nodes: vec![
+            Taxonomy::from_parts_unchecked(
+                vec![
                     Node {
                         classes: Vec::new(),
                         parents: Vec::new(),
@@ -687,8 +718,7 @@ pub(super) fn build_with_retained(
                     },
                 ],
                 at,
-                memory: None,
-            },
+            ),
             bytes,
             None,
         ));
@@ -969,29 +999,13 @@ pub(super) fn build_with_retained(
     }
     debug_assert!(children_ascend(&nodes));
     drop(subs);
+    let inner = std::sync::Arc::new(TaxonomyData { nodes, at });
     let retained = if retain && !close {
-        RetainedTaxonomy::capture(
-            k,
-            &classes,
-            &nodes,
-            &at,
-            retained_top_subs,
-            bytes,
-            stop,
-            budget,
-        )?
+        RetainedTaxonomy::capture(k, &classes, &inner, retained_top_subs, bytes, stop, budget)?
     } else {
         None
     };
-    Ok((
-        Taxonomy {
-            nodes,
-            at,
-            memory: None,
-        },
-        bytes,
-        retained,
-    ))
+    Ok((Taxonomy::from_arc(inner), bytes, retained))
 }
 
 /// Pushes `item` onto `v`, admitting any capacity growth against `budget` before
@@ -2004,22 +2018,15 @@ pub(super) fn build_inconsistent(
         },
     ];
     debit.transfer(bytes);
-    Ok((
-        Taxonomy {
-            nodes,
-            at,
-            memory: None,
-        },
-        bytes,
-    ))
+    Ok((Taxonomy::from_parts_unchecked(nodes, at), bytes))
 }
 
 /// Exact retained heap bytes of a built [`Taxonomy`].
 #[cfg(test)]
 pub(super) fn taxonomy_owned_bytes(t: &Taxonomy) -> usize {
-    let mut bytes = t.nodes.capacity() * std::mem::size_of::<Node>()
-        + t.at.capacity() * std::mem::size_of::<(u32, u32)>();
-    for n in &t.nodes {
+    let mut bytes = t.inner.nodes.capacity() * std::mem::size_of::<Node>()
+        + t.inner.at.capacity() * std::mem::size_of::<(u32, u32)>();
+    for n in &t.inner.nodes {
         bytes = bytes
             .saturating_add(n.classes.capacity() * std::mem::size_of::<Class>())
             .saturating_add(n.parents.capacity() * std::mem::size_of::<usize>())
@@ -2463,11 +2470,7 @@ pub(super) fn build_from_rows(
     debug_assert!(children_ascend(&nodes));
     drop(parents_hdr_debit);
 
-    let tax = Taxonomy {
-        nodes,
-        at,
-        memory: None,
-    };
+    let tax = Taxonomy::from_parts_unchecked(nodes, at);
     let owned = taxonomy_owned_bytes(&tax);
     // Settle any minor capacity discrepancy between exact `owned` and `tax_debit.bytes`.
     if owned > tax_debit.bytes {

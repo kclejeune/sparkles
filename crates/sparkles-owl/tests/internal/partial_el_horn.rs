@@ -169,6 +169,7 @@ fn polls_of(ax: &[Axiom], threads: usize, el_only: bool) -> usize {
         .classify(&Limits {
             threads,
             el_only,
+            partial: true,
             cancelled: Some(Arc::new(move || {
                 p.fetch_add(1, Ordering::Relaxed);
                 false
