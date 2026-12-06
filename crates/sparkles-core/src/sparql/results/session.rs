@@ -3,7 +3,8 @@
 
 use super::cache::FormatCache;
 use super::encode::{
-    Csv, Json, SizeLimit, Tsv, Xml, json_escape_len, text_key_as_term_ref, with_inline_term_ref,
+    Csv, Json, SizeLimit, Tsv, WireFormat, Xml, json_escape_len, text_key_as_term_ref,
+    with_inline_term_ref,
 };
 use super::rowout::{
     Explicit, FIRST_MARKS, LEDGER_MARK_BYTES, MARK_BYTES, OUTPUT_BUFFER, write_buffered_counted,
@@ -19,7 +20,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::jena_formats::{JenaFormat, RdfWriter, ThriftResults};
 use crate::sparql::ctx::{Ctx, OwnedCharge};
-use crate::sparql::cursor::{DecodedBatch, TermCache};
+use crate::sparql::cursor::{DecodedBatch, TermCache, WireBatchCache, WireDecodedBatch};
 use crate::sparql::{CursorStats, GraphBatch, GraphCursor, QueryBatch, QueryCursor};
 use oxrdf::Quad;
 use parking_lot::Mutex;
@@ -146,8 +147,9 @@ impl<W: Write + Send + 'static> CursorWriter<W> {
 }
 
 struct PendingSelectBatch {
-    // Drop the term cache before the batch backing, and both before the cursor.
+    // Drop the term/wire cache before the batch backing, and both before the cursor.
     cache: Option<TermCache>,
+    wire: Option<WireBatchCache>,
     batch: QueryBatch,
     next_row: usize,
     end_row: usize,
@@ -172,6 +174,16 @@ enum SelectState {
 }
 
 impl SelectState {
+    fn wire_format(&self) -> Option<WireFormat> {
+        match self {
+            SelectState::Tsv(_) => Some(WireFormat::Tsv),
+            SelectState::Csv(_) => Some(WireFormat::Csv),
+            SelectState::Json(_) => Some(WireFormat::Json),
+            SelectState::Xml(_) => Some(WireFormat::Xml),
+            SelectState::Pending { .. } | SelectState::Thrift | SelectState::Native { .. } => None,
+        }
+    }
+
     fn cache(&self) -> Option<&FormatCache<'static>> {
         match self {
             SelectState::Tsv(enc) => Some(enc.cache()),
@@ -333,14 +345,14 @@ impl SelectWriter {
                     let Some(batch) = self.cursor.next_batch_at_most(self.remaining)? else {
                         break;
                     };
-                    let cache = if self.state.cache().is_some() {
-                        None
-                    } else {
-                        batch.term_cache()?
+                    let (cache, wire) = match self.state.wire_format() {
+                        Some(fmt) => (None, batch.wire_cache(fmt)?),
+                        None => (batch.term_cache()?, None),
                     };
                     let end_row = batch.len().min(self.remaining);
                     let pending = PendingSelectBatch {
                         cache,
+                        wire,
                         batch,
                         next_row: 0,
                         end_row,
@@ -406,30 +418,58 @@ impl SelectWriter {
                 let width = self.cursor.variables().len();
                 if let Some(PendingSelectBatch {
                     cache,
+                    wire,
                     batch,
                     next_row,
                     end_row,
                 }) = self.pending.take()
                 {
                     let decoded = cache.map(|c| DecodedBatch::new(&batch, c));
-                    let mut rows = match CursorRows::new(
-                        &self.cursor,
-                        &batch,
-                        decoded.as_ref(),
-                        &mut row_charge,
-                        end_row,
-                    ) {
-                        Ok(rows) => rows,
-                        Err(error) if is_memory_budget(&error) && self.state.release_cache() => {
-                            CursorRows::new(
-                                &self.cursor,
-                                &batch,
-                                decoded.as_ref(),
-                                &mut row_charge,
-                                end_row,
-                            )?
+                    let wire_decoded = wire.map(|w| WireDecodedBatch::new(&batch, w));
+                    let mut rows = if let Some(w) = wire_decoded.as_ref() {
+                        match CursorRows::new_wire(
+                            &self.cursor,
+                            &batch,
+                            Some(w),
+                            &mut row_charge,
+                            end_row,
+                        ) {
+                            Ok(rows) => rows,
+                            Err(error)
+                                if is_memory_budget(&error) && self.state.release_cache() =>
+                            {
+                                CursorRows::new_wire(
+                                    &self.cursor,
+                                    &batch,
+                                    Some(w),
+                                    &mut row_charge,
+                                    end_row,
+                                )?
+                            }
+                            Err(error) => return Err(error),
                         }
-                        Err(error) => return Err(error),
+                    } else {
+                        match CursorRows::new(
+                            &self.cursor,
+                            &batch,
+                            decoded.as_ref(),
+                            &mut row_charge,
+                            end_row,
+                        ) {
+                            Ok(rows) => rows,
+                            Err(error)
+                                if is_memory_budget(&error) && self.state.release_cache() =>
+                            {
+                                CursorRows::new(
+                                    &self.cursor,
+                                    &batch,
+                                    decoded.as_ref(),
+                                    &mut row_charge,
+                                    end_row,
+                                )?
+                            }
+                            Err(error) => return Err(error),
+                        }
                     };
                     let mut explicit = Explicit::new(&mut *out);
                     for i in next_row..end_row {
@@ -443,6 +483,7 @@ impl SelectWriter {
                         self.remaining -= 1;
                     }
                     drop(rows);
+                    drop(wire_decoded);
                     drop(decoded);
                     drop(batch);
                 }
@@ -450,38 +491,47 @@ impl SelectWriter {
                     let send_left = self.send.map(|_| self.remaining);
                     let mut left = self.remaining;
                     let state = &mut self.state;
-                    let remaining = if state.cache().is_some() {
-                        while left > 0 {
-                            let Some(batch) = self.cursor.next_batch_at_most(left)? else {
-                                break;
-                            };
-                            let len = batch.len().min(left);
-                            let mut rows = match CursorRows::new(
-                                &self.cursor,
-                                &batch,
-                                None,
-                                &mut row_charge,
-                                len,
-                            ) {
-                                Ok(rows) => rows,
-                                Err(error) if is_memory_budget(&error) && state.release_cache() => {
-                                    CursorRows::new(
-                                        &self.cursor,
-                                        &batch,
-                                        None,
-                                        &mut row_charge,
-                                        len,
-                                    )?
+                    let remaining = if let Some(fmt) = state.wire_format() {
+                        self.cursor.for_each_wire_decoded(
+                            send_left,
+                            fmt,
+                            |cursor, batch, wire| {
+                                let len = batch.len().min(left);
+                                let mut rows = match CursorRows::new_wire(
+                                    cursor,
+                                    batch,
+                                    wire,
+                                    &mut row_charge,
+                                    len,
+                                ) {
+                                    Ok(rows) => rows,
+                                    Err(error)
+                                        if is_memory_budget(&error) && state.release_cache() =>
+                                    {
+                                        CursorRows::new_wire(
+                                            cursor,
+                                            batch,
+                                            wire,
+                                            &mut row_charge,
+                                            len,
+                                        )?
+                                    }
+                                    Err(error) => return Err(error),
+                                };
+                                let mut explicit = Explicit::new(&mut *out);
+                                for i in 0..len {
+                                    write_batch_select_row(
+                                        state,
+                                        &mut rows,
+                                        i,
+                                        &mut explicit,
+                                        width,
+                                    )?;
                                 }
-                                Err(error) => return Err(error),
-                            };
-                            let mut explicit = Explicit::new(&mut *out);
-                            for i in 0..len {
-                                write_batch_select_row(state, &mut rows, i, &mut explicit, width)?;
-                            }
-                            left -= len;
-                        }
-                        left
+                                left -= len;
+                                Ok(())
+                            },
+                        )?
                     } else {
                         self.cursor
                             .for_each_decoded(send_left, |cursor, batch, decoded| {
@@ -581,20 +631,31 @@ impl SelectWriter {
     ) -> Result<bool> {
         let PendingSelectBatch {
             cache,
+            wire,
             batch,
             next_row,
             end_row,
         } = pending;
         let width = self.cursor.variables().len();
         let decoded = cache.map(|c| DecodedBatch::new(&batch, c));
-        let mut rows =
+        let wire_decoded = wire.map(|w| WireDecodedBatch::new(&batch, w));
+        let mut rows = if let Some(w) = wire_decoded.as_ref() {
+            match CursorRows::new_wire(&self.cursor, &batch, Some(w), row_charge, end_row) {
+                Ok(rows) => rows,
+                Err(error) if is_memory_budget(&error) && self.state.release_cache() => {
+                    CursorRows::new_wire(&self.cursor, &batch, Some(w), row_charge, end_row)?
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
             match CursorRows::new(&self.cursor, &batch, decoded.as_ref(), row_charge, end_row) {
                 Ok(rows) => rows,
                 Err(error) if is_memory_budget(&error) && self.state.release_cache() => {
                     CursorRows::new(&self.cursor, &batch, decoded.as_ref(), row_charge, end_row)?
                 }
                 Err(error) => return Err(error),
-            };
+            }
+        };
         let mut explicit = Explicit::new(&mut *out);
         for i in next_row..end_row {
             let mut retried = false;
@@ -621,8 +682,10 @@ impl SelectWriter {
                 if !select_row_fits(&self.state, &row, width, available) {
                     drop(rows);
                     let cache = decoded.map(DecodedBatch::into_cache);
+                    let wire = wire_decoded.map(WireDecodedBatch::into_cache);
                     self.pending = Some(PendingSelectBatch {
                         cache,
+                        wire,
                         batch,
                         next_row: i,
                         end_row,
@@ -652,9 +715,11 @@ impl SelectWriter {
             {
                 drop(rows);
                 let cache = decoded.map(DecodedBatch::into_cache);
+                let wire = wire_decoded.map(WireDecodedBatch::into_cache);
                 if i + 1 < end_row {
                     self.pending = Some(PendingSelectBatch {
                         cache,
+                        wire,
                         batch,
                         next_row: i + 1,
                         end_row,
@@ -664,6 +729,7 @@ impl SelectWriter {
             }
         }
         drop(rows);
+        drop(wire_decoded);
         drop(decoded);
         drop(batch);
         Ok(false)
@@ -854,7 +920,9 @@ fn select_row_size_bounds(state: &SelectState, row: &RowView<'_>, width: usize) 
             for (c, cell) in *cells {
                 let (t_min, t_max) = match cell {
                     CellView::Cached(span) => (span.len as u64, span.len as u64),
-                    CellView::Wire { bytes, .. } => (bytes.len() as u64, bytes.len() as u64),
+                    CellView::Wire { bytes, .. } | CellView::WireDirect(bytes) => {
+                        (bytes.len() as u64, bytes.len() as u64)
+                    }
                     CellView::RawKey { key, .. } => text_key_as_term_ref(key)
                         .map_or((0, 0), |t| term_ref_size_bounds(t, meta, escape_factor, 0)),
                     CellView::Inline(id) => with_inline_term_ref(*id, |t| {
@@ -873,7 +941,9 @@ fn select_row_size_bounds(state: &SelectState, row: &RowView<'_>, width: usize) 
             for (c, cell) in *cells {
                 let (t_min, t_max) = match cell.as_cell_view(raw_keys) {
                     CellView::Cached(span) => (span.len as u64, span.len as u64),
-                    CellView::Wire { bytes, .. } => (bytes.len() as u64, bytes.len() as u64),
+                    CellView::Wire { bytes, .. } | CellView::WireDirect(bytes) => {
+                        (bytes.len() as u64, bytes.len() as u64)
+                    }
                     CellView::RawKey { key, .. } => text_key_as_term_ref(key)
                         .map_or((0, 0), |t| term_ref_size_bounds(t, meta, escape_factor, 0)),
                     CellView::Inline(id) => with_inline_term_ref(id, |t| {
@@ -952,6 +1022,7 @@ fn write_thrift_row(out: &mut impl Write, row: &RowView<'_>, width: usize) -> st
                             CellView::Term { term, .. } => term.as_ref(),
                             CellView::Cached(_)
                             | CellView::Wire { .. }
+                            | CellView::WireDirect(_)
                             | CellView::RawKey { .. }
                             | CellView::Inline(_) => {
                                 unreachable!("Thrift does not use FormatCache")
@@ -970,6 +1041,7 @@ fn write_thrift_row(out: &mut impl Write, row: &RowView<'_>, width: usize) -> st
                         .map(|(_, cell)| match cell {
                             ScratchCell::Term { term, .. } => term.as_ref(),
                             ScratchCell::Cached(_)
+                            | ScratchCell::Wire(_)
                             | ScratchCell::RawKey { .. }
                             | ScratchCell::Inline(_) => {
                                 unreachable!("Thrift does not use FormatCache")
@@ -1025,6 +1097,7 @@ fn write_native_select_row(
                         CellView::Term { term, .. } => NativeTerm(term.as_ref().as_ref()),
                         CellView::Cached(_)
                         | CellView::Wire { .. }
+                        | CellView::WireDirect(_)
                         | CellView::RawKey { .. }
                         | CellView::Inline(_) => {
                             unreachable!("Native JSON does not use FormatCache")
@@ -1044,6 +1117,7 @@ fn write_native_select_row(
                     .map(|(_, cell)| match cell {
                         ScratchCell::Term { term, .. } => NativeTerm(term.as_ref().as_ref()),
                         ScratchCell::Cached(_)
+                        | ScratchCell::Wire(_)
                         | ScratchCell::RawKey { .. }
                         | ScratchCell::Inline(_) => {
                             unreachable!("Native JSON does not use FormatCache")

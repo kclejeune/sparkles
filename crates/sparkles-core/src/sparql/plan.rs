@@ -8912,21 +8912,27 @@ pub(super) fn group(mut child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, 
     }
     // COUNT(*) over a plain join: count pairs directly without materializing them,
     // unless a child contains a nested branching join that factorized aggregation
-    // can pre-aggregate to avoid a Cartesian intermediate blow-up.
-    let nested_branching = ctx.opt.factorized_agg
-        && matches!(&child.kind, Kind::Join { algo, .. } if *algo != JoinAlgo::Cross)
-        && child.children.iter().any(has_nested_branching_join);
-    if keys.is_empty()
+    // actually rewrites to avoid a Cartesian intermediate blow-up.
+    let is_count_star_join = keys.is_empty()
         && aggs.len() == 1
         && matches!(aggs[0].1.func, AggregateFunction::Count)
         && aggs[0].1.expr.is_none()
         && !aggs[0].1.distinct
-        && !nested_branching
+        && matches!(&child.kind, Kind::Join { algo, .. } if *algo != JoinAlgo::Cross);
+    let nested_branching = ctx.opt.factorized_agg
+        && is_count_star_join
+        && child.children.iter().any(has_nested_branching_join);
+    if nested_branching
+        && let Some(weight_vars) =
+            super::factorize::try_factorize_group(&mut child, &keys, &aggs, ctx)
+    {
+        return super::factorize::weighted_group_node(child, keys, aggs, weight_vars, ctx);
+    }
+    if is_count_star_join
         && let Kind::Join {
             algo,
             keys: join_keys,
         } = &child.kind
-        && *algo != JoinAlgo::Cross
     {
         let var = aggs[0].0;
         return Node {

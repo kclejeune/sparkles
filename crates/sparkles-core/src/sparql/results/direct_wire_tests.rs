@@ -737,3 +737,132 @@ fn wire_decoded_invalid_key_cancellation_and_tight_memory() {
     );
     assert_eq!(r.inner.ctx.live_bytes(), baseline);
 }
+
+/// Large cursor batches (>= `CURSOR_PAR_WIRE_MIN` distinct vocab IDs) exercise the
+/// parallel sorted-ID `WireBatchCache` path across both `write_cursor_solutions` and
+/// resumable `CursorWriter` (pausing mid-batch + `finish`), matching `sparesults` byte
+/// for byte across TSV, CSV, JSON, and XML. Also verifies clean fallback under a tight
+/// memory budget and clean cancellation propagation.
+#[test]
+fn cursor_parallel_wire_batch_cache_parity_and_fallbacks() {
+    let mut ttl = String::from(
+        "@prefix ex: <http://example.org/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
+    );
+    // 1,600 distinct subjects and 1,200 distinct vocab objects (> CURSOR_PAR_WIRE_MIN = 1024),
+    // plus inline integers, blank nodes, and optional missing bindings.
+    for i in 0..1_600usize {
+        ttl.push_str(&format!("ex:s{i} ex:k ex:k{} .\n", i % 1_200));
+        if i % 10 == 0 {
+            ttl.push_str(&format!("ex:s{i} ex:v _:b{i} .\n"));
+        } else if i % 3 != 0 {
+            ttl.push_str(&format!("ex:s{i} ex:v {i} .\n"));
+        }
+    }
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[IoSource::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    store.compact().unwrap();
+
+    let q = "PREFIX ex: <http://example.org/> \
+             SELECT ?s ?k ?v WHERE { ?s ex:k ?k . OPTIONAL { ?s ex:v ?v } }";
+    let opts = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(32 << 20),
+        ..Default::default()
+    };
+    let cursor_opts = CursorOptions {
+        batch_rows: 4_096,
+        ..Default::default()
+    };
+
+    let eager = query(store.snapshot(), q, &opts).unwrap();
+    assert_eq!(eager.len(), 1_600);
+
+    for fmt in FORMATS {
+        let oracle = sparesults_oracle(&eager, fmt);
+
+        let mut cursor =
+            crate::sparql::select_cursor(store.snapshot(), q, &opts, &cursor_opts).unwrap();
+        let mut cursor_out = Vec::new();
+        write_cursor_solutions(&mut cursor, fmt, &mut cursor_out, None).unwrap();
+        assert_eq!(
+            cursor_out, oracle,
+            "write_cursor_solutions mismatch for {fmt:?}"
+        );
+
+        let cursor2 =
+            crate::sparql::select_cursor(store.snapshot(), q, &opts, &cursor_opts).unwrap();
+        let mut writer = CursorWriter::select(
+            cursor2,
+            CursorWriteOptions {
+                format: Format::Solutions(fmt),
+                send: None,
+                prefixes: Vec::new(),
+                metadata: None,
+                ledger: None,
+            },
+        );
+        let mut cw_out = Some(Vec::new());
+        // Pause mid-batch (after 4 KiB) and resume via `finish` to exercise
+        // `PendingSelectBatch.wire` retention across yield points.
+        if let WriteStep::Paused = writer.write_until(&mut cw_out, 4_096).unwrap() {
+            writer.finish(&mut cw_out).unwrap();
+        }
+        assert_eq!(
+            cw_out.unwrap(),
+            oracle,
+            "CursorWriter paused+finish mismatch for {fmt:?}"
+        );
+    }
+
+    // Tight memory budget: WireBatchCache optional admission declines cleanly without
+    // poisoning `ctx.memory_failure` and falls back to per-row direct formatting.
+    let tight_opts = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(256 << 10),
+        ..Default::default()
+    };
+    let tight_q = "PREFIX ex: <http://example.org/> SELECT ?s ?k WHERE { ?s ex:k ?k }";
+    let eager_tight = query(store.snapshot(), tight_q, &opts).unwrap();
+    let oracle_tsv = sparesults_oracle(&eager_tight, SolutionsFormat::Tsv);
+    let mut tight_cursor =
+        crate::sparql::select_cursor(store.snapshot(), tight_q, &tight_opts, &cursor_opts).unwrap();
+    let mut tight_out = Vec::new();
+    let stats = write_cursor_solutions(
+        &mut tight_cursor,
+        SolutionsFormat::Tsv,
+        &mut tight_out,
+        None,
+    )
+    .unwrap();
+    assert_eq!(tight_out, oracle_tsv);
+    assert!(
+        stats.mem_peak_bytes <= 256 << 10,
+        "cursor peak {} exceeded 256 KiB budget",
+        stats.mem_peak_bytes
+    );
+
+    // Pre-cancelled query returns Error::Cancelled cleanly.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_opts = QueryOptions {
+        no_cache: true,
+        cancel: Some(cancel.clone()),
+        max_memory_bytes: Some(32 << 20),
+        ..Default::default()
+    };
+    let mut cancel_cursor =
+        crate::sparql::select_cursor(store.snapshot(), tight_q, &cancel_opts, &cursor_opts)
+            .unwrap();
+    cancel.store(true, Ordering::SeqCst);
+    let err = write_cursor_solutions(&mut cancel_cursor, SolutionsFormat::Json, Vec::new(), None)
+        .expect_err("cancelled cursor serialization must fail");
+    assert!(
+        matches!(err, Error::Cancelled),
+        "expected Error::Cancelled, got {err:?}"
+    );
+}

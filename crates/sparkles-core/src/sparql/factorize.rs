@@ -305,13 +305,37 @@ fn refresh_join_metadata(ctx: &Ctx, node: &mut Node) {
             .collect::<Vec<_>>()
             .join(" ")
     );
+    let l_est = node.children[0].est.max(1.0);
+    let r_est = node.children[1].est.max(1.0);
+    let l_dist: f64 = shared
+        .iter()
+        .map(|k| node.children[0].d(*k).max(1.0))
+        .product();
+    let r_dist: f64 = shared
+        .iter()
+        .map(|k| node.children[1].d(*k).max(1.0))
+        .product();
+    let est = (l_est * r_est / l_dist.max(r_dist).max(1.0)).max(1.0);
+    let mut dist = node.children[0].dist.clone();
+    for (&v, &d) in &node.children[1].dist {
+        dist.entry(v).and_modify(|e| *e = e.min(d)).or_insert(d);
+    }
     node.kind = Kind::Join { algo, keys: shared };
     node.vars = vars;
     node.certain = certain;
     node.sorted = sorted;
+    node.est = est;
+    node.dist = dist;
     node.desc = desc;
     node.cost =
         node.children[0].cost + node.children[1].cost + node.children[0].est + node.children[1].est;
+}
+
+fn is_same_key_inner_join(node: &Node, shared: &[VarId]) -> bool {
+    matches!(
+        &node.kind,
+        Kind::Join { algo, keys } if *algo != JoinAlgo::Cross && keys.as_slice() == shared
+    )
 }
 
 /// Partition `IndexJoin` probes into cost-justified dead-branch probes (only `key` is
@@ -680,21 +704,45 @@ fn factorize_tree(
                 let pre_l = can_pre_aggregate(ctx, &node.children[0], &shared, live);
 
                 if pre_r {
-                    let r = std::mem::replace(
-                        &mut node.children[1],
-                        Node::leaf(Kind::Empty, Vec::new(), 0.0, String::new()),
-                    );
-                    node.children[1] = pre_aggregate_branch(ctx, r, &shared, weight_vars);
+                    if is_same_key_inner_join(&node.children[1], &shared) {
+                        let before_r = weight_vars.len();
+                        factorize_tree(ctx, &mut node.children[1], &right_live, weight_vars);
+                        if weight_vars.len() == before_r {
+                            let r = std::mem::replace(
+                                &mut node.children[1],
+                                Node::leaf(Kind::Empty, Vec::new(), 0.0, String::new()),
+                            );
+                            node.children[1] = pre_aggregate_branch(ctx, r, &shared, weight_vars);
+                        }
+                    } else {
+                        let r = std::mem::replace(
+                            &mut node.children[1],
+                            Node::leaf(Kind::Empty, Vec::new(), 0.0, String::new()),
+                        );
+                        node.children[1] = pre_aggregate_branch(ctx, r, &shared, weight_vars);
+                    }
                 } else {
                     factorize_tree(ctx, &mut node.children[1], &right_live, weight_vars);
                 }
 
                 if pre_l {
-                    let l = std::mem::replace(
-                        &mut node.children[0],
-                        Node::leaf(Kind::Empty, Vec::new(), 0.0, String::new()),
-                    );
-                    node.children[0] = pre_aggregate_branch(ctx, l, &shared, weight_vars);
+                    if is_same_key_inner_join(&node.children[0], &shared) {
+                        let before_l = weight_vars.len();
+                        factorize_tree(ctx, &mut node.children[0], &left_live, weight_vars);
+                        if weight_vars.len() == before_l {
+                            let l = std::mem::replace(
+                                &mut node.children[0],
+                                Node::leaf(Kind::Empty, Vec::new(), 0.0, String::new()),
+                            );
+                            node.children[0] = pre_aggregate_branch(ctx, l, &shared, weight_vars);
+                        }
+                    } else {
+                        let l = std::mem::replace(
+                            &mut node.children[0],
+                            Node::leaf(Kind::Empty, Vec::new(), 0.0, String::new()),
+                        );
+                        node.children[0] = pre_aggregate_branch(ctx, l, &shared, weight_vars);
+                    }
                 } else {
                     factorize_tree(ctx, &mut node.children[0], &left_live, weight_vars);
                 }
@@ -825,8 +873,10 @@ pub(super) fn try_factorize_group(
         return None;
     }
 
-    // Preserve disk-partitioned grouping spill when spill is configured.
-    if ctx.spill.is_some() {
+    // Preserve disk-partitioned grouping spill for grouped aggregations when spill is
+    // configured; ungrouped aggregations (`keys.is_empty()`) hold O(1) group state and
+    // never need group-table spilling.
+    if ctx.spill.is_some() && !keys.is_empty() {
         return None;
     }
 
@@ -2752,6 +2802,126 @@ mod tests {
             err.to_string().to_lowercase().contains("memory")
                 || err.to_string().to_lowercase().contains("budget"),
             "expected memory limit error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn ungrouped_star_count_factorizes_with_spill_and_keeps_merge_joins() {
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for h in 0..40 {
+            ttl.push_str(&format!("ex:h{h} ex:grp ex:g{} .\n", h % 4));
+            for i in 0..10 {
+                ttl.push_str(&format!("ex:h{h} ex:b1 ex:x{h}_{i} .\n"));
+                ttl.push_str(&format!("ex:h{h} ex:b2 ex:y{h}_{i} .\n"));
+            }
+        }
+        let store = make_store(&ttl);
+        store.compact().unwrap();
+        let snap = store.snapshot();
+
+        let dir = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 1 << 28,
+            query_bytes: 1 << 28,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+
+        let q = format!(
+            "{PREFIXES}SELECT (COUNT(*) AS ?n) \
+             WHERE {{ ?h ex:grp ?g . ?h ex:b1 ?x . ?h ex:b2 ?y }}"
+        );
+        let r_fact = query(
+            snap.clone(),
+            &q,
+            &QueryOptions {
+                optimizations: Some(opt_factorized(true)),
+                no_cache: true,
+                spill: Some(spill.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r_plain = query(
+            snap.clone(),
+            &q,
+            &QueryOptions {
+                optimizations: Some(opt_factorized(false)),
+                no_cache: true,
+                spill: Some(spill.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sorted_rows(&r_fact), sorted_rows(&r_plain));
+        assert_eq!(
+            sorted_rows(&r_fact),
+            vec!["\"4000\"^^<http://www.w3.org/2001/XMLSchema#integer>"]
+        );
+
+        fn count_op(plan: &PlanInfo, op: &str) -> usize {
+            usize::from(plan.operator == op)
+                + plan.children.iter().map(|c| count_op(c, op)).sum::<usize>()
+        }
+        fn has_description(plan: &PlanInfo, needle: &str) -> bool {
+            plan.description.contains(needle)
+                || plan.children.iter().any(|c| has_description(c, needle))
+        }
+        // Ungrouped COUNT(*) keeps O(1) accumulator state, so it must still factorize
+        // when disk spilling is enabled, with a single top-level WeightedGroupBy and
+        // sort-preserving MergeJoins (no flat-hash-table fallback from GroupCountFromIndex).
+        assert_eq!(
+            count_op(r_fact.plan(), "WeightedGroupBy"),
+            1,
+            "expected single WeightedGroupBy without nested re-aggregation:\n{:#?}",
+            r_fact.plan()
+        );
+        assert!(
+            !has_op(r_fact.plan(), "HashJoin")
+                && !has_description(r_fact.plan(), "flat hash table"),
+            "expected sort-preserving MergeJoins without hash fallback:\n{:#?}",
+            r_fact.plan()
+        );
+        assert!(
+            r_fact.plan().children[0].children[0].children[0].estimated_rows <= 100.0,
+            "expected join estimated_rows to reflect pre-aggregated fan-in, got:\n{:#?}",
+            r_fact.plan()
+        );
+
+        // When factorization declines a nested branching COUNT(*) (e.g., OPTIONAL inside
+        // the join tree), planning must fall through to CountJoin rather than plain GroupBy.
+        let q_opt = format!(
+            "{PREFIXES}SELECT (COUNT(*) AS ?n) \
+             WHERE {{ {{ ?h ex:grp ?g . OPTIONAL {{ ?h ex:b1 ?x }} }} . ?h ex:b2 ?y }}"
+        );
+        let r_opt = query(
+            snap.clone(),
+            &q_opt,
+            &QueryOptions {
+                optimizations: Some(opt_factorized(true)),
+                no_cache: true,
+                spill: Some(spill),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r_opt_plain = query(
+            snap,
+            &q_opt,
+            &QueryOptions {
+                optimizations: Some(opt_factorized(false)),
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sorted_rows(&r_opt), sorted_rows(&r_opt_plain));
+        assert!(
+            has_op(r_opt.plan(), "CountJoin"),
+            "expected CountJoin fallback when factorization declines nested branching COUNT(*):\n{:#?}",
+            r_opt.plan()
         );
     }
 }

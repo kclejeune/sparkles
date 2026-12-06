@@ -31,6 +31,7 @@ use std::time::Instant;
 pub(super) enum CellView<'r> {
     Cached(CachedSpan),
     Wire { id: Id, bytes: &'r [u8] },
+    WireDirect(&'r [u8]),
     RawKey { id: Id, key: &'r [u8] },
     Inline(Id),
     Term { id: Id, term: Cow<'r, Term> },
@@ -40,6 +41,7 @@ pub(super) enum CellView<'r> {
 /// referencing raw vocabulary keys by offset into the row's flat `raw_keys` byte buffer.
 pub(super) enum ScratchCell<'r> {
     Cached(CachedSpan),
+    Wire(&'r [u8]),
     RawKey { id: Id, start: u32, len: u32 },
     Inline(Id),
     Term { id: Id, term: Cow<'r, Term> },
@@ -50,6 +52,7 @@ impl<'r> ScratchCell<'r> {
     pub(super) fn as_cell_view<'a>(&'a self, raw_keys: &'a [u8]) -> CellView<'a> {
         match self {
             ScratchCell::Cached(span) => CellView::Cached(*span),
+            ScratchCell::Wire(bytes) => CellView::WireDirect(bytes),
             ScratchCell::RawKey { id, start, len } => {
                 let s = *start as usize;
                 let e = s + *len as usize;
@@ -101,10 +104,10 @@ pub(super) trait BatchVisitor {
         false
     }
 
-    /// Whether this visitor formats rows directly from raw vocabulary keys and inline
-    /// IDs, so a streaming cursor source can skip eagerly building a batch `TermCache`.
-    fn prefers_direct_keys(&self) -> bool {
-        false
+    /// The active wire format when this visitor formats rows directly for TSV, CSV, JSON,
+    /// or XML, enabling sorted-ID parallel wire batch decoding on streaming cursors.
+    fn wire_format(&self) -> Option<WireFormat> {
+        None
     }
 }
 
@@ -545,6 +548,7 @@ pub(super) struct CursorRows<'b> {
     cursor: &'b crate::sparql::QueryCursor,
     batch: &'b crate::sparql::QueryBatch,
     decoded: Option<&'b crate::sparql::cursor::DecodedBatch<'b>>,
+    wire: Option<&'b crate::sparql::cursor::WireDecodedBatch<'b>>,
     charge: &'b mut RowCharge,
     len: usize,
 }
@@ -557,10 +561,31 @@ impl<'b> CursorRows<'b> {
         charge: &'b mut RowCharge,
         len: usize,
     ) -> Result<Self> {
+        Self::new_with_wire(cursor, batch, decoded, None, charge, len)
+    }
+
+    pub(super) fn new_wire(
+        cursor: &'b crate::sparql::QueryCursor,
+        batch: &'b crate::sparql::QueryBatch,
+        wire: Option<&'b crate::sparql::cursor::WireDecodedBatch<'b>>,
+        charge: &'b mut RowCharge,
+        len: usize,
+    ) -> Result<Self> {
+        Self::new_with_wire(cursor, batch, None, wire, charge, len)
+    }
+
+    fn new_with_wire(
+        cursor: &'b crate::sparql::QueryCursor,
+        batch: &'b crate::sparql::QueryBatch,
+        decoded: Option<&'b crate::sparql::cursor::DecodedBatch<'b>>,
+        wire: Option<&'b crate::sparql::cursor::WireDecodedBatch<'b>>,
+        charge: &'b mut RowCharge,
+        len: usize,
+    ) -> Result<Self> {
         let row_storage = cursor.charge(
             batch.width() as u64 * std::mem::size_of::<(usize, ScratchCell<'_>)>() as u64 + 128,
         )?;
-        let vocab_ctx = decoded.is_none().then(|| cursor.output_ctx());
+        let vocab_ctx = (decoded.is_none() && wire.is_none()).then(|| cursor.output_ctx());
         Ok(Self {
             cells: Vec::with_capacity(batch.width()),
             raw_keys: Vec::new(),
@@ -571,6 +596,7 @@ impl<'b> CursorRows<'b> {
             cursor,
             batch,
             decoded,
+            wire,
             charge,
             len,
         })
@@ -630,6 +656,29 @@ impl RowBatch for CursorRows<'_> {
             if id.is_undef() {
                 continue;
             }
+            if let Some(w) = self.wire
+                && let Some(cell) = w.cell(i, col)
+            {
+                match cell {
+                    crate::sparql::cursor::WireCell::Wire(bytes) => {
+                        self.cells.push((col, ScratchCell::Wire(bytes)));
+                    }
+                    crate::sparql::cursor::WireCell::Term(term) => {
+                        if let Some(span) = cache.get_span(id) {
+                            self.cells.push((col, ScratchCell::Cached(span)));
+                        } else {
+                            self.cells.push((
+                                col,
+                                ScratchCell::Term {
+                                    id,
+                                    term: Cow::Borrowed(term),
+                                },
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some(span) = cache.get_span(id) {
                 self.cells.push((col, ScratchCell::Cached(span)));
                 continue;
@@ -639,6 +688,7 @@ impl RowBatch for CursorRows<'_> {
                 continue;
             }
             if self.decoded.is_none()
+                && self.wire.is_none()
                 && id.tag() == Tag::Vocab
                 && let Some(ctx) = self.vocab_ctx.as_ref()
             {
@@ -747,26 +797,24 @@ impl SolutionSource for CursorSolutions<'_> {
     fn drive<V: BatchVisitor>(&mut self, send: Option<usize>, visitor: &mut V) -> Result<()> {
         let mut left = send.unwrap_or(usize::MAX);
         let mut row_charge = RowCharge::default();
-        let remaining = if visitor.prefers_direct_keys() {
-            while left > 0 {
-                let Some(batch) = self.cursor.next_batch_at_most(left)? else {
-                    break;
-                };
-                let len = batch.len().min(left);
-                let mut rows =
-                    match CursorRows::new(self.cursor, &batch, None, &mut row_charge, len) {
-                        Ok(rows) => rows,
-                        Err(error)
-                            if is_memory_budget(&error) && visitor.release_optional_cache() =>
-                        {
-                            CursorRows::new(self.cursor, &batch, None, &mut row_charge, len)?
-                        }
-                        Err(error) => return Err(error),
-                    };
-                visitor.batch(&mut rows)?;
-                left -= len;
-            }
-            left
+        let remaining = if let Some(fmt) = visitor.wire_format() {
+            self.cursor
+                .for_each_wire_decoded(send, fmt, |cursor, batch, wire| {
+                    let len = batch.len().min(left);
+                    let mut rows =
+                        match CursorRows::new_wire(cursor, batch, wire, &mut row_charge, len) {
+                            Ok(rows) => rows,
+                            Err(error)
+                                if is_memory_budget(&error) && visitor.release_optional_cache() =>
+                            {
+                                CursorRows::new_wire(cursor, batch, wire, &mut row_charge, len)?
+                            }
+                            Err(error) => return Err(error),
+                        };
+                    visitor.batch(&mut rows)?;
+                    left -= len;
+                    Ok(())
+                })?
         } else {
             self.cursor
                 .for_each_decoded(send, |cursor, batch, decoded| {

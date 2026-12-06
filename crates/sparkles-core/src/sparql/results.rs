@@ -259,7 +259,7 @@ impl<W: Write> Write for LimitedWriter<W> {
 }
 
 mod cache;
-mod encode;
+pub(in crate::sparql) mod encode;
 mod rowout;
 mod session;
 mod source;

@@ -365,6 +365,36 @@ impl WorkerErr {
 
 type ExprScratch<'a> = Option<(Vec<Option<Vec<Id>>>, Option<Charge<'a>>)>;
 
+/// Zero-sized placeholder used while temporarily taking an accumulator out of
+/// `LocalState::accs` to borrow the remaining fields mutably without heap allocation.
+struct NoopAcc;
+
+impl Accumulator for NoopAcc {
+    fn init(&mut self, _groups: usize) {}
+
+    fn add_batch(
+        &mut self,
+        _ctx: &Ctx,
+        _batch: &Batch<'_>,
+        _slots: &[u32],
+        _budget: &mut BatchBudget<'_>,
+    ) -> Result<()> {
+        unreachable!("NoopAcc is a temporary swap placeholder")
+    }
+
+    fn finish(&mut self, _ctx: &Ctx, _group: usize) -> Result<Id> {
+        unreachable!("NoopAcc is a temporary swap placeholder")
+    }
+
+    fn group_bytes(&self) -> u64 {
+        0
+    }
+
+    fn as_any(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
 struct LocalState {
     index: Index,
     order: Vec<Id>,
@@ -510,6 +540,9 @@ impl LocalState {
     /// finalization `shrink_charge` does not double-count it.
     fn finish_acc_update(&mut self, agg: usize, old_group_bytes: u64, key_count: usize) {
         let new_group_bytes = self.accs[agg].group_bytes();
+        if new_group_bytes == old_group_bytes {
+            return;
+        }
         if new_group_bytes > old_group_bytes {
             let promo_backing = (self.groups as u64)
                 .saturating_mul(new_group_bytes.saturating_sub(old_group_bytes));
@@ -555,13 +588,17 @@ impl LocalState {
 
     fn insert(&mut self, ctx: &Ctx, key: &[Id], row: u32) -> Result<u32> {
         let at = self.groups as u32;
-        let overlap = if self.charge.is_some() {
-            self.insert_overlap_bytes(key.len())
-        } else {
-            0
-        };
-        let _overlap = if overlap > 0 {
-            Some(self.charge_scratch(ctx, overlap)?)
+        let _overlap = if self.charge.is_some() {
+            let overlap = self.insert_overlap_bytes(key.len());
+            let need = self
+                .bytes
+                .saturating_add(self.per_group)
+                .saturating_add(overlap);
+            if overlap > 0 && need > self.reserved {
+                Some(self.charge_scratch(ctx, overlap)?)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1172,10 +1209,7 @@ fn run_range_split(
                         base,
                     };
                     let old_gb = local.accs[a].group_bytes();
-                    let mut acc = std::mem::replace(
-                        &mut local.accs[a],
-                        accumulator(ctx, &agg_list[a], false, false),
-                    );
+                    let mut acc = std::mem::replace(&mut local.accs[a], Box::new(NoopAcc));
                     let mut retain = |delta| local.record_growth(a, delta);
                     let mut budget = BatchBudget::Retain(&mut retain);
                     let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
@@ -1271,10 +1305,7 @@ fn run_range_split(
                 continue;
             }
             let old_gb = merged.accs[a].group_bytes();
-            let mut acc = std::mem::replace(
-                &mut merged.accs[a],
-                accumulator(ctx, &agg_list[a], false, false),
-            );
+            let mut acc = std::mem::replace(&mut merged.accs[a], Box::new(NoopAcc));
             let mut retain = |delta| merged.record_growth(a, delta);
             let merge_res = acc.merge(ctx, &mut *part.accs[a], &into, &mut retain);
             let _ = acc.take_growth();
@@ -1373,10 +1404,7 @@ fn run_range_split(
                     base,
                 };
                 let old_gb = merged.accs[a].group_bytes();
-                let mut acc = std::mem::replace(
-                    &mut merged.accs[a],
-                    accumulator(ctx, &agg_list[a], false, false),
-                );
+                let mut acc = std::mem::replace(&mut merged.accs[a], Box::new(NoopAcc));
                 let mut retain = |delta| merged.record_growth(a, delta);
                 let mut budget = BatchBudget::Retain(&mut retain);
                 let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
@@ -3250,10 +3278,7 @@ fn run_low_card_distinct(
                             base,
                         };
                         let old_gb = local.accs[ri].group_bytes();
-                        let mut acc = std::mem::replace(
-                            &mut local.accs[ri],
-                            accumulator(ctx, &range_aggs[ri], false, false),
-                        );
+                        let mut acc = std::mem::replace(&mut local.accs[ri], Box::new(NoopAcc));
                         let mut retain = |delta| local.record_growth(ri, delta);
                         let mut budget = BatchBudget::Retain(&mut retain);
                         let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
@@ -3366,10 +3391,7 @@ fn run_low_card_distinct(
                     continue;
                 }
                 let old_gb = state.accs[ri].group_bytes();
-                let mut acc = std::mem::replace(
-                    &mut state.accs[ri],
-                    accumulator(ctx, &range_aggs[ri], false, false),
-                );
+                let mut acc = std::mem::replace(&mut state.accs[ri], Box::new(NoopAcc));
                 let mut retain = |delta| state.record_growth(ri, delta);
                 let merge_res = acc.merge(ctx, &mut *part.accs[ri], &into, &mut retain);
                 let _ = acc.take_growth();
@@ -3627,10 +3649,7 @@ fn run_low_card_distinct(
                     base,
                 };
                 let old_gb = merged.accs[a].group_bytes();
-                let mut acc = std::mem::replace(
-                    &mut merged.accs[a],
-                    accumulator(ctx, &agg_list[a], false, false),
-                );
+                let mut acc = std::mem::replace(&mut merged.accs[a], Box::new(NoopAcc));
                 let mut retain = |delta| merged.record_growth(a, delta);
                 let mut budget = BatchBudget::Retain(&mut retain);
                 let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
@@ -3912,41 +3931,45 @@ fn run_hash_partitioned(
 
                     if let [Some(c)] = key_cols {
                         let col = &table.cols[*c];
-                        for (i, &r) in chunk.iter().enumerate() {
-                            if i.is_multiple_of(1024) {
-                                if abort.load(Ordering::Relaxed) {
-                                    return Err(WorkerErr::Aborted);
-                                }
-                                ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                        let mut base = 0;
+                        while base < chunk.len() {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err(WorkerErr::Aborted);
                             }
-                            let id = col[r as usize];
-                            let found = match &local.index {
-                                Index::One(index) => index.get(&id).copied(),
-                                Index::Many(_) => unreachable!("a one-key index"),
-                            };
-                            let slot = match found {
-                                Some(g) => g,
-                                None => {
-                                    let g = local
-                                        .insert(ctx, &[id], r)
-                                        .map_err(|e| WorkerErr::from_error(e, &abort))?;
-                                    uncounted_groups += 1;
-                                    if uncounted_groups >= 64 {
-                                        let total = global_groups
-                                            .fetch_add(uncounted_groups, Ordering::Relaxed)
-                                            + uncounted_groups;
-                                        uncounted_groups = 0;
-                                        ctx.check_rows(total)
+                            ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                            let end = chunk.len().min(base + 1024);
+                            for &r in &chunk[base..end] {
+                                let id = col[r as usize];
+                                let found = match &local.index {
+                                    Index::One(index) => index.get(&id).copied(),
+                                    Index::Many(_) => unreachable!("a one-key index"),
+                                };
+                                let slot = match found {
+                                    Some(g) => g,
+                                    None => {
+                                        let g = local
+                                            .insert(ctx, &[id], r)
                                             .map_err(|e| WorkerErr::from_error(e, &abort))?;
-                                        if eager {
-                                            ctx.check_output(total, width)
+                                        uncounted_groups += 1;
+                                        if uncounted_groups >= 64 {
+                                            let total = global_groups
+                                                .fetch_add(uncounted_groups, Ordering::Relaxed)
+                                                + uncounted_groups;
+                                            uncounted_groups = 0;
+                                            ctx.check_rows(total)
                                                 .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                                            if eager {
+                                                ctx.check_output(total, width).map_err(|e| {
+                                                    WorkerErr::from_error(e, &abort)
+                                                })?;
+                                            }
                                         }
+                                        g
                                     }
-                                    g
-                                }
-                            };
-                            slots.push(slot);
+                                };
+                                slots.push(slot);
+                            }
+                            base = end;
                         }
                     } else {
                         for (i, &r) in chunk.iter().enumerate() {
@@ -4010,6 +4033,7 @@ fn run_hash_partitioned(
                         ct.len = chunk.len();
                     }
 
+                    let mut last_gathered_col: Option<usize> = None;
                     for (a, values) in computed_slice.iter().enumerate() {
                         if abort.load(Ordering::Relaxed) {
                             return Err(WorkerErr::Aborted);
@@ -4017,6 +4041,7 @@ fn run_hash_partitioned(
                         ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
                         let batch = match (&sources[a], values) {
                             (_, Some(values)) => {
+                                last_gathered_col = None;
                                 vals.clear();
                                 vals.extend(chunk.iter().map(|&r| values[r as usize]));
                                 Batch {
@@ -4028,9 +4053,12 @@ fn run_hash_partitioned(
                                 }
                             }
                             (Source::Column(Some(c)), _) => {
-                                let col = &table.cols[*c];
-                                vals.clear();
-                                vals.extend(chunk.iter().map(|&r| col[r as usize]));
+                                if last_gathered_col != Some(*c) {
+                                    let col = &table.cols[*c];
+                                    vals.clear();
+                                    vals.extend(chunk.iter().map(|&r| col[r as usize]));
+                                    last_gathered_col = Some(*c);
+                                }
                                 Batch {
                                     table,
                                     arg: Arg::Column(&vals),
@@ -4060,10 +4088,7 @@ fn run_hash_partitioned(
                             (Source::Expr(_), None) => unreachable!("a computed argument"),
                         };
                         let old_gb = local.accs[a].group_bytes();
-                        let mut acc = std::mem::replace(
-                            &mut local.accs[a],
-                            accumulator(ctx, &agg_list[a], false, false),
-                        );
+                        let mut acc = std::mem::replace(&mut local.accs[a], Box::new(NoopAcc));
                         let mut retain = |delta| local.record_growth(a, delta);
                         let mut budget = BatchBudget::Retain(&mut retain);
                         let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);

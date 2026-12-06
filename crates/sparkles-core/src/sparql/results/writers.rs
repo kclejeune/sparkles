@@ -324,6 +324,7 @@ fn select<S: SolutionSource>(
 }
 
 trait RowEncoder {
+    const WIRE_FORMAT: WireFormat;
     fn cache(&self) -> &FormatCache<'_>;
     fn release_cache(&mut self) -> bool;
     fn row(
@@ -335,6 +336,8 @@ trait RowEncoder {
 }
 
 impl RowEncoder for Tsv<'_> {
+    const WIRE_FORMAT: WireFormat = WireFormat::Tsv;
+
     #[inline]
     fn cache(&self) -> &FormatCache<'_> {
         Tsv::cache(self)
@@ -357,6 +360,8 @@ impl RowEncoder for Tsv<'_> {
 }
 
 impl RowEncoder for Csv<'_> {
+    const WIRE_FORMAT: WireFormat = WireFormat::Csv;
+
     #[inline]
     fn cache(&self) -> &FormatCache<'_> {
         Csv::cache(self)
@@ -379,6 +384,8 @@ impl RowEncoder for Csv<'_> {
 }
 
 impl RowEncoder for Json<'_> {
+    const WIRE_FORMAT: WireFormat = WireFormat::Json;
+
     #[inline]
     fn cache(&self) -> &FormatCache<'_> {
         Json::cache(self)
@@ -401,6 +408,7 @@ impl RowEncoder for Json<'_> {
 }
 
 impl RowEncoder for Xml<'_> {
+    const WIRE_FORMAT: WireFormat = WireFormat::Xml;
     #[inline]
     fn cache(&self) -> &FormatCache<'_> {
         Xml::cache(self)
@@ -474,8 +482,8 @@ impl<E: RowEncoder> BatchVisitor for EncodedRows<'_, '_, E> {
         self.encoder.release_cache()
     }
 
-    fn prefers_direct_keys(&self) -> bool {
-        true
+    fn wire_format(&self) -> Option<WireFormat> {
+        Some(E::WIRE_FORMAT)
     }
 
     fn batch<B: RowBatch>(&mut self, batch: &mut B) -> Result<()> {
@@ -576,6 +584,7 @@ impl BatchVisitor for ThriftRows<'_, '_> {
                                     CellView::Term { term, .. } => term.as_ref(),
                                     CellView::Cached(_)
                                     | CellView::Wire { .. }
+                                    | CellView::WireDirect(_)
                                     | CellView::RawKey { .. }
                                     | CellView::Inline(_) => {
                                         unreachable!("Thrift does not use FormatCache")
@@ -594,6 +603,7 @@ impl BatchVisitor for ThriftRows<'_, '_> {
                                 .map(|(_, cell)| match cell {
                                     ScratchCell::Term { term, .. } => term.as_ref(),
                                     ScratchCell::Cached(_)
+                                    | ScratchCell::Wire(_)
                                     | ScratchCell::RawKey { .. }
                                     | ScratchCell::Inline(_) => {
                                         unreachable!("Thrift does not use FormatCache")
@@ -704,6 +714,7 @@ impl BatchVisitor for NativeRows<'_, '_> {
                                     }
                                     CellView::Cached(_)
                                     | CellView::Wire { .. }
+                                    | CellView::WireDirect(_)
                                     | CellView::RawKey { .. }
                                     | CellView::Inline(_) => {
                                         unreachable!("Native JSON does not use FormatCache")
@@ -726,6 +737,7 @@ impl BatchVisitor for NativeRows<'_, '_> {
                                         NativeTerm(term.as_ref().as_ref())
                                     }
                                     ScratchCell::Cached(_)
+                                    | ScratchCell::Wire(_)
                                     | ScratchCell::RawKey { .. }
                                     | ScratchCell::Inline(_) => {
                                         unreachable!("Native JSON does not use FormatCache")
