@@ -38,7 +38,7 @@ timing rules and answer checks.
 | Ontology entity search | Typeahead prefix and typo-tolerant search over GO and ChEBI lite. | [Methodology](entity-search/README.md) | [Results](entity-search/RESULTS.md) |
 | Vector search | Exact and HNSW approximate recall and latency. | [Methodology](vector/README.md) | [Results](vector/RESULTS.md) |
 | Spatial queries | Indexed GeoSPARQL queries and GeoSPARQL compliance coverage. | [Methodology](spatial/README.md) | [Results](spatial/RESULTS.md) |
-| Paths and graph algorithms | Shortest-path, weighted-pair and graph algorithm timings. | [Methodology](graph/README.md) | [Results](graph/README.md) |
+| Paths and graph algorithms | Shortest-path, weighted-pair and graph algorithm timings. | [Methodology](graph/README.md) | [Results](graph/RESULTS.md) |
 
 ### Storage, writes, bindings and UI
 

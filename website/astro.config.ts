@@ -4,7 +4,8 @@ import nimbus, {
   defineConfig as defineNimbusConfig,
 } from "@cloudflare/nimbus-docs";
 import { tableScroll } from "@cloudflare/nimbus-docs/markdown";
-import { docsPages } from "./src/lib/docs-markdown";
+import { docsAssets, docsPages } from "./src/lib/docs-markdown.ts";
+import { sidebarItems } from "./src/lib/docs-manifest.ts";
 
 const nimbusConfig = defineNimbusConfig({
   // The canonical origin. It drives canonical URLs, absolute social-card URLs,
@@ -20,50 +21,13 @@ const nimbusConfig = defineNimbusConfig({
   // `../docs/<file>.md`; src/pages/[...slug].astro resolves the `..` to give
   // an edit link to the file in docs/.
   editPattern: "https://github.com/kclejeune/sparkles/edit/main/website/{path}",
-  // The sidebar groups the docs/ pages, named by entry id: `getting-started`
-  // is docs/GETTING-STARTED.md and `querying/index` is docs/querying/README.md
-  // (src/lib/docs-source.ts maps files to ids). A folder's README.md is its
-  // group's first leaf ("Overview"). The header's primary links are these
-  // groups too (src/components/Header.astro).
+  // The sidebar is built from the page manifest in src/lib/docs-manifest.ts,
+  // which also decides which docs/ files the site publishes. Each page's label
+  // is its entry's `sidebar.label`, set by the loader from the manifest. The
+  // header's primary links are these groups too (src/components/Header.astro).
   sidebar: {
     indexDisplay: "overview-leaf",
-    items: [
-      {
-        label: "Getting Started",
-        icon: "ph:rocket-launch",
-        items: ["getting-started", "concepts", "features", "comparison"],
-      },
-      {
-        label: "Guides",
-        icon: "ph:book-open-text",
-        items: [
-          "querying/index",
-          "storage/index",
-          "search/index",
-          "reasoning/index",
-          "server/index",
-          "ai/index",
-          "visualization/index",
-          "integrations/index",
-          "operations/index",
-        ],
-      },
-      {
-        label: "Reference",
-        icon: "ph:code",
-        items: ["usage", "api", "environment", "editors"],
-      },
-      {
-        label: "Benchmarks",
-        icon: "ph:chart-bar",
-        autogenerate: { directory: "benchmarks" },
-      },
-      {
-        label: "Architecture",
-        icon: "ph:cpu",
-        items: ["architecture", "internals/optimizations"],
-      },
-    ],
+    items: sidebarItems(),
   },
 });
 
@@ -88,6 +52,9 @@ export default defineConfig({
     defaultStrategy: "hover",
   },
   integrations: [
+    // Copies the images that docs/ pages embed to /docs-assets/ for the
+    // Markdown versions and llms-full.txt.
+    docsAssets(),
     nimbus(nimbusConfig, {
       // Authoring rules for `nimbus-docs lint` and the build. Every rule is on:
       // structural problems (frontmatter, links, headings, code languages)
@@ -112,8 +79,8 @@ export default defineConfig({
       markdown: {
         // Wrap wide tables so they scroll instead of overflowing the page
         // (styled by `.nb-table-scroll` in src/styles/prose.css).
-        // Rewrite the GitHub-relative links of docs/ pages to site routes and
-        // drop their leading `# Title`, which the layout renders instead.
+        // Drop the leading `# Title` of docs/ pages, which the layout renders
+        // instead. Their links are rewritten by the loader.
         hastPlugins: [docsPages(), tableScroll()],
         // `## Install {#install}` gives a heading a fixed id.
         features: { headingAttributes: true },

@@ -1,16 +1,22 @@
 /**
- * Sätteri HTML plugin for pages read from the repository's `docs/` folder.
+ * Build hooks for pages read from the repository's `docs/` folder.
  *
- * - Relative links written for GitHub become site routes for public pages
- *   and GitHub URLs for every other file (see src/lib/docs-source.ts).
- * - The leading `# Heading`, which names the page on GitHub, is removed,
- *   since the docs layout renders the entry's title as the page's H1.
+ * `docsPages()` is a Sätteri HTML plugin that removes each page's leading
+ * `# Heading`, which names the page on GitHub, since the docs layout renders
+ * the entry's title as the page's H1. Links are already rewritten to site
+ * routes and GitHub URLs in the Markdown that src/lib/docs-loader.ts renders,
+ * and local images are already checked against the publication boundary.
  *
- * Pages outside `docs/` pass through unchanged.
+ * `docsAssets()` is an Astro integration that copies the images published
+ * pages embed to `/docs-assets/` after the build, so the Markdown versions and
+ * `llms-full.txt` can link image bytes on the site.
  */
+import fs from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AstroIntegration } from "astro";
 import type { HastPluginDefinition } from "@cloudflare/nimbus-docs/markdown";
-import { isDocsFile, resolveDocHref } from "./docs-source";
+import { DOC_ASSETS_PREFIX, docsSite } from "./docs-source.ts";
 
 const TITLE_REMOVED = "sparkles:docs-title-removed";
 
@@ -18,22 +24,32 @@ export function docsPages(): HastPluginDefinition {
   return {
     name: "sparkles:docs-pages",
     element: {
-      filter: ["a", "h1"],
+      filter: ["h1"],
       visit(node, ctx) {
         if (!ctx.fileURL) return;
-        const file = fileURLToPath(ctx.fileURL);
-        if (!isDocsFile(file)) return;
-        if (node.tagName === "h1") {
-          if (ctx.data[TITLE_REMOVED]) return;
-          ctx.data[TITLE_REMOVED] = true;
-          ctx.removeNode(node);
-          return;
+        if (!docsSite.isPageFile(fileURLToPath(ctx.fileURL))) return;
+        if (ctx.data[TITLE_REMOVED]) return;
+        ctx.data[TITLE_REMOVED] = true;
+        ctx.removeNode(node);
+      },
+    },
+  };
+}
+
+export function docsAssets(): AstroIntegration {
+  return {
+    name: "sparkles:docs-assets",
+    hooks: {
+      "astro:build:done": ({ dir, logger }) => {
+        const out = path.join(fileURLToPath(dir), DOC_ASSETS_PREFIX);
+        const docsReal = fs.realpathSync(docsSite.docsDir);
+        const images = new Set(docsSite.pages.flatMap((page) => docsSite.preparePage(page).images));
+        for (const image of images) {
+          const target = path.join(out, path.relative(docsReal, image));
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.copyFileSync(image, target);
         }
-        const href = node.properties?.href;
-        if (typeof href !== "string") return;
-        const resolved = resolveDocHref(href, file);
-        if (resolved === href) return;
-        return { ...node, properties: { ...node.properties, href: resolved } };
+        logger.info(`Copied ${images.size} embedded images to ${DOC_ASSETS_PREFIX}`);
       },
     },
   };

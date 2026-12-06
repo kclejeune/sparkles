@@ -18,9 +18,10 @@ src/
 ├── layouts/                 # BaseLayout (NimbusHead), DocsLayout (sidebar/TOC/breadcrumbs)
 ├── lib/
 │   ├── cn.ts                # Tailwind className merger
-│   ├── docs-source.ts       # which docs/ files are public, their routes, link rewriting
-│   ├── docs-loader.ts       # glob() over ../docs/ with titles from each page's # heading
-│   └── docs-markdown.ts     # HTML plugin: rewrites docs/ links, drops the duplicate H1
+│   ├── docs-manifest.ts     # the public docs/ pages: ids, sidebar labels, sources, image dirs
+│   ├── docs-source.ts       # publication boundary, AST link and image rewriting, joined pages
+│   ├── docs-loader.ts       # reads and renders exactly the manifest's pages
+│   └── docs-markdown.ts     # HTML plugin that drops the duplicate H1; image copy for exports
 ├── pages/
 │   ├── [...slug].astro
 │   ├── [...slug]/index.md.ts   # Markdown version of every page, all collections
@@ -39,11 +40,13 @@ src/
 └── styles/                  # globals.css, prose.css
 ```
 
-Cloudflare deploys also have `wrangler.jsonc` at the project root.
+Cloudflare deploys also have `wrangler.jsonc` at the project root. `tests/` holds the
+publication-boundary and link-rewriting tests (`pnpm run test`), and
+`scripts/check-dist.ts` checks a finished build (`pnpm run check:dist`).
 
 ## Writing docs
 
-Pages live in the repository's `docs/` folder as plain GitHub Markdown (`.md`, no MDX or components), so they read the same on GitHub and here. `src/lib/docs-source.ts` lists the public pages and the files left off the site: `docs/README.md`, the contributor and maintainer guides, `ROADMAP.md`, `plans/`, `specs/` and raw benchmark records. A page starts with a `description` and its title as the first heading:
+Pages live in the repository's `docs/` folder as plain GitHub Markdown (`.md`, no MDX or components), so they read the same on GitHub and here. Publication is opt-in. `src/lib/docs-manifest.ts` lists every public page with its route, sidebar label and source files, and the loader reads nothing else, so `docs/README.md`, the contributor and maintainer guides, `ROADMAP.md`, `plans/`, `specs/`, raw benchmark records and any new unlisted file stay GitHub-only. A manifest source must be a regular file in `docs/`, and a symbolic link may only point at another listed source. A page starts with a `description` and its title as the first heading:
 
 ```md
 ---
@@ -60,9 +63,10 @@ Content here.
 Rules:
 
 - **Title comes from the `# Heading`.** The loader copies it into the entry's `title`, and the layout renders it, so the site drops the body's own H1. A `title:` in frontmatter overrides it.
-- **Links are ordinary relative links** such as `[Usage](USAGE.md#python)` or `[source](../crates/sparkles/src/lib.rs)`. A link to a public page becomes its site route, and a link to any other file becomes its GitHub URL, in the HTML, the Markdown versions and `llms-full.txt` alike.
-- **Routes follow file paths.** `docs/GETTING-STARTED.md` is `/getting-started/`, `docs/querying/README.md` is `/querying/`, and `docs/benchmarks/bsbm/RESULTS.md` is `/benchmarks/bsbm/results/`. `BENCHMARKS.md` takes `/benchmarks/`, so the workload index `benchmarks/README.md` is `/benchmarks/workloads/`.
-- **Images** are relative Markdown images (`![Alt](images/x.png)`). Astro optimizes and serves them.
+- **Links are ordinary relative links** such as `[Usage](USAGE.md#python)` or `[source](../crates/sparkles/src/lib.rs)`. A link to a public page becomes its site route, and a link to any other file becomes its GitHub URL, in the HTML, the Markdown versions and `llms-full.txt` alike. The loader finds link destinations with a Markdown parser, so link examples in code spans and code blocks are left as written. Same-page `#anchor` links become absolute in the Markdown versions, so they keep pointing at their own page inside `llms-full.txt`.
+- **Routes come from the manifest.** Each entry id is its route: `getting-started` is `/getting-started/` and `querying/index` is `/querying/`. `BENCHMARKS.md` takes `/benchmarks/`, and the workload index `benchmarks/README.md` is `/benchmarks/workloads/`.
+- **A benchmark workload is one page.** The loader joins `benchmarks/<workload>/README.md` and `RESULTS.md` at `/benchmarks/<workload>/`, with the results under a `## Results` heading and their own headings one level down. Both files stay as they are on disk. A link to `RESULTS.md` goes to `#results`, and a link to one of its headings goes to that heading's id on the joined page.
+- **Images** are relative Markdown images (`![Alt](images/x.png)`) from a directory in `PUBLIC_ASSET_DIRS` (`docs/images/` and the synthetic suite's generated figures). Any other local image, such as one under `docs/plans/` or a benchmark `runs/` folder, fails the build before Astro imports it. Astro optimizes and serves the HTML's copy, and the build copies the original to `/docs-assets/` for the Markdown versions.
 - **Partials are for site-only copy.** `src/content/partials/<slug>.mdx` holds short MDX that `src/pages` renders with `<Render file="..." />`, such as the landing page's status note. `nimbus-docs lint` reads these `.mdx` files and checks their links against the routes built from `docs/`. Documentation prose never goes here.
 - **Icons use Nimbus's `Icon` + Phosphor.** `<Icon name="ph:<glyph>" class="w-4 h-4" />` from `@cloudflare/nimbus-docs/components/Icon.astro` in `.astro` files. Glyphs: [phosphoricons.com](https://phosphoricons.com).
 - **Don't remove `<AgentDirective />` from `BaseLayout.astro`.** It points agents at `/llms.txt`.
@@ -71,10 +75,10 @@ Rules:
 
 | Goal | Action |
 |---|---|
-| New doc page | Create `docs/<NAME>.md` (or `docs/<area>/README.md`) with a `description`, then add its entry id to `sidebar.items` in `astro.config.ts`. A file `docs-source.ts` excludes stays GitHub-only. |
+| New doc page | Create `docs/<NAME>.md` (or `docs/<area>/README.md`) with a `description`, then add it to a section of `DOC_SECTIONS` in `src/lib/docs-manifest.ts` with its entry id, sidebar label and source. An unlisted file stays GitHub-only. |
 | UI from registry | `npx @cloudflare/nimbus-docs add <slug>`. Register in `src/components.ts` if used in MDX. |
 | Feature recipe | `npx @cloudflare/nimbus-docs add <feature-slug> --print`. Prints the recipe for you to follow; it changes no files itself. |
-| Check it builds | `npx @cloudflare/nimbus-docs check` — build-free preflight (env + structure + authoring + types). `--json` for an agent loop, `--fix` to repair what's safe. It reports the docs collection as not inspected, since its loader is a wrapped `glob()` and lint reads only `.mdx`; `pnpm run build` validates every page. |
+| Check it builds | `npx @cloudflare/nimbus-docs check` — build-free preflight (env + structure + authoring + types). `--json` for an agent loop, `--fix` to repair what's safe. It does not inspect the docs collection, whose loader is the site's own, and lint reads only `.mdx`, so `pnpm run build` followed by `pnpm run check:dist` validates every page. `mise run website:check` runs all of these with `pnpm run test`. |
 | Custom page route | Add a file under `src/pages/`. |
 | Custom OG style | Edit `src/pages/og/_card.ts`. The card draws the logo from `src/components/logo.ts`, the same drawing as the header. |
 | Check for updates | `npx @cloudflare/nimbus-docs outdated` — starter files behind their tag + registry components behind. |
@@ -89,7 +93,7 @@ List installable items: `npx @cloudflare/nimbus-docs list`.
 
 ## Sidebar
 
-`sidebar.items` in `astro.config.ts` lists the groups and their pages by entry id (`getting-started`, `querying/index`), and the Benchmarks group autogenerates from the `benchmarks/` folder, where each workload's README is its group's "Overview". The header's primary links are the same groups (`src/components/Header.astro` reads them from the config). A page left out of `sidebar.items` still builds at its route.
+`sidebar.items` in `astro.config.ts` comes from `sidebarItems()` in `src/lib/docs-manifest.ts`, so the sidebar and the published pages are one list. Each label is the page's `label` in the manifest, which the loader stores as the entry's `sidebar.label`, so labels keep their spelling (`BSBM`, `DBpedia`, `OWL 2 EL Classification`). The Benchmarks group holds the summary (`Overview`), the `Workloads Index`, the `Reference Setup` and a collapsed `Workloads` group with one page per workload. The header's primary links are the same groups (`src/components/Header.astro` reads them from the config).
 
 Everything else: <https://nimbus-docs.com/navigation/sidebar/>.
 
@@ -134,7 +138,7 @@ End with `Summary: N errors, N warnings.`
 - **Config** — `astro.config.ts` calls `nimbus(defineNimbusConfig({ ... }))`; `site` is set; `editPattern` (if set) contains `{path}`; `output:` matches the deploy target.
 - **Content** — `content.config.ts` registers the docs collection over `../docs/` with `docsCollection()`'s schema; every public `docs/` page has a `description` and a leading `# Title`; frontmatter validates.
 - **Sidebar** — every sidebar ref resolves to a content entry; no orphans; no slug collisions.
-- **Links** — after a build, every internal link and anchor in `dist/` resolves, and `docs/` links to unpublished files point at GitHub.
+- **Links** — after a build, `pnpm run check:dist` passes: every internal link and anchor in `dist/` resolves, the Markdown versions carry no relative links or GitHub viewer image URLs, `llms-full.txt` has no fragment-only links, the built pages match the manifest, and nothing mentions `docs/plans/`.
 - **Routes** — `llms.txt.ts`, `robots.txt.ts`, `[...slug]/index.md.ts`, `og.png.ts`, `og/[...slug].ts` all exist.
 - **Registry hygiene** — every `src/components/ui/<slug>/` is either MDX-registered or imported in `src/`; transitive deps (`lib/cn.ts`, etc.) exist.
 - **AI surface** — `<AgentDirective />` renders in `BaseLayout.astro`; doc `<head>` has `<link rel="alternate" type="text/markdown" ...>`.

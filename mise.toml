@@ -211,6 +211,8 @@ website = [
   "website/*.json",
   "website/*.jsonc",
   "website/src/**",
+  "website/scripts/**",
+  "website/tests/**",
   "website/public/**",
   "docs/**/*.md",
   "docs/images/**",
@@ -386,10 +388,17 @@ cache = { enabled = false }
 [tasks."website:check"]
 sources = ["@group:website"]
 outputs = []
-description = "Type-check the website and its docs/ pages, and run the Nimbus preflight and content lint"
+description = "Type-check the website, run the Nimbus preflight, content lint and publication-boundary tests, then build it and check dist/ for broken links and anchors, export problems and private-note leaks"
 depends = ["website:install"]
 dir = "website"
-run = ["pnpm exec astro check", "pnpm exec nimbus-docs check", "pnpm exec nimbus-docs lint"]
+run = [
+  "pnpm exec astro check",
+  "pnpm exec nimbus-docs check",
+  "pnpm exec nimbus-docs lint",
+  "pnpm run test",
+  "pnpm run build",
+  "pnpm run check:dist",
+]
 
 # ------------------------------------------------------------------------- git hooks ----
 

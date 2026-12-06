@@ -1,0 +1,219 @@
+/**
+ * Post-build check of website/dist. Run after `pnpm run build`:
+ *
+ *   node scripts/check-dist.ts [dist]
+ *
+ * It fails when
+ * - an internal link, image or anchor in a built HTML page does not resolve,
+ * - a link or image in a page's Markdown version, `llms.txt` or `llms-full.txt`
+ *   is relative, points at a missing page or anchor, or is an image URL that
+ *   serves GitHub's HTML viewer instead of image bytes,
+ * - a fragment-only link survives in `llms-full.txt`, where it would jump to
+ *   another page's heading,
+ * - the built documentation pages differ from the manifest in
+ *   src/lib/docs-manifest.ts, a page has no Markdown version, or
+ *   `llms-full.txt` lacks a page,
+ * - any built file mentions `docs/plans/`, or a copied image comes from
+ *   outside the public asset directories.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Nodes, Root } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmFromMarkdown } from "mdast-util-gfm";
+import { gfm } from "micromark-extension-gfm";
+import { visit } from "unist-util-visit";
+import { DOC_PAGES, PUBLIC_ASSET_DIRS, routeOf } from "../src/lib/docs-manifest.ts";
+import { DOC_ASSETS_PREFIX, SITE } from "../src/lib/docs-source.ts";
+
+const websiteDir = fileURLToPath(new URL("../", import.meta.url));
+const dist = path.resolve(process.argv[2] ?? path.join(websiteDir, "dist"));
+if (!fs.existsSync(dist)) {
+  console.error(`check-dist: ${dist} does not exist. Run \`pnpm run build\` first.`);
+  process.exit(2);
+}
+
+const errors: string[] = [];
+const fail = (where: string, message: string) => errors.push(`${where}: ${message}`);
+
+function walk(dir: string): string[] {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((d) => {
+    const full = path.join(dir, d.name);
+    return d.isDirectory() ? walk(full) : [full];
+  });
+}
+const files = walk(dist);
+const urlPathOf = (file: string) => `/${path.relative(dist, file).split(path.sep).join("/")}`;
+const fileSet = new Set(files.map(urlPathOf));
+
+/** The built file a site path serves, as Workers static assets resolve it. */
+function servedFile(pathname: string): string | undefined {
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return undefined;
+  }
+  const candidates = decoded.endsWith("/")
+    ? [`${decoded}index.html`, `${decoded.slice(0, -1)}.html`]
+    : [decoded, `${decoded}.html`, `${decoded}/index.html`];
+  return candidates.find((c) => fileSet.has(c));
+}
+
+const idCache = new Map<string, Set<string>>();
+function idsOf(served: string): Set<string> {
+  let ids = idCache.get(served);
+  if (!ids) {
+    const html = fs.readFileSync(path.join(dist, served), "utf8");
+    ids = new Set([...html.matchAll(/\s(?:id|name)="([^"]*)"/g)].map((m) => decodeEntities(m[1] ?? "")));
+    idCache.set(served, ids);
+  }
+  return ids;
+}
+
+function decodeEntities(value: string): string {
+  return value
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, dec: string) => String.fromCodePoint(Number(dec)))
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+const SITE_ORIGIN = new URL(SITE).origin;
+
+/**
+ * Check one internal URL. `base` is the URL of the page it appears on.
+ * Returns false when the URL is external and was not checked.
+ */
+function checkUrl(where: string, raw: string, base: string, options: { anchors: boolean }): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw, base);
+  } catch {
+    fail(where, `unparseable URL ${raw}`);
+    return true;
+  }
+  if (url.origin !== SITE_ORIGIN) return false;
+  const served = servedFile(url.pathname);
+  if (!served) {
+    fail(where, `${raw} does not resolve to a built file`);
+    return true;
+  }
+  const fragment = url.hash.slice(1);
+  if (options.anchors && fragment && served.endsWith(".html")) {
+    let id = fragment;
+    try {
+      id = decodeURIComponent(fragment);
+    } catch {
+      // Compare as written.
+    }
+    if (!idsOf(served).has(id)) fail(where, `${raw} names #${id}, which ${served} does not define`);
+  }
+  return true;
+}
+
+// ---- Built HTML pages ---------------------------------------------------------
+for (const file of files.filter((f) => f.endsWith(".html"))) {
+  const where = urlPathOf(file);
+  const pageUrl = `${SITE}${where.replace(/index\.html$/, "")}`;
+  const html = fs.readFileSync(file, "utf8");
+  for (const m of html.matchAll(/<(a|img|link|script|source)\b[^>]*?\s(href|src)="([^"]*)"/g)) {
+    const [, tag, , value] = m;
+    const raw = decodeEntities(value ?? "");
+    if (raw === "" || raw === "#" || /^(mailto|tel|javascript|data):/i.test(raw)) continue;
+    checkUrl(where, raw, pageUrl, { anchors: tag === "a" });
+  }
+}
+
+// ---- Markdown versions and llms files -----------------------------------------
+const GITHUB_VIEWER_IMAGE = /^https:\/\/github\.com\/[^/]+\/[^/]+\/blob\/.*\.(png|jpe?g|gif|svg|webp|avif)([?#].*)?$/i;
+
+function checkMarkdown(file: string, options: { fragmentsMustBeAbsolute: boolean }): void {
+  const where = urlPathOf(file);
+  const source = fs.readFileSync(file, "utf8");
+  const tree: Root = fromMarkdown(source, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
+  const base = `${SITE}${where.replace(/[^/]*$/, "")}`;
+  visit(tree, (node: Nodes) => {
+    if (node.type !== "link" && node.type !== "image" && node.type !== "definition") return;
+    const url = node.url;
+    const line = node.position?.start.line ?? 0;
+    const at = `${where}:${line}`;
+    if (url.startsWith("#")) {
+      if (options.fragmentsMustBeAbsolute) fail(at, `fragment-only link ${url} would point at another page's heading`);
+      return;
+    }
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(url) && !url.startsWith("/")) {
+      fail(at, `relative ${node.type} ${url} does not resolve outside the site`);
+      return;
+    }
+    if (node.type === "image" && GITHUB_VIEWER_IMAGE.test(url)) {
+      fail(at, `image ${url} serves GitHub's HTML viewer, not the image`);
+      return;
+    }
+    if (/^(mailto|tel):/i.test(url)) return;
+    checkUrl(at, url, base, { anchors: true });
+  });
+}
+
+const exports = files.filter((f) => f.endsWith(".md") || /llms(-full)?\.txt$/.test(f));
+for (const file of exports) {
+  checkMarkdown(file, { fragmentsMustBeAbsolute: path.basename(file) === "llms-full.txt" });
+}
+
+// ---- Publication boundary -----------------------------------------------------
+const SITE_PAGES = new Set(["/", "/404"]);
+const builtPages = new Set(
+  files
+    .filter((f) => f.endsWith("index.html") || f.endsWith("404.html"))
+    .map((f) => urlPathOf(f).replace(/index\.html$/, "").replace(/\.html$/, ""))
+    .filter((route) => !SITE_PAGES.has(route)),
+);
+const manifestRoutes = new Set(DOC_PAGES.map((p) => routeOf(p.id)));
+for (const route of builtPages) {
+  if (!manifestRoutes.has(route)) fail(route, "built page is not in src/lib/docs-manifest.ts");
+}
+const llmsFull = fs.existsSync(path.join(dist, "llms-full.txt")) ? fs.readFileSync(path.join(dist, "llms-full.txt"), "utf8") : "";
+if (!llmsFull) fail("/llms-full.txt", "missing");
+for (const p of DOC_PAGES) {
+  const route = routeOf(p.id);
+  if (!builtPages.has(route)) fail(route, `manifest page ${p.id} was not built`);
+  const md = path.join(dist, route, "index.md");
+  if (!fs.existsSync(md)) {
+    fail(route, "has no Markdown version");
+    continue;
+  }
+  const title = /^title:\s*"?(.*?)"?\s*$/m.exec(fs.readFileSync(md, "utf8"))?.[1];
+  if (!title) fail(`${route}index.md`, "has no title");
+  else if (!llmsFull.includes(`# ${title}\n`)) fail("/llms-full.txt", `lacks the page ${route} (${title})`);
+}
+
+for (const file of files) {
+  if (!/\.(html|md|txt|json|xml|js|css)$/.test(file)) continue;
+  if (fs.readFileSync(file, "utf8").includes("docs/plans/")) {
+    fail(urlPathOf(file), "mentions docs/plans/, which holds private working notes");
+  }
+}
+
+const assetRoot = path.join(dist, DOC_ASSETS_PREFIX);
+if (fs.existsSync(assetRoot)) {
+  for (const file of walk(assetRoot)) {
+    const rel = path.relative(assetRoot, file).split(path.sep).join("/");
+    if (!PUBLIC_ASSET_DIRS.some((dir) => rel.startsWith(`${dir}/`))) {
+      fail(urlPathOf(file), "is outside the public asset directories");
+    }
+  }
+}
+
+if (errors.length > 0) {
+  for (const e of errors) console.error(`  ${e}`);
+  console.error(`check-dist: ${errors.length} problem(s) in ${dist}`);
+  process.exit(1);
+}
+console.log(
+  `check-dist: ${files.filter((f) => f.endsWith(".html")).length} HTML pages, ${exports.length} Markdown exports, ` +
+    `${DOC_PAGES.length} manifest pages: links, anchors, exports and publication boundary OK`,
+);
