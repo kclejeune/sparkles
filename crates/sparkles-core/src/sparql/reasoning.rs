@@ -649,7 +649,11 @@ impl Collect {
         use PropertyPathExpression as P;
         match p {
             P::NamedNode(n) => self.paths.push(Some(n.clone())),
-            P::Reverse(a) | P::ZeroOrMore(a) | P::OneOrMore(a) | P::ZeroOrOne(a) => self.path(a),
+            P::Reverse(a) | P::OneOrMore(a) => self.path(a),
+            // A zero-length path (`*` or `?`) enumerates every node in the active graph,
+            // so any entailed triple can introduce a start/end node. Demand all
+            // intensional triples so cold, warm cached, and materialized results agree.
+            P::ZeroOrMore(_) | P::ZeroOrOne(_) => self.paths.push(None),
             P::Sequence(a, b) | P::Alternative(a, b) => {
                 self.path(a);
                 self.path(b);
@@ -1519,8 +1523,8 @@ struct Overlay {
     to_session: FxHashMap<Id, u64>,
     /// the memory charged for the overlay's facts, held while the query runs
     leases: Vec<super::query_memory::QueryMemoryLease>,
-    /// pointer identities of `SharedOverlay`s already attached to `snap`
-    attached_overlays: Vec<usize>,
+    /// weak handles to `SharedOverlay`s already attached to `snap` (ABA-safe identity)
+    attached_overlays: Vec<std::sync::Weak<crate::store::SharedOverlay>>,
 }
 
 /// The bytes one derived quad holds in the overlay: a 32-byte key in each of the seven
@@ -1554,62 +1558,60 @@ impl Overlay {
                 d.shared
                     .sort_unstable_by_key(|a| std::cmp::Reverse(a.overlay.len()));
             }
-            let bytes = |n: usize| (n as u64).saturating_mul(OVERLAY_QUAD_BYTES);
             for st in d.shared {
                 if st.overlay.is_empty() {
                     continue;
                 }
-                let ptr = Arc::as_ptr(&st.overlay) as usize;
-                if self.attached_overlays.contains(&ptr) {
+                if self.attached_overlays.iter().any(|w| {
+                    w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(&st.overlay))
+                }) {
                     continue;
                 }
-                let (pinned, upper) = if d.absent_from_default && self.snap.delta.is_empty() {
-                    (st.overlay.delta_bytes(), 0)
-                } else if d.absent_from_default
-                    && self
-                        .snap
-                        .delta
-                        .inserts()
-                        .saturating_add(self.snap.delta.deletes())
-                        < st.overlay.len()
-                {
-                    (
-                        st.overlay.delta_bytes(),
-                        self.snap
+                let effective_absent = d.absent_from_default && !self.snap.restored_base;
+                let pinned = if effective_absent
+                    && (self.snap.delta.is_empty()
+                        || self
+                            .snap
                             .delta
                             .inserts()
-                            .saturating_add(self.snap.delta.deletes()),
-                    )
+                            .saturating_add(self.snap.delta.deletes())
+                            < st.overlay.len())
+                {
+                    st.overlay.delta_bytes()
                 } else {
-                    (0, st.overlay.len())
+                    0
                 };
-                let reserve = pinned.saturating_add(bytes(upper));
-                let mut lease = if reserve > 0 {
-                    Some(ctx.output_lease(reserve)?)
+                let mut lease = if pinned > 0 {
+                    Some(ctx.output_lease(pinned)?)
                 } else {
                     ctx.check()?;
                     None
                 };
+                let mut charged_cow = 0u64;
+                let mut charge = |cow_bytes: u64| -> Result<()> {
+                    if cow_bytes > charged_cow {
+                        let extra = ctx.output_lease(cow_bytes - charged_cow)?;
+                        if let Some(existing) = lease.as_mut() {
+                            existing.merge(&mut Some(extra))?;
+                        } else {
+                            lease = Some(extra);
+                        }
+                        charged_cow = cow_bytes;
+                    }
+                    Ok(())
+                };
                 let mut check = || ctx.check();
-                let (snap, mutated) = self.snap.with_shared_overlay(
+                let snap = self.snap.with_shared_overlay(
                     &st.overlay,
                     d.absent_from_default,
                     st.hold,
                     &mut check,
+                    &mut charge,
                 )?;
-                let actual = pinned.saturating_add(bytes(mutated));
-                if actual < reserve {
-                    drop(lease);
-                    lease = if actual > 0 {
-                        Some(ctx.output_lease(actual)?)
-                    } else {
-                        None
-                    };
-                }
                 if let Some(lease) = lease {
                     self.leases.push(lease);
                 }
-                self.attached_overlays.push(ptr);
+                self.attached_overlays.push(Arc::downgrade(&st.overlay));
                 self.snap = Arc::new(snap);
             }
         }

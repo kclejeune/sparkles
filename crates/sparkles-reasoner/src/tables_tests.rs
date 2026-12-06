@@ -934,3 +934,65 @@ fn reinserted_caller_held_table_is_not_double_counted_and_pinned_cache_is_not_th
     assert_eq!(cache.inner.lock().caller_held_evicted_bytes(), 0);
     drop((t1, t2));
 }
+
+#[test]
+fn shared_overlay_tables_evict_normally_after_readers_drop() {
+    use sparkles_core::store::{SharedOverlay, Store, StoreOptions};
+
+    let store = Store::in_memory(StoreOptions::default());
+    let snap = store.snapshot();
+    let make_shared_table = |base: u64| {
+        let facts: Vec<[u64; 3]> = (0..128u64).map(|i| [base + i, 10, 20]).collect();
+        let chunk = Arc::new(facts);
+        let overlay = Arc::new(
+            SharedOverlay::from_sorted_pos_triples(&snap.generation, chunk.clone(), &mut || Ok(()))
+                .unwrap(),
+        );
+        // P2 #6: overlay delta_bytes must include the PMap leaf allocation (> 1 KiB)
+        // in addition to the 7 packed KeySets.
+        assert!(overlay.delta_bytes() > 7 * 128 * 32 + 512);
+        Arc::new(Table {
+            chunks: vec![chunk],
+            keys: Vec::new(),
+            overlay: Some(overlay),
+            exact_count: Some(128),
+        })
+    };
+
+    let t1 = make_shared_table(1_000);
+    let t2 = make_shared_table(2_000);
+    let t3 = make_shared_table(3_000);
+    let k1 = key("shared-1");
+    let k2 = key("shared-2");
+    let k3 = key("shared-3");
+    let one = standalone_entry_bytes(&k1, &t1);
+    let cache = Cache::new(one * 2 + 4096);
+
+    // Insert t1 and t2, then drop all external references so only the cache owns them.
+    cache.put(k1.clone(), t1);
+    cache.put(k2.clone(), t2);
+    assert_eq!(cache.snapshot().tables, 2);
+    {
+        let inner = cache.inner.lock();
+        assert!(
+            !inner.is_externally_held(&inner.map[&k1].table, None),
+            "unborrowed SharedOverlay table must not appear externally held"
+        );
+        assert!(
+            !inner.is_externally_held(&inner.map[&k2].table, None),
+            "unborrowed SharedOverlay table must not appear externally held"
+        );
+    }
+
+    // Inserting t3 must evict the LRU shared table (k1) and admit k3 normally.
+    cache.put(k3.clone(), t3);
+    assert!(
+        cache.get(&k1).is_none(),
+        "oldest unborrowed shared table should evict"
+    );
+    assert!(
+        cache.get(&k3).is_some(),
+        "new shared table should be admitted"
+    );
+    assert_eq!(cache.inner.lock().caller_held_evicted_bytes(), 0);
+}

@@ -491,5 +491,207 @@ fn cancellation_stops_cold_and_cached_overlay_queries() {
         "expected Cancelled on cached hit, got {err:?}"
     );
 
+    // Mid-build cancellation inside SharedOverlay::from_sorted_pos_triples.
+    let snap = store.snapshot();
+    let facts: Vec<[u64; 3]> = (0..5_000u64).map(|i| [i + 1, 1, 2]).collect();
+    let mut checks = 0usize;
+    let build_err = sparkles_core::store::SharedOverlay::from_sorted_pos_triples(
+        &snap.generation,
+        Arc::new(facts),
+        &mut || {
+            checks += 1;
+            if checks >= 3 {
+                Err(sparkles_core::Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(build_err, sparkles_core::Error::Cancelled),
+        "expected Cancelled mid-overlay-build, got {build_err:?}"
+    );
+
+    tables::clear();
+}
+
+#[test]
+fn overlapping_shared_overlays_emit_restored_base_quad_once() {
+    let store = build_store("ex:a0 a ex:Base . ex:a1 a ex:Other .");
+    let snap0 = store.snapshot();
+    let a0 = snap0
+        .lookup_term(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+            "http://ex.org/a0",
+        )))
+        .unwrap()
+        .0;
+    let a1 = snap0
+        .lookup_term(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+            "http://ex.org/a1",
+        )))
+        .unwrap()
+        .0;
+    let ty = snap0
+        .lookup_term(&oxrdf::Term::NamedNode(
+            oxrdf::vocab::rdf::TYPE.into_owned(),
+        ))
+        .unwrap()
+        .0;
+    let base_cls = snap0
+        .lookup_term(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+            "http://ex.org/Base",
+        )))
+        .unwrap()
+        .0;
+    let other_cls = snap0
+        .lookup_term(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+            "http://ex.org/Other",
+        )))
+        .unwrap()
+        .0;
+
+    // Delete the base quad `ex:a0 a ex:Base` so it lives in `delta.del`.
+    sparkles_core::sparql::update::update(
+        &store,
+        "DELETE DATA { <http://ex.org/a0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/Base> }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let del_snap = store.snapshot();
+    assert_eq!(del_snap.delta.deletes(), 1);
+
+    // Two distinct SharedOverlays both containing the deleted base quad `[a0, ty, base_cls]`.
+    let mut f1 = vec![[a0, ty, base_cls], [a1, ty, base_cls]];
+    f1.sort_unstable_by_key(|t| (t[1], t[2], t[0]));
+    let mut f2 = vec![[a0, ty, base_cls], [a0, ty, other_cls]];
+    f2.sort_unstable_by_key(|t| (t[1], t[2], t[0]));
+
+    let ov1 = sparkles_core::store::SharedOverlay::from_sorted_pos_triples(
+        &del_snap.generation,
+        Arc::new(f1),
+        &mut || Ok(()),
+    )
+    .unwrap();
+    let ov2 = sparkles_core::store::SharedOverlay::from_sorted_pos_triples(
+        &del_snap.generation,
+        Arc::new(f2),
+        &mut || Ok(()),
+    )
+    .unwrap();
+
+    let s1 = del_snap
+        .with_shared_overlay(&ov1, true, None, &mut || Ok(()), &mut |_| Ok(()))
+        .unwrap();
+    let s2 = s1
+        .with_shared_overlay(&ov2, true, None, &mut || Ok(()), &mut |_| Ok(()))
+        .unwrap();
+
+    // `[a0, ty, base_cls]` must appear exactly once across scans and counts.
+    let keys = s2
+        .scan_keys(sparkles_core::index::Perm::Spo, &[a0, ty, base_cls])
+        .unwrap();
+    assert_eq!(keys.len(), 1, "restored base quad must not be duplicated");
+    assert_eq!(
+        s2.count(sparkles_core::index::Perm::Spo, &[a0, ty, base_cls])
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn zero_length_property_path_matches_cold_warm_nocache_and_materialized() {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    tables::clear();
+    tables::set_capacity(tables::DEFAULT_CAPACITY);
+
+    let ttl = "ex:a ex:seed ex:b .\n";
+    let rules = "\
+@prefix ex: <http://ex.org/> .
+[r1: (?x ex:seed ?y) -> (?x ex:mid ex:new)]
+[r2: (?x ex:mid ?z) -> (?x ex:p ex:b)]
+";
+    let profile = Profile::Rules(rules.into());
+    let sparql = "SELECT ?s ?o WHERE { ?s ex:p* ?o }";
+
+    // Materialized baseline.
+    let mat_store = build_store(ttl);
+    materialize(&mat_store, &profile, &ReasonOptions::default()).unwrap();
+    let mat_opts = QueryOptions {
+        prefixes: prefixes(),
+        default_graph_extra: vec![INFERRED_GRAPH.into()],
+        ..Default::default()
+    };
+    let mat_rows = sorted_rows(&query(mat_store.snapshot(), sparql, &mat_opts).unwrap());
+    assert!(
+        mat_rows.iter().any(|r| r.contains("http://ex.org/new")),
+        "materialized zero-length path must include derived node ex:new"
+    );
+
+    let store = build_store(ttl);
+    let reasoner = QueryReasoner::new(profile, &Extras::default(), Inputs::default()).unwrap();
+
+    let (nc_rows, _) = run_demand(&store, &reasoner, sparql, true);
+    let (cold_rows, cold_rep) = run_demand(&store, &reasoner, sparql, false);
+    let (warm_rows, warm_rep) = run_demand(&store, &reasoner, sparql, false);
+
+    assert_eq!(nc_rows, mat_rows);
+    assert_eq!(cold_rows, mat_rows);
+    assert_eq!(warm_rows, mat_rows);
+    assert_eq!(cold_rep.cached, 0);
+    assert_eq!(warm_rep.cached, warm_rep.tables);
+
+    tables::clear();
+}
+
+#[test]
+fn cow_merge_charges_metered_node_copies_against_query_budget() {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    tables::clear();
+    tables::set_capacity(tables::DEFAULT_CAPACITY);
+
+    let mut ttl = String::from("ex:Sub rdfs:subClassOf ex:Base .\n");
+    for i in 0..1_000 {
+        ttl.push_str(&format!("ex:a{i} a ex:Sub .\n"));
+    }
+    let store = build_store(&ttl);
+    let reasoner =
+        QueryReasoner::new(Profile::RdfsSimple, &Extras::default(), Inputs::default()).unwrap();
+
+    // Warm the cached SharedOverlay for `?x a ex:Base` (1,000 facts).
+    let q = "SELECT (COUNT(*) AS ?n) WHERE { ?x a ex:Base }";
+    let (warm, _) = run_demand(&store, &reasoner, q, false);
+    assert_eq!(warm.len(), 1);
+
+    // Add 1 irrelevant quad so postcommit hits the cached SharedOverlay via CoW merge.
+    sparkles_core::sparql::update::update(
+        &store,
+        "INSERT DATA { <http://ex.org/u> <http://ex.org/note> \"cow\" }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+
+    // Measure metered bytes directly on the CoW merge: copying 1 leaf across 7 trees
+    // must charge well over 448 B (> 10 KiB).
+    let snap = store.snapshot();
+    let facts: Vec<[u64; 3]> = (0..1_000u64).map(|i| [i + 10_000, 1, 2]).collect();
+    let ov = sparkles_core::store::SharedOverlay::from_sorted_pos_triples(
+        &snap.generation,
+        Arc::new(facts),
+        &mut || Ok(()),
+    )
+    .unwrap();
+    let mut max_cow = 0u64;
+    let _merged = snap
+        .with_shared_overlay(&ov, true, None, &mut || Ok(()), &mut |b| {
+            max_cow = max_cow.max(b);
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        max_cow >= 7 * 2048,
+        "expected metered CoW leaf copies across 7 trees (>= 14 KiB), got {max_cow}"
+    );
+
     tables::clear();
 }

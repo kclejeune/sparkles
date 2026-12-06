@@ -583,6 +583,22 @@ impl KeySet {
         Some(())
     }
 
+    /// [`insert_sharing`](Self::insert_sharing), adding to `meter` the bytes of every node
+    /// it copies or creates.
+    pub(crate) fn insert_sharing_metered(
+        &mut self,
+        k: Key,
+        n: usize,
+        meter: &mut u64,
+    ) -> Option<bool> {
+        let mut shares = None;
+        self.insert_at(k, n, &mut shares, meter)?;
+        Some(shares.unwrap_or_else(|| {
+            let prefix = &k[..n];
+            self.count_between(&pad(prefix, 0), &pad(prefix, u64::MAX)) > 1
+        }))
+    }
+
     /// [`insert`](Self::insert), adding to `meter` the bytes of every node it copies or
     /// creates.
     pub(crate) fn insert_metered(&mut self, k: Key, meter: &mut u64) -> bool {

@@ -421,6 +421,47 @@ impl<K, V> PMap<K, V> {
         self.len == 0
     }
 
+    /// Estimated retained heap bytes of every node and backing vector in this map
+    /// (including spare capacity and 16 bytes of allocator metadata per non-empty
+    /// heap allocation).
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        const ALLOC_META: u64 = 16;
+        let Some(root) = &self.root else {
+            return 0;
+        };
+        let mut total = 0u64;
+        let mut stack = vec![root.as_ref()];
+        while let Some(node) = stack.pop() {
+            total = total.saturating_add(node_header::<K, V>() as u64 + ALLOC_META);
+            match node {
+                Node::Leaf(v) => {
+                    if v.capacity() > 0 {
+                        total = total.saturating_add(
+                            (v.capacity() * size_of::<(K, V)>()) as u64 + ALLOC_META,
+                        );
+                    }
+                }
+                Node::Branch(b) => {
+                    if b.children.capacity() > 0 {
+                        total = total.saturating_add(
+                            (b.children.capacity() * size_of::<Arc<Node<K, V>>>()) as u64
+                                + ALLOC_META,
+                        );
+                    }
+                    if b.lasts.capacity() > 0 {
+                        total = total.saturating_add(
+                            (b.lasts.capacity() * size_of::<K>()) as u64 + ALLOC_META,
+                        );
+                    }
+                    for child in &b.children {
+                        stack.push(child.as_ref());
+                    }
+                }
+            }
+        }
+        total
+    }
+
     /// Whether `other` is this map or an unchanged clone of it: both are empty, or both
     /// share one root. A map changed after a clone has a copied root.
     pub fn same(&self, other: &Self) -> bool {
