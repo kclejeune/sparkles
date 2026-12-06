@@ -42,10 +42,11 @@ export function docsAssets(): AstroIntegration {
     hooks: {
       "astro:build:done": ({ dir, logger }) => {
         const out = path.join(fileURLToPath(dir), DOC_ASSETS_PREFIX);
-        const docsReal = fs.realpathSync(docsSite.docsDir);
         const images = new Set(docsSite.pages.flatMap((page) => docsSite.preparePage(page).images));
         for (const image of images) {
-          const target = path.join(out, path.relative(docsReal, image));
+          // Throws unless the image is in a public asset directory and its
+          // copy lands under /docs-assets/.
+          const target = docsSite.assetTarget(out, image);
           fs.mkdirSync(path.dirname(target), { recursive: true });
           fs.copyFileSync(image, target);
         }

@@ -7,7 +7,8 @@
  * - an internal link, image or anchor in a built HTML page does not resolve,
  * - a link or image in a page's Markdown version, `llms.txt` or `llms-full.txt`
  *   is relative, points at a missing page or anchor, or is an image URL that
- *   serves GitHub's HTML viewer instead of image bytes,
+ *   serves GitHub's HTML viewer instead of image bytes, including a
+ *   reference-style image whose definition does,
  * - a fragment-only link survives in `llms-full.txt`, where it would jump to
  *   another page's heading,
  * - the built documentation pages differ from the manifest in
@@ -137,7 +138,21 @@ function checkMarkdown(file: string, options: { fragmentsMustBeAbsolute: boolean
   const source = fs.readFileSync(file, "utf8");
   const tree: Root = fromMarkdown(source, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
   const base = `${SITE}${where.replace(/[^/]*$/, "")}`;
+  // The first definition of a label wins, as in CommonMark.
+  const definitions = new Map<string, string>();
+  visit(tree, "definition", (node) => {
+    if (!definitions.has(node.identifier)) definitions.set(node.identifier, node.url);
+  });
   visit(tree, (node: Nodes) => {
+    if (node.type === "imageReference") {
+      // A reference-style image takes its URL from its definition, which the
+      // generic definition check below treats as a link.
+      const url = definitions.get(node.identifier);
+      if (url !== undefined && GITHUB_VIEWER_IMAGE.test(url)) {
+        fail(`${where}:${node.position?.start.line ?? 0}`, `image ${url} serves GitHub's HTML viewer, not the image`);
+      }
+      return;
+    }
     if (node.type !== "link" && node.type !== "image" && node.type !== "definition") return;
     const url = node.url;
     const line = node.position?.start.line ?? 0;

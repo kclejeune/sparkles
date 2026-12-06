@@ -28,7 +28,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import GithubSlugger from "github-slugger";
-import type { Heading, ImageReference, Nodes, Root } from "mdast";
+import type { Heading, Nodes, Root } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { toString } from "mdast-util-to-string";
@@ -79,8 +79,23 @@ function unescapeDestination(raw: string): string {
   return raw.replace(/\\([!-/:-@[-`{-~])/g, "$1");
 }
 
+/** A reference label as CommonMark matches it, equal to mdast's `identifier`. */
 function normalizeLabel(label: string): string {
-  return label.replace(/[\t\n\r ]+/g, " ").trim().toLowerCase();
+  return label
+    .replace(/[\t\n\r ]+/g, " ")
+    .replace(/^ | $/g, "")
+    .toLowerCase()
+    .toUpperCase()
+    .toLowerCase();
+}
+
+/** A destination written so that any URL or path parses back unchanged. */
+function formatDestination(url: string): string {
+  return url === "" || /[\s<>()\\]/.test(url) ? `<${url.replace(/[<>\\]/g, "\\$&")}>` : url;
+}
+
+function formatTitle(title: string | null | undefined): string {
+  return title ? ` "${title.replace(/["\\]/g, "\\$&")}"` : "";
 }
 
 /** A destination or raw HTML span found in a Markdown source. */
@@ -89,8 +104,19 @@ interface Span {
   end: number;
 }
 interface DestinationSpan extends Span {
-  kind: "link" | "image" | "definition";
-  label?: string;
+  kind: "link" | "image";
+}
+/**
+ * The reference part of a reference-style link or image: `[label]` or `[]`
+ * after the text, or an empty span after it for a shortcut reference.
+ */
+interface ReferenceSpan extends Span {
+  kind: "link" | "image";
+  label: string;
+}
+interface Definition {
+  url: string;
+  title: string | null | undefined;
 }
 interface HeadingInfo extends Span {
   depth: number;
@@ -99,33 +125,66 @@ interface HeadingInfo extends Span {
 }
 interface Scan {
   destinations: DestinationSpan[];
+  references: ReferenceSpan[];
+  /** Definitions by label. The first definition of a label wins, as in CommonMark. */
+  definitions: Map<string, Definition>;
+  /** The spans of the definitions themselves. */
+  definitionSpans: Span[];
   html: Span[];
   headings: HeadingInfo[];
-  imageLabels: Set<string>;
   firstNodeIsH1: HeadingInfo | undefined;
 }
 
 function scanMarkdown(markdown: string): Scan {
   const events = postprocess(parse({ extensions: [gfm()] }).document().write(preprocess()(markdown, undefined, true)));
   const destinations: DestinationSpan[] = [];
+  const references: ReferenceSpan[] = [];
+  const definitionSpans: Span[] = [];
   const html: Span[] = [];
-  const stack: Array<"link" | "image"> = [];
-  let definitionLabel: string | undefined;
+  interface Frame {
+    kind: "link" | "image";
+    text?: string;
+    labelEnd?: number;
+    resource: boolean;
+    reference?: Span;
+    referenceLabel?: string;
+  }
+  const stack: Frame[] = [];
   for (const [kind, token] of events) {
     const type = token.type as string;
+    const span = { start: token.start.offset, end: token.end.offset };
     if (type === "link" || type === "image") {
-      if (kind === "enter") stack.push(type);
-      else stack.pop();
+      if (kind === "enter") {
+        stack.push({ kind: type, resource: false });
+        continue;
+      }
+      const frame = stack.pop();
+      if (frame && !frame.resource && frame.labelEnd !== undefined) {
+        references.push({
+          kind: frame.kind,
+          start: frame.labelEnd,
+          end: frame.reference?.end ?? frame.labelEnd,
+          label: normalizeLabel(frame.referenceLabel ?? frame.text ?? ""),
+        });
+      }
       continue;
     }
     if (kind !== "enter") continue;
-    const span = { start: token.start.offset, end: token.end.offset };
+    const frame = stack.at(-1);
     if (type === "resourceDestinationString") {
-      destinations.push({ ...span, kind: stack.at(-1) ?? "link" });
-    } else if (type === "definitionLabelString") {
-      definitionLabel = markdown.slice(span.start, span.end);
-    } else if (type === "definitionDestinationString") {
-      destinations.push({ ...span, kind: "definition", label: normalizeLabel(definitionLabel ?? "") });
+      destinations.push({ ...span, kind: frame?.kind ?? "link" });
+    } else if (frame && type === "labelText") {
+      frame.text = markdown.slice(span.start, span.end);
+    } else if (frame && type === "label") {
+      frame.labelEnd = span.end;
+    } else if (frame && type === "resource") {
+      frame.resource = true;
+    } else if (frame && type === "reference") {
+      frame.reference = span;
+    } else if (frame && type === "referenceString") {
+      frame.referenceLabel = markdown.slice(span.start, span.end);
+    } else if (type === "definition") {
+      definitionSpans.push(span);
     } else if (type === "htmlFlow" || type === "htmlText") {
       html.push(span);
     }
@@ -133,7 +192,7 @@ function scanMarkdown(markdown: string): Scan {
 
   const tree: Root = fromMarkdown(markdown, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
   const headings: HeadingInfo[] = [];
-  const imageLabels = new Set<string>();
+  const definitions = new Map<string, Definition>();
   visit(tree, (node: Nodes) => {
     if (node.type === "heading") {
       const h = node as Heading;
@@ -141,14 +200,15 @@ function scanMarkdown(markdown: string): Scan {
       const end = h.position?.end.offset ?? start;
       const text = markdown.slice(start, end);
       headings.push({ start, end, depth: h.depth, setext: !/^[ \t]*#/.test(text), text: toString(h) });
-    } else if (node.type === "imageReference") {
-      imageLabels.add(normalizeLabel((node as ImageReference).identifier));
+    } else if (node.type === "definition") {
+      const label = normalizeLabel(node.label ?? node.identifier);
+      if (!definitions.has(label)) definitions.set(label, { url: node.url, title: node.title });
     }
   });
   const first = tree.children[0];
   const firstNodeIsH1 =
     first?.type === "heading" && first.depth === 1 ? headings.find((h) => h.start === first.position?.start.offset) : undefined;
-  return { destinations, html, headings, imageLabels, firstNodeIsH1 };
+  return { destinations, references, definitions, definitionSpans, html, headings, firstNodeIsH1 };
 }
 
 /** How a page's Markdown is being prepared. */
@@ -190,7 +250,7 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
   const repoRoot = path.resolve(options.repoRoot ?? REPO_ROOT);
   const docsDir = path.resolve(options.docsDir ?? DOCS_DIR);
   const pages = options.pages ?? DOC_PAGES;
-  const assetDirs = (options.assetDirs ?? PUBLIC_ASSET_DIRS).map((dir) => path.join(docsDir, dir));
+  const assetDirs = options.assetDirs ?? PUBLIC_ASSET_DIRS;
 
   /** Manifest sources by their path relative to `docs/`. */
   const bySource = new Map<string, { page: DocPage; part: number }>();
@@ -229,6 +289,52 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     return bySource.get(toPosix(path.relative(docsDir, file)));
   }
 
+  /**
+   * The real paths of the asset directories that exist. Each must resolve to
+   * its declared place inside `docs/`, so a symbolic link on the directory or
+   * one of its parents cannot widen the boundary.
+   */
+  function assetRoots(): string[] {
+    const roots: string[] = [];
+    for (const dir of assetDirs) {
+      const declared = path.join(docsReal(), dir);
+      let real: string;
+      try {
+        real = fs.realpathSync(path.join(docsDir, dir));
+      } catch {
+        continue;
+      }
+      if (real !== declared || !inside(docsReal(), real)) {
+        throw new PublicationBoundaryError(
+          `docs/${dir} resolves to ${real}, not to docs/${dir}. A public asset directory may not be or sit under a symbolic link.`,
+        );
+      }
+      roots.push(real);
+    }
+    return roots;
+  }
+
+  /** The path of a checked image under `docs/` and under `/docs-assets/`. */
+  function assetPath(real: string): string {
+    if (!assetRoots().some((root) => inside(root, real))) {
+      throw new PublicationBoundaryError(`${real} is outside the public asset directories`);
+    }
+    return toPosix(path.relative(docsReal(), real));
+  }
+
+  /**
+   * Where the build copies a checked image inside `out`, the built
+   * `/docs-assets/` directory. The destination must stay strictly under `out`.
+   */
+  function assetTarget(out: string, real: string): string {
+    const root = path.resolve(out);
+    const target = path.resolve(root, assetPath(real));
+    if (!inside(root, target)) {
+      throw new PublicationBoundaryError(`copying ${real} would write ${target}, outside ${root}`);
+    }
+    return target;
+  }
+
   const anchorMaps = new Map<string, { resultsId: string; map: Map<string, string> }>();
 
   /**
@@ -263,12 +369,23 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     return result;
   }
 
-  /** The fragment a link into `part` of `page` should carry on the site. */
+  /**
+   * The fragment a link into `part` of `page` should carry on the site. The
+   * map is keyed by heading ids as GitHub writes them, so a percent-encoded
+   * fragment such as `r%C3%A9sum%C3%A9` is decoded before the lookup.
+   */
   function siteFragment(page: DocPage, part: number, fragment: string): string {
     if (part === 0) return fragment;
     const { resultsId, map } = anchors(page);
     if (fragment === "") return resultsId;
-    return map.get(fragment) ?? fragment;
+    let id = fragment;
+    try {
+      id = decodeURIComponent(fragment);
+    } catch {
+      // Look the fragment up as written.
+    }
+    const mapped = map.get(id);
+    return mapped === undefined ? fragment : encodeURIComponent(mapped);
   }
 
   /**
@@ -345,16 +462,9 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     } catch {
       throw new PublicationBoundaryError(`${where} embeds ${src}, which does not exist`);
     }
-    const allowed = assetDirs.some((dir) => {
-      try {
-        return inside(fs.realpathSync(dir), real);
-      } catch {
-        return false;
-      }
-    });
-    if (!allowed) {
+    if (!assetRoots().some((root) => inside(root, real))) {
       throw new PublicationBoundaryError(
-        `${where} embeds ${src}, outside the public asset directories (${PUBLIC_ASSET_DIRS.map((d) => `docs/${d}/`).join(", ")}). ` +
+        `${where} embeds ${src}, outside the public asset directories (${assetDirs.map((d) => `docs/${d}/`).join(", ")}). ` +
           "Move the image there or remove it, since every embedded image is published.",
       );
     }
@@ -363,7 +473,7 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
 
   /** The URL an export uses for a checked local image: a copy the build serves. */
   function exportImageUrl(real: string): string {
-    return `${SITE}${DOC_ASSETS_PREFIX}${toPosix(path.relative(docsReal(), real)).split("/").map(encodeURIComponent).join("/")}`;
+    return `${SITE}${DOC_ASSETS_PREFIX}${assetPath(real).split("/").map(encodeURIComponent).join("/")}`;
   }
 
   interface Edit extends Span {
@@ -373,6 +483,12 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
   /**
    * Prepare one source of a page. `part` 1 is a workload's results: its
    * title becomes `## Results` and its other headings move down one level.
+   *
+   * Reference-style links and images become inline ones with their
+   * definition's destination and title, and the definitions are removed.
+   * Each source's references therefore keep their own targets when a
+   * workload's two sources are joined and when `llms-full.txt` concatenates
+   * pages, and Astro sees every local image as an inline image it imports.
    */
   function preparePart(markdown: string, file: string, part: number, mode: Mode, images: Set<string>): string {
     const scan = scanMarkdown(markdown);
@@ -412,9 +528,18 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     for (const d of scan.destinations) {
       const raw = markdown.slice(d.start, d.end);
       const dest = unescapeDestination(raw);
-      const isImage = d.kind === "image" || (d.kind === "definition" && scan.imageLabels.has(d.label ?? ""));
-      const next = isImage ? image(dest) : resolveLink(dest, file, mode);
+      const next = d.kind === "image" ? image(dest) : resolveLink(dest, file, mode);
       if (next !== dest) edits.push({ start: d.start, end: d.end, text: next });
+    }
+    for (const r of scan.references) {
+      const definition = scan.definitions.get(r.label);
+      if (!definition) continue;
+      const next = r.kind === "image" ? image(definition.url) : resolveLink(definition.url, file, mode);
+      edits.push({ start: r.start, end: r.end, text: `(${formatDestination(next)}${formatTitle(definition.title)})` });
+    }
+    for (const span of scan.definitionSpans) {
+      removed.push(span);
+      edits.push({ ...span, text: "" });
     }
     for (const span of scan.html) {
       const original = markdown.slice(span.start, span.end);
@@ -466,6 +591,14 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     sourceOf,
     resolveLink,
     preparePage,
+    assetTarget,
+    /**
+     * Forget the joined pages' heading ids, which `astro dev` calls when a
+     * benchmark source changes so links into its results are mapped again.
+     */
+    invalidateAnchors(): void {
+      anchorMaps.clear();
+    },
     /** Whether `file` (an absolute path) is the first source of a published page. */
     isPageFile(file: string): boolean {
       return sourceOf(file)?.part === 0;

@@ -94,12 +94,19 @@ export function docsLoader(site: DocsSite = docsSite): Loader {
       watcher.on("change", async (changed) => {
         const page = owners.get(path.resolve(changed));
         if (!page) return;
-        try {
-          await sync(page);
-          logger.info(`Reloaded ${page.id}`);
-        } catch (error) {
-          logger.error(`Failed to reload ${page.id}: ${(error as Error).message}`);
+        // A joined workload page's heading ids decide where links into its
+        // results point, from this page and from any other, so a change to
+        // either of its sources maps them again and refreshes every page.
+        const joined = page.sources.length > 1;
+        if (joined) site.invalidateAnchors();
+        for (const target of joined ? site.pages : [page]) {
+          try {
+            await sync(target);
+          } catch (error) {
+            logger.error(`Failed to reload ${target.id}: ${(error as Error).message}`);
+          }
         }
+        logger.info(`Reloaded ${joined ? "every page after a change to " : ""}${page.id}`);
       });
     },
   };

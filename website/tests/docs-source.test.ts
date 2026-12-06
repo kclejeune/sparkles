@@ -7,7 +7,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { DOC_PAGES, type DocPage } from "../src/lib/docs-manifest.ts";
 import { docsLoader } from "../src/lib/docs-loader.ts";
 import { createDocsSite, PublicationBoundaryError, SITE } from "../src/lib/docs-source.ts";
@@ -150,16 +152,68 @@ describe("publication boundary", () => {
     assert.throws(() => guide(linked), PublicationBoundaryError);
   });
 
+  test("a symbolic link on an asset directory cannot widen the boundary", () => {
+    // docs/images pointing above docs/, and docs/images pointing at docs/plans/.
+    for (const target of ["../outside", "plans"]) {
+      const site = smallSite({
+        "docs/guide/README.md": doc("Guide", "![Shot](../images/shot.png)"),
+        "outside/shot.png": "png",
+        "docs/plans/shot.png": "png",
+      });
+      fs.symlinkSync(target, path.join(site.docsDir, "images"));
+      assert.throws(() => guide(site), PublicationBoundaryError, target);
+    }
+    // A parent of the asset directory that is a symbolic link.
+    const nested = fixture({
+      "docs/guide/README.md": doc("Guide", "![Shot](../media/figures/shot.png)"),
+      "outside/figures/shot.png": "png",
+    });
+    fs.symlinkSync("../outside", path.join(nested.docsDir, "media"));
+    const nestedSite = createDocsSite({ ...nested, pages: [PAGES[1] as DocPage], assetDirs: ["media/figures"] });
+    assert.throws(() => nestedSite.preparePage(PAGES[1] as DocPage), PublicationBoundaryError);
+  });
+
+  test("copied images stay under the built asset directory", () => {
+    const site = smallSite({ "docs/images/graph.png": "png", "docs/plans/shot.png": "png" });
+    const out = path.join(site.repoRoot, "dist", "docs-assets");
+    const real = fs.realpathSync(path.join(site.docsDir, "images/graph.png"));
+    assert.equal(site.assetTarget(out, real), path.join(out, "images", "graph.png"));
+    for (const file of [path.join(site.docsDir, "plans/shot.png"), path.join(site.repoRoot, "outside.png")]) {
+      assert.throws(() => site.assetTarget(out, file), PublicationBoundaryError, file);
+    }
+  });
+
   test("approved images keep relative paths for Astro and serve bytes from the site in exports", () => {
     const site = smallSite({
-      "docs/guide/README.md": doc("Guide", "![Graph](../images/graph.png)\n\n![Ref][g]\n\n[g]: ../images/graph.png"),
+      "docs/guide/README.md": doc("Guide", "![Graph](../images/graph.png)\n\n![Ref][g]\n\n![Short]\n\n[g]: ../images/graph.png \"Graph\"\n[short]: <../images/a b.png>"),
       "docs/images/graph.png": "png",
+      "docs/images/a b.png": "png",
     });
     const page = guide(site);
     assert.match(page.render, /!\[Graph\]\(\.\.\/images\/graph\.png\)/);
+    assert.match(page.render, /!\[Ref\]\(\.\.\/images\/graph\.png "Graph"\)/);
+    assert.match(page.render, /!\[Short\]\(<\.\.\/images\/a b\.png>\)/);
     assert.match(page.export, new RegExp(`!\\[Graph\\]\\(${SITE}/docs-assets/images/graph\\.png\\)`));
-    assert.match(page.export, new RegExp(`\\[g\\]: ${SITE}/docs-assets/images/graph\\.png`));
-    assert.equal(page.images.length, 1);
+    assert.match(page.export, new RegExp(`!\\[Ref\\]\\(${SITE}/docs-assets/images/graph\\.png "Graph"\\)`));
+    assert.match(page.export, new RegExp(`!\\[Short\\]\\(${SITE}/docs-assets/images/a%20b\\.png\\)`));
+    assert.doesNotMatch(page.render + page.export, /^\[(g|short)\]:/m, "definitions are inlined and removed");
+    assert.equal(page.images.length, 2);
+  });
+
+  test("reference-style images render as images Astro imports", async () => {
+    const site = smallSite({
+      "docs/guide/README.md": doc("Guide", "![Ref][g]\n\n[g]: ../images/graph.png"),
+      "docs/images/graph.png": "png",
+    });
+    const page = guide(site);
+    const astro = fs.realpathSync(fileURLToPath(new URL("../node_modules/astro", import.meta.url)));
+    const { createSatteriMarkdownProcessor } = await import(path.join(astro, "../@astrojs/markdown-satteri/dist/index.js"));
+    const renderer = await createSatteriMarkdownProcessor({});
+    const { code, metadata } = await renderer.render(page.render, { fileURL: new URL(`file://${page.filePath}`), frontmatter: {} });
+    const imgs = [...(code as string).matchAll(/<img\b[^>]*>/g)].map((m) => m[0]);
+    assert.equal(imgs.length, 1);
+    assert.match(imgs[0] as string, /__ASTRO_IMAGE_=.*&quot;src&quot;:&quot;\.\.\/images\/graph\.png&quot;/);
+    assert.deepEqual([...metadata.localImagePaths], ["../images/graph.png"]);
   });
 });
 
@@ -193,7 +247,8 @@ describe("link rewriting", () => {
     const { render } = guide(site);
     assert.match(render, /\[Angle\]\(<\/concepts\/>\)/);
     assert.match(render, /\[plain\]\(\/concepts\/#terms "Title"\)/);
-    assert.match(render, /\[c\]: \/concepts\//);
+    assert.match(render, /\[ref\]\(\/concepts\/\)/);
+    assert.doesNotMatch(render, /^\[c\]:/m);
     assert.match(render, /`\[code\]\(\.\.\/CONCEPTS\.md\)`/);
     assert.match(render, /    \[indented\]\(\.\.\/CONCEPTS\.md\)/);
     assert.match(render, /> \[fenced\]\(\.\.\/CONCEPTS\.md\)/);
@@ -233,6 +288,39 @@ describe("joined workload pages", () => {
     assert.equal((page.export.match(/^## Results$/gm) ?? []).length, 1);
   });
 
+  test("each source keeps its own reference definitions when joined", () => {
+    const site = smallSite({
+      "docs/benchmarks/w/README.md": doc("W", "See the [report] and [the other][r].\n\n[report]: ../../CONCEPTS.md\n[r]: https://example.com/a"),
+      "docs/benchmarks/w/RESULTS.md": doc("W results", "See the [report] and [the other][r].\n\n[report]: ../../guide/README.md\n[R]: https://example.com/b"),
+    });
+    for (const text of [site.preparePage(PAGES[2] as DocPage).render, site.preparePage(PAGES[2] as DocPage).export]) {
+      const [methodology, results] = text.split(/^## Results$/m);
+      assert.match(methodology as string, /\[report\]\(\/concepts\/\) and \[the other\]\(https:\/\/example\.com\/a\)/);
+      assert.match(results as string, /\[report\]\(\/guide\/\) and \[the other\]\(https:\/\/example\.com\/b\)/);
+      assert.doesNotMatch(text, /^\[(report|r)\]:/im);
+    }
+  });
+
+  test("an encoded fragment into RESULTS.md finds the results' duplicate heading", () => {
+    const site = smallSite({
+      "docs/benchmarks/w/README.md": doc("W", "## Résumé\n\n[Results résumé](RESULTS.md#r%C3%A9sum%C3%A9)"),
+      "docs/benchmarks/w/RESULTS.md": doc("W results", "## Résumé\n\n[Here](#r%C3%A9sum%C3%A9)"),
+      "docs/CONCEPTS.md": doc("Core concepts", "[W](benchmarks/w/RESULTS.md#r%C3%A9sum%C3%A9)"),
+    });
+    const page = site.preparePage(PAGES[2] as DocPage);
+    assert.match(page.render, /\[Results résumé\]\(\/benchmarks\/w\/#r%C3%A9sum%C3%A9-1\)/);
+    assert.match(page.render, /\[Here\]\(#r%C3%A9sum%C3%A9-1\)/);
+    assert.match(site.preparePage(PAGES[0] as DocPage).render, /\[W\]\(\/benchmarks\/w\/#r%C3%A9sum%C3%A9-1\)/);
+  });
+
+  test("invalidating anchors maps links again after a source changes", () => {
+    const site = smallSite(files);
+    assert.match(site.preparePage(PAGES[0] as DocPage).render, /\[W\]\(\/benchmarks\/w\/#detail\)/);
+    fs.writeFileSync(path.join(site.docsDir, "benchmarks/w/README.md"), doc("W", "## Detail\n\n## Method"));
+    site.invalidateAnchors();
+    assert.match(site.preparePage(PAGES[0] as DocPage).render, /\[W\]\(\/benchmarks\/w\/#detail-1\)/);
+  });
+
   test("links into RESULTS.md point at the joined page's ids", () => {
     const site = smallSite(files);
     const page = site.preparePage(PAGES[2] as DocPage);
@@ -245,5 +333,18 @@ describe("joined workload pages", () => {
     const concepts = site.preparePage(PAGES[0] as DocPage);
     assert.match(concepts.render, /\[W\]\(\/benchmarks\/w\/#detail\)/);
     assert.match(concepts.render, /\[W results\]\(\/benchmarks\/w\/#results\)/);
+  });
+});
+
+describe("check-dist", () => {
+  test("a reference-style image defined with a GitHub viewer URL fails", () => {
+    const { repoRoot } = fixture({
+      "dist/guide/index.md": "---\ntitle: Guide\n---\n\n![Graph][g]\n\n[g]: https://github.com/o/r/blob/main/docs/images/graph.png\n",
+      "dist/llms-full.txt": "# Guide\n",
+    });
+    const script = fileURLToPath(new URL("../scripts/check-dist.ts", import.meta.url));
+    const run = spawnSync(process.execPath, [script, path.join(repoRoot, "dist")], { encoding: "utf8" });
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /\/guide\/index\.md:5: image https:\/\/github\.com\/o\/r\/blob\/main\/docs\/images\/graph\.png serves GitHub's HTML viewer/);
   });
 });
