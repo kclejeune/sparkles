@@ -530,6 +530,18 @@ impl AnnMap {
         self.bytes = bytes;
     }
 
+    /// The byte total that the map keeps.
+    #[cfg(test)]
+    pub(crate) fn tracked_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The byte total counted again over every annotation.
+    #[cfg(test)]
+    pub(crate) fn recounted_bytes(&self) -> u64 {
+        self.map.values().map(Ann::bytes).sum()
+    }
+
     /// Release excess hash-table backing capacity after deletions.
     pub fn shrink_unused(&mut self) {
         const SHRINK_MIN_BUCKETS: usize = 64;

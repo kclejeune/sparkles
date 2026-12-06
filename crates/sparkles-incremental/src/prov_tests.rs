@@ -1232,3 +1232,94 @@ fn matching_refuses_before_copying_large_left_annotation() {
         "the match allocated a {largest}-byte buffer"
     );
 }
+
+/// A grouped state drops the annotations of the groups that a pass removed and keeps
+/// its byte total without visiting the other groups. After each pass the annotations,
+/// their number and their byte total equal those of a fresh build, across changes of
+/// an annotation alone, rows with two supports, the deletion of a group's last member,
+/// an implicit group left empty and the slot moves that removing a group causes.
+#[test]
+fn grouped_annotations_follow_the_touched_groups() {
+    fn find_group(n: &super::ops::Node) -> Option<&super::ops::group::Group> {
+        match &n.op {
+            super::ops::Op::Group(g) => Some(g),
+            _ => n.children().into_iter().find_map(find_group),
+        }
+    }
+    let totals = |c: &Circuit| {
+        let g = find_group(&c.root).expect("Group operator");
+        g.check_annotations();
+        g.annotation_totals()
+    };
+    let norm = |c: &Circuit| {
+        let mut v: Vec<String> = c
+            .annotated_rows()
+            .into_iter()
+            .map(|(r, w, a)| format!("{r:?} {w} {a:?}"))
+            .collect();
+        v.sort();
+        v
+    };
+    let queries = [
+        format!("SELECT ?a (COUNT(*) AS ?n) WHERE {{ ?a <{NS}p0> ?b }} GROUP BY ?a"),
+        format!(
+            "SELECT ?a (COUNT(*) AS ?n) WHERE {{ SELECT DISTINCT ?a ?b \
+             {{ {{ ?a <{NS}p0> ?b }} UNION {{ ?a <{NS}p1> ?b }} }} }} GROUP BY ?a"
+        ),
+        format!("SELECT (COUNT(*) AS ?n) WHERE {{ ?a <{NS}p0> ?b }}"),
+        format!(
+            "SELECT (COUNT(*) AS ?n) WHERE {{ SELECT DISTINCT ?a ?b \
+             {{ {{ ?a <{NS}p0> ?b }} UNION {{ ?a <{NS}p1> ?b }} }} }}"
+        ),
+    ];
+    // (deletions, insertions) of (subject, predicate, object) triples
+    type Step = (&'static [(u8, u8, u8)], &'static [(u8, u8, u8)]);
+    let steps: [Step; 7] = [
+        // groups 0..3, with group 1's row supported twice
+        (
+            &[],
+            &[
+                (0, 0, 1),
+                (1, 0, 2),
+                (1, 1, 2),
+                (2, 0, 3),
+                (2, 0, 1),
+                (3, 0, 0),
+            ],
+        ),
+        // one support of a row with two: an annotation-only change of group 1
+        (&[(1, 0, 2)], &[]),
+        // the last member of group 0 goes, and a later slot moves into its place
+        (&[(0, 0, 1)], &[]),
+        // a support comes back to a row that kept the other
+        (&[], &[(1, 0, 2)]),
+        // a group loses one member of two and another loses its last
+        (&[(2, 0, 3), (3, 0, 0)], &[(0, 0, 3)]),
+        // every member goes: groups vanish and the implicit group is left empty
+        (&[(0, 0, 3), (1, 0, 2), (1, 1, 2), (2, 0, 1)], &[]),
+        // and come back
+        (&[], &[(0, 0, 1), (1, 1, 2), (3, 0, 0)]),
+    ];
+    for mode in modes() {
+        for text in &queries {
+            let s = Store::in_memory(StoreOptions::default());
+            let mut c = built(&s, text, mode);
+            for (i, (del, ins)) in steps.iter().enumerate() {
+                update(&s, del, ins);
+                pass(&s, &mut c);
+                let fresh = built(&s, text, mode);
+                let what = format!("{mode:?} step {i}: {text}");
+                let (groups, bytes) = totals(&c);
+                let (fresh_groups, fresh_bytes) = totals(&fresh);
+                assert_eq!(groups, fresh_groups, "{what}");
+                // bounded witnesses converge to a set of their own, so only an exact
+                // mode's annotations equal a fresh build's
+                if !matches!(mode, Provenance::Why { max_witnesses } if max_witnesses < super::prov::DEFAULT_MAX_WITNESSES)
+                {
+                    assert_eq!(norm(&c), norm(&fresh), "{what}");
+                    assert_eq!(bytes, fresh_bytes, "{what}");
+                }
+            }
+        }
+    }
+}
