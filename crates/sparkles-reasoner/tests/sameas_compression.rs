@@ -946,30 +946,37 @@ fn max_inferred_on_expand_derived_and_cache_cap_on_base_expansion() {
 /// rematerialization and large extracted equality edge batches before allocation.
 #[test]
 fn tight_memory_budget_charges_overlap_rematerialization_and_equality_batch() {
-    // 1. Repeated materialization with substantial overlap: the second write must charge
-    //    `old` + `old_set` + `new_set` simultaneously, so its peak strictly exceeds the
-    //    first write's peak, and a cap strictly between the two peaks fails specifically in
-    //    the inferred-graph write phase.
+    // 1. Repeated materialization with substantial overlap: `write_full` uses a zero-allocation
+    //    linear merge-scan against `Perm::Gspo` instead of materializing `old` + `old_set` +
+    //    `new_set`, so the second write stays within the first write's peak while still
+    //    enforcing `max_memory` in the inferred-graph write phase.
     let mut ttl = String::from("ex:n0 ex:p ex:v .\n");
     for i in 0..89 {
         ttl += &format!("ex:n{i} owl:sameAs ex:n{} .\n", i + 1);
     }
     let s = store(&ttl);
+    let inf = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
     let r1 = materialize(&s, &Profile::OwlRl, &opts_compressed()).unwrap();
     let r2 = materialize(&s, &Profile::OwlRl, &opts_compressed()).unwrap();
     assert!(
-        r2.peak_bytes > r1.peak_bytes,
-        "overlapping rematerialization peak ({}) must exceed first write peak ({})",
+        r2.peak_bytes <= r1.peak_bytes + 64 * 1024,
+        "overlapping rematerialization peak ({}) should not blow up past first write peak ({})",
         r2.peak_bytes,
         r1.peak_bytes
     );
-    let mid_cap = ((r1.peak_bytes + r2.peak_bytes) / 2) as usize;
+    assert!(
+        r2.peak_bytes > inf.peak_bytes(),
+        "materialization write staging peak ({}) must exceed inference-only peak ({})",
+        r2.peak_bytes,
+        inf.peak_bytes()
+    );
+    let tight_cap = ((inf.peak_bytes() + r2.peak_bytes) / 2) as usize;
     let tight = ReasonOptions {
-        max_memory: Some(mid_cap),
+        max_memory: Some(tight_cap),
         ..opts_compressed()
     };
     let err = materialize(&s, &Profile::OwlRl, &tight)
-        .expect_err("mid-point cap must refuse overlapping rematerialization");
+        .expect_err("cap between inference and write staging must refuse rematerialization");
     assert!(
         err.downcast_ref::<MemoryLimitExceeded>().is_some(),
         "expected MemoryLimitExceeded, got {err:#}"
