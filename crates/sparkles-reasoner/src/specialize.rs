@@ -224,6 +224,8 @@ pub(crate) fn specialize(
     let mut dropped_made = 0usize;
     let mut seen_out: FxHashSet<RuleKey> = FxHashSet::default();
     let mut made = 0usize;
+    let mut list_memo = Memo::default();
+    let mut vals: Vec<Option<u64>> = Vec::new();
     let left_out = |r: &CRule| {
         r.head
             .iter()
@@ -270,7 +272,7 @@ pub(crate) fn specialize(
             budget,
         );
         ev.collect_at = Some((steps.len(), MAX_BINDINGS + 1));
-        let mut b = vec![0u64; r.nvars];
+        let mut b: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; r.nvars];
         ev.run(0, &mut b, None);
         if let Some(e) = ev.err.take() {
             return Err(BudgetFailure::from_anyhow(&e)
@@ -286,9 +288,12 @@ pub(crate) fn specialize(
         // past the bound on the instances left out, the rule as written stands for the
         // rest of them, since its atoms are more general
         let mut written = false;
+        vals.resize(r.nvars, None);
         for c in collected {
-            let vals: Vec<Option<u64>> = (0..r.nvars).map(|v| bound[v].then_some(c[v])).collect();
-            let s = expand_lists(rest(r, &atoms, &builtins, &vals), g, terms);
+            for (v, slot) in vals.iter_mut().enumerate() {
+                *slot = bound[v].then_some(c[v]);
+            }
+            let s = expand_lists(rest(r, &atoms, &builtins, &vals), g, terms, &mut list_memo);
             if left_out(&s) {
                 if written {
                     continue;
@@ -319,6 +324,9 @@ pub(crate) fn specialize(
                 out.push(s);
             }
         }
+    }
+    if let Some(b) = g.base() {
+        b.add_scans(list_memo.scans);
     }
     Ok(Specialized {
         rules: out,
@@ -401,13 +409,16 @@ fn rule_key(r: &CRule) -> RuleKey {
 /// `r` with each `listForAll(L, ?y, P)` whose list and predicate are constants replaced by
 /// the atoms `(?y P m)` for the members `m` of `L`, so that its facts are asked for like
 /// those of any other atom.
-fn expand_lists(mut r: CRule, g: &Graph, terms: &Terms) -> CRule {
+fn expand_lists(mut r: CRule, g: &Graph, terms: &Terms, memo: &mut Memo) -> CRule {
+    if !r.builtins.iter().any(|b| b.kind == BuiltinKind::ListForAll) {
+        return r;
+    }
     let mut kept = Vec::with_capacity(r.builtins.len());
     for b in std::mem::take(&mut r.builtins) {
         if b.kind == BuiltinKind::ListForAll
             && let [Slot::Const(l), y, p @ Slot::Const(_)] = b.args[..]
             && let Some(ms) = g.list(
-                &mut Memo::default(),
+                memo,
                 l,
                 terms.rdf_first,
                 terms.rdf_rest,

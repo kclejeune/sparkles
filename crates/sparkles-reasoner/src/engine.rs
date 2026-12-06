@@ -814,15 +814,22 @@ pub(crate) fn plan_with(
     first: Option<usize>,
     prebound: &[usize],
 ) -> Option<Vec<Step>> {
-    let mut bound = vec![false; rule.nvars];
+    if rule.atoms.len() == 1 && rule.builtins.is_empty() {
+        return Some(vec![Step::Atom {
+            atom: 0,
+            lo: ranges[0].0,
+            hi: ranges[0].1,
+        }]);
+    }
+    let mut bound: smallvec::SmallVec<[bool; 16]> = smallvec::smallvec![false; rule.nvars];
     for &v in prebound {
         bound[v] = true;
     }
     let mut steps = Vec::with_capacity(rule.atoms.len() + rule.builtins.len());
-    let mut atoms_left: Vec<usize> = (0..rule.atoms.len()).collect();
-    let mut bi_left: Vec<usize> = (0..rule.builtins.len()).collect();
+    let mut atoms_left: smallvec::SmallVec<[usize; 8]> = (0..rule.atoms.len()).collect();
+    let mut bi_left: smallvec::SmallVec<[usize; 8]> = (0..rule.builtins.len()).collect();
     if let Some(d) = first {
-        atoms_left.retain(|&i| i != d);
+        atoms_left.retain(|i| *i != d);
         let a = &rule.atoms[d];
         for s in [a.s, a.p, a.o] {
             if let Slot::Var(v) = s {
@@ -840,10 +847,10 @@ pub(crate) fn plan_with(
         let mut progress = true;
         while progress {
             progress = false;
-            bi_left.retain(|&j| {
-                let b = &rule.builtins[j];
+            bi_left.retain(|j| {
+                let b = &rule.builtins[*j];
                 if b.inputs.iter().all(|&v| bound[v]) {
-                    steps.push(Step::Builtin(j));
+                    steps.push(Step::Builtin(*j));
                     for &v in &b.outputs {
                         bound[v] = true;
                     }
@@ -932,7 +939,7 @@ fn index_needs(rule: &CRule, steps: &[Step]) -> (bool, bool) {
 
 /// [`index_needs`] of a plan that starts with the variables `prebound` bound.
 pub(crate) fn index_needs_with(rule: &CRule, steps: &[Step], prebound: &[usize]) -> (bool, bool) {
-    let mut bound = vec![false; rule.nvars];
+    let mut bound: smallvec::SmallVec<[bool; 16]> = smallvec::smallvec![false; rule.nvars];
     for &v in prebound {
         bound[v] = true;
     }
@@ -1074,6 +1081,17 @@ pub(crate) struct Eval<'a> {
     budget: &'a Arc<Budget>,
     /// of `held`: the remembered lookups and lists
     cached: usize,
+    /// whether the graph has any dead derived rows (immutable during evaluation)
+    has_dead: bool,
+    /// single triple head eligible for [`probe_ahead`](Self::probe_ahead)
+    ahead_head: Option<[Slot; 3]>,
+    /// per-step bitmask (steps `< 64`) of cached [`probe_ahead`](Self::probe_ahead) results
+    ahead_known: u64,
+    /// per-step bitmask (steps `< 64`) of steps where [`probe_ahead`](Self::probe_ahead) applies
+    ahead_eligible: u64,
+    /// last non-`sameAs` head triple processed in [`Mode::New`]: already known in `g` or
+    /// already in `seen`, so an identical consecutive head is a no-op
+    last_head: Option<Triple>,
 }
 
 /// Lookups in the base tier with at most this many facts are remembered by the step that
@@ -1117,10 +1135,26 @@ impl<'a> Eval<'a> {
         mode: Mode<'a>,
         budget: &'a Arc<Budget>,
     ) -> Eval<'a> {
+        let has_dead = g.dead_rows() > 0;
+        let ahead_head = if matches!(mode, Mode::New)
+            && let [CHead::Triple(s, p, o)] = rule.head.as_slice()
+            && !g
+                .equiv()
+                .is_some_and(|eq| *p == Slot::Const(eq.same_as_id()) || matches!(*p, Slot::Var(_)))
+        {
+            Some([*s, *p, *o])
+        } else {
+            None
+        };
         Eval {
             held: None,
             budget,
             cached: 0,
+            has_dead,
+            ahead_head,
+            ahead_known: 0,
+            ahead_eligible: 0,
+            last_head: None,
             g,
             terms,
             rule,
@@ -1413,28 +1447,36 @@ impl<'a> Eval<'a> {
     /// returns at its next candidate. Without that, each outer candidate ran up to 1024
     /// more inner candidates before the next read, and a cancelled join went on for a
     /// large share of its full length.
+    #[inline(always)]
     fn aborted(&mut self) -> bool {
         if self.stop {
             return true;
         }
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks & 0x3FF == 0 {
-            if self.abort.load(Ordering::Relaxed)
-                || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-            {
-                self.stop = true;
-                return true;
-            }
-            // a passed deadline stops every enclosing scan at once, not one 1,024 steps on
-            if self
-                .deadline
-                .is_some_and(|d| std::time::Instant::now() >= d)
-            {
-                self.stop = true;
-                return true;
-            }
+        if self.ticks & 0x3FF == 0 && self.check_abort() {
+            return true;
         }
         self.out.len() > self.max_out
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_abort(&mut self) -> bool {
+        if self.abort.load(Ordering::Relaxed)
+            || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            self.stop = true;
+            return true;
+        }
+        // a passed deadline stops every enclosing scan at once, not one 1,024 steps on
+        if self
+            .deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            self.stop = true;
+            return true;
+        }
+        false
     }
 
     /// Run the plan from step `k`; for `k == 0` with an atom, `first` overrides its
@@ -1541,7 +1583,7 @@ impl<'a> Eval<'a> {
             return false;
         }
         self.stats[0] += 1;
-        if self.g.alive(row) {
+        if !self.has_dead || self.g.alive(row) {
             let t = self.g.triple(row);
             self.fact(k, atom, b, t);
         }
@@ -1559,25 +1601,31 @@ impl<'a> Eval<'a> {
     /// for a candidate it rejects is a probe the evaluation would not make. A probe only
     /// reads the graph, which no evaluation changes, so its answer is the same whenever
     /// it is asked.
-    fn probe_ahead(&self, k: usize, atom: usize, b: &[u64]) -> Option<[Slot; 3]> {
+    fn probe_ahead(&mut self, k: usize, atom: usize, b: &[u64]) -> Option<[Slot; 3]> {
         #[cfg(test)]
         if AHEAD_OFF.load(Ordering::Relaxed) {
             return None;
         }
-        if !matches!(self.mode, Mode::New)
-            || self.delta_since.is_some()
-            || self.collect_at.is_some()
-        {
+        let head = self.ahead_head?;
+        if self.delta_since.is_some() || self.collect_at.is_some() {
             return None;
         }
-        let [CHead::Triple(s, p, o)] = self.rule.head.as_slice() else {
-            return None;
-        };
-        if let Some(eq) = self.g.equiv()
-            && (*p == Slot::Const(eq.same_as_id()) || matches!(*p, Slot::Var(_)))
-        {
-            return None;
+        if k < 64 {
+            let bit = 1u64 << k;
+            if self.ahead_known & bit != 0 {
+                return (self.ahead_eligible & bit != 0).then_some(head);
+            }
+            let ok = self.probe_ahead_uncached(k, atom, b, head);
+            self.ahead_known |= bit;
+            if ok {
+                self.ahead_eligible |= bit;
+            }
+            return ok.then_some(head);
         }
+        self.probe_ahead_uncached(k, atom, b, head).then_some(head)
+    }
+
+    fn probe_ahead_uncached(&self, k: usize, atom: usize, b: &[u64], head: [Slot; 3]) -> bool {
         let a = &self.rule.atoms[atom];
         let by_atom = |v: usize| [a.s, a.p, a.o].contains(&Slot::Var(v));
         let bound = |x: Slot| !matches!(x, Slot::Var(v) if b[v] == 0 && !by_atom(v));
@@ -1590,22 +1638,21 @@ impl<'a> Eval<'a> {
                 Step::Builtin(j) => self.rule.builtins[j].args.iter().all(|&x| bound(x)),
             };
             if !checks {
-                return None;
+                return false;
             }
         }
-        let head = [*s, *p, *o];
         let mut new = false;
         for x in head {
             if let Slot::Var(v) = x
                 && b[v] == 0
             {
                 if !by_atom(v) {
-                    return None;
+                    return false;
                 }
                 new = true;
             }
         }
-        new.then_some(head)
+        new
     }
 
     /// [`rows`](Self::rows) for an atom whose candidates [`probe_ahead`](Self::probe_ahead)
@@ -1663,15 +1710,18 @@ impl<'a> Eval<'a> {
         AHEAD_GROUPS.fetch_add(1, Ordering::Relaxed);
         let g = self.g;
         let a = &self.rule.atoms[atom];
+        let has_dead = self.has_dead;
+        let check_hidden = !matches!(a.p, Slot::Const(_));
+        let has_equiv = g.equiv().is_some();
         let mut heads = [[0u64; 3]; AHEAD];
         // the candidates that match the atom, and of those the ones whose head is known
         let (mut matched, mut known) = (0u32, 0u32);
         for (i, &row) in ids.iter().enumerate() {
-            if !g.alive(row) {
+            if has_dead && !g.alive(row) {
                 continue;
             }
             let t = g.triple(row);
-            if !matches!(a.p, Slot::Const(_)) && g.is_hidden(t[1]) {
+            if check_hidden && g.is_hidden(t[1]) {
                 continue;
             }
             let mut newly = [usize::MAX; 3];
@@ -1680,7 +1730,8 @@ impl<'a> Eval<'a> {
                 && unify(a.p, t[1], b, &mut newly, &mut n)
                 && unify(a.o, t[2], b, &mut newly, &mut n)
             {
-                heads[i] = g.equiv_canonical([self.val(hs, b), self.val(hp, b), self.val(ho, b)]);
+                let h = [self.val(hs, b), self.val(hp, b), self.val(ho, b)];
+                heads[i] = if has_equiv { g.equiv_canonical(h) } else { h };
                 matched |= 1 << i;
             }
             for &v in &newly[..n] {
@@ -1689,7 +1740,7 @@ impl<'a> Eval<'a> {
         }
         // a head equal to the one probed before it takes that answer: a scan whose heads
         // repeat, such as `rdf1`'s, probes each run of them once
-        let mut last: Option<(Triple, bool)> = None;
+        let mut last: Option<(Triple, bool)> = self.last_head.map(|h| (h, true));
         let mut probes = 0;
         for (i, t) in heads.iter().enumerate().take(ids.len()) {
             if matched & (1 << i) == 0 {
@@ -1706,6 +1757,39 @@ impl<'a> Eval<'a> {
             if is {
                 known |= 1 << i;
             }
+        }
+        if k + 1 == self.steps.len() {
+            for (i, _) in ids.iter().enumerate() {
+                if self.aborted() {
+                    return (false, matched.count_ones(), probes);
+                }
+                self.stats[0] += 1;
+                let bit = 1u32 << i;
+                if matched & bit == 0 {
+                    continue;
+                }
+                self.stats[1] += 1;
+                self.stats[2] += 1;
+                self.probes_used = self.probes_used.wrapping_add(1);
+                let t = heads[i];
+                if known & bit != 0 || self.last_head == Some(t) {
+                    self.last_head = Some(t);
+                    continue;
+                }
+                match self.see(t) {
+                    Some(true) => {
+                        self.last_head = Some(t);
+                        if !self.push_out(t) {
+                            return (false, matched.count_ones(), probes);
+                        }
+                    }
+                    Some(false) => {
+                        self.last_head = Some(t);
+                    }
+                    None => return (false, matched.count_ones(), probes),
+                }
+            }
+            return (true, matched.count_ones(), probes);
         }
         for (i, &row) in ids.iter().enumerate() {
             self.probed = (matched & (1 << i) != 0).then(|| (heads[i], known & (1 << i) != 0));
@@ -1842,12 +1926,21 @@ impl<'a> Eval<'a> {
             let previous_delta = self.matched_delta;
             if self.delta_since.is_some() {
                 self.stats[3] += 1;
+                if !self.matched_delta {
+                    self.matched_delta = self.delta_fact(&t);
+                }
             }
-            self.matched_delta |= self.delta_fact(&t);
+            let leaf = k + 1 == self.steps.len() && self.collect_at.is_none();
             if self.collecting() {
                 self.trail.push(t);
-                self.run(k + 1, b, None);
+                if leaf {
+                    self.emit(b);
+                } else {
+                    self.run(k + 1, b, None);
+                }
                 self.trail.pop();
+            } else if leaf {
+                self.emit(b);
             } else {
                 self.run(k + 1, b, None);
             }
@@ -2006,6 +2099,9 @@ impl<'a> Eval<'a> {
                         }
                     }
                     // many instances can have one head, which goes out once
+                    if !existing && !to_sink && !is_same_as_edge && self.last_head == Some(t) {
+                        continue;
+                    }
                     let emit = if existing {
                         self.g.contains(&t)
                             && match self.see(t) {
@@ -2022,12 +2118,18 @@ impl<'a> Eval<'a> {
                             }
                         }
                     } else if self.known_head(&t) {
+                        if !to_sink {
+                            self.last_head = Some(t);
+                        }
                         false
                     } else if to_sink {
                         true
                     } else {
                         match self.see(t) {
-                            Some(new) => new,
+                            Some(new) => {
+                                self.last_head = Some(t);
+                                new
+                            }
                             None => return,
                         }
                     };
@@ -2036,7 +2138,8 @@ impl<'a> Eval<'a> {
                     }
                 }
                 CHead::Action(action, args) => {
-                    let vals: Vec<u64> = args.iter().map(|a| self.val(*a, b)).collect();
+                    let vals: smallvec::SmallVec<[u64; 4]> =
+                        args.iter().map(|a| self.val(*a, b)).collect();
                     crate::builtins::head_action(self, *action, &vals);
                 }
             }
@@ -2044,7 +2147,7 @@ impl<'a> Eval<'a> {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn unify(s: Slot, v: u64, b: &mut [u64], newly: &mut [usize; 3], n: &mut usize) -> bool {
     match s {
         Slot::Const(c) => c == v,
@@ -2170,7 +2273,7 @@ fn shares<'g>(
     let a = &r.atoms[atom];
     let v = |s: Slot| match s {
         Slot::Const(c) => Some(c),
-        Slot::Var(x) if b[x] != 0 => Some(b[x]),
+        Slot::Var(x) if b.get(x).copied().unwrap_or(0) != 0 => Some(b[x]),
         _ => None,
     };
     let (s, p, o) = (v(a.s), v(a.p), v(a.o));
@@ -2248,34 +2351,36 @@ fn split_at<'g>(
 ) -> anyhow::Result<Option<(Vec<Item<'g>>, Held)>> {
     let per = r.nvars * 8 + 2 * size_of::<Vec<u64>>();
     type Part = anyhow::Result<Option<(Vec<Vec<u64>>, Held)>>;
-    let parts: Vec<Part> = first
-        .par_iter()
-        .map(|f| {
-            let mut ev = Eval::new(
-                g,
-                terms,
-                r,
-                steps,
-                g.len(),
-                abort,
-                limits.cancel.as_deref(),
-                usize::MAX,
-                Mode::New,
-                &limits.budget,
-            );
-            ev.set_deadline(limits.deadline);
-            ev.collect_at = Some((d, MAX_SPLIT_BINDINGS));
-            let mut b = vec![0u64; r.nvars];
-            ev.run(0, &mut b, f.clone());
-            if let Some(e) = ev.err.take() {
-                return Err(e);
-            }
-            let collected = std::mem::take(&mut ev.collected);
-            // the bindings keep their charge
-            let held = ev.held().split(collected.len() * per);
-            Ok((collected.len() < MAX_SPLIT_BINDINGS).then_some((collected, held)))
-        })
-        .collect();
+    let run_part = |f: &Option<First<'g>>| -> Part {
+        let mut ev = Eval::new(
+            g,
+            terms,
+            r,
+            steps,
+            g.len(),
+            abort,
+            limits.cancel.as_deref(),
+            usize::MAX,
+            Mode::New,
+            &limits.budget,
+        );
+        ev.set_deadline(limits.deadline);
+        ev.collect_at = Some((d, MAX_SPLIT_BINDINGS));
+        let mut b: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; r.nvars];
+        ev.run(0, &mut b, f.clone());
+        if let Some(e) = ev.err.take() {
+            return Err(e);
+        }
+        let collected = std::mem::take(&mut ev.collected);
+        // the bindings keep their charge
+        let held = ev.held().split(collected.len() * per);
+        Ok((collected.len() < MAX_SPLIT_BINDINGS).then_some((collected, held)))
+    };
+    let parts: Vec<Part> = if first.len() <= 1 {
+        first.iter().map(run_part).collect()
+    } else {
+        first.par_iter().map(run_part).collect()
+    };
     let mut held = Held::new(&limits.budget);
     let mut collected = Vec::with_capacity(parts.len());
     for p in parts {
@@ -2374,7 +2479,7 @@ fn many_at(g: &Graph, r: &CRule, steps: &[Step], k: usize, b: &[u64]) -> bool {
     let a = &r.atoms[atom];
     let v = |s: Slot| match s {
         Slot::Const(c) => Some(c),
-        Slot::Var(x) if b[x] != 0 => Some(b[x]),
+        Slot::Var(x) if b.get(x).copied().unwrap_or(0) != 0 => Some(b[x]),
         _ => None,
     };
     let (s, p, o) = (v(a.s), v(a.p), v(a.o));
@@ -2404,12 +2509,14 @@ type Done = (usize, Vec<Triple>, Held, Option<anyhow::Error>);
 /// new facts. A rule with an atom of a variable predicate, or with a builtin that reads
 /// facts outside its atoms, is planned in every iteration, as it is without the index.
 pub(crate) struct RuleIndex {
-    /// each constant predicate of an atom with a rule that has the atom, sorted
-    pairs: Vec<(u64, usize)>,
+    /// sorted, deduplicated rule indices grouped by constant predicate
+    rules_by_pred: Vec<usize>,
+    /// predicate id -> `(lo, hi)` slice in `rules_by_pred`
+    pred_spans: FxHashMap<u64, (u32, u32)>,
     always: Vec<usize>,
     /// the atoms of every rule, which a full scan reads
     atoms: usize,
-    /// the charge of `pairs` and `always`
+    /// the charge of `rules_by_pred`, `pred_spans` and `always`
     _held: Held,
 }
 
@@ -2435,12 +2542,9 @@ impl RuleIndex {
                 n_pairs += r.atoms.len() + 2 * usize::from(replays(r));
             }
         }
-        let held = Held::try_new(
-            budget,
-            n_pairs
-                .saturating_mul(size_of::<(u64, usize)>())
-                .saturating_add(n_always.saturating_mul(size_of::<usize>())),
-        )?;
+        let pairs_bytes = n_pairs.saturating_mul(size_of::<(u64, usize)>());
+        let always_bytes = n_always.saturating_mul(size_of::<usize>());
+        let mut held = Held::try_new(budget, pairs_bytes.saturating_add(always_bytes))?;
         let mut pairs = Vec::with_capacity(n_pairs);
         let mut always = Vec::with_capacity(n_always);
         for (ri, r) in rules.iter().enumerate() {
@@ -2460,9 +2564,51 @@ impl RuleIndex {
         }
         pairs.sort_unstable();
         pairs.dedup();
+        let mut n_preds = 0usize;
+        let mut last_p: Option<u64> = None;
+        for &(p, _) in &pairs {
+            if last_p != Some(p) {
+                n_preds += 1;
+                last_p = Some(p);
+            }
+        }
+        let span_entry = size_of::<(u64, (u32, u32))>();
+        let est_map_bytes = if n_preds == 0 {
+            0
+        } else {
+            table_bytes(table_grown(0, 0, n_preds), span_entry)
+        };
+        let flat_bytes = pairs.len().saturating_mul(size_of::<usize>());
+        held.try_grow(flat_bytes.saturating_add(est_map_bytes))?;
+        let mut rules_by_pred = Vec::with_capacity(pairs.len());
+        let mut pred_spans: FxHashMap<u64, (u32, u32)> =
+            FxHashMap::with_capacity_and_hasher(n_preds, Default::default());
+        let mut i = 0usize;
+        while i < pairs.len() {
+            let p = pairs[i].0;
+            let lo = rules_by_pred.len() as u32;
+            while i < pairs.len() && pairs[i].0 == p {
+                rules_by_pred.push(pairs[i].1);
+                i += 1;
+            }
+            let hi = rules_by_pred.len() as u32;
+            pred_spans.insert(p, (lo, hi));
+        }
+        drop(pairs);
+        let actual_retained = always
+            .capacity()
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(rules_by_pred.capacity().saturating_mul(size_of::<usize>()))
+            .saturating_add(table_bytes(pred_spans.capacity(), span_entry));
+        if actual_retained > held.bytes() {
+            held.try_grow(actual_retained - held.bytes())?;
+        } else {
+            held.shrink(held.bytes() - actual_retained);
+        }
         let atoms = rules.iter().map(|r| r.atoms.len()).sum();
         Ok(RuleIndex {
-            pairs,
+            rules_by_pred,
+            pred_spans,
             always,
             atoms,
             _held: held,
@@ -2470,10 +2616,12 @@ impl RuleIndex {
     }
 
     /// The rules with an atom of predicate `p`.
-    fn rules_of(&self, p: u64) -> &[(u64, usize)] {
-        let lo = self.pairs.partition_point(|&(q, _)| q < p);
-        let hi = self.pairs.partition_point(|&(q, _)| q <= p);
-        &self.pairs[lo..hi]
+    #[inline]
+    fn rules_of(&self, p: u64) -> &[usize] {
+        match self.pred_spans.get(&p) {
+            Some(&(lo, hi)) => &self.rules_by_pred[lo as usize..hi as usize],
+            None => &[],
+        }
     }
 
     /// The rules, in order, that an iteration over the new rows from `ds` on may plan:
@@ -2492,15 +2640,30 @@ impl RuleIndex {
             return Ok(None);
         }
         let mut n = self.always.len();
-        g.predicates_since(ds, |p| n += self.rules_of(p).len());
+        let mut groups = usize::from(!self.always.is_empty());
+        g.predicates_since(ds, |p| {
+            let len = self.rules_of(p).len();
+            if len > 0 {
+                n += len;
+                groups += 1;
+            }
+        });
+        if n == 0 {
+            return Ok(Some((Vec::new(), Held::new(budget))));
+        }
         let held = Held::try_new(budget, n.saturating_mul(size_of::<usize>()))?;
         let mut out = Vec::with_capacity(n);
         out.extend_from_slice(&self.always);
         g.predicates_since(ds, |p| {
-            out.extend(self.rules_of(p).iter().map(|&(_, ri)| ri))
+            let rs = self.rules_of(p);
+            if !rs.is_empty() {
+                out.extend_from_slice(rs);
+            }
         });
-        out.sort_unstable();
-        out.dedup();
+        if groups > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
         Ok(Some((out, held)))
     }
 }
@@ -2535,26 +2698,31 @@ pub(crate) fn plan_iteration_with(
         }
     };
     // a join with an atom whose constant predicate has no rows in its range is empty
-    let empty = |r: &CRule, ranges: &[(u32, u32)], g: &Graph| {
-        r.atoms.iter().zip(ranges).any(|(a, &(lo, hi))| match a.p {
-            Slot::Const(p) => g.count_p(p, lo, hi) == 0,
-            _ => lo >= hi,
-        })
+    let empty_skip = |r: &CRule, ranges: &[(u32, u32)], skip: Option<usize>, g: &Graph| {
+        r.atoms
+            .iter()
+            .zip(ranges)
+            .enumerate()
+            .any(|(i, (a, &(lo, hi)))| {
+                if skip == Some(i) {
+                    return false;
+                }
+                match a.p {
+                    Slot::Const(p) => g.count_p(p, lo, hi) == 0,
+                    _ => lo >= hi,
+                }
+            })
     };
-    let all: Vec<usize>;
-    let candidates = match candidates {
-        Some(c) => c,
-        None => {
-            all = (0..rules.len()).collect();
-            &all
-        }
-    };
-    for &ri in candidates {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let count = candidates.map_or(rules.len(), <[usize]>::len);
+    for idx in 0..count {
+        let ri = candidates.map_or(idx, |c| c[idx]);
         let r = &rules[ri];
         if naive {
             // naive evaluation over the base data (old = ∅)
-            let ranges = vec![(0, de); r.atoms.len()];
-            if empty(r, &ranges, g) {
+            ranges.clear();
+            ranges.resize(r.atoms.len(), (0, de));
+            if empty_skip(r, &ranges, None, g) {
                 continue;
             }
             if let Some(p) = plan(r, &ranges) {
@@ -2567,8 +2735,9 @@ pub(crate) fn plan_iteration_with(
         // one full plan covers its ordinary atom deltas as well.
         let implicit_delta = implicit_fact_delta(g, r, ds, de) || list_delta(g, r, ds, de, lists);
         if implicit_delta {
-            let ranges = vec![(0, de); r.atoms.len()];
-            if !empty(r, &ranges, g)
+            ranges.clear();
+            ranges.resize(r.atoms.len(), (0, de));
+            if !empty_skip(r, &ranges, None, g)
                 && let Some(p) = plan(r, &ranges)
             {
                 tasks.push((ri, p));
@@ -2586,14 +2755,15 @@ pub(crate) fn plan_iteration_with(
             if !has_delta {
                 continue;
             }
-            let ranges: Vec<(u32, u32)> = (0..r.atoms.len())
-                .map(|i| match i.cmp(&d) {
+            ranges.clear();
+            for i in 0..r.atoms.len() {
+                ranges.push(match i.cmp(&d) {
                     std::cmp::Ordering::Less => (0, ds),
                     std::cmp::Ordering::Equal => (ds, de),
                     std::cmp::Ordering::Greater => (0, de),
-                })
-                .collect();
-            if empty(r, &ranges, g) {
+                });
+            }
+            if empty_skip(r, &ranges, Some(d), g) {
                 continue;
             }
             if let Some(p) = plan(r, &ranges) {
@@ -2893,15 +3063,21 @@ pub(crate) fn run_from_with_dirty(
             ));
             refresh.clear();
         }
+        let (mut ensured_s, mut ensured_o) = (false, false);
         for (ri, p) in &tasks {
+            if ensured_s && ensured_o {
+                break;
+            }
             let (s, o) = index_needs(&rules[*ri], p);
-            if s {
+            if s && !ensured_s {
                 g.ensure_index(true, true)
                     .map_err(|e| memory(e, iteration))?;
+                ensured_s = true;
             }
-            if o {
+            if o && !ensured_o {
                 g.ensure_index(false, true)
                     .map_err(|e| memory(e, iteration))?;
+                ensured_o = true;
             }
         }
         #[cfg(feature = "plan-probe")]
@@ -2966,7 +3142,7 @@ pub(crate) fn run_from_with_dirty(
                 drop(slices_held);
                 continue;
             }
-            let first = shares(gr, r, p, 0, &vec![0; r.nvars])?;
+            let first = shares(gr, r, p, 0, &[])?;
             // a first step with few candidates followed by a large join runs on one
             // thread: then the bindings up to the next atom are worked out first, and the
             // work is split on that atom's candidates
@@ -3048,91 +3224,96 @@ pub(crate) fn run_from_with_dirty(
             Vec::new()
         };
         let t_eval = std::time::Instant::now();
-        let results: Vec<Done> = work
-            .par_iter()
-            .map(|work_item| {
-                let ri = work_item.ri();
-                // an item that starts after another failed or the run was cancelled
-                // does nothing
-                if abort.load(Ordering::Relaxed) || cancelled() {
-                    return (ri, Vec::new(), Held::new(&limits.budget), None);
-                }
-                let t_item = timed.then(std::time::Instant::now);
-                match work_item {
-                    WorkItem::BinaryJoin { spec, slice, .. } => {
-                        let (out, held, err) = spec.execute_slice(
-                            gr,
-                            terms,
-                            *slice,
-                            &abort,
-                            limits.cancel.as_deref(),
-                            limits.deadline,
-                            max_out,
-                            &limits.budget,
-                        );
-                        let total = produced.fetch_add(out.len(), Ordering::Relaxed) + out.len();
-                        if total > max_out || err.is_some() {
-                            abort.store(true, Ordering::Relaxed);
-                        }
-                        if let Some(t) = t_item {
-                            item_time[ri]
-                                .fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
-                        }
-                        (ri, out, held, err)
+        let eval_work = |work_item: &WorkItem<'_>| -> Done {
+            let ri = work_item.ri();
+            // an item that starts after another failed or the run was cancelled
+            // does nothing
+            if abort.load(Ordering::Relaxed) || cancelled() {
+                return (ri, Vec::new(), Held::new(&limits.budget), None);
+            }
+            let t_item = timed.then(std::time::Instant::now);
+            match work_item {
+                WorkItem::BinaryJoin { spec, slice, .. } => {
+                    let (out, held, err) = spec.execute_slice(
+                        gr,
+                        terms,
+                        *slice,
+                        &abort,
+                        limits.cancel.as_deref(),
+                        limits.deadline,
+                        max_out,
+                        &limits.budget,
+                    );
+                    let total = produced.fetch_add(out.len(), Ordering::Relaxed) + out.len();
+                    if total > max_out || err.is_some() {
+                        abort.store(true, Ordering::Relaxed);
                     }
-                    WorkItem::Eval(item) => {
-                        let r = &rules[ri];
-                        let mut ev = Eval::new(
-                            gr,
-                            terms,
-                            r,
-                            item.steps,
-                            de,
-                            &abort,
-                            limits.cancel.as_deref(),
-                            max_out,
-                            Mode::New,
-                            &limits.budget,
-                        );
-                        ev.set_deadline(limits.deadline);
-                        // Facts are immutable until the merge, so this is the same
-                        // replay classification used for planning and work splitting.
-                        // a replay for list cells fires every instance it finds, since a list
-                        // cell it reads may be the instance's only new premise and the
-                        // consumed-delta filter does not see list cells
-                        if !first_naive(iteration)
-                            && implicit_fact_delta(gr, r, ds, de)
-                            && !list_delta(gr, r, ds, de, origin.lists)
-                        {
-                            ev.delta_since = Some(ds);
-                        }
-                        if item.b.is_empty() {
-                            ev.run(item.k, &mut vec![0u64; r.nvars], item.first.clone());
-                        }
-                        for b in &item.b {
-                            if ev.err.is_some() || abort.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            ev.run(item.k, &mut b.clone(), item.first.clone());
-                        }
-                        let total =
-                            produced.fetch_add(ev.out.len(), Ordering::Relaxed) + ev.out.len();
-                        if total > max_out || ev.err.is_some() {
-                            abort.store(true, Ordering::Relaxed);
-                        }
-                        if let Some(t) = t_item {
-                            item_time[ri]
-                                .fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
-                            for (s, v) in item_stats[ri].iter().zip(ev.stats) {
-                                s.fetch_add(v as usize, Ordering::Relaxed);
-                            }
-                        }
-                        let (out, held) = ev.take_out();
-                        (ri, out, held, ev.err.take())
+                    if let Some(t) = t_item {
+                        item_time[ri]
+                            .fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
                     }
+                    (ri, out, held, err)
                 }
-            })
-            .collect();
+                WorkItem::Eval(item) => {
+                    let r = &rules[ri];
+                    let mut ev = Eval::new(
+                        gr,
+                        terms,
+                        r,
+                        item.steps,
+                        de,
+                        &abort,
+                        limits.cancel.as_deref(),
+                        max_out,
+                        Mode::New,
+                        &limits.budget,
+                    );
+                    ev.set_deadline(limits.deadline);
+                    // Facts are immutable until the merge, so this is the same
+                    // replay classification used for planning and work splitting.
+                    // a replay for list cells fires every instance it finds, since a list
+                    // cell it reads may be the instance's only new premise and the
+                    // consumed-delta filter does not see list cells
+                    if !first_naive(iteration)
+                        && implicit_fact_delta(gr, r, ds, de)
+                        && !list_delta(gr, r, ds, de, origin.lists)
+                    {
+                        ev.delta_since = Some(ds);
+                    }
+                    let mut buf: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; r.nvars];
+                    if item.b.is_empty() {
+                        ev.run(item.k, &mut buf, item.first.clone());
+                    }
+                    for b in &item.b {
+                        if ev.err.is_some() || abort.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        buf.copy_from_slice(b);
+                        ev.run(item.k, &mut buf, item.first.clone());
+                    }
+                    let total = produced.fetch_add(ev.out.len(), Ordering::Relaxed) + ev.out.len();
+                    if total > max_out || ev.err.is_some() {
+                        abort.store(true, Ordering::Relaxed);
+                    }
+                    if let Some(t) = t_item {
+                        item_time[ri]
+                            .fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
+                        for (s, v) in item_stats[ri].iter().zip(ev.stats) {
+                            s.fetch_add(v as usize, Ordering::Relaxed);
+                        }
+                    }
+                    let (out, held) = ev.take_out();
+                    (ri, out, held, ev.err.take())
+                }
+            }
+        };
+        let results: Vec<Done> = if work.is_empty() {
+            Vec::new()
+        } else if work.len() == 1 {
+            vec![eval_work(&work[0])]
+        } else {
+            work.par_iter().map(eval_work).collect()
+        };
         drop(split_held);
         if timed {
             // the threads' busy time against the wall time of the evaluation: the rest is
@@ -3942,6 +4123,305 @@ mod tests {
                 assert_eq!(got[0], got[1], "{threads} threads");
             });
         }
+    }
+
+    #[test]
+    fn ahead_and_last_head_match_plain_closure_and_are_deterministic() {
+        use sparkles_core::store::{Store, StoreOptions};
+        let t = Terms::new(Store::in_memory(StoreOptions::default()).snapshot());
+        let (p_edge, p_reach, p_type, p_dom, p_prop, c_node) = (1000, 1001, 1002, 1003, 1004, 2000);
+        let atom = |s, p, o| Atom { s, p, o };
+        let rules = vec![
+            // 1-atom copy rule (leaf ahead fast path)
+            CRule {
+                name: "base_reach".into(),
+                nvars: 2,
+                builtins: vec![],
+                atoms: vec![atom(Slot::Var(0), Slot::Const(p_edge), Slot::Var(1))],
+                head: vec![CHead::Triple(
+                    Slot::Var(0),
+                    Slot::Const(p_reach),
+                    Slot::Var(1),
+                )],
+            },
+            // 2-atom transitive join (leaf ahead + semi-naive delta probes)
+            CRule {
+                name: "trans_reach".into(),
+                nvars: 3,
+                builtins: vec![],
+                atoms: vec![
+                    atom(Slot::Var(0), Slot::Const(p_reach), Slot::Var(1)),
+                    atom(Slot::Var(1), Slot::Const(p_edge), Slot::Var(2)),
+                ],
+                head: vec![CHead::Triple(
+                    Slot::Var(0),
+                    Slot::Const(p_reach),
+                    Slot::Var(2),
+                )],
+            },
+            // Repeated-head fan-out (triggers plain fallback + last_head dedup)
+            CRule {
+                name: "dom_type".into(),
+                nvars: 2,
+                builtins: vec![],
+                atoms: vec![atom(Slot::Var(0), Slot::Const(p_reach), Slot::Var(1))],
+                head: vec![CHead::Triple(
+                    Slot::Var(0),
+                    Slot::Const(p_type),
+                    Slot::Const(c_node),
+                )],
+            },
+            // Constant head repeated for every fact (tests consecutive head dedup)
+            CRule {
+                name: "pred_prop".into(),
+                nvars: 2,
+                builtins: vec![],
+                atoms: vec![atom(Slot::Var(0), Slot::Const(p_edge), Slot::Var(1))],
+                head: vec![CHead::Triple(
+                    Slot::Const(p_edge),
+                    Slot::Const(p_dom),
+                    Slot::Const(p_prop),
+                )],
+            },
+            // Trailing check builtin (exercises non-leaf ahead path)
+            CRule {
+                name: "neq_reach".into(),
+                nvars: 2,
+                builtins: vec![CBuiltin {
+                    origin: 0,
+                    kind: BuiltinKind::NotEqual,
+                    args: vec![Slot::Var(0), Slot::Var(1)],
+                    inputs: vec![0, 1],
+                    outputs: vec![],
+                    regex: None,
+                }],
+                atoms: vec![atom(Slot::Var(0), Slot::Const(p_reach), Slot::Var(1))],
+                head: vec![CHead::Triple(
+                    Slot::Var(0),
+                    Slot::Const(p_prop),
+                    Slot::Var(1),
+                )],
+            },
+        ];
+
+        let seed_graph = |kill_extra: bool| {
+            let mut g = Graph::default();
+            let mut facts: Vec<Triple> = Vec::new();
+            // Chain of 25 nodes plus a cycle and self-loop
+            for i in 1..25u64 {
+                facts.push([i, p_edge, i + 1]);
+            }
+            facts.push([25, p_edge, 20]);
+            facts.push([1, p_edge, 1]);
+            if kill_extra {
+                facts.push([999, p_edge, 998]);
+            }
+            g.add_batch(facts);
+            if kill_extra {
+                g.kill(&[999, p_edge, 998]).unwrap();
+            }
+            g
+        };
+
+        // Reference closure using Mode::NewSink (bypasses probe_ahead and last_head)
+        let mut ref_g = seed_graph(false);
+        let abort = AtomicBool::new(false);
+        let budget = Budget::unlimited();
+        loop {
+            let end = ref_g.len();
+            let mut round_new: Vec<Triple> = Vec::new();
+            let mut seen: FxHashSet<Triple> = FxHashSet::default();
+            for r in &rules {
+                let ranges = vec![(0, end); r.atoms.len()];
+                let steps = plan(r, &ranges, Some(&ref_g)).unwrap();
+                let mut sink = |tr: Triple| -> anyhow::Result<()> {
+                    if seen.insert(tr) {
+                        round_new.push(tr);
+                    }
+                    Ok(())
+                };
+                let mut ev = Eval::new(
+                    &ref_g,
+                    &t,
+                    r,
+                    &steps,
+                    end,
+                    &abort,
+                    None,
+                    usize::MAX,
+                    Mode::NewSink { sink: &mut sink },
+                    &budget,
+                );
+                ev.run(0, &mut vec![0u64; r.nvars], None);
+                assert!(ev.err.is_none());
+            }
+            if round_new.is_empty() {
+                break;
+            }
+            ref_g.add_batch(round_new);
+        }
+        let mut expected: Vec<Triple> = ref_g.live_facts().collect();
+        expected.sort_unstable();
+
+        // Compare against engine::run across 1 and 4 threads, with and without dead rows
+        let mut first_order: Option<Vec<Triple>> = None;
+        for kill_extra in [false, true] {
+            for threads in [1, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                pool.install(|| {
+                    let mut g = seed_graph(kill_extra);
+                    let lim = Limits {
+                        max_iterations: 64,
+                        max_inferred: 100_000,
+                        cancel: None,
+                        deadline: None,
+                        progress: None,
+                        budget: Budget::unlimited(),
+                        closures: false,
+                        magic: None,
+                        sampled_planning: false,
+                    };
+                    run(&mut g, &rules, &t, &lim, None).unwrap();
+                    let in_order: Vec<Triple> = g.live_facts().collect();
+                    let mut sorted = in_order.clone();
+                    sorted.sort_unstable();
+                    assert_eq!(
+                        sorted, expected,
+                        "closure mismatch (threads={threads}, kill_extra={kill_extra})"
+                    );
+                    if !kill_extra {
+                        if let Some(prev) = &first_order {
+                            assert_eq!(prev, &in_order, "non-deterministic order");
+                        } else {
+                            first_order = Some(in_order);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn semi_naive_cancellation_stops_promptly() {
+        use sparkles_core::store::{Store, StoreOptions};
+        let t = Terms::new(Store::in_memory(StoreOptions::default()).snapshot());
+        let (p, q) = (1000, 1001);
+        let mut g = Graph::default();
+        // 50 x 50 = 2,500 join matches (exceeds 1,024-tick abort poll cadence)
+        g.add_batch((1..=50u64).map(|i| [i, p, i]));
+        let rule = CRule {
+            name: "cart".into(),
+            nvars: 2,
+            builtins: vec![],
+            atoms: vec![
+                Atom {
+                    s: Slot::Var(0),
+                    p: Slot::Const(p),
+                    o: Slot::Var(0),
+                },
+                Atom {
+                    s: Slot::Var(1),
+                    p: Slot::Const(p),
+                    o: Slot::Var(1),
+                },
+            ],
+            head: vec![CHead::Triple(Slot::Var(0), Slot::Const(q), Slot::Var(1))],
+        };
+        let cancel = Arc::new(AtomicBool::new(true));
+        let lim = Limits {
+            max_iterations: 10,
+            max_inferred: 100_000,
+            cancel: Some(cancel.clone()),
+            deadline: None,
+            progress: None,
+            budget: Budget::unlimited(),
+            closures: false,
+            magic: None,
+            sampled_planning: false,
+        };
+        let err = run(&mut g, std::slice::from_ref(&rule), &t, &lim, None)
+            .expect_err("cancelled run must fail");
+        assert!(
+            err.to_string().contains("cancelled"),
+            "unexpected error: {err:#}"
+        );
+
+        // Also test mid-evaluation cancellation directly in Eval's leaf ahead path
+        let ranges = vec![(0, g.len()); 2];
+        let steps = plan(&rule, &ranges, Some(&g)).unwrap();
+        let abort = AtomicBool::new(false);
+        let budget = Budget::unlimited();
+        let mut ev = Eval::new(
+            &g,
+            &t,
+            &rule,
+            &steps,
+            g.len(),
+            &abort,
+            Some(&cancel),
+            usize::MAX,
+            Mode::New,
+            &budget,
+        );
+        ev.run(0, &mut [0u64; 2], None);
+        assert!(ev.stopped(), "Eval must stop when cancel is set");
+        assert!(
+            ev.out.len() < 2500,
+            "Eval should stop before emitting all 2500 triples, emitted {}",
+            ev.out.len()
+        );
+    }
+
+    #[test]
+    fn tight_memory_budget_refuses_and_releases_cleanly() {
+        use sparkles_core::store::{Store, StoreOptions};
+        let t = Terms::new(Store::in_memory(StoreOptions::default()).snapshot());
+        let (p, q) = (1000, 1001);
+        let mut g = Graph::default();
+        // 100 x 100 = 10,000 derived triples (> 240 KiB of out + seen tables)
+        g.add_batch((1..=100u64).map(|i| [i, p, i]));
+        let rule = CRule {
+            name: "cart".into(),
+            nvars: 2,
+            builtins: vec![],
+            atoms: vec![
+                Atom {
+                    s: Slot::Var(0),
+                    p: Slot::Const(p),
+                    o: Slot::Var(0),
+                },
+                Atom {
+                    s: Slot::Var(1),
+                    p: Slot::Const(p),
+                    o: Slot::Var(1),
+                },
+            ],
+            head: vec![CHead::Triple(Slot::Var(0), Slot::Const(q), Slot::Var(1))],
+        };
+        let tight = Budget::new(Some(32 * 1024));
+        let lim = Limits {
+            max_iterations: 10,
+            max_inferred: 100_000,
+            cancel: None,
+            deadline: None,
+            progress: None,
+            budget: tight.clone(),
+            closures: false,
+            magic: None,
+            sampled_planning: false,
+        };
+        let err = run(&mut g, &[rule], &t, &lim, None)
+            .expect_err("32 KiB budget must refuse 10,000 derived triples");
+        assert!(
+            BudgetFailure::from_anyhow(&err).is_some(),
+            "expected BudgetFailure, got {err:#}"
+        );
+        drop(g);
+        drop(lim);
+        assert_eq!(tight.used(), 0, "all budget charges must be released");
     }
 }
 
